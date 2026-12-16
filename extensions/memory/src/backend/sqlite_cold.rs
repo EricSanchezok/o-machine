@@ -161,7 +161,6 @@ pub(super) fn find_conflict_candidates_sync(
         return Ok(Vec::new());
     }
     let query_tokens = extract_query_tokens(&target.content);
-    let non_hub_entity_peers = find_non_hub_entity_conflict_peers(conn, target)?;
     let mut scored: HashMap<String, f32> = HashMap::new();
 
     // 1. Primary gate when dense embeddings are present: calibrated same-bank vector similarity
@@ -171,14 +170,18 @@ pub(super) fn find_conflict_candidates_sync(
     let has_target_vec = score_vector_conflict_candidates(vector_cache, target, &mut scored);
     if has_target_vec {
         score_fts_conflict_candidates(conn, target, &query_tokens, true, &mut scored)?;
-        for peer_id in &non_hub_entity_peers {
-            if let Some(score) = scored.get_mut(peer_id) {
-                *score += CONFLICT_ENTITY_TIEBREAK_BOOST;
+        if !scored.is_empty() {
+            let non_hub_entity_peers = find_non_hub_entity_conflict_peers(conn, target)?;
+            for peer_id in &non_hub_entity_peers {
+                if let Some(score) = scored.get_mut(peer_id) {
+                    *score += CONFLICT_ENTITY_TIEBREAK_BOOST;
+                }
             }
         }
     } else {
         // 2. Embedder-disabled / offline fallback: require calibrated FTS lexical coverage, or a
         //    non-hub shared entity backed by lexical overlap or explicit state-change cues.
+        let non_hub_entity_peers = find_non_hub_entity_conflict_peers(conn, target)?;
         score_fts_conflict_candidates(conn, target, &query_tokens, false, &mut scored)?;
         let target_state_change = looks_like_state_change(&target.content);
         let peer_records = if non_hub_entity_peers.is_empty() {

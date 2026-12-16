@@ -448,7 +448,7 @@ async fn sqlite_backend_warm_seams_episode_conflict_cursors_entities_and_causal_
     assert_eq!(detail2.evidence.len(), 1);
 
     let relevant = backend
-        .find_relevant_entities("Discussing SQLite performance", None, 1)
+        .find_relevant_entities("Discussing SQLite performance", 1)
         .await?;
     assert_eq!(relevant.len(), 1);
     assert_eq!(relevant[0].canonical_name, "SQLite");
@@ -1413,5 +1413,29 @@ async fn list_bank_names_stays_synchronized_across_writes_and_reopen() -> TestRe
     let reopened = SqliteBackend::open(&db_path).await?;
     assert_eq!(reopened.list_bank_names().await?, expected);
     reopened.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn health_check_opens_read_only_and_never_recreates_unlinked_db_file() -> TestResult {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("unlinked_health.db");
+    let backend = SqliteBackend::open(&db_path).await?;
+    assert_eq!(backend.health_check().await?.active_memories, 0);
+
+    std::fs::remove_file(&db_path)?;
+    assert!(!db_path.exists());
+    let err = backend
+        .health_check()
+        .await
+        .err()
+        .ok_or("expected health_check to fail when DB file is removed")?;
+    assert!(err.to_string().contains("open sqlite health_check"));
+    assert!(
+        !db_path.exists(),
+        "read-only health_check must never silently recreate a missing DB file"
+    );
+
+    backend.close().await?;
     Ok(())
 }

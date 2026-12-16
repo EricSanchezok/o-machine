@@ -68,7 +68,7 @@ pub fn build_conflict_request(
          1. Always write concise step-by-step `reasoning` BEFORE choosing `relation`.\n\
          2. Set `is_hypothetical_or_question` to `true` if NEWER_MEMORY is a joke, hypothetical (\"what if...\"), question, or temporary counterfactual — in that case NEVER choose `supersede`.\n\
          3. Choose `supersede` ONLY when OLDER_MEMORY and NEWER_MEMORY make directly contradictory claims about the exact same single-valued attribute, standing preference, server/config value, or ongoing state such that both cannot be true simultaneously (e.g. 'uses vim' -> 'switched to neovim', 'lives in A' -> 'moved to B').\n\
-         4. Chronological logs, separate dated events, tasks, lessons learned, bugs, deaths, builds, or distinct facts in the same project are NEVER conflicts — choose `confirm` when NEWER_MEMORY reinforces OLDER_MEMORY, or `unrelated` whenever both can coexist or when unsure.";
+         4. Chronological logs, separate dated events, milestones, session runs, tasks, lessons learned, bug reports, deployments, or distinct facts in the same project are NEVER conflicts — choose `confirm` when NEWER_MEMORY reinforces OLDER_MEMORY, or `unrelated` whenever both can coexist or when unsure.";
 
     let old_date = format_utc_date(older.valid_from_ms.unwrap_or(older.ingested_at_ms));
     let new_date = format_utc_date(newer.valid_from_ms.unwrap_or(newer.ingested_at_ms));

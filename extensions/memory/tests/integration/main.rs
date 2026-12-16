@@ -452,7 +452,7 @@ fn mock_usage() -> Usage {
 pub(crate) struct MemoryE2eHarness {
     pub(crate) kernel: Arc<Kernel>,
     kernel_task: tokio::task::JoinHandle<()>,
-    bundle: StorageBundle,
+    pub(crate) bundle: StorageBundle,
     pub(crate) oracle: Arc<ScriptedOracle>,
     pub(crate) admin: OMachineClient,
     embedder: Arc<CountingTestEmbedder>,

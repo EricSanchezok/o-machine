@@ -430,9 +430,15 @@ impl ObserverWorker {
         self.fg_retry_deadline = None;
         self.bot_retry_deadline = None;
         let res = self.flush_all_streams_now().await.map(|()| true);
-        if res.is_ok() {
+        if res.is_ok() || self.config.mode != MemoryMode::Auto {
+            // In non-`Auto` modes (`SleepOnly` / `ExplicitOnly`), `Dreamer` owns retry cadence;
+            // never leave deferred schedules or retry deadlines armed on `ObserverWorker`.
+            self.fg_deadline = None;
             self.clear_fg_retry();
             self.clear_bot_retry();
+            if self.config.mode != MemoryMode::Auto {
+                self.bot_schedules.clear();
+            }
         }
         res
     }
@@ -442,6 +448,7 @@ impl ObserverWorker {
             self.fg_deadline = None;
             self.clear_fg_retry();
             self.clear_bot_retry();
+            self.bot_schedules.clear();
             return;
         }
         let now = Instant::now();
@@ -588,7 +595,10 @@ impl ObserverWorker {
         let (name, role, anchor_text, status_note, preloaded_meta) = match bot_record {
             Some(rec) => {
                 let anchor = rec.anchor.as_ref().map(|a| render_anchor_parts(&a.parts));
-                let note = milestone_note.or(rec.status_note);
+                // Prefer the live persisted `BotRecord::status_note` so asynchronous `utility_model`
+                // refinements committed after `BotStatusChanged(Idle)` are never overwritten by an
+                // earlier truncated fallback cached during the idle debounce window.
+                let note = rec.status_note.or(milestone_note);
                 let meta = BotMeta {
                     owner: rec.owner,
                     name: rec.name.clone(),
@@ -757,7 +767,7 @@ impl ObserverWorker {
 
         let known_entities = self
             .backend
-            .find_relevant_entities(&chunk.rendered_text, None, PREBLOCK_ENTITY_LIMIT)
+            .find_relevant_entities(&chunk.rendered_text, PREBLOCK_ENTITY_LIMIT)
             .await?;
 
         let allowed_banks = prompt_allowed_write_banks(target, access);
@@ -1063,6 +1073,9 @@ impl ObserverWorker {
         });
         let mut banks = Vec::new();
         for summary in summaries {
+            if summary.active_count == 0 {
+                continue;
+            }
             let permitted = match target {
                 ExtractionTarget::Foreground => {
                     !is_bot_bank(&summary.bank) && access.can_write(&summary.bank)
@@ -1200,6 +1213,9 @@ impl ObserverWorker {
     }
 
     fn earliest_wake_deadline(&self) -> Option<Instant> {
+        if self.config.mode != MemoryMode::Auto {
+            return None;
+        }
         let bot_min = if self.bot_retry_deadline.is_none() {
             self.bot_schedules.values().map(|s| s.ready_at).min()
         } else {

@@ -540,3 +540,147 @@ async fn recall_soft_embed_timeout_degrades_to_bm25_and_graph_without_failing() 
     assert_eq!(resp.hits.len(), 1);
     Ok(())
 }
+
+struct CountingSlowEmbedder {
+    delay: std::time::Duration,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Embedder for CountingSlowEmbedder {
+    fn model_id(&self) -> &'static str {
+        "counting-slow-e5"
+    }
+
+    fn dim(&self) -> usize {
+        4
+    }
+
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus::Ready
+    }
+
+    async fn embed_query(&self, _text: &str) -> MemoryResult<Option<Vec<f32>>> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(self.delay).await;
+        Ok(Some(vec![1.0, 0.0, 0.0, 0.0]))
+    }
+
+    async fn embed_passages(&self, texts: &[String]) -> MemoryResult<Vec<Option<Vec<f32>>>> {
+        Ok(vec![None; texts.len()])
+    }
+}
+
+struct CountingReranker {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl om_ext_memory::Reranker for CountingReranker {
+    fn model_id(&self) -> &'static str {
+        "counting-reranker"
+    }
+
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus::Ready
+    }
+
+    async fn score_pairs(&self, _query: &str, passages: &[&str]) -> MemoryResult<Option<Vec<f32>>> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(vec![0.9; passages.len()]))
+    }
+}
+
+#[tokio::test]
+async fn recall_soft_timeout_negative_caches_sibling_hooks_and_skips_reranker() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("neg_cache.db")).await?);
+    let now_ms = 1_796_644_800_000_i64;
+
+    backend
+        .remember(WriteMemoryInput {
+            bank: "work/o-machine".to_owned(),
+            kind: MemoryKind::World,
+            content: "Negative cooldown cache prevents sibling hook timeout cascades".to_owned(),
+            tags: vec!["recall".to_owned()],
+            entities: vec!["RecallEngine".to_owned()],
+            origin: MemoryOrigin::Explicit,
+            source_actor: "foreground".to_owned(),
+            confidence: 1.0,
+            valid_from_ms: Some(now_ms),
+            ingested_at_ms: now_ms,
+            episode_id: None,
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+            embedding: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            calibration: EmbeddingCalibration::default(),
+        })
+        .await?;
+
+    let embedder = Arc::new(CountingSlowEmbedder {
+        delay: std::time::Duration::from_millis(120),
+        calls: AtomicUsize::new(0),
+    });
+    let reranker = Arc::new(CountingReranker {
+        calls: AtomicUsize::new(0),
+    });
+    let engine = RecallEngine::new(
+        backend,
+        Arc::clone(&embedder) as Arc<dyn Embedder>,
+        Arc::clone(&reranker) as Arc<dyn om_ext_memory::Reranker>,
+    );
+
+    let make_query = |embed_timeout| RecallQuery {
+        query: "Negative cooldown cache prevents sibling hook timeout cascades".to_owned(),
+        actor_key: Some("foreground".to_owned()),
+        opts: CandidateQueryOpts {
+            allowed_bank_patterns: vec!["work/*".to_owned()],
+            requested_bank_pattern: None,
+            kind: None,
+            tags: Vec::new(),
+            since_ms: None,
+            until_ms: None,
+            include_historical: false,
+            limit: 5,
+        },
+        now_ms,
+        recency_alpha: 0.1,
+        allow_fast_skip: false,
+        use_coreference: false,
+        explain: true,
+        embed_timeout,
+        limit: 5,
+    };
+
+    // 1. Hook #1 hits soft timeout: degrades cleanly to BM25/graph AND skips reranker.
+    let r1 = engine
+        .search(&make_query(Some(std::time::Duration::from_millis(30))))
+        .await?;
+    assert!(!r1.abstained && r1.hits.len() == 1);
+    assert_eq!(embedder.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(reranker.calls.load(Ordering::Relaxed), 0);
+
+    // 2. Sibling Hook #2 for the same turn & query hits the 2s negative cooldown in <15ms with
+    //    ZERO duplicate embedder or reranker calls.
+    let t2 = std::time::Instant::now();
+    let r2 = engine
+        .search(&make_query(Some(std::time::Duration::from_millis(30))))
+        .await?;
+    assert!(t2.elapsed() < std::time::Duration::from_millis(25));
+    assert!(!r2.abstained && r2.hits.len() == 1);
+    assert_eq!(embedder.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(reranker.calls.load(Ordering::Relaxed), 0);
+
+    // 3. Explicit `memory__recall` (`embed_timeout: None`) bypasses the soft-timeout cooldown and
+    //    runs both dense embedding and cross-encoder reranking.
+    let r3 = engine.search(&make_query(None)).await?;
+    assert!(!r3.abstained && r3.hits.len() == 1);
+    assert_eq!(embedder.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(reranker.calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}

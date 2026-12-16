@@ -68,7 +68,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 /// Extracts the first balanced outermost `{ ... }` JSON object slice from `raw`, tolerating
 /// optional markdown code fences and escaped quotes inside JSON strings.
 #[must_use]
-pub(crate) fn extract_outermost_json_object(raw: &str) -> Option<&str> {
+fn extract_outermost_json_object(raw: &str) -> Option<&str> {
     let trimmed = strip_markdown_fence(raw.trim());
     let start = trimmed.find('{')?;
     let mut depth = 0usize;
@@ -103,7 +103,7 @@ pub(crate) fn extract_outermost_json_object(raw: &str) -> Option<&str> {
 }
 
 /// Extracts the outermost `{ ... }` JSON object, normalizes duplicate keys via
-/// `serde_json::Value` (RFC 8259 last-write-wins), and deserializes into `T`.
+/// `serde_json::Value` (last-write-wins), and deserializes into `T`.
 pub(crate) fn parse_llm_json_object<T: DeserializeOwned>(raw: &str, context: &str) -> Result<T> {
     let slice = extract_outermost_json_object(raw).ok_or_else(|| {
         MemoryError::InvalidArgument(format!("{context} did not contain a valid JSON object"))

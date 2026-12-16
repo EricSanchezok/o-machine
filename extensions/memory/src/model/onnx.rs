@@ -11,7 +11,7 @@
 
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -79,7 +79,11 @@ struct LoadedEmbedder {
 impl LoadedEmbedder {
     fn enter_hot_query(&self) -> HotWaiterGuard<'_> {
         self.hot_waiters.fetch_add(1, Ordering::AcqRel);
-        HotWaiterGuard { inner: self }
+        HotWaiterGuard {
+            inner: self,
+            abandoned: Arc::new(AtomicBool::new(false)),
+            completed: false,
+        }
     }
 
     async fn wait_for_hot_idle(&self) {
@@ -101,10 +105,25 @@ impl LoadedEmbedder {
 
 struct HotWaiterGuard<'a> {
     inner: &'a LoadedEmbedder,
+    abandoned: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl HotWaiterGuard<'_> {
+    fn abandoned_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.abandoned)
+    }
+
+    fn mark_completed(&mut self) {
+        self.completed = true;
+    }
 }
 
 impl Drop for HotWaiterGuard<'_> {
     fn drop(&mut self) {
+        if !self.completed {
+            self.abandoned.store(true, Ordering::Release);
+        }
         if self.inner.hot_waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.inner.hot_idle.notify_waiters();
         }
@@ -311,16 +330,17 @@ impl Embedder for LocalOnnxEmbedder {
         let Some(loaded) = self.loaded() else {
             return Ok(None);
         };
-        let _hot_guard = loaded.enter_hot_query();
+        let mut hot_guard = loaded.enter_hot_query();
+        let abandoned = hot_guard.abandoned_flag();
         let bounded = truncate_utf8_bytes(text.trim(), MAX_QUERY_INPUT_BYTES);
         let prefixed = format!("query: {bounded}");
         let loaded_ref = Arc::clone(&loaded);
-        let vectors =
-            tokio::task::spawn_blocking(move || embed_batch_sync(&loaded_ref, &[prefixed]))
-                .await
-                .map_err(|err| {
-                    MemoryError::Embedder(format!("embed_query task failed: {err}"))
-                })??;
+        let vectors = tokio::task::spawn_blocking(move || {
+            embed_batch_sync(&loaded_ref, &[prefixed], Some(abandoned.as_ref()))
+        })
+        .await
+        .map_err(|err| MemoryError::Embedder(format!("embed_query task failed: {err}")))??;
+        hot_guard.mark_completed();
         Ok(vectors.into_iter().next())
     }
 
@@ -347,12 +367,11 @@ impl Embedder for LocalOnnxEmbedder {
                 })
                 .collect();
             let loaded_chunk = Arc::clone(&loaded);
-            let batch_vecs =
-                tokio::task::spawn_blocking(move || embed_batch_sync(&loaded_chunk, &prefixed))
-                    .await
-                    .map_err(|err| {
-                        MemoryError::Embedder(format!("embed_passages task failed: {err}"))
-                    })??;
+            let batch_vecs = tokio::task::spawn_blocking(move || {
+                embed_batch_sync(&loaded_chunk, &prefixed, None)
+            })
+            .await
+            .map_err(|err| MemoryError::Embedder(format!("embed_passages task failed: {err}")))??;
             results.extend(batch_vecs.into_iter().map(Some));
         }
         Ok(results)
@@ -767,7 +786,14 @@ fn encode_tensors_from_encodings(
     })
 }
 
-fn embed_batch_sync(loaded: &LoadedEmbedder, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+fn embed_batch_sync(
+    loaded: &LoadedEmbedder,
+    texts: &[String],
+    abandoned: Option<&AtomicBool>,
+) -> Result<Vec<Vec<f32>>> {
+    if abandoned.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(Vec::new());
+    }
     let inputs: Vec<EncodeInput<'_>> = texts
         .iter()
         .map(|t| EncodeInput::from(t.as_str()))
@@ -804,6 +830,9 @@ fn embed_batch_sync(loaded: &LoadedEmbedder, texts: &[String]) -> Result<Vec<Vec
         .session
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if abandoned.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(Vec::new());
+    }
     let outputs = session
         .run(ort_inputs)
         .map_err(|err| MemoryError::Embedder(format!("run ONNX embedder session: {err}")))?;

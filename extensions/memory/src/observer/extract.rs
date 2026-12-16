@@ -132,7 +132,7 @@ pub fn build_extraction_request(
             "You are extracting long-term memories from the user's Foreground assistant timeline."
         }
         TapeRenderMode::Bot { .. } => {
-            "You are extracting long-term memories from a specialist Bot's milestone timeline. Focus strictly on durable task outcomes, architectural/domain findings, user preferences, and resolved root causes; skip routine status polls, expired short-lived directives, step-by-step coordinate/inventory telemetry, and transient tool retries."
+            "You are extracting long-term memories from a specialist Bot's milestone timeline. Focus strictly on durable task outcomes, architectural/domain findings, user preferences, and resolved root causes; skip routine status polls, expired short-lived operational directives, step-by-step state telemetry, and transient tool retries."
         }
     };
 
@@ -143,7 +143,7 @@ pub fn build_extraction_request(
          2. Every `content` MUST be self-contained narrative prose: resolve pronouns to canonical names and resolve relative dates (e.g. yesterday, next Friday) using the `[YYYY-MM-DD Day HH:MM]` UTC timestamps.\n\
          3. Skip greetings, acknowledgements, routine status polls, expired short-lived directives, or transient one-off tool chatter; return `\"memories\": []` if nothing durable happened.\n\
          4. Reuse exact canonical names from `[KNOWN ENTITIES]` when referring to existing people, projects, services, servers, or repositories; do NOT emit generic tool names, function calls, or common items as entities.\n\
-         5. Reuse an existing bank from `[EXISTING WRITABLE BANKS]` whenever the topic fits (NEVER invent synonym or sub-topic banks when an existing bank covers the project/domain). Only create a new lowercase `[a-z0-9_.-]` `/`-separated bank strictly matching `[ALLOWED WRITE BANK PATTERNS]` for a genuinely distinct project or topic.\n\
+         5. Reuse an existing bank from `[EXISTING WRITABLE BANKS - REUSE BEFORE CREATING NEW]` (when provided) whenever the topic fits (NEVER invent synonym or sub-topic banks when an existing bank covers the project/domain). Only create a new lowercase `[a-z0-9_.-]` `/`-separated bank strictly matching `[ALLOWED WRITE BANK PATTERNS]` for a genuinely distinct project or topic.\n\
          6. Optionally set `valid_from_iso` (`YYYY-MM-DD`) when a fact anchors to a specific date, and `causal_links` (array of 0-based indices into `memories`) when one item caused or explains another.\n\
          7. Reply with ONLY a single JSON object (no surrounding prose):\n\
          {{\"episode_summary\":\"...\",\"episode_tags\":[\"...\"],\"memories\":[{{\"content\":\"...\",\"kind\":\"world|experience\",\"bank\":\"...\",\"tags\":[\"...\"],\"entities\":[\"...\"],\"confidence\":0.9,\"valid_from_iso\":\"YYYY-MM-DD\",\"causal_links\":[0]}}]}}"

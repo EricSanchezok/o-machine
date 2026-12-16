@@ -629,7 +629,7 @@ async fn verify_bot_idle_burst_coalescing() -> TestResult {
     let h1 = MemoryE2eHarness::start_with_warm_observer(
         dir1.path(),
         auto_runtime_config(),
-        Some(Duration::from_millis(250)),
+        Some(Duration::from_millis(500)),
     )
     .await?;
     let mut sig_sub1 = h1
@@ -756,5 +756,152 @@ async fn verify_bot_closed_urgent_flush() -> TestResult {
         "BotStatus::Closed must flush urgently without waiting for the 30s idle debounce"
     );
     h2.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_warm_bot_prefers_async_refined_status_note_from_bot_record()
+-> TestResult {
+    use kernel::store::BotStatus;
+    use proto::signal::Signal;
+
+    let dir = tempdir()?;
+    let h = MemoryE2eHarness::start_with_warm_observer(
+        dir.path(),
+        auto_runtime_config(),
+        Some(Duration::from_millis(450)),
+    )
+    .await?;
+    let mut sig_sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::custom(["memory.*"]));
+    let fg_sender = BotSender::Agent(kernel::capability::Caller::Foreground);
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &fg_sender,
+            proto::control::BotSpawnRequest::new("note_bot", "Refines status_note asynchronously"),
+        )
+        .await?;
+    let bot_stream = format!("bot:{}", bot.id);
+
+    h.oracle.push_turn(Vec::new());
+    h.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Captured refined status_note.",
+        "episode_tags": ["notes"],
+        "memories": [
+            {"content": "Note bot delivered refined summary.", "kind": "experience", "bank": format!("bot/{}", bot.id)}
+        ]
+    })
+    .to_string()));
+    h.kernel
+        .bots()
+        .talk(
+            &fg_sender,
+            &bot.id,
+            vec![Part::text("Run audit and refine status note.")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = h.wait_bot_idle(&bot.id, 1).await?;
+
+    // Simulate async `utility_model` refinement arriving during the idle debounce window via
+    // `BotStore::update_status_note` + `Signal::BotUpdated` (without a duplicate `BotStatusChanged`).
+    let idle_rec = h
+        .kernel
+        .bots()
+        .get(&bot.id)
+        .await?
+        .ok_or("missing note_bot")?;
+    let initial_note = idle_rec
+        .status_note
+        .as_deref()
+        .ok_or("missing initial status_note")?;
+    let refined_note = "Refined async utility summary: all 12 checks passed.";
+    assert!(
+        h.bundle
+            .bots
+            .update_status_note(&bot.id, BotStatus::Idle, initial_note, refined_note)
+            .await?
+    );
+    let updated_rec = h
+        .kernel
+        .bots()
+        .get(&bot.id)
+        .await?
+        .ok_or("missing updated note_bot")?;
+    h.kernel.signals().publish_fact_with(|| Signal::BotUpdated {
+        bot: Box::new(kernel::store::BotSummary::from(&updated_rec)),
+    });
+
+    let sig = next_ingested_signal(&mut sig_sub, &bot_stream).await?;
+    assert_eq!(sig.payload["created"].as_u64(), Some(1));
+    let prompts = h.oracle.seen_extraction_prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains(refined_note),
+        "WarmObserver must prefer live persisted refined status_note over cached pre-refinement fallback, got: {}",
+        prompts[0]
+    );
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_sleep_only_bot_failure_in_flush_for_dream_does_not_spin() -> TestResult
+{
+    let dir = tempdir()?;
+    let cfg = om_ext_memory::MemoryRuntimeConfig {
+        mode: om_ext_memory::MemoryMode::SleepOnly,
+        reranker: om_ext_memory::RerankerMode::Disabled,
+        ..om_ext_memory::MemoryRuntimeConfig::default()
+    };
+    let h = MemoryE2eHarness::start_with_warm_observer(
+        dir.path(),
+        cfg,
+        Some(Duration::from_millis(20)),
+    )
+    .await?;
+    let fg_sender = BotSender::Agent(kernel::capability::Caller::Foreground);
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &fg_sender,
+            proto::control::BotSpawnRequest::new("sleep_fail_bot", "SleepOnly error verifier"),
+        )
+        .await?;
+
+    h.oracle.push_turn(Vec::new());
+    h.kernel
+        .bots()
+        .talk(
+            &fg_sender,
+            &bot.id,
+            vec![Part::text("Produce a durable fact under sleep_only.")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    let _ = h.wait_bot_idle(&bot.id, 1).await?;
+
+    // Trigger `flush_for_dream` with a failing extraction -> must fail cleanly without leaving
+    // `bot_schedules` armed for a 100% CPU busy-spin on `ObserverWorker`.
+    h.oracle
+        .push_extraction_response(Err("simulated 503 upstream outage".to_owned()));
+    let observer = h.manager.observer().ok_or("missing observer")?;
+    let flush_res = observer.flush_for_dream(false).await;
+    assert!(flush_res.is_err(), "expected transient flush error");
+
+    // Wait well beyond the 20ms override: in SleepOnly mode, ObserverWorker must stay completely
+    // idle (no spurious retry loop) and shut down promptly.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(h.oracle.seen_extraction_prompts().len(), 1);
+    tokio::time::timeout(Duration::from_secs(3), h.shutdown())
+        .await
+        .map_err(|_| "shutdown timed out — observer worker may be spinning")?;
     Ok(())
 }

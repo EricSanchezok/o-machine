@@ -12,7 +12,7 @@ pub mod consolidate;
 pub mod mental_model;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant as StdInstant};
 
 use sdk::{CancelToken, OMachineClient};
@@ -88,6 +88,7 @@ pub struct DreamerInit {
 pub struct Dreamer {
     tx: mpsc::UnboundedSender<DreamCommand>,
     last_activity_ms: Arc<AtomicI64>,
+    has_pending_bot_tape: Arc<AtomicBool>,
     cancel: CancelToken,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -113,6 +114,7 @@ impl Dreamer {
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = CancelToken::new();
         let last_activity_ms = Arc::new(AtomicI64::new(current_unix_ms()));
+        let has_pending_bot_tape = Arc::new(AtomicBool::new(false));
         let worker = DreamerWorker {
             omachine: init.omachine,
             backend: init.backend,
@@ -124,21 +126,36 @@ impl Dreamer {
             config: init.initial_config,
             tick_interval: init.tick_override.unwrap_or(DEFAULT_IDLE_POLL_INTERVAL),
             last_activity_ms: Arc::clone(&last_activity_ms),
+            has_pending_bot_tape: Arc::clone(&has_pending_bot_tape),
             cancel: cancel.clone(),
         };
         let handle = tokio::spawn(worker.run(rx));
         Self {
             tx,
             last_activity_ms,
+            has_pending_bot_tape,
             cancel,
             join_handle: Mutex::new(Some(handle)),
         }
     }
 
-    /// Records live conversation or explicit-write activity so idle triggers wait for quiet periods.
+    /// Records live Foreground conversation or explicit-write activity so idle triggers wait for quiet periods.
     pub fn record_activity(&self) {
         self.last_activity_ms
             .store(current_unix_ms(), Ordering::Relaxed);
+    }
+
+    /// Marks Bot tape activity pending consolidation under `sleep_only` without resetting
+    /// `last_activity_ms` so background Bot bursts never starve Foreground idle dreaming.
+    pub fn record_bot_activity(&self) {
+        self.has_pending_bot_tape.store(true, Ordering::Release);
+    }
+
+    /// Returns whether un-consolidated Bot tape activity has been observed since the last dream flush.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_bot_tape(&self) -> bool {
+        self.has_pending_bot_tape.load(Ordering::Acquire)
     }
 
     /// Returns the last recorded Foreground/write activity timestamp in Unix epoch milliseconds.
@@ -185,6 +202,7 @@ struct DreamerWorker {
     config: MemoryRuntimeConfig,
     tick_interval: Duration,
     last_activity_ms: Arc<AtomicI64>,
+    has_pending_bot_tape: Arc<AtomicBool>,
     cancel: CancelToken,
 }
 
@@ -296,7 +314,9 @@ impl DreamerWorker {
             return Ok(true);
         }
         if self.config.mode == MemoryMode::SleepOnly {
-            return Ok(daily_due || last_activity_ms > last_dream_ms);
+            return Ok(daily_due
+                || last_activity_ms > last_dream_ms
+                || self.has_pending_bot_tape.load(Ordering::Acquire));
         }
         Ok(false)
     }
@@ -310,8 +330,22 @@ impl DreamerWorker {
         let target = &self.config.inference_target;
 
         // Stage 0: Flush deferred Warm Path tape spans under `auto` / `sleep_only` (or explicit `--ingest`).
+        let had_pending_bot_tape = self.has_pending_bot_tape.swap(false, Ordering::AcqRel);
         let ingested_warm = if let Some(ref observer) = self.observer {
-            race_cancel(&self.cancel, observer.flush_for_dream(req.ingest)).await?
+            match race_cancel(&self.cancel, observer.flush_for_dream(req.ingest)).await {
+                Ok(flushed) => {
+                    if !flushed && had_pending_bot_tape {
+                        self.has_pending_bot_tape.store(true, Ordering::Release);
+                    }
+                    flushed
+                }
+                Err(err) => {
+                    if had_pending_bot_tape {
+                        self.has_pending_bot_tape.store(true, Ordering::Release);
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             false
         };

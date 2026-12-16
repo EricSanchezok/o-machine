@@ -298,12 +298,13 @@ impl GraphCache {
             {
                 continue;
             }
+            let clamped = weight.min(MAX_GRAPH_ACTIVATION);
             frontier
                 .entry(mem_id.clone())
-                .and_modify(|(cur, _)| *cur = cur.max(*weight))
-                .or_insert((*weight, Some(mem_id.clone())));
+                .and_modify(|(cur, _)| *cur = cur.max(clamped))
+                .or_insert((clamped, Some(mem_id.clone())));
             let total = scores.entry(mem_id.clone()).or_insert(0.0);
-            *total = total.max(*weight).min(MAX_GRAPH_ACTIVATION);
+            *total = total.max(clamped).min(MAX_GRAPH_ACTIVATION);
         }
 
         for _hop in 0..max_hops {

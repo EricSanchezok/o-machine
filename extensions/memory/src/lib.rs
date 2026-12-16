@@ -50,10 +50,9 @@ pub use acl::{
 #[cfg(feature = "host")]
 pub use backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
-    EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit,
-    HUB_ENTITY_MAX_ACTIVE_SHARE_DENOM, HUB_ENTITY_MIN_ACTIVE_MEMORIES, MemoryBackend,
+    EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit, MemoryBackend,
     ObservationCluster, SqliteBackend, StreamCursor, UnembeddedMemory, WriteMemoryInput,
-    WriteMemoryOutcome, is_hub_entity,
+    WriteMemoryOutcome,
 };
 pub use bank::{
     bank_pattern_matches, bot_private_bank, is_bot_bank, is_self_bank, is_shared_bank,

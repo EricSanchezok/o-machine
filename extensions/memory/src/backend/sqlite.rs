@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use deadpool_sqlite::{Config as PoolConfig, Hook, HookError, Pool, Runtime};
 use proto::{BotId, SourceId};
 use rand::RngExt as _;
-use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
 use tokio_rusqlite::Connection as AsyncWriterConnection;
 
 use crate::backend::cache::VectorCache;
@@ -173,7 +173,11 @@ impl MemoryBackend for SqliteBackend {
         let db_path = self.db_path.clone();
         let schema_version = self.schema_version;
         let active_memories = tokio::task::spawn_blocking(move || -> Result<u64> {
-            let mut conn = Connection::open(&db_path).map_err(|err| {
+            let mut conn = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|err| {
                 MemoryError::Storage(format!(
                     "open sqlite health_check '{}': {err}",
                     db_path.display()
@@ -855,7 +859,6 @@ impl MemoryBackend for SqliteBackend {
     async fn find_relevant_entities(
         &self,
         transcript: &str,
-        transcript_vec: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<EntitySummary>> {
         if limit == 0 {
@@ -866,11 +869,8 @@ impl MemoryBackend for SqliteBackend {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .find_matched_entities(transcript);
-        let query_vec = transcript_vec.map(ToOwned::to_owned);
-        self.read_with(move |conn| {
-            find_relevant_entities_sync(conn, &matched_ids, query_vec.as_deref(), limit)
-        })
-        .await
+        self.read_with(move |conn| find_relevant_entities_sync(conn, &matched_ids, limit))
+            .await
     }
 
     async fn add_memory_edge(
@@ -2771,12 +2771,11 @@ fn decode_stream_cursor_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StreamC
 fn find_relevant_entities_sync(
     conn: &mut Connection,
     matched_ids: &BTreeSet<String>,
-    transcript_vec: Option<&[f32]>,
     limit: usize,
 ) -> Result<Vec<EntitySummary>> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, canonical_name, kind, name_embedding, mention_count
+            "SELECT id, canonical_name, kind, mention_count
              FROM entities
              ORDER BY mention_count DESC, last_seen_ms DESC",
         )
@@ -2787,8 +2786,7 @@ fn find_relevant_entities_sync(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, Option<Vec<u8>>>(3)?,
-                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(3)?,
             ))
         })
         .map_err(|err| MemoryError::Storage(format!("query find_relevant_entities: {err}")))?
@@ -2796,26 +2794,17 @@ fn find_relevant_entities_sync(
         .map_err(|err| MemoryError::Storage(format!("collect find_relevant_entities: {err}")))?;
     drop(stmt);
 
-    let mut ranked: Vec<(u8, f32, u64, String, String, String)> = Vec::with_capacity(rows.len());
-    for (id, canonical_name, kind, emb_blob, mention_count_raw) in rows {
+    let mut ranked: Vec<(bool, u64, String, String, String)> = Vec::with_capacity(rows.len());
+    for (id, canonical_name, kind, mention_count_raw) in rows {
         let mention_count = u64::try_from(mention_count_raw).unwrap_or(0);
         let alias_hit = matched_ids.contains(&id);
-        let vec_sim = transcript_vec
-            .zip(emb_blob.as_deref().and_then(decode_f32_le))
-            .map_or(0.0_f32, |(q, e)| dot_product(q, &e));
-        let tier = if alias_hit {
-            2
-        } else {
-            u8::from(vec_sim >= 0.80)
-        };
-        ranked.push((tier, vec_sim, mention_count, id, canonical_name, kind));
+        ranked.push((alias_hit, mention_count, id, canonical_name, kind));
     }
 
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| b.1.total_cmp(&a.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.4.cmp(&b.4))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.3.cmp(&b.3))
     });
     ranked.truncate(limit);
 
@@ -2823,7 +2812,7 @@ fn find_relevant_entities_sync(
         .prepare("SELECT raw_alias FROM entity_aliases WHERE entity_id = ?1 ORDER BY raw_alias ASC")
         .map_err(|err| MemoryError::Storage(format!("prepare relevant entity aliases: {err}")))?;
     let mut out = Vec::with_capacity(ranked.len());
-    for (_, _, mention_count, id, canonical_name, kind) in ranked {
+    for (_, mention_count, id, canonical_name, kind) in ranked {
         let aliases = alias_stmt
             .query_map(params![id], |r| r.get::<_, String>(0))
             .map_err(|err| MemoryError::Storage(format!("query relevant entity aliases: {err}")))?

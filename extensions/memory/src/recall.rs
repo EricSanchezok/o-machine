@@ -45,7 +45,9 @@ const COREFERENCE_MAX_ACTORS: usize = 64;
 const COREFERENCE_MAX_ENTRY_CHARS: usize = 512;
 const TURN_EMBED_CACHE_CAPACITY: usize = 32;
 const TURN_EMBED_CACHE_TTL: Duration = Duration::from_secs(5);
+const TURN_EMBED_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(2);
 const MIN_COREF_EMBED_REMAINING: Duration = Duration::from_millis(200);
+const MIN_RERANK_REMAINING: Duration = Duration::from_millis(250);
 
 const TRIVIAL_ACKS: &[&str] = &[
     "ok",
@@ -173,17 +175,34 @@ impl CoreferenceWindow {
 }
 
 #[derive(Debug, Clone)]
+enum CachedEmbedEntry {
+    Ready(Vec<f32>),
+    TimedOut,
+}
+
+#[derive(Debug, Clone)]
 struct CachedQueryEmbed {
     key: [u8; 32],
     inserted_at: Instant,
-    vector: Vec<f32>,
+    entry: CachedEmbedEntry,
+}
+
+impl CachedQueryEmbed {
+    fn is_fresh(&self, now: Instant) -> bool {
+        let ttl = match self.entry {
+            CachedEmbedEntry::Ready(_) => TURN_EMBED_CACHE_TTL,
+            CachedEmbedEntry::TimedOut => TURN_EMBED_TIMEOUT_COOLDOWN,
+        };
+        now.saturating_duration_since(self.inserted_at) <= ttl
+    }
 }
 
 /// Short-lived memoized query embedding cache shared across sibling `BeforeInfer` hooks
 /// (`recall_self`, `recall_shared`, `recall_bot`) within the same inference turn.
 ///
-/// Only successful `Some(Vec<f32>)` vectors are cached and keys include `model_id`, preventing
-/// stale `None` hits or cross-model vector leaks across `PendingDownload -> Ready` transitions.
+/// Caches successful `Some(Vec<f32>)` vectors for `5 s` and soft-timeout cooldown markers for
+/// `2 s` (scoped to `embed_timeout.is_some()` callers only, so sibling hooks degrade immediately
+/// without cascading duplicate ONNX calls while explicit `memory__recall` bypasses cooldown).
 #[derive(Debug, Default)]
 struct TurnEmbedCache {
     entries: RwLock<VecDeque<CachedQueryEmbed>>,
@@ -196,7 +215,7 @@ impl TurnEmbedCache {
     }
 
     #[must_use]
-    fn get(&self, actor_key: &str, model_id: &str, text: &str) -> Option<Vec<f32>> {
+    fn get(&self, actor_key: &str, model_id: &str, text: &str) -> Option<CachedEmbedEntry> {
         let key = embed_cache_key(actor_key, model_id, text);
         let now = Instant::now();
         let guard = self
@@ -206,32 +225,36 @@ impl TurnEmbedCache {
         guard
             .iter()
             .rev()
-            .find(|e| {
-                e.key == key && now.saturating_duration_since(e.inserted_at) <= TURN_EMBED_CACHE_TTL
-            })
-            .map(|e| e.vector.clone())
+            .find(|e| e.key == key && e.is_fresh(now))
+            .map(|e| e.entry.clone())
     }
 
-    fn insert(&self, actor_key: &str, model_id: &str, text: &str, vector: Vec<f32>) {
+    fn insert_vector(&self, actor_key: &str, model_id: &str, text: &str, vector: Vec<f32>) {
         if vector.is_empty() {
             return;
         }
+        self.insert_entry(actor_key, model_id, text, CachedEmbedEntry::Ready(vector));
+    }
+
+    fn insert_timeout(&self, actor_key: &str, model_id: &str, text: &str) {
+        self.insert_entry(actor_key, model_id, text, CachedEmbedEntry::TimedOut);
+    }
+
+    fn insert_entry(&self, actor_key: &str, model_id: &str, text: &str, entry: CachedEmbedEntry) {
         let key = embed_cache_key(actor_key, model_id, text);
         let now = Instant::now();
         let mut guard = self
             .entries
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|e| {
-            e.key != key && now.saturating_duration_since(e.inserted_at) <= TURN_EMBED_CACHE_TTL
-        });
+        guard.retain(|e| e.key != key && e.is_fresh(now));
         while guard.len() >= TURN_EMBED_CACHE_CAPACITY {
             guard.pop_front();
         }
         guard.push_back(CachedQueryEmbed {
             key,
             inserted_at: now,
-            vector,
+            entry,
         });
     }
 }
@@ -466,7 +489,7 @@ impl RecallEngine {
         };
 
         let actor_cache_key = req.actor_key.as_deref().unwrap_or("global");
-        let query_vec = self
+        let (query_vec, embed_timed_out) = self
             .resolve_query_vector(
                 actor_cache_key,
                 trimmed,
@@ -518,6 +541,9 @@ impl RecallEngine {
             ));
         }
 
+        let skip_reranker = req.embed_timeout.is_some_and(|budget| {
+            embed_timed_out || budget.saturating_sub(started.elapsed()) < MIN_RERANK_REMAINING
+        });
         self.rerank_and_gate(
             trimmed,
             &query_tokens,
@@ -526,6 +552,7 @@ impl RecallEngine {
             limit,
             candidates_evaluated,
             started,
+            skip_reranker,
         )
         .await
     }
@@ -646,12 +673,17 @@ impl RecallEngine {
         limit: usize,
         candidates_evaluated: usize,
         started: Instant,
+        skip_reranker: bool,
     ) -> Result<MemorySearchResponse> {
         let passages: Vec<&str> = hydrated_pool
             .iter()
             .map(|(rec, _)| rec.content.as_str())
             .collect();
-        let rerank_scores = self.reranker.score_pairs(trimmed, &passages).await?;
+        let rerank_scores = if skip_reranker {
+            None
+        } else {
+            self.reranker.score_pairs(trimmed, &passages).await?
+        };
         let use_reranker = rerank_scores
             .as_ref()
             .is_some_and(|scores| scores.len() == hydrated_pool.len());
@@ -748,35 +780,35 @@ impl RecallEngine {
         current_query: &str,
         coref_context: Option<&str>,
         embed_timeout: Option<Duration>,
-    ) -> Result<Option<Vec<f32>>> {
+    ) -> Result<(Option<Vec<f32>>, bool)> {
         let started = Instant::now();
-        let Some(curr_vec) = self
+        let (curr_opt, curr_timed_out) = self
             .embed_query_cached(actor_key, current_query, embed_timeout)
-            .await?
-        else {
-            return Ok(None);
+            .await?;
+        let Some(curr_vec) = curr_opt else {
+            return Ok((None, curr_timed_out));
         };
         let Some(window_text) = coref_context else {
-            return Ok(Some(curr_vec));
+            return Ok((Some(curr_vec), false));
         };
         let win_budget = match embed_timeout {
             Some(total) => {
                 let remaining = total.saturating_sub(started.elapsed());
                 if remaining < MIN_COREF_EMBED_REMAINING {
-                    return Ok(Some(curr_vec));
+                    return Ok((Some(curr_vec), false));
                 }
                 Some(remaining)
             }
             None => None,
         };
-        let Some(win_vec) = self
+        let (win_opt, win_timed_out) = self
             .embed_query_cached(actor_key, window_text, win_budget)
-            .await?
-        else {
-            return Ok(Some(curr_vec));
+            .await?;
+        let Some(win_vec) = win_opt else {
+            return Ok((Some(curr_vec), win_timed_out));
         };
         if curr_vec.len() != win_vec.len() {
-            return Ok(Some(curr_vec));
+            return Ok((Some(curr_vec), false));
         }
         // Weighted sliding-window blend: 0.75 * curr + 0.25 * window, re-normalized.
         let mut blended: Vec<f32> = curr_vec
@@ -785,9 +817,9 @@ impl RecallEngine {
             .map(|(c, w)| 0.75 * c + 0.25 * w)
             .collect();
         if l2_normalize(&mut blended) {
-            Ok(Some(blended))
+            Ok((Some(blended), false))
         } else {
-            Ok(Some(curr_vec))
+            Ok((Some(curr_vec), false))
         }
     }
 
@@ -796,21 +828,26 @@ impl RecallEngine {
         actor_key: &str,
         text: &str,
         embed_timeout: Option<Duration>,
-    ) -> Result<Option<Vec<f32>>> {
+    ) -> Result<(Option<Vec<f32>>, bool)> {
         let model_id = self.embedder.model_id();
-        if let Some(hit) = self.embed_cache.get(actor_key, model_id, text) {
-            return Ok(Some(hit));
+        match self.embed_cache.get(actor_key, model_id, text) {
+            Some(CachedEmbedEntry::Ready(hit)) => return Ok((Some(hit), false)),
+            Some(CachedEmbedEntry::TimedOut) if embed_timeout.is_some() => {
+                return Ok((None, true));
+            }
+            Some(CachedEmbedEntry::TimedOut) | None => {}
         }
         let computed = match embed_timeout {
             Some(budget) => {
                 let Ok(res) = tokio::time::timeout(budget, self.embedder.embed_query(text)).await
                 else {
+                    self.embed_cache.insert_timeout(actor_key, model_id, text);
                     warn!(
                         timeout_ms = budget.as_millis(),
                         actor = actor_key,
                         "query embedding exceeded soft budget; falling back to BM25 + graph recall"
                     );
-                    return Ok(None);
+                    return Ok((None, true));
                 };
                 res?
             }
@@ -818,9 +855,9 @@ impl RecallEngine {
         };
         if let Some(ref vec) = computed {
             self.embed_cache
-                .insert(actor_key, model_id, text, vec.clone());
+                .insert_vector(actor_key, model_id, text, vec.clone());
         }
-        Ok(computed)
+        Ok((computed, false))
     }
 }
 

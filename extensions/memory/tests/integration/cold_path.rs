@@ -426,7 +426,16 @@ async fn extension_plane_e2e_bot_signals_do_not_starve_dreamer_foreground_idle_t
         )
         .await?;
     let _ = h.wait_bot_idle(&bot.id, 1).await?;
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Wait deterministically for the Bot signal to reach MemoryManager::on_signal, then verify
+    // it marked `has_pending_bot_tape` for SleepOnly WITHOUT resetting Foreground's idle timer.
+    let bot_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !dreamer.has_pending_bot_tape() && tokio::time::Instant::now() < bot_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dreamer.has_pending_bot_tape(),
+        "Bot signals must mark pending Bot tape for SleepOnly consolidation"
+    );
     assert_eq!(
         dreamer.last_activity_ms(),
         activity_before_bot,
@@ -448,7 +457,12 @@ async fn extension_plane_e2e_bot_signals_do_not_starve_dreamer_foreground_idle_t
         })
         .await?;
     let _ = h.wait_foreground_turns(1).await?;
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let fg_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while dreamer.last_activity_ms() <= activity_before_bot
+        && tokio::time::Instant::now() < fg_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         dreamer.last_activity_ms() > activity_before_bot,
         "Foreground activity must advance Dreamer's idle activity timer"

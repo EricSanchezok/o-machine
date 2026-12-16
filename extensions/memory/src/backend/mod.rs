@@ -28,18 +28,21 @@ use crate::embed::EmbeddingCalibration;
 pub use sqlite::SqliteBackend;
 
 /// Minimum active memory count before ubiquitous super-hub entity pruning activates.
-pub const HUB_ENTITY_MIN_ACTIVE_MEMORIES: usize = 20;
+pub(crate) const HUB_ENTITY_MIN_ACTIVE_MEMORIES: usize = 20;
 /// An entity linked to strictly more than `1 / 4` (`25%`) of active memories is a hub stop-entity.
-pub const HUB_ENTITY_MAX_ACTIVE_SHARE_DENOM: usize = 4;
+pub(crate) const HUB_ENTITY_MAX_ACTIVE_SHARE_DENOMINATOR: usize = 4;
 
 /// Returns `true` when an entity appears on too large a fraction of active memories (`> 25%`,
 /// once at least `20` active memories exist) to be informative for co-occurrence edge weaving,
 /// direct entity graph seeding, or conflict candidate retrieval.
 #[inline]
 #[must_use]
-pub const fn is_hub_entity(entity_active_count: usize, total_active_memories: usize) -> bool {
+pub(crate) const fn is_hub_entity(
+    entity_active_count: usize,
+    total_active_memories: usize,
+) -> bool {
     total_active_memories >= HUB_ENTITY_MIN_ACTIVE_MEMORIES
-        && entity_active_count.saturating_mul(HUB_ENTITY_MAX_ACTIVE_SHARE_DENOM)
+        && entity_active_count.saturating_mul(HUB_ENTITY_MAX_ACTIVE_SHARE_DENOMINATOR)
             > total_active_memories
 }
 
@@ -381,12 +384,11 @@ pub trait MemoryBackend: Send + Sync {
     /// Lists all tracked stream ingestion cursors ordered by `stream_key`.
     async fn list_stream_cursors(&self) -> Result<Vec<StreamCursor>>;
 
-    /// Pre-blocks up to `limit` transcript-relevant existing canonical entities via alias matching,
-    /// optional dense `name_embedding` similarity, and high-mention fallback for prompt grounding.
+    /// Pre-blocks up to `limit` transcript-relevant existing canonical entities via alias matching
+    /// and high-mention fallback for extraction prompt grounding.
     async fn find_relevant_entities(
         &self,
         transcript: &str,
-        transcript_vec: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<EntitySummary>>;
 
@@ -443,8 +445,13 @@ pub trait MemoryBackend: Send + Sync {
         limit: usize,
     ) -> Result<Vec<MemoryRecord>>;
 
-    /// Finds up to `limit` strictly older active same-bank memories that may conflict with `target`
-    /// via shared entities, high dense vector similarity, or lexical overlap.
+    /// Finds up to `limit` strictly older active same-bank memories that may conflict with `target`.
+    ///
+    /// When `target` has a dense embedding, candidates are primarily gated by calibrated vector
+    /// similarity (`>= 0.84`, plus FTS lexical fallback for older unembedded rows), with non-hub
+    /// shared entities acting solely as a tie-break boost. When dense embeddings are unavailable,
+    /// falls back to calibrated FTS lexical coverage and non-hub entity overlap with lexical or
+    /// state-change cues.
     ///
     /// Hard-excludes `origin = explicit` candidates whenever `target.origin == Extracted`.
     async fn find_conflict_candidates(
