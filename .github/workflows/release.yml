@@ -521,9 +521,9 @@ jobs:
             test -s "release-files/${homie_asset}" || { echo "Missing Homie asset: ${homie_asset}" >&2; exit 1; }
           done
           DEB_CONTENTS="$(dpkg-deb -c "release-files/o-machine-homie-${RELEASE_TAG}-linux-x86_64.deb")"
-          echo "${DEB_CONTENTS}" | grep -q '/usr/bin/homie'
-          echo "${DEB_CONTENTS}" | grep -q '/usr/bin/oms-ext-workspace'
-          echo "${DEB_CONTENTS}" | grep -q '/usr/share/icons/hicolor/128x128/apps/'
+          echo "${DEB_CONTENTS}" | grep -qE '(^|[[:space:]./])usr/bin/homie$' || { echo "Missing usr/bin/homie in .deb" >&2; echo "${DEB_CONTENTS}" >&2; exit 1; }
+          echo "${DEB_CONTENTS}" | grep -qE '(^|[[:space:]./])usr/bin/oms-ext-workspace$' || { echo "Missing usr/bin/oms-ext-workspace in .deb" >&2; echo "${DEB_CONTENTS}" >&2; exit 1; }
+          echo "${DEB_CONTENTS}" | grep -qE '(^|[[:space:]./])usr/share/icons/hicolor/128x128/apps/homie\.png$' || { echo "Missing 128x128 icon in .deb" >&2; echo "${DEB_CONTENTS}" >&2; exit 1; }
           echo "Verified 7 Homie desktop installers + Linux .deb contents (homie, oms-ext-workspace, icons)."
 
       - name: Attest SLSA Build Provenance for release assets
@@ -644,9 +644,9 @@ jobs:
             test -s "release-files/${homie_asset}" || { echo "Missing Homie asset: ${homie_asset}" >&2; exit 1; }
           done
           DEB_CONTENTS="$(dpkg-deb -c "release-files/o-machine-homie-${RELEASE_TAG}-linux-x86_64.deb")"
-          echo "${DEB_CONTENTS}" | grep -q '/usr/bin/homie'
-          echo "${DEB_CONTENTS}" | grep -q '/usr/bin/oms-ext-workspace'
-          echo "${DEB_CONTENTS}" | grep -q '/usr/share/icons/hicolor/128x128/apps/'
+          echo "${DEB_CONTENTS}" | grep -qE '(^|[[:space:]./])usr/bin/homie$' || { echo "Missing usr/bin/homie in .deb" >&2; echo "${DEB_CONTENTS}" >&2; exit 1; }
+          echo "${DEB_CONTENTS}" | grep -qE '(^|[[:space:]./])usr/bin/oms-ext-workspace$' || { echo "Missing usr/bin/oms-ext-workspace in .deb" >&2; echo "${DEB_CONTENTS}" >&2; exit 1; }
+          echo "${DEB_CONTENTS}" | grep -qE '(^|[[:space:]./])usr/share/icons/hicolor/128x128/apps/homie\.png$' || { echo "Missing 128x128 icon in .deb" >&2; echo "${DEB_CONTENTS}" >&2; exit 1; }
           echo "Verified 7 Homie desktop installers + Linux .deb contents (homie, oms-ext-workspace, icons)."
 
       - name: Upload dry-run assembled artifacts
