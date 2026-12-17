@@ -619,15 +619,23 @@ impl ExtensionActor {
         if self.active.is_some() {
             match reload {
                 ConfigReloadMode::Hot => {
-                    if let Some(gw) = self.deps.gateway.upgrade() {
-                        let _ = gw.notify_extension_config_changed(
-                            &self.installed.id.source_id(),
-                            revision,
-                        );
-                    }
-                    ConfigReconcileResult {
-                        generation: self.generation,
-                        applied: ConfigApplyAction::HotNotified,
+                    let notified = self.deps.gateway.upgrade().is_some_and(|gw| {
+                        gw.notify_extension_config_changed(&self.installed.id.source_id(), revision)
+                    });
+                    if notified {
+                        ConfigReconcileResult {
+                            generation: self.generation,
+                            applied: ConfigApplyAction::HotNotified,
+                        }
+                    } else {
+                        *retry_at = None;
+                        self.consecutive_failures = 0;
+                        self.stop_active_process().await;
+                        *retry_at = self.try_spawn();
+                        ConfigReconcileResult {
+                            generation: self.generation,
+                            applied: ConfigApplyAction::Restarted,
+                        }
                     }
                 }
                 ConfigReloadMode::Restart => {

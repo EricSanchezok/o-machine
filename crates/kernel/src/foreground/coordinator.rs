@@ -564,8 +564,8 @@ enum ArrivalAction {
     CoalesceSingle(Arc<ActiveTrajectory>, BTreeSet<String>),
     MergeMultiple {
         merged_turn_id: u64,
-        superseded: Vec<Arc<ActiveTrajectory>>,
         merged_envelopes: Vec<TrackedEnvelope>,
+        waiters_removed: bool,
     },
 }
 
@@ -902,11 +902,11 @@ impl TrajectoryCoordinator {
             }
             ArrivalAction::MergeMultiple {
                 merged_turn_id,
-                superseded,
                 merged_envelopes,
+                waiters_removed,
             } => {
-                for old in superseded {
-                    old.turn_abort.cancel();
+                if waiters_removed {
+                    self.core.state_changed.notify_waiters();
                 }
                 self.spawn_trajectory(merged_turn_id, merged_envelopes, false, tasks);
             }
@@ -963,12 +963,13 @@ impl TrajectoryCoordinator {
             }
             _ => {
                 let merged_turn_id = self.core.next_turn_id();
-                let mut superseded = Vec::with_capacity(live_iter.len());
                 let mut merged_envelopes = Vec::new();
+                let mut waiters_removed = false;
                 for (handle, _) in live_iter {
                     state.active.remove(&handle.turn_id);
+                    waiters_removed |= state.remove_waiter(handle.turn_id);
                     merged_envelopes.extend(handle.mark_coalesced_into(merged_turn_id));
-                    superseded.push(handle);
+                    handle.turn_abort.cancel();
                 }
                 merged_envelopes.push(tracked.clone());
                 merged_envelopes.sort_by_key(|item| item.arrival_seq);
@@ -977,8 +978,8 @@ impl TrajectoryCoordinator {
                     .set_foreground_busy(!state.active.is_empty());
                 ArrivalAction::MergeMultiple {
                     merged_turn_id,
-                    superseded,
                     merged_envelopes,
+                    waiters_removed,
                 }
             }
         }

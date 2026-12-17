@@ -132,6 +132,7 @@ impl ExtensionInferenceLimiter {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let win = guard.entry(ext_id.clone()).or_default();
                 if !win.daily_seeded {
+                    win.daily_records.clear();
                     for rec in records {
                         if rec.caller != caller {
                             continue;
@@ -142,6 +143,9 @@ impl ExtensionInferenceLimiter {
                             win.daily_records.push_back((rec.created_at, toks, cost));
                         }
                     }
+                    win.daily_records
+                        .make_contiguous()
+                        .sort_by_key(|(ts, _, _)| *ts);
                     win.daily_seeded = true;
                 }
             }
@@ -187,7 +191,9 @@ impl ExtensionInferenceLimiter {
         if total_tokens > 0 {
             win.recent_tokens.push_back((now_ms, total_tokens));
         }
-        win.daily_records.push_back((now_ms, total_tokens, cost));
+        if win.daily_seeded {
+            win.daily_records.push_back((now_ms, total_tokens, cost));
+        }
     }
 
     /// Clears all in-memory inference limiter state for an uninstalled extension.

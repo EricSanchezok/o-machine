@@ -240,8 +240,7 @@ impl ExtensionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id, handle);
             if let Some(old) = prev {
-                let _ = old.cmd_tx.send(SupervisorCommand::Shutdown);
-                let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, old.task).await;
+                shutdown_extension_handle(old).await;
             }
         }
 
@@ -268,10 +267,23 @@ impl ExtensionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *map).into_values().collect()
         };
-        for handle in drained {
+        for handle in &drained {
             let _ = handle.cmd_tx.send(SupervisorCommand::Shutdown);
-            let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, handle.task).await;
         }
+        let mut joins = tokio::task::JoinSet::new();
+        for handle in drained {
+            joins.spawn(async move {
+                let mut task = handle.task;
+                if tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                    let _ = task.await;
+                }
+            });
+        }
+        while joins.join_next().await.is_some() {}
     }
 
     /// Emergency synchronous teardown for `Drop` paths: aborts the watcher and all supervisors.
@@ -1218,8 +1230,7 @@ impl ExtensionHost {
             .remove(&ext_id);
         let had_live = handle.is_some();
         if let Some(handle) = handle {
-            let _ = handle.cmd_tx.send(SupervisorCommand::Shutdown);
-            let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, handle.task).await;
+            shutdown_extension_handle(handle).await;
         }
 
         let disk = self.disk.clone();
@@ -2292,5 +2303,16 @@ fn map_server_error(action: &str, err: ServerError) -> KernelError {
             action: action.to_owned(),
             message: other.to_string(),
         },
+    }
+}
+
+async fn shutdown_extension_handle(mut handle: ExtensionHandle) {
+    let _ = handle.cmd_tx.send(SupervisorCommand::Shutdown);
+    if tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut handle.task)
+        .await
+        .is_err()
+    {
+        handle.task.abort();
+        let _ = handle.task.await;
     }
 }

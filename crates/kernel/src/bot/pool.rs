@@ -160,6 +160,13 @@ enum BotSlot {
     Activating {
         done: watch::Sender<bool>,
         closing: Arc<AtomicBool>,
+        stop_requested: Arc<AtomicBool>,
+    },
+    /// Manual `timeline.compact` is executing on an idle Bot; `close()` and `shutdown()` cancel it.
+    Compacting {
+        done: watch::Sender<bool>,
+        closing: Arc<AtomicBool>,
+        cancel: CancelToken,
     },
     /// Live worker owning `inbox` and cancellation handles.
     Active(ActiveBotHandle),
@@ -386,6 +393,7 @@ pub struct BotPool {
     external_call_cancels: Arc<Mutex<HashMap<BotId, ExternalCallSlot>>>,
     media_watermarks: Mutex<HashMap<BotId, u64>>,
     pending_idempotency: Mutex<HashMap<(BotId, String), IdempotencyState>>,
+    roster_refresh_lock: tokio::sync::Mutex<()>,
     roster_cache: RwLock<Arc<[BotSummary]>>,
     tasks: Mutex<JoinSet<()>>,
     note_jobs: BotJobRegistry,
@@ -429,6 +437,7 @@ impl BotPool {
             external_call_cancels: Arc::new(Mutex::new(HashMap::new())),
             media_watermarks: Mutex::new(HashMap::new()),
             pending_idempotency: Mutex::new(HashMap::new()),
+            roster_refresh_lock: tokio::sync::Mutex::new(()),
             roster_cache: RwLock::new(Arc::from([])),
             tasks: Mutex::new(JoinSet::new()),
             note_jobs: BotJobRegistry::default(),
@@ -594,6 +603,7 @@ impl BotPool {
         if self.shutdown.is_cancelled() {
             return Err(KernelError::ShuttingDown);
         }
+        let compact_cancel = cancel.child();
         let _activation_guard = {
             let mut active = self
                 .active
@@ -610,9 +620,10 @@ impl BotPool {
             let (done_tx, _done_rx) = watch::channel(false);
             active.insert(
                 bot_id.clone(),
-                BotSlot::Activating {
+                BotSlot::Compacting {
                     done: done_tx,
                     closing: Arc::new(AtomicBool::new(false)),
+                    cancel: compact_cancel.clone(),
                 },
             );
             ActivatingBotGuard::new(Arc::clone(self), bot_id.clone())
@@ -672,7 +683,7 @@ impl BotPool {
             telemetry: self.telemetry.as_ref(),
             clock: self.clock.as_ref(),
         };
-        let outcome = compact_bot_now(deps, &mut record, cancel).await?;
+        let outcome = compact_bot_now(deps, &mut record, &compact_cancel).await?;
         let (compacted, after_tokens) = match outcome {
             Some(remaining) => (
                 true,
@@ -898,8 +909,8 @@ impl BotPool {
             hop: next_hop,
         };
 
-        self.activate_or_enqueue(bot_id, envelope).await?;
-        idem_guard.mark_accepted();
+        self.activate_or_enqueue(bot_id, envelope, &mut idem_guard)
+            .await?;
         Ok(true)
     }
 
@@ -1004,13 +1015,20 @@ impl BotPool {
     async fn activate_or_enqueue(
         self: &Arc<Self>,
         bot_id: &BotId,
-        envelope: Envelope,
+        mut envelope: Envelope,
+        idem_guard: &mut PendingIdempotencyGuard<'_>,
     ) -> Result<()> {
+        enum EnqueueStep {
+            Delivered(Option<watch::Sender<Option<bool>>>),
+            Wait(watch::Receiver<bool>, Envelope),
+            Activate(Envelope),
+        }
+
         loop {
             if self.shutdown.is_cancelled() {
                 return Err(KernelError::ShuttingDown);
             }
-            let maybe_wait = {
+            let step = {
                 let mut active = self
                     .active
                     .lock()
@@ -1020,10 +1038,25 @@ impl BotPool {
                         if handle.closing.load(Ordering::Acquire) {
                             return Err(KernelError::BotClosed(bot_id.clone()));
                         }
-                        handle.inbox.deliver(envelope)?;
-                        return Ok(());
+                        // Transition `InFlight -> Accepted` strictly BEFORE pushing into `inbox`
+                        // so a fast worker cannot commit + release the key while still `InFlight`,
+                        // and `close()` cannot interleave ahead of delivery.
+                        let staged = idem_guard.stage_accepted();
+                        if let Err(err) = handle.inbox.deliver(envelope) {
+                            if let Some(entry) = staged {
+                                self.pending_idempotency
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&entry.key);
+                                let _ = entry.outcome_tx.send(Some(false));
+                            }
+                            return Err(err);
+                        }
+                        EnqueueStep::Delivered(staged.map(|entry| entry.outcome_tx))
                     }
-                    Some(BotSlot::Activating { done, .. }) => Some(done.subscribe()),
+                    Some(BotSlot::Activating { done, .. } | BotSlot::Compacting { done, .. }) => {
+                        EnqueueStep::Wait(done.subscribe(), envelope)
+                    }
                     None => {
                         let (done_tx, _done_rx) = watch::channel(false);
                         active.insert(
@@ -1031,20 +1064,97 @@ impl BotPool {
                             BotSlot::Activating {
                                 done: done_tx,
                                 closing: Arc::new(AtomicBool::new(false)),
+                                stop_requested: Arc::new(AtomicBool::new(false)),
                             },
                         );
-                        None
+                        EnqueueStep::Activate(envelope)
                     }
                 }
             };
-            if let Some(mut rx) = maybe_wait {
-                let _ = rx.wait_for(|&finished| finished).await;
-                continue;
+            match step {
+                EnqueueStep::Delivered(outcome_tx) => {
+                    if let Some(tx) = outcome_tx {
+                        let _ = tx.send(Some(true));
+                    }
+                    return Ok(());
+                }
+                EnqueueStep::Wait(mut rx, env) => {
+                    envelope = env;
+                    let _ = rx.wait_for(|&finished| finished).await;
+                }
+                EnqueueStep::Activate(env) => {
+                    // We own `BotSlot::Activating`. Any error or cancellation removes the slot and
+                    // wakes waiting callers via `done.send_replace(true)` without exposing an
+                    // unspawned inbox.
+                    return self.complete_bot_activation(bot_id, env, idem_guard).await;
+                }
             }
+        }
+    }
 
-            // We own `BotSlot::Activating`. Any error or cancellation removes the slot and wakes
-            // waiting callers via `done.send_replace(true)` without ever exposing an unspawned inbox.
-            return self.complete_bot_activation(bot_id, envelope).await;
+    async fn rollback_failed_activation(&self, bot_id: &BotId, target_status: BotStatus) {
+        if target_status == BotStatus::Running {
+            return;
+        }
+        let now = self.clock.now_ms();
+        match self
+            .bots
+            .update_status(bot_id, target_status, None, now)
+            .await
+        {
+            Ok(()) => {
+                let _ = self.refresh_roster().await;
+            }
+            Err(KernelError::BotClosed(_)) => {}
+            Err(err) => {
+                tracing::warn!(
+                    bot_id = %bot_id,
+                    status = ?target_status,
+                    error = %err,
+                    "failed to roll back bot status after aborted activation"
+                );
+            }
+        }
+    }
+
+    /// Atomically verifies lifecycle flags under `active`, promotes `InFlight -> Accepted`,
+    /// and publishes `BotSlot::Active` with zero `.await` gap before spawning the worker.
+    fn publish_active_bot_slot(
+        &self,
+        bot_id: &BotId,
+        handle: ActiveBotHandle,
+        idem_guard: &mut PendingIdempotencyGuard<'_>,
+    ) -> ActivationPublish {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match active.get(bot_id) {
+            Some(BotSlot::Activating {
+                closing: act_closing,
+                stop_requested,
+                ..
+            }) => {
+                if act_closing.load(Ordering::Acquire) {
+                    ActivationPublish::Closed
+                } else if self.shutdown.is_cancelled() {
+                    ActivationPublish::ShuttingDown
+                } else if stop_requested.load(Ordering::Acquire) {
+                    ActivationPublish::Stopped
+                } else {
+                    let Some(BotSlot::Activating { done, .. }) = active.remove(bot_id) else {
+                        unreachable!("verified BotSlot::Activating under active lock");
+                    };
+                    let outcome_tx = idem_guard.stage_accepted().map(|entry| entry.outcome_tx);
+                    active.insert(bot_id.clone(), BotSlot::Active(handle));
+                    self.metrics.set_active_bots(count_active_handles(&active));
+                    ActivationPublish::Published {
+                        done_tx: done,
+                        outcome_tx,
+                    }
+                }
+            }
+            _ => ActivationPublish::Closed,
         }
     }
 
@@ -1052,6 +1162,7 @@ impl BotPool {
         self: &Arc<Self>,
         bot_id: &BotId,
         envelope: Envelope,
+        idem_guard: &mut PendingIdempotencyGuard<'_>,
     ) -> Result<()> {
         let mut activation_guard = ActivatingBotGuard::new(Arc::clone(self), bot_id.clone());
 
@@ -1063,54 +1174,60 @@ impl BotPool {
         if record.status.is_closed() {
             return Err(KernelError::BotClosed(bot_id.clone()));
         }
+        let prev_status = record.status;
         self.note_jobs.cancel(bot_id);
         let now = self.clock.now_ms();
         self.bots
             .update_status(bot_id, BotStatus::Running, None, now)
             .await?;
-        self.refresh_roster().await?;
+        if let Err(err) = self.refresh_roster().await {
+            self.rollback_failed_activation(bot_id, prev_status).await;
+            return Err(err);
+        }
 
         let inbox_capacity = self.live_config.snapshot().bot_inbox_capacity;
         let inbox = Arc::new(PriorityInbox::new(inbox_capacity));
-        inbox.deliver(envelope)?;
+        if let Err(err) = inbox.deliver(envelope) {
+            self.rollback_failed_activation(bot_id, prev_status).await;
+            return Err(err);
+        }
         let close_cancel = self.shutdown.child();
         let turn_abort = close_cancel.child();
         let closing = Arc::new(AtomicBool::new(false));
+        let publish = self.publish_active_bot_slot(
+            bot_id,
+            ActiveBotHandle {
+                inbox: Arc::clone(&inbox),
+                close_cancel: close_cancel.clone(),
+                turn_abort: turn_abort.clone(),
+                closing: Arc::clone(&closing),
+            },
+            idem_guard,
+        );
 
-        // Atomically publish `BotSlot::Active` and spawn the worker with zero `.await` gap.
-        let done_tx = {
-            let mut active = self
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(BotSlot::Activating {
-                done,
-                closing: act_closing,
-            }) = active.remove(bot_id)
-            else {
-                activation_guard.disarm();
-                return Err(KernelError::BotClosed(bot_id.clone()));
-            };
-            if act_closing.load(Ordering::Acquire) || self.shutdown.is_cancelled() {
-                let _ = done.send(true);
-                activation_guard.disarm();
-                return Err(if self.shutdown.is_cancelled() {
-                    KernelError::ShuttingDown
-                } else {
-                    KernelError::BotClosed(bot_id.clone())
-                });
+        let (done_tx, outcome_tx) = match publish {
+            ActivationPublish::Published {
+                done_tx,
+                outcome_tx,
+            } => (done_tx, outcome_tx),
+            ActivationPublish::Closed => return Err(KernelError::BotClosed(bot_id.clone())),
+            ActivationPublish::ShuttingDown => {
+                self.rollback_failed_activation(bot_id, prev_status).await;
+                return Err(KernelError::ShuttingDown);
             }
-            active.insert(
-                bot_id.clone(),
-                BotSlot::Active(ActiveBotHandle {
-                    inbox: Arc::clone(&inbox),
-                    close_cancel: close_cancel.clone(),
-                    turn_abort: turn_abort.clone(),
-                    closing: Arc::clone(&closing),
-                }),
-            );
-            self.metrics.set_active_bots(count_active_handles(&active));
-            done
+            ActivationPublish::Stopped => {
+                let now = self.clock.now_ms();
+                if self
+                    .bots
+                    .update_status(bot_id, BotStatus::Cancelled, None, now)
+                    .await
+                    .is_ok()
+                {
+                    let _ = self.refresh_roster().await;
+                    self.publish_bot_status(&record, BotStatus::Cancelled, None);
+                }
+                return Err(KernelError::Cancelled);
+            }
         };
         activation_guard.disarm();
 
@@ -1128,6 +1245,9 @@ impl BotPool {
             });
         }
         let _ = done_tx.send(true);
+        if let Some(tx) = outcome_tx {
+            let _ = tx.send(Some(true));
+        }
         Ok(())
     }
 
@@ -1166,7 +1286,9 @@ impl BotPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match active.get(bot_id) {
                 Some(BotSlot::Active(h)) => h.closing.load(Ordering::Acquire),
-                Some(BotSlot::Activating { closing, .. }) => closing.load(Ordering::Acquire),
+                Some(BotSlot::Activating { closing, .. } | BotSlot::Compacting { closing, .. }) => {
+                    closing.load(Ordering::Acquire)
+                }
                 None => false,
             }
         };
@@ -1219,7 +1341,7 @@ impl BotPool {
         // Cancel `turn_abort` and drain pre-stop envelopes atomically under `active` lock so
         // work queued before `stop` never restarts the worker, while any `talk` arriving after
         // `stop` unlocks still wakes the worker on a freshly minted `turn_abort`.
-        let stopped = {
+        let (stopped, stopped_activating) = {
             let active = self
                 .active
                 .lock()
@@ -1227,9 +1349,13 @@ impl BotPool {
             match active.get(bot_id) {
                 Some(BotSlot::Active(h)) => {
                     h.turn_abort.cancel();
-                    Some(h.inbox.drain_ready())
+                    (Some(h.inbox.drain_ready()), false)
                 }
-                Some(BotSlot::Activating { .. }) | None => None,
+                Some(BotSlot::Activating { stop_requested, .. }) => {
+                    stop_requested.store(true, Ordering::Release);
+                    (None, true)
+                }
+                Some(BotSlot::Compacting { .. }) | None => (None, false),
             }
         };
         if let Some(aborted_envelopes) = stopped {
@@ -1237,7 +1363,7 @@ impl BotPool {
                 .await;
             Ok(true)
         } else {
-            Ok(cancelled_external)
+            Ok(stopped_activating || cancelled_external)
         }
     }
 
@@ -1263,6 +1389,12 @@ impl BotPool {
                 Some(BotSlot::Activating { closing, .. }) => {
                     closing.store(true, Ordering::Release);
                     None
+                }
+                Some(BotSlot::Compacting {
+                    closing, cancel, ..
+                }) => {
+                    closing.store(true, Ordering::Release);
+                    Some(cancel.clone())
                 }
                 None => None,
             }
@@ -1378,8 +1510,10 @@ impl BotPool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for slot in active.values() {
-                if let BotSlot::Active(handle) = slot {
-                    handle.turn_abort.cancel();
+                match slot {
+                    BotSlot::Active(handle) => handle.turn_abort.cancel(),
+                    BotSlot::Compacting { cancel, .. } => cancel.cancel(),
+                    BotSlot::Activating { .. } => {}
                 }
             }
         }
@@ -1399,6 +1533,7 @@ impl BotPool {
     }
 
     pub(crate) async fn refresh_roster(&self) -> Result<()> {
+        let _guard = self.roster_refresh_lock.lock().await;
         let roster_size = self.live_config.snapshot().bot_roster_size;
         let list = self.bots.list_roster(roster_size).await?;
         let mut guard = self
@@ -2112,7 +2247,7 @@ impl BotPool {
             Some(ev) => self.initial_status_note(ev, false),
             None => (None, None),
         };
-        if let Err(err) = self
+        let status_res = self
             .bots
             .update_status(
                 &record.id,
@@ -2120,13 +2255,17 @@ impl BotPool {
                 note.as_deref(),
                 self.clock.now_ms(),
             )
-            .await
-            && !matches!(err, KernelError::BotClosed(_))
-        {
-            tracing::warn!(bot_id = %record.id, error = %err, "failed to transition aborted bot to cancelled");
-        }
+            .await;
         self.publish_bot_stream(record, turn_id, || StreamFrame::End { event_id: final_id });
-        self.publish_bot_status(record, BotStatus::Cancelled, note.as_deref());
+        match status_res {
+            Ok(()) => {
+                self.publish_bot_status(record, BotStatus::Cancelled, note.as_deref());
+            }
+            Err(KernelError::BotClosed(_)) => {}
+            Err(err) => {
+                tracing::warn!(bot_id = %record.id, error = %err, "failed to transition aborted bot to cancelled");
+            }
+        }
         self.publish_bot_turn_finished(record, turn_id, true, final_id);
         self.metrics.inc_cancelled_bot_runs();
     }
@@ -2244,11 +2383,12 @@ impl Drop for ActivatingBotGuard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match active.get(&self.bot_id) {
-                Some(BotSlot::Activating { .. }) => {
-                    if let Some(BotSlot::Activating { done, .. }) = active.remove(&self.bot_id) {
-                        Some(done)
-                    } else {
-                        None
+                Some(BotSlot::Activating { .. } | BotSlot::Compacting { .. }) => {
+                    match active.remove(&self.bot_id) {
+                        Some(
+                            BotSlot::Activating { done, .. } | BotSlot::Compacting { done, .. },
+                        ) => Some(done),
+                        _ => None,
                     }
                 }
                 _ => None,
@@ -2655,6 +2795,16 @@ struct PendingIdempotencyGuard<'a> {
     entry: Option<InFlightIdempotencyEntry>,
 }
 
+enum ActivationPublish {
+    Published {
+        done_tx: watch::Sender<bool>,
+        outcome_tx: Option<watch::Sender<Option<bool>>>,
+    },
+    Closed,
+    ShuttingDown,
+    Stopped,
+}
+
 impl<'a> PendingIdempotencyGuard<'a> {
     const fn new(pool: &'a BotPool, entry: Option<InFlightIdempotencyEntry>) -> Self {
         Self { pool, entry }
@@ -2664,20 +2814,20 @@ impl<'a> PendingIdempotencyGuard<'a> {
         self.entry = Some(InFlightIdempotencyEntry { key, outcome_tx });
     }
 
-    /// Marks the key as accepted into the Bot's inbox (retaining the map entry until tape commit)
-    /// and notifies any concurrent same-key waiters that delivery succeeded.
-    fn mark_accepted(&mut self) {
-        if let Some(InFlightIdempotencyEntry { key, outcome_tx }) = self.entry.take() {
-            {
-                let mut map = self
-                    .pool
-                    .pending_idempotency
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.insert(key, IdempotencyState::Accepted);
-            }
-            let _ = outcome_tx.send(Some(true));
+    /// Atomically promotes an `InFlight` key to `Accepted` under the caller's `active` lock
+    /// *before* delivering into the inbox / spawning the worker, returning the entry so the
+    /// caller can either notify waiters on success or roll back on immediate inbox delivery error.
+    fn stage_accepted(&mut self) -> Option<InFlightIdempotencyEntry> {
+        let entry = self.entry.take()?;
+        {
+            let mut map = self
+                .pool
+                .pending_idempotency
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.insert(entry.key.clone(), IdempotencyState::Accepted);
         }
+        Some(entry)
     }
 
     /// Releases the transient in-flight entry after confirming the key is already durably committed

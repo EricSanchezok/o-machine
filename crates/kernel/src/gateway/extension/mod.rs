@@ -911,9 +911,25 @@ impl Gateway {
             &active_foreground_upcalls,
             &call_seq,
         );
-        let changed = self
-            .capabilities
-            .replace_remote_groups(source_id, epoch, built)?;
+        // Re-verify the active session epoch under `extension_plane.read()` across
+        // `replace_remote_groups` (matching lock order `extension_plane -> capabilities.state` used
+        // by `commit_extension_session_locked`) so a concurrent disconnect or reconnect cannot
+        // leave zombie tools from a dead epoch mounted permanently.
+        let changed = {
+            let plane = self
+                .extension_plane
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if plane
+                .sessions
+                .get(source_id)
+                .is_none_or(|active| active.epoch != epoch)
+            {
+                return Ok(());
+            }
+            self.capabilities
+                .replace_remote_groups(source_id, epoch, built)?
+        };
         if changed {
             self.notify_runtime_changed(RuntimeChangeKind::Capabilities);
         }

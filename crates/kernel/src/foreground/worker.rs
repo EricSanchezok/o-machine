@@ -360,6 +360,12 @@ async fn try_commit(
         }
     }
 
+    // Re-check coalesced/aborted state immediately after acquiring lease `L` so a trajectory
+    // superseded by `MergeMultiple` or cancelled in flight can never double-commit.
+    if host.handle.coalesced_into().is_some() || host.handle.turn_abort.is_cancelled() {
+        return CommitAttempt::Done(Box::new(finish_aborted_turn(host).await));
+    }
+
     // Close the microsecond race where a single-conflict coalesced arrival entered `handle.inbox`
     // right before lease `L` was granted: absorb it with intact KV prefix instead of committing early.
     if !host.handle.inbox.is_empty() {
@@ -399,7 +405,10 @@ async fn try_commit(
     let cfg = Arc::clone(&host.cfg);
     let cancel = host.handle.turn_abort.clone();
     let flush_report = flush_staged_actions(&core, host, &cfg, &cancel).await;
-    if flush_report.has_failures() && !host.handle.turn_abort.is_cancelled() {
+    if host.handle.turn_abort.is_cancelled() {
+        return CommitAttempt::Done(Box::new(finish_aborted_turn(host).await));
+    }
+    if flush_report.has_failures() {
         host.trajectory.mark_leased();
         let note = format_partial_flush_recovery_note(&flush_report);
         let note_kind = EventKind::User {

@@ -233,7 +233,12 @@ impl Capability for SpawnCapability {
                 })?,
             ),
         };
-        let initial_parts = resolve_optional_message_parts(&args, ctx.blobs.as_ref()).await?;
+        let initial_parts = resolve_optional_message_parts(
+            &args,
+            ctx.blobs.as_ref(),
+            "spawn without an initial message",
+        )
+        .await?;
         let labels = parse_optional_labels_map(&args)?;
         let mount_groups = parse_optional_mount_groups(&args)?;
         let mount_skills = parse_optional_mount_skills(&args)?;
@@ -255,7 +260,7 @@ impl Capability for SpawnCapability {
         let effective_policy = policy.clone().unwrap_or_default();
         if has_explicit_groups
             && let Some(err_output) =
-                check_mounted_group_prerequisites(&self.capabilities, &effective_policy)?
+                check_mounted_group_prerequisites(&self.capabilities, &effective_policy, None)?
         {
             return Ok(err_output);
         }
@@ -264,6 +269,7 @@ impl Capability for SpawnCapability {
                 &self.capabilities,
                 &self.skills,
                 &effective_policy,
+                None,
             )?
         {
             return Ok(err_output);
@@ -415,15 +421,32 @@ impl PatchBotCapability {
             skills_mutation,
         );
         if let Some(preview) = preview_policy.as_ref() {
-            if groups_mutation.restricts_or_mutates()
-                && let Some(err_output) =
-                    check_mounted_group_prerequisites(&self.capabilities, preview)?
-            {
-                return Ok(Err(err_output));
+            if groups_mutation.restricts_or_mutates() {
+                let has_explicit_allowlist = matches!(
+                    preview
+                        .layers
+                        .get(MOUNT_POLICY_LAYER)
+                        .and_then(|layer| layer.capabilities.as_ref()),
+                    Some(PolicyRule::AllowOnly { .. })
+                );
+                let only_groups = if has_explicit_allowlist {
+                    Some(None)
+                } else {
+                    groups_mutation.requested_additions().map(Some)
+                };
+                if let Some(scope) = only_groups
+                    && let Some(err_output) =
+                        check_mounted_group_prerequisites(&self.capabilities, preview, scope)?
+                {
+                    return Ok(Err(err_output));
+                }
             }
-            if let Some(err_output) =
-                check_mounted_skill_prerequisites(&self.capabilities, &self.skills, preview)?
-            {
+            if let Some(err_output) = check_mounted_skill_prerequisites(
+                &self.capabilities,
+                &self.skills,
+                preview,
+                skills_mutation.requested_additions(),
+            )? {
                 return Ok(Err(err_output));
             }
         }
@@ -441,7 +464,12 @@ impl Capability for PatchBotCapability {
         let bots = upgrade_bots(&self.bots)?;
         let bot_id = resolve_bot_id_with_hint(&bots, required_str(&args, "bot_id")?, "bot_id")?;
         let parsed = parse_patch_bot_args(&args)?;
-        let wakeup_parts = resolve_optional_message_parts(&args, ctx.blobs.as_ref()).await?;
+        let wakeup_parts = resolve_optional_message_parts(
+            &args,
+            ctx.blobs.as_ref(),
+            "patch a Bot without waking it",
+        )
+        .await?;
 
         if parsed.updated_fields.is_empty() {
             let msg = if wakeup_parts.is_some() {
@@ -1468,6 +1496,7 @@ async fn resolve_message_parts(args: &Value, blobs: &dyn BlobStore) -> Result<Ve
 async fn resolve_optional_message_parts(
     args: &Value,
     blobs: &dyn BlobStore,
+    omit_hint: &str,
 ) -> Result<Option<Vec<Part>>> {
     let has_text = !matches!(args.get("text"), None | Some(Value::Null));
     let has_blobs = !matches!(args.get("blobs"), None | Some(Value::Null));
@@ -1480,7 +1509,7 @@ async fn resolve_optional_message_parts(
         .map_err(|err| match err {
             KernelError::InvalidArgument(msg) if msg.starts_with("message must include") => {
                 KernelError::InvalidArgument(format!(
-                    "{msg}; omit both 'text' and 'blobs' to spawn without an initial message"
+                    "{msg}; omit both 'text' and 'blobs' to {omit_hint}"
                 ))
             }
             other => other,
@@ -1824,9 +1853,10 @@ fn format_available_list(label: &str, candidates: &[&str]) -> String {
 fn check_mounted_group_prerequisites(
     capabilities: &Weak<CapabilityRegistry>,
     policy: &BotPolicy,
+    only_groups: Option<&[String]>,
 ) -> Result<Option<CapabilityOutput>> {
     let registry = capabilities.upgrade().ok_or(KernelError::ShuttingDown)?;
-    let missing = registry.missing_group_prerequisites_for_bot(policy);
+    let missing = registry.missing_group_prerequisites_for_bot(policy, only_groups);
     Ok(format_prerequisite_error("group", missing))
 }
 
@@ -1834,22 +1864,42 @@ fn check_mounted_skill_prerequisites(
     capabilities: &Weak<CapabilityRegistry>,
     skills: &Weak<SkillRegistry>,
     policy: &BotPolicy,
+    explicit_requested_skills: Option<&[String]>,
 ) -> Result<Option<CapabilityOutput>> {
-    let Some(layer) = policy.layers.get(MOUNT_POLICY_LAYER) else {
+    let mut skill_names: Vec<&str> = Vec::new();
+    if let Some(PolicyRule::AllowOnly { allow, .. }) = policy
+        .layers
+        .get(MOUNT_POLICY_LAYER)
+        .and_then(|layer| layer.skills.as_ref())
+    {
+        for sel in allow {
+            if let SkillSelector::Skill(name) = sel
+                && !skill_names.contains(&name.as_str())
+            {
+                skill_names.push(name.as_str());
+            }
+        }
+    }
+    if let Some(requested) = explicit_requested_skills {
+        for name in requested {
+            if !skill_names.contains(&name.as_str()) {
+                skill_names.push(name.as_str());
+            }
+        }
+    }
+    if skill_names.is_empty() {
         return Ok(None);
-    };
-    let Some(PolicyRule::AllowOnly { allow, .. }) = layer.skills.as_ref() else {
-        return Ok(None);
-    };
+    }
     let skill_registry = upgrade_skills(skills)?;
     let cap_registry = capabilities.upgrade().ok_or(KernelError::ShuttingDown)?;
-    let records: Vec<_> = allow
-        .iter()
-        .filter_map(|sel| match sel {
-            SkillSelector::Skill(name) => skill_registry.get(name),
-            SkillSelector::Source(_) => None,
-        })
+    let records: Vec<_> = skill_names
+        .into_iter()
+        .filter_map(|name| skill_registry.get(name))
+        .filter(|rec| policy.allows_skill(&rec.name, rec.source.as_ref()))
         .collect();
+    if records.is_empty() {
+        return Ok(None);
+    }
     let pairs: Vec<(&str, &[proto::InterfaceRequirement])> = records
         .iter()
         .map(|rec| (rec.name.as_str(), rec.requires.as_slice()))

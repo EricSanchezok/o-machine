@@ -879,6 +879,17 @@ where
         }
         pass_env_pool.insert(k, v);
     }
+    #[cfg(target_os = "linux")]
+    {
+        // Cap glibc per-thread arenas and lower the mmap threshold for supervised extensions so
+        // freed >=128 KiB native buffers (e.g. ONNX inference tensors) return to the OS promptly.
+        baseline
+            .entry("MALLOC_ARENA_MAX".to_owned())
+            .or_insert_with(|| "2".to_owned());
+        baseline
+            .entry("MALLOC_MMAP_THRESHOLD_".to_owned())
+            .or_insert_with(|| "131072".to_owned());
+    }
     ExtensionHostEnv::new(baseline, pass_env_pool)
 }
 

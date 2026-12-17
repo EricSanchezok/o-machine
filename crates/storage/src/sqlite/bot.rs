@@ -357,30 +357,37 @@ impl BotStore for SqliteBotStore {
         let summary = compacted_summary.to_owned();
         self.db
             .write_tx(move |tx| {
-                let current_id: Option<i64> = tx
+                let row: Option<(String, i64)> = tx
                     .query_row(
-                        "SELECT compacted_through_id FROM bots WHERE id = ?1",
+                        "SELECT status, compacted_through_id FROM bots WHERE id = ?1",
                         params![bot_id.as_str()],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()
                     .map_err(|err| map_sqlite_err("lookup bot compaction", &err))?;
-                let Some(existing_id) = current_id else {
+                let Some((status_raw, existing_id)) = row else {
                     return Err(KernelError::BotNotFound(bot_id));
                 };
+                if status_raw == "closed" {
+                    return Err(KernelError::BotClosed(bot_id));
+                }
                 if next_id <= existing_id {
                     return Ok(false);
                 }
 
-                tx.execute(
-                    "UPDATE bots
-                     SET compacted_through_id = ?1,
-                         compacted_summary = ?2,
-                         updated_at = MAX(updated_at, ?3)
-                     WHERE id = ?4",
-                    params![next_id, summary, updated_at, bot_id.as_str()],
-                )
-                .map_err(|err| map_sqlite_err("update bot compaction", &err))?;
+                let changed = tx
+                    .execute(
+                        "UPDATE bots
+                         SET compacted_through_id = ?1,
+                             compacted_summary = ?2,
+                             updated_at = MAX(updated_at, ?3)
+                         WHERE id = ?4 AND status != 'closed'",
+                        params![next_id, summary, updated_at, bot_id.as_str()],
+                    )
+                    .map_err(|err| map_sqlite_err("update bot compaction", &err))?;
+                if changed == 0 {
+                    return Err(KernelError::BotClosed(bot_id));
+                }
                 Ok(true)
             })
             .await

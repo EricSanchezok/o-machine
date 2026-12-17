@@ -128,7 +128,7 @@ async fn serve_extension_socket(
         write_timeout: state.config.write_timeout,
     };
 
-    run_full_duplex_ws(
+    let disconnect_reason = run_full_duplex_ws(
         socket,
         high_rx,
         Some(low_rx),
@@ -176,6 +176,7 @@ async fn serve_extension_socket(
     tracing::info!(
         plane = "extension",
         source_id = %source_id,
+        reason = %disconnect_reason,
         "gateway session disconnected"
     );
 }

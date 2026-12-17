@@ -467,22 +467,6 @@ mod bundle_io {
         Ok(Some(sig))
     }
 
-    /// Reads an optional embedded `SIGNATURE.json` directly from a `.tar.gz` bundle archive.
-    pub fn read_bundle_signature_from_tar_gz(
-        archive_bytes: &[u8],
-    ) -> Result<Option<BundleSignature>> {
-        match extract_file_from_tar_gz(archive_bytes, BUNDLE_SIGNATURE_FILE, MAX_MANIFEST_BYTES) {
-            Ok(bytes) => {
-                let sig: BundleSignature = serde_json::from_slice(&bytes).map_err(|err| {
-                    HostError::Serialization(format!("invalid {BUNDLE_SIGNATURE_FILE}: {err}"))
-                })?;
-                Ok(Some(sig))
-            }
-            Err(HostError::Serialization(msg)) if msg.contains("not found") => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
     /// Recursively snapshots directory `src` into a fresh `0700` directory `dst` using OS
     /// copy-on-write reflinks (`clonefile` on macOS APFS, `FICLONE` on Linux Btrfs/XFS via
     /// `reflink-copy`) whenever supported, falling back to regular `fs::copy` + `sync_all` when
@@ -573,8 +557,7 @@ pub use bundle_io::{
     load_extension_manifest_from_dir, load_extension_manifest_from_file,
     load_extension_manifest_with_sha256_from_dir, load_extension_manifest_with_sha256_from_file,
     pack_extension_bundle_tar_gz, parse_extension_manifest, read_bundle_signature_from_dir,
-    read_bundle_signature_from_tar_gz, read_manifest_with_sha256_from_tar_gz, sha256_hex,
-    snapshot_dir_cow_or_copy,
+    read_manifest_with_sha256_from_tar_gz, sha256_hex, snapshot_dir_cow_or_copy,
 };
 
 /// Shared environment variable prefix reserved for O-Machine runtime controls (`"OMACHINE_"`).
@@ -630,6 +613,8 @@ pub const SAFE_CHILD_BASELINE_ENV_KEYS: &[&str] = &[
     "TMPDIR",
     "TERM",
     "TZ",
+    "MALLOC_ARENA_MAX",
+    "MALLOC_MMAP_THRESHOLD_",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "HTTP_PROXY",

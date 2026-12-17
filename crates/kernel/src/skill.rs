@@ -72,6 +72,11 @@ pub struct RemoteSkillSyncOutcome {
     pub skipped_conflicts: Vec<String>,
 }
 
+enum RemoteSkillSwapOutcome {
+    StaleEpoch,
+    Committed { changed_root: Option<String> },
+}
+
 struct SkillCache {
     by_name: BTreeMap<String, SkillRecord>,
     remote_epochs: HashMap<String, u64>,
@@ -566,18 +571,20 @@ impl SkillRegistry {
             self.blobs.pin(&owner, &new_ids).await?;
         }
 
-        if !is_epoch_active() {
-            if !new_blob_ids.is_empty() {
-                self.clear_remote_skill_pins(&owner).await;
-            }
-            return Ok(RemoteSkillSyncOutcome {
-                mounted: 0,
-                skipped_conflicts,
-            });
-        }
-
         let mounted = accepted.len();
-        let changed_root = self.swap_remote_skills_cache(source_id, epoch, accepted);
+        let changed_root =
+            match self.swap_remote_skills_cache(source_id, epoch, accepted, is_epoch_active) {
+                RemoteSkillSwapOutcome::Committed { changed_root } => changed_root,
+                RemoteSkillSwapOutcome::StaleEpoch => {
+                    if !new_blob_ids.is_empty() {
+                        self.clear_remote_skill_pins(&owner).await;
+                    }
+                    return Ok(RemoteSkillSyncOutcome {
+                        mounted: 0,
+                        skipped_conflicts,
+                    });
+                }
+            };
         self.reconcile_remote_skill_pins(source_id, epoch, &owner, &old_blob_ids, &new_blob_ids)
             .await;
 
@@ -634,17 +641,24 @@ impl SkillRegistry {
         (old_blob_ids, accepted, skipped)
     }
 
+    /// Atomically replaces `source_id`'s cached remote skills while holding `cache.write()`,
+    /// returning `StaleEpoch` if `is_epoch_active()` is false (closing the disconnect/supersede
+    /// TOCTOU window).
     fn swap_remote_skills_cache(
         &self,
         source_id: &SourceId,
         epoch: u64,
         accepted: Vec<ResolvedRemoteSkill>,
-    ) -> Option<String> {
+        is_epoch_active: impl Fn() -> bool,
+    ) -> RemoteSkillSwapOutcome {
         let now_ms = self.clock.now_ms();
         let mut cache = self
             .cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !is_epoch_active() {
+            return RemoteSkillSwapOutcome::StaleEpoch;
+        }
         let prev_root = cache.root_sha256.clone();
 
         let existing_keys: Vec<String> = cache
@@ -672,7 +686,9 @@ impl SkillRegistry {
             cache.by_name.insert(item.name, record);
         }
         cache.rebuild();
-        (cache.root_sha256 != prev_root).then(|| cache.root_sha256.clone())
+        RemoteSkillSwapOutcome::Committed {
+            changed_root: (cache.root_sha256 != prev_root).then(|| cache.root_sha256.clone()),
+        }
     }
 
     async fn reconcile_remote_skill_pins(

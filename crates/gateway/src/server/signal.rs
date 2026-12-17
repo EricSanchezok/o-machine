@@ -127,7 +127,7 @@ async fn serve_signal_socket(
         write_timeout: state.config.write_timeout,
     };
 
-    run_full_duplex_ws(
+    let disconnect_reason = run_full_duplex_ws(
         socket,
         out_rx,
         None,
@@ -183,6 +183,7 @@ async fn serve_signal_socket(
     tracing::info!(
         plane = "signal",
         source_id = %source_id,
+        reason = %disconnect_reason,
         "gateway signal session disconnected"
     );
 }

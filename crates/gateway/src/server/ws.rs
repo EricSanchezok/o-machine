@@ -5,8 +5,9 @@
 //! Shared full-duplex WebSocket session runner providing split reader/writer tasks,
 //! Ping/Pong dead-peer eviction, per-frame write timeouts, and graceful `Close(1001)`.
 
+use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -36,6 +37,49 @@ pub(super) struct WsLoopConfig {
     pub(super) ping_interval: Duration,
     pub(super) pong_timeout: Duration,
     pub(super) write_timeout: Duration,
+}
+
+/// Structured cause of a full-duplex WebSocket session termination for server logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WsDisconnectReason {
+    /// Peer sent an RFC 6455 Close frame.
+    PeerClose { code: Option<u16>, reason: String },
+    /// Peer closed the underlying transport without a Close frame.
+    PeerEof,
+    /// Transport read returned an I/O or protocol error.
+    ReadError(String),
+    /// Server-side inbound handler requested graceful session closure.
+    InboundClosed,
+    /// Server-side outbound channel requested closure (e.g. `OutboundWs::Close` or channel drop).
+    OutboundClosed,
+    /// Peer failed to reply within `pong_timeout`.
+    PongTimeout,
+    /// Sending a WebSocket frame failed or exceeded `write_timeout`.
+    WriteFailed,
+    /// Server shutdown cancelled the session.
+    ServerShutdown,
+}
+
+impl fmt::Display for WsDisconnectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PeerClose {
+                code: Some(code),
+                reason,
+            } if !reason.is_empty() => write!(f, "peer close ({code}: {reason})"),
+            Self::PeerClose {
+                code: Some(code), ..
+            } => write!(f, "peer close ({code})"),
+            Self::PeerClose { code: None, .. } => f.write_str("peer close"),
+            Self::PeerEof => f.write_str("peer eof"),
+            Self::ReadError(err) => write!(f, "read error: {err}"),
+            Self::InboundClosed => f.write_str("server closed inbound"),
+            Self::OutboundClosed => f.write_str("server closed outbound"),
+            Self::PongTimeout => f.write_str("heartbeat pong timeout"),
+            Self::WriteFailed => f.write_str("outbound write timeout or error"),
+            Self::ServerShutdown => f.write_str("server shutting down"),
+        }
+    }
 }
 
 /// Converts an inbound `axum` WebSocket text/binary message into a [`WirePayload`].
@@ -179,13 +223,15 @@ pub(super) async fn run_full_duplex_ws<F, Fut>(
     cfg: WsLoopConfig,
     shutdown: CancelToken,
     mut on_inbound: F,
-) where
+) -> WsDisconnectReason
+where
     F: FnMut(WirePayload) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
     let (ws_tx, mut ws_rx) = socket.split();
     let origin = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let peer_gone = Arc::new(AtomicBool::new(false));
     let conn_cancel = shutdown.child();
 
     let writer_task = tokio::spawn(run_ws_writer(
@@ -196,34 +242,64 @@ pub(super) async fn run_full_duplex_ws<F, Fut>(
             cfg,
             origin,
             last_activity_ms: Arc::clone(&last_activity_ms),
+            peer_gone: Arc::clone(&peer_gone),
             cancel: conn_cancel.clone(),
-            shutdown,
+            shutdown: shutdown.clone(),
         },
     ));
 
+    let mut reader_reason: Option<WsDisconnectReason> = None;
     while let Some(next_res) = conn_cancel.run_until_cancelled(ws_rx.next()).await {
-        let Some(Ok(msg)) = next_res else {
-            break;
-        };
-        last_activity_ms.store(elapsed_ms(origin), Ordering::Release);
-        if matches!(msg, Message::Close(_)) {
-            break;
-        }
-        if let Some(payload) = ws_message_to_payload(msg)
-            && !on_inbound(payload).await
-        {
-            break;
+        match next_res {
+            Some(Ok(msg)) => {
+                last_activity_ms.store(elapsed_ms(origin), Ordering::Release);
+                if let Message::Close(frame) = msg {
+                    peer_gone.store(true, Ordering::Release);
+                    let (code, reason) = match frame {
+                        Some(cf) => (Some(cf.code), cf.reason.to_string()),
+                        None => (None, String::new()),
+                    };
+                    reader_reason = Some(WsDisconnectReason::PeerClose { code, reason });
+                    break;
+                }
+                if let Some(payload) = ws_message_to_payload(msg)
+                    && !on_inbound(payload).await
+                {
+                    reader_reason = Some(WsDisconnectReason::InboundClosed);
+                    break;
+                }
+            }
+            Some(Err(err)) => {
+                peer_gone.store(true, Ordering::Release);
+                reader_reason = Some(WsDisconnectReason::ReadError(err.to_string()));
+                break;
+            }
+            None => {
+                peer_gone.store(true, Ordering::Release);
+                reader_reason = Some(WsDisconnectReason::PeerEof);
+                break;
+            }
         }
     }
 
     conn_cancel.cancel();
-    let _ = writer_task.await;
+    let writer_reason = writer_task.await.ok().flatten();
+    if let Some(reason) = reader_reason {
+        reason
+    } else if let Some(reason) = writer_reason {
+        reason
+    } else if shutdown.is_cancelled() {
+        WsDisconnectReason::ServerShutdown
+    } else {
+        WsDisconnectReason::OutboundClosed
+    }
 }
 
 struct WsWriterCtx {
     cfg: WsLoopConfig,
     origin: Instant,
     last_activity_ms: Arc<AtomicU64>,
+    peer_gone: Arc<AtomicBool>,
     cancel: CancelToken,
     shutdown: CancelToken,
 }
@@ -233,7 +309,8 @@ async fn run_ws_writer<S>(
     mut outbound_rx: mpsc::Receiver<OutboundWs>,
     mut low_outbound_rx: Option<mpsc::Receiver<OutboundWs>>,
     ctx: WsWriterCtx,
-) where
+) -> Option<WsDisconnectReason>
+where
     S: SinkExt<Message> + Unpin,
 {
     let mut ping_tick = tokio::time::interval(ctx.cfg.ping_interval);
@@ -245,26 +322,18 @@ async fn run_ws_writer<S>(
         tokio::select! {
             biased;
             () = ctx.shutdown.cancelled() => {
-                send_close_frame(&mut ws_tx, 1001, "server shutting down", ctx.cfg.write_timeout).await;
-                let _ = tokio::time::timeout(ctx.cfg.write_timeout, ws_tx.close()).await;
-                break;
+                if !ctx.peer_gone.load(Ordering::Acquire) {
+                    send_close_frame(&mut ws_tx, 1001, "server shutting down", ctx.cfg.write_timeout).await;
+                    let _ = tokio::time::timeout(ctx.cfg.write_timeout, ws_tx.close()).await;
+                }
+                return Some(WsDisconnectReason::ServerShutdown);
             }
             () = ctx.cancel.cancelled() => {
-                drain_pending_outbound(&mut ws_tx, &mut outbound_rx, ctx.cfg.write_timeout).await;
-                let _ = tokio::time::timeout(ctx.cfg.write_timeout, ws_tx.close()).await;
-                break;
-            }
-            maybe_out = outbound_rx.recv() => {
-                if !handle_outbound_cmd(&mut ws_tx, maybe_out, ctx.cfg.write_timeout, &ctx.cancel, true).await {
-                    break;
+                if !ctx.peer_gone.load(Ordering::Acquire) {
+                    drain_pending_outbound(&mut ws_tx, &mut outbound_rx, ctx.cfg.write_timeout).await;
+                    let _ = tokio::time::timeout(ctx.cfg.write_timeout, ws_tx.close()).await;
                 }
-            }
-            maybe_low = recv_optional_outbound(&mut low_outbound_rx), if low_outbound_rx.is_some() => {
-                if maybe_low.is_none() {
-                    low_outbound_rx = None;
-                } else if !handle_outbound_cmd(&mut ws_tx, maybe_low, ctx.cfg.write_timeout, &ctx.cancel, false).await {
-                    break;
-                }
+                return None;
             }
             _ = ping_tick.tick() => {
                 let now_ms = elapsed_ms(ctx.origin);
@@ -276,7 +345,7 @@ async fn run_ws_writer<S>(
                     );
                     send_close_frame(&mut ws_tx, 1001, "heartbeat pong timeout", ctx.cfg.write_timeout).await;
                     ctx.cancel.cancel();
-                    break;
+                    return Some(WsDisconnectReason::PongTimeout);
                 }
                 let ping_bytes = Bytes::copy_from_slice(&now_ms.to_be_bytes());
                 if send_with_timeout(&mut ws_tx, Message::Ping(ping_bytes), ctx.cfg.write_timeout)
@@ -284,7 +353,19 @@ async fn run_ws_writer<S>(
                     .is_err()
                 {
                     ctx.cancel.cancel();
-                    break;
+                    return Some(WsDisconnectReason::WriteFailed);
+                }
+            }
+            maybe_out = outbound_rx.recv() => {
+                if let Some(reason) = handle_outbound_cmd(&mut ws_tx, maybe_out, ctx.cfg.write_timeout, &ctx.cancel, true).await {
+                    return Some(reason);
+                }
+            }
+            maybe_low = recv_optional_outbound(&mut low_outbound_rx), if low_outbound_rx.is_some() => {
+                if maybe_low.is_none() {
+                    low_outbound_rx = None;
+                } else if let Some(reason) = handle_outbound_cmd(&mut ws_tx, maybe_low, ctx.cfg.write_timeout, &ctx.cancel, false).await {
+                    return Some(reason);
                 }
             }
         }
@@ -304,7 +385,7 @@ async fn handle_outbound_cmd<S>(
     write_timeout: Duration,
     cancel: &CancelToken,
     close_on_none: bool,
-) -> bool
+) -> Option<WsDisconnectReason>
 where
     S: SinkExt<Message> + Unpin,
 {
@@ -314,22 +395,22 @@ where
             if send_with_timeout(ws_tx, msg, write_timeout).await.is_err() {
                 tracing::warn!("websocket outbound write timed out or failed; closing session");
                 cancel.cancel();
-                return false;
+                return Some(WsDisconnectReason::WriteFailed);
             }
-            true
+            None
         }
         Some(OutboundWs::Close(code, reason)) => {
             send_close_frame(ws_tx, code, reason, write_timeout).await;
             let _ = tokio::time::timeout(write_timeout, ws_tx.close()).await;
             cancel.cancel();
-            false
+            Some(WsDisconnectReason::OutboundClosed)
         }
         None => {
             if close_on_none {
                 let _ = tokio::time::timeout(write_timeout, ws_tx.close()).await;
-                return false;
+                return Some(WsDisconnectReason::OutboundClosed);
             }
-            true
+            None
         }
     }
 }

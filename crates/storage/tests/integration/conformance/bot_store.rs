@@ -159,6 +159,10 @@ async fn verify_lifecycle_and_monotonic_mutations(store: &Arc<dyn BotStore>) -> 
             .await,
         Err(KernelError::BotClosed(_))
     ));
+    assert!(matches!(
+        store.update_compaction(&rec.id, 99, "late-sum", 440).await,
+        Err(KernelError::BotClosed(_))
+    ));
     Ok(())
 }
 
@@ -576,7 +580,7 @@ async fn verify_atomic_status_note_cas(store: &Arc<dyn BotStore>) -> TestResult 
             .await?
     );
 
-    // Closed Bots cannot be mutated or resurrected via update_status_note.
+    // Closed Bots cannot be mutated or resurrected via update_status_note or update_compaction.
     store
         .update_status(&bot.id, BotStatus::Closed, None, 3100)
         .await?;
@@ -585,8 +589,16 @@ async fn verify_atomic_status_note_cas(store: &Arc<dyn BotStore>) -> TestResult 
             .update_status_note(&bot.id, BotStatus::Idle, "Refined summary.", "Resurrect")
             .await?
     );
+    let compact_err = store
+        .update_compaction(&bot.id, 99, "stale compaction", 3200)
+        .await
+        .err()
+        .ok_or("expected BotClosed error on update_compaction for closed Bot")?;
+    assert_eq!(compact_err.code(), "bot_closed");
     let closed = store.get(&bot.id).await?.ok_or("missing closed b_cas_1")?;
     assert_eq!(closed.status, BotStatus::Closed);
     assert_eq!(closed.status_note.as_deref(), Some("Refined summary."));
+    assert_eq!(closed.compacted_through_id, 0);
+    assert_eq!(closed.compacted_summary, None);
     Ok(())
 }

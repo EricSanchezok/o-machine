@@ -920,6 +920,9 @@ impl BotStore for TestBotStore {
         let rec = map
             .get_mut(id)
             .ok_or_else(|| KernelError::BotNotFound(id.clone()))?;
+        if rec.status.is_closed() {
+            return Err(KernelError::BotClosed(id.clone()));
+        }
         if compacted_through_id <= rec.compacted_through_id {
             return Ok(false);
         }

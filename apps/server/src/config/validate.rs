@@ -107,10 +107,11 @@ impl DaemonConfig {
                 "server.ping_interval_secs must be >= 1".to_owned(),
             ));
         }
-        if self.server.pong_timeout_secs <= self.server.ping_interval_secs {
+        if self.server.pong_timeout_secs < self.server.ping_interval_secs.saturating_add(2) {
             return Err(ServerError::Validation(format!(
-                "server.pong_timeout_secs ({}) must be strictly greater than server.ping_interval_secs ({})",
-                self.server.pong_timeout_secs, self.server.ping_interval_secs
+                "server.pong_timeout_secs ({}) must be at least server.ping_interval_secs + 2 ({})",
+                self.server.pong_timeout_secs,
+                self.server.ping_interval_secs.saturating_add(2)
             )));
         }
         if self.server.max_blob_upload_mb == 0 {

@@ -1693,3 +1693,137 @@ async fn spawn_and_patch_bot_fail_closed_on_unknown_skills_and_missing_skill_pre
     );
     Ok(())
 }
+
+fn find_cap_result(events: &[proto::event::Event], cid: &str) -> Result<(bool, String), String> {
+    events
+        .iter()
+        .find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } if call_id == cid => Some((*is_error, concat_parts_text(parts))),
+            _ => None,
+        })
+        .ok_or_else(|| format!("missing {cid}"))
+}
+
+async fn setup_unrestricted_patch_fixture()
+-> Result<(TestHarness, BotId), Box<dyn std::error::Error>> {
+    let h = TestHarness::new();
+    let missing_req = vec![proto::InterfaceRequirement {
+        interface: proto::InterfaceContract::parse("missing-iface@1.0")?,
+        operations: vec!["run".to_owned()],
+    }];
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ext_ops_control".to_owned(),
+            exposure: AgentExposure::Bot,
+            interface: proto::InterfaceContract::parse("ops@1.0").ok(),
+            claim: Some("Server self-administration".to_owned()),
+            instructions: None,
+            requires: Vec::new(),
+        },
+        vec![make_group_cap("om", "ok")],
+    )?;
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ext_orphan_tool".to_owned(),
+            exposure: AgentExposure::Bot,
+            interface: None,
+            claim: Some("Orphan tool needing offline companion".to_owned()),
+            instructions: None,
+            requires: missing_req.clone(),
+        },
+        vec![make_group_cap("run", "ok")],
+    )?;
+    let _ = h
+        .kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "needs-missing".to_owned(),
+            description: "Needs offline iface".to_owned(),
+            content: Some("# Needs Missing\nBody\n".to_owned()),
+            files: Vec::new(),
+            requires: missing_req,
+        })
+        .await?;
+
+    let (session, _rx) = h.connect_channel("cli:pbunres", "cli", "tok-pbunres")?;
+    send_text_frame(&h, &session, "pb-1", "spawn unrestricted").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn(
+            "sp_unrestricted",
+            "spawn",
+            json!({ "name": "generalist", "role": "Unrestricted helper" }),
+        )),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("spawned")));
+    h.kernel.step().await?;
+
+    let bot_id = h
+        .kernel
+        .bots()
+        .roster_snapshot()
+        .iter()
+        .find(|b| b.name == "generalist")
+        .map(|b| b.id.clone())
+        .ok_or("missing generalist bot")?;
+    Ok((h, bot_id))
+}
+
+#[tokio::test]
+async fn patch_bot_scopes_prerequisites_on_unrestricted_bots_and_hints_empty_text() -> TestResult {
+    let (h, unres_id) = setup_unrestricted_patch_fixture().await?;
+    let (session, _rx) = h.connect_channel("cli:pbunres2", "cli", "tok-pbunres2")?;
+    send_text_frame(&h, &session, "pb-2", "patch unrestricted bot").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall::new(
+                    "pb_unres_ok",
+                    "patch_bot",
+                    json!({ "bot_id": unres_id.as_str(), "remove_groups": ["ext_ops_control"] }),
+                ),
+                CapabilityCall::new(
+                    "pb_unres_bad_skill",
+                    "patch_bot",
+                    json!({ "bot_id": unres_id.as_str(), "add_skills": ["needs-missing"] }),
+                ),
+                CapabilityCall::new(
+                    "pb_empty_text",
+                    "patch_bot",
+                    json!({ "bot_id": unres_id.as_str(), "role": "Updated", "text": "   " }),
+                ),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("patched")));
+    h.kernel.step().await?;
+
+    let fg_events = h.events.list_since(Timeline::Foreground, 0, 100).await?;
+    let (e_ok, t_ok) = find_cap_result(&fg_events, "pb_unres_ok")?;
+    assert!(
+        !e_ok,
+        "remove_groups on unrestricted Bot must succeed: {t_ok}"
+    );
+    let (e_bad, t_bad) = find_cap_result(&fg_events, "pb_unres_bad_skill")?;
+    assert!(
+        e_bad && t_bad.contains("[missing_prerequisite]") && t_bad.contains("needs-missing"),
+        "explicit add_skills on unrestricted Bot must check prerequisites: {t_bad}"
+    );
+    let (e_empty, t_empty) = find_cap_result(&fg_events, "pb_empty_text")?;
+    assert!(
+        e_empty
+            && t_empty.contains("patch a Bot without waking it")
+            && !t_empty.contains("to spawn"),
+        "patch_bot empty text error must give patch-specific hint: {t_empty}"
+    );
+    Ok(())
+}

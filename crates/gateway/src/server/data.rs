@@ -158,7 +158,7 @@ async fn run_data_socket(
         write_timeout: state.config.write_timeout,
     };
 
-    run_full_duplex_ws(
+    let disconnect_reason = run_full_duplex_ws(
         socket,
         out_rx,
         None,
@@ -174,6 +174,7 @@ async fn run_data_socket(
         plane = "data",
         session_id,
         source_id = %source_id,
+        reason = %disconnect_reason,
         "gateway session disconnected"
     );
 }

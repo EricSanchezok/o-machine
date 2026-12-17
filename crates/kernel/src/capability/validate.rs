@@ -555,11 +555,14 @@ pub(crate) fn suggest_similar_names(query: &str, candidates: &[&str], limit: usi
             scored.push((3, full_dist, 0, cand));
         } else if raw_dist <= raw_max_dist {
             scored.push((4, raw_dist, full_dist, cand));
+        } else if let Some(extra_tokens) = token_overlap_penalty(needle_raw, cand_raw) {
+            scored.push((5, extra_tokens, full_dist, cand));
         } else if needle_raw.len() >= 3
+            && cand_raw.len() >= 3
             && (cand_raw.contains(needle_raw) || needle_raw.contains(cand_raw))
         {
             let diff = cand_raw.len().abs_diff(needle_raw.len());
-            scored.push((5, diff, full_dist, cand));
+            scored.push((6, diff, full_dist, cand));
         }
     }
 
@@ -575,6 +578,47 @@ pub(crate) fn suggest_similar_names(query: &str, candidates: &[&str], limit: usi
         .take(limit)
         .map(|(_, _, _, name)| name.to_owned())
         .collect()
+}
+
+/// Scores identifier similarity by splitting on `_`/`-` tokens (e.g. `yield_time_ms` -> `yield_ms`,
+/// `timeout_secs` -> `timeout_ms`, `file_path` -> `path`).
+///
+/// Matches when every token of the shorter multi-token side appears in the longer side, or when at
+/// least two distinct tokens overlap (or one distinctive `>= 4`-char token overlaps across
+/// single-token/multi-token names such as `file_path` -> `path`). Returns a smaller penalty for
+/// closer token counts.
+fn token_overlap_penalty(needle: &str, candidate: &str) -> Option<usize> {
+    let mut a: Vec<&str> = needle
+        .split(['_', '-'])
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    let mut b: Vec<&str> = candidate
+        .split(['_', '-'])
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    a.sort_unstable();
+    a.dedup();
+    b.sort_unstable();
+    b.dedup();
+
+    let shared = a.iter().filter(|tok| b.contains(tok)).count();
+    if shared == 0 {
+        return None;
+    }
+    let min_len = a.len().min(b.len());
+    let max_len = a.len().max(b.len());
+    let subset_match = min_len >= 2 && shared == min_len;
+    let multi_token_match = shared >= 2;
+    let distinctive_single =
+        min_len == 1 && max_len >= 2 && a.iter().any(|tok| tok.len() >= 4 && b.contains(tok));
+    if subset_match || multi_token_match || distinctive_single {
+        Some((a.len() + b.len()).saturating_sub(shared * 2))
+    } else {
+        None
+    }
 }
 
 const fn max_edit_distance(len: usize) -> usize {

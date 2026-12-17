@@ -137,7 +137,6 @@ where
 
         let (ws_tx, ws_rx) = ws_stream.split();
         let (out_tx, out_rx) = mpsc::channel::<ClientOutCmd>(256);
-        let (pong_tx, pong_rx) = mpsc::channel::<Bytes>(16);
         let (in_tx, in_rx) = mpsc::channel::<Result<In>>(256);
 
         let cancel = CancelToken::new();
@@ -148,7 +147,6 @@ where
         spawn_client_writer(
             ws_tx,
             out_rx,
-            pong_rx,
             in_tx.clone(),
             ClientWriterConfig {
                 ping_interval: config.ping_interval,
@@ -161,7 +159,6 @@ where
         );
         spawn_client_reader(
             ws_rx,
-            pong_tx,
             in_tx,
             ClientReaderConfig {
                 codec: negotiated_codec,
@@ -302,7 +299,6 @@ fn build_ws_request(
 fn spawn_client_writer<S, In>(
     mut ws_tx: S,
     mut out_rx: mpsc::Receiver<ClientOutCmd>,
-    mut pong_rx: mpsc::Receiver<Bytes>,
     in_tx: mpsc::Sender<Result<In>>,
     cfg: ClientWriterConfig,
 ) where
@@ -322,20 +318,6 @@ fn spawn_client_writer<S, In>(
                     let _ = tokio::time::timeout(cfg.write_timeout, ws_tx.close()).await;
                     break;
                 }
-                Some(pong_bytes) = pong_rx.recv() => {
-                    if send_ws(&mut ws_tx, Message::Pong(pong_bytes), cfg.write_timeout)
-                        .await
-                        .is_err()
-                    {
-                        cfg.cancel.cancel();
-                        break;
-                    }
-                }
-                maybe_cmd = out_rx.recv() => {
-                    if !handle_writer_cmd(&mut ws_tx, maybe_cmd, &in_tx, cfg.write_timeout, &cfg.cancel).await {
-                        break;
-                    }
-                }
                 _ = ping_tick.tick() => {
                     let now_ms = elapsed_ms(cfg.origin);
                     let last = cfg.last_activity_ms.load(Ordering::Acquire);
@@ -352,6 +334,11 @@ fn spawn_client_writer<S, In>(
                             "failed to send heartbeat ping".to_owned(),
                         )));
                         cfg.cancel.cancel();
+                        break;
+                    }
+                }
+                maybe_cmd = out_rx.recv() => {
+                    if !handle_writer_cmd(&mut ws_tx, maybe_cmd, &in_tx, cfg.write_timeout, &cfg.cancel).await {
                         break;
                     }
                 }
@@ -411,7 +398,6 @@ struct ClientReaderConfig {
 
 fn spawn_client_reader<R, In>(
     mut ws_rx: R,
-    pong_tx: mpsc::Sender<Bytes>,
     in_tx: mpsc::Sender<Result<In>>,
     cfg: ClientReaderConfig,
 ) where
@@ -444,10 +430,9 @@ fn spawn_client_reader<R, In>(
                                 break;
                             }
                         }
-                        Message::Ping(bytes) => {
-                            let _ = pong_tx.try_send(bytes);
-                        }
-                        Message::Pong(_) | Message::Frame(_) => {}
+                        // `tungstenite` automatically queues and flushes RFC 6455 Pong replies for
+                        // inbound Ping frames; avoid transmitting a duplicate Pong.
+                        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
                         Message::Close(frame) => {
                             let err = map_close_frame_error(frame);
                             let _ = in_tx.send(Err(err)).await;

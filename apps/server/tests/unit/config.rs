@@ -152,11 +152,13 @@ fn validation_catches_schema_bounds_workspace_logging_urls_and_routes() {
 
     let mut bad_timeouts = DaemonConfig::default();
     bad_timeouts.server.ping_interval_secs = 30;
-    bad_timeouts.server.pong_timeout_secs = 30;
+    bad_timeouts.server.pong_timeout_secs = 31;
     assert!(matches!(
         bad_timeouts.validate(),
         Err(ServerError::Validation(_))
     ));
+    bad_timeouts.server.pong_timeout_secs = 32;
+    assert!(bad_timeouts.validate().is_ok());
 
     let mut bad_workspace = DaemonConfig::default();
     bad_workspace.workspace.dir = PathBuf::from("../escape");

@@ -26,9 +26,25 @@ use proto::{
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-/// Default official GitHub Releases static `registry.json` endpoint.
-pub const DEFAULT_REGISTRY_URL: &str =
+const STABLE_REGISTRY_URL: &str =
     "https://github.com/EricSanchezok/o-machine/releases/latest/download/registry.json";
+const PRERELEASE_REGISTRY_URL: &str = concat!(
+    "https://github.com/EricSanchezok/o-machine/releases/download/v",
+    env!("CARGO_PKG_VERSION"),
+    "/registry.json",
+);
+
+/// Default official GitHub Releases static `registry.json` endpoint.
+///
+/// Stable builds (`CARGO_PKG_VERSION_PRE == ""`) target `/releases/latest/download/registry.json`,
+/// while pre-release builds (e.g. `0.1.0-alpha.8`) target their matching release tag
+/// `/releases/download/v<CARGO_PKG_VERSION>/registry.json` because GitHub's `/releases/latest`
+/// excludes pre-releases.
+pub const DEFAULT_REGISTRY_URL: &str = if env!("CARGO_PKG_VERSION_PRE").is_empty() {
+    STABLE_REGISTRY_URL
+} else {
+    PRERELEASE_REGISTRY_URL
+};
 
 const MAX_REGISTRY_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 10;

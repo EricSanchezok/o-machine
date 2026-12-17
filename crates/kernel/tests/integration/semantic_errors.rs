@@ -1087,3 +1087,88 @@ fn all_kernel_builtin_params_schemas_compile_cleanly() -> TestResult {
     assert_eq!(all_names.len(), 9, "expected all 9 built-in capabilities");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_parameter_suggestions_resolve_snake_case_tokens_and_avoid_short_false_positives()
+-> TestResult {
+    let h = TestHarness::new();
+    let exec_spec = CapabilitySpec {
+        name: "exec".to_owned(),
+        description: "Execute command".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "required": ["command"],
+            "properties": {
+                "command": { "type": "string" },
+                "yield_ms": { "type": "integer" },
+                "id": { "type": "string" },
+                "to": { "type": "string" }
+            },
+            "additionalProperties": false
+        }),
+        exposure: None,
+        locks: Vec::new(),
+        interrupt_policy: InterruptPolicy::Cancel,
+        effect: proto::capability::CapabilityEffect::default(),
+        surface: proto::InvocationSurface::Direct,
+    };
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "ws".to_owned(),
+            exposure: AgentExposure::Foreground,
+            interface: None,
+            claim: None,
+            instructions: None,
+            requires: Vec::new(),
+        },
+        vec![Arc::new(StaticCapability {
+            spec: exec_spec,
+            output: "ok".to_owned(),
+        })],
+    )?;
+
+    let (session, _rx) = h.connect_channel("cli:suggest", "cli", "tok-suggest")?;
+    send_text_frame(&h, &session, "s1", "call ws__exec with wrong param").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall::new(
+                    "c_yield",
+                    "ws__exec",
+                    json!({"command": "echo hi", "yield_time_ms": 5000}),
+                ),
+                CapabilityCall::new(
+                    "c_short",
+                    "ws__exec",
+                    json!({"command": "echo hi", "auto_retry": true}),
+                ),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("foreground", ScriptedStep::turn(text_turn("done")));
+    h.kernel.step().await?;
+
+    let last_req = h
+        .oracle
+        .recorded_requests()
+        .pop()
+        .ok_or("missing follow-up request")?;
+    let (e1, _, t1) = find_cap_result(&last_req.items, "c_yield").ok_or("missing c_yield")?;
+    assert!(e1);
+    assert!(
+        t1.contains("yield_ms"),
+        "expected snake_case token overlap to suggest 'yield_ms' for 'yield_time_ms', got: {t1}"
+    );
+
+    let (e2, _, t2) = find_cap_result(&last_req.items, "c_short").ok_or("missing c_short")?;
+    assert!(e2);
+    assert!(
+        !t2.contains("did you mean 'to'") && !t2.contains("did you mean 'id'"),
+        "2-char param names must not produce false substring suggestions for 'auto_retry', got: {t2}"
+    );
+    Ok(())
+}

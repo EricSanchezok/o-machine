@@ -198,18 +198,8 @@ impl ServerDaemon {
             let handle = gateway_server.clone();
             tokio::spawn(async move { handle.serve_listener(listener).await })
         };
-        // Recover local extensions AFTER the gateway listener is accepting `/v1/extension` sockets.
-        let _ = extensions.recover().await?;
-        let self_ops = prepared_self_ops.start(
-            &kernel,
-            resolve_loopback_endpoint(addr),
-            crate::env::build_extension_host_env(),
-        )?;
-
         let shutdown_timeout = Duration::from_secs(opts.config.server.shutdown_timeout_secs);
-        info!(%addr, %machine_id, storage = preflight.storage_backend, workspace = %layout.workspace_dir().display(), "o-machine-server listening");
-
-        Ok(Self {
+        let daemon = Self {
             layout,
             _instance_lock: instance_lock,
             storage,
@@ -219,13 +209,46 @@ impl ServerDaemon {
             preflight,
             kernel,
             extensions,
-            self_ops,
+            self_ops: None,
             gateway_server,
             startup_pairing,
             generated_recovery_key: outcome.recovery_key,
             kernel_task: Some(kernel_task),
             server_task: Some(server_task),
-        })
+        };
+        // Recover local extensions AFTER the gateway listener is accepting `/v1/extension` sockets;
+        // cleanly tear down spawned tasks and storage if recovery or self-ops startup fails.
+        let daemon = daemon
+            .activate_runtime_extensions(prepared_self_ops)
+            .await?;
+
+        info!(%addr, machine_id = %daemon.machine_id, storage = daemon.preflight.storage_backend, workspace = %daemon.layout.workspace_dir().display(), "o-machine-server listening");
+
+        Ok(daemon)
+    }
+
+    async fn activate_runtime_extensions(
+        mut self,
+        prepared_self_ops: crate::self_ops::PreparedSelfOps,
+    ) -> Result<Self> {
+        if let Err(err) = self.extensions.recover().await {
+            let _ = self.shutdown().await;
+            return Err(err);
+        }
+        match prepared_self_ops.start(
+            &self.kernel,
+            resolve_loopback_endpoint(self.addr),
+            crate::env::build_extension_host_env(),
+        ) {
+            Ok(self_ops) => {
+                self.self_ops = self_ops;
+                Ok(self)
+            }
+            Err(err) => {
+                let _ = self.shutdown().await;
+                Err(err)
+            }
+        }
     }
 
     /// Returns the partitioned host [`ServerLayout`] (including isolated `workspace_dir()`).
@@ -407,6 +430,7 @@ impl Drop for ServerDaemon {
             .kernel
             .gateway()
             .unregister_control_service(ORACLE_CONTROL_NAMESPACE);
+        drop(self.self_ops.take());
         self.kernel.gateway().detach_extension_supervisor();
         self.extensions.abort_all();
 

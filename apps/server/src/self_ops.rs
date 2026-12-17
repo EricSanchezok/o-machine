@@ -243,9 +243,24 @@ impl SelfOpsSupervisor {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(GRACEFUL_STOP_TIMEOUT + Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for SelfOpsSupervisor {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
         if let Some(task) = self.task.take() {
-            let _ =
-                tokio::time::timeout(GRACEFUL_STOP_TIMEOUT + Duration::from_secs(2), task).await;
+            task.abort();
         }
     }
 }

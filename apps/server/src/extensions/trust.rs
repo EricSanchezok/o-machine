@@ -89,10 +89,11 @@ impl ExtensionTrustManager {
             .store
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .upsert_key(record.clone())
+        let mut next = guard.clone();
+        next.upsert_key(record.clone())
             .map_err(ServerError::Validation)?;
-        self.persist_locked(&guard)?;
+        self.persist_locked(&next)?;
+        *guard = next;
         Ok(record)
     }
 
@@ -108,9 +109,11 @@ impl ExtensionTrustManager {
             .store
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let removed = guard.remove_key(trimmed);
+        let mut next = guard.clone();
+        let removed = next.remove_key(trimmed);
         if removed {
-            self.persist_locked(&guard)?;
+            self.persist_locked(&next)?;
+            *guard = next;
         }
         Ok(removed)
     }
@@ -126,11 +129,13 @@ impl ExtensionTrustManager {
             .store
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (watermark, changed) = guard
+        let mut next = guard.clone();
+        let (watermark, changed) = next
             .advance_registry_watermark(registry_url, sequence)
             .map_err(ServerError::Validation)?;
         if changed {
-            self.persist_locked(&guard)?;
+            self.persist_locked(&next)?;
+            *guard = next;
         }
         Ok(watermark)
     }

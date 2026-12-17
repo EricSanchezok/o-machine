@@ -337,3 +337,24 @@ async fn registry_client_allows_presigned_https_query_urls_and_loopback_query_re
     let _ = server.await;
     Ok(())
 }
+
+#[cfg(feature = "client")]
+#[test]
+fn default_registry_url_matches_release_channel() {
+    let url = sdk::DEFAULT_REGISTRY_URL;
+    if env!("CARGO_PKG_VERSION_PRE").is_empty() {
+        assert!(
+            url.ends_with("/releases/latest/download/registry.json"),
+            "stable builds must target /releases/latest/download/registry.json, got: {url}"
+        );
+    } else {
+        let expected_suffix = format!(
+            "/releases/download/v{}/registry.json",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(
+            url.ends_with(&expected_suffix),
+            "pre-release builds must target {expected_suffix}, got: {url}"
+        );
+    }
+}

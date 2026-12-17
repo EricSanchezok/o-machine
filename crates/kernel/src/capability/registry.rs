@@ -1079,9 +1079,14 @@ impl CapabilityRegistry {
 
     /// Computes unmet interface prerequisites for capability groups permitted by `policy` that
     /// would be pruned out during fixed-point resolution.
+    ///
+    /// When `only_groups` is `Some(targets)`, only pruned groups named in `targets` are reported
+    /// (preventing unrestricted Bot policies from failing on unrelated online groups whose
+    /// companion extensions happen to be offline).
     pub(crate) fn missing_group_prerequisites_for_bot(
         &self,
         policy: &BotPolicy,
+        only_groups: Option<&[String]>,
     ) -> Vec<(String, Vec<MissingGroupPrerequisite>)> {
         let state = self
             .state
@@ -1094,6 +1099,11 @@ impl CapabilityRegistry {
         let mut report = Vec::new();
         for group_name in initial.keys() {
             if surviving.contains_key(*group_name) {
+                continue;
+            }
+            if let Some(targets) = only_groups
+                && !targets.iter().any(|target| target == group_name)
+            {
                 continue;
             }
             let Some(group) = state.groups.get(*group_name) else {
@@ -1382,6 +1392,13 @@ impl CapabilityRegistry {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .groups
+            .values()
+            .any(|g| matches!(&g.owner_node, Some((owner, existing_epoch)) if owner == source_id && *existing_epoch > epoch))
+        {
+            return Ok(false);
+        }
         for (namespaced_name, _) in &compiled_groups {
             if let Some(existing) = state.groups.get(namespaced_name) {
                 let owned_by_same =
