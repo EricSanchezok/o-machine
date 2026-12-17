@@ -51,3 +51,7 @@ dbg_macro = "deny"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
+
+[profile.release]
+# Strip debug symbols for ~40-60% smaller desktop installers while keeping fast parallel codegen.
+strip = "symbols"

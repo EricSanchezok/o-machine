@@ -82,7 +82,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git checkout -b "${BRANCH}"
-          git add Cargo.toml Cargo.lock CHANGELOG.md extensions/*/extension.toml .claude-plugin/plugin.json .claude-plugin/marketplace.json
+          git add Cargo.toml Cargo.lock CHANGELOG.md extensions/*/extension.toml .claude-plugin/plugin.json .claude-plugin/marketplace.json apps/homie/Cargo.toml apps/homie/Cargo.lock apps/homie/desktop/tauri.conf.json apps/homie/web/package.json
           git commit -m "chore(release): prepare ${TAG}"
           git push -u origin "${BRANCH}" --force-with-lease
 

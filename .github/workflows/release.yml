@@ -77,6 +77,8 @@ jobs:
               "Governance Gates",
               "Rust Lint & Test",
               "Workflow & Release Lint",
+              "Homie Rust Lint & Test",
+              "Homie Web Check",
           ]
           deadline = time.time() + 480  # wait up to 8m if CI is still finishing on a fresh merge
           startup_grace = time.time() + 90
@@ -227,6 +229,10 @@ jobs:
             cp target/release/oms target/release/om target/release/oms-ext-ops target/release/oms-ext-workspace target/release/oms-ext-browser linux-container-bins/
           fi
 
+          # 4. Stage lean `oms-ext-workspace` sidecar binary for `build-homie` (zero recompile)
+          mkdir -p homie-sidecar-bin
+          cp "target/release/oms-ext-workspace${EXE_EXT}" homie-sidecar-bin/
+
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -242,9 +248,171 @@ jobs:
           path: linux-container-bins/
           retention-days: 1
 
+      - name: Upload prebuilt workspace sidecar for Homie packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-bin-${{ matrix.platform }}
+          path: homie-sidecar-bin/
+          retention-days: 1
+
+  build-homie:
+    name: Build Homie (${{ matrix.platform }})
+    needs: [preflight, build-artifacts]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            target_triple: x86_64-unknown-linux-gnu
+            exe_ext: ""
+            bundles: "deb,appimage"
+          - platform: linux-aarch64
+            runner: ubuntu-22.04-arm
+            target_triple: aarch64-unknown-linux-gnu
+            exe_ext: ""
+            bundles: "deb,appimage"
+          - platform: macos-aarch64
+            runner: macos-15
+            target_triple: aarch64-apple-darwin
+            exe_ext: ""
+            bundles: "app,dmg"
+          - platform: windows-x86_64
+            runner: windows-2022
+            target_triple: x86_64-pc-windows-msvc
+            exe_ext: ".exe"
+            bundles: "nsis"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Tauri Linux system dependencies
+        if: startsWith(matrix.platform, 'linux-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            patchelf \
+            libfuse2
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+
+      - name: Rust build cache (Homie release-isolated)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/homie
+          prefix-key: v1-homie-release
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "11.7.0"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/homie/web/pnpm-lock.yaml
+
+      - name: Download prebuilt workspace sidecar (zero recompile)
+        uses: actions/download-artifact@v4
+        with:
+          name: workspace-bin-${{ matrix.platform }}
+          path: prebuilt-sidecar
+
+      - name: Stage bundled oms-ext-workspace sidecar for Tauri externalBin
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target_triple }}
+          EXE_EXT: ${{ matrix.exe_ext }}
+        run: |
+          set -euo pipefail
+          mkdir -p apps/homie/desktop/binaries
+          DST="apps/homie/desktop/binaries/oms-ext-workspace-${TARGET_TRIPLE}${EXE_EXT}"
+          cp "prebuilt-sidecar/oms-ext-workspace${EXE_EXT}" "${DST}"
+          if [ -z "${EXE_EXT}" ]; then
+            chmod 0755 "${DST}"
+          fi
+          ls -lh "${DST}"
+
+      - name: Install Homie web dependencies
+        shell: bash
+        run: pnpm --dir apps/homie/web install --frozen-lockfile
+
+      - name: Build Homie desktop installers (Tauri v2)
+        shell: bash
+        env:
+          BUNDLES: ${{ matrix.bundles }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: |
+          set -euo pipefail
+          node apps/homie/scripts/run-tauri.mjs build --ci --config tauri.release.conf.json --bundles "${BUNDLES}"
+
+      - name: Normalize and verify Homie installers
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TARGET_DIR="$(cargo metadata --manifest-path apps/homie/Cargo.toml --no-deps --format-version 1 | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).target_directory)')"
+          BUNDLE_DIR="${TARGET_DIR}/release/bundle"
+          mkdir -p dist/homie
+
+          case "${PLATFORM}" in
+            macos-aarch64)
+              APP_BUNDLE="${BUNDLE_DIR}/macos/Homie.app"
+              test -d "${APP_BUNDLE}" || { echo "Missing Homie.app bundle" >&2; exit 1; }
+              test -x "${APP_BUNDLE}/Contents/MacOS/homie" || { echo "Missing homie binary in Homie.app" >&2; exit 1; }
+              test -x "${APP_BUNDLE}/Contents/MacOS/oms-ext-workspace" || { echo "Missing bundled oms-ext-workspace sidecar in Homie.app" >&2; exit 1; }
+              test -f "${APP_BUNDLE}/Contents/Resources/icon.icns" || { echo "Missing icon.icns in Homie.app" >&2; exit 1; }
+              COPYFILE_DISABLE=1 tar -czf "dist/homie/o-machine-homie-${RELEASE_TAG}-macos-aarch64.app.tar.gz" -C "${BUNDLE_DIR}/macos" Homie.app
+
+              DMG_FILE="$(find "${BUNDLE_DIR}/dmg" -maxdepth 1 -type f -name '*.dmg' | head -n 1)"
+              test -n "${DMG_FILE}" && test -f "${DMG_FILE}" || { echo "Missing macOS .dmg installer" >&2; exit 1; }
+              cp "${DMG_FILE}" "dist/homie/o-machine-homie-${RELEASE_TAG}-macos-aarch64.dmg"
+              ;;
+            windows-x86_64)
+              SETUP_EXE="$(find "${BUNDLE_DIR}/nsis" -maxdepth 1 -type f -name '*-setup.exe' | head -n 1)"
+              test -n "${SETUP_EXE}" && test -f "${SETUP_EXE}" || { echo "Missing Windows NSIS installer" >&2; exit 1; }
+              cp "${SETUP_EXE}" "dist/homie/o-machine-homie-${RELEASE_TAG}-windows-x86_64-setup.exe"
+              ;;
+            linux-*)
+              DEB_FILE="$(find "${BUNDLE_DIR}/deb" -maxdepth 1 -type f -name '*.deb' | head -n 1)"
+              test -n "${DEB_FILE}" && test -f "${DEB_FILE}" || { echo "Missing Linux .deb package" >&2; exit 1; }
+              cp "${DEB_FILE}" "dist/homie/o-machine-homie-${RELEASE_TAG}-${PLATFORM}.deb"
+
+              APPIMAGE_FILE="$(find "${BUNDLE_DIR}/appimage" -maxdepth 1 -type f -name '*.AppImage' | head -n 1)"
+              test -n "${APPIMAGE_FILE}" && test -f "${APPIMAGE_FILE}" || { echo "Missing Linux .AppImage bundle" >&2; exit 1; }
+              cp "${APPIMAGE_FILE}" "dist/homie/o-machine-homie-${RELEASE_TAG}-${PLATFORM}.AppImage"
+              chmod 0755 "dist/homie/o-machine-homie-${RELEASE_TAG}-${PLATFORM}.AppImage"
+              ;;
+            *)
+              echo "Unsupported Homie platform: ${PLATFORM}" >&2
+              exit 1
+              ;;
+          esac
+          ls -lh dist/homie/
+
+      - name: Upload Homie platform installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: homie-${{ matrix.platform }}
+          path: dist/homie/
+          retention-days: 7
+
   assemble-and-draft:
     name: Assemble, Sign, Verify & Draft Release
-    needs: [preflight, build-artifacts]
+    needs: [preflight, build-artifacts, build-homie]
     if: needs.preflight.outputs.is_tag_release == 'true'
     runs-on: ubuntu-latest
     environment: release
@@ -265,6 +433,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
+          path: staged-artifacts
+
+      - name: Download all Homie desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: homie-*
           path: staged-artifacts
 
       - name: Extract built-in official Ed25519 trust root
@@ -336,6 +510,22 @@ jobs:
           done
           rm -rf "${SMOKE_DIR}"
 
+          for homie_asset in \
+            "o-machine-homie-${RELEASE_TAG}-macos-aarch64.dmg" \
+            "o-machine-homie-${RELEASE_TAG}-macos-aarch64.app.tar.gz" \
+            "o-machine-homie-${RELEASE_TAG}-windows-x86_64-setup.exe" \
+            "o-machine-homie-${RELEASE_TAG}-linux-x86_64.deb" \
+            "o-machine-homie-${RELEASE_TAG}-linux-x86_64.AppImage" \
+            "o-machine-homie-${RELEASE_TAG}-linux-aarch64.deb" \
+            "o-machine-homie-${RELEASE_TAG}-linux-aarch64.AppImage"; do
+            test -s "release-files/${homie_asset}" || { echo "Missing Homie asset: ${homie_asset}" >&2; exit 1; }
+          done
+          DEB_CONTENTS="$(dpkg-deb -c "release-files/o-machine-homie-${RELEASE_TAG}-linux-x86_64.deb")"
+          echo "${DEB_CONTENTS}" | grep -q '/usr/bin/homie'
+          echo "${DEB_CONTENTS}" | grep -q '/usr/bin/oms-ext-workspace'
+          echo "${DEB_CONTENTS}" | grep -q '/usr/share/icons/hicolor/128x128/apps/'
+          echo "Verified 7 Homie desktop installers + Linux .deb contents (homie, oms-ext-workspace, icons)."
+
       - name: Attest SLSA Build Provenance for release assets
         uses: actions/attest-build-provenance@v2
         with:
@@ -372,7 +562,7 @@ jobs:
 
   verify-dryrun:
     name: Assemble & Verify Dry-Run (No Publish)
-    needs: [preflight, build-artifacts]
+    needs: [preflight, build-artifacts, build-homie]
     if: needs.preflight.outputs.is_tag_release != 'true'
     runs-on: ubuntu-latest
     steps:
@@ -388,6 +578,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
+          path: staged-artifacts
+
+      - name: Download all Homie desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: homie-*
           path: staged-artifacts
 
       - name: Sign with ephemeral key and run full verification suite
@@ -436,6 +632,22 @@ jobs:
             "${EXT_DIR}/bin/oms-ext-${ext}" --version
           done
           rm -rf "${SMOKE_DIR}"
+
+          for homie_asset in \
+            "o-machine-homie-${RELEASE_TAG}-macos-aarch64.dmg" \
+            "o-machine-homie-${RELEASE_TAG}-macos-aarch64.app.tar.gz" \
+            "o-machine-homie-${RELEASE_TAG}-windows-x86_64-setup.exe" \
+            "o-machine-homie-${RELEASE_TAG}-linux-x86_64.deb" \
+            "o-machine-homie-${RELEASE_TAG}-linux-x86_64.AppImage" \
+            "o-machine-homie-${RELEASE_TAG}-linux-aarch64.deb" \
+            "o-machine-homie-${RELEASE_TAG}-linux-aarch64.AppImage"; do
+            test -s "release-files/${homie_asset}" || { echo "Missing Homie asset: ${homie_asset}" >&2; exit 1; }
+          done
+          DEB_CONTENTS="$(dpkg-deb -c "release-files/o-machine-homie-${RELEASE_TAG}-linux-x86_64.deb")"
+          echo "${DEB_CONTENTS}" | grep -q '/usr/bin/homie'
+          echo "${DEB_CONTENTS}" | grep -q '/usr/bin/oms-ext-workspace'
+          echo "${DEB_CONTENTS}" | grep -q '/usr/share/icons/hicolor/128x128/apps/'
+          echo "Verified 7 Homie desktop installers + Linux .deb contents (homie, oms-ext-workspace, icons)."
 
       - name: Upload dry-run assembled artifacts
         uses: actions/upload-artifact@v4

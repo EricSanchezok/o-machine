@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/o-machine-icon.png" alt="O-Machine" width="112" />
+
 # O-Machine
 
 **Cloud-authoritative, headless Rust microkernel for a continuous personal AI agent**
@@ -46,6 +48,8 @@ om update --check
 om update
 om agent-skills status
 ```
+
+- **Homie Desktop App** (macOS Apple Silicon `.dmg` / `.app.tar.gz`, Windows `-setup.exe`, Linux `.deb` / `.AppImage`, with bundled `oms-ext-workspace` sidecar and SHA-256 / SLSA provenance): download from [GitHub Releases](https://github.com/EricSanchezok/o-machine/releases) — see [apps/homie/README.md](apps/homie/README.md) for platform install notes (including macOS first-launch Gatekeeper guidance for unsigned builds).
 
 See [deploy/README.md](deploy/README.md) for Docker Compose Auto-HTTPS VPS deployment (`deploy/setup.sh`) and SLSA provenance verification.
 
@@ -127,11 +131,11 @@ o-machine/
 │   ├── host/               # Feature-split leaf host-OS primitives (atomic 0600 fs, env descriptors, TUI/QR, bundles, process draining)
 │   └── sdk/                # Unified official zero-kernel SDK (`client`, `ext`, `ext-daemon`, `ext-cli`)
 ├── extensions/             # Hot-pluggable out-of-process extensions (`memory`, `scheduler`, `todo`, `mcp`, `workspace`, `browser`, `realtime`, `embodied`)
-├── apps/                   # Shippable executables & client surfaces (`server` / `oms`, `cli` / `om`, future `node` / `desktop` / `mobile`)
+├── apps/                   # Shippable executables & client surfaces (`server` / `oms`, `cli` / `om`, `homie` Tauri v2 desktop companion, future `node` / `mobile`)
 ├── skills/                 # External AI coding-agent skills embedded into `om` (`omachine-shared`, `omachine-setup`, `omachine-ops`)
 ├── deploy/                 # Docker stacks, system service units & cross-platform installers
-├── docs/                   # Architecture map, roadmap, testing policy, specs, MADR decision log, postmortems
-└── scripts/                # Deterministic repository governance gates
+├── docs/                   # Architecture map, roadmap, testing policy, specs, MADR decision log, postmortems, brand assets (`docs/assets/`)
+└── scripts/                # Deterministic repository governance gates, release/icon generators
 ```
 
 ---

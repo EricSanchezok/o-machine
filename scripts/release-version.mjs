@@ -175,6 +175,10 @@ async function readExtensionVersions(repoRoot) {
 
 const CLAUDE_PLUGIN_MANIFEST = '.claude-plugin/plugin.json';
 const CLAUDE_MARKETPLACE_MANIFEST = '.claude-plugin/marketplace.json';
+const HOMIE_CARGO_TOML = 'apps/homie/Cargo.toml';
+const HOMIE_CARGO_LOCK = 'apps/homie/Cargo.lock';
+const HOMIE_TAURI_CONF = 'apps/homie/desktop/tauri.conf.json';
+const HOMIE_WEB_PACKAGE = 'apps/homie/web/package.json';
 
 async function readClaudePluginVersions(repoRoot) {
   const out = [];
@@ -221,8 +225,47 @@ async function bumpClaudePluginVersions(repoRoot, nextVersion) {
   await writeFile(marketplacePath, `${JSON.stringify(marketplaceJson, null, 2)}\n`, 'utf8');
 }
 
-async function readCargoLockWorkspaceVersions(repoRoot) {
-  const lockPath = path.join(repoRoot, 'Cargo.lock');
+async function readHomieVersions(repoRoot) {
+  const out = [];
+
+  const cargoRaw = await readFile(path.join(repoRoot, HOMIE_CARGO_TOML), 'utf8');
+  out.push({
+    rel: HOMIE_CARGO_TOML,
+    version: readSectionVersion(cargoRaw, '[workspace.package]', HOMIE_CARGO_TOML),
+  });
+
+  for (const rel of [HOMIE_TAURI_CONF, HOMIE_WEB_PACKAGE]) {
+    const json = JSON.parse(await readFile(path.join(repoRoot, rel), 'utf8'));
+    if (typeof json.version !== 'string' || !json.version.trim()) {
+      throw new Error(`${rel}: missing string 'version' field`);
+    }
+    out.push({ rel, version: json.version.trim() });
+  }
+
+  return out;
+}
+
+async function bumpHomieVersions(repoRoot, nextVersion) {
+  const cargoPath = path.join(repoRoot, HOMIE_CARGO_TOML);
+  const cargoRaw = await readFile(cargoPath, 'utf8');
+  const cargoUpdated = replaceSectionVersion(
+    cargoRaw,
+    '[workspace.package]',
+    nextVersion,
+    HOMIE_CARGO_TOML,
+  );
+  await writeFile(cargoPath, cargoUpdated, 'utf8');
+
+  for (const rel of [HOMIE_TAURI_CONF, HOMIE_WEB_PACKAGE]) {
+    const filePath = path.join(repoRoot, rel);
+    const json = JSON.parse(await readFile(filePath, 'utf8'));
+    json.version = nextVersion;
+    await writeFile(filePath, `${JSON.stringify(json, null, 2)}\n`, 'utf8');
+  }
+}
+
+async function readCargoLockWorkspaceVersions(repoRoot, lockRel = 'Cargo.lock') {
+  const lockPath = path.join(repoRoot, lockRel);
   const raw = await readFile(lockPath, 'utf8');
   const blocks = raw.split(/\r?\n\[\[package\]\]\r?\n/);
   const out = [];
@@ -400,7 +443,17 @@ async function runCheck(flags) {
     }
   }
 
-  const lockMembers = await readCargoLockWorkspaceVersions(REPO_ROOT);
+  const homieVersions = await readHomieVersions(REPO_ROOT);
+  for (const entry of homieVersions) {
+    parseSemVer(entry.version);
+    if (entry.version !== parsedWorkspace.version) {
+      throw new Error(
+        `version drift: ${entry.rel} has version '${entry.version}', expected workspace version '${parsedWorkspace.version}'`,
+      );
+    }
+  }
+
+  const lockMembers = await readCargoLockWorkspaceVersions(REPO_ROOT, 'Cargo.lock');
   if (lockMembers.length === 0) {
     throw new Error('Cargo.lock contains zero workspace member entries');
   }
@@ -408,6 +461,18 @@ async function runCheck(flags) {
     if (member.version !== parsedWorkspace.version) {
       throw new Error(
         `Cargo.lock drift: workspace package '${member.name}' has version '${member.version}', expected '${parsedWorkspace.version}' (run 'cargo update --workspace')`,
+      );
+    }
+  }
+
+  const homieLockMembers = await readCargoLockWorkspaceVersions(REPO_ROOT, HOMIE_CARGO_LOCK);
+  if (homieLockMembers.length === 0) {
+    throw new Error(`${HOMIE_CARGO_LOCK} contains zero workspace member entries`);
+  }
+  for (const member of homieLockMembers) {
+    if (member.version !== parsedWorkspace.version) {
+      throw new Error(
+        `${HOMIE_CARGO_LOCK} drift: local package '${member.name}' has version '${member.version}', expected '${parsedWorkspace.version}' (run 'cargo update --manifest-path apps/homie/Cargo.toml --workspace')`,
       );
     }
   }
@@ -433,7 +498,7 @@ async function runCheck(flags) {
   }
 
   console.log(
-    `release-version check OK (workspace=${parsedWorkspace.version}, extensions=${extensions.length}${typeof flags.tag === 'string' ? `, tag=${flags.tag}` : ''})`,
+    `release-version check OK (workspace=${parsedWorkspace.version}, extensions=${extensions.length}, homie=ok${typeof flags.tag === 'string' ? `, tag=${flags.tag}` : ''})`,
   );
 }
 
@@ -479,9 +544,14 @@ async function runBump(positionals, flags) {
   }
 
   await bumpClaudePluginVersions(REPO_ROOT, info.version);
+  await bumpHomieVersions(REPO_ROOT, info.version);
 
   if (!flags['skip-cargo-lock']) {
     execFileSync('cargo', ['update', '--workspace'], {
+      cwd: REPO_ROOT,
+      stdio: ['ignore', 'inherit', 'inherit'],
+    });
+    execFileSync('cargo', ['update', '--manifest-path', HOMIE_CARGO_TOML, '--workspace'], {
       cwd: REPO_ROOT,
       stdio: ['ignore', 'inherit', 'inherit'],
     });
@@ -505,7 +575,7 @@ async function runBump(positionals, flags) {
   await writeFile(changelogPath, updatedChangelog, 'utf8');
 
   console.log(
-    `bumped workspace + ${manifests.length} extensions + .claude-plugin + Cargo.lock + CHANGELOG.md -> v${info.version} (prev=${prevTag || 'none'})`,
+    `bumped workspace + ${manifests.length} extensions + .claude-plugin + apps/homie + Cargo.lock + CHANGELOG.md -> v${info.version} (prev=${prevTag || 'none'})`,
   );
 }
 

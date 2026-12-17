@@ -50,9 +50,9 @@ o-machine/
 ├── skills/                 # External user-facing AI coding-agent skills (`omachine-shared`, `omachine-setup`, `omachine-ops`) embedded into `om` and exported via `.claude-plugin/` + `INSTALL_PROMPT.md` (disjoint from `.agents/skills/` repo governance; see ADR 0041)
 ├── experiments/            # Standalone Python (`uv`) evaluation and discrete-event simulation suite decoupled from the Rust Cargo workspace (`config.py`, `simulation/`, `plotting/`, `tests/`)
 ├── evals/                  # Standalone Python (`uv`) manual live-LLM end-to-end verification, concurrency telemetry, and visual regression dashboard (`default.toml`, `om-eval`, `suites/{concurrency,runtime}`, `plotting.py`, `tests/`) decoupled from Cargo & PR CI
-├── docs/                   # Architecture map, testing policy, specs, MADR decisions, postmortems
-├── .github/workflows/      # Multi-contributor CI (`ci.yml` incl. `actionlint`/PR title/conditional Docker checks), cloud Release PR automation (`prepare-release.yml`), and atomic Draft→Verify→SLSA→Publish pipeline (`release.yml`)
-├── scripts/                # Deterministic repository governance gates, SemVer/Changelog release manager (`release-version.mjs`), and pure-Node Ed25519 extension packager/verifier (`build-extension-bundle.mjs`)
+├── docs/                   # Architecture map, testing policy, specs, MADR decisions, postmortems, and single-source brand assets (`docs/assets/o-machine-master.png`, `o-machine-icon.png`)
+├── .github/workflows/      # Multi-contributor CI (`ci.yml` incl. `actionlint`/PR title/Homie checks/conditional Docker checks), cloud Release PR automation (`prepare-release.yml` with Homie lockstep), and atomic Draft→Verify→SLSA→Publish pipeline (`release.yml` incl. 4-platform Tauri v2 Homie installers with bundled `oms-ext-workspace` sidecar)
+├── scripts/                # Deterministic repository governance gates, SemVer/Changelog release manager (`release-version.mjs`), deterministic cross-platform icon generator (`generate-icons.py`), and pure-Node Ed25519 extension packager/verifier (`build-extension-bundle.mjs`)
 ├── rust-toolchain.toml     # Pinned Rust `1.98.1` toolchain (`rustfmt` + `clippy`) for reproducible builds
 └── CHANGELOG.md            # Keep-a-Changelog release history maintained by `scripts/release-version.mjs`
 ```
