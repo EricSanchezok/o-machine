@@ -4,6 +4,7 @@
 
 mod logging;
 mod oauth_loopback;
+mod tray_assets;
 mod window_controllers;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

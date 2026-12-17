@@ -2994,6 +2994,7 @@ name = "o-machine-homie-desktop"
 version = "0.1.0"
 dependencies = [
  "host",
+ "image",
  "o-machine-homie-core",
  "objc2-app-kit",
  "serde",

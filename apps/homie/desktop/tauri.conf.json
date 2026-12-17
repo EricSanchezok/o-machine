@@ -88,8 +88,26 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "Productivity",
+    "publisher": "O-Machine",
+    "copyright": "Copyright (c) O-Machine Contributors (MPL-2.0)",
+    "shortDescription": "O-Machine desktop companion app",
+    "longDescription": "Homie is O-Machine's first-party cross-platform desktop companion featuring an ambient desktop pet, native system tray, multimodal chat, and specialist Bot workbench.",
     "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    },
+    "linux": {
+      "deb": {
+        "section": "utils"
+      }
+    }
   }
 }

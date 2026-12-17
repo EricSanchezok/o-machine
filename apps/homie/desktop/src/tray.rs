@@ -14,6 +14,14 @@ const TRAY_OPEN_PANEL: &str = "open_panel";
 const TRAY_TOGGLE_PET: &str = "toggle_pet";
 const TRAY_QUIT: &str = "quit";
 
+#[cfg(target_os = "macos")]
+const TRAY_AUTOSAVE_NAME: &str = "dev.omachine.homie.tray";
+
+#[cfg(target_os = "macos")]
+const TRAY_ICON: tauri::image::Image<'_> = tauri::include_image!("icons/tray-template.png");
+#[cfg(not(target_os = "macos"))]
+const TRAY_ICON: tauri::image::Image<'_> = tauri::include_image!("icons/tray-color.png");
+
 /// Registers Homie's native system tray icon and minimal 3-item menu.
 pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_panel = MenuItem::with_id(app, TRAY_OPEN_PANEL, "打开 Homie", true, None::<&str>)?;
@@ -22,7 +30,8 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, TRAY_QUIT, "退出 Homie", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open_panel, &toggle_pet, &quit])?;
 
-    let mut builder = TrayIconBuilder::new()
+    let builder = TrayIconBuilder::new()
+        .tooltip("Homie")
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app_handle, event| match event.id().as_ref() {
@@ -32,9 +41,12 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             _ => {}
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
-    }
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .icon_templated(TRAY_ICON)
+        .autosave_name(TRAY_AUTOSAVE_NAME);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.icon(TRAY_ICON);
 
     let _tray = builder.build(app)?;
     Ok(())
