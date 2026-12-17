@@ -22,14 +22,15 @@ use kernel::store::{BlobStore, BotStatus, Timeline};
 use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_scheduler::{
-    CalendarRequest, ExportFormat, HEARTBEAT_JOB_KEY, HEARTBEAT_MANAGED_BY, JobCancelBatchRequest,
-    JobCancelRequest, JobCreateRequest, JobGetRequest, JobListRequest, JobPreviewRequest,
-    JobRecord, JobStatus, JobStatusFilter, JobTriggerRequest, JobUpdateRequest, MisfirePolicy,
-    OWNER_SCOPE_USER, OnBotClose, OverlapPolicy, QuietPolicy, RunGetRequest, RunListRequest,
-    RunOutcome, SCHEDULER_JOBS_GROUP, SCHEDULER_WAKE_GROUP, SchedulerControlClient as _,
-    SchedulerExportRequest, SchedulerManager, SchedulerRuntimeConfig, SchedulerStatsRequest,
-    SchedulerStore as _, SqliteSchedulerStore, TOOL_JOBS_CANCEL, TOOL_JOBS_CREATE, TOOL_JOBS_LIST,
-    TOOL_JOBS_UPDATE, TOOL_WAKE_LIST, TOOL_WAKE_SET, TargetSpec, TriggerInput, TriggerSpec, now_ms,
+    CalendarRequest, ExportFormat, FiredReason, HEARTBEAT_JOB_KEY, HEARTBEAT_MANAGED_BY,
+    JobCancelBatchRequest, JobCancelRequest, JobCreateRequest, JobGetRequest, JobListRequest,
+    JobPreviewRequest, JobRecord, JobStatus, JobStatusFilter, JobTriggerRequest, JobUpdateRequest,
+    MisfirePolicy, OWNER_SCOPE_USER, OnBotClose, OverlapPolicy, QuietPolicy, RunGetRequest,
+    RunListRequest, RunOutcome, SCHEDULER_JOBS_GROUP, SCHEDULER_WAKE_GROUP,
+    SchedulerControlClient as _, SchedulerExportRequest, SchedulerManager, SchedulerRuntimeConfig,
+    SchedulerStatsRequest, SchedulerStore as _, SqliteSchedulerStore, TOOL_JOBS_CANCEL,
+    TOOL_JOBS_CREATE, TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TOOL_WAKE_LIST, TOOL_WAKE_SET, TargetSpec,
+    TriggerInput, TriggerSpec, now_ms,
 };
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::control::{BotSpawnRequest, TimelineSubmitRequest};
@@ -999,6 +1000,7 @@ async fn scenario_5_idle_gating_misfire_run_once_and_circuit_breaker() -> TestRe
         next_fire_at: None,
         next_fire_in_secs: None,
         pending_coalesce: false,
+        pending_delivery: None,
         active_ephemeral_bot_id: None,
         run_count: 0,
         consecutive_failures: 0,
@@ -1037,6 +1039,7 @@ async fn scenario_5_idle_gating_misfire_run_once_and_circuit_breaker() -> TestRe
         next_fire_at: None,
         next_fire_in_secs: None,
         pending_coalesce: false,
+        pending_delivery: None,
         active_ephemeral_bot_id: None,
         run_count: 0,
         consecutive_failures: 0,
@@ -1078,6 +1081,7 @@ async fn scenario_5_idle_gating_misfire_run_once_and_circuit_breaker() -> TestRe
         next_fire_at: None,
         next_fire_in_secs: None,
         pending_coalesce: false,
+        pending_delivery: None,
         active_ephemeral_bot_id: Some(BotId::new("bot_gone_before_restart")?),
         run_count: 0,
         consecutive_failures: 0,
@@ -1131,14 +1135,19 @@ async fn scenario_5_idle_gating_misfire_run_once_and_circuit_breaker() -> TestRe
         "scheduler-triggered Foreground turn must NOT count as external user activity"
     );
 
-    // 3. Trip circuit breaker (`circuit_breaker_threshold = 2`) and confirm Zone 3A ALERT!
-    h.admin
-        .scheduler_job_update(&JobUpdateRequest {
-            job_id: Some("job_0000000000cb".to_owned()),
-            paused: Some(false),
-            ..JobUpdateRequest::default()
-        })
-        .await?;
+    // 3. Resuming a job targeting a missing/closed Bot is rejected; manually triggering it twice
+    //    still trips `circuit_breaker_threshold = 2` (`circuit_open`) and surfaces Zone 3A ALERT!
+    assert!(
+        h.admin
+            .scheduler_job_update(&JobUpdateRequest {
+                job_id: Some("job_0000000000cb".to_owned()),
+                paused: Some(false),
+                ..JobUpdateRequest::default()
+            })
+            .await
+            .is_err(),
+        "resuming a job whose target Bot does not exist must be rejected"
+    );
     for _ in 0..2 {
         let resp = h
             .admin
@@ -2011,6 +2020,7 @@ fn seed_custom_source_job(
         next_fire_at: None,
         next_fire_in_secs: None,
         pending_coalesce: false,
+        pending_delivery: None,
         active_ephemeral_bot_id: None,
         run_count: 0,
         consecutive_failures: 0,
@@ -2234,6 +2244,788 @@ async fn scenario_10_live_custom_signal_discovery_surfaces_in_scheduler_context(
     assert!(
         cleared.is_some(),
         "disconnecting signal provider must remove stale signals from <scheduler_context>"
+    );
+
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn scenario_12_hardening_timezone_flag_startup_gate_and_first_boot_idle_cutoff() -> TestResult
+{
+    // 1. Before `on_registered` completes, `run_loop` stays gated (`connected_and_reconciled == false`)
+    //    and never dispatches overdue jobs prematurely.
+    let gate_tmp = tempdir()?;
+    let gate_store =
+        Arc::new(SqliteSchedulerStore::open(gate_tmp.path().join("scheduler.db")).await?);
+    let due_job = seed_custom_source_job(
+        "job_gate_due_01",
+        "Must wait for connect gate",
+        now_ms() - 500,
+        TargetSpec::Signal {
+            slug: "gate_check".to_owned(),
+            data: json!({}),
+        },
+    );
+    gate_store.upsert_job(due_job, None).await?;
+    let dummy_client = OMachineClient::new(ClientConfig::new("http://127.0.0.1:9", "tok_unused"))?;
+    let gate_mgr = SchedulerManager::spawn(
+        Arc::clone(&gate_store) as Arc<dyn om_ext_scheduler::SchedulerStore>,
+        dummy_client,
+        SourceId::new("ext:scheduler")?,
+        SchedulerRuntimeConfig {
+            default_timezone: Some("UTC".to_owned()),
+            heartbeat_enabled: false,
+            ..SchedulerRuntimeConfig::default()
+        },
+    )
+    .await?;
+    assert!(!gate_mgr.is_connected_and_reconciled());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let pre_runs = gate_store.list_runs(&RunListRequest::default()).await?;
+    assert!(
+        pre_runs.runs.is_empty(),
+        "run_loop must not fire jobs before connect + reconciliation completes"
+    );
+    gate_mgr.shutdown().await;
+    drop(gate_mgr);
+    if let Ok(owned) = Arc::try_unwrap(gate_store) {
+        let _ = owned.close().await;
+    }
+
+    // 2. Unconfigured timezone reports `timezone_configured == false`, disconnect resets the gate,
+    //    and `first_boot_ms` serves as inactivity cutoff baseline on untouched installs.
+    let tmp = tempdir()?;
+    let ten_days_ago = now_ms() - 10 * 86_400_000;
+    let cfg = SchedulerRuntimeConfig {
+        default_timezone: None,
+        heartbeat_enabled: true,
+        heartbeat_skip_if_idle_days: 7,
+        ..SchedulerRuntimeConfig::default()
+    };
+    let h = SchedulerHarness::start(
+        tmp.path(),
+        cfg,
+        vec![],
+        vec![("first_boot_ms", ten_days_ago.to_string())],
+    )
+    .await?;
+
+    let status = h.admin.scheduler_status().await?;
+    assert!(!status.timezone_configured);
+    assert!(status.last_external_fg_activity_ms.is_none());
+    let test_cfg = h.admin.scheduler_test_config().await?;
+    assert!(!test_cfg.timezone_configured);
+
+    assert!(h.manager.is_connected_and_reconciled());
+    h.manager.mark_disconnected();
+    assert!(!h.manager.is_connected_and_reconciled());
+    h.manager.on_registered(2, true).await;
+    assert!(h.manager.is_connected_and_reconciled());
+
+    // Due Heartbeat with zero external activity ever recorded (only `first_boot_ms` 10d ago)
+    // short-circuits with `SkippedIdleInactive` and 0 LLM turns.
+    let hb_id = status
+        .heartbeat
+        .job_id
+        .as_deref()
+        .ok_or("expected managed heartbeat job_id")?;
+    let mut hb_job = h
+        .store
+        .get_job(hb_id)
+        .await?
+        .ok_or("expected managed heartbeat job")?;
+    hb_job.next_fire_at_ms = Some(now_ms() - 100);
+    h.store.update_job(hb_job).await?;
+    let _ = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "Nudge loop".to_owned(),
+            trigger: TriggerInput::At {
+                at: None,
+                after_secs: Some(300_000),
+            },
+            target: TargetSpec::Signal {
+                slug: "nudge_boot".to_owned(),
+                data: json!({}),
+            },
+            key: Some("nudge-boot".to_owned()),
+            priority: None,
+            quiet_policy: None,
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+
+    let mut saw_idle_skip = false;
+    for _ in 0..40 {
+        let runs = h
+            .admin
+            .scheduler_run_list(&RunListRequest {
+                job_id: Some(hb_id.to_owned()),
+                ..RunListRequest::default()
+            })
+            .await?;
+        if runs
+            .runs
+            .iter()
+            .any(|r| r.outcome == RunOutcome::SkippedIdleInactive)
+        {
+            saw_idle_skip = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_idle_skip,
+        "untouched install past first_boot_ms + heartbeat_skip_if_idle_days must skip Heartbeat"
+    );
+    assert_eq!(h.oracle.seen_count(), 0);
+
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn scenario_13_hardening_wake_policies_quiet_signal_preservation_and_cooldown() -> TestResult
+{
+    let tmp = tempdir()?;
+    let now = now_ms();
+    let cur_min_of_day = u16::try_from((now / 60_000).rem_euclid(1_440))?;
+    let start_min = (cur_min_of_day + 1_440 - 60) % 1_440;
+    let end_min = (cur_min_of_day + 120) % 1_440;
+    let cfg = SchedulerRuntimeConfig {
+        default_timezone: Some("UTC".to_owned()),
+        quiet_hours_enabled: true,
+        quiet_hours_start: format!("{:02}:{:02}", start_min / 60, start_min % 60),
+        quiet_hours_end: format!("{:02}:{:02}", end_min / 60, end_min % 60),
+        heartbeat_enabled: false,
+        ..SchedulerRuntimeConfig::default()
+    };
+    let h = SchedulerHarness::start(tmp.path(), cfg, vec![], vec![]).await?;
+
+    // 1. `ext_scheduler_wake__set` uses `OverlapPolicy::Queue` for `until_signal` and
+    //    `OverlapPolicy::Coalesce` for one-shot timers.
+    let bot = h
+        .admin
+        .bots()
+        .spawn(&BotSpawnRequest::new(
+            "wake-policy-bot",
+            "Checks wake policies",
+        ))
+        .await?;
+    h.oracle.push_turn(vec![
+        CapabilityCall::new(
+            "w_sig",
+            h.bot_tool(TOOL_WAKE_SET),
+            json!({
+                "key": "sig-wake",
+                "title": "Wait for build",
+                "after_secs": 3600,
+                "until_signal": { "pattern": "demo.build.done" }
+            }),
+        ),
+        CapabilityCall::new(
+            "w_tmr",
+            h.bot_tool(TOOL_WAKE_SET),
+            json!({
+                "key": "timer-wake",
+                "title": "Timer check",
+                "after_secs": 300
+            }),
+        ),
+    ]);
+    h.oracle.push_turn(Vec::new());
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("schedule both wakes")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    let evs = h.wait_bot_idle(&bot.id, 2).await?;
+    for cid in ["w_sig", "w_tmr"] {
+        let (is_err, out) = find_cap_result(&evs, cid).ok_or_else(|| format!("missing {cid}"))?;
+        assert!(!is_err, "{cid} failed: {out}");
+    }
+    h.oracle.take_seen();
+
+    let bot_scope = format!("bot:{}", bot.id);
+    let sig_wake = h
+        .admin
+        .scheduler_job_get(&JobGetRequest {
+            key: Some("sig-wake".to_owned()),
+            owner_scope: Some(bot_scope.clone()),
+            ..JobGetRequest::default()
+        })
+        .await?;
+    assert_eq!(sig_wake.job.overlap_policy, OverlapPolicy::Queue);
+    let timer_wake = h
+        .admin
+        .scheduler_job_get(&JobGetRequest {
+            key: Some("timer-wake".to_owned()),
+            owner_scope: Some(bot_scope),
+            ..JobGetRequest::default()
+        })
+        .await?;
+    assert_eq!(timer_wake.job.overlap_policy, OverlapPolicy::Coalesce);
+
+    // 2. Quiet-deferred `Signal` jobs preserve `PendingDeliveryContext` (`SignalMatched` + payload)
+    //    and recurring `Signal` jobs stamp cooldown on quiet deferral so bursts do not flood runs.
+    let once_sig = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "Quiet deferred one-shot signal".to_owned(),
+            trigger: TriggerInput::Signal {
+                pattern: "demo.deploy.ready".to_owned(),
+                payload_match: None,
+                one_shot: true,
+                timeout_secs: Some(3600),
+                timeout_at: None,
+                cooldown_secs: None,
+            },
+            target: TargetSpec::Foreground {
+                prompt: "Report deploy readiness".to_owned(),
+            },
+            key: Some("quiet-sig-once".to_owned()),
+            priority: None,
+            quiet_policy: Some(QuietPolicy::Defer),
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+    let recur_sig = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "Quiet deferred recurring signal".to_owned(),
+            trigger: TriggerInput::Signal {
+                pattern: "demo.deploy.ready".to_owned(),
+                payload_match: None,
+                one_shot: false,
+                timeout_secs: None,
+                timeout_at: None,
+                cooldown_secs: Some(60),
+            },
+            target: TargetSpec::Foreground {
+                prompt: "Recurring deploy check".to_owned(),
+            },
+            key: Some("quiet-sig-recur".to_owned()),
+            priority: None,
+            quiet_policy: Some(QuietPolicy::Defer),
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+
+    // Emit two matching signals back-to-back during quiet hours.
+    h.admin
+        .signals()
+        .emit_simple("demo.deploy.ready", json!({ "release": "v9" }))
+        .await?;
+    h.admin
+        .signals()
+        .emit_simple("demo.deploy.ready", json!({ "release": "v10" }))
+        .await?;
+
+    let mut both_deferred = false;
+    for _ in 0..60 {
+        let r1 = h
+            .admin
+            .scheduler_run_list(&RunListRequest {
+                job_id: Some(once_sig.job.id.clone()),
+                ..RunListRequest::default()
+            })
+            .await?;
+        let r2 = h
+            .admin
+            .scheduler_run_list(&RunListRequest {
+                job_id: Some(recur_sig.job.id.clone()),
+                ..RunListRequest::default()
+            })
+            .await?;
+        if r1
+            .runs
+            .iter()
+            .any(|r| r.outcome == RunOutcome::DeferredQuiet)
+            && r2
+                .runs
+                .iter()
+                .any(|r| r.outcome == RunOutcome::DeferredQuiet)
+        {
+            both_deferred = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(both_deferred, "signal jobs should defer during quiet hours");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Recurring signal stamped cooldown on quiet deferral, so second burst signal was suppressed.
+    let recur_runs = h
+        .admin
+        .scheduler_run_list(&RunListRequest {
+            job_id: Some(recur_sig.job.id.clone()),
+            ..RunListRequest::default()
+        })
+        .await?;
+    assert_eq!(
+        recur_runs.runs.len(),
+        1,
+        "recurring signal must stamp cooldown on quiet deferral"
+    );
+
+    // One-shot signal persisted `PendingDeliveryContext` (`SignalMatched` + `"v9"` payload).
+    let mut persisted_once = h
+        .store
+        .get_job(&once_sig.job.id)
+        .await?
+        .ok_or("expected quiet-deferred one-shot signal job")?;
+    assert_eq!(
+        persisted_once
+            .pending_delivery
+            .as_ref()
+            .map(|p| p.fired_reason),
+        Some(FiredReason::SignalMatched)
+    );
+
+    // Simulate quiet hours ending and due tick arriving -> must deliver `SignalMatched` with
+    // preserved `<trigger_signal_payload>` (never phantom `SignalTimeout`).
+    h.oracle.push_turn(Vec::new());
+    persisted_once.next_fire_at_ms = Some(now_ms() - 50);
+    h.store.update_job(persisted_once).await?;
+    let mut vals = BTreeMap::new();
+    vals.insert("default_timezone".to_owned(), json!("UTC"));
+    vals.insert("quiet_hours_enabled".to_owned(), json!(false));
+    vals.insert("heartbeat_enabled".to_owned(), json!(false));
+    h.manager
+        .on_config_changed(Arc::new(ExtensionConfigSnapshot {
+            extension_id: "scheduler".to_owned(),
+            schema_version: 1,
+            revision: 2,
+            values: vals,
+            secrets: BTreeMap::new(),
+        }))
+        .await;
+
+    let mut dispatched_run = None;
+    for _ in 0..60 {
+        let runs = h
+            .admin
+            .scheduler_run_list(&RunListRequest {
+                job_id: Some(once_sig.job.id.clone()),
+                ..RunListRequest::default()
+            })
+            .await?;
+        if let Some(r) = runs
+            .runs
+            .into_iter()
+            .find(|r| r.outcome == RunOutcome::Dispatched)
+        {
+            dispatched_run = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let dispatched = dispatched_run.ok_or("quiet-deferred signal must dispatch once quiet ends")?;
+    assert_eq!(dispatched.fired_reason, FiredReason::SignalMatched);
+    assert!(
+        dispatched
+            .signal_summary
+            .as_ref()
+            .is_some_and(|v| v.to_string().contains("\"v9\"")),
+        "dispatched signal run must preserve original payload"
+    );
+
+    let _ = h.wait_fg_turns(1).await?;
+    let seen = h.oracle.take_seen();
+    assert!(
+        seen.iter().any(|(_, u, _)| {
+            u.contains("fired_reason: signal_matched")
+                && u.contains("<trigger_signal_payload>")
+                && u.contains("\"release\":\"v9\"")
+        }),
+        "Foreground must receive preserved signal payload after quiet deferral"
+    );
+    let completed_once = h
+        .store
+        .get_job(&once_sig.job.id)
+        .await?
+        .ok_or("expected completed one-shot signal job")?;
+    assert_eq!(completed_once.status, JobStatus::Completed);
+    assert!(completed_once.pending_delivery.is_none());
+
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn scenario_14_hardening_export_pagination_quiet_tz_resume_guards_and_ephemeral_upsert()
+-> TestResult {
+    let tmp = tempdir()?;
+    let cfg = SchedulerRuntimeConfig {
+        default_timezone: Some("Asia/Shanghai".to_owned()),
+        quiet_hours_enabled: true,
+        quiet_hours_start: "23:00".to_owned(),
+        quiet_hours_end: "08:00".to_owned(),
+        heartbeat_enabled: false,
+        ..SchedulerRuntimeConfig::default()
+    };
+    let h = SchedulerHarness::start(tmp.path(), cfg, vec![], vec![]).await?;
+
+    // 1. `preview_job` and `calendar` evaluate quiet hours in server `default_timezone`
+    //    (`Asia/Shanghai`) separately from `display_tz` (`America/New_York`): 12:00 NY is
+    //    00:00 or 01:00 Shanghai year-round (always inside Shanghai 23:00-08:00 quiet hours).
+    let preview = h
+        .admin
+        .scheduler_job_preview(&JobPreviewRequest {
+            trigger: TriggerInput::Cron {
+                expr: "0 12 * * *".to_owned(),
+                tz: Some("America/New_York".to_owned()),
+            },
+            target_kind: Some("foreground".to_owned()),
+            quiet_policy: Some(QuietPolicy::Defer),
+            count: Some(2),
+        })
+        .await?;
+    assert_eq!(preview.timezone, "America/New_York");
+    assert_eq!(preview.upcoming_fires.len(), 2);
+    assert!(
+        preview.upcoming_fires.iter().all(|f| f.quiet_deferred),
+        "preview_job must evaluate quiet hours in server default_tz (Asia/Shanghai)"
+    );
+
+    let ny_job = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "NY noon cron".to_owned(),
+            trigger: TriggerInput::Cron {
+                expr: "0 12 * * *".to_owned(),
+                tz: Some("America/New_York".to_owned()),
+            },
+            target: TargetSpec::Foreground {
+                prompt: "Check US noon".to_owned(),
+            },
+            key: Some("ny-noon".to_owned()),
+            priority: None,
+            quiet_policy: Some(QuietPolicy::Defer),
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: vec!["ny-tz".to_owned()],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+    let now = now_ms();
+    let cal = h
+        .admin
+        .scheduler_calendar(&CalendarRequest {
+            from_ms: Some(now),
+            to_ms: Some(now + 3 * 86_400_000),
+            tz: Some("America/New_York".to_owned()),
+            tag: Some("ny-tz".to_owned()),
+            include_managed: false,
+            limit: Some(10),
+            ..CalendarRequest::default()
+        })
+        .await?;
+    assert_eq!(cal.timezone, "America/New_York");
+    assert!(!cal.occurrences.is_empty());
+    assert!(
+        cal.occurrences.iter().all(|o| o.quiet_deferred),
+        "calendar must evaluate quiet hours in server default_tz separately from display tz"
+    );
+    h.admin
+        .scheduler_job_cancel(&JobCancelRequest {
+            job_id: Some(ny_job.job.id),
+            ..JobCancelRequest::default()
+        })
+        .await?;
+
+    // 2. `update_job(paused=false)` rejects past `At` timestamps and `Closed` Bots.
+    let at_job = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "Past-at resume guard".to_owned(),
+            trigger: TriggerInput::At {
+                at: None,
+                after_secs: Some(300),
+            },
+            target: TargetSpec::Foreground {
+                prompt: "Check".to_owned(),
+            },
+            key: Some("past-at".to_owned()),
+            priority: None,
+            quiet_policy: None,
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+    h.admin
+        .scheduler_job_update(&JobUpdateRequest {
+            job_id: Some(at_job.job.id.clone()),
+            paused: Some(true),
+            ..JobUpdateRequest::default()
+        })
+        .await?;
+    let mut backdated = h
+        .store
+        .get_job(&at_job.job.id)
+        .await?
+        .ok_or("expected paused at job")?;
+    backdated.trigger = TriggerSpec::At {
+        at_ms: now_ms() - 60_000,
+    };
+    h.store.update_job(backdated).await?;
+    assert!(
+        h.admin
+            .scheduler_job_update(&JobUpdateRequest {
+                job_id: Some(at_job.job.id.clone()),
+                paused: Some(false),
+                ..JobUpdateRequest::default()
+            })
+            .await
+            .is_err(),
+        "resuming a past one-shot At job without a new trigger must fail"
+    );
+    // Supplying a new future trigger while unpausing succeeds.
+    let resumed_at = h
+        .admin
+        .scheduler_job_update(&JobUpdateRequest {
+            job_id: Some(at_job.job.id.clone()),
+            paused: Some(false),
+            trigger: Some(TriggerInput::At {
+                at: None,
+                after_secs: Some(600),
+            }),
+            ..JobUpdateRequest::default()
+        })
+        .await?;
+    assert_eq!(resumed_at.job.status, JobStatus::Active);
+
+    // Closed Bot resume guard.
+    let temp_bot = h
+        .admin
+        .bots()
+        .spawn(&BotSpawnRequest::new("closable", "Will be closed"))
+        .await?;
+    let bot_job = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "Closable bot job".to_owned(),
+            trigger: TriggerInput::Every {
+                interval_secs: 600,
+                jitter_secs: None,
+            },
+            target: TargetSpec::Bot {
+                bot_id: temp_bot.id.clone(),
+                prompt: "Ping".to_owned(),
+                on_bot_close: OnBotClose::Pause,
+            },
+            key: Some("closable-job".to_owned()),
+            priority: None,
+            quiet_policy: None,
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+    h.admin.bots().close(&temp_bot.id).await?;
+    let mut paused_by_close = false;
+    for _ in 0..40 {
+        let got = h
+            .admin
+            .scheduler_job_get(&JobGetRequest {
+                job_id: Some(bot_job.job.id.clone()),
+                ..JobGetRequest::default()
+            })
+            .await?;
+        if got.job.status == JobStatus::Paused {
+            paused_by_close = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(paused_by_close);
+    assert!(
+        h.admin
+            .scheduler_job_update(&JobUpdateRequest {
+                job_id: Some(bot_job.job.id),
+                paused: Some(false),
+                ..JobUpdateRequest::default()
+            })
+            .await
+            .is_err(),
+        "resuming a job targeting a Closed Bot must fail"
+    );
+
+    // 3. Keyed upsert preserves `active_ephemeral_bot_id` on EphemeralBot target and closes the
+    //    old ephemeral Bot when target switches away from EphemeralBot.
+    let eph_live = h
+        .admin
+        .bots()
+        .spawn(
+            &BotSpawnRequest::new("eph-live", "Existing ephemeral").with_policy(
+                proto::policy::BotPolicy {
+                    layers: BTreeMap::new(),
+                    in_roster: false,
+                },
+            ),
+        )
+        .await?;
+    let eph_created = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "Ephemeral keyed v1".to_owned(),
+            trigger: TriggerInput::Every {
+                interval_secs: 3600,
+                jitter_secs: None,
+            },
+            target: TargetSpec::EphemeralBot {
+                name: "eph".to_owned(),
+                role: "worker".to_owned(),
+                instructions: None,
+                prompt: "v1".to_owned(),
+                groups: None,
+                skills: None,
+            },
+            key: Some("eph-live-key".to_owned()),
+            priority: None,
+            quiet_policy: None,
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+    let mut eph_row = h
+        .store
+        .get_job(&eph_created.job.id)
+        .await?
+        .ok_or("expected ephemeral job row")?;
+    eph_row.active_ephemeral_bot_id = Some(eph_live.id.clone());
+    h.store.update_job(eph_row).await?;
+
+    let eph_replaced = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "Ephemeral keyed v2".to_owned(),
+            trigger: TriggerInput::Every {
+                interval_secs: 7200,
+                jitter_secs: None,
+            },
+            target: TargetSpec::EphemeralBot {
+                name: "eph".to_owned(),
+                role: "worker v2".to_owned(),
+                instructions: None,
+                prompt: "v2".to_owned(),
+                groups: None,
+                skills: None,
+            },
+            key: Some("eph-live-key".to_owned()),
+            priority: None,
+            quiet_policy: None,
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+    assert_eq!(
+        eph_replaced.job.active_ephemeral_bot_id.as_ref(),
+        Some(&eph_live.id),
+        "keyed upsert keeping EphemeralBot must preserve active_ephemeral_bot_id"
+    );
+
+    let switched = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "Switched to Foreground".to_owned(),
+            trigger: TriggerInput::Every {
+                interval_secs: 7200,
+                jitter_secs: None,
+            },
+            target: TargetSpec::Foreground {
+                prompt: "Now foreground".to_owned(),
+            },
+            key: Some("eph-live-key".to_owned()),
+            priority: None,
+            quiet_policy: None,
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+    assert!(switched.job.active_ephemeral_bot_id.is_none());
+    let old_bot_state = h
+        .admin
+        .bots()
+        .get(&eph_live.id)
+        .await?
+        .ok_or("expected old ephemeral bot record")?;
+    assert_eq!(
+        old_bot_state.status,
+        BotStatus::Closed,
+        "switching keyed job away from EphemeralBot must close the previous ephemeral Bot"
+    );
+
+    // 4. `scheduler.export` paginates past the 100-item page cap until `!has_more`.
+    let base_future = now_ms() + 7_200_000;
+    for idx in 0_i64..115 {
+        let mut bulk = seed_custom_source_job(
+            &format!("job_bulk_{idx:04}"),
+            &format!("Bulk job {idx}"),
+            base_future + idx * 1_000,
+            TargetSpec::Signal {
+                slug: "bulk".to_owned(),
+                data: json!({ "idx": idx }),
+            },
+        );
+        bulk.owner_scope = "ext:bulk".to_owned();
+        bulk.key = Some(format!("bulk-{idx}"));
+        bulk.quiet_policy = None;
+        h.store.upsert_job(bulk, None).await?;
+    }
+    let exported = h
+        .admin
+        .scheduler_export(&SchedulerExportRequest::default())
+        .await?;
+    assert!(
+        exported.job_count >= 115 && exported.jobs.len() == exported.job_count,
+        "scheduler.export must paginate across next_cursor beyond 100 jobs (got {})",
+        exported.job_count
     );
 
     h.shutdown().await;

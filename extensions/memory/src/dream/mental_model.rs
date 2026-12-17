@@ -10,6 +10,7 @@ use proto::event::Part;
 use proto::oracle::{InferenceGenerateRequest, InferenceTarget};
 use proto::runtime::{MAX_SLOT_BYTES_PER_EXTENSION, StaticSlot};
 use sdk::{CancelToken, OMachineClient};
+use tracing::warn;
 
 use crate::backend::MemoryBackend;
 use crate::contract::{
@@ -79,7 +80,7 @@ impl SlotPublisher for GatewaySlotPublisher {
 pub struct MentalModelStageStats {
     /// Number of standing models evaluated/recompiled.
     pub models_recompiled: u64,
-    /// Number of `slot.put` RPCs actually issued (strictly when SHA-256 changed).
+    /// Number of `slot.put` RPCs actually issued (when SHA-256 changed or `force_compile` is set).
     pub slots_updated: u64,
     /// Number of `slot.delete` RPCs issued when active bank memories became empty.
     pub slots_deleted: u64,
@@ -157,7 +158,8 @@ pub fn clamp_markdown_bytes(raw: &str, max_bytes: usize) -> String {
 
 /// Executes Stage 3 diff-gated mental model compilation across dirty models (or all models when
 /// `force_compile == true`), respecting the kernel's `MAX_SLOT_BYTES_PER_EXTENSION` (`8,192 B`)
-/// aggregate ceiling and issuing `slot.put` strictly when `content_sha256` changes.
+/// aggregate ceiling and issuing `slot.put` when `content_sha256` changes or `force_compile` is
+/// `true`.
 pub async fn run_mental_model_compilation(
     backend: &dyn MemoryBackend,
     generator: &dyn TextGenerator,
@@ -192,19 +194,9 @@ pub async fn run_mental_model_compilation(
             .await?;
 
         if memories.is_empty() {
-            if !model.content_sha256.is_empty() {
-                let _ = race_cancel(cancel, slots.delete_slot(&model.slug)).await?;
+            if clear_empty_mental_model(backend, slots, model, now_ms, cancel).await? {
                 stats.slots_deleted += 1;
             }
-            let cleared = MentalModelRecord {
-                compiled_md: String::new(),
-                content_sha256: String::new(),
-                source_ids: Vec::new(),
-                dirty: false,
-                updated_at_ms: now_ms,
-                ..model
-            };
-            backend.save_mental_model(&cleared).await?;
             stats.models_recompiled += 1;
             continue;
         }
@@ -212,6 +204,20 @@ pub async fn run_mental_model_compilation(
         let remaining_quota = MAX_SLOT_BYTES_PER_EXTENSION.saturating_sub(used_bytes);
         let budget = slot_budget_for_slug(&model.slug).min(remaining_quota);
         if budget == 0 {
+            warn!(
+                slug = %model.slug,
+                used_bytes,
+                max_slot_bytes = MAX_SLOT_BYTES_PER_EXTENSION,
+                "skipping mental model compilation: StaticSlot byte quota exhausted; clearing dirty flag"
+            );
+            if model.dirty {
+                backend
+                    .save_mental_model(&MentalModelRecord {
+                        dirty: false,
+                        ..model
+                    })
+                    .await?;
+            }
             continue;
         }
 
@@ -229,7 +235,7 @@ pub async fn run_mental_model_compilation(
                 let _ = race_cancel(cancel, slots.delete_slot(&model.slug)).await?;
                 stats.slots_deleted += 1;
             }
-        } else if new_sha != model.content_sha256 {
+        } else if force_compile || new_sha != model.content_sha256 {
             let slot = StaticSlot::new(&model.slug, &compiled_md).with_exposure(model.exposure);
             race_cancel(cancel, slots.put_slot(&slot)).await?;
             stats.slots_updated += 1;
@@ -249,4 +255,28 @@ pub async fn run_mental_model_compilation(
     }
 
     Ok(stats)
+}
+
+async fn clear_empty_mental_model(
+    backend: &dyn MemoryBackend,
+    slots: &dyn SlotPublisher,
+    model: MentalModelRecord,
+    now_ms: i64,
+    cancel: &CancelToken,
+) -> Result<bool> {
+    let mut deleted = false;
+    if !model.content_sha256.is_empty() {
+        let _ = race_cancel(cancel, slots.delete_slot(&model.slug)).await?;
+        deleted = true;
+    }
+    let cleared = MentalModelRecord {
+        compiled_md: String::new(),
+        content_sha256: String::new(),
+        source_ids: Vec::new(),
+        dirty: false,
+        updated_at_ms: now_ms,
+        ..model
+    };
+    backend.save_mental_model(&cleared).await?;
+    Ok(deleted)
 }

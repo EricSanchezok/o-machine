@@ -828,6 +828,20 @@ impl fmt::Display for FiredReason {
     }
 }
 
+/// Persisted delivery context retained across quiet-hours deferral, overlap coalescing, or
+/// failure-retry backoff so matched `Signal` triggers never lose their payload or trigger cause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDeliveryContext {
+    /// Original trigger cause (for example `FiredReason::SignalMatched`).
+    pub fired_reason: FiredReason,
+    /// Optional truncated summary of the matching `CustomSignal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_summary: Option<Value>,
+    /// Optional originating signal ID for `signal_max_hops` propagation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_signal_id: Option<String>,
+}
+
 /// Full persisted scheduled job record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobRecord {
@@ -887,6 +901,9 @@ pub struct JobRecord {
     /// `true` when a `coalesce` fire is queued awaiting target idle transition.
     #[serde(default)]
     pub pending_coalesce: bool,
+    /// Optional persisted delivery context for quiet-deferred, coalesced, or retrying `Signal` fires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_delivery: Option<PendingDeliveryContext>,
     /// Active spawned ephemeral Bot ID awaiting completion/reaping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_ephemeral_bot_id: Option<BotId>,
@@ -942,6 +959,9 @@ pub struct JobRunRecord {
 pub struct SchedulerStatusReport {
     /// Effective IANA timezone currently active.
     pub timezone: String,
+    /// `true` when `default_timezone` is explicitly configured (`false` on host OS / `UTC` fallback).
+    #[serde(default)]
+    pub timezone_configured: bool,
     /// Formatted current local wall-clock time.
     pub local_time: String,
     /// Current Unix epoch timestamp in ms.
@@ -1082,6 +1102,9 @@ pub struct SchedulerConfigTestReport {
     pub ok: bool,
     /// Resolved effective IANA timezone.
     pub effective_timezone: String,
+    /// `true` when `default_timezone` is explicitly configured (`false` on host OS / `UTC` fallback).
+    #[serde(default)]
+    pub timezone_configured: bool,
     /// Human-readable diagnostic summary.
     pub summary: String,
     /// Next predicted Heartbeat local timestamp when Heartbeat is enabled.
@@ -1908,6 +1931,27 @@ pub fn format_duration_compact(secs: u64) -> String {
         }
     } else {
         format!("{rem_secs}s")
+    }
+}
+
+/// Returns `true` when `timezone` is a `UTC` fallback identifier (`"UTC"` or `"Etc/UTC"`).
+#[inline]
+#[must_use]
+pub fn is_utc_timezone(timezone: &str) -> bool {
+    let trimmed = timezone.trim();
+    trimmed.eq_ignore_ascii_case("UTC") || trimmed.eq_ignore_ascii_case("Etc/UTC")
+}
+
+/// Returns a concise model-facing timezone fallback note for `<scheduler_context>` when
+/// `default_timezone` is unset and the effective timezone fell back to `UTC` / `Etc/UTC`.
+#[must_use]
+pub fn format_unconfigured_utc_notice(timezone: &str, timezone_configured: bool) -> Option<String> {
+    if !timezone_configured && is_utc_timezone(timezone) {
+        Some(format!(
+            "timezone={timezone} (unconfigured host fallback — confirm the user's local timezone before scheduling local wall-clock times)"
+        ))
+    } else {
+        None
     }
 }
 

@@ -78,7 +78,7 @@ type = "enum"
 title = "Local Cross-Encoder Reranker"
 description = "Optional multilingual cross-encoder for calibrated relevance scoring and abstention"
 options = ["local_onnx", "disabled"]
-default = "local_onnx"
+default = "disabled"
 visible_when = { field = "embedder", equals = "local_onnx" }
 
 [[config.fields]]

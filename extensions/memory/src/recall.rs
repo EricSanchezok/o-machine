@@ -46,6 +46,7 @@ const COREFERENCE_MAX_ENTRY_CHARS: usize = 512;
 const TURN_EMBED_CACHE_CAPACITY: usize = 32;
 const TURN_EMBED_CACHE_TTL: Duration = Duration::from_secs(5);
 const TURN_EMBED_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(2);
+const RERANK_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(2);
 const MIN_COREF_EMBED_REMAINING: Duration = Duration::from_millis(200);
 const MIN_RERANK_REMAINING: Duration = Duration::from_millis(250);
 
@@ -415,6 +416,13 @@ pub struct RecallQuery {
     pub limit: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RerankPlan {
+    Skip,
+    Unbounded,
+    Bounded(Duration),
+}
+
 /// Orchestrates 4-way pre-gated hybrid retrieval, RRF fusion, reranking, calibrated abstention,
 /// coreference expansion, and memoized per-turn query embeddings.
 pub struct RecallEngine {
@@ -423,6 +431,7 @@ pub struct RecallEngine {
     reranker: Arc<dyn Reranker>,
     coref: Arc<CoreferenceWindow>,
     embed_cache: Arc<TurnEmbedCache>,
+    rerank_cooldown_until: RwLock<Option<Instant>>,
 }
 
 impl std::fmt::Debug for RecallEngine {
@@ -445,6 +454,7 @@ impl RecallEngine {
             reranker,
             coref: Arc::new(CoreferenceWindow::new()),
             embed_cache: Arc::new(TurnEmbedCache::new()),
+            rerank_cooldown_until: RwLock::new(None),
         }
     }
 
@@ -541,9 +551,7 @@ impl RecallEngine {
             ));
         }
 
-        let skip_reranker = req.embed_timeout.is_some_and(|budget| {
-            embed_timed_out || budget.saturating_sub(started.elapsed()) < MIN_RERANK_REMAINING
-        });
+        let rerank_plan = self.compute_rerank_plan(req, started, embed_timed_out);
         self.rerank_and_gate(
             trimmed,
             &query_tokens,
@@ -552,9 +560,78 @@ impl RecallEngine {
             limit,
             candidates_evaluated,
             started,
-            skip_reranker,
+            rerank_plan,
         )
         .await
+    }
+
+    fn is_rerank_in_cooldown(&self) -> bool {
+        self.rerank_cooldown_until
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_rerank_timeout_cooldown(&self) {
+        *self
+            .rerank_cooldown_until
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Instant::now() + RERANK_TIMEOUT_COOLDOWN);
+    }
+
+    fn compute_rerank_plan(
+        &self,
+        req: &RecallQuery,
+        started: Instant,
+        embed_timed_out: bool,
+    ) -> RerankPlan {
+        let Some(budget) = req.embed_timeout else {
+            return RerankPlan::Unbounded;
+        };
+        if embed_timed_out || self.is_rerank_in_cooldown() {
+            return RerankPlan::Skip;
+        }
+        let remaining = budget.saturating_sub(started.elapsed());
+        if remaining < MIN_RERANK_REMAINING {
+            RerankPlan::Skip
+        } else {
+            RerankPlan::Bounded(remaining)
+        }
+    }
+
+    async fn score_reranker(
+        &self,
+        trimmed: &str,
+        passages: &[&str],
+        plan: RerankPlan,
+    ) -> Result<Option<Vec<f32>>> {
+        match plan {
+            RerankPlan::Skip => Ok(None),
+            RerankPlan::Unbounded => self.reranker.score_pairs(trimmed, passages).await,
+            RerankPlan::Bounded(budget) => {
+                match tokio::time::timeout(budget, self.reranker.score_pairs(trimmed, passages))
+                    .await
+                {
+                    Ok(Ok(scores)) => Ok(scores),
+                    Ok(Err(err)) => {
+                        warn!(
+                            error = %err,
+                            "cross-encoder reranker failed; degrading to calibrated RRF recall"
+                        );
+                        Ok(None)
+                    }
+                    Err(_) => {
+                        self.record_rerank_timeout_cooldown();
+                        warn!(
+                            timeout_ms = budget.as_millis(),
+                            "cross-encoder reranker exceeded remaining soft budget; degrading to calibrated RRF recall"
+                        );
+                        Ok(None)
+                    }
+                }
+            }
+        }
     }
 
     async fn gather_rrf_candidates(
@@ -673,17 +750,13 @@ impl RecallEngine {
         limit: usize,
         candidates_evaluated: usize,
         started: Instant,
-        skip_reranker: bool,
+        rerank_plan: RerankPlan,
     ) -> Result<MemorySearchResponse> {
         let passages: Vec<&str> = hydrated_pool
             .iter()
             .map(|(rec, _)| rec.content.as_str())
             .collect();
-        let rerank_scores = if skip_reranker {
-            None
-        } else {
-            self.reranker.score_pairs(trimmed, &passages).await?
-        };
+        let rerank_scores = self.score_reranker(trimmed, &passages, rerank_plan).await?;
         let use_reranker = rerank_scores
             .as_ref()
             .is_some_and(|scores| scores.len() == hydrated_pool.len());

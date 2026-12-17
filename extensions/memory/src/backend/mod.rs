@@ -274,6 +274,9 @@ pub struct StreamCursor {
     pub last_processed_ms: i64,
 }
 
+/// Maximum active memories included in a single [`ObservationCluster`] synthesis pass.
+pub const MAX_ITEMS_PER_CLUSTER: usize = 20;
+
 /// Cluster of un-consolidated active memories sharing a bank and entity or tag, ready for
 /// Cold Path `Dreamer` synthesis into a concise `kind = observation` memory.
 #[derive(Debug, Clone)]
@@ -461,7 +464,7 @@ pub trait MemoryBackend: Send + Sync {
     ) -> Result<Vec<MemoryRecord>>;
 
     /// Finds up to `limit` pairs of distinct active entities sharing the same `kind` with strong
-    /// lexical token overlap or `name_embedding` similarity, excluding previously rejected pairs.
+    /// lexical token overlap, excluding previously rejected pairs.
     async fn list_entity_alias_candidates(
         &self,
         limit: usize,

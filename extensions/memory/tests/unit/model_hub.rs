@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use om_ext_memory::model::onnx::{AbandonOnDropGuard, HotYieldGate};
 use om_ext_memory::{
     CachedModelPaths, E5_SMALL_INT8_BUNDLE, Embedder as _, EmbedderMode, HF_CHINA_MIRROR_ENDPOINT,
     HF_GLOBAL_ENDPOINT, LocalOnnxEmbedder, LocalOnnxReranker, MMARCO_MINILM_INT8_BUNDLE,
@@ -169,6 +170,12 @@ async fn local_onnx_providers_degrade_gracefully_and_react_to_hot_config() -> Te
     embedder.apply_config(&MemoryRuntimeConfig::default());
     reranker.apply_config(&MemoryRuntimeConfig::default());
     assert_eq!(embedder.status(), ProviderStatus::PendingDownload);
+    assert_eq!(reranker.status(), ProviderStatus::Disabled);
+
+    reranker.apply_config(&MemoryRuntimeConfig {
+        reranker: RerankerMode::LocalOnnx,
+        ..MemoryRuntimeConfig::default()
+    });
     assert_eq!(reranker.status(), ProviderStatus::PendingDownload);
     Ok(())
 }
@@ -305,5 +312,99 @@ async fn downloader_verifies_sha256_reuses_cache_and_cleans_up_corrupt_partials(
     let remaining_entries: Vec<_> = fs::read_dir(&bundle_dir)?.collect();
     assert!(remaining_entries.is_empty());
     big_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn ensure_model_bundle_sweeps_stale_part_files() -> TestResult {
+    let model_bytes = b"cached-onnx-bytes-v1".to_vec();
+    let tok_bytes = b"{\"version\":\"1.0\"}".to_vec();
+    let model_sha = Box::leak(sha256_hex(&model_bytes).into_boxed_str());
+    let tok_sha = Box::leak(sha256_hex(&tok_bytes).into_boxed_str());
+
+    let bundle = ModelBundleSpec {
+        model_id: "test/sweep:int8",
+        slug: "test-sweep-int8",
+        repo_id: "org/test-sweep",
+        revision: "main",
+        model_file: ModelArtifactSpec {
+            repo_path: "onnx/model.onnx",
+            local_filename: "model.onnx",
+            sha256: model_sha,
+            expected_bytes: u64::try_from(model_bytes.len())?,
+        },
+        tokenizer_file: ModelArtifactSpec {
+            repo_path: "tokenizer.json",
+            local_filename: "tokenizer.json",
+            sha256: tok_sha,
+            expected_bytes: u64::try_from(tok_bytes.len())?,
+        },
+    };
+
+    let dir = tempdir()?;
+    let bundle_dir = dir.path().join(bundle.slug);
+    fs::create_dir_all(&bundle_dir)?;
+    fs::write(bundle_dir.join("model.onnx"), &model_bytes)?;
+    fs::write(bundle_dir.join("tokenizer.json"), &tok_bytes)?;
+    let stale_model_part = bundle_dir.join("model.onnx.part.99999.deadbeef01234567");
+    let stale_tok_part = bundle_dir.join("tokenizer.json.part.99999.cafebabe01234567");
+    let unrelated = bundle_dir.join("README.txt");
+    fs::write(&stale_model_part, b"partial-junk")?;
+    fs::write(&stale_tok_part, b"partial-junk")?;
+    fs::write(&unrelated, b"keep-me")?;
+
+    let cancel = CancelToken::new();
+    let paths = ensure_model_bundle(dir.path(), &bundle, "http://127.0.0.1:1", &cancel).await?;
+    assert!(paths.model_path.exists());
+    assert!(paths.tokenizer_path.exists());
+    assert!(!stale_model_part.exists());
+    assert!(!stale_tok_part.exists());
+    assert!(unrelated.exists());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_yield_gate_wakes_immediately_without_lost_wakeup_and_abandon_guard_tracks_drop()
+-> TestResult {
+    // 1. AbandonOnDropGuard marks abandoned on early drop, but stays false when mark_completed() is called.
+    let dropped_flag = {
+        let guard = AbandonOnDropGuard::new();
+        let flag = guard.abandoned_flag();
+        assert!(!flag.load(Ordering::Acquire));
+        flag
+    };
+    assert!(dropped_flag.load(Ordering::Acquire));
+
+    let completed_flag = {
+        let mut guard = AbandonOnDropGuard::new();
+        let flag = guard.abandoned_flag();
+        guard.mark_completed();
+        flag
+    };
+    assert!(!completed_flag.load(Ordering::Acquire));
+
+    // 2. Repeated concurrent enter_hot / drop / wait_for_hot_idle interleavings must never suffer a
+    //    2s lost-wakeup stall on `Notify::notified()`.
+    let gate = Arc::new(HotYieldGate::new());
+    let started = std::time::Instant::now();
+    for _ in 0..64 {
+        let gate_hot = Arc::clone(&gate);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let hot_task = tokio::spawn(async move {
+            let mut guard = gate_hot.enter_hot();
+            let _ = entered_tx.send(());
+            tokio::task::yield_now().await;
+            guard.mark_completed();
+            drop(guard);
+        });
+        let _ = entered_rx.await;
+        gate.wait_for_hot_idle().await;
+        hot_task.await?;
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "wait_for_hot_idle stalled (possible lost wakeup): {:?}",
+        started.elapsed()
+    );
     Ok(())
 }

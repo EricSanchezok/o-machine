@@ -155,7 +155,7 @@ pub const MEMORY_ENV_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec {
         name: OMACHINE_MEMORY_RERANKER,
         scope: "memory.fallback",
-        default_hint: "local_onnx",
+        default_hint: "disabled",
         sensitive: false,
         description: "Fallback cross-encoder reranker mode (local_onnx or disabled)",
     },

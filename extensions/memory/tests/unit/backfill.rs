@@ -2,15 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use om_ext_memory::{
-    CandidateQueryOpts, EdgeKind, Embedder, EmbedderMode, EmbeddingCalibration, LocalOnnxEmbedder,
-    LocalOnnxReranker, MemoryBackend as _, MemoryKind, MemoryOrigin, MemoryRuntimeConfig,
-    ModelRuntimeCoordinator, ProviderStatus, RecallEngine, RecallQuery, Reranker as _,
-    RerankerMode, Result as MemoryResult, SqliteBackend, WriteMemoryInput, run_embedding_backfill,
+    CandidateQueryOpts, EdgeKind, Embedder, EmbedderMode, EmbeddingCalibration, ForgetMemoryInput,
+    LocalOnnxEmbedder, LocalOnnxReranker, MemoryBackend as _, MemoryKind, MemoryOrigin,
+    MemoryRuntimeConfig, ModelRuntimeCoordinator, ProviderStatus, RecallEngine, RecallQuery,
+    Reranker as _, RerankerMode, Result as MemoryResult, SqliteBackend, WriteMemoryInput,
+    run_embedding_backfill,
 };
 use sdk::CancelToken;
 use tempfile::tempdir;
@@ -484,5 +486,85 @@ async fn supervised_coordinator_waits_for_initial_config_before_external_probe()
 
     coordinator.shutdown().await;
     server.abort();
+    Ok(())
+}
+
+struct ForgetFirstBatchEmbedder {
+    backend: Arc<SqliteBackend>,
+    forget_ids: Vec<String>,
+    did_forget: AtomicBool,
+}
+
+#[async_trait]
+impl Embedder for ForgetFirstBatchEmbedder {
+    fn model_id(&self) -> &'static str {
+        "test-forget-race"
+    }
+
+    fn dim(&self) -> usize {
+        4
+    }
+
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus::Ready
+    }
+
+    async fn embed_query(&self, _text: &str) -> MemoryResult<Option<Vec<f32>>> {
+        Ok(Some(vec![1.0, 0.0, 0.0, 0.0]))
+    }
+
+    async fn embed_passages(&self, texts: &[String]) -> MemoryResult<Vec<Option<Vec<f32>>>> {
+        if !self.did_forget.swap(true, Ordering::SeqCst) {
+            for id in &self.forget_ids {
+                let _ = self
+                    .backend
+                    .forget(ForgetMemoryInput {
+                        memory_id: id.clone(),
+                        now_ms: 1_733_529_700_000,
+                        superseded_by: None,
+                    })
+                    .await?;
+            }
+        }
+        Ok(vec![Some(vec![1.0, 0.0, 0.0, 0.0]); texts.len()])
+    }
+}
+
+#[tokio::test]
+async fn backfill_continues_when_entire_batch_is_forgotten_concurrently() -> TestResult {
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("concurrent_forget.db")).await?);
+    let now_ms = 1_733_529_600_000_i64;
+
+    let mut ids = Vec::new();
+    for i in 0..4_i64 {
+        let mem = backend
+            .remember(make_unembedded(
+                "work/backfill",
+                &format!("Backfill memory item #{i}"),
+                now_ms + i * 1_000,
+            ))
+            .await?
+            .memory;
+        ids.push(mem.id);
+    }
+
+    // `list_unembedded_memories(2)` returns newest 2 first (`ids[3]`, `ids[2]`).
+    // Forgetting both concurrently during batch 1 yields `embeddings_stored == 0`,
+    // yet backfill MUST continue and embed `ids[1]` and `ids[0]` in batch 2.
+    let embedder = ForgetFirstBatchEmbedder {
+        backend: Arc::clone(&backend),
+        forget_ids: vec![ids[3].clone(), ids[2].clone()],
+        did_forget: AtomicBool::new(false),
+    };
+    let cancel = CancelToken::new();
+    let summary =
+        run_embedding_backfill(backend.as_ref(), &embedder, 2, Duration::ZERO, &cancel).await?;
+
+    assert_eq!(summary.embeddings_stored, 2);
+    assert_eq!(summary.batches_processed, 2);
+    let stats = backend.stats().await?;
+    assert_eq!(stats.embeddings_ready, 2);
+    assert_eq!(stats.embeddings_pending, 0);
     Ok(())
 }

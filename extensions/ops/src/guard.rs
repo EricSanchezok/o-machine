@@ -52,6 +52,26 @@ const BLOCKED_SUBCOMMANDS: &[(&str, &str, &str)] = &[
         "install",
         "'skill install' reads local host directories; author or update skills via a mounted workspace (`install_skill`) or inspect existing skills with [\"skill\", \"list\", \"--json\"]",
     ),
+    (
+        "mcp",
+        "import",
+        "'mcp import' reads local host configuration files; register MCP servers individually with [\"mcp\", \"add\", \"<name>\", ...] instead",
+    ),
+    (
+        "mcp",
+        "auth",
+        "'mcp auth' requires an interactive browser OAuth flow on the user's device; ask the user to authorize the MCP server from their terminal or desktop app",
+    ),
+    (
+        "embodied",
+        "events",
+        "'embodied events' streams indefinitely; inspect current state with [\"embodied\", \"status\", \"--json\"] or [\"embodied\", \"session\", \"list\", \"--json\"] instead",
+    ),
+    (
+        "embodied",
+        "watch",
+        "'embodied watch' streams indefinitely; inspect live sessions with [\"embodied\", \"session\", \"list\", \"--json\"] or [\"embodied\", \"body\", \"list\", \"--json\"] instead",
+    ),
 ];
 
 /// Global targeting flags disallowed because endpoint, token, and client directory are host-bound.
@@ -67,6 +87,7 @@ const BLOCKED_TARGET_FLAGS: &[&str] = &[
 const BLOCKED_FILE_FLAGS: &[&str] = &[
     "--file",
     "--output",
+    "--out",
     "--attach",
     "--api-key-file",
     "--secret-file",
@@ -109,10 +130,12 @@ pub fn validate_om_args(args: &[String]) -> Result<()> {
         ));
     }
 
-    // 1. Scan all tokens for forbidden targeting or host-filesystem flags.
+    // 1. Scan all tokens for forbidden targeting, host-filesystem, or streaming flags,
+    //    and ensure any `--registry` override points strictly to an HTTP(S) URL.
     for arg in args {
         check_disallowed_flag(arg)?;
     }
+    validate_registry_flag_values(args)?;
 
     // 2. Collect positional command tokens (skipping leading flags and `--` separator).
     let positionals = extract_leading_positionals(args);
@@ -163,15 +186,15 @@ fn is_ext_alias(cmd: &str) -> bool {
 fn check_disallowed_flag(arg: &str) -> Result<()> {
     let flag_name = arg.split_once('=').map_or(arg, |(name, _)| name);
 
-    if BLOCKED_TARGET_FLAGS.contains(&flag_name) || flag_name == "-m" || arg.starts_with("-m") {
+    if BLOCKED_TARGET_FLAGS.contains(&flag_name) || short_flag_cluster_contains(flag_name, 'm') {
         return Err(OpsError::BlockedCommand(format!(
             "flag '{flag_name}' is disallowed because server targeting and authentication are already bound to this host; remove it and retry"
         )));
     }
 
     if BLOCKED_FILE_FLAGS.contains(&flag_name)
-        || flag_name == "-o"
-        || arg.starts_with("-o")
+        || short_flag_cluster_contains(flag_name, 'o')
+        || short_flag_cluster_contains(flag_name, 'a')
         || (flag_name.starts_with("--") && flag_name.ends_with("-file"))
     {
         return Err(OpsError::BlockedCommand(format!(
@@ -179,7 +202,70 @@ fn check_disallowed_flag(arg: &str) -> Result<()> {
         )));
     }
 
+    if flag_name == "--follow" || short_flag_cluster_contains(flag_name, 'f') {
+        return Err(OpsError::BlockedCommand(format!(
+            "streaming flag '{flag_name}' is disallowed because follow mode runs indefinitely; fetch a bounded snapshot without '--follow' instead"
+        )));
+    }
+
     Ok(())
+}
+
+/// Returns `true` when `flag_name` is a single-dash short option or short-flag cluster
+/// (for example `-a`, `-a/etc/passwd`, `-fa`, `-ja`) containing `needle`.
+fn short_flag_cluster_contains(flag_name: &str, needle: char) -> bool {
+    let Some(cluster) = flag_name.strip_prefix('-') else {
+        return false;
+    };
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return false;
+    }
+    cluster.starts_with(needle)
+        || cluster
+            .chars()
+            .take_while(char::is_ascii_alphabetic)
+            .any(|ch| ch == needle)
+}
+
+/// Ensures every `--registry <value>` or `--registry=<value>` points strictly to an `https://` or
+/// `http://` URL, rejecting local host filesystem paths and `file://` URIs.
+fn validate_registry_flag_values(args: &[String]) -> Result<()> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--registry" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err(OpsError::BlockedCommand(
+                    "'--registry' requires an https:// or http:// URL; local filesystem registry paths are disallowed"
+                        .to_owned(),
+                ));
+            };
+            if !is_http_registry_url(val) {
+                return Err(OpsError::BlockedCommand(format!(
+                    "local or non-HTTP '--registry' value '{val}' is disallowed; pass an https:// or http:// registry URL"
+                )));
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--registry=")
+            && !is_http_registry_url(val)
+        {
+            return Err(OpsError::BlockedCommand(format!(
+                "local or non-HTTP '--registry' value '{val}' is disallowed; pass an https:// or http:// registry URL"
+            )));
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+fn is_http_registry_url(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .is_some_and(|rest| !rest.is_empty())
 }
 
 fn extract_leading_positionals(args: &[String]) -> Vec<&str> {
@@ -249,7 +335,8 @@ fn ext_install_flag_takes_value(flag: &str) -> bool {
             | "--version"
             | "--registry"
             | "--sha256"
-            | "--expected-manifest-sha256"
+            | "--manifest-sha256"
+            | "--signature"
             | "--key-id"
     )
 }

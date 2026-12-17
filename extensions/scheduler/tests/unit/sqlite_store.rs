@@ -11,11 +11,11 @@ use std::error::Error;
 use om_ext_scheduler::{
     BatchCancelFilter, FiredReason, HEARTBEAT_JOB_KEY, HEARTBEAT_MANAGED_BY, JobListRequest,
     JobRecord, JobRunRecord, JobStatus, JobStatusFilter, MisfirePolicy, OWNER_SCOPE_SYSTEM,
-    OWNER_SCOPE_USER, OverlapPolicy, QuietPolicy, RunListRequest, RunOutcome, SchedulerError,
-    SchedulerStore as _, SqliteSchedulerStore, TargetSpec, TriggerSpec,
+    OWNER_SCOPE_USER, OverlapPolicy, PendingDeliveryContext, QuietPolicy, RunListRequest,
+    RunOutcome, SchedulerError, SchedulerStore as _, SqliteSchedulerStore, TargetSpec, TriggerSpec,
 };
-use proto::Map;
 use proto::event::Priority;
+use proto::{BotId, Map};
 use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -52,6 +52,7 @@ fn make_job(
         next_fire_at: None,
         next_fire_in_secs: None,
         pending_coalesce: false,
+        pending_delivery: None,
         active_ephemeral_bot_id: None,
         run_count: 0,
         consecutive_failures: 0,
@@ -228,7 +229,7 @@ async fn sqlite_store_runs_meta_diagnostics_and_prune() -> TestResult {
         Some("1234567")
     );
     let diag = store.diagnostics().await?;
-    assert_eq!(diag.schema_version, 1);
+    assert_eq!(diag.schema_version, 2);
     assert_eq!(diag.counts.active, 1);
     assert_eq!(diag.counts.cancelled, 2);
 
@@ -243,6 +244,125 @@ async fn sqlite_store_runs_meta_diagnostics_and_prune() -> TestResult {
         })
         .await?;
     assert_eq!(all_left.jobs.len(), 1);
+
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_store_persists_pending_delivery_and_clears_on_cancel() -> TestResult {
+    let tmp = tempdir()?;
+    let db_path = tmp.path().join("scheduler.db");
+    let store = SqliteSchedulerStore::open(&db_path).await?;
+
+    let pending = PendingDeliveryContext {
+        fired_reason: FiredReason::SignalMatched,
+        signal_summary: Some(serde_json::json!({
+            "id": "sig_42",
+            "name": "ci.build.finished",
+            "payload": { "ok": true }
+        })),
+        parent_signal_id: Some("sig_42".to_owned()),
+    };
+    let mut sig_job = make_job(
+        "job_0000000000s1",
+        OWNER_SCOPE_USER,
+        Some("sig-pending"),
+        "Deferred signal",
+        None,
+    );
+    sig_job.trigger = TriggerSpec::Signal {
+        pattern: "ci.build.finished".to_owned(),
+        payload_match: None,
+        one_shot: true,
+        timeout_at_ms: Some(3_000_000),
+        cooldown_secs: None,
+    };
+    sig_job.pending_delivery = Some(pending.clone());
+    store.upsert_job(sig_job, None).await?;
+
+    let loaded = store
+        .get_job("job_0000000000s1")
+        .await?
+        .ok_or("expected signal job")?;
+    assert_eq!(loaded.pending_delivery, Some(pending));
+
+    let cancelled = store
+        .cancel_jobs_batch(
+            &BatchCancelFilter {
+                key_prefix: Some("sig-".to_owned()),
+                ..BatchCancelFilter::default()
+            },
+            2_500_000,
+        )
+        .await?;
+    assert_eq!(cancelled, vec!["job_0000000000s1".to_owned()]);
+    let after_cancel = store
+        .get_job("job_0000000000s1")
+        .await?
+        .ok_or("expected cancelled signal job")?;
+    assert!(after_cancel.pending_delivery.is_none());
+
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_store_preserves_or_clears_ephemeral_bot_on_keyed_upsert() -> TestResult {
+    let tmp = tempdir()?;
+    let db_path = tmp.path().join("scheduler.db");
+    let store = SqliteSchedulerStore::open(&db_path).await?;
+
+    let eph_bot = BotId::new("bot_eph_active_1")?;
+    let mut eph_job = make_job(
+        "job_0000000000e1",
+        OWNER_SCOPE_USER,
+        Some("eph-upsert"),
+        "Nightly worker",
+        None,
+    );
+    eph_job.target = TargetSpec::EphemeralBot {
+        name: "worker".to_owned(),
+        role: "Run batch".to_owned(),
+        instructions: None,
+        prompt: "v1".to_owned(),
+        groups: None,
+        skills: None,
+    };
+    eph_job.quiet_policy = None;
+    eph_job.active_ephemeral_bot_id = Some(eph_bot.clone());
+    store.upsert_job(eph_job, None).await?;
+
+    let mut replacement_eph = make_job(
+        "job_0000000000e2",
+        OWNER_SCOPE_USER,
+        Some("eph-upsert"),
+        "Nightly worker v2",
+        None,
+    );
+    replacement_eph.target = TargetSpec::EphemeralBot {
+        name: "worker".to_owned(),
+        role: "Run batch v2".to_owned(),
+        instructions: None,
+        prompt: "v2".to_owned(),
+        groups: None,
+        skills: None,
+    };
+    replacement_eph.quiet_policy = None;
+    let out_same = store.upsert_job(replacement_eph, None).await?;
+    assert_eq!(out_same.action, "replaced");
+    assert_eq!(out_same.job.active_ephemeral_bot_id, Some(eph_bot));
+
+    let replacement_fg = make_job(
+        "job_0000000000e3",
+        OWNER_SCOPE_USER,
+        Some("eph-upsert"),
+        "Foreground replacement",
+        None,
+    );
+    let out_changed = store.upsert_job(replacement_fg, None).await?;
+    assert_eq!(out_changed.action, "replaced");
+    assert!(out_changed.job.active_ephemeral_bot_id.is_none());
 
     store.close().await?;
     Ok(())

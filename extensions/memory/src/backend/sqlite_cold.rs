@@ -19,19 +19,18 @@ use crate::backend::sqlite::{
 use crate::backend::tokenize::{
     build_fts_match_query, extract_query_tokens, extract_tokens, lexical_term_coverage,
 };
-use crate::backend::{ObservationCluster, is_hub_entity};
+use crate::backend::{MAX_ITEMS_PER_CLUSTER, ObservationCluster, is_hub_entity};
 use crate::contract::{
     BANK_SELF_PREFS, BANK_SELF_PRIVATE, EdgeKind, EntitySummary, MemoryError, MemoryOrigin,
     MemoryRecord, MentalModelRecord, Result, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE,
 };
-use crate::embed::{DEFAULT_E5_SEMANTIC_EDGE_SIM, decode_f32_le, dot_product};
+use crate::embed::DEFAULT_E5_SEMANTIC_EDGE_SIM;
 use crate::util::current_unix_ms;
 
 const CONFLICT_VECTOR_THRESHOLD: f32 = DEFAULT_E5_SEMANTIC_EDGE_SIM;
 const CONFLICT_MIN_LEXICAL_COVERAGE: f32 = 0.25;
 const CONFLICT_ENTITY_LEXICAL_FLOOR: f32 = 0.15;
 const CONFLICT_ENTITY_TIEBREAK_BOOST: f32 = 0.15;
-const ENTITY_MERGE_VECTOR_THRESHOLD: f32 = 0.85;
 const OBSERVATION_PROVENANCE_WEIGHT: f32 = 0.90;
 const META_KEY_REJECTED_ENTITY_PAIRS: &str = "dream_rejected_entity_pairs";
 const MAX_REJECTED_ENTITY_PAIRS: usize = 4_096;
@@ -408,7 +407,7 @@ pub(super) fn list_entity_alias_candidates_sync(
 
     let mut stmt = conn
         .prepare(
-            "SELECT e.id, e.canonical_name, e.kind, e.name_embedding, e.mention_count
+            "SELECT e.id, e.canonical_name, e.kind, e.mention_count
              FROM entities e
              WHERE EXISTS (
                  SELECT 1 FROM memory_entities me
@@ -425,8 +424,7 @@ pub(super) fn list_entity_alias_candidates_sync(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, Option<Vec<u8>>>(3)?,
-                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(3)?,
             ))
         })
         .map_err(|err| MemoryError::Storage(format!("query entity alias candidates: {err}")))?
@@ -436,10 +434,9 @@ pub(super) fn list_entity_alias_candidates_sync(
 
     let aliases_by_entity = load_all_entity_aliases(conn)?;
     let mut entries = Vec::with_capacity(rows.len());
-    for (id, canonical_name, kind, emb_blob, mentions_raw) in rows {
+    for (id, canonical_name, kind, mentions_raw) in rows {
         let aliases = aliases_by_entity.get(&id).cloned().unwrap_or_default();
         let tokens: BTreeSet<String> = extract_tokens(&canonical_name).into_iter().collect();
-        let vec = emb_blob.as_deref().and_then(decode_f32_le);
         let summary = EntitySummary {
             id,
             canonical_name,
@@ -447,14 +444,14 @@ pub(super) fn list_entity_alias_candidates_sync(
             aliases,
             mention_count: u64::try_from(mentions_raw).unwrap_or(0),
         };
-        entries.push((summary, tokens, vec));
+        entries.push((summary, tokens));
     }
 
     let mut pairs = Vec::new();
     for i in 0..entries.len() {
         for j in (i + 1)..entries.len() {
-            let (a, tok_a, vec_a) = &entries[i];
-            let (b, tok_b, vec_b) = &entries[j];
+            let (a, tok_a) = &entries[i];
+            let (b, tok_b) = &entries[j];
             // Never auto-pair entities of different `kind`.
             if !a.kind.eq_ignore_ascii_case(&b.kind) {
                 continue;
@@ -462,7 +459,7 @@ pub(super) fn list_entity_alias_candidates_sync(
             if rejected.contains(&canonical_pair_key(&a.id, &b.id)) {
                 continue;
             }
-            if entities_look_related(a, tok_a, vec_a.as_deref(), b, tok_b, vec_b.as_deref()) {
+            if entities_look_related(a, tok_a, b, tok_b) {
                 pairs.push((a.clone(), b.clone()));
                 if pairs.len() >= limit {
                     return Ok(pairs);
@@ -640,7 +637,7 @@ pub(super) fn find_observation_clusters_sync(
     let mut claimed: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     for cluster in raw_clusters {
-        let remaining: Vec<MemoryRecord> = cluster
+        let mut remaining: Vec<MemoryRecord> = cluster
             .memory_ids
             .into_iter()
             .filter(|id| !claimed.contains(id))
@@ -649,6 +646,12 @@ pub(super) fn find_observation_clusters_sync(
         if remaining.len() < min_items {
             continue;
         }
+        remaining.sort_by(|a, b| {
+            b.ingested_at_ms
+                .cmp(&a.ingested_at_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        remaining.truncate(MAX_ITEMS_PER_CLUSTER);
         for mem in &remaining {
             claimed.insert(mem.id.clone());
         }
@@ -672,29 +675,75 @@ struct RawCluster {
     memory_ids: Vec<String>,
 }
 
+fn load_active_entity_counts(conn: &Connection) -> Result<(usize, HashMap<String, usize>)> {
+    let total_active_raw: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM memories WHERE valid_to_ms IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|err| {
+            MemoryError::Storage(format!("count active memories for clusters: {err}"))
+        })?;
+    let total_active = usize::try_from(total_active_raw).unwrap_or(0);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT me.entity_id, COUNT(*)
+             FROM memory_entities me
+             JOIN memories m ON m.id = me.memory_id
+             WHERE m.valid_to_ms IS NULL
+             GROUP BY me.entity_id",
+        )
+        .map_err(|err| {
+            MemoryError::Storage(format!("prepare cluster entity active counts: {err}"))
+        })?;
+    let counts = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+            ))
+        })
+        .map_err(|err| MemoryError::Storage(format!("query cluster entity active counts: {err}")))?
+        .collect::<std::result::Result<HashMap<_, _>, _>>()
+        .map_err(|err| {
+            MemoryError::Storage(format!("collect cluster entity active counts: {err}"))
+        })?;
+    Ok((total_active, counts))
+}
+
 fn collect_raw_observation_clusters(
     conn: &Connection,
     active_mems: &[MemoryRecord],
     mem_by_id: &HashMap<String, MemoryRecord>,
     min_items: usize,
 ) -> Result<Vec<RawCluster>> {
+    let (total_active, active_count_by_entity) = load_active_entity_counts(conn)?;
     let mut entity_groups: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     let mut ent_stmt = conn
         .prepare(
-            "SELECT me.memory_id, e.canonical_name
+            "SELECT me.memory_id, e.id, e.canonical_name
              FROM memory_entities me
-             JOIN entities e ON e.id = me.entity_id
-             JOIN memories m ON m.id = me.memory_id
-             WHERE m.valid_to_ms IS NULL
-               AND m.kind != 'observation'",
+             JOIN entities e ON e.id = me.entity_id",
         )
         .map_err(|err| MemoryError::Storage(format!("prepare cluster entities: {err}")))?;
     let ent_rows = ent_stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
         .map_err(|err| MemoryError::Storage(format!("query cluster entities: {err}")))?;
     for row in ent_rows {
-        let (mem_id, ent_name) =
+        let (mem_id, ent_id, ent_name) =
             row.map_err(|err| MemoryError::Storage(format!("read cluster entity row: {err}")))?;
+        let active_count = active_count_by_entity.get(&ent_id).copied().unwrap_or(0);
+        if is_hub_entity(active_count, total_active) {
+            continue;
+        }
         if let Some(mem) = mem_by_id.get(&mem_id) {
             entity_groups
                 .entry((mem.bank.clone(), ent_name))
@@ -931,10 +980,8 @@ fn decode_mental_model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MentalMo
 fn entities_look_related(
     a: &EntitySummary,
     tok_a: &BTreeSet<String>,
-    vec_a: Option<&[f32]>,
     b: &EntitySummary,
     tok_b: &BTreeSet<String>,
-    vec_b: Option<&[f32]>,
 ) -> bool {
     let norm_a = a.canonical_name.to_ascii_lowercase();
     let norm_b = b.canonical_name.to_ascii_lowercase();
@@ -946,12 +993,7 @@ fn entities_look_related(
     }
     let overlap = tok_a.intersection(tok_b).count();
     let min_len = tok_a.len().min(tok_b.len());
-    if min_len > 0 && overlap * 2 >= min_len && overlap >= 1 {
-        return true;
-    }
-    vec_a
-        .zip(vec_b)
-        .is_some_and(|(va, vb)| dot_product(va, vb) >= ENTITY_MERGE_VECTOR_THRESHOLD)
+    min_len > 0 && overlap * 2 >= min_len && overlap >= 1
 }
 
 fn dedup_ids(ids: Vec<String>) -> Vec<String> {

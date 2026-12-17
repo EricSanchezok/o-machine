@@ -50,9 +50,9 @@ pub use acl::{
 #[cfg(feature = "host")]
 pub use backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
-    EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit, MemoryBackend,
-    ObservationCluster, SqliteBackend, StreamCursor, UnembeddedMemory, WriteMemoryInput,
-    WriteMemoryOutcome,
+    EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit,
+    MAX_ITEMS_PER_CLUSTER, MemoryBackend, ObservationCluster, SqliteBackend, StreamCursor,
+    UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
 };
 pub use bank::{
     bank_pattern_matches, bot_private_bank, is_bot_bank, is_self_bank, is_shared_bank,
@@ -95,11 +95,11 @@ pub use contract::{
 #[cfg(feature = "host")]
 pub use dream::{
     ConflictRelation, ConflictStageStats, ConflictVerdict, ConsolidateStageStats, Dreamer,
-    DreamerInit, EntityMergeVerdict, GatewaySlotPublisher, MentalModelStageStats,
-    ObservationSynthesis, SlotPublisher, build_conflict_request, build_entity_merge_request,
-    build_mental_model_request, build_observation_request, clamp_markdown_bytes,
-    parse_conflict_response, parse_entity_merge_response, parse_observation_response,
-    run_conflict_resolution, run_entity_and_observation_consolidation,
+    DreamerInit, EntityMergeVerdict, GatewaySlotPublisher, MAX_OBSERVATION_PROMPT_BYTES,
+    MentalModelStageStats, ObservationSynthesis, SlotPublisher, build_conflict_request,
+    build_entity_merge_request, build_mental_model_request, build_observation_request,
+    clamp_markdown_bytes, parse_conflict_response, parse_entity_merge_response,
+    parse_observation_response, run_conflict_resolution, run_entity_and_observation_consolidation,
     run_mental_model_compilation, slot_budget_for_slug,
 };
 #[cfg(feature = "host")]

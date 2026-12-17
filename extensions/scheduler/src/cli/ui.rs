@@ -17,7 +17,7 @@ use crate::contract::{
     JobCreateResponse, JobGetResponse, JobListResponse, JobPreviewResponse, JobRecord,
     JobRunRecord, JobStatus, JobTriggerResponse, JobUpdateResponse, RunGetResponse,
     RunListResponse, RunOutcome, SchedulerStatsReport, SchedulerStatusReport, TargetSpec,
-    TriggerSpec, format_relative_secs,
+    TriggerSpec, format_relative_secs, is_utc_timezone,
 };
 
 /// Formats a byte count into concise IEC units (`512 B`, `12.4 KiB`, `1.28 MiB`).
@@ -144,9 +144,16 @@ pub fn render_status(
         counts.cancelled
     );
 
+    let unconfigured_utc = !report.timezone_configured && is_utc_timezone(&report.timezone);
+    let timezone_text = if unconfigured_utc {
+        format!("{} (unconfigured host fallback)", report.timezone)
+    } else {
+        report.timezone.clone()
+    };
+
     let rows = vec![
         ("Local Time", report.local_time.clone()),
-        ("Timezone", report.timezone.clone()),
+        ("Timezone", timezone_text),
         ("Quiet Hours", quiet_text),
         ("Heartbeat", hb_text),
         ("Jobs", counts_text),
@@ -165,6 +172,15 @@ pub fn render_status(
     let mut out = render_header(&format!("Scheduler · {}", report.timezone), mode);
     out.push('\n');
     out.push_str(&render_kv_table_for_width(&rows, mode, max_width));
+    if unconfigured_utc {
+        out.push('\n');
+        out.push_str(&warning_badge("timezone", mode));
+        let _ = write!(
+            out,
+            " default_timezone is unset and fell back to {}; set your local IANA timezone with `om ext config scheduler set default_timezone=<IANA>` (for example Asia/Shanghai or America/New_York)",
+            report.timezone
+        );
+    }
     out
 }
 

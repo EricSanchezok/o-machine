@@ -11,7 +11,7 @@
 
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use ort::value::Tensor;
 use tokenizers::{
     EncodeInput, PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tracing::info;
 
 use crate::config::MemoryRuntimeConfig;
@@ -67,32 +67,107 @@ impl<T> OnnxProviderState<T> {
     }
 }
 
-struct LoadedEmbedder {
-    session: Mutex<Session>,
-    tokenizer: Tokenizer,
-    has_token_type_ids: bool,
-    dim: usize,
-    hot_waiters: AtomicUsize,
-    hot_idle: Notify,
+fn offload_drop_state<T: Send + Sync + 'static>(prev: OnnxProviderState<T>) {
+    if let OnnxProviderState::Ready(loaded) = prev {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || drop(loaded));
+        } else {
+            drop(loaded);
+        }
+    }
 }
 
-impl LoadedEmbedder {
-    fn enter_hot_query(&self) -> HotWaiterGuard<'_> {
-        self.hot_waiters.fetch_add(1, Ordering::AcqRel);
-        HotWaiterGuard {
-            inner: self,
+/// RAII guard marking a shared `AtomicBool` abandoned when dropped before [`Self::mark_completed`].
+#[derive(Debug)]
+pub struct AbandonOnDropGuard {
+    abandoned: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl Default for AbandonOnDropGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AbandonOnDropGuard {
+    /// Constructs a new [`AbandonOnDropGuard`] initialized with `abandoned = false`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
             abandoned: Arc::new(AtomicBool::new(false)),
             completed: false,
         }
     }
 
-    async fn wait_for_hot_idle(&self) {
+    /// Returns a clone of the shared abandonment flag checked by blocking ONNX workers.
+    #[must_use]
+    pub fn abandoned_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.abandoned)
+    }
+
+    /// Marks the guarded operation complete so dropping this guard does not set `abandoned`.
+    pub fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+
+    fn abandon_if_incomplete(&self) {
+        if !self.completed {
+            self.abandoned.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for AbandonOnDropGuard {
+    fn drop(&mut self) {
+        self.abandon_if_incomplete();
+    }
+}
+
+/// Cooperative hot-path preemption gate letting latency-sensitive `BeforeInfer` queries preempt
+/// background passage embedding chunks without lost wakeups.
+#[derive(Debug)]
+pub struct HotYieldGate {
+    hot_waiters: AtomicUsize,
+    hot_idle: Notify,
+}
+
+impl Default for HotYieldGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HotYieldGate {
+    /// Creates an idle [`HotYieldGate`] with zero active hot queries.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            hot_waiters: AtomicUsize::new(0),
+            hot_idle: Notify::new(),
+        }
+    }
+
+    /// Registers an active hot query and returns an RAII guard releasing it on drop.
+    #[must_use]
+    pub fn enter_hot(&self) -> HotWaiterGuard<'_> {
+        self.hot_waiters.fetch_add(1, Ordering::AcqRel);
+        HotWaiterGuard {
+            gate: self,
+            abandon: AbandonOnDropGuard::new(),
+        }
+    }
+
+    /// Waits (bounded by `MAX_HOT_YIELD_WAIT`) until all active hot queries finish.
+    pub async fn wait_for_hot_idle(&self) {
         if self.hot_waiters.load(Ordering::Acquire) == 0 {
             return;
         }
         let _ = tokio::time::timeout(MAX_HOT_YIELD_WAIT, async {
             loop {
                 let notified = self.hot_idle.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
                 if self.hot_waiters.load(Ordering::Acquire) == 0 {
                     break;
                 }
@@ -103,30 +178,50 @@ impl LoadedEmbedder {
     }
 }
 
-struct HotWaiterGuard<'a> {
-    inner: &'a LoadedEmbedder,
-    abandoned: Arc<AtomicBool>,
-    completed: bool,
+/// RAII guard tracking an in-flight `BeforeInfer` query on [`HotYieldGate`].
+#[derive(Debug)]
+pub struct HotWaiterGuard<'a> {
+    gate: &'a HotYieldGate,
+    abandon: AbandonOnDropGuard,
 }
 
 impl HotWaiterGuard<'_> {
-    fn abandoned_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.abandoned)
+    /// Returns the shared abandonment flag checked by blocking ONNX workers.
+    #[must_use]
+    pub fn abandoned_flag(&self) -> Arc<AtomicBool> {
+        self.abandon.abandoned_flag()
     }
 
-    fn mark_completed(&mut self) {
-        self.completed = true;
+    /// Marks the hot query complete so dropping this guard does not set `abandoned`.
+    pub fn mark_completed(&mut self) {
+        self.abandon.mark_completed();
     }
 }
 
 impl Drop for HotWaiterGuard<'_> {
     fn drop(&mut self) {
-        if !self.completed {
-            self.abandoned.store(true, Ordering::Release);
+        self.abandon.abandon_if_incomplete();
+        if self.gate.hot_waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.gate.hot_idle.notify_waiters();
         }
-        if self.inner.hot_waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.inner.hot_idle.notify_waiters();
-        }
+    }
+}
+
+struct LoadedEmbedder {
+    session: Mutex<Session>,
+    tokenizer: Tokenizer,
+    has_token_type_ids: bool,
+    dim: usize,
+    hot_gate: HotYieldGate,
+}
+
+impl LoadedEmbedder {
+    fn enter_hot_query(&self) -> HotWaiterGuard<'_> {
+        self.hot_gate.enter_hot()
+    }
+
+    async fn wait_for_hot_idle(&self) {
+        self.hot_gate.wait_for_hot_idle().await;
     }
 }
 
@@ -159,6 +254,8 @@ pub struct LocalOnnxEmbedder {
     bundle: &'static ModelBundleSpec,
     dim: usize,
     state: Arc<RwLock<OnnxProviderState<LoadedEmbedder>>>,
+    generation: AtomicU64,
+    load_lock: AsyncMutex<()>,
 }
 
 impl LocalOnnxEmbedder {
@@ -179,6 +276,8 @@ impl LocalOnnxEmbedder {
             bundle,
             dim,
             state: Arc::new(RwLock::new(initial)),
+            generation: AtomicU64::new(0),
+            load_lock: AsyncMutex::new(()),
         }
     }
 
@@ -192,61 +291,92 @@ impl LocalOnnxEmbedder {
     /// Transitions to [`ProviderStatus::PendingDownload`] unless currently [`ProviderStatus::Disabled`].
     #[must_use]
     pub fn try_set_pending_download(&self) -> bool {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*guard, OnnxProviderState::Disabled) {
-            return false;
-        }
-        *guard = OnnxProviderState::PendingDownload;
+        let prev = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*guard, OnnxProviderState::Disabled) {
+                return false;
+            }
+            std::mem::replace(&mut *guard, OnnxProviderState::PendingDownload)
+        };
+        offload_drop_state(prev);
         true
     }
 
     /// Transitions to [`ProviderStatus::Loading`] unless currently [`ProviderStatus::Disabled`].
     #[must_use]
     pub fn try_set_loading(&self) -> bool {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*guard, OnnxProviderState::Disabled) {
-            return false;
-        }
-        *guard = OnnxProviderState::Loading;
+        let prev = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*guard, OnnxProviderState::Disabled) {
+                return false;
+            }
+            std::mem::replace(&mut *guard, OnnxProviderState::Loading)
+        };
+        offload_drop_state(prev);
         true
     }
 
     /// Records a non-fatal load/download failure unless currently [`ProviderStatus::Disabled`].
     pub fn try_set_unavailable(&self, reason: impl Into<String>) -> bool {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*guard, OnnxProviderState::Disabled) {
-            return false;
-        }
-        *guard = OnnxProviderState::Unavailable {
-            reason: reason.into(),
+        let prev = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*guard, OnnxProviderState::Disabled) {
+                return false;
+            }
+            std::mem::replace(
+                &mut *guard,
+                OnnxProviderState::Unavailable {
+                    reason: reason.into(),
+                },
+            )
         };
+        offload_drop_state(prev);
         true
     }
 
-    /// Disables the embedder and drops any loaded ONNX session to reclaim memory immediately.
+    /// Disables the embedder and drops any loaded ONNX session off-thread to reclaim memory.
     pub fn unload_disabled(&self) {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = OnnxProviderState::Disabled;
+        let prev = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            std::mem::replace(&mut *guard, OnnxProviderState::Disabled)
+        };
+        offload_drop_state(prev);
     }
 
     /// Loads tokenizer and ONNX session from verified `paths` on a blocking thread and transitions
-    /// to [`ProviderStatus::Ready`] (unless concurrently disabled via hot config).
+    /// to [`ProviderStatus::Ready`] (unless concurrently disabled or superseded via hot config).
     pub async fn load_from_paths(&self, paths: CachedModelPaths) -> Result<()> {
-        if !self.try_set_loading() {
-            return Ok(());
-        }
+        let _load_guard = self.load_lock.lock().await;
+        let load_gen = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*guard, OnnxProviderState::Disabled) {
+                return Ok(());
+            }
+            let next_gen = self
+                .generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            let prev = std::mem::replace(&mut *guard, OnnxProviderState::Loading);
+            drop(guard);
+            offload_drop_state(prev);
+            next_gen
+        };
         let expected_dim = self.dim;
         let model_id = self.bundle.model_id;
 
@@ -259,26 +389,35 @@ impl LocalOnnxEmbedder {
                 tokenizer,
                 has_token_type_ids,
                 dim: expected_dim,
-                hot_waiters: AtomicUsize::new(0),
-                hot_idle: Notify::new(),
+                hot_gate: HotYieldGate::new(),
             })
         })
         .await
         .map_err(|err| MemoryError::Embedder(format!("embedder load task panicked: {err}")))??;
 
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*guard, OnnxProviderState::Disabled) {
-            return Ok(());
+        let (committed, to_drop) = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.generation.load(Ordering::Acquire) != load_gen
+                || matches!(*guard, OnnxProviderState::Disabled)
+            {
+                (false, OnnxProviderState::Ready(Arc::new(loaded)))
+            } else {
+                let prev =
+                    std::mem::replace(&mut *guard, OnnxProviderState::Ready(Arc::new(loaded)));
+                (true, prev)
+            }
+        };
+        offload_drop_state(to_drop);
+        if committed {
+            info!(
+                model = model_id,
+                dim = expected_dim,
+                "local ONNX embedder ready"
+            );
         }
-        *guard = OnnxProviderState::Ready(Arc::new(loaded));
-        info!(
-            model = model_id,
-            dim = expected_dim,
-            "local ONNX embedder ready"
-        );
         Ok(())
     }
 
@@ -312,17 +451,31 @@ impl Embedder for LocalOnnxEmbedder {
     }
 
     fn apply_config(&self, config: &MemoryRuntimeConfig) {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match config.embedder {
-            EmbedderMode::Disabled => *guard = OnnxProviderState::Disabled,
-            EmbedderMode::LocalOnnx => {
-                if matches!(*guard, OnnxProviderState::Disabled) {
-                    *guard = OnnxProviderState::PendingDownload;
+        let prev = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match config.embedder {
+                EmbedderMode::Disabled => {
+                    self.generation.fetch_add(1, Ordering::AcqRel);
+                    Some(std::mem::replace(&mut *guard, OnnxProviderState::Disabled))
+                }
+                EmbedderMode::LocalOnnx => {
+                    if matches!(*guard, OnnxProviderState::Disabled) {
+                        self.generation.fetch_add(1, Ordering::AcqRel);
+                        Some(std::mem::replace(
+                            &mut *guard,
+                            OnnxProviderState::PendingDownload,
+                        ))
+                    } else {
+                        None
+                    }
                 }
             }
+        };
+        if let Some(prev) = prev {
+            offload_drop_state(prev);
         }
     }
 
@@ -383,6 +536,8 @@ impl Embedder for LocalOnnxEmbedder {
 pub struct LocalOnnxReranker {
     bundle: &'static ModelBundleSpec,
     state: Arc<RwLock<OnnxProviderState<LoadedReranker>>>,
+    generation: AtomicU64,
+    load_lock: AsyncMutex<()>,
 }
 
 impl LocalOnnxReranker {
@@ -402,6 +557,8 @@ impl LocalOnnxReranker {
         Self {
             bundle,
             state: Arc::new(RwLock::new(initial)),
+            generation: AtomicU64::new(0),
+            load_lock: AsyncMutex::new(()),
         }
     }
 
@@ -415,61 +572,92 @@ impl LocalOnnxReranker {
     /// Transitions to [`ProviderStatus::PendingDownload`] unless currently [`ProviderStatus::Disabled`].
     #[must_use]
     pub fn try_set_pending_download(&self) -> bool {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*guard, OnnxProviderState::Disabled) {
-            return false;
-        }
-        *guard = OnnxProviderState::PendingDownload;
+        let prev = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*guard, OnnxProviderState::Disabled) {
+                return false;
+            }
+            std::mem::replace(&mut *guard, OnnxProviderState::PendingDownload)
+        };
+        offload_drop_state(prev);
         true
     }
 
     /// Transitions to [`ProviderStatus::Loading`] unless currently [`ProviderStatus::Disabled`].
     #[must_use]
     pub fn try_set_loading(&self) -> bool {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*guard, OnnxProviderState::Disabled) {
-            return false;
-        }
-        *guard = OnnxProviderState::Loading;
+        let prev = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*guard, OnnxProviderState::Disabled) {
+                return false;
+            }
+            std::mem::replace(&mut *guard, OnnxProviderState::Loading)
+        };
+        offload_drop_state(prev);
         true
     }
 
     /// Records a non-fatal load/download failure unless currently [`ProviderStatus::Disabled`].
     pub fn try_set_unavailable(&self, reason: impl Into<String>) -> bool {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*guard, OnnxProviderState::Disabled) {
-            return false;
-        }
-        *guard = OnnxProviderState::Unavailable {
-            reason: reason.into(),
+        let prev = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*guard, OnnxProviderState::Disabled) {
+                return false;
+            }
+            std::mem::replace(
+                &mut *guard,
+                OnnxProviderState::Unavailable {
+                    reason: reason.into(),
+                },
+            )
         };
+        offload_drop_state(prev);
         true
     }
 
-    /// Disables the reranker and drops any loaded ONNX session to reclaim memory immediately.
+    /// Disables the reranker and drops any loaded ONNX session off-thread to reclaim memory.
     pub fn unload_disabled(&self) {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = OnnxProviderState::Disabled;
+        let prev = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            std::mem::replace(&mut *guard, OnnxProviderState::Disabled)
+        };
+        offload_drop_state(prev);
     }
 
     /// Loads tokenizer and ONNX session from verified `paths` on a blocking thread and transitions
-    /// to [`ProviderStatus::Ready`] (unless concurrently disabled via hot config).
+    /// to [`ProviderStatus::Ready`] (unless concurrently disabled or superseded via hot config).
     pub async fn load_from_paths(&self, paths: CachedModelPaths) -> Result<()> {
-        if !self.try_set_loading() {
-            return Ok(());
-        }
+        let _load_guard = self.load_lock.lock().await;
+        let load_gen = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*guard, OnnxProviderState::Disabled) {
+                return Ok(());
+            }
+            let next_gen = self
+                .generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            let prev = std::mem::replace(&mut *guard, OnnxProviderState::Loading);
+            drop(guard);
+            offload_drop_state(prev);
+            next_gen
+        };
         let model_id = self.bundle.model_id;
 
         let loaded = tokio::task::spawn_blocking(move || {
@@ -485,15 +673,25 @@ impl LocalOnnxReranker {
         .await
         .map_err(|err| MemoryError::Embedder(format!("reranker load task panicked: {err}")))??;
 
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(*guard, OnnxProviderState::Disabled) {
-            return Ok(());
+        let (committed, to_drop) = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.generation.load(Ordering::Acquire) != load_gen
+                || matches!(*guard, OnnxProviderState::Disabled)
+            {
+                (false, OnnxProviderState::Ready(Arc::new(loaded)))
+            } else {
+                let prev =
+                    std::mem::replace(&mut *guard, OnnxProviderState::Ready(Arc::new(loaded)));
+                (true, prev)
+            }
+        };
+        offload_drop_state(to_drop);
+        if committed {
+            info!(model = model_id, "local ONNX reranker ready");
         }
-        *guard = OnnxProviderState::Ready(Arc::new(loaded));
-        info!(model = model_id, "local ONNX reranker ready");
         Ok(())
     }
 
@@ -523,14 +721,28 @@ impl Reranker for LocalOnnxReranker {
     }
 
     fn apply_config(&self, config: &MemoryRuntimeConfig) {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if config.embedder == EmbedderMode::Disabled || config.reranker == RerankerMode::Disabled {
-            *guard = OnnxProviderState::Disabled;
-        } else if matches!(*guard, OnnxProviderState::Disabled) {
-            *guard = OnnxProviderState::PendingDownload;
+        let prev = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if config.embedder == EmbedderMode::Disabled
+                || config.reranker == RerankerMode::Disabled
+            {
+                self.generation.fetch_add(1, Ordering::AcqRel);
+                Some(std::mem::replace(&mut *guard, OnnxProviderState::Disabled))
+            } else if matches!(*guard, OnnxProviderState::Disabled) {
+                self.generation.fetch_add(1, Ordering::AcqRel);
+                Some(std::mem::replace(
+                    &mut *guard,
+                    OnnxProviderState::PendingDownload,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some(prev) = prev {
+            offload_drop_state(prev);
         }
     }
 
@@ -542,6 +754,7 @@ impl Reranker for LocalOnnxReranker {
             return Ok(Some(Vec::new()));
         }
 
+        let mut abandon_guard = AbandonOnDropGuard::new();
         let query_owned = truncate_utf8_bytes(query.trim(), MAX_QUERY_INPUT_BYTES).to_owned();
         let mut scores = Vec::with_capacity(passages.len());
         for chunk in passages.chunks(RERANK_BATCH_SIZE) {
@@ -555,14 +768,15 @@ impl Reranker for LocalOnnxReranker {
                 })
                 .collect();
             let loaded_chunk = Arc::clone(&loaded);
-            let chunk_scores =
-                tokio::task::spawn_blocking(move || score_pairs_batch_sync(&loaded_chunk, &pairs))
-                    .await
-                    .map_err(|err| {
-                        MemoryError::Embedder(format!("score_pairs task failed: {err}"))
-                    })??;
+            let abandoned = abandon_guard.abandoned_flag();
+            let chunk_scores = tokio::task::spawn_blocking(move || {
+                score_pairs_batch_sync(&loaded_chunk, &pairs, Some(abandoned.as_ref()))
+            })
+            .await
+            .map_err(|err| MemoryError::Embedder(format!("score_pairs task failed: {err}")))??;
             scores.extend(chunk_scores);
         }
+        abandon_guard.mark_completed();
         Ok(Some(scores))
     }
 }
@@ -679,12 +893,13 @@ fn ensure_ort_initialized() {
 fn build_cpu_session(model_path: &Path) -> Result<Session> {
     ensure_ort_initialized();
     let intra_threads = default_intra_threads();
-    // Disable ORT's sticky CPU arena, memory pattern planner (unsuitable for variable sequence
-    // lengths), and busy-spin worker loops so peak scratch tensors return to the OS instead of
-    // bloating resident RSS and contending with co-located services.
+    // Use `Level1` on already-quantized INT8 graphs (avoiding `Level3` layout rewrites that bloat
+    // session RSS) and disable ORT's sticky CPU arena, memory pattern planner (unsuitable for
+    // variable sequence lengths), and busy-spin worker loops so peak scratch tensors return to the
+    // OS instead of bloating resident RSS and contending with co-located services.
     let builder = Session::builder()
         .map_err(|err| MemoryError::Embedder(format!("create ORT session builder: {err}")))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .with_optimization_level(GraphOptimizationLevel::Level1)
         .map_err(|err| MemoryError::Embedder(format!("set ORT optimization level: {err}")))?
         .with_memory_pattern(false)
         .map_err(|err| MemoryError::Embedder(format!("disable ORT memory pattern: {err}")))?
@@ -865,7 +1080,14 @@ fn embed_batch_sync(
     mean_pool_and_normalize(data, &attention_mask, batch, seq_len, out_dim)
 }
 
-fn score_pairs_batch_sync(loaded: &LoadedReranker, pairs: &[(String, String)]) -> Result<Vec<f32>> {
+fn score_pairs_batch_sync(
+    loaded: &LoadedReranker,
+    pairs: &[(String, String)],
+    abandoned: Option<&AtomicBool>,
+) -> Result<Vec<f32>> {
+    if abandoned.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(Vec::new());
+    }
     let inputs: Vec<EncodeInput<'_>> = pairs
         .iter()
         .map(|(q, p)| EncodeInput::from((q.as_str(), p.as_str())))
@@ -904,6 +1126,9 @@ fn score_pairs_batch_sync(loaded: &LoadedReranker, pairs: &[(String, String)]) -
         .session
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if abandoned.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(Vec::new());
+    }
     let outputs = session
         .run(ort_inputs)
         .map_err(|err| MemoryError::Embedder(format!("run ONNX reranker session: {err}")))?;

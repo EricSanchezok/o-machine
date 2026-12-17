@@ -17,8 +17,8 @@ use tokio_rusqlite::Connection as AsyncWriterConnection;
 
 use crate::contract::{
     FiredReason, JobListRequest, JobRecord, JobRunRecord, JobStatus, JobStatusCounts,
-    JobStatusFilter, MisfirePolicy, OverlapPolicy, QuietPolicy, Result, RunListRequest, RunOutcome,
-    RunOutcomeCounts, SchedulerError, TargetSpec, TriggerSpec,
+    JobStatusFilter, MisfirePolicy, OverlapPolicy, PendingDeliveryContext, QuietPolicy, Result,
+    RunListRequest, RunOutcome, RunOutcomeCounts, SchedulerError, TargetSpec, TriggerSpec,
 };
 use crate::store::migrations::apply_migrations;
 use crate::store::{
@@ -134,48 +134,76 @@ impl SchedulerStore for SqliteSchedulerStore {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(map_sql_err)?;
 
-                let existing: Option<(String, i64, u64)> = if let Some(ref key) = job.key {
-                    tx.query_row(
-                        "SELECT id, created_at_ms, run_count FROM jobs \
-                         WHERE owner_scope = ?1 AND key = ?2 AND status IN ('active', 'paused')",
-                        params![job.owner_scope, key],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?)),
-                    )
-                    .optional()
-                    .map_err(map_sql_err)?
-                    .map(|(id, created, runs)| (id, created, u64::try_from(runs).unwrap_or(0)))
-                } else {
-                    None
-                };
-
-                let (action, final_job) =
-                    if let Some((existing_id, created_at_ms, run_count)) = existing {
-                        let mut updated = job;
-                        updated.id = existing_id;
-                        updated.created_at_ms = created_at_ms;
-                        updated.run_count = run_count;
-                        update_job_row(&tx, &updated)?;
-                        ("replaced".to_owned(), updated)
+                let existing: Option<(String, i64, u64, Option<String>)> =
+                    if let Some(ref key) = job.key {
+                        tx.query_row(
+                            "SELECT id, created_at_ms, run_count, active_ephemeral_bot_id FROM jobs \
+                             WHERE owner_scope = ?1 AND key = ?2 AND status IN ('active', 'paused')",
+                            params![job.owner_scope, key],
+                            |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get::<_, i64>(2)?,
+                                    row.get::<_, Option<String>>(3)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(map_sql_err)?
+                        .map(|(id, created, runs, eph)| {
+                            (id, created, u64::try_from(runs).unwrap_or(0), eph)
+                        })
                     } else {
-                        if let Some(limit) = quota_limit {
-                            let count: i64 = tx
-                                .query_row(
-                                    "SELECT COUNT(*) FROM jobs \
-                                 WHERE owner_scope = ?1 AND status IN ('active', 'paused')",
-                                    params![job.owner_scope],
-                                    |row| row.get(0),
-                                )
-                                .map_err(map_sql_err)?;
-                            if usize::try_from(count).unwrap_or(usize::MAX) >= limit {
-                                return Err(SchedulerError::QuotaExceeded(format!(
-                                    "owner_scope '{}' reached active job quota ({limit})",
-                                    job.owner_scope
-                                )));
-                            }
-                        }
-                        insert_job_row(&tx, &job)?;
-                        ("created".to_owned(), job)
+                        None
                     };
+
+                let (action, final_job) = if let Some((
+                    existing_id,
+                    created_at_ms,
+                    run_count,
+                    existing_eph_raw,
+                )) = existing
+                {
+                    let existing_eph = existing_eph_raw
+                        .map(BotId::new)
+                        .transpose()
+                        .map_err(|e| {
+                            SchedulerError::Storage(format!("corrupt ephemeral bot_id: {e}"))
+                        })?;
+                    let mut updated = job;
+                    updated.id = existing_id;
+                    updated.created_at_ms = created_at_ms;
+                    updated.run_count = run_count;
+                    if matches!(updated.target, TargetSpec::EphemeralBot { .. }) {
+                        if updated.active_ephemeral_bot_id.is_none() {
+                            updated.active_ephemeral_bot_id = existing_eph;
+                        }
+                    } else {
+                        updated.active_ephemeral_bot_id = None;
+                    }
+                    update_job_row(&tx, &updated)?;
+                    ("replaced".to_owned(), updated)
+                } else {
+                    if let Some(limit) = quota_limit {
+                        let count: i64 = tx
+                            .query_row(
+                                "SELECT COUNT(*) FROM jobs \
+                                 WHERE owner_scope = ?1 AND status IN ('active', 'paused')",
+                                params![job.owner_scope],
+                                |row| row.get(0),
+                            )
+                            .map_err(map_sql_err)?;
+                        if usize::try_from(count).unwrap_or(usize::MAX) >= limit {
+                            return Err(SchedulerError::QuotaExceeded(format!(
+                                "owner_scope '{}' reached active job quota ({limit})",
+                                job.owner_scope
+                            )));
+                        }
+                    }
+                    insert_job_row(&tx, &job)?;
+                    ("created".to_owned(), job)
+                };
 
                 tx.commit().map_err(map_sql_err)?;
                 Ok(UpsertJobOutcome {
@@ -413,7 +441,8 @@ impl SchedulerStore for SqliteSchedulerStore {
                     }
                     tx.execute(
                         "UPDATE jobs SET status = 'cancelled', next_fire_at_ms = NULL, \
-                         pending_coalesce = 0, updated_at_ms = ?2 WHERE id = ?1",
+                         pending_coalesce = 0, pending_delivery_json = NULL, updated_at_ms = ?2 \
+                         WHERE id = ?1",
                         params![job.id, now_ms],
                     )
                     .map_err(map_sql_err)?;
@@ -720,27 +749,36 @@ const JOB_COLUMNS: &str = "\
     trigger_json, target_json, priority, quiet_policy, overlap_policy, misfire_policy, \
     tags_json, metadata_json, max_runs, expires_at_ms, next_fire_at_ms, pending_coalesce, \
     active_ephemeral_bot_id, run_count, consecutive_failures, last_fired_at_ms, \
-    created_at_ms, updated_at_ms";
+    created_at_ms, updated_at_ms, pending_delivery_json";
 
 const RUN_COLUMNS: &str = "\
     run_id, job_id, scheduled_for_ms, fired_at_ms, outcome, fired_reason, idempotency_key, \
     receipt_json, signal_summary_json, error_message, duration_ms";
 
+struct SerializedJobJson {
+    trigger: String,
+    target: String,
+    tags: String,
+    metadata: String,
+    pending_delivery: Option<String>,
+}
+
 fn insert_job_row(conn: &Connection, job: &JobRecord) -> Result<()> {
-    let (trigger_json, target_json, tags_json, metadata_json) = serialize_job_json(job)?;
+    let serialized = serialize_job_json(job)?;
     conn.execute(
         "INSERT INTO jobs (\
             id, owner_scope, created_by_actor, key, title, status, pause_reason, managed_by, \
             trigger_json, target_json, target_kind, target_bot_id, priority, quiet_policy, \
             overlap_policy, misfire_policy, tags_json, metadata_json, max_runs, expires_at_ms, \
             next_fire_at_ms, pending_coalesce, active_ephemeral_bot_id, run_count, \
-            consecutive_failures, last_fired_at_ms, created_at_ms, updated_at_ms\
+            consecutive_failures, last_fired_at_ms, created_at_ms, updated_at_ms, \
+            pending_delivery_json\
         ) VALUES (\
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, \
             ?9, ?10, ?11, ?12, ?13, ?14, \
             ?15, ?16, ?17, ?18, ?19, ?20, \
             ?21, ?22, ?23, ?24, \
-            ?25, ?26, ?27, ?28\
+            ?25, ?26, ?27, ?28, ?29\
         )",
         params![
             job.id,
@@ -751,16 +789,16 @@ fn insert_job_row(conn: &Connection, job: &JobRecord) -> Result<()> {
             job.status.as_str(),
             job.pause_reason,
             job.managed_by,
-            trigger_json,
-            target_json,
+            serialized.trigger,
+            serialized.target,
             job.target.kind_str(),
             job.target.target_bot_id().map(BotId::as_str),
             priority_to_str(job.priority),
             job.quiet_policy.map(QuietPolicy::as_str),
             job.overlap_policy.as_str(),
             job.misfire_policy.as_str(),
-            tags_json,
-            metadata_json,
+            serialized.tags,
+            serialized.metadata,
             job.max_runs.map(i64::from),
             job.expires_at_ms,
             job.next_fire_at_ms,
@@ -771,6 +809,7 @@ fn insert_job_row(conn: &Connection, job: &JobRecord) -> Result<()> {
             job.last_fired_at_ms,
             job.created_at_ms,
             job.updated_at_ms,
+            serialized.pending_delivery,
         ],
     )
     .map_err(map_sql_err)?;
@@ -778,7 +817,7 @@ fn insert_job_row(conn: &Connection, job: &JobRecord) -> Result<()> {
 }
 
 fn update_job_row(conn: &Connection, job: &JobRecord) -> Result<usize> {
-    let (trigger_json, target_json, tags_json, metadata_json) = serialize_job_json(job)?;
+    let serialized = serialize_job_json(job)?;
     conn.execute(
         "UPDATE jobs SET \
             owner_scope = ?2, created_by_actor = ?3, key = ?4, title = ?5, status = ?6, \
@@ -787,7 +826,7 @@ fn update_job_row(conn: &Connection, job: &JobRecord) -> Result<usize> {
             overlap_policy = ?15, misfire_policy = ?16, tags_json = ?17, metadata_json = ?18, \
             max_runs = ?19, expires_at_ms = ?20, next_fire_at_ms = ?21, pending_coalesce = ?22, \
             active_ephemeral_bot_id = ?23, run_count = ?24, consecutive_failures = ?25, \
-            last_fired_at_ms = ?26, updated_at_ms = ?27 \
+            last_fired_at_ms = ?26, updated_at_ms = ?27, pending_delivery_json = ?28 \
          WHERE id = ?1",
         params![
             job.id,
@@ -798,16 +837,16 @@ fn update_job_row(conn: &Connection, job: &JobRecord) -> Result<usize> {
             job.status.as_str(),
             job.pause_reason,
             job.managed_by,
-            trigger_json,
-            target_json,
+            serialized.trigger,
+            serialized.target,
             job.target.kind_str(),
             job.target.target_bot_id().map(BotId::as_str),
             priority_to_str(job.priority),
             job.quiet_policy.map(QuietPolicy::as_str),
             job.overlap_policy.as_str(),
             job.misfire_policy.as_str(),
-            tags_json,
-            metadata_json,
+            serialized.tags,
+            serialized.metadata,
             job.max_runs.map(i64::from),
             job.expires_at_ms,
             job.next_fire_at_ms,
@@ -817,21 +856,34 @@ fn update_job_row(conn: &Connection, job: &JobRecord) -> Result<usize> {
             i64::from(job.consecutive_failures),
             job.last_fired_at_ms,
             job.updated_at_ms,
+            serialized.pending_delivery,
         ],
     )
     .map_err(map_sql_err)
 }
 
-fn serialize_job_json(job: &JobRecord) -> Result<(String, String, String, String)> {
-    let trigger_json =
+fn serialize_job_json(job: &JobRecord) -> Result<SerializedJobJson> {
+    let trigger =
         serde_json::to_string(&job.trigger).map_err(|e| SchedulerError::Storage(e.to_string()))?;
-    let target_json =
+    let target =
         serde_json::to_string(&job.target).map_err(|e| SchedulerError::Storage(e.to_string()))?;
-    let tags_json =
+    let tags =
         serde_json::to_string(&job.tags).map_err(|e| SchedulerError::Storage(e.to_string()))?;
-    let metadata_json =
+    let metadata =
         serde_json::to_string(&job.metadata).map_err(|e| SchedulerError::Storage(e.to_string()))?;
-    Ok((trigger_json, target_json, tags_json, metadata_json))
+    let pending_delivery = job
+        .pending_delivery
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| SchedulerError::Storage(e.to_string()))?;
+    Ok(SerializedJobJson {
+        trigger,
+        target,
+        tags,
+        metadata,
+        pending_delivery,
+    })
 }
 
 fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord>> {
@@ -861,6 +913,7 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord>> {
     let last_fired_at_ms: Option<i64> = row.get(23)?;
     let created_at_ms: i64 = row.get(24)?;
     let updated_at_ms: i64 = row.get(25)?;
+    let pending_delivery_json: Option<String> = row.get(26)?;
 
     let parsed = (|| -> Result<JobRecord> {
         let status = JobStatus::parse(&status_s)?;
@@ -880,6 +933,11 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord>> {
             .map(BotId::new)
             .transpose()
             .map_err(|e| SchedulerError::Storage(format!("corrupt ephemeral bot_id: {e}")))?;
+        let pending_delivery: Option<PendingDeliveryContext> = pending_delivery_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| SchedulerError::Storage(format!("corrupt pending_delivery_json: {e}")))?;
         Ok(JobRecord {
             id,
             owner_scope,
@@ -903,6 +961,7 @@ fn row_to_job(row: &Row<'_>) -> rusqlite::Result<Result<JobRecord>> {
             next_fire_at: None,
             next_fire_in_secs: None,
             pending_coalesce: pending_coalesce != 0,
+            pending_delivery,
             active_ephemeral_bot_id,
             run_count: u64::try_from(run_count).unwrap_or(0),
             consecutive_failures: u32::try_from(consecutive_failures).unwrap_or(0),

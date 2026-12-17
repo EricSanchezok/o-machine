@@ -79,6 +79,7 @@ pub async fn run_embedding_backfill(
     let effective_batch = batch_size.max(1);
     let calibration = embedder.calibration();
 
+    let mut last_zero_progress_ids: Option<Vec<String>> = None;
     loop {
         if cancel.is_cancelled() {
             return Err(MemoryError::Cancelled);
@@ -89,6 +90,14 @@ pub async fn run_embedding_backfill(
 
         let pending = backend.list_unembedded_memories(effective_batch).await?;
         if pending.is_empty() {
+            break;
+        }
+        let batch_ids: Vec<String> = pending.iter().map(|m| m.id.clone()).collect();
+        if last_zero_progress_ids.as_ref() == Some(&batch_ids) {
+            warn!(
+                batch_size = batch_ids.len(),
+                "embedding backfill made zero progress on identical batch; stopping pass"
+            );
             break;
         }
 
@@ -121,7 +130,9 @@ pub async fn run_embedding_backfill(
         summary.batches_processed = summary.batches_processed.saturating_add(1);
 
         if report.embeddings_stored == 0 {
-            break;
+            last_zero_progress_ids = Some(batch_ids);
+        } else {
+            last_zero_progress_ids = None;
         }
 
         if !batch_yield.is_zero() {
@@ -196,8 +207,9 @@ impl ModelRuntimeCoordinator {
             await_initial_config,
             cached_explicit_endpoint: None,
             cached_resolved_endpoint: None,
-            retry_delay: INITIAL_RETRY_BACKOFF,
-            next_retry_at: None,
+            embedder_retry: RetryBackoff::new(),
+            reranker_retry: RetryBackoff::new(),
+            backfill_retry: RetryBackoff::new(),
         };
         let handle = tokio::spawn(worker.run());
 
@@ -240,6 +252,45 @@ impl ModelRuntimeCoordinator {
     }
 }
 
+struct RetryBackoff {
+    delay: Duration,
+    next_retry_at: Option<Instant>,
+}
+
+impl RetryBackoff {
+    const fn new() -> Self {
+        Self {
+            delay: INITIAL_RETRY_BACKOFF,
+            next_retry_at: None,
+        }
+    }
+
+    fn is_ready(&self, now: Instant) -> bool {
+        self.next_retry_at.is_none_or(|ts| now >= ts)
+    }
+
+    fn reset(&mut self) {
+        self.delay = INITIAL_RETRY_BACKOFF;
+        self.next_retry_at = None;
+    }
+
+    fn schedule(&mut self) {
+        let delay = self.delay;
+        self.next_retry_at = Some(Instant::now() + delay);
+        self.delay = if delay < SECOND_RETRY_BACKOFF {
+            SECOND_RETRY_BACKOFF
+        } else {
+            MAX_RETRY_BACKOFF
+        };
+    }
+
+    fn clear_if_elapsed(&mut self, now: Instant) {
+        if self.next_retry_at.is_some_and(|ts| now >= ts) {
+            self.next_retry_at = None;
+        }
+    }
+}
+
 struct CoordinatorWorker {
     models_dir: PathBuf,
     backend: Arc<dyn MemoryBackend>,
@@ -252,8 +303,9 @@ struct CoordinatorWorker {
     await_initial_config: bool,
     cached_explicit_endpoint: Option<String>,
     cached_resolved_endpoint: Option<String>,
-    retry_delay: Duration,
-    next_retry_at: Option<Instant>,
+    embedder_retry: RetryBackoff,
+    reranker_retry: RetryBackoff,
+    backfill_retry: RetryBackoff,
 }
 
 struct StepCancelGuard {
@@ -348,9 +400,12 @@ impl CoordinatorWorker {
         let embedder_changed = *last_embedder_mode != Some(cfg.embedder);
         let reranker_changed = *last_reranker_mode != Some(cfg.reranker);
 
+        if endpoint_changed || embedder_changed {
+            self.embedder_retry.reset();
+            self.backfill_retry.reset();
+        }
         if endpoint_changed || embedder_changed || reranker_changed {
-            self.retry_delay = INITIAL_RETRY_BACKOFF;
-            self.next_retry_at = None;
+            self.reranker_retry.reset();
         }
         if endpoint_changed {
             self.cached_explicit_endpoint.clone_from(&cfg.hf_endpoint);
@@ -363,19 +418,22 @@ impl CoordinatorWorker {
         if cfg.embedder == EmbedderMode::Disabled {
             self.embedder.unload_disabled();
             self.reranker.unload_disabled();
+            self.embedder_retry.reset();
+            self.reranker_retry.reset();
+            self.backfill_retry.reset();
             self.cached_resolved_endpoint = None;
             self.set_resolved_endpoint(None);
         } else if cfg.reranker == RerankerMode::Disabled {
             self.reranker.unload_disabled();
+            self.reranker_retry.reset();
         }
     }
 
     async fn reconcile_active_providers(&mut self, cfg: &MemoryRuntimeConfig) -> bool {
         let step = StepCancelGuard::start(&self.cancel, &self.config_rx);
-        let retry_ready = self.next_retry_at.is_none_or(|ts| Instant::now() >= ts);
 
         if self.embedder.status() != ProviderStatus::Ready
-            && retry_ready
+            && self.embedder_retry.is_ready(Instant::now())
             && matches!(
                 self.ensure_embedder_loaded(cfg, &step.token).await,
                 Err(MemoryError::Cancelled)
@@ -384,7 +442,9 @@ impl CoordinatorWorker {
             return !self.cancel.is_cancelled();
         }
 
-        if self.embedder.status() == ProviderStatus::Ready {
+        if self.embedder.status() == ProviderStatus::Ready
+            && self.backfill_retry.is_ready(Instant::now())
+        {
             match run_embedding_backfill(
                 self.backend.as_ref(),
                 self.embedder.as_ref(),
@@ -394,19 +454,18 @@ impl CoordinatorWorker {
             )
             .await
             {
-                Ok(_) => {}
+                Ok(_) => self.backfill_retry.reset(),
                 Err(MemoryError::Cancelled) => return !self.cancel.is_cancelled(),
                 Err(err) => {
                     warn!(error = %err, "background embedding backfill failed; will retry");
-                    self.schedule_retry();
+                    self.backfill_retry.schedule();
                 }
             }
         }
 
-        let reranker_retry_ready = self.next_retry_at.is_none_or(|ts| Instant::now() >= ts);
         if cfg.reranker == RerankerMode::LocalOnnx
             && self.reranker.status() != ProviderStatus::Ready
-            && reranker_retry_ready
+            && self.reranker_retry.is_ready(Instant::now())
             && matches!(
                 self.ensure_reranker_loaded(cfg, &step.token).await,
                 Err(MemoryError::Cancelled)
@@ -437,14 +496,13 @@ impl CoordinatorWorker {
         {
             Ok(paths) => match self.embedder.load_from_paths(paths).await {
                 Ok(()) => {
-                    self.retry_delay = INITIAL_RETRY_BACKOFF;
-                    self.next_retry_at = None;
+                    self.embedder_retry.reset();
                     Ok(())
                 }
                 Err(err) => {
                     warn!(error = %err, "failed to initialize local ONNX embedder session");
                     let _ = self.embedder.try_set_unavailable(err.to_string());
-                    self.schedule_retry();
+                    self.embedder_retry.schedule();
                     Ok(())
                 }
             },
@@ -453,7 +511,7 @@ impl CoordinatorWorker {
                 warn!(error = %err, endpoint = %endpoint, "failed to download local ONNX embedder");
                 self.invalidate_auto_probe_endpoint(cfg);
                 let _ = self.embedder.try_set_unavailable(err.to_string());
-                self.schedule_retry();
+                self.embedder_retry.schedule();
                 Ok(())
             }
         }
@@ -478,14 +536,13 @@ impl CoordinatorWorker {
         {
             Ok(paths) => match self.reranker.load_from_paths(paths).await {
                 Ok(()) => {
-                    self.retry_delay = INITIAL_RETRY_BACKOFF;
-                    self.next_retry_at = None;
+                    self.reranker_retry.reset();
                     Ok(())
                 }
                 Err(err) => {
                     warn!(error = %err, "failed to initialize local ONNX reranker session");
                     let _ = self.reranker.try_set_unavailable(err.to_string());
-                    self.schedule_retry();
+                    self.reranker_retry.schedule();
                     Ok(())
                 }
             },
@@ -494,7 +551,7 @@ impl CoordinatorWorker {
                 warn!(error = %err, endpoint = %endpoint, "failed to download local ONNX reranker");
                 self.invalidate_auto_probe_endpoint(cfg);
                 let _ = self.reranker.try_set_unavailable(err.to_string());
-                self.schedule_retry();
+                self.reranker_retry.schedule();
                 Ok(())
             }
         }
@@ -538,24 +595,28 @@ impl CoordinatorWorker {
         *guard = normalized;
     }
 
-    fn schedule_retry(&mut self) {
-        let delay = self.retry_delay;
-        self.next_retry_at = Some(Instant::now() + delay);
-        self.retry_delay = if delay < SECOND_RETRY_BACKOFF {
-            SECOND_RETRY_BACKOFF
-        } else {
-            MAX_RETRY_BACKOFF
-        };
+    fn earliest_retry_deadline(&self) -> Option<Instant> {
+        [
+            self.embedder_retry.next_retry_at,
+            self.reranker_retry.next_retry_at,
+            self.backfill_retry.next_retry_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     async fn wait_for_next_event(&mut self) -> bool {
-        if let Some(deadline) = self.next_retry_at {
+        if let Some(deadline) = self.earliest_retry_deadline() {
             tokio::select! {
                 () = self.cancel.cancelled() => false,
                 res = self.config_rx.changed() => res.is_ok(),
                 () = self.backfill_notify.notified() => true,
                 () = tokio::time::sleep_until(deadline) => {
-                    self.next_retry_at = None;
+                    let now = Instant::now();
+                    self.embedder_retry.clear_if_elapsed(now);
+                    self.reranker_retry.clear_if_elapsed(now);
+                    self.backfill_retry.clear_if_elapsed(now);
                     true
                 }
             }

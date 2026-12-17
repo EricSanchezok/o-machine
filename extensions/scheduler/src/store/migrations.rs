@@ -11,7 +11,7 @@ use rusqlite_migration::{M, Migrations};
 use crate::contract::{Result, SchedulerError};
 
 /// Current SQLite schema version of `scheduler.db`.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const MIGRATION_0001_INITIAL: &str = r"
 CREATE TABLE IF NOT EXISTS scheduler_meta (
@@ -83,9 +83,16 @@ CREATE INDEX IF NOT EXISTS idx_job_runs_time
     ON job_runs (fired_at_ms DESC);
 ";
 
+const MIGRATION_0002_PENDING_DELIVERY: &str = r"
+ALTER TABLE jobs ADD COLUMN pending_delivery_json TEXT;
+";
+
 /// Applies all embedded migrations transactionally and returns the active schema version.
 pub(crate) fn apply_migrations(conn: &mut Connection) -> Result<u32> {
-    let migrations = Migrations::new(vec![M::up(MIGRATION_0001_INITIAL)]);
+    let migrations = Migrations::new(vec![
+        M::up(MIGRATION_0001_INITIAL),
+        M::up(MIGRATION_0002_PENDING_DELIVERY),
+    ]);
     migrations
         .to_latest(conn)
         .map_err(|err| SchedulerError::Storage(format!("apply scheduler.db migrations: {err}")))?;

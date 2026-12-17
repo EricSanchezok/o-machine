@@ -204,13 +204,13 @@ pub async fn run_conflict_resolution(
         {
             watermark_ms = newer.ingested_at_ms;
             watermark_id.clone_from(&newer.id);
+            let cursor_value = format!("{watermark_ms}:{watermark_id}");
+            backend
+                .set_meta(META_KEY_LAST_CONFLICT_MS, &cursor_value)
+                .await?;
         }
     }
 
-    let cursor_value = format!("{watermark_ms}:{watermark_id}");
-    backend
-        .set_meta(META_KEY_LAST_CONFLICT_MS, &cursor_value)
-        .await?;
     Ok(stats)
 }
 

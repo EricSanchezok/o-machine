@@ -200,16 +200,25 @@ async fn extension_plane_e2e_cold_dreamer_conflicts_slots_exposure_diff_gate_and
 
     verify_live_static_slots_and_exposure(&h).await?;
 
-    // Second forced dream with unchanged Markdown -> 0 redundant `slot.put` writes!
-    let second = h
+    // Normal dirty recompile with unchanged Markdown -> 0 redundant `slot.put` writes!
+    for mut m in h.backend.list_mental_models().await? {
+        m.dirty = true;
+        h.backend.save_mental_model(&m).await?;
+    }
+    let unchanged = h.admin.memory_dream(&MemoryDreamRequest::default()).await?;
+    assert_eq!(unchanged.models_recompiled, 2);
+    assert_eq!(unchanged.slots_updated, 0);
+
+    // Forced dream (`force_compile = true`) republishes StaticSlots even when SHA-256 is unchanged.
+    let forced = h
         .admin
         .memory_dream(&MemoryDreamRequest {
             ingest: false,
             force_compile: true,
         })
         .await?;
-    assert_eq!(second.models_recompiled, 2);
-    assert_eq!(second.slots_updated, 0);
+    assert_eq!(forced.models_recompiled, 2);
+    assert_eq!(forced.slots_updated, 2);
 
     // Export with historical shows superseded memory and both compiled mental models.
     let exported = h

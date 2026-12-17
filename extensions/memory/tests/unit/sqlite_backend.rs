@@ -5,10 +5,10 @@
 use om_ext_memory::backend::tokenize::build_fts_match_query;
 use om_ext_memory::{
     BankAclGrantInput, BankPermission, CandidateQueryOpts, EdgeKind, EmbeddingBackfillItem,
-    EmbeddingCalibration, EpisodeRecord, ForgetMemoryInput, MemoryAclSetRequest,
-    MemoryBackend as _, MemoryEntityListRequest, MemoryEpisodeListRequest, MemoryError,
-    MemoryGraphRequest, MemoryKind, MemoryListRequest, MemoryOrigin, SqliteBackend, StreamCursor,
-    WriteMemoryInput,
+    EmbeddingCalibration, EpisodeRecord, ForgetMemoryInput, MAX_ITEMS_PER_CLUSTER,
+    MemoryAclSetRequest, MemoryBackend as _, MemoryEntityListRequest, MemoryEpisodeListRequest,
+    MemoryError, MemoryGraphRequest, MemoryKind, MemoryListRequest, MemoryOrigin, SqliteBackend,
+    StreamCursor, WriteMemoryInput,
 };
 use proto::BotId;
 use tempfile::tempdir;
@@ -1435,6 +1435,67 @@ async fn health_check_opens_read_only_and_never_recreates_unlinked_db_file() -> 
         !db_path.exists(),
         "read-only health_check must never silently recreate a missing DB file"
     );
+
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn observation_clusters_cap_at_20_items_and_exclude_hub_entities() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("bounded_clusters.db")).await?;
+    let t0 = 1_733_529_600_000_i64;
+
+    // 25 active memories sharing ubiquitous hub entity "Eric" (> 25% of 30 active) AND tag "ops".
+    for i in 0..25_i64 {
+        let mut w = make_write(
+            "work/bounded",
+            &format!("Eric ops log entry #{i} for service deployment #{i}"),
+            t0 + i * 1_000,
+        );
+        w.entities = vec!["Eric".to_owned()];
+        w.tags = vec!["ops".to_owned()];
+        backend.remember(w).await?;
+    }
+
+    // 5 active memories sharing non-hub entity "Kestrel" (5/30 <= 25%).
+    for i in 0..5_i64 {
+        let mut w = make_write(
+            "work/kestrel",
+            &format!("Kestrel kernel tuning note #{i} covering zero-copy ring #{i}"),
+            t0 + 100_000 + i * 1_000,
+        );
+        w.entities = vec!["Kestrel".to_owned()];
+        w.tags = Vec::new();
+        backend.remember(w).await?;
+    }
+
+    let clusters = backend.find_observation_clusters(5, 10).await?;
+    assert!(
+        !clusters
+            .iter()
+            .any(|c| c.cluster_kind == "entity" && c.cluster_key == "Eric"),
+        "hub entity 'Eric' must be excluded from observation clustering"
+    );
+
+    let ops_cluster = clusters
+        .iter()
+        .find(|c| c.bank == "work/bounded" && c.cluster_kind == "tag" && c.cluster_key == "ops")
+        .ok_or("expected bounded 'ops' tag cluster")?;
+    assert_eq!(ops_cluster.memories.len(), MAX_ITEMS_PER_CLUSTER);
+    assert_eq!(ops_cluster.memories[0].ingested_at_ms, t0 + 24_000);
+    assert_eq!(
+        ops_cluster.memories[MAX_ITEMS_PER_CLUSTER - 1].ingested_at_ms,
+        t0 + 5_000
+    );
+
+    let kestrel_cluster = clusters
+        .iter()
+        .find(|c| {
+            c.bank == "work/kestrel" && c.cluster_kind == "entity" && c.cluster_key == "Kestrel"
+        })
+        .ok_or("expected non-hub 'Kestrel' entity cluster")?;
+    assert_eq!(kestrel_cluster.memories.len(), 5);
 
     backend.close().await?;
     Ok(())

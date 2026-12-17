@@ -108,6 +108,20 @@ impl SchedulerManager {
         self.registered_epoch.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when the engine has completed connect + config sync + atomic reconciliation
+    /// and its timer loop is actively dispatching due jobs.
+    #[inline]
+    #[must_use]
+    pub fn is_connected_and_reconciled(&self) -> bool {
+        self.engine.is_connected_and_reconciled()
+    }
+
+    /// Pauses the engine timer loop on transport disconnect until the next `on_registered`
+    /// reconciliation completes.
+    pub fn mark_disconnected(&self) {
+        self.engine.set_connected(false);
+    }
+
     /// Builds the complete [`ExtensionRegistration`] handshake for `WS /v1/extension`.
     #[must_use]
     pub fn registration(source: Source) -> ExtensionRegistration {
@@ -697,6 +711,7 @@ requires: Vec::new(),
             )));
         }
 
+        let has_until_signal = req.until_signal.is_some();
         let trigger = if let Some(sig) = req.until_signal {
             TriggerInput::Signal {
                 pattern: sig.pattern,
@@ -725,6 +740,14 @@ requires: Vec::new(),
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map_or_else(|| DEFAULT_WAKE_KEY.to_owned(), str::to_owned);
+        // Never drop a one-shot Bot wakeup if triggered near turn end while the Bot is still
+        // `Running`: `until_signal` queues directly into inbox (preserving signal payload), while
+        // one-shot timers coalesce and fire immediately when the Bot transitions to `Idle`.
+        let overlap_policy = if has_until_signal {
+            OverlapPolicy::Queue
+        } else {
+            OverlapPolicy::Coalesce
+        };
 
         let create_req = JobCreateRequest {
             title: req.title,
@@ -737,7 +760,7 @@ requires: Vec::new(),
             key: Some(key),
             priority: Some(req.priority.unwrap_or(Priority::Normal)),
             quiet_policy: None,
-            overlap_policy: Some(OverlapPolicy::Skip),
+            overlap_policy: Some(overlap_policy),
             misfire_policy: Some(MisfirePolicy::RunOnce),
             tags: vec!["bot-wake".to_owned()],
             metadata: Map::new(),
@@ -821,7 +844,7 @@ impl ExtensionHandler for SchedulerManager {
             epoch,
             reconnected, "scheduler extension registered on ExtensionPlane"
         );
-        self.engine.reconcile_on_connect().await;
+        self.engine.reconcile_on_connect(epoch).await;
         self.registered_epoch.store(epoch, Ordering::Release);
     }
 

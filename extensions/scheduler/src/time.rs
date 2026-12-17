@@ -194,7 +194,8 @@ pub fn apply_quiet_deferral(
     defer_out_of_quiet_hours(ms, tz, window)
 }
 
-/// If `ms` falls inside `window` in `tz`, shifts it cleanly to the next `window.end` civil time.
+/// If `ms` falls inside `window` in `tz`, shifts it cleanly to the next `window.end` civil time,
+/// resolving DST fall-back repeated hours via `earlier()` then `later()`.
 #[must_use]
 pub fn defer_out_of_quiet_hours(ms: i64, tz: &TimeZone, window: QuietWindow) -> (i64, bool) {
     let Ok(ts) = Timestamp::from_millisecond(ms) else {
@@ -214,19 +215,14 @@ pub fn defer_out_of_quiet_hours(ms: i64, tz: &TimeZone, window: QuietWindow) -> 
     } else {
         zdt.date().tomorrow().unwrap_or_else(|_| zdt.date())
     };
-    let candidate = DateTime::from_parts(target_date, end_time);
-    let resolved = tz
-        .to_ambiguous_zoned_datetime(candidate)
-        .compatible()
-        .map_or(ms, |z| z.timestamp().as_millisecond());
-    if resolved > ms {
-        (resolved, true)
-    } else {
-        (ms, false)
+    match resolve_next_civil_boundary_ms(tz, target_date, end_time, ms) {
+        Some(resolved) => (resolved, true),
+        None => (ms, false),
     }
 }
 
-/// Computes the next quiet-hours state transition instant (either entering or leaving `window`).
+/// Computes the next quiet-hours state transition instant (either entering or leaving `window`),
+/// resolving DST fall-back repeated hours via `earlier()` then `later()`.
 #[must_use]
 pub fn next_quiet_boundary_ms(ms: i64, tz: &TimeZone, window: QuietWindow) -> Option<i64> {
     let ts = Timestamp::from_millisecond(ms).ok()?;
@@ -244,9 +240,51 @@ pub fn next_quiet_boundary_ms(ms: i64, tz: &TimeZone, window: QuietWindow) -> Op
     } else {
         zdt.date().tomorrow().ok()?
     };
-    let dt = DateTime::from_parts(target_date, Time::constant(th, tm, 0, 0));
-    let resolved = tz.to_ambiguous_zoned_datetime(dt).compatible().ok()?;
-    Some(resolved.timestamp().as_millisecond())
+    resolve_next_civil_boundary_ms(tz, target_date, Time::constant(th, tm, 0, 0), ms)
+}
+
+/// Resolves `(date, time)` in `tz` to the earliest instant strictly greater than `after_ms`.
+///
+/// On DST fall-back folds, checks `earlier()` first and falls through to `later()` when `after_ms`
+/// has already passed the earlier occurrence; on gaps and unambiguous times uses `compatible()`.
+/// If neither instant on `date` is strictly after `after_ms`, checks `date.tomorrow()`.
+fn resolve_next_civil_boundary_ms(
+    tz: &TimeZone,
+    date: Date,
+    time: Time,
+    after_ms: i64,
+) -> Option<i64> {
+    for candidate_date in [Some(date), date.tomorrow().ok()] {
+        let Some(d) = candidate_date else {
+            continue;
+        };
+        let amb = tz.to_ambiguous_timestamp(DateTime::from_parts(d, time));
+        match amb.offset() {
+            AmbiguousOffset::Fold { .. } => {
+                if let Ok(earlier) = amb.earlier() {
+                    let earlier_ms = earlier.as_millisecond();
+                    if earlier_ms > after_ms {
+                        return Some(earlier_ms);
+                    }
+                }
+                if let Ok(later) = amb.later() {
+                    let later_ms = later.as_millisecond();
+                    if later_ms > after_ms {
+                        return Some(later_ms);
+                    }
+                }
+            }
+            AmbiguousOffset::Unambiguous { .. } | AmbiguousOffset::Gap { .. } => {
+                if let Ok(ts) = amb.compatible() {
+                    let resolved_ms = ts.as_millisecond();
+                    if resolved_ms > after_ms {
+                        return Some(resolved_ms);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------

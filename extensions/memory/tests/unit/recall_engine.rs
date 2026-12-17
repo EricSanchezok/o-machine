@@ -2,11 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use om_ext_memory::backend::graph::GraphCache;
+use om_ext_memory::model::onnx::AbandonOnDropGuard;
 use om_ext_memory::{
     CandidateQueryOpts, EdgeKind, Embedder, EmbeddingCalibration, MemoryBackend as _, MemoryHit,
     MemoryKind, MemoryOrigin, MemoryRecord, ProviderStatus, RecallEngine, RecallQuery, Reranker,
@@ -682,5 +683,160 @@ async fn recall_soft_timeout_negative_caches_sibling_hooks_and_skips_reranker() 
     assert!(!r3.abstained && r3.hits.len() == 1);
     assert_eq!(embedder.calls.load(Ordering::Relaxed), 2);
     assert_eq!(reranker.calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+struct SlowGuardedReranker {
+    delay: std::time::Duration,
+    calls: AtomicUsize,
+    abandoned_flags: Mutex<Vec<Arc<AtomicBool>>>,
+}
+
+#[async_trait]
+impl Reranker for SlowGuardedReranker {
+    fn model_id(&self) -> &'static str {
+        "slow-guarded-reranker"
+    }
+
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus::Ready
+    }
+
+    async fn score_pairs(&self, _query: &str, passages: &[&str]) -> MemoryResult<Option<Vec<f32>>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut guard = AbandonOnDropGuard::new();
+        self.abandoned_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(guard.abandoned_flag());
+        tokio::time::sleep(self.delay).await;
+        guard.mark_completed();
+        Ok(Some(vec![0.92; passages.len()]))
+    }
+}
+
+fn make_espresso_query(now_ms: i64, embed_timeout: Option<std::time::Duration>) -> RecallQuery {
+    RecallQuery {
+        query: "espresso".to_owned(),
+        actor_key: Some("foreground".to_owned()),
+        opts: CandidateQueryOpts {
+            allowed_bank_patterns: vec!["self/*".to_owned()],
+            requested_bank_pattern: None,
+            kind: None,
+            tags: Vec::new(),
+            since_ms: None,
+            until_ms: None,
+            include_historical: false,
+            limit: 5,
+        },
+        now_ms,
+        recency_alpha: 0.1,
+        allow_fast_skip: false,
+        use_coreference: false,
+        explain: true,
+        embed_timeout,
+        limit: 5,
+    }
+}
+
+#[tokio::test]
+async fn recall_reranker_timeout_degrades_with_cooldown_and_triggers_abandon_guard() -> TestResult {
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("rerank_timeout.db")).await?);
+    let now_ms = 1_796_644_800_000_i64;
+    let embedder = Arc::new(DeterministicEmbedder::new());
+    let coffee_vec = embedder.embed_passages(&["espresso".to_owned()]).await?[0].clone();
+
+    backend
+        .remember(WriteMemoryInput {
+            bank: "self/prefs".to_owned(),
+            kind: MemoryKind::World,
+            content: "Morning ritual prefers double shot espresso".to_owned(),
+            tags: vec!["preference".to_owned()],
+            entities: vec!["Espresso".to_owned()],
+            origin: MemoryOrigin::Explicit,
+            source_actor: "foreground".to_owned(),
+            confidence: 1.0,
+            valid_from_ms: Some(now_ms),
+            ingested_at_ms: now_ms,
+            episode_id: None,
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+            embedding: coffee_vec,
+            calibration: EmbeddingCalibration::default(),
+        })
+        .await?;
+
+    let reranker = Arc::new(SlowGuardedReranker {
+        delay: std::time::Duration::from_millis(600),
+        calls: AtomicUsize::new(0),
+        abandoned_flags: Mutex::new(Vec::new()),
+    });
+    let engine = RecallEngine::new(
+        backend,
+        embedder,
+        Arc::clone(&reranker) as Arc<dyn Reranker>,
+    );
+
+    // 1. Soft budget of 320ms (>= 250ms MIN_RERANK_REMAINING) times out the 600ms reranker,
+    //    triggers its RAII AbandonOnDropGuard, and degrades cleanly to calibrated RRF hits.
+    let t1 = std::time::Instant::now();
+    let r1 = engine
+        .search(&make_espresso_query(
+            now_ms,
+            Some(std::time::Duration::from_millis(320)),
+        ))
+        .await?;
+    assert!(t1.elapsed() < std::time::Duration::from_millis(520));
+    assert!(!r1.abstained && r1.hits.len() == 1);
+    assert!(
+        r1.hits[0]
+            .explain
+            .as_ref()
+            .ok_or("missing explain")?
+            .rerank_score
+            .is_none()
+    );
+    assert_eq!(reranker.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        reranker
+            .abandoned_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+            .load(Ordering::Acquire)
+    );
+
+    // 2. Sibling BeforeInfer hook immediately hits reranker timeout cooldown with 0 extra calls.
+    let t2 = std::time::Instant::now();
+    let r2 = engine
+        .search(&make_espresso_query(
+            now_ms,
+            Some(std::time::Duration::from_millis(320)),
+        ))
+        .await?;
+    assert!(t2.elapsed() < std::time::Duration::from_millis(50));
+    assert!(!r2.abstained && r2.hits.len() == 1);
+    assert_eq!(reranker.calls.load(Ordering::SeqCst), 1);
+
+    // 3. Explicit recall (`embed_timeout: None`) bypasses cooldown and completes reranking cleanly.
+    let r3 = engine.search(&make_espresso_query(now_ms, None)).await?;
+    assert!(!r3.abstained && r3.hits.len() == 1);
+    assert_eq!(
+        r3.hits[0]
+            .explain
+            .as_ref()
+            .ok_or("missing explain")?
+            .rerank_score,
+        Some(0.92)
+    );
+    assert_eq!(reranker.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        !reranker
+            .abandoned_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[1]
+            .load(Ordering::Acquire)
+    );
     Ok(())
 }

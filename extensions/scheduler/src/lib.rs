@@ -60,7 +60,7 @@ pub use contract::{
     MAX_AWARENESS_BYTES, MAX_CALENDAR_SPAN_DAYS, MAX_KEY_LEN, MAX_METADATA_BYTES,
     MAX_PREVIEW_COUNT, MAX_PROMPT_BYTES, MAX_TAG_BYTES, MAX_TAGS_PER_JOB, MAX_TITLE_CHARS,
     MAX_TRIGGER_SIGNAL_PAYLOAD_BYTES, MisfirePolicy, NextJobBrief, OWNER_SCOPE_SYSTEM,
-    OWNER_SCOPE_USER, OnBotClose, OverlapPolicy, PreviewFire, QuietPolicy,
+    OWNER_SCOPE_USER, OnBotClose, OverlapPolicy, PendingDeliveryContext, PreviewFire, QuietPolicy,
     RESERVED_SYSTEM_KEY_PREFIX, RETENTION_DAYS, Result, RunGetRequest, RunGetResponse,
     RunListRequest, RunListResponse, RunOutcome, RunOutcomeCounts, SCHEDULER_CONTROL_NAMESPACE,
     SCHEDULER_EXTENSION_ID, SCHEDULER_JOBS_GROUP, SCHEDULER_WAKE_GROUP, SIGNAL_JOB_CHANGED,
@@ -69,9 +69,10 @@ pub use contract::{
     SchedulerStatsReport, SchedulerStatsRequest, SchedulerStatusReport, TOOL_JOBS_CANCEL,
     TOOL_JOBS_CREATE, TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TOOL_WAKE_CANCEL, TOOL_WAKE_LIST,
     TOOL_WAKE_SET, TargetSpec, TriggerInput, TriggerSpec, actor_owner_scope,
-    format_duration_compact, format_relative_secs, is_admin_actor, parse_duration_secs,
-    payload_matches, validate_key, validate_metadata, validate_prompt,
-    validate_signal_trigger_pattern, validate_tags, validate_tick_slug, validate_title,
+    format_duration_compact, format_relative_secs, format_unconfigured_utc_notice, is_admin_actor,
+    is_utc_timezone, parse_duration_secs, payload_matches, validate_key, validate_metadata,
+    validate_prompt, validate_signal_trigger_pattern, validate_tags, validate_tick_slug,
+    validate_title,
 };
 #[cfg(feature = "host")]
 pub use handler::SchedulerManager;

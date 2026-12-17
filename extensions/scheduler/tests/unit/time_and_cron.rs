@@ -10,7 +10,8 @@ use std::error::Error;
 use om_ext_scheduler::{
     CronExpr, QuietPolicy, QuietWindow, SchedulerRuntimeConfig, TriggerInput, TriggerSpec,
     apply_quiet_deferral, compute_next_fire_ms, defer_out_of_quiet_hours, format_rfc3339_in_tz,
-    is_in_quiet_hours, normalize_trigger, parse_duration_secs, parse_rfc3339_ms, parse_timezone,
+    is_in_quiet_hours, next_quiet_boundary_ms, normalize_trigger, parse_duration_secs,
+    parse_rfc3339_ms, parse_timezone,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -114,6 +115,55 @@ fn quiet_hours_cross_midnight_and_daytime_deferral_are_exact() -> TestResult {
     assert!(!apply_quiet_deferral(late, &sh, &cfg, Some(QuietPolicy::RunSilent)).1);
     assert!(!apply_quiet_deferral(late, &sh, &cfg, Some(QuietPolicy::Bypass)).1);
     assert!(!apply_quiet_deferral(late, &sh, &cfg, None).1);
+    Ok(())
+}
+
+#[test]
+fn quiet_hours_dst_fall_back_repeated_hour_resolves_earlier_and_later() -> TestResult {
+    let ny = parse_timezone("America/New_York")?;
+
+    // On 2026-11-01 in America/New_York, 01:00..02:00 repeats (-04:00 EDT then -05:00 EST).
+    let ending_in_fold = QuietWindow::from_hh_mm("23:00", "01:30")?;
+
+    // First 01:15 (-04:00 EDT) defers to first 01:30 (-04:00 EDT).
+    let first_0115 = parse_rfc3339_ms("2026-11-01T01:15:00-04:00")?;
+    let (eff1, deferred1) = defer_out_of_quiet_hours(first_0115, &ny, ending_in_fold);
+    assert!(deferred1);
+    assert_eq!(format_rfc3339_in_tz(eff1, &ny), "2026-11-01T01:30:00-04:00");
+    let next1 = next_quiet_boundary_ms(first_0115, &ny, ending_in_fold)
+        .ok_or("expected next quiet boundary for first 01:15")?;
+    assert_eq!(
+        format_rfc3339_in_tz(next1, &ny),
+        "2026-11-01T01:30:00-04:00"
+    );
+
+    // Second 01:15 (-05:00 EST, after fall-back) must defer to second 01:30 (-05:00 EST), NOT
+    // resolve to the past -04:00 occurrence!
+    let second_0115 = parse_rfc3339_ms("2026-11-01T01:15:00-05:00")?;
+    let (eff2, deferred2) = defer_out_of_quiet_hours(second_0115, &ny, ending_in_fold);
+    assert!(
+        deferred2 && eff2 > second_0115,
+        "second 01:15 EST must defer forward out of quiet hours"
+    );
+    assert_eq!(format_rfc3339_in_tz(eff2, &ny), "2026-11-01T01:30:00-05:00");
+    let next2 = next_quiet_boundary_ms(second_0115, &ny, ending_in_fold)
+        .ok_or("expected next quiet boundary for second 01:15")?;
+    assert!(next2 > second_0115);
+    assert_eq!(
+        format_rfc3339_in_tz(next2, &ny),
+        "2026-11-01T01:30:00-05:00"
+    );
+
+    // Quiet window starting inside the fold (01:30-08:00): at second 01:15 EST (inactive),
+    // the next quiet boundary must be second 01:30 EST (+15m), not first 01:30 EDT (-45m).
+    let starting_in_fold = QuietWindow::from_hh_mm("01:30", "08:00")?;
+    let next_start = next_quiet_boundary_ms(second_0115, &ny, starting_in_fold)
+        .ok_or("expected next quiet start boundary for second 01:15")?;
+    assert!(next_start > second_0115);
+    assert_eq!(
+        format_rfc3339_in_tz(next_start, &ny),
+        "2026-11-01T01:30:00-05:00"
+    );
     Ok(())
 }
 

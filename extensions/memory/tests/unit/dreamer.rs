@@ -14,13 +14,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use om_ext_memory::{
     ConflictRelation, Dreamer, DreamerInit, EdgeKind, EmbeddingCalibration, EpisodeRecord,
-    MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES, MemoryBackend as _, MemoryDreamRequest,
-    MemoryError, MemoryExportRequest, MemoryKind, MemoryMode, MemoryOrigin, MemoryRuntimeConfig,
-    Result as MemoryResult, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE, SlotPublisher, SqliteBackend,
-    TextGenerator, WriteMemoryInput, clamp_markdown_bytes, export_memory_markdown,
-    parse_conflict_response, parse_entity_merge_response, parse_observation_response,
-    run_conflict_resolution, run_entity_and_observation_consolidation,
-    run_mental_model_compilation, slot_budget_for_slug,
+    MAX_OBSERVATION_PROMPT_BYTES, MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES,
+    MemoryBackend as _, MemoryDreamRequest, MemoryError, MemoryExportRequest, MemoryKind,
+    MemoryMode, MemoryOrigin, MemoryRecord, MemoryRuntimeConfig, MentalModelRecord,
+    ObservationCluster, Result as MemoryResult, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE, SlotPublisher,
+    SqliteBackend, TextGenerator, WriteMemoryInput, build_observation_request,
+    clamp_markdown_bytes, export_memory_markdown, parse_conflict_response,
+    parse_entity_merge_response, parse_observation_response, run_conflict_resolution,
+    run_entity_and_observation_consolidation, run_mental_model_compilation, slot_budget_for_slug,
 };
 use proto::AgentExposure;
 use proto::oracle::InferenceGenerateRequest;
@@ -451,27 +452,56 @@ async fn mental_model_compiler_enforces_diff_gate_8kib_quota_deletion_and_export
         (SLOT_SELF_PRIVATE, AgentExposure::Foreground)
     );
 
-    // Pass 2 (`force_compile = true`) returning identical Markdown -> ZERO redundant `slot.put`!
+    verify_diff_gate_and_force_republish(
+        backend.as_ref(),
+        generator.as_ref(),
+        slots.as_ref(),
+        &target,
+        t0,
+        &cancel,
+    )
+    .await?;
+    verify_export_and_slot_deletion(backend, generator, slots, pref_mem.id, t0).await
+}
+
+async fn verify_diff_gate_and_force_republish(
+    backend: &SqliteBackend,
+    generator: &QueueGenerator,
+    slots: &RecordingSlotPublisher,
+    target: &proto::InferenceTarget,
+    t0: i64,
+    cancel: &CancelToken,
+) -> TestResult {
+    // Pass 2 (`force_compile = false` on dirty models) returning identical Markdown -> ZERO redundant `slot.put`!
+    for mut m in backend.list_mental_models().await? {
+        m.dirty = true;
+        backend.save_mental_model(&m).await?;
+    }
     generator.push(Ok(
         "## Preferences\n- Concise Chinese explanations\n- Rust".to_owned()
     ));
     generator.push(Ok(
         "## Profile\n- Based in Shanghai, building O-Machine".to_owned()
     ));
-    let s2 = run_mental_model_compilation(
-        backend.as_ref(),
-        generator.as_ref(),
-        slots.as_ref(),
-        &target,
-        true,
-        t0 + 3_000,
-        &cancel,
-    )
-    .await?;
+    let s2 =
+        run_mental_model_compilation(backend, generator, slots, target, false, t0 + 3_000, cancel)
+            .await?;
     assert_eq!((s2.models_recompiled, s2.slots_updated), (2, 0));
     assert_eq!(slots.puts().len(), 2);
 
-    verify_export_and_slot_deletion(backend, generator, slots, pref_mem.id, t0).await
+    // Pass 3 (`force_compile = true`) returning identical Markdown -> DOES republish both StaticSlots!
+    generator.push(Ok(
+        "## Preferences\n- Concise Chinese explanations\n- Rust".to_owned()
+    ));
+    generator.push(Ok(
+        "## Profile\n- Based in Shanghai, building O-Machine".to_owned()
+    ));
+    let s3 =
+        run_mental_model_compilation(backend, generator, slots, target, true, t0 + 3_500, cancel)
+            .await?;
+    assert_eq!((s3.models_recompiled, s3.slots_updated), (2, 2));
+    assert_eq!(slots.puts().len(), 4);
+    Ok(())
 }
 
 async fn verify_export_and_slot_deletion(
@@ -685,4 +715,440 @@ fn dream_parsers_tolerate_duplicate_json_keys() -> TestResult {
     )?;
     assert_eq!(obs.tags, vec!["rust", "wal"]);
     Ok(())
+}
+
+fn now_unix_ms() -> i64 {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
+}
+
+#[tokio::test]
+async fn dreamer_enforces_last_dream_ms_cooldown_and_honors_auto_daily_due() -> TestResult {
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("cooldown.db")).await?);
+    let generator = Arc::new(QueueGenerator::new(Vec::new()));
+    let slots = Arc::new(RecordingSlotPublisher::default());
+    let now_ms = now_unix_ms();
+
+    // Seed 1 memory in `self/prefs` (marks `self_prefs` dirty) and stamp `dream_last_run_ms` 10s ago.
+    backend
+        .remember(write_input(
+            "self/prefs",
+            "User prefers compact diffs.",
+            MemoryOrigin::Explicit,
+            now_ms - 120_000,
+            &[],
+            &["style"],
+        ))
+        .await?;
+    backend
+        .set_meta("dream_last_run_ms", &(now_ms - 10_000).to_string())
+        .await?;
+
+    let dreamer = Dreamer::spawn(DreamerInit {
+        omachine: None,
+        backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
+        embedder: Arc::new(DisabledEmbedder),
+        generator: Arc::clone(&generator) as Arc<dyn TextGenerator>,
+        slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
+        observer: None,
+        coordinator: None,
+        initial_config: MemoryRuntimeConfig {
+            mode: MemoryMode::Auto,
+            dream_idle_mins: 1,
+            ..MemoryRuntimeConfig::default()
+        },
+        tick_override: Some(Duration::from_millis(20)),
+    });
+
+    // Foreground has been idle for 2 min (>= 1 min), yet `last_dream_ms` was 10s ago (< 60s):
+    // idle cooldown MUST prevent thrashing!
+    dreamer.record_activity_at(now_ms - 120_000);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(generator.calls(), 0);
+
+    // Once `last_dream_ms` ages past the 60s idle cooldown, the scheduled cycle runs once.
+    generator.push(Ok("## Preferences\n- Compact diffs".to_owned()));
+    backend
+        .set_meta("dream_last_run_ms", &(now_ms - 70_000).to_string())
+        .await?;
+    for _ in 0..50 {
+        if generator.calls() >= 1 && backend.stats().await?.mental_models_dirty == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(generator.calls(), 1);
+    assert_eq!(backend.stats().await?.mental_models_dirty, 0);
+
+    // `daily_due` in `Auto` mode triggers even when Foreground is active and 0 dirty/recent items exist.
+    dreamer.record_activity();
+    let stale_daily = now_unix_ms() - 25 * 3_600 * 1_000;
+    backend
+        .set_meta("dream_last_run_ms", &stale_daily.to_string())
+        .await?;
+    let mut refreshed = false;
+    for _ in 0..50 {
+        let cur = backend
+            .get_meta("dream_last_run_ms")
+            .await?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        if cur > stale_daily {
+            refreshed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(refreshed, "expected Auto mode to honor 24h daily_due cycle");
+
+    dreamer.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dreamer_failure_backoff_suppresses_retries_and_resets_on_config_change() -> TestResult {
+    assert_eq!(Dreamer::failure_backoff(0), Duration::from_mins(1));
+    assert_eq!(Dreamer::failure_backoff(1), Duration::from_mins(5));
+    assert_eq!(Dreamer::failure_backoff(2), Duration::from_mins(15));
+    assert_eq!(Dreamer::failure_backoff(3), Duration::from_hours(1));
+    assert_eq!(Dreamer::failure_backoff(10), Duration::from_hours(1));
+
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("backoff.db")).await?);
+    let generator = Arc::new(QueueGenerator::new(Vec::new()));
+    let slots = Arc::new(RecordingSlotPublisher::default());
+    let now_ms = now_unix_ms();
+
+    backend
+        .remember(write_input(
+            "self/prefs",
+            "User uses cargo clippy.",
+            MemoryOrigin::Explicit,
+            now_ms - 5_000,
+            &[],
+            &[],
+        ))
+        .await?;
+
+    let cfg = MemoryRuntimeConfig {
+        mode: MemoryMode::Auto,
+        dream_idle_mins: 0,
+        ..MemoryRuntimeConfig::default()
+    };
+    let dreamer = Dreamer::spawn(DreamerInit {
+        omachine: None,
+        backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
+        embedder: Arc::new(DisabledEmbedder),
+        generator: Arc::clone(&generator) as Arc<dyn TextGenerator>,
+        slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
+        observer: None,
+        coordinator: None,
+        initial_config: cfg.clone(),
+        tick_override: Some(Duration::from_millis(20)),
+    });
+
+    // Tick 1 runs and fails (empty generator queue -> Transport error) and arms 60s backoff.
+    for _ in 0..50 {
+        if generator.calls() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(generator.calls(), 1);
+
+    // Subsequent ticks while in backoff MUST NOT re-invoke the failing generator.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(generator.calls(), 1);
+
+    // Config change resets failure backoff so the next tick retries cleanly.
+    generator.push(Ok("## Preferences\n- Uses cargo clippy".to_owned()));
+    dreamer.notify_config_changed(cfg);
+    for _ in 0..50 {
+        if generator.calls() >= 2 && backend.stats().await?.mental_models_dirty == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(generator.calls(), 2);
+    assert_eq!(backend.stats().await?.mental_models_dirty, 0);
+
+    dreamer.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mental_model_budget_zero_clears_dirty_flag_for_convergence() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("budget_zero.db")).await?;
+    let t0 = 1_796_600_000_000_i64;
+
+    backend
+        .remember(write_input(
+            "self/prefs",
+            "User prefers dark theme.",
+            MemoryOrigin::Explicit,
+            t0,
+            &[],
+            &[],
+        ))
+        .await?;
+    backend
+        .remember(write_input(
+            "self/private",
+            "User lives in Shanghai.",
+            MemoryOrigin::Explicit,
+            t0 + 1_000,
+            &[],
+            &[],
+        ))
+        .await?;
+
+    // Consume 100% of `MAX_SLOT_BYTES_PER_EXTENSION` in clean `self_prefs`, leaving `self_private` dirty.
+    let models = backend.list_mental_models().await?;
+    let prefs = models
+        .into_iter()
+        .find(|m| m.slug == SLOT_SELF_PREFS)
+        .ok_or("missing self_prefs model")?;
+    backend
+        .save_mental_model(&MentalModelRecord {
+            compiled_md: "x".repeat(MAX_SLOT_BYTES_PER_EXTENSION),
+            content_sha256: "full_quota_sha".to_owned(),
+            dirty: false,
+            updated_at_ms: t0 + 2_000,
+            ..prefs
+        })
+        .await?;
+    assert_eq!(backend.stats().await?.mental_models_dirty, 1);
+
+    let generator = QueueGenerator::new(Vec::new());
+    let slots = RecordingSlotPublisher::default();
+    let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+    let stats = run_mental_model_compilation(
+        &backend,
+        &generator,
+        &slots,
+        &target,
+        false,
+        t0 + 3_000,
+        &cancel,
+    )
+    .await?;
+
+    assert_eq!(generator.calls(), 0);
+    assert_eq!(stats.models_recompiled, 0);
+    assert_eq!(backend.stats().await?.mental_models_dirty, 0);
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflict_resolution_persists_cursor_mid_batch_on_transient_error() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("conflict_mid.db")).await?;
+    let t0 = 1_796_600_000_000_i64;
+
+    let _m0 = backend
+        .remember(write_input(
+            "self/prefs",
+            "User drinks espresso every morning.",
+            MemoryOrigin::Extracted,
+            t0,
+            &["Coffee"],
+            &[],
+        ))
+        .await?
+        .memory;
+    let m1 = backend
+        .remember(write_input(
+            "self/prefs",
+            "User drinks espresso at specialty cafes.",
+            MemoryOrigin::Extracted,
+            t0 + 1_000,
+            &["Coffee"],
+            &[],
+        ))
+        .await?
+        .memory;
+    let _m2 = backend
+        .remember(write_input(
+            "self/prefs",
+            "User drinks espresso on rainy weekends.",
+            MemoryOrigin::Extracted,
+            t0 + 2_000,
+            &["Coffee"],
+            &[],
+        ))
+        .await?
+        .memory;
+
+    let generator = QueueGenerator::new(vec![
+        Ok(r#"{"reasoning":"Distinct context","is_hypothetical_or_question":false,"relation":"unrelated"}"#.to_owned()),
+        Err(MemoryError::Transport("simulated upstream 503".to_owned())),
+    ]);
+    let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+    let res = run_conflict_resolution(&backend, &generator, &target, t0 + 5_000, &cancel).await;
+    assert!(res.is_err());
+
+    assert_eq!(
+        backend.get_meta("dream_last_conflict_ms").await?,
+        Some(format!("{}:{}", t0 + 1_000, m1.id))
+    );
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn consolidate_flushes_rejected_entity_pairs_immediately_before_error() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("consolidate_mid.db")).await?;
+    let embedder = DisabledEmbedder;
+    let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+    let t0 = 1_796_600_000_000_i64;
+
+    for (idx, ent) in ["Alpha Node", "Alpha Node Core", "Beta Bus", "Beta Bus Core"]
+        .into_iter()
+        .enumerate()
+    {
+        backend
+            .remember(write_input(
+                "work/net",
+                &format!("Architecture note about {ent} component #{idx}"),
+                MemoryOrigin::Extracted,
+                t0 + i64::try_from(idx).unwrap_or(0) * 1_000,
+                &[ent],
+                &[],
+            ))
+            .await?;
+    }
+    assert_eq!(backend.list_entity_alias_candidates(10).await?.len(), 2);
+
+    let pair_gen = QueueGenerator::new(vec![
+        Ok(
+            r#"{"reasoning":"Different components","same_entity":false,"canonical_id":null}"#
+                .to_owned(),
+        ),
+        Err(MemoryError::Transport("simulated 503".to_owned())),
+    ]);
+    let err = run_entity_and_observation_consolidation(
+        &backend,
+        &embedder,
+        &pair_gen,
+        5,
+        &target,
+        t0 + 5_000,
+        &cancel,
+    )
+    .await;
+    assert!(err.is_err());
+    // Pair 1 rejection was flushed immediately before pair 2 failed.
+    assert_eq!(backend.list_entity_alias_candidates(10).await?.len(), 1);
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn consolidate_cools_down_persistently_malformed_observation_clusters() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("obs_cooldown.db")).await?;
+    let embedder = DisabledEmbedder;
+    let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+    let t0 = 1_796_600_000_000_i64;
+
+    for i in 0..3_i64 {
+        backend
+            .remember(write_input(
+                "work/flaky",
+                &format!("Flaky cluster memory #{i} with distinct wording #{i}"),
+                MemoryOrigin::Extracted,
+                t0 + i * 1_000,
+                &[],
+                &["flaky"],
+            ))
+            .await?;
+    }
+    let bad_gen = QueueGenerator::new(vec![
+        Ok("not json 1".to_owned()),
+        Ok("not json 2".to_owned()),
+        Ok("not json 3".to_owned()),
+        Ok("should never be called while in cooldown".to_owned()),
+    ]);
+    for attempt in 0..4_i64 {
+        let _ = run_entity_and_observation_consolidation(
+            &backend,
+            &embedder,
+            &bad_gen,
+            3,
+            &target,
+            t0 + 10_000 + attempt * 1_000,
+            &cancel,
+        )
+        .await?;
+    }
+    assert_eq!(bad_gen.calls(), 3);
+
+    // After 24h cooldown expires, cluster is retried cleanly and synthesizes successfully.
+    let good_gen = QueueGenerator::new(vec![
+        Ok(r#"{"observation":"Flaky memories consolidated after cooldown.","tags":["flaky"],"entities":[],"confidence":0.9}"#.to_owned()),
+    ]);
+    let recovered = run_entity_and_observation_consolidation(
+        &backend,
+        &embedder,
+        &good_gen,
+        3,
+        &target,
+        t0 + 25 * 3_600 * 1_000,
+        &cancel,
+    )
+    .await?;
+    assert_eq!(recovered.observations_created, 1);
+    backend.close().await?;
+    Ok(())
+}
+
+#[test]
+fn observation_prompt_respects_utf8_byte_ceiling() {
+    let t0 = 1_796_600_000_000_i64;
+    let cjk_chunk = "中文多字节记忆内容测试边界截断安全。".repeat(45);
+    let memories: Vec<MemoryRecord> = (0..20_i64)
+        .map(|i| MemoryRecord {
+            id: format!("mem_{i:04}"),
+            bank: "work/o-machine".to_owned(),
+            kind: MemoryKind::Experience,
+            content: format!("记录#{i}: {cjk_chunk}"),
+            tags: vec!["rust".to_owned()],
+            origin: MemoryOrigin::Extracted,
+            source_actor: "foreground".to_owned(),
+            confidence: 0.9,
+            access_count: 1,
+            last_accessed_ms: None,
+            valid_from_ms: Some(t0 + i * 1_000),
+            valid_to_ms: None,
+            superseded_by: None,
+            ingested_at_ms: t0 + i * 1_000,
+            episode_id: None,
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+            has_embedding: false,
+        })
+        .collect();
+    let cluster = ObservationCluster {
+        bank: "work/o-machine".to_owned(),
+        cluster_kind: "tag".to_owned(),
+        cluster_key: "rust".to_owned(),
+        memories,
+    };
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+    let req = build_observation_request(&cluster, &target);
+    let user = req.parts[0].as_text().unwrap_or_default();
+    assert!(user.len() <= MAX_OBSERVATION_PROMPT_BYTES);
+    assert!(user.contains("BANK: work/o-machine"));
+    assert!(user.contains("SUPPORTING_MEMORIES:"));
 }

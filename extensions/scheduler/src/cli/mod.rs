@@ -1024,7 +1024,37 @@ fn resolve_id_or_key(args: &TargetJobArgs) -> Result<(Option<String>, Option<Str
     }
 }
 
-fn parse_trigger_flags(flags: &TriggerFlags) -> Result<Option<TriggerInput>> {
+fn validate_trigger_flag_combinations(flags: &TriggerFlags) -> Result<()> {
+    if flags.tz.is_some() && flags.cron.is_none() {
+        return Err(SchedulerError::InvalidArgument(
+            "--tz is only valid together with --cron".to_owned(),
+        ));
+    }
+    if flags.timeout.is_some() && flags.after.is_some() {
+        return Err(SchedulerError::InvalidArgument(
+            "specify at most one of --timeout or --after, not both".to_owned(),
+        ));
+    }
+    if flags.timeout.is_some() && flags.signal.is_none() {
+        return Err(SchedulerError::InvalidArgument(
+            "--timeout is only valid together with --signal".to_owned(),
+        ));
+    }
+    if flags.signal.is_some()
+        && flags.at.is_some()
+        && (flags.timeout.is_some() || flags.after.is_some())
+    {
+        return Err(SchedulerError::InvalidArgument(
+            "specify at most one fallback timeout: --at, --timeout, or --after".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parses and validates CLI [`TriggerFlags`] into a normalized [`TriggerInput`].
+pub fn parse_trigger_flags(flags: &TriggerFlags) -> Result<Option<TriggerInput>> {
+    validate_trigger_flag_combinations(flags)?;
+
     let has_at = flags.at.is_some() || flags.after.is_some();
     let has_cron = flags.cron.is_some();
     let has_every = flags.every.is_some();
@@ -1055,8 +1085,13 @@ fn parse_trigger_flags(flags: &TriggerFlags) -> Result<Option<TriggerInput>> {
             .transpose()?;
         let one_shot = !flags.recurring_signal;
         let timeout_secs = match (&flags.timeout, &flags.after) {
-            (Some(raw), _) | (None, Some(raw)) => Some(parse_duration_secs(raw)?),
+            (Some(raw), None) | (None, Some(raw)) => Some(parse_duration_secs(raw)?),
             (None, None) => None,
+            (Some(_), Some(_)) => {
+                return Err(SchedulerError::InvalidArgument(
+                    "specify at most one of --timeout or --after, not both".to_owned(),
+                ));
+            }
         };
         let cooldown_secs = flags
             .cooldown

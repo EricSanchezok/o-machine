@@ -18,6 +18,7 @@ use std::time::{Duration, Instant as StdInstant};
 use sdk::{CancelToken, OMachineClient};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant as TokioInstant;
 use tracing::{debug, info, warn};
 
 use crate::backend::MemoryBackend;
@@ -35,9 +36,9 @@ pub use conflict::{
     parse_conflict_response, run_conflict_resolution,
 };
 pub use consolidate::{
-    ConsolidateStageStats, EntityMergeVerdict, ObservationSynthesis, build_entity_merge_request,
-    build_observation_request, parse_entity_merge_response, parse_observation_response,
-    run_entity_and_observation_consolidation,
+    ConsolidateStageStats, EntityMergeVerdict, MAX_OBSERVATION_PROMPT_BYTES, ObservationSynthesis,
+    build_entity_merge_request, build_observation_request, parse_entity_merge_response,
+    parse_observation_response, run_entity_and_observation_consolidation,
 };
 pub use mental_model::{
     GatewaySlotPublisher, MentalModelStageStats, SlotPublisher, build_mental_model_request,
@@ -61,6 +62,7 @@ pub(crate) async fn race_cancel<T>(
 const DEFAULT_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const DAILY_DREAM_INTERVAL_MS: i64 = 24 * 3_600 * 1_000;
 const META_KEY_LAST_DREAM_MS: &str = "dream_last_run_ms";
+const DREAM_FAILURE_BACKOFF_SECS: [u64; 4] = [60, 300, 900, 3_600];
 
 /// Construction parameters for [`Dreamer`].
 pub struct DreamerInit {
@@ -127,6 +129,8 @@ impl Dreamer {
             tick_interval: init.tick_override.unwrap_or(DEFAULT_IDLE_POLL_INTERVAL),
             last_activity_ms: Arc::clone(&last_activity_ms),
             has_pending_bot_tape: Arc::clone(&has_pending_bot_tape),
+            consecutive_failures: 0,
+            retry_not_before: None,
             cancel: cancel.clone(),
         };
         let handle = tokio::spawn(worker.run(rx));
@@ -141,8 +145,25 @@ impl Dreamer {
 
     /// Records live Foreground conversation or explicit-write activity so idle triggers wait for quiet periods.
     pub fn record_activity(&self) {
-        self.last_activity_ms
-            .store(current_unix_ms(), Ordering::Relaxed);
+        self.record_activity_at(current_unix_ms());
+    }
+
+    /// Records Foreground/write activity at an explicit Unix epoch millisecond timestamp.
+    pub fn record_activity_at(&self, epoch_ms: i64) {
+        self.last_activity_ms.store(epoch_ms, Ordering::Relaxed);
+    }
+
+    /// Returns the bounded exponential failure backoff delay (`60s -> 300s -> 900s -> 3600s`)
+    /// applied after `consecutive_failures` failed scheduled cycles (`0` = first failure -> `60s`).
+    #[must_use]
+    pub const fn failure_backoff(consecutive_failures: u32) -> Duration {
+        let secs = match consecutive_failures {
+            0 => DREAM_FAILURE_BACKOFF_SECS[0],
+            1 => DREAM_FAILURE_BACKOFF_SECS[1],
+            2 => DREAM_FAILURE_BACKOFF_SECS[2],
+            _ => DREAM_FAILURE_BACKOFF_SECS[3],
+        };
+        Duration::from_secs(secs)
     }
 
     /// Marks Bot tape activity pending consolidation under `sleep_only` without resetting
@@ -203,6 +224,8 @@ struct DreamerWorker {
     tick_interval: Duration,
     last_activity_ms: Arc<AtomicI64>,
     has_pending_bot_tape: Arc<AtomicBool>,
+    consecutive_failures: u32,
+    retry_not_before: Option<TokioInstant>,
     cancel: CancelToken,
 }
 
@@ -232,16 +255,38 @@ impl DreamerWorker {
         match cmd {
             DreamCommand::ConfigUpdated(next_cfg) => {
                 self.config = next_cfg;
+                self.reset_failure_backoff();
             }
             DreamCommand::DreamNow { req, reply } => {
                 let res = self.execute_cycle(req).await;
+                if res.is_ok() {
+                    self.reset_failure_backoff();
+                }
                 let _ = reply.send(res);
             }
         }
     }
 
-    async fn maybe_run_scheduled_dream(&self) {
+    fn reset_failure_backoff(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_not_before = None;
+    }
+
+    fn record_failure_backoff(&mut self) -> Duration {
+        let delay = Dreamer::failure_backoff(self.consecutive_failures);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.retry_not_before = Some(TokioInstant::now() + delay);
+        delay
+    }
+
+    async fn maybe_run_scheduled_dream(&mut self) {
         if self.config.mode == MemoryMode::ExplicitOnly {
+            return;
+        }
+        if self
+            .retry_not_before
+            .is_some_and(|deadline| TokioInstant::now() < deadline)
+        {
             return;
         }
         let now_ms = current_unix_ms();
@@ -261,7 +306,9 @@ impl DreamerWorker {
             .unwrap_or(0);
         let daily_due =
             last_dream_ms > 0 && now_ms.saturating_sub(last_dream_ms) >= DAILY_DREAM_INTERVAL_MS;
-        let idle_due = idle_ms >= idle_threshold_ms;
+        let idle_cooldown_elapsed =
+            last_dream_ms == 0 || now_ms.saturating_sub(last_dream_ms) >= idle_threshold_ms;
+        let idle_due = idle_ms >= idle_threshold_ms && idle_cooldown_elapsed;
 
         if !idle_due && !daily_due {
             return;
@@ -272,7 +319,13 @@ impl DreamerWorker {
         {
             Ok(flag) => flag,
             Err(err) => {
-                warn!(error = %err, "dreamer pending work probe failed");
+                let delay = self.record_failure_backoff();
+                warn!(
+                    error = %err,
+                    consecutive_failures = self.consecutive_failures,
+                    retry_in_secs = delay.as_secs(),
+                    "dreamer pending work probe failed; backing off"
+                );
                 return;
             }
         };
@@ -281,12 +334,18 @@ impl DreamerWorker {
         }
 
         match self.execute_cycle(MemoryDreamRequest::default()).await {
-            Ok(_) => {}
+            Ok(_) => self.reset_failure_backoff(),
             Err(MemoryError::Cancelled) => {
                 debug!("scheduled sleep-time dreamer cycle cancelled during shutdown");
             }
             Err(err) => {
-                warn!(error = %err, "scheduled sleep-time dreamer cycle failed; preserving state for retry");
+                let delay = self.record_failure_backoff();
+                warn!(
+                    error = %err,
+                    consecutive_failures = self.consecutive_failures,
+                    retry_in_secs = delay.as_secs(),
+                    "scheduled sleep-time dreamer cycle failed; backing off and preserving state for retry"
+                );
             }
         }
     }
@@ -297,6 +356,9 @@ impl DreamerWorker {
         last_dream_ms: i64,
         daily_due: bool,
     ) -> Result<bool> {
+        if daily_due {
+            return Ok(true);
+        }
         let stats = self.backend.stats().await?;
         if stats.mental_models_dirty > 0 {
             return Ok(true);
@@ -314,8 +376,7 @@ impl DreamerWorker {
             return Ok(true);
         }
         if self.config.mode == MemoryMode::SleepOnly {
-            return Ok(daily_due
-                || last_activity_ms > last_dream_ms
+            return Ok(last_activity_ms > last_dream_ms
                 || self.has_pending_bot_tape.load(Ordering::Acquire));
         }
         Ok(false)

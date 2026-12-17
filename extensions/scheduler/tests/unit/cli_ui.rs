@@ -5,12 +5,12 @@
 //! Unit tests for pure width-injectable `om-scheduler` terminal UI formatters.
 
 use host::theme::ColorMode;
-use om_ext_scheduler::cli::ui;
+use om_ext_scheduler::cli::{TriggerFlags, parse_trigger_flags, ui};
 use om_ext_scheduler::{
     CalendarOccurrence, CalendarResponse, FiredReason, HeartbeatStatusView, JobGetResponse,
     JobListResponse, JobPreviewResponse, JobRecord, JobRunRecord, JobStatus, JobStatusCounts,
     MisfirePolicy, OverlapPolicy, PreviewFire, QuietPolicy, RunOutcome, RunOutcomeCounts,
-    SchedulerStatsReport, SchedulerStatusReport, TargetSpec, TriggerSpec,
+    SchedulerStatsReport, SchedulerStatusReport, TargetSpec, TriggerInput, TriggerSpec,
 };
 use proto::Map;
 use proto::event::Priority;
@@ -19,6 +19,7 @@ use proto::event::Priority;
 fn ui_renderers_status_stats_and_calendar_work_in_color_and_plain_modes() {
     let status = SchedulerStatusReport {
         timezone: "Asia/Shanghai".to_owned(),
+        timezone_configured: true,
         local_time: "2026-12-08 (Tue) 19:00 Asia/Shanghai (UTC+08:00)".to_owned(),
         now_ms: 1_796_727_600_000,
         quiet_hours_enabled: true,
@@ -128,6 +129,7 @@ fn ui_renderers_job_list_inspect_and_preview_work_in_color_and_plain_modes() {
             next_fire_at: Some("2026-12-09T09:00:00+08:00".to_owned()),
             next_fire_in_secs: Some(3600),
             pending_coalesce: false,
+            pending_delivery: None,
             active_ephemeral_bot_id: None,
             run_count: 1,
             consecutive_failures: 0,
@@ -195,4 +197,137 @@ fn ui_renderers_job_list_inspect_and_preview_work_in_color_and_plain_modes() {
         );
         assert!(preview_out.contains("every 10m"));
     }
+}
+
+#[test]
+fn render_status_warns_only_on_unconfigured_utc_fallback() {
+    let base = SchedulerStatusReport {
+        timezone: "Etc/UTC".to_owned(),
+        timezone_configured: false,
+        local_time: "2026-12-08 (Tue) 11:00 Etc/UTC (UTC+00:00)".to_owned(),
+        now_ms: 1_796_727_600_000,
+        quiet_hours_enabled: true,
+        quiet_hours_active: false,
+        quiet_hours_window: "23:00-08:00".to_owned(),
+        quiet_hours_next_change: None,
+        heartbeat: HeartbeatStatusView {
+            enabled: true,
+            job_id: None,
+            cron: "0 9,14,20 * * *".to_owned(),
+            skip_if_idle_days: 7,
+            next_fire_at: None,
+            last_fired_at_ms: None,
+            last_outcome: None,
+        },
+        counts: JobStatusCounts::default(),
+        next_job: None,
+        last_external_fg_activity_ms: None,
+        schema_version: 2,
+        db_size_bytes: 4_096,
+        config_revision: 0,
+    };
+
+    for tz in ["UTC", "Etc/UTC"] {
+        let mut unconfigured = base.clone();
+        unconfigured.timezone = tz.to_owned();
+        let rendered = ui::render_status(&unconfigured, ColorMode::Plain, Some(120));
+        assert!(
+            rendered.contains("unconfigured host fallback")
+                && rendered.contains("default_timezone"),
+            "expected unconfigured UTC warning for {tz}: {rendered}"
+        );
+    }
+
+    let mut explicit_utc = base.clone();
+    explicit_utc.timezone = "UTC".to_owned();
+    explicit_utc.timezone_configured = true;
+    let rendered_explicit = ui::render_status(&explicit_utc, ColorMode::Plain, Some(120));
+    assert!(
+        !rendered_explicit.contains("unconfigured host fallback"),
+        "explicit UTC should not warn: {rendered_explicit}"
+    );
+
+    let mut host_local = base;
+    host_local.timezone = "Asia/Shanghai".to_owned();
+    host_local.timezone_configured = false;
+    let rendered_local = ui::render_status(&host_local, ColorMode::Plain, Some(120));
+    assert!(
+        !rendered_local.contains("unconfigured host fallback"),
+        "detected non-UTC host timezone should not warn: {rendered_local}"
+    );
+}
+
+#[test]
+fn cli_parse_trigger_flags_rejects_conflicting_timeout_after_and_stray_tz() {
+    // Stray `--tz` without `--cron` is rejected.
+    assert!(
+        parse_trigger_flags(&TriggerFlags {
+            after: Some("5m".to_owned()),
+            tz: Some("Asia/Shanghai".to_owned()),
+            ..TriggerFlags::default()
+        })
+        .is_err()
+    );
+    assert!(
+        parse_trigger_flags(&TriggerFlags {
+            tz: Some("UTC".to_owned()),
+            ..TriggerFlags::default()
+        })
+        .is_err()
+    );
+
+    // Mutually exclusive `--timeout` and `--after` are rejected.
+    assert!(
+        parse_trigger_flags(&TriggerFlags {
+            signal: Some("ci.build.finished".to_owned()),
+            timeout: Some("10m".to_owned()),
+            after: Some("5m".to_owned()),
+            ..TriggerFlags::default()
+        })
+        .is_err()
+    );
+
+    // Stray `--timeout` without `--signal` is rejected.
+    assert!(
+        parse_trigger_flags(&TriggerFlags {
+            timeout: Some("10m".to_owned()),
+            ..TriggerFlags::default()
+        })
+        .is_err()
+    );
+
+    // Conflicting `--at` and `--timeout` on `--signal` is rejected.
+    assert!(
+        parse_trigger_flags(&TriggerFlags {
+            signal: Some("ci.build.finished".to_owned()),
+            at: Some("2030-01-01T00:00:00Z".to_owned()),
+            timeout: Some("10m".to_owned()),
+            ..TriggerFlags::default()
+        })
+        .is_err()
+    );
+
+    // Valid `--signal` + `--timeout` and `--cron` + `--tz` pass.
+    let sig = parse_trigger_flags(&TriggerFlags {
+        signal: Some("ci.build.finished".to_owned()),
+        timeout: Some("5m".to_owned()),
+        ..TriggerFlags::default()
+    });
+    assert!(matches!(
+        sig,
+        Ok(Some(TriggerInput::Signal {
+            timeout_secs: Some(300),
+            ..
+        }))
+    ));
+
+    let cron = parse_trigger_flags(&TriggerFlags {
+        cron: Some("0 9 * * *".to_owned()),
+        tz: Some("Asia/Shanghai".to_owned()),
+        ..TriggerFlags::default()
+    });
+    assert!(matches!(
+        cron,
+        Ok(Some(TriggerInput::Cron { tz: Some(ref tz), .. })) if tz == "Asia/Shanghai"
+    ));
 }

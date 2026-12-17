@@ -5,13 +5,13 @@
 //! Stage 2 of Cold Path `Dreamer`: reversible same-`kind` entity alias consolidation and
 //! higher-order `kind = observation` synthesis from clustered active memories.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use proto::event::Part;
 use proto::oracle::{InferenceGenerateRequest, InferenceTarget};
 use sdk::CancelToken;
-use serde::Deserialize;
-use tracing::debug;
+use serde::{Deserialize, Serialize};
+use tracing::{debug, warn};
 
 use crate::backend::{MemoryBackend, ObservationCluster, WriteMemoryInput};
 use crate::contract::{
@@ -24,6 +24,12 @@ use crate::util::{format_utc_date, parse_llm_json_object, truncate_utf8_bytes};
 
 const MAX_ENTITY_PAIRS_PER_CYCLE: usize = 24;
 const MAX_CLUSTERS_PER_CYCLE: usize = 12;
+/// Maximum UTF-8 byte length of the user prompt emitted by [`build_observation_request`].
+pub const MAX_OBSERVATION_PROMPT_BYTES: usize = 16_384;
+const META_KEY_OBSERVATION_FAILURES: &str = "dream_observation_failures";
+const MAX_OBSERVATION_PARSE_FAILURES: u32 = 3;
+const OBSERVATION_FAILURE_COOLDOWN_MS: i64 = 24 * 3_600 * 1_000;
+const MAX_TRACKED_OBSERVATION_FAILURES: usize = 256;
 
 /// Parsed reasoning-first verdict deciding whether two same-`kind` entities share one canonical node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,18 +142,45 @@ pub fn build_observation_request(
          1. Preserve concrete names, decisions, preferences, and constraints without inventing unstated facts.\n\
          2. Keep `observation` strictly grounded in the listed supporting memories.";
 
-    let mut bullets = Vec::with_capacity(cluster.memories.len());
-    for mem in &cluster.memories {
-        let date = format_utc_date(mem.valid_from_ms.unwrap_or(mem.ingested_at_ms));
-        bullets.push(format!("- [{date} | {}] {}", mem.kind, mem.content));
-    }
-    let user = format!(
-        "BANK: {}\nCLUSTER ({}): {}\nSUPPORTING_MEMORIES:\n{}",
-        cluster.bank,
-        cluster.cluster_kind,
-        cluster.cluster_key,
-        bullets.join("\n")
+    let header = format!(
+        "BANK: {}\nCLUSTER ({}): {}\nSUPPORTING_MEMORIES:\n",
+        cluster.bank, cluster.cluster_kind, cluster.cluster_key
     );
+    let user = if header.len() >= MAX_OBSERVATION_PROMPT_BYTES {
+        truncate_utf8_bytes(&header, MAX_OBSERVATION_PROMPT_BYTES).to_owned()
+    } else {
+        let mut out = String::with_capacity(header.len().saturating_add(1_024));
+        out.push_str(&header);
+        let mut emitted = 0usize;
+        for mem in &cluster.memories {
+            let date = format_utc_date(mem.valid_from_ms.unwrap_or(mem.ingested_at_ms));
+            let sep = if emitted == 0 { "" } else { "\n" };
+            let prefix = format!("{sep}- [{date} | {}] ", mem.kind);
+            let remaining = MAX_OBSERVATION_PROMPT_BYTES.saturating_sub(out.len());
+            if remaining <= prefix.len() {
+                break;
+            }
+            let content = mem.content.trim();
+            let content_budget = remaining - prefix.len();
+            if content.len() <= content_budget {
+                out.push_str(&prefix);
+                out.push_str(content);
+                emitted += 1;
+            } else {
+                if content_budget >= 4 {
+                    let clipped = truncate_utf8_bytes(content, content_budget - 3);
+                    if !clipped.is_empty() {
+                        out.push_str(&prefix);
+                        out.push_str(clipped);
+                        out.push_str("...");
+                    }
+                }
+                break;
+            }
+        }
+        out
+    };
+    debug_assert!(user.len() <= MAX_OBSERVATION_PROMPT_BYTES);
 
     InferenceGenerateRequest {
         target: target.clone(),
@@ -233,20 +266,13 @@ async fn consolidate_entities(
         .list_entity_alias_candidates(MAX_ENTITY_PAIRS_PER_CYCLE)
         .await?;
     let mut merged_ids = HashSet::new();
-    let mut rejected_pairs: Vec<(String, String)> = Vec::new();
     let mut consolidated = 0_u64;
 
     for (a, b) in pairs {
         if cancel.is_cancelled() {
-            if !rejected_pairs.is_empty() {
-                let _ = backend.record_rejected_entity_pairs(&rejected_pairs).await;
-            }
             return Err(MemoryError::Cancelled);
         }
         if merged_ids.contains(&a.id) || merged_ids.contains(&b.id) {
-            continue;
-        }
-        if !a.kind.eq_ignore_ascii_case(&b.kind) {
             continue;
         }
         let req = build_entity_merge_request(&a, &b, target);
@@ -259,7 +285,9 @@ async fn consolidate_entities(
             }
         };
         if !verdict.same_entity {
-            rejected_pairs.push((a.id, b.id));
+            backend
+                .record_rejected_entity_pairs(&[(a.id, b.id)])
+                .await?;
             continue;
         }
         let (keep_id, dup_id) = match verdict.canonical_id.as_deref() {
@@ -274,11 +302,6 @@ async fn consolidate_entities(
         }
     }
 
-    if !rejected_pairs.is_empty() {
-        backend
-            .record_rejected_entity_pairs(&rejected_pairs)
-            .await?;
-    }
     Ok(consolidated)
 }
 
@@ -296,70 +319,55 @@ async fn synthesize_observations(
     let clusters = backend
         .find_observation_clusters(cluster_min_items, MAX_CLUSTERS_PER_CYCLE)
         .await?;
-    let calibration = embedder.calibration();
+    if clusters.is_empty() {
+        return Ok(());
+    }
+    let (mut failure_states, pruned) = load_observation_failures(backend, now_ms).await?;
+    if pruned {
+        save_observation_failures(backend, &mut failure_states).await?;
+    }
     for cluster in clusters {
         if cancel.is_cancelled() {
             return Err(MemoryError::Cancelled);
         }
+        let cluster_key = observation_cluster_key(&cluster);
+        if failure_states.get(&cluster_key).is_some_and(|st| {
+            st.attempts >= MAX_OBSERVATION_PARSE_FAILURES && now_ms < st.cooldown_until_ms
+        }) {
+            debug!(
+                bank = %cluster.bank,
+                kind = %cluster.cluster_kind,
+                key = %cluster.cluster_key,
+                "skipping observation cluster in malformed-output cooldown"
+            );
+            continue;
+        }
         let req = build_observation_request(&cluster, target);
         let raw = race_cancel(cancel, generator.generate(req)).await?;
         let synth = match parse_observation_response(&raw) {
-            Ok(s) => s,
+            Ok(s) => {
+                if failure_states.remove(&cluster_key).is_some() {
+                    save_observation_failures(backend, &mut failure_states).await?;
+                }
+                s
+            }
             Err(err) => {
-                debug!(error = %err, bank = %cluster.bank, key = %cluster.cluster_key, "skipping malformed observation synthesis");
+                record_observation_parse_failure(
+                    backend,
+                    &mut failure_states,
+                    &cluster,
+                    cluster_key,
+                    now_ms,
+                    &err,
+                )
+                .await?;
                 continue;
             }
         };
 
-        let mut tags = synth.tags;
-        if cluster.cluster_kind == "tag" && !tags.iter().any(|t| t == &cluster.cluster_key) {
-            tags.push(cluster.cluster_key.clone());
-        }
-        let mut entities = synth.entities;
-        if cluster.cluster_kind == "entity"
-            && !entities
-                .iter()
-                .any(|e| e.eq_ignore_ascii_case(&cluster.cluster_key))
-        {
-            entities.push(cluster.cluster_key.clone());
-        }
-
-        let embedding = match race_cancel(
-            cancel,
-            embedder.embed_passages(std::slice::from_ref(&synth.observation)),
-        )
-        .await
-        {
-            Ok(vecs) => vecs.into_iter().next().flatten(),
-            Err(MemoryError::Cancelled) => return Err(MemoryError::Cancelled),
-            Err(_) => None,
-        };
-
-        let outcome = backend
-            .remember(WriteMemoryInput {
-                bank: cluster.bank.clone(),
-                kind: MemoryKind::Observation,
-                content: synth.observation,
-                tags,
-                entities,
-                origin: MemoryOrigin::Extracted,
-                source_actor: "dreamer".to_owned(),
-                confidence: synth.confidence,
-                valid_from_ms: Some(now_ms),
-                ingested_at_ms: now_ms,
-                episode_id: None,
-                stream_key: None,
-                start_event_id: None,
-                end_event_id: None,
-                embedding,
-                calibration,
-            })
-            .await?;
-
-        let source_ids: Vec<String> = cluster.memories.iter().map(|m| m.id.clone()).collect();
-        let _ = backend
-            .propagate_observation_provenance(&outcome.memory.id, &source_ids, now_ms)
-            .await?;
+        let outcome =
+            persist_synthesized_observation(backend, embedder, &cluster, synth, now_ms, cancel)
+                .await?;
 
         stats.needs_backfill |= !outcome.memory.has_embedding;
         if outcome.created {
@@ -367,6 +375,157 @@ async fn synthesize_observations(
         }
     }
     Ok(())
+}
+
+async fn persist_synthesized_observation(
+    backend: &dyn MemoryBackend,
+    embedder: &dyn Embedder,
+    cluster: &ObservationCluster,
+    synth: ObservationSynthesis,
+    now_ms: i64,
+    cancel: &CancelToken,
+) -> Result<crate::backend::WriteMemoryOutcome> {
+    let calibration = embedder.calibration();
+    let mut tags = synth.tags;
+    if cluster.cluster_kind == "tag" && !tags.iter().any(|t| t == &cluster.cluster_key) {
+        tags.push(cluster.cluster_key.clone());
+    }
+    let mut entities = synth.entities;
+    if cluster.cluster_kind == "entity"
+        && !entities
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&cluster.cluster_key))
+    {
+        entities.push(cluster.cluster_key.clone());
+    }
+
+    let embedding = match race_cancel(
+        cancel,
+        embedder.embed_passages(std::slice::from_ref(&synth.observation)),
+    )
+    .await
+    {
+        Ok(vecs) => vecs.into_iter().next().flatten(),
+        Err(MemoryError::Cancelled) => return Err(MemoryError::Cancelled),
+        Err(_) => None,
+    };
+
+    let outcome = backend
+        .remember(WriteMemoryInput {
+            bank: cluster.bank.clone(),
+            kind: MemoryKind::Observation,
+            content: synth.observation,
+            tags,
+            entities,
+            origin: MemoryOrigin::Extracted,
+            source_actor: "dreamer".to_owned(),
+            confidence: synth.confidence,
+            valid_from_ms: Some(now_ms),
+            ingested_at_ms: now_ms,
+            episode_id: None,
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+            embedding,
+            calibration,
+        })
+        .await?;
+
+    let source_ids: Vec<String> = cluster.memories.iter().map(|m| m.id.clone()).collect();
+    let _ = backend
+        .propagate_observation_provenance(&outcome.memory.id, &source_ids, now_ms)
+        .await?;
+    Ok(outcome)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ObservationFailureState {
+    attempts: u32,
+    cooldown_until_ms: i64,
+    last_failed_ms: i64,
+}
+
+fn observation_cluster_key(cluster: &ObservationCluster) -> String {
+    format!(
+        "{}|{}|{}",
+        cluster.bank, cluster.cluster_kind, cluster.cluster_key
+    )
+}
+
+async fn load_observation_failures(
+    backend: &dyn MemoryBackend,
+    now_ms: i64,
+) -> Result<(BTreeMap<String, ObservationFailureState>, bool)> {
+    let Some(raw) = backend.get_meta(META_KEY_OBSERVATION_FAILURES).await? else {
+        return Ok((BTreeMap::new(), false));
+    };
+    let mut map: BTreeMap<String, ObservationFailureState> =
+        serde_json::from_str(&raw).unwrap_or_default();
+    let before = map.len();
+    map.retain(|_, st| st.cooldown_until_ms == 0 || now_ms < st.cooldown_until_ms);
+    let pruned = map.len() != before;
+    Ok((map, pruned))
+}
+
+async fn save_observation_failures(
+    backend: &dyn MemoryBackend,
+    map: &mut BTreeMap<String, ObservationFailureState>,
+) -> Result<()> {
+    while map.len() > MAX_TRACKED_OBSERVATION_FAILURES {
+        let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, st)| st.last_failed_ms)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest_key);
+    }
+    let encoded = serde_json::to_string(map)
+        .map_err(|err| MemoryError::Storage(format!("encode observation failure state: {err}")))?;
+    backend
+        .set_meta(META_KEY_OBSERVATION_FAILURES, &encoded)
+        .await
+}
+
+async fn record_observation_parse_failure(
+    backend: &dyn MemoryBackend,
+    failure_states: &mut BTreeMap<String, ObservationFailureState>,
+    cluster: &ObservationCluster,
+    cluster_key: String,
+    now_ms: i64,
+    err: &MemoryError,
+) -> Result<()> {
+    let entry = failure_states
+        .entry(cluster_key)
+        .or_insert(ObservationFailureState {
+            attempts: 0,
+            cooldown_until_ms: 0,
+            last_failed_ms: now_ms,
+        });
+    entry.attempts = entry.attempts.saturating_add(1);
+    entry.last_failed_ms = now_ms;
+    if entry.attempts >= MAX_OBSERVATION_PARSE_FAILURES {
+        entry.cooldown_until_ms = now_ms.saturating_add(OBSERVATION_FAILURE_COOLDOWN_MS);
+        warn!(
+            error = %err,
+            bank = %cluster.bank,
+            kind = %cluster.cluster_kind,
+            key = %cluster.cluster_key,
+            attempts = entry.attempts,
+            "observation synthesis hit malformed retry cap; placing cluster on 24h cooldown"
+        );
+    } else {
+        debug!(
+            error = %err,
+            bank = %cluster.bank,
+            kind = %cluster.cluster_kind,
+            key = %cluster.cluster_key,
+            attempts = entry.attempts,
+            "skipping malformed observation synthesis"
+        );
+    }
+    save_observation_failures(backend, failure_states).await
 }
 
 #[derive(Debug, Deserialize)]

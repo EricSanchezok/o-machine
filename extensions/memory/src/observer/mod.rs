@@ -9,7 +9,7 @@
 pub mod extract;
 pub mod tape;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,6 +55,7 @@ const MAX_BOTS_PER_RECONCILE: usize = 256;
 const MAX_BACKLOG_EVENTS_PER_PASS: usize = 512;
 const MAX_PARSE_RETRIES_PER_SPAN: u32 = 3;
 const MAX_TRACKED_PARSE_FAILURE_SPANS: usize = 256;
+const MAX_DRAINED_CLOSED_BOTS: usize = 2_048;
 const PREBLOCK_ENTITY_LIMIT: usize = 30;
 const GROUNDED_BANK_LIMIT: usize = 24;
 const DEFAULT_BOT_IDLE_DEBOUNCE_SECS: u64 = 180;
@@ -85,7 +86,7 @@ pub struct WarmObserverInit {
 }
 
 /// Non-blocking Warm Path `SignalBus` observer ingesting Foreground turns (debounced) and
-/// specialist Bot milestones (`Idle` / `Closed` / `Failed`) into bi-temporal L2/L3 memory.
+/// specialist Bot milestones (`Idle` / `Closed` / `Failed` / `Cancelled`) into bi-temporal L2/L3 memory.
 pub struct WarmObserver {
     tx: mpsc::UnboundedSender<ObserverCommand>,
     cancel: CancelToken,
@@ -145,6 +146,7 @@ impl WarmObserver {
             bot_failures: 0,
             bot_retry_deadline: None,
             parse_failures: HashMap::new(),
+            drained_closed_bots: HashSet::new(),
         };
         let handle = tokio::spawn(worker.run(rx));
         Self {
@@ -186,7 +188,7 @@ impl WarmObserver {
     }
 
     /// Updates per-Bot Warm Path scheduling from lifecycle transitions (`Idle` debounced,
-    /// `Running` extends active debounce within max-wait, `Closed`/`Failed` extracted immediately).
+    /// `Running` extends active debounce within max-wait, `Closed`/`Failed`/`Cancelled` extracted immediately).
     pub fn notify_bot_status_changed(
         &self,
         bot_id: BotId,
@@ -268,7 +270,8 @@ struct ObserverWorker {
     fg_retry_deadline: Option<Instant>,
     bot_failures: u32,
     bot_retry_deadline: Option<Instant>,
-    parse_failures: HashMap<(String, u64, u64), u32>,
+    parse_failures: HashMap<(String, u64), u32>,
+    drained_closed_bots: HashSet<BotId>,
 }
 
 impl ObserverWorker {
@@ -291,6 +294,9 @@ impl ObserverWorker {
                 && self.bot_retry_deadline.is_none()
                 && let Some((bot_id, sched)) = self.pop_ready_bot(Instant::now())
             {
+                if self.drained_closed_bots.contains(&bot_id) {
+                    continue;
+                }
                 let note = sched.status_note.clone();
                 match self.process_bot_backlog(&bot_id, note.clone()).await {
                     Ok(()) => self.clear_bot_retry(),
@@ -519,6 +525,9 @@ impl ObserverWorker {
             return Err(err);
         }
         while let Some((bot_id, sched)) = self.pop_any_bot() {
+            if self.drained_closed_bots.contains(&bot_id) {
+                continue;
+            }
             let note = sched.status_note;
             if let Err(err) = self.process_bot_backlog(&bot_id, note.clone()).await {
                 self.schedule_bot_urgent(bot_id, note);
@@ -533,6 +542,13 @@ impl ObserverWorker {
     }
 
     async fn enqueue_idle_bots(&mut self) -> Result<()> {
+        let cursor_ms_by_stream: HashMap<String, i64> = self
+            .backend
+            .list_stream_cursors()
+            .await?
+            .into_iter()
+            .map(|c| (c.stream_key, c.last_processed_ms))
+            .collect();
         let mut cursor = None;
         let mut scanned = 0usize;
         while scanned < MAX_BOTS_PER_RECONCILE {
@@ -554,6 +570,16 @@ impl ObserverWorker {
             }
             for bot in page.items {
                 scanned += 1;
+                if bot.status == BotStatus::Closed {
+                    let stream_key = format!("bot:{}", bot.id);
+                    let already_drained = self.drained_closed_bots.contains(&bot.id)
+                        || cursor_ms_by_stream
+                            .get(&stream_key)
+                            .is_some_and(|&processed_ms| processed_ms > bot.updated_at);
+                    if already_drained {
+                        continue;
+                    }
+                }
                 if is_milestone_status(bot.status) {
                     self.schedule_bot_urgent(bot.id, bot.status_note);
                 }
@@ -592,6 +618,9 @@ impl ObserverWorker {
         })
         .await?;
 
+        let is_closed = bot_record
+            .as_ref()
+            .is_some_and(|rec| rec.status == BotStatus::Closed);
         let (name, role, anchor_text, status_note, preloaded_meta) = match bot_record {
             Some(rec) => {
                 let anchor = rec.anchor.as_ref().map(|a| render_anchor_parts(&a.parts));
@@ -630,7 +659,20 @@ impl ObserverWorker {
             .await?;
         let stream_key = format!("bot:{bot_id}");
         self.process_stream_backlog(&stream_key, &mode, &target, &access, Some(bot_id))
-            .await
+            .await?;
+        if is_closed {
+            self.mark_closed_bot_drained(bot_id);
+        }
+        Ok(())
+    }
+
+    fn mark_closed_bot_drained(&mut self, bot_id: &BotId) {
+        if self.drained_closed_bots.len() >= MAX_DRAINED_CLOSED_BOTS
+            && !self.drained_closed_bots.contains(bot_id)
+        {
+            self.drained_closed_bots.clear();
+        }
+        self.drained_closed_bots.insert(bot_id.clone());
     }
 
     async fn process_stream_backlog(
@@ -784,11 +826,7 @@ impl ObserverWorker {
         let raw_response = race_observer_cancel(&self.cancel, self.generator.generate(req)).await?;
         let ingested_at_ms = current_unix_ms();
 
-        let span_key = (
-            stream_key.to_owned(),
-            chunk.start_event_id,
-            chunk.end_event_id,
-        );
+        let span_key = (stream_key.to_owned(), chunk.start_event_id);
         let extracted = match parse_extraction_response(&raw_response, chunk.ended_at_ms) {
             Ok(parsed) => {
                 self.parse_failures.remove(&span_key);
@@ -844,7 +882,7 @@ impl ObserverWorker {
 
     async fn handle_parse_failure(
         &mut self,
-        span_key: (String, u64, u64),
+        span_key: (String, u64),
         bot_id: Option<&BotId>,
         chunk: &FormattedTapeChunk,
         ingested_at_ms: i64,
@@ -1102,7 +1140,12 @@ impl ObserverWorker {
         now: Instant,
     ) {
         match status {
-            BotStatus::Closed | BotStatus::Failed => {
+            BotStatus::Closed => {
+                if !self.drained_closed_bots.contains(&bot_id) {
+                    self.schedule_bot_urgent(bot_id, status_note);
+                }
+            }
+            BotStatus::Failed | BotStatus::Cancelled => {
                 self.schedule_bot_urgent(bot_id, status_note);
             }
             BotStatus::Idle => {
@@ -1111,7 +1154,6 @@ impl ObserverWorker {
             BotStatus::Running => {
                 self.extend_bot_debounce(&bot_id, now);
             }
-            BotStatus::Cancelled => {}
         }
     }
 
@@ -1287,7 +1329,7 @@ struct ChunkWriteStats {
 const fn is_milestone_status(status: BotStatus) -> bool {
     matches!(
         status,
-        BotStatus::Idle | BotStatus::Closed | BotStatus::Failed
+        BotStatus::Idle | BotStatus::Closed | BotStatus::Failed | BotStatus::Cancelled
     )
 }
 

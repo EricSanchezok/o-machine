@@ -106,7 +106,7 @@ visible_when = { field = "heartbeat_enabled", equals = true }
 key = "min_interval_secs"
 type = "integer"
 title = "Minimum Interval Floor (Seconds)"
-description = "Hard minimum interval enforced for recurring every/idle triggers and Bot wake_set delays to prevent runaway cron loops"
+description = "Hard minimum interval enforced for recurring every and idle triggers (one-shot at/after delays allow >= 1s)"
 min = 10
 max = 3600
 default = 60

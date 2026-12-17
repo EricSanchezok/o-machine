@@ -89,7 +89,7 @@ impl Default for MemoryRuntimeConfig {
             mode: MemoryMode::Auto,
             inference_target: InferenceTarget::Slot(ModelSlot::Utility),
             embedder: EmbedderMode::LocalOnnx,
-            reranker: RerankerMode::LocalOnnx,
+            reranker: RerankerMode::Disabled,
             hf_endpoint: None,
             max_inject_bytes: DEFAULT_MAX_INJECT_BYTES,
             recency_alpha: DEFAULT_RECENCY_ALPHA,

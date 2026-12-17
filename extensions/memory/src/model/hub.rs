@@ -151,6 +151,13 @@ pub async fn ensure_model_bundle(
 ) -> Result<CachedModelPaths> {
     let bundle_dir = models_dir.join(bundle.slug);
     ensure_dir_0700(&bundle_dir)?;
+    sweep_stale_part_files(
+        &bundle_dir,
+        &[
+            bundle.model_file.local_filename,
+            bundle.tokenizer_file.local_filename,
+        ],
+    );
 
     let model_path =
         ensure_single_artifact(&bundle_dir, bundle, &bundle.model_file, hf_endpoint, cancel)
@@ -401,6 +408,31 @@ fn is_loopback_url(url: &str) -> bool {
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn sweep_stale_part_files(bundle_dir: &Path, filenames: &[&str]) {
+    let Ok(entries) = fs::read_dir(bundle_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        let is_stale_part = filenames.iter().any(|filename| {
+            name.strip_prefix(filename)
+                .is_some_and(|rest| rest == ".part" || rest.starts_with(".part."))
+        });
+        if is_stale_part && entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            let path = entry.path();
+            if fs::remove_file(&path).is_ok() {
+                debug!(
+                    path = %path.display(),
+                    "removed stale partial ONNX model download"
+                );
+            }
+        }
+    }
 }
 
 fn partial_download_path(dest_path: &Path) -> PathBuf {

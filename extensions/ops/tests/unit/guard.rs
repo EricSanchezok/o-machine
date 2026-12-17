@@ -35,6 +35,35 @@ fn valid_control_plane_commands_pass_guard() {
         &[
             "ext",
             "install",
+            "memory",
+            "--registry",
+            "https://github.com/EricSanchezok/o-machine/releases/download/v0.1.0/registry.json",
+            "--manifest-sha256",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--key-id",
+            "omachine-release-1",
+            "--signature",
+            "AbCdEf0123456789_-SignaturePayload",
+            "--yes",
+            "--json",
+        ],
+        &[
+            "ext",
+            "search",
+            "--registry=https://example.com/registry.json",
+            "--json",
+        ],
+        &[
+            "ext",
+            "search",
+            "--registry",
+            "http://127.0.0.1:8080/registry.json",
+            "--json",
+        ],
+        &["ext", "install", "memory", "--force", "-y"],
+        &[
+            "ext",
+            "install",
             "https://github.com/EricSanchezok/o-machine/releases/download/v0.1.0/ext-todo.tar.gz",
         ],
         &["ext", "lock", "export", "--json"],
@@ -46,6 +75,9 @@ fn valid_control_plane_commands_pass_guard() {
         &["bot", "inspect", "bot_1", "--json"],
         &["signal", "list", "--json"],
         &["mcp", "list", "--json"],
+        &["embodied", "status", "--json"],
+        &["embodied", "session", "trace", "sess_1", "--json"],
+        &["workspace", "ls", "--all", "--json"],
         &["control", "inspect", "mcp", "--json"],
     ];
 
@@ -92,6 +124,13 @@ fn blocks_interactive_streaming_and_client_only_commands() {
         &["agent-skills", "sync"],
         &["bot", "watch", "bot_1"],
         &["--json", "signal", "watch"],
+        &["mcp", "auth", "github"],
+        &["embodied", "events"],
+        &["embodied", "watch"],
+        &["embodied", "session", "trace", "sess_1", "--follow"],
+        &["embodied", "session", "trace", "sess_1", "--follow=true"],
+        &["workspace", "proc", "logs", "proc_1", "-f"],
+        &["workspace", "proc", "logs", "proc_1", "-vf"],
     ];
 
     for case in blocked_cases {
@@ -145,6 +184,34 @@ fn blocks_host_filesystem_io_commands_flags_and_local_ext_paths() {
         ],
         &["slot", "set", "p", "--file=/etc/passwd"],
         &["bot", "talk", "bot_1", "hi", "--attach", "/etc/passwd"],
+        &["bot", "talk", "bot_1", "hi", "-a", "/etc/passwd"],
+        &["bot", "talk", "bot_1", "hi", "-a/etc/passwd"],
+        &["bot", "talk", "bot_1", "hi", "-a=/etc/passwd"],
+        &[
+            "bot",
+            "spawn",
+            "worker",
+            "role",
+            "-a",
+            "/var/lib/o-machine/secrets.env",
+        ],
+        &["bot", "talk", "bot_1", "hi", "-fa", "/etc/passwd"],
+        &["bot", "talk", "bot_1", "hi", "-ja", "/etc/passwd"],
+        &["mcp", "export", "--out", "/tmp/mcp.json"],
+        &["mcp", "export", "--out=/tmp/mcp.json"],
+        &["mcp", "import", "/etc/claude.json"],
+        &["ext", "search", "--registry", "/etc/passwd"],
+        &["ext", "search", "--registry=/etc/passwd"],
+        &["ext", "search", "--registry", "file:///etc/passwd"],
+        &["ext", "search", "--registry=file:///etc/passwd"],
+        &[
+            "ext",
+            "install",
+            "memory",
+            "--registry",
+            "./local-registry.json",
+        ],
+        &["ext", "search", "--registry"],
         &[
             "model",
             "provider",
@@ -167,6 +234,52 @@ fn blocks_host_filesystem_io_commands_flags_and_local_ext_paths() {
         assert!(
             matches!(res, Err(OpsError::BlockedCommand(_))),
             "expected host-fs access in {case:?} to be blocked, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn short_flag_clusters_and_ext_install_verification_flags_behave_accurately() {
+    // Clustered short targeting/file/follow bypasses are rejected.
+    for blocked in [
+        &["status", "-vm", "prod"][..],
+        &["ext", "lock", "export", "-yo", "/tmp/lock.json"][..],
+        &["bot", "talk", "bot_1", "hi", "-ya", "/etc/passwd"][..],
+        &["workspace", "proc", "logs", "p1", "-rf"][..],
+        &["ext", "install", "memory", "--registry=https://"][..],
+        &[
+            "ext",
+            "install",
+            "memory",
+            "--registry",
+            "ftp://host/r.json",
+        ][..],
+    ] {
+        let res = validate_om_args(&sv(blocked));
+        assert!(
+            matches!(res, Err(OpsError::BlockedCommand(_))),
+            "expected {blocked:?} to be blocked, got {res:?}"
+        );
+    }
+
+    // Valid long flags sharing initial letters (`--all`, `--force`, `--format`, `--manifest-sha256`,
+    // `--signature`) and leading-dash `--signature=-...` values pass cleanly.
+    for allowed in [
+        &["workspace", "ls", "--all", "--format=json"][..],
+        &[
+            "ext",
+            "install",
+            "omachine/scheduler",
+            "--manifest-sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--signature=-AbCdEf0123456789_xyz",
+            "--force",
+            "-y",
+        ][..],
+    ] {
+        let res = validate_om_args(&sv(allowed));
+        assert!(
+            res.is_ok(),
+            "expected {allowed:?} to pass guard, got {res:?}"
         );
     }
 }

@@ -17,8 +17,9 @@ use om_ext_scheduler::{
     CONFIG_KEY_CIRCUIT_BREAKER_THRESHOLD, CONFIG_KEY_DEFAULT_TIMEZONE, CONFIG_KEY_HEARTBEAT_CRON,
     CONFIG_KEY_HEARTBEAT_ENABLED, CONFIG_KEY_QUIET_HOURS_END, CONFIG_KEY_QUIET_HOURS_START,
     JobUpdateRequest, OWNER_SCOPE_USER, SchedulerRuntimeConfig, TargetSpec, actor_owner_scope,
-    is_admin_actor, payload_matches, validate_key, validate_metadata,
-    validate_signal_trigger_pattern, validate_tags, validate_tick_slug, validate_title,
+    format_unconfigured_utc_notice, is_admin_actor, is_utc_timezone, payload_matches, validate_key,
+    validate_metadata, validate_signal_trigger_pattern, validate_tags, validate_tick_slug,
+    validate_title,
 };
 use proto::actor::Actor;
 use proto::permissions::{SyscallScope, UpcallKind};
@@ -536,6 +537,39 @@ fn flat_scheduler_tool_schemas_omit_ops_knobs_and_nullable_patch_distinguishes_n
     assert_eq!(
         updated.expires_at,
         Some(Some("2030-01-01T00:00:00Z".to_owned()))
+    );
+    Ok(())
+}
+
+#[test]
+fn unconfigured_utc_timezone_notice_and_manifest_min_interval_description_are_aligned() -> TestResult
+{
+    assert!(is_utc_timezone("UTC"));
+    assert!(is_utc_timezone("Etc/UTC"));
+    assert!(!is_utc_timezone("Asia/Shanghai"));
+
+    assert_eq!(
+        format_unconfigured_utc_notice("Etc/UTC", false).as_deref(),
+        Some(
+            "timezone=Etc/UTC (unconfigured host fallback — confirm the user's local timezone before scheduling local wall-clock times)"
+        )
+    );
+    assert!(format_unconfigured_utc_notice("UTC", false).is_some());
+    assert!(format_unconfigured_utc_notice("UTC", true).is_none());
+    assert!(format_unconfigured_utc_notice("Etc/UTC", true).is_none());
+    assert!(format_unconfigured_utc_notice("Asia/Shanghai", false).is_none());
+
+    let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
+    let min_interval = manifest
+        .config
+        .fields
+        .iter()
+        .find(|f| f.key == "min_interval_secs")
+        .ok_or("missing min_interval_secs field in extension.toml")?;
+    let desc = min_interval.description.as_deref().unwrap_or_default();
+    assert!(
+        desc.contains("every") && desc.contains("idle") && !desc.contains("wake_set"),
+        "min_interval_secs description must match normalize_trigger semantics: {desc}"
     );
     Ok(())
 }

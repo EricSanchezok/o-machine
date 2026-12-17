@@ -470,9 +470,9 @@ impl fmt::Display for EmbedderMode {
 #[serde(rename_all = "snake_case")]
 pub enum RerankerMode {
     /// Local CPU INT8 multilingual cross-encoder (`mmarco-mMiniLMv2-L12-H384-v1`).
-    #[default]
     LocalOnnx,
     /// Disable cross-encoder reranking and rely on calibrated multi-signal abstention.
+    #[default]
     Disabled,
 }
 
