@@ -49,6 +49,7 @@ struct ResolvedCandidate {
 /// Supports live, zero-restart updates to providers, API keys, failover routes, and the
 /// `models.dev`-compatible [`ModelCatalog`] while preserving HTTP/2 connection pooling.
 pub struct OracleRouter {
+    loopback_client: reqwest::Client,
     client: reqwest::Client,
     state: RwLock<RouterState>,
     media_cache: CompiledMediaCache,
@@ -70,27 +71,25 @@ impl OracleRouter {
             .media_policy
             .validate()
             .map_err(KernelError::InvalidArgument)?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .read_timeout(config.request_timeout)
-            .tcp_nodelay(true)
-            .build()
-            .map_err(|err| {
+        let build_client = |no_proxy: bool| {
+            let mut builder = reqwest::Client::builder()
+                .connect_timeout(config.connect_timeout)
+                .read_timeout(config.request_timeout)
+                .tcp_nodelay(true);
+            if no_proxy {
+                builder = builder.no_proxy();
+            }
+            builder.build().map_err(|err| {
                 KernelError::oracle(
                     OracleErrorKind::Unavailable,
                     format!("build oracle HTTP client failed: {err}"),
                 )
-            })?;
-        Ok(Self::with_client(config, catalog, client))
-    }
-
-    /// Constructs an [`OracleRouter`] using a caller-supplied [`reqwest::Client`].
-    pub fn with_client(
-        config: OracleConfig,
-        catalog: ModelCatalog,
-        client: reqwest::Client,
-    ) -> Self {
-        Self {
+            })
+        };
+        let loopback_client = build_client(true)?;
+        let client = build_client(false)?;
+        Ok(Self {
+            loopback_client,
             client,
             state: RwLock::new(RouterState {
                 providers: config.providers,
@@ -101,6 +100,35 @@ impl OracleRouter {
                 retry_policy: config.retry_policy,
             }),
             media_cache: CompiledMediaCache::default(),
+        })
+    }
+
+    /// Constructs an [`OracleRouter`] using a caller-supplied [`reqwest::Client`].
+    pub fn with_client(
+        config: OracleConfig,
+        catalog: ModelCatalog,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            loopback_client: client.clone(),
+            client,
+            state: RwLock::new(RouterState {
+                providers: config.providers,
+                routes: config.routes,
+                catalog,
+                request_timeout: config.request_timeout,
+                media_policy: config.media_policy,
+                retry_policy: config.retry_policy,
+            }),
+            media_cache: CompiledMediaCache::default(),
+        }
+    }
+
+    fn client_for_endpoint(&self, endpoint: &str) -> &reqwest::Client {
+        if is_loopback_url(endpoint) {
+            &self.loopback_client
+        } else {
+            &self.client
         }
     }
 
@@ -265,8 +293,9 @@ impl OracleRouter {
                 request_timeout,
             };
 
+            let http = self.client_for_endpoint(&candidate.provider.base_url);
             match execute_protocol_stream(
-                &self.client,
+                http,
                 &dispatch,
                 req,
                 blobs,
@@ -544,4 +573,19 @@ fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 #[inline]
 fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }

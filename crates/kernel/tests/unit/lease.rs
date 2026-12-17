@@ -2,60 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Lock template interpolation, total-order ABBA deadlock prevention, mid-wait cancellation,
-//! and strict per-invocation serialization via [`CapabilityRegistry::acquire_leases`].
+//! Total-order ABBA deadlock prevention, mid-wait cancellation, and strict per-invocation
+//! serialization via [`CapabilityRegistry::acquire_leases`].
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use kernel::capability::{Capability, CapabilityOutput, CapabilityRegistry, InvokeContext};
+use kernel::capability::CapabilityRegistry;
 use kernel::{CancelToken, KernelError};
-use proto::capability::{CapabilitySpec, InterruptPolicy};
-use proto::{SourceId, Value};
-use serde_json::json;
+use proto::SourceId;
 use tokio::sync::Notify;
 
 use crate::TestResult;
-
-struct TemplateCap {
-    spec: CapabilitySpec,
-}
-
-#[async_trait]
-impl Capability for TemplateCap {
-    fn spec(&self) -> &CapabilitySpec {
-        &self.spec
-    }
-
-    async fn invoke(&self, _args: Value, _ctx: InvokeContext) -> kernel::Result<CapabilityOutput> {
-        Ok(CapabilityOutput::text("ok"))
-    }
-}
-
-#[test]
-fn capability_interpolates_lock_templates_from_json_args() {
-    let cap = TemplateCap {
-        spec: CapabilitySpec {
-            name: "deploy".to_owned(),
-            description: "deploy".to_owned(),
-            params_schema: json!({"type": "object"}),
-            exposure: None,
-            locks: vec![
-                "desktop".to_owned(),
-                "repo:{path}".to_owned(),
-                "port:{port}".to_owned(),
-            ],
-            interrupt_policy: InterruptPolicy::Cancel,
-            effect: proto::capability::CapabilityEffect::default(),
-            surface: proto::InvocationSurface::Direct,
-        },
-    };
-    let args = json!({ "path": "/srv/omachine", "port": 8080 });
-    assert_eq!(
-        cap.locks(&args),
-        vec!["desktop", "repo:/srv/omachine", "port:8080"]
-    );
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registry_prevents_abba_deadlock_under_concurrent_load() -> TestResult {

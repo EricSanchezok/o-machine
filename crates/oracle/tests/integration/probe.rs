@@ -31,14 +31,17 @@ async fn probe_model_verifies_live_stream_classifies_auth_and_enforces_timeout()
             Vec::new(),
         ),
         MockResponse::sse_pieces(vec![StreamPiece::Wait {
-            started: None,
-            release: Arc::clone(&gate),
-        }]),
-        MockResponse::sse_pieces(vec![StreamPiece::Wait {
             started: Some(Arc::clone(&cancel_started)),
             release: Arc::clone(&cancel_gate),
         }]),
     ])
+    .await?;
+    // Isolate Step 3's timeout test on its own MockServer so timing out before request accept
+    // can never desynchronize `server`'s response queue for Step 4.
+    let slow_server = MockServer::start(vec![MockResponse::sse_pieces(vec![StreamPiece::Wait {
+        started: None,
+        release: Arc::clone(&gate),
+    }])])
     .await?;
 
     let mut cfg = OracleConfig::default();
@@ -47,6 +50,14 @@ async fn probe_model_verifies_live_stream_classifies_auth_and_enforces_timeout()
         ProviderConfig::new(
             WireProtocol::OpenAiChat,
             server.url(),
+            Some("sk-demo".into()),
+        ),
+    );
+    cfg.providers.insert(
+        "slow".to_owned(),
+        ProviderConfig::new(
+            WireProtocol::OpenAiChat,
+            slow_server.url(),
             Some("sk-demo".into()),
         ),
     );
@@ -76,11 +87,11 @@ async fn probe_model_verifies_live_stream_classifies_auth_and_enforces_timeout()
 
     // 3. Hanging stream cancels cleanly at timeout ceiling.
     let timeout_err = router
-        .probe_model("demo/test-model", Duration::from_millis(120))
+        .probe_model("slow/test-model", Duration::from_millis(120))
         .await
         .err()
         .ok_or("expected timeout error")?;
-    gate.notify_waiters();
+    gate.notify_one();
     assert!(matches!(
         timeout_err,
         KernelError::Oracle {
@@ -101,7 +112,7 @@ async fn probe_model_verifies_live_stream_classifies_auth_and_enforces_timeout()
     let cancelled = router
         .probe_model_with_cancel("demo/test-model", Duration::from_secs(10), &cancel)
         .await;
-    cancel_gate.notify_waiters();
+    cancel_gate.notify_one();
     assert!(matches!(cancelled, Err(KernelError::Cancelled)));
 
     // 5. Input guards reject empty model & zero timeout.

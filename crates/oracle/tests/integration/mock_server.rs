@@ -49,6 +49,7 @@ pub(crate) struct MockResponse {
     pub headers: Vec<(String, String)>,
     pub pieces: Vec<StreamPiece>,
     pub chunked: bool,
+    pub after_write: Option<Arc<Notify>>,
 }
 
 impl MockResponse {
@@ -61,6 +62,7 @@ impl MockResponse {
                 .map(|chunk| StreamPiece::Bytes(chunk.as_bytes().to_vec()))
                 .collect(),
             chunked: true,
+            after_write: None,
         }
     }
 
@@ -70,6 +72,7 @@ impl MockResponse {
             headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
             pieces,
             chunked: true,
+            after_write: None,
         }
     }
 
@@ -81,6 +84,7 @@ impl MockResponse {
             headers: all_headers,
             pieces: vec![StreamPiece::Bytes(body.as_bytes().to_vec())],
             chunked: false,
+            after_write: None,
         }
     }
 
@@ -90,7 +94,13 @@ impl MockResponse {
             headers,
             pieces: Vec::new(),
             chunked: false,
+            after_write: None,
         }
+    }
+
+    pub(crate) fn with_after_write(mut self, notify: Arc<Notify>) -> Self {
+        self.after_write = Some(notify);
+        self
     }
 }
 
@@ -259,7 +269,11 @@ async fn write_http_response(stream: &mut TcpStream, resp: MockResponse) -> std:
             }
         }
         stream.write_all(b"0\r\n\r\n").await?;
-        stream.flush().await
+        stream.flush().await?;
+        if let Some(after_write) = resp.after_write {
+            after_write.notify_one();
+        }
+        Ok(())
     } else {
         let mut body = Vec::new();
         for piece in resp.pieces {
@@ -270,7 +284,11 @@ async fn write_http_response(stream: &mut TcpStream, resp: MockResponse) -> std:
         let _ = write!(head, "content-length: {}\r\n\r\n", body.len());
         stream.write_all(head.as_bytes()).await?;
         stream.write_all(&body).await?;
-        stream.flush().await
+        stream.flush().await?;
+        if let Some(after_write) = resp.after_write {
+            after_write.notify_one();
+        }
+        Ok(())
     }
 }
 

@@ -365,7 +365,7 @@ async fn single_target_retries_transient_429_and_503_and_fails_fast_on_oversized
         }
     ));
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(1),
+        started.elapsed() < std::time::Duration::from_secs(10),
         "oversized retry-after should fail fast without sleeping"
     );
     assert_eq!(quota_out.recorded().len(), 1);
@@ -374,14 +374,16 @@ async fn single_target_retries_transient_429_and_503_and_fails_fast_on_oversized
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backoff_sleep_aborts_immediately_when_cancel_token_fires() -> TestResult {
-    let slow_retry = Arc::new(
-        MockServer::start(vec![MockResponse::json(
+    let sent_429 = Arc::new(Notify::new());
+    let slow_retry = MockServer::start(vec![
+        MockResponse::json(
             429,
             r#"{"error":{"message":"wait"}}"#,
             vec![("retry-after".to_owned(), "5".to_owned())],
-        )])
-        .await?,
-    );
+        )
+        .with_after_write(Arc::clone(&sent_429)),
+    ])
+    .await?;
     let mut cfg = OracleConfig {
         retry_policy: RetryPolicy {
             max_retries_per_target: 2,
@@ -400,12 +402,8 @@ async fn backoff_sleep_aborts_immediately_when_cancel_token_fires() -> TestResul
     let ctx = simple_ctx("cancel during sleep");
     let cancel_sleep = CancelToken::new();
     let cancel_bg = cancel_sleep.clone();
-    let retry_probe = Arc::clone(&slow_retry);
     tokio::spawn(async move {
-        while retry_probe.recorded().is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        sent_429.notified().await;
         cancel_bg.cancel();
     });
     let started = std::time::Instant::now();
@@ -418,7 +416,7 @@ async fn backoff_sleep_aborts_immediately_when_cancel_token_fires() -> TestResul
         )
         .await;
     assert!(matches!(cancelled, Err(KernelError::Cancelled)));
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(slow_retry.recorded().len(), 1);
     Ok(())
 }

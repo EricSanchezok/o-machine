@@ -56,7 +56,6 @@ fn trajectory_footprint_omits_reasoning_and_tool_outputs_bounds_text_and_keeps_l
         "中文长输入内容".repeat(140)
     );
     let mut traj = SpeculativeTrajectory::new(
-        1,
         ForegroundHistorySnapshot::default(),
         false,
         vec![make_envelope(&long_cjk)?],

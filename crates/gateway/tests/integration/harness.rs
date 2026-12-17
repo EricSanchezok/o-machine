@@ -128,7 +128,7 @@ impl Oracle for ScriptedOracle {
                 }
                 let _guard = CancelDropGuard(&self.cancelled);
                 on_delta(InferDelta::Text("thinking..."));
-                started.notify_waiters();
+                started.notify_one();
                 cancel.cancelled().await;
                 Ok(InferOutcome {
                     turn: text_turn("thinking..."),

@@ -75,7 +75,7 @@ impl Capability for FailingCapability {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_tool() -> TestResult {
     // Exercises single-lane `PriorityInbox` step-boundary folding (`max_concurrent_trajectories = 1`).
     let mut cfg = TestHarness::default_config();
@@ -125,6 +125,12 @@ async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_too
     // Two human High-priority follow-ups arrive while `diag__probe` is running; tool MUST NOT abort!
     send_text_frame(&h, &session, "m2", "also check disk").await?;
     send_text_frame(&h, &session, "m3", "and memory").await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !h.kernel.foreground_inbox().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     release.notify_one();
 
     let final_ev = step_task.await??.ok_or("expected completed turn")?;
@@ -361,7 +367,7 @@ impl Capability for HeartbeatingTool {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records_usage()
 -> TestResult {
     let mut cfg = TestHarness::default_config();

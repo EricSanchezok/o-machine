@@ -438,7 +438,8 @@ impl CoordinatorCore {
             .len()
     }
 
-    /// Blocks an unleased trajectory until exclusive lease `L` is free (`L ∈ {⊥, turn_id}`).
+    /// Blocks an unleased trajectory until exclusive lease `L` is free (`L ∈ {⊥, turn_id}`)
+    /// with no queued lease waiters ahead of it.
     pub(crate) async fn wait_until_lease_free_or_held(
         &self,
         turn_id: u64,
@@ -457,7 +458,9 @@ impl CoordinatorCore {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.lease_holder.is_none() || state.lease_holder == Some(turn_id) {
+                if (state.lease_holder.is_none() && state.lease_waiters.is_empty())
+                    || state.lease_holder == Some(turn_id)
+                {
                     return Ok(());
                 }
             }

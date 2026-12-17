@@ -214,12 +214,7 @@ async fn prepare_attempt(
         Vec::new()
     };
 
-    let trajectory = SpeculativeTrajectory::new(
-        handle.turn_id,
-        snapshot,
-        held_lease.is_some(),
-        initial_envelopes,
-    );
+    let trajectory = SpeculativeTrajectory::new(snapshot, held_lease.is_some(), initial_envelopes);
     handle.update_footprint(TrajectoryFootprint::from_trajectory(&trajectory));
 
     if retry_count == 0 {

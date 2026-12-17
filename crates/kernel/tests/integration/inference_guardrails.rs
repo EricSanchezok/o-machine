@@ -100,7 +100,7 @@ impl Oracle for BlockingCancelOracle {
             usize::try_from(req.max_tokens.unwrap_or(0)).unwrap_or(0),
             Ordering::SeqCst,
         );
-        self.entered.notify_waiters();
+        self.entered.notify_one();
         let finish_reason = tokio::select! {
             () = cancel.cancelled() => {
                 self.saw_cancel.store(true, Ordering::SeqCst);

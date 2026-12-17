@@ -184,11 +184,7 @@ async fn event_append_channel_persists_pins_and_broadcasts_without_waking_foregr
 
     expect_standalone_event_signal(&mut sig_sub, u_receipt.event_id).await;
     expect_standalone_event_signal(&mut sig_sub, a_receipt.event_id).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), sig_sub.recv())
-            .await
-            .is_err()
-    );
+    assert!(sig_sub.try_recv().is_none());
 
     h.clock.advance_ms(100_000_000);
     assert_eq!(h.kernel.sweep_expired_blobs().await?, 0);
@@ -467,7 +463,9 @@ async fn event_append_foreground_serializes_at_turn_boundary_and_cancels_cleanly
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
     abort_token.cancel();
     assert!(matches!(
         cancelled_append.await?,
@@ -494,7 +492,9 @@ async fn event_append_foreground_serializes_at_turn_boundary_and_cancels_cleanly
             )
             .await
     });
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
     assert!(!append_task.is_finished());
 
     release.notify_one();

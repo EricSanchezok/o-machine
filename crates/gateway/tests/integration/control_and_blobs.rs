@@ -1089,7 +1089,12 @@ async fn verify_client_surface_sdk_round_trips(admin: &gateway::OMachineClient) 
         )
         .await?;
     let utf8_ticket_url = format!("{}{}", admin.active_endpoint(), utf8_ticket.url_path);
-    let utf8_resp = reqwest::Client::new().get(&utf8_ticket_url).send().await?;
+    let utf8_resp = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .get(&utf8_ticket_url)
+        .send()
+        .await?;
     assert_eq!(utf8_resp.status().as_u16(), 200);
     let utf8_cd = utf8_resp
         .headers()

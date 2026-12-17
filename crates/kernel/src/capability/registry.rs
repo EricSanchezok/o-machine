@@ -904,11 +904,6 @@ impl CapabilityRegistry {
         )
     }
 
-    /// Returns sorted group manuals restricted to groups active under `policy` (post-pruning).
-    pub fn bot_group_instructions_for(&self, policy: &BotPolicy) -> Arc<[GroupInstructions]> {
-        self.bot_surface_for(policy).group_instructions
-    }
-
     /// Atomically snapshots Foreground's mounted capabilities, mounted group instructions, and
     /// Bot-delegatable group claims under a single read lock.
     pub(crate) fn foreground_surface(&self) -> CapabilitySurface {

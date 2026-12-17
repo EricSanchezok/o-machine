@@ -8,6 +8,7 @@ pub(crate) mod oracle;
 pub(crate) mod stores;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::capability::{Capability, InvokeContext};
@@ -123,9 +124,17 @@ impl TestHarness {
     }
 
     pub(crate) async fn wait_until_bots_idle(&self) {
-        while self.kernel.bots().active_count() > 0 {
-            tokio::task::yield_now().await;
-        }
+        let idle = tokio::time::timeout(Duration::from_secs(10), async {
+            while self.kernel.bots().active_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(
+            idle.is_ok(),
+            "timed out after 10s waiting for {} active bot(s) to become idle",
+            self.kernel.bots().active_count()
+        );
     }
 
     pub(crate) async fn control(&self, token: &str, op: &str, payload: Value) -> ControlResponse {

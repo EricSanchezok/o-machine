@@ -439,11 +439,6 @@ impl Kernel {
         Ok(())
     }
 
-    /// Hot-removes and durably deletes a static prompt slot by `slot_id`, returning `true` if one existed.
-    pub async fn remove_static_slot(&self, slot_id: &str) -> Result<bool> {
-        self.gateway.delete_static_slot(slot_id).await
-    }
-
     /// Atomically replaces and durably persists all static prompt slots (validated and sorted by `slot_id`).
     pub async fn replace_static_slots(&self, slots: Vec<StaticSlot>) -> Result<()> {
         self.gateway.replace_static_slots(slots).await

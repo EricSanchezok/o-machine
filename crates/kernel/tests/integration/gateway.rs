@@ -1550,6 +1550,8 @@ async fn bot_control_grants_global_bot_ops_while_keeping_event_list_privacy() ->
         .await
         .ok
     );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("pong")));
     let talk_payload = json!({
         "bot_id": op_bot,
         "parts": [{ "type": "text", "text": "scheduled ping" }],
@@ -1561,6 +1563,7 @@ async fn bot_control_grants_global_bot_ops_while_keeping_event_list_privacy() ->
     assert!(talk_first.ok && talk_first.payload["created"] == true);
     let talk_dup = h.control("tok-alpha", "bot.talk", talk_payload).await;
     assert!(talk_dup.ok && talk_dup.payload["created"] == false);
+    h.wait_until_bots_idle().await;
     assert!(
         h.control("tok-alpha", "bot.stop", json!({ "bot_id": beta_bot }))
             .await

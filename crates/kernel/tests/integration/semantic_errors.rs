@@ -609,15 +609,6 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
                         "payload": "plain-string-not-object"
                     }),
                 ),
-                // Legacy `parts` rejected cleanly on flat `send`.
-                CapabilityCall::new(
-                    "c_send_legacy_parts",
-                    "send",
-                    json!({
-                        "target": "cli:val",
-                        "parts": [{ "type": "text", "text": "hi" }]
-                    }),
-                ),
                 // Nested object unknown field on `custom__run_job.options`.
                 CapabilityCall::new(
                     "c_nested",
@@ -707,16 +698,6 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
             && t_oneof.contains("type=\"text\"")
             && t_oneof.contains("type=\"blob\""),
         "expected generic oneOf variant summary: {t_oneof}"
-    );
-
-    let (e_send, _, t_send) = find_cap_result(&after_batch1.items, "c_send_legacy_parts")
-        .ok_or("missing c_send_legacy_parts")?;
-    assert!(e_send);
-    assert!(
-        t_send.starts_with("[invalid_arguments]")
-            && t_send.contains("unknown field 'parts'")
-            && t_send.contains("allowed fields: blobs, reply_to, target, text"),
-        "expected legacy 'parts' rejection with allowed fields: {t_send}"
     );
 
     let (e_nested, _, t_nested) =
@@ -872,7 +853,7 @@ async fn before_capability_distinguishes_policy_deny_from_fail_closed_hook_crash
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 #[allow(clippy::too_many_lines)]
 async fn remote_errors_preserve_multimodal_parts_and_disconnect_or_timeout_avoid_wire_id_leaks()
 -> TestResult {
@@ -1016,8 +997,8 @@ async fn remote_errors_preserve_multimodal_parts_and_disconnect_or_timeout_avoid
     let (to_err, _, to_text) = find_cap_result(&req1.items, "c_to").ok_or("missing c_to")?;
     assert!(to_err);
     assert!(
-        to_text.starts_with("[capability_timeout]") && to_text.contains("partial side effects"),
-        "expected semantic timeout guidance, got: {to_text}"
+        to_text.starts_with("[capability_timeout]") && to_text.contains("ext_browser_ui__hang"),
+        "expected semantic timeout error naming timed-out capability, got: {to_text}"
     );
 
     // 2. Remote disconnect mid-call -> semantic `[extension_disconnected]` with ZERO wire `cap_` leak.
@@ -1084,7 +1065,11 @@ fn all_kernel_builtin_params_schemas_compile_cleanly() -> TestResult {
                 )
             })?;
     }
-    assert_eq!(all_names.len(), 9, "expected all 9 built-in capabilities");
+    assert_eq!(
+        all_names.len(),
+        proto::capability::KERNEL_BUILTIN_CAPABILITIES.len(),
+        "expected all built-in capabilities"
+    );
     Ok(())
 }
 

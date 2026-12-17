@@ -355,13 +355,16 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = std::result::Result<bool, Box<dyn std::error::Error>>>,
 {
-    for _ in 0..80 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
         if check().await? {
             return Ok(());
         }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {label}").into());
+        }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    Err(format!("timed out waiting for {label}").into())
 }
 
 async fn drain_until_turn_end(

@@ -9,7 +9,6 @@ use proto::event::{
     AssistantTurn, Event, EventKind, EventStream, Part, Priority, ReasoningBlock, Source,
     StreamFrame, TrajectoryTrigger,
 };
-use proto::store::{ForegroundCommit, ForegroundCommitFootprint};
 use proto::{BlobId, BotId, SourceId};
 use serde_json::json;
 
@@ -149,6 +148,14 @@ fn three_timeline_events_match_golden_schema() -> TestResult {
         ),
         Some(scoped)
     );
+    assert_eq!(
+        proto::event::expose_event_idempotency_key(
+            &EventStream::Foreground,
+            Some(&ext_src),
+            Some("kernel:channel_input:42"),
+        ),
+        None
+    );
     Ok(())
 }
 
@@ -234,67 +241,5 @@ fn trajectory_stream_frames_round_trip() -> TestResult {
     assert!(!rebased.is_transient());
     assert!(!staged_result.is_transient());
     assert!(!StreamFrame::End { event_id: None }.is_transient());
-    Ok(())
-}
-
-#[test]
-fn foreground_commit_ledger_dtos_round_trip() -> TestResult {
-    let trajectory_commit = ForegroundCommit {
-        version: 11,
-        turn_id: Some(42),
-        first_event_id: 100,
-        last_event_id: 103,
-        footprint: ForegroundCommitFootprint {
-            reads: vec!["kernel:bot:*".to_owned()],
-            writes: vec!["kernel:channel:cli:mac".to_owned()],
-            summary: "replied to cli:mac".to_owned(),
-        },
-        committed_at: 1_764_590_010_000,
-    };
-    let commit_json = serde_json::to_value(&trajectory_commit)?;
-    assert_eq!(commit_json["turn_id"], json!(42));
-    assert_eq!(
-        serde_json::from_value::<ForegroundCommit>(commit_json)?,
-        trajectory_commit
-    );
-
-    let passive_commit = ForegroundCommit {
-        version: 12,
-        turn_id: None,
-        first_event_id: 104,
-        last_event_id: 104,
-        footprint: ForegroundCommitFootprint {
-            reads: Vec::new(),
-            writes: Vec::new(),
-            summary: "voice transcript recorded".to_owned(),
-        },
-        committed_at: 1_764_590_011_000,
-    };
-    let passive_json = serde_json::to_value(&passive_commit)?;
-    assert!(passive_json.get("turn_id").is_none());
-    assert_eq!(
-        serde_json::from_value::<ForegroundCommit>(passive_json)?,
-        passive_commit
-    );
-
-    // `expose_event_idempotency_key` strips passive source prefixes and hides `kernel:` internal keys.
-    let voice_src = Source::new(SourceId::new("ext:voice")?, "extension");
-    assert_eq!(
-        proto::event::expose_event_idempotency_key(
-            &EventStream::Foreground,
-            Some(&voice_src),
-            Some("9:ext:voice:v-1"),
-        )
-        .as_deref(),
-        Some("v-1")
-    );
-    assert_eq!(
-        proto::event::expose_event_idempotency_key(
-            &EventStream::Foreground,
-            Some(&voice_src),
-            Some("kernel:channel_input:42"),
-        ),
-        None
-    );
     Ok(())
 }

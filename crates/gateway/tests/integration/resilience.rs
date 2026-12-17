@@ -28,7 +28,7 @@ fn fast_reconnect() -> ReconnectPolicy {
     ReconnectPolicy {
         initial_delay: Duration::from_millis(25),
         max_delay: Duration::from_millis(100),
-        max_attempts: Some(50),
+        max_attempts: None,
     }
 }
 
@@ -308,9 +308,9 @@ async fn resilient_extension_client_re_registers_after_server_restart() -> TestR
 #[tokio::test]
 async fn server_evicts_unresponsive_peer_on_pong_timeout_and_drains_on_shutdown() -> TestResult {
     let server_cfg = ServerConfig {
-        ping_interval: Duration::from_millis(40),
-        pong_timeout: Duration::from_millis(120),
-        write_timeout: Duration::from_millis(200),
+        ping_interval: Duration::from_millis(100),
+        pong_timeout: Duration::from_millis(400),
+        write_timeout: Duration::from_millis(500),
         ..ServerConfig::default()
     };
     let mut rig = GatewayTestRig::start_with_config(server_cfg).await?;
@@ -327,8 +327,9 @@ async fn server_evicts_unresponsive_peer_on_pong_timeout_and_drains_on_shutdown(
     let (_zombie_ws, _) = connect_async(req).await?;
 
     // Confirm server registered the zombie session.
+    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut saw_active = false;
-    for _ in 0..30 {
+    while tokio::time::Instant::now() < active_deadline {
         if status_probe.status().await?.metrics.active_data_sessions >= 1 {
             saw_active = true;
             break;
@@ -338,8 +339,9 @@ async fn server_evicts_unresponsive_peer_on_pong_timeout_and_drains_on_shutdown(
     assert!(saw_active, "expected zombie session to appear in status");
 
     // Wait for Ping/Pong dead-peer watchdog to evict the silent socket automatically.
+    let evict_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut evicted = false;
-    for _ in 0..60 {
+    while tokio::time::Instant::now() < evict_deadline {
         if status_probe.status().await?.metrics.active_data_sessions == 0 {
             evicted = true;
             break;

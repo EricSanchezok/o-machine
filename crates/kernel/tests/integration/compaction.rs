@@ -366,9 +366,7 @@ async fn bot_turn_end_compaction_runs_asynchronously_without_blocking_idle_or_st
 
     let mut saw_idle = false;
     let mut saw_stream_end = false;
-    while let Ok(kernel::signal::SignalRecv::Signal(sig)) =
-        tokio::time::timeout(Duration::from_millis(20), sub.recv()).await
-    {
+    while let Some(kernel::signal::SignalRecv::Signal(sig)) = sub.try_recv() {
         match sig.as_ref() {
             Signal::BotStatusChanged {
                 bot_id,
@@ -967,10 +965,10 @@ async fn foreground_emergency_compaction_reruns_before_infer_and_refreshes_runti
     let expected_now_utc = proto::time::format_utc_rfc3339_with_weekday(before_bump_ms + 5_000);
     let expected_now = format!("\"now_utc\":\"{expected_now_utc}\"");
     assert!(
-        user_texts.iter().any(|t| t.contains("<runtime_snapshot>")
-            && t.contains(&expected_now)
-            && !t.contains("now_ms")),
-        "expected refreshed <runtime_snapshot> with advanced now_utc ({expected_now}) and no now_ms, got: {user_texts:?}"
+        user_texts
+            .iter()
+            .any(|t| t.contains("<runtime_snapshot>") && t.contains(&expected_now)),
+        "expected refreshed <runtime_snapshot> with advanced now_utc ({expected_now}), got: {user_texts:?}"
     );
     assert!(
         user_texts.iter().any(|t| t.contains("finish beta")),

@@ -882,9 +882,7 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
     )
     .await?;
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(60), sub.recv())
-            .await
-            .is_err(),
+        sub.try_recv().is_none(),
         "identical SkillsSync must not emit spurious SkillsChanged"
     );
 
@@ -979,12 +977,17 @@ async fn remote_extension_skills_enforce_upcall_gate_precedence_epoch_pins_and_p
     assert!(h.kernel.skills().get("peer-kit").is_none());
     assert!(h.kernel.skills().get("cloud-first").is_some());
 
-    for _ in 0..40 {
-        if !h.blobs.head(&mcp_md).await?.pinned && !h.blobs.head(&peer_md).await?.pinned {
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let mcp_pinned = h.blobs.head(&mcp_md).await.is_ok_and(|m| m.pinned);
+            let peer_pinned = h.blobs.head(&peer_md).await.is_ok_and(|m| m.pinned);
+            if !mcp_pinned && !peer_pinned {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    })
+    .await?;
     assert!(!h.blobs.head(&mcp_md).await?.pinned);
     assert!(!h.blobs.head(&mcp_ref).await?.pinned);
     assert!(!h.blobs.head(&peer_md).await?.pinned);
@@ -1355,50 +1358,6 @@ async fn cloud_skill_put_requires_and_local_group_interface_drive_visibility_and
         prompt_text.contains("- cloud-conditional [requires groups: local_pack]:"),
         "expected Foreground prompt to hint required capability groups, got:\n{prompt_text}"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn skill_requires_rejects_duplicate_interfaces_and_hashes_order_independently() -> TestResult
-{
-    let dup = vec![
-        proto::InterfaceRequirement {
-            interface: proto::InterfaceContract::parse("work@1.0")?,
-            operations: vec!["exec".to_owned()],
-        },
-        proto::InterfaceRequirement {
-            interface: proto::InterfaceContract::parse("work@1.0")?,
-            operations: vec!["proc".to_owned()],
-        },
-    ];
-    let Err(err) = proto::capability::validate_interface_requirements(&dup) else {
-        return Err("duplicate interface requirement must fail".into());
-    };
-    assert!(err.contains("duplicate interface requirement"));
-
-    let req_a = vec![
-        proto::InterfaceRequirement {
-            interface: proto::InterfaceContract::parse("alpha@1.0")?,
-            operations: vec!["b".to_owned(), "a".to_owned()],
-        },
-        proto::InterfaceRequirement {
-            interface: proto::InterfaceContract::parse("beta@2.0")?,
-            operations: vec!["y".to_owned(), "x".to_owned()],
-        },
-    ];
-    let req_b = vec![
-        proto::InterfaceRequirement {
-            interface: proto::InterfaceContract::parse("beta@2.0")?,
-            operations: vec!["x".to_owned(), "y".to_owned()],
-        },
-        proto::InterfaceRequirement {
-            interface: proto::InterfaceContract::parse("alpha@1.0")?,
-            operations: vec!["a".to_owned(), "b".to_owned()],
-        },
-    ];
-    let hash_a = kernel::skill::compute_skill_tree_sha256("s", "d", &req_a, &[]);
-    let hash_b = kernel::skill::compute_skill_tree_sha256("s", "d", &req_b, &[]);
-    assert_eq!(hash_a, hash_b);
     Ok(())
 }
 

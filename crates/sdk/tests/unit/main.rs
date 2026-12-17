@@ -202,12 +202,30 @@ fn registry_client_enforces_strict_total_semver_order() -> Result<(), Box<dyn st
     Ok(())
 }
 
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while buf.len() < 8 * 1024 {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 #[cfg(feature = "client")]
 #[tokio::test]
 async fn registry_client_blocks_remote_file_urls_and_http_downgrade_redirects()
 -> Result<(), Box<dyn std::error::Error>> {
     use sdk::RegistryClient;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
 
     let dummy_sha = "a".repeat(64);
@@ -237,9 +255,8 @@ async fn registry_client_blocks_remote_file_urls_and_http_downgrade_redirects()
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            let mut req_buf = [0_u8; 1024];
-            let n = sock.read(&mut req_buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let req_buf = read_http_head(&mut sock).await.unwrap_or_default();
+            let req = String::from_utf8_lossy(&req_buf);
             if req.starts_with("GET /redirect") {
                 let resp = "HTTP/1.1 302 Found\r\nLocation: http://203.0.113.10/evil.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 let _ = sock.write_all(resp.as_bytes()).await;
@@ -275,7 +292,7 @@ async fn registry_client_blocks_remote_file_urls_and_http_downgrade_redirects()
 async fn registry_client_allows_presigned_https_query_urls_and_loopback_query_redirects()
 -> Result<(), Box<dyn std::error::Error>> {
     use sdk::RegistryClient;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -306,9 +323,8 @@ async fn registry_client_allows_presigned_https_query_urls_and_loopback_query_re
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            let mut req = [0_u8; 1024];
-            let n = sock.read(&mut req).await.unwrap_or(0);
-            let req_str = String::from_utf8_lossy(&req[..n]);
+            let req = read_http_head(&mut sock).await.unwrap_or_default();
+            let req_str = String::from_utf8_lossy(&req);
             if req_str.starts_with("GET /latest ") {
                 let resp = format!(
                     "HTTP/1.1 302 Found\r\nLocation: http://{addr}/registry.json?sig=presigned&jwt=abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -336,25 +352,4 @@ async fn registry_client_allows_presigned_https_query_urls_and_loopback_query_re
     );
     let _ = server.await;
     Ok(())
-}
-
-#[cfg(feature = "client")]
-#[test]
-fn default_registry_url_matches_release_channel() {
-    let url = sdk::DEFAULT_REGISTRY_URL;
-    if env!("CARGO_PKG_VERSION_PRE").is_empty() {
-        assert!(
-            url.ends_with("/releases/latest/download/registry.json"),
-            "stable builds must target /releases/latest/download/registry.json, got: {url}"
-        );
-    } else {
-        let expected_suffix = format!(
-            "/releases/download/v{}/registry.json",
-            env!("CARGO_PKG_VERSION")
-        );
-        assert!(
-            url.ends_with(&expected_suffix),
-            "pre-release builds must target {expected_suffix}, got: {url}"
-        );
-    }
 }

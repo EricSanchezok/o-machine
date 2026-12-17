@@ -473,13 +473,16 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = std::result::Result<bool, Box<dyn std::error::Error>>>,
 {
-    for _ in 0..80 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
         if check().await? {
             return Ok(());
         }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {label}").into());
+        }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    Err(format!("timed out waiting for {label}").into())
 }
 
 async fn drain_until_turn_end(
@@ -818,7 +821,7 @@ impl ExtensionHandler for BlockingCustomShutdownHandler {
     async fn on_signal(&self, signal: Signal, ctx: ExtensionSignalContext) {
         match signal {
             Signal::Custom(_) => {
-                self.custom_started.notify_waiters();
+                self.custom_started.notify_one();
                 ctx.cancel().cancelled().await;
                 self.custom_cancelled
                     .store(true, std::sync::atomic::Ordering::Release);
@@ -1071,7 +1074,16 @@ async fn sdk_cross_channel_signal_control_signal_propagates_parent_and_hits_hop_
         ),
     );
 
-    wait_for_condition("worker service mounted", || async {
+    let listener_source = SourceId::new("ext:listener")?;
+    wait_for_condition("listener registered and worker service mounted", || async {
+        if rig
+            .kernel
+            .gateway()
+            .extension_session_epoch(&listener_source)
+            .is_none()
+        {
+            return Ok(false);
+        }
         let services = admin.runtime().controls().await?;
         Ok(services.iter().any(|s| s.namespace == "worker"))
     })
@@ -1109,7 +1121,7 @@ impl ExtensionHandler for SlowControlHandler {
         _payload: Value,
         ctx: ExtensionCallContext,
     ) -> std::result::Result<Value, ExtensionHandlerError> {
-        self.first_entered.notify_waiters();
+        self.first_entered.notify_one();
         let mut rx = self.release_tx.subscribe();
         tokio::select! {
             () = ctx.cancel().cancelled() => {

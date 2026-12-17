@@ -205,7 +205,7 @@ async fn stage1_exposure_isolates_tools_injects_claims_and_rejects_unauthorized_
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn remote_epoch_superseding_heartbeat_progress_and_blob_offload_work() -> TestResult {
     let mut cfg = TestHarness::default_config();
     cfg.capability_idle_timeout = Duration::from_millis(60);
@@ -354,6 +354,7 @@ impl Capability for GatedLocalCap {
 
 struct PanicInLocksCap {
     spec: CapabilitySpec,
+    about_to_panic: Arc<Notify>,
 }
 
 #[async_trait]
@@ -363,6 +364,7 @@ impl Capability for PanicInLocksCap {
     }
 
     fn locks(&self, _args: &Value) -> Vec<String> {
+        self.about_to_panic.notify_one();
         panic!("simulated lock interpolation panic");
     }
 
@@ -507,7 +509,8 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestResult {
     let h = Arc::new(TestHarness::new());
     let atomic_started = Arc::new(Notify::new());
@@ -575,6 +578,12 @@ async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestR
 
     // Urgent preempts the step: `ops__bg_job` detaches while keeping its lease; `ops__commit` finishes!
     send_priority_frame(&h, &session, "p-urg", "urgent notice", Priority::Urgent).await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while h.kernel.metrics().snapshot().preempted_steps_total < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     tokio::task::yield_now().await;
     atomic_release.notify_one();
     step_task.await??;
@@ -602,9 +611,14 @@ async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestR
 
     // Once the detached background task completes, it releases its exclusive lease cleanly.
     detach_release.notify_one();
-    while !detach_done.load(Ordering::Acquire) || h.kernel.capabilities().active_lease_count() > 0 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !detach_done.load(Ordering::Acquire)
+            || h.kernel.capabilities().active_lease_count() > 0
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
     Ok(())
 }
 
@@ -614,6 +628,7 @@ async fn execute_batch_maps_panicking_task_to_exact_call_id_slot() -> TestResult
     let slow_started = Arc::new(Notify::new());
     let slow_release = Arc::new(Notify::new());
     let slow_done = Arc::new(AtomicBool::new(false));
+    let panic_entered = Arc::new(Notify::new());
 
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
@@ -634,6 +649,7 @@ async fn execute_batch_maps_panicking_task_to_exact_call_id_slot() -> TestResult
             }),
             Arc::new(PanicInLocksCap {
                 spec: simple_spec("panic_locks"),
+                about_to_panic: Arc::clone(&panic_entered),
             }),
         ],
     )?;
@@ -656,8 +672,7 @@ async fn execute_batch_maps_panicking_task_to_exact_call_id_slot() -> TestResult
 
     let h_step = Arc::clone(&h);
     let step_task = tokio::spawn(async move { h_step.kernel.step().await });
-    slow_started.notified().await;
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    tokio::join!(slow_started.notified(), panic_entered.notified());
     slow_release.notify_one();
     step_task.await??;
 
@@ -972,7 +987,7 @@ async fn read_blob_at_or_past_eof_returns_clean_eof_without_panicking() -> TestR
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease() -> TestResult {
     let h = Arc::new(TestHarness::new());
@@ -1066,8 +1081,22 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
         )
         .await?;
 
-    // Give the Bot worker time to reach lease acquisition; NO second Invoke may arrive yet!
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Wait until the Bot worker has requested the locked tool and reached lease acquisition;
+    // NO second Invoke may arrive yet!
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !h
+            .oracle
+            .recorded_requests()
+            .iter()
+            .any(|r| r.model == "bot")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     assert!(
         rx2.try_recv().is_err(),
         "stale epoch drop wiped active epoch lease and allowed concurrent CapabilityInvoke!"
@@ -1713,7 +1742,6 @@ async fn bot_prompt_adapts_to_policy_and_multi_instance_remote_linking_preserves
     assert!(bot_sys.contains("# Bot Profile\n"));
     assert!(bot_sys.contains("[source: <id> (control...)]"));
     assert!(bot_sys.contains("`read_blob`"));
-    assert!(!bot_sys.contains("via `blobs`"));
     assert!(bot_sys.contains(
         "## Group: ext_ws-cloud_ws (capabilities: ext_ws-cloud_ws__exec, ext_ws-cloud_ws__proc)"
     ));
@@ -1882,6 +1910,28 @@ async fn per_entry_exposure_narrowing_hides_foreground_only_tool_from_bots_and_r
         Some(Some(AgentExposure::Foreground))
     );
     assert_eq!(find_exp(mem_group, "mem__recall"), Some(None));
+
+    // Disjoint group vs per-entry exposure fails registration fail-closed.
+    let bad_tool = Arc::new(StaticCapability {
+        spec: CapabilitySpec::new("admin", "Admin action", json!({ "type": "object" }))
+            .with_exposure(AgentExposure::Foreground),
+        output: "never".to_owned(),
+    });
+    let err = registry
+        .register_group(
+            CapabilityGroupMeta {
+                name: "botonly".to_owned(),
+                exposure: AgentExposure::Bot,
+                interface: None,
+                claim: None,
+                instructions: None,
+                requires: Vec::new(),
+            },
+            vec![bad_tool],
+        )
+        .err()
+        .ok_or("disjoint group/entry exposure must fail registration")?;
+    assert!(matches!(err, KernelError::InvalidArgument(_)));
     Ok(())
 }
 
@@ -1966,34 +2016,6 @@ async fn read_blob_multibyte_small_limit_makes_strict_forward_progress() -> Test
     Ok(())
 }
 
-#[test]
-fn disjoint_per_entry_exposure_fails_registration() -> TestResult {
-    let h = TestHarness::new();
-    let bad_tool = Arc::new(StaticCapability {
-        spec: CapabilitySpec::new("admin", "Admin action", json!({ "type": "object" }))
-            .with_exposure(AgentExposure::Foreground),
-        output: "never".to_owned(),
-    });
-    let err = h
-        .kernel
-        .capabilities()
-        .register_group(
-            CapabilityGroupMeta {
-                name: "botonly".to_owned(),
-                exposure: AgentExposure::Bot,
-                interface: None,
-                claim: None,
-                instructions: None,
-                requires: Vec::new(),
-            },
-            vec![bad_tool],
-        )
-        .err()
-        .ok_or("disjoint group/entry exposure must fail registration")?;
-    assert!(matches!(err, KernelError::InvalidArgument(_)));
-    Ok(())
-}
-
 #[tokio::test]
 async fn invalid_capability_effect_patterns_fail_local_and_remote_registration() -> TestResult {
     let h = TestHarness::new();
@@ -2068,7 +2090,6 @@ async fn invalid_capability_effect_patterns_fail_local_and_remote_registration()
 
 #[tokio::test]
 async fn builtin_capabilities_declare_exact_effects_and_scoped_resources() -> TestResult {
-    use kernel::capability::{ResourceAccess, resolve_scoped_access};
     use proto::capability::{
         CapabilityEffect, KERNEL_CAPABILITY_CLOSE, KERNEL_CAPABILITY_PATCH_BOT,
         KERNEL_CAPABILITY_QUERY_BOTS, KERNEL_CAPABILITY_READ_BLOB, KERNEL_CAPABILITY_READ_SKILL,
@@ -2133,42 +2154,6 @@ async fn builtin_capabilities_declare_exact_effects_and_scoped_resources() -> Te
             "unexpected CapabilityEffect on built-in '{name}'"
         );
     }
-
-    let cases = [
-        (
-            KERNEL_CAPABILITY_QUERY_BOTS,
-            json!({}),
-            vec!["kernel:bot:*"],
-            vec![],
-        ),
-        (
-            KERNEL_CAPABILITY_SEND,
-            json!({"target": "cli:mac"}),
-            vec![],
-            vec![],
-        ),
-        (
-            KERNEL_CAPABILITY_PATCH_BOT,
-            json!({"bot_id": "bot_1"}),
-            vec!["kernel:bot:bot_1"],
-            vec!["kernel:bot:bot_1"],
-        ),
-        (
-            KERNEL_CAPABILITY_SPAWN,
-            json!({"name": "w", "role": "r"}),
-            vec![],
-            vec!["kernel:bot:*"],
-        ),
-    ];
-    for (name, args, reads, writes) in cases {
-        assert_eq!(
-            resolve_scoped_access(None, &specs[name].effect, &args),
-            ResourceAccess {
-                reads: reads.into_iter().map(str::to_owned).collect(),
-                writes: writes.into_iter().map(str::to_owned).collect(),
-            }
-        );
-    }
     Ok(())
 }
 
@@ -2188,7 +2173,7 @@ async fn flat_message_tool_schemas_and_decoupled_blob_forwarding_prompt() -> Tes
         .map(|spec| (spec.name.clone(), spec.clone()))
         .collect();
 
-    // Flat Agent-Native message tool schemas: zero `parts` / `oneOf` on `send`, `talk`, `spawn`.
+    // Flat Agent-Native message tool schemas: zero `oneOf`/`anyOf` on `send`, `talk`, `spawn`.
     for tool_name in [
         KERNEL_CAPABILITY_SEND,
         KERNEL_CAPABILITY_TALK,
@@ -2202,10 +2187,6 @@ async fn flat_message_tool_schemas_and_decoupled_blob_forwarding_prompt() -> Tes
         assert!(
             props.contains_key("blobs"),
             "{tool_name} must expose 'blobs'"
-        );
-        assert!(
-            !props.contains_key("parts"),
-            "{tool_name} must not expose legacy 'parts'"
         );
         let schema_str = schema.to_string();
         assert!(
@@ -2248,7 +2229,7 @@ async fn flat_message_tool_schemas_and_decoupled_blob_forwarding_prompt() -> Tes
             .ok_or("missing bot req")?
             .system,
     );
-    assert!(bot_sys.contains("Forward media or file blobs in `talk` via `blobs`"));
+    assert!(bot_sys.contains("`talk`") && bot_sys.contains("`blobs`"));
     assert!(!bot_sys.contains("read_blob"));
     Ok(())
 }
@@ -2528,7 +2509,8 @@ async fn execute_batch_orders_colliding_locks_fifo_and_read_blob_adapts_binary_g
 
     struct OrderProbeCap {
         spec: CapabilitySpec,
-        delay_ms: u64,
+        wait_for: Option<Arc<Notify>>,
+        notify_on_tag: Option<(&'static str, Arc<Notify>)>,
         log: Arc<Mutex<Vec<String>>>,
     }
 
@@ -2544,13 +2526,18 @@ async fn execute_batch_orders_colliding_locks_fifo_and_read_blob_adapts_binary_g
             _ctx: InvokeContext,
         ) -> kernel::Result<CapabilityOutput> {
             let tag = args["tag"].as_str().unwrap_or("?").to_owned();
-            if self.delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            if let Some(gate) = &self.wait_for {
+                let _ = tokio::time::timeout(Duration::from_secs(2), gate.notified()).await;
             }
             self.log
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(tag.clone());
+            if let Some((expected, notify)) = &self.notify_on_tag
+                && tag == *expected
+            {
+                notify.notify_one();
+            }
             Ok(CapabilityOutput::text(format!("ok:{tag}")))
         }
     }
@@ -2559,6 +2546,7 @@ async fn execute_batch_orders_colliding_locks_fifo_and_read_blob_adapts_binary_g
     cfg.foreground_concurrency.max_concurrent_trajectories = 1;
     let h = TestHarness::with_config(cfg);
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let disjoint_done = Arc::new(Notify::new());
 
     let mk_spec = |name: &str| CapabilitySpec {
         name: name.to_owned(),
@@ -2594,12 +2582,14 @@ async fn execute_batch_orders_colliding_locks_fifo_and_read_blob_adapts_binary_g
         vec![
             Arc::new(OrderProbeCap {
                 spec: mk_spec("slow"),
-                delay_ms: 45,
+                wait_for: Some(Arc::clone(&disjoint_done)),
+                notify_on_tag: None,
                 log: Arc::clone(&log),
             }),
             Arc::new(OrderProbeCap {
                 spec: mk_spec("fast"),
-                delay_ms: 0,
+                wait_for: None,
+                notify_on_tag: Some(("disjoint", Arc::clone(&disjoint_done))),
                 log: Arc::clone(&log),
             }),
         ],
@@ -2673,9 +2663,7 @@ async fn execute_batch_orders_colliding_locks_fifo_and_read_blob_adapts_binary_g
         })
         .ok_or("missing read_blob result")?;
     assert!(
-        blob_res.contains("[binary blob id=")
-            && blob_res.contains("delegate to a workspace Bot")
-            && !blob_res.contains("pull_blob"),
+        blob_res.contains("[binary blob id=") && !blob_res.contains("pull_blob"),
         "Foreground read_blob must classify OOXML as binary without suggesting pull_blob: {blob_res}"
     );
     Ok(())

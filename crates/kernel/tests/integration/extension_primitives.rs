@@ -31,6 +31,7 @@ use proto::wire::{
 };
 use proto::{ExtensionId, ExtensionPermissions, SourceId, SyscallScope, UpcallKind, Value};
 use serde_json::json;
+use tokio::sync::Notify;
 
 use crate::TestResult;
 use crate::harness::{
@@ -324,12 +325,14 @@ async fn before_and_after_capability_hooks_cover_rewrite_short_circuit_deny_and_
 
 struct HeartbeatApprovalHook {
     wait_ms: u64,
+    started: Arc<Notify>,
     cancelled_seen: Arc<AtomicBool>,
 }
 
 #[async_trait]
 impl Hook for HeartbeatApprovalHook {
     async fn call(&self, _input: HookInput, ctx: HookContext) -> kernel::Result<HookOutput> {
+        self.started.notify_one();
         let mut elapsed = 0_u64;
         while elapsed < self.wait_ms {
             if ctx
@@ -348,7 +351,30 @@ impl Hook for HeartbeatApprovalHook {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+struct GatedApprovalHook {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    cancelled_seen: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Hook for GatedApprovalHook {
+    async fn call(&self, _input: HookInput, ctx: HookContext) -> kernel::Result<HookOutput> {
+        self.started.notify_one();
+        if ctx
+            .cancel
+            .run_until_cancelled(self.release.notified())
+            .await
+            .is_none()
+        {
+            self.cancelled_seen.store(true, Ordering::SeqCst);
+            return Err(KernelError::Cancelled);
+        }
+        Ok(HookOutput::BeforeCapability(BeforeCapabilityVerdict::Allow))
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel() -> TestResult {
     let h = Arc::new(TestHarness::new());
     let invocations = Arc::new(AtomicUsize::new(0));
@@ -374,6 +400,7 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
             .with_heartbeat(true),
         Arc::new(HeartbeatApprovalHook {
             wait_ms: 150,
+            started: Arc::new(Notify::new()),
             cancelled_seen: Arc::clone(&cancelled_seen),
         }),
     )?;
@@ -399,6 +426,7 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
 
     // 2. Replace with a long-waiting approval hook and cancel mid-wait via `timeline.cancel`.
     assert!(h.kernel.hooks().unregister("approval", "hitl"));
+    let started2 = Arc::new(Notify::new());
     h.kernel.hooks().register(
         "approval",
         HookMeta::new("hitl", HookPoint::BeforeCapability)
@@ -407,6 +435,7 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
             .with_heartbeat(true),
         Arc::new(HeartbeatApprovalHook {
             wait_ms: 5_000,
+            started: Arc::clone(&started2),
             cancelled_seen: Arc::clone(&cancelled_seen),
         }),
     )?;
@@ -419,7 +448,7 @@ async fn before_capability_heartbeat_approval_extends_timeout_and_honors_cancel(
     let h_step = Arc::clone(&h);
     let step_task = tokio::spawn(async move { h_step.kernel.step().await });
 
-    tokio::time::sleep(Duration::from_millis(70)).await;
+    started2.notified().await;
     let cancel_resp = h
         .kernel
         .gateway()
@@ -916,14 +945,17 @@ async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> Te
     let human_sid = SourceId::new("cli:human")?;
     gw.set_memory_token("tok-human", TokenPolicy::full(human_sid.clone()))?;
 
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
     let cancelled_seen = Arc::new(AtomicBool::new(false));
     h.kernel.hooks().register(
         "slow-gate",
         HookMeta::new("pause", HookPoint::BeforeCapability)
-            .with_timeout_ms(500)
+            .with_timeout_ms(5_000)
             .with_heartbeat(true),
-        Arc::new(HeartbeatApprovalHook {
-            wait_ms: 140,
+        Arc::new(GatedApprovalHook {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
             cancelled_seen: Arc::clone(&cancelled_seen),
         }),
     )?;
@@ -953,12 +985,13 @@ async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> Te
 
     let h_run = Arc::clone(&h);
     let step_handle = tokio::spawn(async move { h_run.kernel.step().await });
-    tokio::time::sleep(Duration::from_millis(45)).await;
+    started.notified().await;
     assert!(
         control_on(&gw, "tok-ext", "timeline.cancel", json!({}))
             .await
             .ok
     );
+    release.notify_one();
     let final_ev = step_handle.await??;
     assert!(final_ev.is_some());
     assert!(
@@ -984,7 +1017,7 @@ async fn c4_extension_timeline_cancel_never_aborts_human_foreground_turn() -> Te
     );
     let h_run2 = Arc::clone(&h);
     let step_handle2 = tokio::spawn(async move { h_run2.kernel.step().await });
-    tokio::time::sleep(Duration::from_millis(45)).await;
+    started.notified().await;
     assert!(
         control_on(&gw, "tok-ext", "timeline.cancel", json!({}))
             .await

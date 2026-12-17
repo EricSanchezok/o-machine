@@ -234,6 +234,20 @@ fn skill_put_request_and_interface_requirement_validation() -> TestResult {
         }])
         .is_err()
     );
+    let dup = vec![
+        proto::InterfaceRequirement {
+            interface: proto::InterfaceContract::parse("work@1.0")?,
+            operations: vec!["exec".to_owned()],
+        },
+        proto::InterfaceRequirement {
+            interface: proto::InterfaceContract::parse("work@1.0")?,
+            operations: vec!["proc".to_owned()],
+        },
+    ];
+    let Err(err) = proto::validate_interface_requirements(&dup) else {
+        return Err("duplicate interface requirement must fail".into());
+    };
+    assert!(err.contains("duplicate interface requirement"));
     Ok(())
 }
 

@@ -257,7 +257,7 @@ async fn timeline_context_compact_surface_and_channels_cover_foreground_and_bots
         fg_surf
             .static_prompt
             .as_deref()
-            .is_some_and(|p| p.contains("O-Machine Foreground Protocol"))
+            .is_some_and(|p| p.contains("Be concise and deterministic.") && p.contains("`send`"))
     );
 
     // 2. Manual `timeline.compact` on Foreground passes custom `instructions` into compactor prompt;

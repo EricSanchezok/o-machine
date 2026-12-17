@@ -357,7 +357,6 @@ pub struct CommutativityArbiter {
     infer: InferCaller,
     telemetry: Arc<dyn Telemetry>,
     clock: Arc<dyn Clock>,
-    timeout: Duration,
 }
 
 enum Tier2Failure {
@@ -400,16 +399,7 @@ impl CommutativityArbiter {
             infer,
             telemetry,
             clock,
-            timeout: DEFAULT_ARBITER_TIMEOUT,
         }
-    }
-
-    /// Overrides the per-call Tier-2 arbiter timeout (minimum 1 ms when non-zero).
-    #[inline]
-    #[must_use]
-    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
     }
 
     /// Evaluates arrival commutativity `D_arr(incoming, active)`.
@@ -652,7 +642,11 @@ impl CommutativityArbiter {
             req = req.with_reasoning_effort(effort);
         }
 
-        match tokio::time::timeout(self.timeout, self.infer.generate_text(req, &call_cancel)).await
+        match tokio::time::timeout(
+            DEFAULT_ARBITER_TIMEOUT,
+            self.infer.generate_text(req, &call_cancel),
+        )
+        .await
         {
             Ok(Ok(text)) => Ok(text),
             Ok(Err(KernelError::Cancelled)) if cancel.is_cancelled() => {
@@ -669,7 +663,7 @@ impl CommutativityArbiter {
                 } else {
                     Err(Tier2Failure::Failed(format!(
                         "arbiter timeout after {}ms",
-                        self.timeout.as_millis()
+                        DEFAULT_ARBITER_TIMEOUT.as_millis()
                     )))
                 }
             }

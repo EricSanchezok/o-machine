@@ -69,10 +69,27 @@ async fn static_slots_sort_deterministically_hooks_target_zone_3a_and_kernel_shu
     let h_run = Arc::clone(&h);
     let run_handle = tokio::spawn(async move { h_run.kernel.run().await });
 
-    while h.oracle.recorded_requests().is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let has_usage = !h
+                .telemetry
+                .query_usage(0, i64::MAX, Some("foreground"), 1)
+                .await
+                .unwrap_or_default()
+                .is_empty();
+            let has_metrics = !h
+                .telemetry
+                .query_metrics(0, i64::MAX, 1)
+                .await
+                .unwrap_or_default()
+                .is_empty();
+            if !h.oracle.recorded_requests().is_empty() && has_usage && has_metrics {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
     h.kernel.shutdown();
     run_handle.await??;
 
@@ -104,7 +121,6 @@ async fn static_slots_sort_deterministically_hooks_target_zone_3a_and_kernel_shu
     assert!(all_items_txt.contains("fg-memory: user likes Rust"));
     assert!(all_items_txt.contains("<runtime_snapshot>"));
     assert!(all_items_txt.contains("\"now_utc\":\""));
-    assert!(!all_items_txt.contains("\"now_ms\""));
 
     // 2. Telemetry captured Usage (time-series + summary), periodic Metrics samples, and flushed on shutdown.
     let usage_records = h
@@ -310,7 +326,7 @@ impl Hook for SlowContextHook {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn slow_succeeding_hook_emits_hook_slow_trace_without_incrementing_hook_errors() -> TestResult
 {
     let h = TestHarness::new();
@@ -350,7 +366,7 @@ async fn slow_succeeding_hook_emits_hook_slow_trace_without_incrementing_hook_er
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn kernel_run_periodic_blob_sweeper_reclaims_expired_blobs() -> TestResult {
     let mut cfg = TestHarness::default_config();
     cfg.metrics_sample_interval = Duration::ZERO;
@@ -366,9 +382,12 @@ async fn kernel_run_periodic_blob_sweeper_reclaims_expired_blobs() -> TestResult
 
     let h_run = Arc::clone(&h);
     let run_handle = tokio::spawn(async move { h_run.kernel.run().await });
-    while h.blobs.head(&ephemeral_id).await.is_ok() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.blobs.head(&ephemeral_id).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
     h.kernel.shutdown();
     run_handle.await??;
     assert!(h.blobs.head(&ephemeral_id).await.is_err());

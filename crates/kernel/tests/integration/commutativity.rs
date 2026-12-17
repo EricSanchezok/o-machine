@@ -9,7 +9,6 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use kernel::capability::{ResourceAccess, StagedAction};
 use kernel::foreground::{
@@ -68,7 +67,6 @@ fn make_commit(version: u64, writes: &[&str], summary: &str) -> ForegroundCommit
 
 fn sample_boss_footprint() -> Result<TrajectoryFootprint, Box<dyn std::error::Error>> {
     let mut traj = SpeculativeTrajectory::new(
-        1,
         ForegroundHistorySnapshot::default(),
         false,
         vec![make_envelope("给老板发周报并通知 bot_1")?],
@@ -274,11 +272,11 @@ async fn asymmetric_thresholds_dispatch_parallel_on_arrival_yet_block_risky_comm
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn arbiter_fails_closed_on_oracle_error_bad_json_and_timeout_but_propagates_cancel()
 -> TestResult {
     let h = TestHarness::new();
-    let arbiter = make_arbiter(&h).with_timeout(Duration::from_millis(25));
+    let arbiter = make_arbiter(&h);
     let cfg = ForegroundConcurrencyConfig::default();
     let active = sample_boss_footprint()?;
     let pref_commit = make_commit(5, &[], "conversational preference update");
@@ -328,7 +326,7 @@ async fn arbiter_fails_closed_on_oracle_error_bad_json_and_timeout_but_propagate
         }
     );
 
-    // 3. Arbiter timeout (25ms) -> Fail-Closed Conflict without failing caller.
+    // 3. Arbiter timeout (default 30s in virtual time) -> Fail-Closed Conflict without failing caller.
     let gate_release = Arc::new(Notify::new());
     h.oracle.push_step(
         "generate:arbiter",

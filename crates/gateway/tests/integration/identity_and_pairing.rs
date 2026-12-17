@@ -263,11 +263,29 @@ async fn mutable_signed_profile_and_multi_endpoint_failover_work_end_to_end() ->
     Ok(())
 }
 
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while buf.len() < 8 * 1024 {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 #[tokio::test]
 async fn pinned_machine_id_blocks_imposter_before_token_send_and_fails_over() -> TestResult {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
 
     let rig = GatewayTestRig::start().await?;
@@ -294,9 +312,8 @@ async fn pinned_machine_id_blocks_imposter_before_token_send_and_fails_over() ->
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            let mut buf = [0_u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let req_text = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let buf = read_http_head(&mut sock).await.unwrap_or_default();
+            let req_text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
             if req_text.contains("authorization:") {
                 saw_auth_clone.store(true, Ordering::SeqCst);
             }
@@ -351,7 +368,7 @@ async fn pinned_machine_id_blocks_imposter_before_token_send_and_fails_over() ->
 
 #[tokio::test]
 async fn update_identity_profile_rejects_tampered_profile_before_merging_endpoints() -> TestResult {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
 
     // Spin up a rogue HTTP server that returns an unsigned/forged profile claiming an attacker endpoint.
@@ -392,8 +409,7 @@ async fn update_identity_profile_rejects_tampered_profile_before_merging_endpoin
     let rogue_task = tokio::spawn(async move {
         for body in [health_resp, forged_ctrl_resp, valid_identity_resp] {
             if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0_u8; 4096];
-                let _ = sock.read(&mut buf).await;
+                let _ = read_http_head(&mut sock).await;
                 let http_resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-o-machine-id: {expected_mid_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),

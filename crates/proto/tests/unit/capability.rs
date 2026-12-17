@@ -8,13 +8,12 @@ use proto::CapabilityOutput;
 use proto::SourceId;
 use proto::capability::{
     AgentExposure, CapabilityCall, CapabilityEffect, CapabilityGroup, CapabilitySpec,
-    GroupInstructions, InterruptPolicy, KERNEL_BUILTIN_CAPABILITIES, KERNEL_CAPABILITY_READ_BLOB,
-    KERNEL_CAPABILITY_SEND, KERNEL_GROUP_NAME, MAX_RESOURCE_PATTERN_LEN, decode_capability_name,
-    encode_capability_name, format_capability_error, is_valid_capability_name,
-    is_valid_encoded_capability_name, is_valid_group_name, is_valid_resource_pattern,
-    link_capability_template, link_schema_descriptions, resolve_effect_resources,
-    resolve_lock_keys, resource_sets_overlap, resources_overlap, sanitize_group_segment,
-    scope_resource,
+    GroupInstructions, InterruptPolicy, KERNEL_CAPABILITY_READ_BLOB, KERNEL_CAPABILITY_SEND,
+    KERNEL_GROUP_NAME, MAX_RESOURCE_PATTERN_LEN, decode_capability_name, encode_capability_name,
+    format_capability_error, is_valid_capability_name, is_valid_encoded_capability_name,
+    is_valid_group_name, is_valid_resource_pattern, link_capability_template,
+    link_schema_descriptions, resolve_effect_resources, resolve_lock_keys, resource_sets_overlap,
+    resources_overlap, sanitize_group_segment, scope_resource,
 };
 use proto::event::Part;
 use serde_json::json;
@@ -171,8 +170,6 @@ fn group_and_tool_name_encoding_is_bijective_and_provider_safe() {
 #[test]
 fn capability_template_linker_resolves_known_symbols_and_preserves_foreign_templates() -> TestResult
 {
-    assert_eq!(KERNEL_BUILTIN_CAPABILITIES.len(), 9);
-
     let linked = link_capability_template(
         "Group {{group}}: call {{tool:exec}} then {{tool:proc}}, notify via {{builtin:send}}, inspect with {{builtin:read_blob}}, keep {{user.name}} and {{ steps.build.id }} intact.",
         "node_macbook_ws",

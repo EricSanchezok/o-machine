@@ -19,5 +19,6 @@ mod inbox;
 mod lease;
 mod media_prune;
 mod oracle;
+mod skill;
 mod telemetry;
 mod trajectory;

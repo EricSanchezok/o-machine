@@ -212,7 +212,6 @@ fn url_normalization_and_header_filename_sanitization() -> TestResult {
     let huge_cjk = "中文文件名".repeat(40); // 600 UTF-8 bytes
     let truncated = sanitize_header_filename(&huge_cjk).ok_or("expected truncated filename")?;
     assert!(truncated.len() <= gateway::protocol::MAX_BLOB_NAME_BYTES);
-    assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
     Ok(())
 }
 

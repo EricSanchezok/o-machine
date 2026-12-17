@@ -70,13 +70,11 @@ pub struct CommitBatch {
     pub footprint: ForegroundCommitFootprint,
 }
 
-/// Pure in-memory state machine for one isolated Foreground trajectory (`u = (X_u, v_u, δ_u, B_u, r_u)`).
+/// Pure in-memory state machine for one isolated Foreground trajectory (`u = (X_u, v_u, δ_u, B_u)`).
 #[derive(Debug, Clone)]
 pub struct SpeculativeTrajectory {
-    turn_id: u64,
     snapshot: ForegroundHistorySnapshot,
     leased: bool,
-    retry_count: u32,
     entries: Vec<TrajectoryEntry>,
     staged: StagedActionBuffer,
     pruned_call_ids: BTreeSet<String>,
@@ -88,16 +86,13 @@ impl SpeculativeTrajectory {
     /// Creates a new trajectory pinned to `snapshot` and seeded with `initial_envelopes`.
     #[must_use]
     pub fn new(
-        turn_id: u64,
         snapshot: ForegroundHistorySnapshot,
         leased: bool,
         initial_envelopes: Vec<Envelope>,
     ) -> Self {
         let mut traj = Self {
-            turn_id,
             snapshot,
             leased,
-            retry_count: 0,
             entries: Vec::with_capacity(initial_envelopes.len()),
             staged: StagedActionBuffer::default(),
             pruned_call_ids: BTreeSet::new(),
@@ -106,13 +101,6 @@ impl SpeculativeTrajectory {
         };
         traj.push_envelopes(initial_envelopes);
         traj
-    }
-
-    /// Returns this trajectory's stable turn identifier.
-    #[inline]
-    #[must_use]
-    pub const fn turn_id(&self) -> u64 {
-        self.turn_id
     }
 
     /// Borrows the pinned committed history snapshot (`v_u`, `head_event_id`, `Zone 1` summary).
@@ -132,13 +120,6 @@ impl SpeculativeTrajectory {
     /// Promotes this trajectory into leased direct execution mode (`ExecutionMode::Direct`).
     pub fn mark_leased(&mut self) {
         self.leased = true;
-    }
-
-    /// Returns how many times this trajectory has rebased onto a newer snapshot (`r_u`).
-    #[inline]
-    #[must_use]
-    pub const fn retry_count(&self) -> u32 {
-        self.retry_count
     }
 
     /// Updates the snapshot's `Zone 1` compaction state after Stage-1 mid-turn emergency compaction.
@@ -482,24 +463,6 @@ impl SpeculativeTrajectory {
             channel_event_ids,
             footprint,
         }
-    }
-
-    /// Resets this trajectory onto `new_snapshot` for rebase retry (`r_u <- r_u + 1`), discarding
-    /// stale speculative deltas, staged actions, and resource footprints while re-seeding
-    /// `all_envelopes`.
-    pub fn reset_for_rebase(
-        &mut self,
-        new_snapshot: ForegroundHistorySnapshot,
-        all_envelopes: Vec<Envelope>,
-    ) {
-        self.retry_count = self.retry_count.saturating_add(1);
-        self.snapshot = new_snapshot;
-        self.entries.clear();
-        self.staged.clear();
-        self.pruned_call_ids.clear();
-        self.executed_reads.clear();
-        self.executed_writes.clear();
-        self.push_envelopes(all_envelopes);
     }
 
     fn push_envelopes(&mut self, envelopes: Vec<Envelope>) {

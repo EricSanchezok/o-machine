@@ -234,6 +234,53 @@ impl ConcurrentHarness {
         }
         Ok(())
     }
+
+    async fn wait_for_inbox_empty_and_settle(&self) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !self.kernel.foreground_inbox().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+}
+
+async fn wait_for_count(counter: &AtomicUsize, notify: &Notify, target: usize) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while counter.load(Ordering::Acquire) < target {
+            notify.notified().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+async fn wait_for_capability_call(
+    rx: &mut mpsc::Receiver<DataServerFrame>,
+    target_call_id: &str,
+    frames: &mut Vec<DataServerFrame>,
+) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = rx.recv().await {
+            let matched = matches!(
+                &frame,
+                DataServerFrame::Stream {
+                    frame: StreamFrame::CapabilityCall { call_id, .. },
+                    ..
+                } if call_id == target_call_id
+            );
+            frames.push(frame);
+            if matched {
+                return Ok::<(), Box<dyn std::error::Error>>(());
+            }
+        }
+        Err("channel closed before CapabilityCall".into())
+    })
+    .await?
 }
 
 fn latest_user_contains(ctx: &Context, needle: &str) -> bool {
@@ -778,7 +825,7 @@ fn build_rebase_oracle(gates: Arc<RebaseTestGates>) -> Arc<dyn Oracle> {
     }))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn validation_conflict_rebases_and_escalates_to_exclusive_lease_at_max_retries() -> TestResult
 {
     let gates = Arc::new(RebaseTestGates::new());
@@ -808,7 +855,7 @@ async fn validation_conflict_rebases_and_escalates_to_exclusive_lease_at_max_ret
     gates.paused[2].notified().await;
     h.send(&session, "b4", "bystander-4", Priority::High)
         .await?;
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    h.wait_for_inbox_empty_and_settle().await?;
     assert_eq!(gates.bystander_started.load(Ordering::Acquire), 0);
     gates.release[2].notify_one();
 
@@ -1184,48 +1231,69 @@ async fn targeted_cancel_isolates_source_and_turn_id() -> TestResult {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrency_cap_admits_high_priority_ahead_of_low() -> TestResult {
-    let first_slot_started = Arc::new(Notify::new());
-    let second_slot_started = Arc::new(Notify::new());
-    let first_slot_release = Arc::new(Notify::new());
-    let second_slot_release = Arc::new(Notify::new());
-    let admitted_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+struct CapPriorityGates {
+    slot_started: [Notify; 2],
+    slot_release: [Notify; 2],
+    low_checks: AtomicUsize,
+    low_seen: Notify,
+    high_checks: AtomicUsize,
+    high_seen: Notify,
+    admitted_order: Mutex<Vec<String>>,
+}
 
-    let first_st = Arc::clone(&first_slot_started);
-    let second_st = Arc::clone(&second_slot_started);
-    let first_rel = Arc::clone(&first_slot_release);
-    let second_rel = Arc::clone(&second_slot_release);
-    let adm = Arc::clone(&admitted_order);
+impl CapPriorityGates {
+    fn new() -> Self {
+        Self {
+            slot_started: [Notify::new(), Notify::new()],
+            slot_release: [Notify::new(), Notify::new()],
+            low_checks: AtomicUsize::new(0),
+            low_seen: Notify::new(),
+            high_checks: AtomicUsize::new(0),
+            high_seen: Notify::new(),
+            admitted_order: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrency_cap_admits_high_priority_ahead_of_low() -> TestResult {
+    let gates = Arc::new(CapPriorityGates::new());
+    let g_oracle = Arc::clone(&gates);
 
     let oracle = Arc::new(CallbackOracle::new(move |model, is_gen, ctx, _cancel| {
-        let first_st = Arc::clone(&first_st);
-        let second_st = Arc::clone(&second_st);
-        let first_rel = Arc::clone(&first_rel);
-        let second_rel = Arc::clone(&second_rel);
-        let adm = Arc::clone(&adm);
+        let g = Arc::clone(&g_oracle);
         async move {
             if is_gen {
+                let prompt = join_user_items(&ctx);
+                if prompt.contains("low-cron") {
+                    g.low_checks.fetch_add(1, Ordering::AcqRel);
+                    g.low_seen.notify_one();
+                } else if prompt.contains("high-human") {
+                    g.high_checks.fetch_add(1, Ordering::AcqRel);
+                    g.high_seen.notify_one();
+                }
                 return Ok(arbiter_commute(&model));
             }
             if latest_user_contains(&ctx, "slot-1") {
-                first_st.notify_one();
-                first_rel.notified().await;
+                g.slot_started[0].notify_one();
+                g.slot_release[0].notified().await;
                 return Ok(outcome_text(&model, "slot-1 done"));
             }
             if latest_user_contains(&ctx, "slot-2") {
-                second_st.notify_one();
-                second_rel.notified().await;
+                g.slot_started[1].notify_one();
+                g.slot_release[1].notified().await;
                 return Ok(outcome_text(&model, "slot-2 done"));
             }
             if latest_user_contains(&ctx, "high-human") {
-                adm.lock()
+                g.admitted_order
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push("high".to_owned());
                 return Ok(outcome_text(&model, "high-human done"));
             }
             if latest_user_contains(&ctx, "low-cron") {
-                adm.lock()
+                g.admitted_order
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push("low".to_owned());
                 return Ok(outcome_text(&model, "low-cron done"));
@@ -1242,29 +1310,33 @@ async fn concurrency_cap_admits_high_priority_ahead_of_low() -> TestResult {
     let run_task = tokio::spawn(async move { runner.run().await });
 
     h.send(&session, "p1", "slot-1", Priority::Normal).await?;
-    first_slot_started.notified().await;
+    gates.slot_started[0].notified().await;
     h.send(&session, "p2", "slot-2", Priority::Normal).await?;
-    second_slot_started.notified().await;
+    gates.slot_started[1].notified().await;
 
     h.send(&session, "p3", "low-cron", Priority::Low).await?;
+    wait_for_count(&gates.low_checks, &gates.low_seen, 2).await?;
     h.send(&session, "p4", "high-human", Priority::High).await?;
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_for_count(&gates.high_checks, &gates.high_seen, 2).await?;
+    h.wait_for_inbox_empty_and_settle().await?;
     assert!(
-        admitted_order
+        gates
+            .admitted_order
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty()
     );
 
-    first_slot_release.notify_one();
+    gates.slot_release[0].notify_one();
     h.wait_for_version(2).await?;
-    second_slot_release.notify_one();
+    gates.slot_release[1].notify_one();
     h.wait_for_version(4).await?;
 
     h.kernel.shutdown();
     run_task.await??;
 
-    let order = admitted_order
+    let order = gates
+        .admitted_order
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
@@ -1383,7 +1455,7 @@ fn build_rebase_coalesce_oracle(gates: Arc<RebaseCoalesceGates>) -> Arc<dyn Orac
     }))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn rebase_window_coalesced_arrival_emits_trajectory_bound_alongside_rebased() -> TestResult {
     let gates = Arc::new(RebaseCoalesceGates::new());
     let hold_entered = Arc::new(Notify::new());
@@ -1429,7 +1501,11 @@ async fn rebase_window_coalesced_arrival_emits_trajectory_bound_alongside_rebase
     gates.reader_release.notify_one();
     gates.val_paused.notified().await;
     gates.holder_infer_release.notify_one();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut frames = Vec::new();
+    wait_for_capability_call(&mut rx, "h1", &mut frames).await?;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
 
     // Fail `reader` validation -> `reader` drops lease `L` and blocks for retry 1 while `holder` takes `L`.
     gates.val_release.notify_one();
@@ -1439,7 +1515,7 @@ async fn rebase_window_coalesced_arrival_emits_trajectory_bound_alongside_rebase
     h.send(&session, "f2", "rebase-followup", Priority::High)
         .await?;
     gates.coalesced_checked.notified().await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    h.wait_for_inbox_empty_and_settle().await?;
 
     // Release `holder` -> commits v=2 -> `reader` rebases onto v=2 and commits v=3 with `followup`.
     hold_release.notify_one();
@@ -1448,7 +1524,11 @@ async fn rebase_window_coalesced_arrival_emits_trajectory_bound_alongside_rebase
     h.kernel.shutdown();
     run_task.await??;
 
-    let frames = drain_channel(&mut rx);
+    frames.extend(drain_channel(&mut rx));
+    assert_rebased_with_bound_followup(frames)
+}
+
+fn assert_rebased_with_bound_followup(frames: Vec<DataServerFrame>) -> TestResult {
     let ack_for = |key: &str| {
         frames.iter().find_map(|f| match f {
             DataServerFrame::Ack {

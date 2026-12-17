@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use proto::event::Part;
 use proto::hook::{
@@ -17,6 +17,7 @@ use proto::hook::{
 };
 use proto::{Actor, Value};
 use serde_json::json;
+use tokio::time::Instant;
 
 use crate::cancel::{CancelToken, Heartbeat, run_with_idle_timeout};
 use crate::clock::Clock;
