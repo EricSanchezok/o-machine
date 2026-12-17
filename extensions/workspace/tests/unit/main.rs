@@ -26,12 +26,13 @@ use om_ext_workspace::platform::{
 };
 use om_ext_workspace::{
     CrFolder, DEFAULT_WORKSPACE_CONTROL_NAMESPACE, DEFAULT_WORKSPACE_GROUP, DEFAULT_WORKSPACE_ID,
-    LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, MAX_BEFORE_INFER_FG_BYTES, MirrorProfile,
-    OutputSpool, PersistedWorkspacesState, SandboxMode, SpoolConfig, TOOL_DELETE_SKILL, TOOL_EXEC,
-    TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WORKSPACES_STATE_SCHEMA_VERSION,
-    WorkspaceConfig, WorkspaceDir, WorkspaceDirs, WorkspaceError, WorkspaceLimits,
-    WorkspaceManager, WorkspaceRecord, WorkspaceUpsertRequest, apply_mirror_defaults, detect_mime,
-    is_valid_workspace_id, probe_workspace, select_mirror_profile,
+    LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, MAX_BEFORE_INFER_FG_BYTES, MAX_WAIT_MS, MAX_YIELD_MS,
+    MirrorProfile, OutputSpool, PersistedWorkspacesState, SandboxMode, SpoolConfig,
+    TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
+    WORKSPACES_STATE_SCHEMA_VERSION, WorkspaceConfig, WorkspaceDir, WorkspaceDirs, WorkspaceError,
+    WorkspaceLimits, WorkspaceManager, WorkspaceRecord, WorkspaceUpsertRequest,
+    apply_mirror_defaults, detect_mime, is_valid_workspace_id, probe_workspace,
+    select_mirror_profile,
 };
 use proto::capability::AgentExposure;
 use proto::hook::HookPoint;
@@ -2324,5 +2325,69 @@ fn workspace_cli_auto_resolves_injected_extension_id_namespace() -> TestResult {
         ),
         "workspace-lab"
     );
+    Ok(())
+}
+
+#[test]
+fn yield_ms_and_wait_ms_are_bounded_in_runtime_and_schema_and_fallback_config_validated()
+-> TestResult {
+    let limits = WorkspaceLimits::default();
+    assert_eq!(
+        limits.resolve_yield_duration(Some(u64::MAX)),
+        Duration::from_millis(MAX_YIELD_MS)
+    );
+    assert_eq!(
+        limits.resolve_wait_duration(Some(u64::MAX)),
+        Duration::from_millis(MAX_WAIT_MS)
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws)?;
+    let manager = WorkspaceManager::new(make_unit_config(
+        ws.clone(),
+        tmp.path().join("spools"),
+        BTreeMap::new(),
+    )?)?;
+    let groups = manager.capability_groups();
+    let exec_entry = groups[0]
+        .entries
+        .iter()
+        .find(|e| e.name == TOOL_EXEC)
+        .ok_or("missing exec entry")?;
+    assert_eq!(
+        exec_entry.params_schema["properties"]["yield_ms"]["maximum"].as_u64(),
+        Some(MAX_YIELD_MS)
+    );
+    assert!(
+        exec_entry.params_schema["properties"]["yield_ms"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("yield_ms"))
+    );
+    let proc_entry = groups[0]
+        .entries
+        .iter()
+        .find(|e| e.name == TOOL_PROC)
+        .ok_or("missing proc entry")?;
+    assert_eq!(
+        proc_entry.params_schema["properties"]["wait_ms"]["maximum"].as_u64(),
+        Some(MAX_WAIT_MS)
+    );
+
+    // Invalid startup fallback limits must be rejected eagerly by WorkspaceManager::new.
+    let mut bad_yield_cfg =
+        make_unit_config(ws.clone(), tmp.path().join("spools_bad1"), BTreeMap::new())?;
+    bad_yield_cfg.limits.default_yield_ms = 5;
+    assert!(matches!(
+        WorkspaceManager::new(bad_yield_cfg),
+        Err(WorkspaceError::InvalidArgument(_))
+    ));
+
+    let mut bad_conc_cfg = make_unit_config(ws, tmp.path().join("spools_bad2"), BTreeMap::new())?;
+    bad_conc_cfg.limits.max_concurrent_procs = 99_999;
+    assert!(matches!(
+        WorkspaceManager::new(bad_conc_cfg),
+        Err(WorkspaceError::InvalidArgument(_))
+    ));
     Ok(())
 }

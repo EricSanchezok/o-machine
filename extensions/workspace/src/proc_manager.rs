@@ -35,7 +35,7 @@ use tracing::{debug, info, warn};
 use crate::call_bridge::{CallBridge, CallSessionLease, MaterializedCallBin, ensure_private_dir};
 use crate::contract::{
     DEFAULT_CLIENT_READ_MAX_BYTES, DEFAULT_PROC_LOGS_TAIL_BYTES, MAX_CLIENT_READ_BYTES,
-    MAX_PROC_LOGS_WAIT_MS, ProcessCounts, ProcessState, ProcessSummary, Result,
+    MAX_PROC_LOGS_WAIT_MS, MAX_YIELD_MS, ProcessCounts, ProcessState, ProcessSummary, Result,
     SIGNAL_SUFFIX_PROC_EXITED, SIGNAL_SUFFIX_PROC_STARTED, SandboxMode, WorkspaceError,
     WorkspaceLimits, WorkspaceProcDetail, WorkspaceProcInputResponse, WorkspaceProcLogsRequest,
     WorkspaceProcLogsResponse,
@@ -225,7 +225,6 @@ struct ProcessEntry {
     spool: Arc<OutputSpool>,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     stdin_open: Arc<AtomicBool>,
-    detached_background: Arc<AtomicBool>,
     notify_on_exit: bool,
     killed_by_caller: AtomicBool,
     state: Arc<Mutex<ProcessSnapshot>>,
@@ -362,9 +361,11 @@ impl std::fmt::Debug for ProcessManager {
 }
 
 impl ProcessManager {
-    /// Creates a node-wide [`ProcessManager`].
+    /// Creates a node-wide [`ProcessManager`], sweeping any stale per-process `tmp/`/`logs/`
+    /// directories and dead owned `/tmp/omc-*` fallback socket directories left by prior runs.
     #[must_use]
     pub fn new(config: ProcessManagerConfig) -> Self {
+        sweep_stale_runtime_dirs(&config.spool_dir);
         let mut nonce_bytes = [0_u8; 8];
         rand::rng().fill_bytes(&mut nonce_bytes);
         Self {
@@ -729,7 +730,6 @@ impl ProcessManager {
                         &policy.limits,
                     ));
                 }
-                entry.detached_background.store(true, Ordering::Release);
                 Ok(build_running_exec_response(
                     &entry,
                     &spool_path,
@@ -1082,7 +1082,7 @@ impl ProcessManager {
         progress_ctx: Option<&ExtensionCallContext>,
         limits: &WorkspaceLimits,
     ) -> Result<SyncWaitOutcome> {
-        let deadline = tokio::time::Instant::now() + yield_dur;
+        let deadline = bounded_deadline(yield_dur);
         let hb_ms = limits.progress_heartbeat_ms;
         let mut hb_interval = (hb_ms > 0).then(|| {
             let mut iv = tokio::time::interval(Duration::from_millis(hb_ms));
@@ -1365,7 +1365,7 @@ async fn run_child_supervisor(
     boot_nonce: u64,
     cfg: SupervisorConfig,
 ) {
-    let lifetime_deadline = cfg.max_lifetime.map(|d| tokio::time::Instant::now() + d);
+    let lifetime_deadline = cfg.max_lifetime.map(bounded_deadline);
 
     let (wait_res, was_killed) = tokio::select! {
         biased;
@@ -1395,10 +1395,9 @@ async fn run_child_supervisor(
     call_session.take();
     close_entry_stdin(&entry).await;
 
-    let pipes_finished = drain_pipe_tasks(stdout_task, stderr_task, cfg.pipe_drain_grace).await;
-    if !pipes_finished || was_killed || !entry.detached_background.load(Ordering::Acquire) {
-        cleanup_residual_tree(&mut child).await;
-    }
+    drain_pipe_tasks(stdout_task, stderr_task, cfg.pipe_drain_grace).await;
+    // Always reap any residual descendants in the process group / JobObject once the leader exits.
+    cleanup_residual_tree(&mut child).await;
 
     let diag = match wait_res {
         Ok(status) => diagnose_exit(status, pre_oom_kill_count, was_killed),
@@ -1465,18 +1464,15 @@ async fn drain_pipe_tasks(
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
     grace: Duration,
-) -> bool {
-    let mut all_clean = true;
+) {
     for maybe_task in [stdout_task, stderr_task] {
         let Some(mut handle) = maybe_task else {
             continue;
         };
         if tokio::time::timeout(grace, &mut handle).await.is_err() {
             handle.abort();
-            all_clean = false;
         }
     }
-    all_clean
 }
 
 async fn write_entry_stdin(entry: &Arc<ProcessEntry>, bytes: &[u8]) -> Result<()> {
@@ -1517,7 +1513,7 @@ async fn wait_for_output_or_exit(
     cancel: &CancelToken,
 ) -> Result<()> {
     let output_notify = entry.spool.notifier();
-    let deadline = tokio::time::Instant::now() + wait_dur;
+    let deadline = bounded_deadline(wait_dur);
 
     // Register waiters BEFORE checking state/unread buffers so no `notify_waiters()` can be missed.
     let mut out_fut = std::pin::pin!(output_notify.notified());
@@ -1552,7 +1548,7 @@ async fn wait_for_offset_or_exit(
     cancel: &CancelToken,
 ) -> Result<()> {
     let output_notify = entry.spool.notifier();
-    let deadline = tokio::time::Instant::now() + wait_dur;
+    let deadline = bounded_deadline(wait_dur);
 
     let mut out_fut = std::pin::pin!(output_notify.notified());
     out_fut.as_mut().enable();
@@ -1635,7 +1631,6 @@ fn build_process_entry(init: ProcessEntryInit<'_>) -> Arc<ProcessEntry> {
         spool: init.spool,
         stdin: Arc::new(tokio::sync::Mutex::new(init.stdin)),
         stdin_open: Arc::new(AtomicBool::new(init.pipe_stdin)),
-        detached_background: Arc::new(AtomicBool::new(init.background)),
         notify_on_exit: init.notify_on_exit,
         killed_by_caller: AtomicBool::new(false),
         state: Arc::new(Mutex::new(ProcessSnapshot {
@@ -1781,6 +1776,107 @@ async fn notify_bot_of_proc_exit(
             error = %err,
             "background process exit wakeup skipped"
         );
+    }
+}
+
+fn bounded_deadline(dur: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(dur).unwrap_or_else(|| {
+        now.checked_add(Duration::from_millis(MAX_YIELD_MS))
+            .unwrap_or(now)
+    })
+}
+
+fn sweep_stale_runtime_dirs(spool_dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(spool_dir) {
+        for entry in entries.flatten() {
+            let ws_dir = entry.path();
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| s.starts_with('.'))
+            {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&ws_dir) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            for sub in ["tmp", "logs"] {
+                let target = ws_dir.join(sub);
+                if let Ok(sub_meta) = std::fs::symlink_metadata(&target)
+                    && sub_meta.is_dir()
+                    && !sub_meta.file_type().is_symlink()
+                {
+                    let _ = std::fs::remove_dir_all(&target);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(uid) = current_process_uid(spool_dir) {
+        sweep_stale_omc_dirs_in(Path::new("/tmp"), uid);
+    }
+}
+
+#[cfg(unix)]
+fn current_process_uid(spool_dir: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        return Some(meta.uid());
+    }
+    if let Ok(meta) = std::fs::metadata(spool_dir) {
+        return Some(meta.uid());
+    }
+    if std::fs::create_dir_all(spool_dir).is_ok()
+        && let Ok(meta) = std::fs::metadata(spool_dir)
+    {
+        return Some(meta.uid());
+    }
+    None
+}
+
+#[cfg(unix)]
+fn sweep_stale_omc_dirs_in(base_dir: &Path, expected_uid: u32) {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::net::UnixStream;
+
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(hex) = name_str.strip_prefix("omc-") else {
+            continue;
+        };
+        if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let dir_path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&dir_path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != expected_uid {
+            continue;
+        }
+        let sock_path = dir_path.join("s");
+        if std::fs::symlink_metadata(&sock_path).is_ok() {
+            match UnixStream::connect(&sock_path) {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) => {}
+                Ok(_) | Err(_) => continue,
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }
 

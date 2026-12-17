@@ -44,9 +44,13 @@ impl BodyRegistry {
     pub(super) async fn refresh_body_skills(
         &self,
         body_id: &str,
+        connection_id: u64,
         handshake: &BodyHandshake,
     ) -> bool {
         if handshake.skills.is_empty() {
+            if !self.is_enabled(body_id) || !self.is_current_connection(body_id, connection_id) {
+                return false;
+            }
             return self.cached_skills.lock().await.remove(body_id).is_some();
         }
         let mut uploaded = Vec::with_capacity(handshake.skills.len());
@@ -101,6 +105,9 @@ impl BodyRegistry {
             });
         }
         let mut cache = self.cached_skills.lock().await;
+        if !self.is_enabled(body_id) || !self.is_current_connection(body_id, connection_id) {
+            return false;
+        }
         let changed = cache
             .get(body_id)
             .is_none_or(|prev| prev.skills != uploaded);

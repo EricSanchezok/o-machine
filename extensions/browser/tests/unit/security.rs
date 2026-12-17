@@ -188,3 +188,28 @@ fn extension_manifest_declares_valid_minimal_permissions() -> TestResult {
     assert!(perms.allows_syscall(proto::SyscallScope::Storage));
     Ok(())
 }
+
+#[test]
+fn internal_host_rule_parses_loopback_host_port_and_ipv6_brackets() -> TestResult {
+    use om_ext_browser::security::InternalHostRule;
+
+    let lh = InternalHostRule::parse("localhost:3000")?;
+    assert_eq!(lh.host, "localhost");
+    assert_eq!(lh.port_range, Some((3000, 3000)));
+    assert!(lh.matches("localhost", 3000));
+    assert!(!lh.matches("localhost", 3001));
+
+    let v4 = InternalHostRule::parse("127.0.0.1:8080")?;
+    assert_eq!(v4.host, "127.0.0.1");
+    assert_eq!(v4.port_range, Some((8080, 8080)));
+
+    let v6 = InternalHostRule::parse("[::1]:3000")?;
+    assert_eq!(v6.host, "::1");
+    assert_eq!(v6.port_range, Some((3000, 3000)));
+    assert!(v6.matches("::1", 3000));
+
+    let ranged = InternalHostRule::parse("10.0.0.5:8000-8080")?;
+    assert_eq!(ranged.host, "10.0.0.5");
+    assert_eq!(ranged.port_range, Some((8000, 8080)));
+    Ok(())
+}

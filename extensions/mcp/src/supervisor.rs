@@ -27,6 +27,7 @@ use rmcp::transport::auth::AuthClient;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
+use sdk::CancelToken;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::process::Command;
@@ -143,13 +144,22 @@ impl MountedGroupRegistry {
         let _ = host.sync_capability_groups(Vec::new()).await;
     }
 
-    pub(crate) fn all_capability_groups(&self) -> Vec<CapabilityGroup> {
+    fn all_capability_groups(&self) -> Vec<CapabilityGroup> {
         self.groups
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .map(|m| m.group.clone())
             .collect()
+    }
+
+    pub(crate) async fn resync_all(&self, host: &GatewayMcpHostPort) -> Result<()> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let groups = self.all_capability_groups();
+        if groups.is_empty() {
+            return Ok(());
+        }
+        host.sync_capability_groups(groups).await
     }
 
     pub(crate) fn lookup_tool(&self, group: &str, name: &str) -> Option<Arc<McpToolRuntime>> {
@@ -229,12 +239,21 @@ impl MountedSkillRegistry {
         let _ = host.sync_skills(Vec::new()).await;
     }
 
-    pub(crate) fn all_skills(&self) -> Vec<RemoteSkillSpec> {
+    fn all_skills(&self) -> Vec<RemoteSkillSpec> {
         let map = self
             .by_server
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         merge_server_skills(&map)
+    }
+
+    pub(crate) async fn resync_all(&self, host: &GatewayMcpHostPort) -> Result<()> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let skills = self.all_skills();
+        if skills.is_empty() {
+            return Ok(());
+        }
+        host.sync_skills(skills).await
     }
 }
 
@@ -399,7 +418,7 @@ pub(crate) enum SupervisorCommand {
     },
     SetEnabled {
         enabled: bool,
-        ack: oneshot::Sender<McpServerSummary>,
+        ack: oneshot::Sender<Result<McpServerSummary>>,
     },
     Reconnect {
         ack: oneshot::Sender<McpServerSummary>,
@@ -422,6 +441,7 @@ pub(crate) struct ServerHandle {
     pub(crate) snapshot: Arc<RwLock<ServerSnapshot>>,
     pub(crate) cmd_tx: mpsc::UnboundedSender<SupervisorCommand>,
     pub(crate) invalid_grant_tx: mpsc::UnboundedSender<String>,
+    pub(crate) shutdown: CancelToken,
     pub(crate) task: JoinHandle<()>,
 }
 
@@ -453,6 +473,7 @@ pub(crate) fn spawn_server_supervisor(
     )));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (invalid_grant_tx, invalid_grant_rx) = mpsc::unbounded_channel();
+    let shutdown = CancelToken::new();
 
     let actor = ServerActor {
         name: record.spec.name.clone(),
@@ -463,6 +484,7 @@ pub(crate) fn spawn_server_supervisor(
         live_slot: Arc::new(McpLiveSlot::new()),
         progress: Arc::new(ProgressHeartbeats::new()),
         invalid_grant_tx: invalid_grant_tx.clone(),
+        shutdown: shutdown.clone(),
         last_group_hash: None,
         last_skills_hash: None,
         verified_skill_blobs: VerifiedSkillBlobCache::default(),
@@ -477,6 +499,7 @@ pub(crate) fn spawn_server_supervisor(
         snapshot,
         cmd_tx,
         invalid_grant_tx,
+        shutdown,
         task,
     }
 }
@@ -497,6 +520,7 @@ struct ServerActor {
     live_slot: Arc<McpLiveSlot>,
     progress: Arc<ProgressHeartbeats>,
     invalid_grant_tx: mpsc::UnboundedSender<String>,
+    shutdown: CancelToken,
     last_group_hash: Option<String>,
     last_skills_hash: Option<String>,
     verified_skill_blobs: VerifiedSkillBlobCache,
@@ -526,7 +550,7 @@ impl ServerActor {
 
         let mut debounce_deadline: Option<Instant> = None;
 
-        loop {
+        while !self.shutdown.is_cancelled() {
             let sleep_target = earliest_deadline(retry_at, debounce_deadline);
             let timer = async move {
                 match sleep_target {
@@ -539,6 +563,10 @@ impl ServerActor {
             let has_active = self.active.is_some();
             tokio::select! {
                 biased;
+
+                () = self.shutdown.cancelled() => {
+                    break;
+                }
 
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
@@ -640,15 +668,20 @@ impl ServerActor {
                 false
             }
             SupervisorCommand::SetEnabled { enabled, ack } => {
-                self.spec.enabled = enabled;
+                let mut next_spec = self.spec.clone();
+                next_spec.enabled = enabled;
+                if let Err(err) = self.persist_spec(&next_spec).await {
+                    let _ = ack.send(Err(err));
+                    return false;
+                }
+                self.spec = next_spec;
                 self.snapshot
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .spec
                     .enabled = enabled;
-                let _ = self.persist_record().await;
                 self.reset_and_reconnect(retry_at, debounce_deadline).await;
-                let _ = ack.send(self.current_summary().await);
+                let _ = ack.send(Ok(self.current_summary().await));
                 false
             }
             SupervisorCommand::Reconnect { ack } => {
@@ -806,6 +839,7 @@ impl ServerActor {
         None
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn connect_stdio(
         &mut self,
         handler: McpClientHandler,
@@ -895,17 +929,32 @@ impl ServerActor {
             ));
         }
 
-        let running = tokio::time::timeout(handshake_timeout, serve_client(handler, transport))
+        let running = match self
+            .shutdown
+            .run_until_cancelled(tokio::time::timeout(
+                handshake_timeout,
+                serve_client(handler, transport),
+            ))
             .await
-            .map_err(|_| {
-                ConnectOutcome::Transient(format!(
+        {
+            Some(Ok(Ok(running))) => running,
+            Some(Ok(Err(err))) => {
+                return Err(ConnectOutcome::Transient(format!(
+                    "MCP stdio initialize failed: {err}"
+                )));
+            }
+            Some(Err(_)) => {
+                return Err(ConnectOutcome::Transient(format!(
                     "MCP stdio handshake timed out after {}s",
                     handshake_timeout.as_secs()
-                ))
-            })?
-            .map_err(|err| {
-                ConnectOutcome::Transient(format!("MCP stdio initialize failed: {err}"))
-            })?;
+                )));
+            }
+            None => {
+                return Err(ConnectOutcome::Transient(
+                    "MCP stdio handshake cancelled by shutdown".to_owned(),
+                ));
+            }
+        };
 
         let peer = running.peer().clone();
         let cancel_token = running.cancellation_token();
@@ -913,6 +962,7 @@ impl ServerActor {
         Ok((peer, cancel_token, exit_task))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn connect_http(
         &mut self,
         handler: McpClientHandler,
@@ -966,7 +1016,12 @@ impl ServerActor {
 
         let init_res = if has_static_auth {
             let transport = StreamableHttpClientTransport::with_client(reqwest_client, config);
-            tokio::time::timeout(handshake_timeout, serve_client(handler, transport)).await
+            self.shutdown
+                .run_until_cancelled(tokio::time::timeout(
+                    handshake_timeout,
+                    serve_client(handler, transport),
+                ))
+                .await
         } else {
             let cred_store = self
                 .deps
@@ -989,12 +1044,17 @@ impl ServerActor {
             .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
             let auth_client = AuthClient::new(reqwest_client, auth_manager);
             let transport = StreamableHttpClientTransport::with_client(auth_client, config);
-            tokio::time::timeout(handshake_timeout, serve_client(handler, transport)).await
+            self.shutdown
+                .run_until_cancelled(tokio::time::timeout(
+                    handshake_timeout,
+                    serve_client(handler, transport),
+                ))
+                .await
         };
 
         let running = match init_res {
-            Ok(Ok(running)) => running,
-            Ok(Err(err)) if err.is_authorization_required() => {
+            Some(Ok(Ok(running))) => running,
+            Some(Ok(Err(err))) if err.is_authorization_required() => {
                 let challenge = err.auth_challenge().map(str::to_owned);
                 return Err(ConnectOutcome::NeedsAuth {
                     challenge,
@@ -1004,16 +1064,21 @@ impl ServerActor {
                     ),
                 });
             }
-            Ok(Err(err)) => {
+            Some(Ok(Err(err))) => {
                 return Err(ConnectOutcome::Transient(format!(
                     "MCP HTTP initialize failed: {err}"
                 )));
             }
-            Err(_) => {
+            Some(Err(_)) => {
                 return Err(ConnectOutcome::Transient(format!(
                     "MCP HTTP handshake timed out after {}s",
                     handshake_timeout.as_secs()
                 )));
+            }
+            None => {
+                return Err(ConnectOutcome::Transient(
+                    "MCP HTTP handshake cancelled by shutdown".to_owned(),
+                ));
             }
         };
 
@@ -1029,6 +1094,27 @@ impl ServerActor {
         }
     }
 
+    async fn await_discovery_rpc<T, E: std::fmt::Display>(
+        &self,
+        op: &str,
+        timeout: Duration,
+        fut: impl std::future::Future<Output = std::result::Result<T, E>>,
+    ) -> Result<T> {
+        match self
+            .shutdown
+            .run_until_cancelled(tokio::time::timeout(timeout, fut))
+            .await
+        {
+            Some(Ok(Ok(val))) => Ok(val),
+            Some(Ok(Err(err))) => Err(McpError::Transport(format!("{op} failed: {err}"))),
+            Some(Err(_)) => Err(McpError::Transport(format!(
+                "{op} timed out after {}s",
+                timeout.as_secs()
+            ))),
+            None => Err(McpError::Transport(format!("{op} cancelled by shutdown"))),
+        }
+    }
+
     async fn sync_catalog_from_active(&mut self) -> Result<()> {
         let Some(active) = self.active.as_ref() else {
             return Ok(());
@@ -1041,17 +1127,16 @@ impl ServerActor {
             .peer_info()
             .is_none_or(|info| info.capabilities.tools.is_some() || !supports_skills);
 
+        let handshake_timeout = self.runtime_config().handshake_timeout();
         let raw_tools = if supports_tools {
-            peer.list_all_tools()
-                .await
-                .map_err(|err| McpError::Transport(format!("tools/list failed: {err}")))?
+            self.await_discovery_rpc("tools/list", handshake_timeout, peer.list_all_tools())
+                .await?
         } else {
             Vec::new()
         };
         let raw_skills = if self.spec.mount_skills && supports_skills {
-            peer.list_all_skills()
-                .await
-                .map_err(|err| McpError::Transport(format!("skills/list failed: {err}")))?
+            self.await_discovery_rpc("skills/list", handshake_timeout, peer.list_all_skills())
+                .await?
         } else {
             Vec::new()
         };
@@ -1080,7 +1165,9 @@ impl ServerActor {
                     &manifest_sha,
                 )
                 .await?;
-                let updated_skills = self.mount_planned_skills(&peer, planned_skills).await?;
+                let updated_skills = self
+                    .mount_planned_skills(&peer, planned_skills, handshake_timeout)
+                    .await?;
                 (McpServerState::Ready, status, warn_msg, updated_skills)
             }
             PinEvaluation::Block(msg) => {
@@ -1250,6 +1337,7 @@ impl ServerActor {
         &mut self,
         peer: &Peer<RoleClient>,
         planned_skills: crate::skills::PlannedSkillBundle,
+        read_timeout: Duration,
     ) -> Result<Option<Vec<McpSkillSummary>>> {
         let skills_hash = compute_skills_snapshot_sha256(&planned_skills.manifest_entries);
         if self.last_skills_hash.as_deref() == Some(skills_hash.as_str()) {
@@ -1268,8 +1356,15 @@ impl ServerActor {
                 &self.deps.host,
                 &planned_skills,
                 &mut self.verified_skill_blobs,
+                read_timeout,
+                &self.shutdown,
             )
             .await;
+            if self.shutdown.is_cancelled() {
+                return Err(McpError::Transport(
+                    "skill materialization cancelled by shutdown".to_owned(),
+                ));
+            }
             let mounted_count = materialized.specs.len();
             self.deps
                 .mounted_skills
@@ -1360,8 +1455,12 @@ impl ServerActor {
     }
 
     async fn persist_record(&self) -> Result<()> {
+        self.persist_spec(&self.spec).await
+    }
+
+    async fn persist_spec(&self, spec: &McpServerSpec) -> Result<()> {
         let record = StoredServerRecord {
-            spec: self.spec.clone(),
+            spec: spec.clone(),
             pinned_manifest_sha256: self.pinned_manifest_sha256.clone(),
         };
         let encoded = serde_json::to_value(&record)
@@ -1421,9 +1520,15 @@ impl ServerActor {
     async fn disconnect_active(&mut self, unregister: bool) {
         self.live_slot.set(None);
         self.catalog_changed_rx = None;
-        if let Some(active) = self.active.take() {
+        if let Some(mut active) = self.active.take() {
             active.cancel_token.cancel();
-            let _ = tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, active.exit_task).await;
+            if tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, &mut active.exit_task)
+                .await
+                .is_err()
+            {
+                active.exit_task.abort();
+                let _ = active.exit_task.await;
+            }
         }
         if let Some(handle) = self.pending_stderr_task.take() {
             handle.abort();

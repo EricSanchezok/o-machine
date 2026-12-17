@@ -195,10 +195,9 @@ impl McpManager {
                 .servers
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(name, handle);
+                .insert(name.clone(), handle);
             if let Some(old) = prev {
-                let _ = old.cmd_tx.send(SupervisorCommand::Shutdown);
-                let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, old.task).await;
+                stop_supervisor(&name, old).await;
             }
             recovered += 1;
         }
@@ -217,9 +216,8 @@ impl McpManager {
             std::mem::take(&mut *map).into_iter().collect()
         };
 
-        for (_, handle) in handles {
-            let _ = handle.cmd_tx.send(SupervisorCommand::Shutdown);
-            let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, handle.task).await;
+        for (name, handle) in handles {
+            stop_supervisor(&name, handle).await;
         }
         self.mounted.clear_all(self.host.as_ref()).await;
         self.mounted_skills.clear_all(self.host.as_ref()).await;
@@ -551,8 +549,7 @@ impl McpManager {
             .remove(name);
         let had_live = handle.is_some();
         if let Some(handle) = handle {
-            let _ = handle.cmd_tx.send(SupervisorCommand::Shutdown);
-            let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, handle.task).await;
+            stop_supervisor(name, handle).await;
         }
         let _ = self.mounted.remove(name, self.host.as_ref()).await;
         let _ = self.mounted_skills.remove(name, self.host.as_ref()).await;
@@ -580,7 +577,12 @@ impl McpManager {
             enabled,
             ack: ack_tx,
         });
-        let summary = self.await_summary_ack(name, ack_rx).await?;
+        let summary = tokio::time::timeout(COMMAND_ACK_TIMEOUT, ack_rx)
+            .await
+            .map_err(|_| {
+                McpError::Transport(format!("timed out updating enabled state for '{name}'"))
+            })?
+            .map_err(|_| McpError::NotFound(name.to_owned()))??;
         self.emit_server_changed(
             name,
             if enabled { "enabled" } else { "disabled" },
@@ -804,10 +806,7 @@ struct SetEnabledPayload {
 #[async_trait]
 impl ExtensionHandler for McpManager {
     async fn on_registered(&self, epoch: u64, reconnected: bool) {
-        let groups = self.mounted.all_capability_groups();
-        if !groups.is_empty()
-            && let Err(err) = self.host.sync_capability_groups(groups).await
-        {
+        if let Err(err) = self.mounted.resync_all(self.host.as_ref()).await {
             warn!(epoch, reconnected, error = %err, "failed to re-sync MCP capability groups after registration");
         }
         if reconnected {
@@ -821,13 +820,8 @@ impl ExtensionHandler for McpManager {
             for tx in senders {
                 let _ = tx.send(SupervisorCommand::ResyncSkills);
             }
-        } else {
-            let skills = self.mounted_skills.all_skills();
-            if !skills.is_empty()
-                && let Err(err) = self.host.sync_skills(skills).await
-            {
-                warn!(epoch, reconnected, error = %err, "failed to sync MCP skills after registration");
-            }
+        } else if let Err(err) = self.mounted_skills.resync_all(self.host.as_ref()).await {
+            warn!(epoch, reconnected, error = %err, "failed to sync MCP skills after registration");
         }
     }
 
@@ -935,6 +929,23 @@ impl ExtensionHandler for McpManager {
                 "unknown mcp control action '{other}'"
             ))),
         }
+    }
+}
+
+async fn stop_supervisor(name: &str, mut handle: ServerHandle) {
+    handle.shutdown.cancel();
+    let _ = handle.cmd_tx.send(SupervisorCommand::Shutdown);
+    if tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut handle.task)
+        .await
+        .is_err()
+    {
+        warn!(
+            server = %name,
+            timeout_secs = SHUTDOWN_JOIN_TIMEOUT.as_secs(),
+            "MCP server supervisor did not exit before shutdown timeout; aborting task"
+        );
+        handle.task.abort();
+        let _ = handle.task.await;
     }
 }
 

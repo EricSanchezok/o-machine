@@ -127,10 +127,7 @@ impl DialogueWatermarkState {
     pub(super) fn end_brain_call(&mut self) {
         self.active_brain_calls = self.active_brain_calls.saturating_sub(1);
         if self.active_brain_calls == 0 {
-            self.brain_seen_seq = self
-                .brain_seen_seq
-                .max(self.enqueued_seq)
-                .max(self.deferred_seen_seq);
+            self.brain_seen_seq = self.brain_seen_seq.max(self.deferred_seen_seq);
         }
     }
 
@@ -224,6 +221,7 @@ pub(super) struct BodySession {
     pub(super) control_ack_tx: watch::Sender<(u64, u64)>,
     pub(super) last_perception_sequence: u64,
     pub(super) last_perception_at_ms: Option<i64>,
+    pub(super) last_perception_options_empty: bool,
     pub(super) last_summary_preview: Option<String>,
     pub(super) total_steps: u64,
     pub(super) steady_state_continued_ticks: u64,
@@ -237,6 +235,7 @@ pub(super) struct BodySession {
     /// out-of-order release signals).
     pub(super) human_takeover_floor_epoch: Option<u64>,
     pub(super) active_step_cancel: CancelToken,
+    pub(super) directive_timer_cancel: Option<CancelToken>,
     pub(super) next_tool_token_id: u64,
     pub(super) active_tool_cancels: BTreeMap<u64, CancelToken>,
     pub(super) active_mutating_tools: BTreeSet<u64>,
@@ -279,6 +278,7 @@ impl BodySession {
             control_ack_tx: watch::channel((0, 0)).0,
             last_perception_sequence: 0,
             last_perception_at_ms: None,
+            last_perception_options_empty: false,
             last_summary_preview: None,
             total_steps: 0,
             steady_state_continued_ticks: 0,
@@ -288,6 +288,7 @@ impl BodySession {
             human_takeover_realtime_session_id: None,
             human_takeover_floor_epoch: None,
             active_step_cancel: CancelToken::new(),
+            directive_timer_cancel: None,
             next_tool_token_id: 1,
             active_tool_cancels: BTreeMap::new(),
             active_mutating_tools: BTreeSet::new(),
@@ -315,6 +316,12 @@ impl BodySession {
         self.active_step_cancel.cancel();
         self.active_step_cancel = CancelToken::new();
         self.last_action_chunk = None;
+    }
+
+    pub(super) fn cancel_directive_timer(&mut self) {
+        if let Some(cancel) = self.directive_timer_cancel.take() {
+            cancel.cancel();
+        }
     }
 
     pub(super) fn compute_rtc_frozen_prefix(&self, now_ms: i64) -> Vec<Vec<f32>> {
@@ -389,6 +396,7 @@ impl BodySession {
             self.cancel_all_tools();
         }
         if clear_directive {
+            self.cancel_directive_timer();
             self.directive = None;
             self.is_default_activity = false;
         }
@@ -414,8 +422,10 @@ impl BodySession {
         let next_conn_gen = self.control_ack_tx.borrow().1.saturating_add(1);
         let _ = self.control_ack_tx.send((0, next_conn_gen));
         self.last_perception_sequence = 0;
+        self.last_perception_options_empty = false;
         self.dialogue.reset_connection();
         self.cancel_in_flight_step();
+        self.cancel_directive_timer();
         self.cancel_all_tools();
         self.directive = None;
         self.is_default_activity = false;

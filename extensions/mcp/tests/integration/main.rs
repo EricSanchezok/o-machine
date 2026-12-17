@@ -2068,3 +2068,301 @@ async fn client_control_plane_status_patch_export_signals_logs_and_skill_delete_
     server_ct.cancel();
     Ok(())
 }
+
+#[derive(Clone)]
+struct HungDiscoveryMcpServer {
+    hang_list_tools: Arc<AtomicBool>,
+    hang_read_resource: Arc<AtomicBool>,
+    read_resource_entered: Arc<Notify>,
+}
+
+#[allow(deprecated)]
+impl ServerHandler for HungDiscoveryMcpServer {
+    fn get_info(&self) -> McpServerConfig {
+        McpServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_skills()
+                .build(),
+        )
+        .with_server_info(Implementation::new("mock-hung-discovery", "1.0.0"))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        if self.hang_list_tools.load(Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
+        Ok(ListToolsResult {
+            tools: Vec::new(),
+            ..Default::default()
+        })
+    }
+
+    fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListSkillsResult, ErrorData>> + Send + '_ {
+        std::future::ready(Ok(ListSkillsResult::with_all_items(vec![
+            MockObservabilityMcpServer::ops_skill(),
+        ])))
+    }
+
+    fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<GetSkillResult, ErrorData>> + Send + '_ {
+        if request.uri == "skill://ops-guide/SKILL.md" {
+            std::future::ready(Ok(GetSkillResult::new(
+                MockObservabilityMcpServer::ops_skill(),
+            )))
+        } else {
+            std::future::ready(Err(ErrorData::invalid_params("unknown skill", None)))
+        }
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        if self.hang_read_resource.load(Ordering::Relaxed) {
+            self.read_resource_entered.notify_waiters();
+            std::future::pending::<()>().await;
+        }
+        if request.uri == "skill://ops-guide/SKILL.md" {
+            let contents = vec![ResourceContents::text(OPS_GUIDE_MD, request.uri)];
+            Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
+                contents,
+            )))
+        } else {
+            Err(ErrorData::invalid_params("unknown resource", None))
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn hung_list_tools_times_out_and_shutdown_cancels_hung_resource_read() -> TestResult {
+    let dir = tempdir()?;
+    let server_ct = CancelToken::new();
+    let hang_list_tools = Arc::new(AtomicBool::new(true));
+    let hang_read_resource = Arc::new(AtomicBool::new(false));
+    let read_resource_entered = Arc::new(Notify::new());
+
+    let mock_proto = HungDiscoveryMcpServer {
+        hang_list_tools: Arc::clone(&hang_list_tools),
+        hang_read_resource: Arc::clone(&hang_read_resource),
+        read_resource_entered: Arc::clone(&read_resource_entered),
+    };
+    let service: StreamableHttpService<HungDiscoveryMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            move || Ok(mock_proto.clone()),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
+    let router = Router::new().route_service("/mcp", service);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let shutdown_ct = server_ct.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { shutdown_ct.cancelled().await })
+            .await;
+    });
+    let url = format!("http://{addr}/mcp");
+
+    let oracle = Arc::new(ScriptedOracle::new(Vec::new()));
+    let h = ExtensionHarness::start(dir.path(), oracle, KernelConfig::default()).await?;
+
+    // Set minimum valid handshake timeout (5s) and circuit breaker threshold = 1.
+    let mut cfg_snap = ExtensionConfigSnapshot::default();
+    cfg_snap.revision = 1;
+    cfg_snap.values = BTreeMap::from([
+        ("handshake_timeout_secs".to_owned(), json!(5)),
+        ("circuit_breaker_threshold".to_owned(), json!(1)),
+    ]);
+    h.manager.on_config_changed(Arc::new(cfg_snap)).await;
+
+    // 1. Hung `tools/list` must time out at `handshake_timeout` (5s) instead of hanging forever.
+    let spec_tools = McpServerSpec {
+        name: "hung_tools".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Http {
+            url: url.clone(),
+            headers: BTreeMap::new(),
+            oauth: None,
+            allow_private_oauth_addresses: false,
+        },
+        exposure: AgentExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        mount_skills: false,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
+        pin_policy: McpPinPolicy::Off,
+        request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
+    };
+    let put = tokio::time::timeout(
+        Duration::from_secs(10),
+        h.admin.mcp_put(&spec_tools, &McpSecretUpdate::default()),
+    )
+    .await
+    .map_err(|_| "mcp_put did not return after tools/list handshake timeout")??;
+    assert_eq!(put.server.state, McpServerState::CircuitOpen);
+    assert!(
+        put.server
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("tools/list timed out")),
+        "expected tools/list timeout diagnostic, got {:?}",
+        put.server.last_error
+    );
+    let _ = h.admin.mcp_delete("hung_tools").await?;
+
+    // 2. Hung `resources/read` during SEP-2640 skill materialization must cancel immediately on shutdown.
+    hang_list_tools.store(false, Ordering::Relaxed);
+    hang_read_resource.store(true, Ordering::Relaxed);
+    let entered_fut = read_resource_entered.notified();
+    tokio::pin!(entered_fut);
+    entered_fut.as_mut().enable();
+
+    let spec_res = McpServerSpec {
+        name: "hung_res".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Http {
+            url,
+            headers: BTreeMap::new(),
+            oauth: None,
+            allow_private_oauth_addresses: false,
+        },
+        exposure: AgentExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        mount_skills: true,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
+        pin_policy: McpPinPolicy::Off,
+        request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
+    };
+    let admin_bg = h.admin.clone();
+    let put_bg = tokio::spawn(async move {
+        admin_bg
+            .mcp_put(&spec_res, &McpSecretUpdate::default())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_fut)
+        .await
+        .map_err(|_| "hung read_resource was never entered")?;
+
+    let started_shutdown = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(3), h.shutdown())
+        .await
+        .map_err(|_| "shutdown hung while read_resource was in flight")?;
+    assert!(
+        started_shutdown.elapsed() < Duration::from_secs(3),
+        "shutdown must cancel hung read_resource promptly rather than waiting for full timeout"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), put_bg).await;
+    server_ct.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_enabled_persists_before_mutating_state_and_propagates_errors() -> TestResult {
+    let dir = tempdir()?;
+    let server_ct = CancelToken::new();
+    let service: StreamableHttpService<MockObservabilityMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            || Ok(MockObservabilityMcpServer),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
+    let router = Router::new().route_service("/mcp", service);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let shutdown_ct = server_ct.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move { shutdown_ct.cancelled().await })
+            .await;
+    });
+    let url = format!("http://{addr}/mcp");
+
+    let oracle = Arc::new(ScriptedOracle::new(Vec::new()));
+    let h = ExtensionHarness::start(dir.path(), oracle, KernelConfig::default()).await?;
+
+    let spec = McpServerSpec {
+        name: "persist_guard".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Http {
+            url,
+            headers: BTreeMap::new(),
+            oauth: None,
+            allow_private_oauth_addresses: false,
+        },
+        exposure: AgentExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        mount_skills: false,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
+        pin_policy: McpPinPolicy::Off,
+        request_timeout_secs: None,
+        tool_effects: BTreeMap::new(),
+    };
+    let put = h.admin.mcp_put(&spec, &McpSecretUpdate::default()).await?;
+    assert_eq!(put.server.state, McpServerState::Ready);
+    assert!(put.server.enabled);
+
+    // Exercise serialized `on_registered` resync path while healthy.
+    h.manager.on_registered(2, false).await;
+
+    // Revoke the extension token so `StateStore::state_set` fails on `set_enabled(false)`.
+    assert!(
+        h.kernel.gateway().revoke_memory_token("tok_ext_mcp_e2e"),
+        "expected extension memory token to be present"
+    );
+    let toggle_res = h.manager.set_enabled("persist_guard", false).await;
+    assert!(
+        toggle_res.is_err(),
+        "set_enabled must propagate persistence error instead of silently succeeding"
+    );
+
+    // Re-grant extension token so we can inspect persisted + in-memory state cleanly.
+    let manifest = host::extension::parse_extension_manifest(include_str!("../../extension.toml"))?;
+    let mcp_id = manifest.default_extension_id()?;
+    let mcp_perms = manifest.bind_permissions(&mcp_id)?;
+    h.kernel
+        .gateway()
+        .set_memory_token("tok_ext_mcp_e2e", TokenPolicy::extension(mcp_perms))?;
+
+    let detail = h.manager.get_server("persist_guard").await?;
+    assert!(
+        detail.spec.enabled && detail.summary.enabled,
+        "failed persistence in set_enabled must not mutate in-memory enabled flag"
+    );
+    assert_eq!(
+        detail.summary.state,
+        McpServerState::Ready,
+        "failed persistence in set_enabled must not tear down active server connection"
+    );
+
+    h.shutdown().await;
+    server_ct.cancel();
+    Ok(())
+}

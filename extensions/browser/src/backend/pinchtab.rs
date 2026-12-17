@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::process::Command;
 use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
@@ -252,6 +253,13 @@ impl PinchTabBackend {
         })
     }
 
+    async fn kill_and_clear_child(&self) {
+        if let Some(mut child) = self.child.lock().await.take() {
+            let _ = Box::into_pin(child.kill()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
+    }
+
     async fn spawn_and_wait_healthy(&self) -> Result<()> {
         let spawned = self.spawn_child()?;
         {
@@ -262,6 +270,7 @@ impl PinchTabBackend {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         while Instant::now() < deadline {
             if self.shutting_down.load(Ordering::SeqCst) {
+                self.kill_and_clear_child().await;
                 return Err(BrowserError::Cancelled);
             }
             if let Ok(resp) = self
@@ -277,7 +286,11 @@ impl PinchTabBackend {
             // Check whether child died immediately on startup.
             let exited = {
                 let mut slot = self.child.lock().await;
-                slot.as_mut().and_then(|c| c.try_wait().ok().flatten())
+                let status = slot.as_mut().and_then(|c| c.try_wait().ok().flatten());
+                if status.is_some() {
+                    *slot = None;
+                }
+                status
             };
             if let Some(status) = exited {
                 return Err(BrowserError::Backend(format!(
@@ -287,6 +300,7 @@ impl PinchTabBackend {
             tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
         }
 
+        self.kill_and_clear_child().await;
         Err(BrowserError::Backend(format!(
             "pinchtab server did not become healthy within {}s on 127.0.0.1:{}",
             STARTUP_TIMEOUT.as_secs(),
@@ -306,19 +320,30 @@ impl PinchTabBackend {
                 if this.shutting_down.load(Ordering::SeqCst) {
                     break;
                 }
-                let exited = {
+                let restart_trigger = {
                     let mut slot = this.child.lock().await;
-                    slot.as_mut().and_then(|c| c.try_wait().ok().flatten())
+                    match slot.as_mut() {
+                        Some(child) => match child.try_wait().ok().flatten() {
+                            Some(status) => {
+                                *slot = None;
+                                Some((true, status.to_string()))
+                            }
+                            None => None,
+                        },
+                        None => Some((false, "previous restart failed".to_owned())),
+                    }
                 };
-                if let Some(status) = exited {
+                if let Some((was_running, reason)) = restart_trigger {
                     if this.shutting_down.load(Ordering::SeqCst) {
                         break;
                     }
-                    warn!(%status, backoff_ms, "pinchtab server exited unexpectedly; restarting");
-                    this.instance_profiles.write().await.clear();
-                    this.tab_instances.write().await.clear();
-                    if let Some(cb) = this.restart_callback.read().await.clone() {
-                        cb();
+                    warn!(%reason, backoff_ms, "pinchtab server not running; restarting");
+                    if was_running {
+                        this.instance_profiles.write().await.clear();
+                        this.tab_instances.write().await.clear();
+                        if let Some(cb) = this.restart_callback.read().await.clone() {
+                            cb();
+                        }
                     }
 
                     let mut jitter_buf = [0_u8; 1];
@@ -1808,10 +1833,15 @@ fn collect_trusted_cidrs(allow_internal_hosts: &[String]) -> Vec<String> {
         }
         if item.contains('/') {
             cidrs.push(item.to_owned());
-        } else if item.eq_ignore_ascii_case("localhost") {
+            continue;
+        }
+        let Ok(rule) = crate::security::InternalHostRule::parse(item) else {
+            continue;
+        };
+        if rule.host == "localhost" || rule.host.strip_suffix(".localhost").is_some() {
             cidrs.push("127.0.0.1/32".to_owned());
             cidrs.push("::1/128".to_owned());
-        } else if let Ok(ip) = item.parse::<IpAddr>() {
+        } else if let Ok(ip) = rule.host.parse::<IpAddr>() {
             match ip {
                 IpAddr::V4(v4) => cidrs.push(format!("{v4}/32")),
                 IpAddr::V6(v6) => cidrs.push(format!("{v6}/128")),

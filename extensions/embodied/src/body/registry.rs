@@ -1006,6 +1006,7 @@ impl BodyRegistry {
 
     /// Runs the async I/O tail of a Body connection (failing superseded RPCs, mounting dynamic
     /// capabilities & remote skills, and emitting `body.online`) off the global `event_rx` loop.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn finish_connected_io(
         &self,
         body_id: &str,
@@ -1055,6 +1056,13 @@ impl BodyRegistry {
                     .mounted_groups
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !self.is_enabled(body_id) || !self.is_current_connection(body_id, connection_id)
+                {
+                    return ConnectedSyncOutcome {
+                        aborted: true,
+                        ..ConnectedSyncOutcome::default()
+                    };
+                }
                 let changed = groups
                     .get(body_id)
                     .is_none_or(|prev_m| prev_m.group != group);
@@ -1076,17 +1084,29 @@ impl BodyRegistry {
         };
 
         // Upload and mount Body-declared remote skills via UpcallKind::Skill.
-        let skills_changed = self.refresh_body_skills(body_id, &handshake).await;
+        let skills_changed = self
+            .refresh_body_skills(body_id, connection_id, &handshake)
+            .await;
 
-        // Re-verify enabled & current after async skill uploads so a concurrent disable never
-        // leaves orphaned dynamic groups/skills or emits a stale `body.online` signal.
-        if !self.is_enabled(body_id) || !self.is_current_connection(body_id, connection_id) {
+        // Re-verify enabled & current after async skill uploads:
+        // - If the Body was disabled or removed concurrently, tear down mounts so no orphans remain.
+        // - If this connection was merely disconnected (entering grace window) or superseded by a
+        //   newer connection, discard this stale result without unmounting grace-retained or
+        //   newer-connection mounts.
+        if !self.is_enabled(body_id) {
             let unmounted = self.unmount_dynamic_group(body_id);
             let cleared = self.clear_body_skills(body_id).await;
             return ConnectedSyncOutcome {
                 aborted: true,
                 caps_changed: caps_changed || unmounted,
                 skills_changed: skills_changed || cleared,
+            };
+        }
+        if !self.is_current_connection(body_id, connection_id) {
+            return ConnectedSyncOutcome {
+                aborted: true,
+                caps_changed: false,
+                skills_changed: false,
             };
         }
 

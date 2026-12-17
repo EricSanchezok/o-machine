@@ -81,7 +81,7 @@ impl SessionRecorder {
         }
     }
 
-    /// Compresses recent executed/held ticks under `directive_revision` within `window_ms` into
+    /// Compresses recent executed ticks under `directive_revision` within `window_ms` into
     /// chronological run-length summaries (`oldest -> newest`, capped at `max_runs`).
     #[must_use]
     pub(crate) fn recent_trajectory_runs(
@@ -101,11 +101,9 @@ impl SessionRecorder {
             if entry.directive_revision != directive_revision || entry.timestamp_ms < cutoff {
                 continue;
             }
-            if matches!(
+            if !matches!(
                 entry.disposition,
-                HysteresisDecisionKind::DroppedStaleRevision
-                    | HysteresisDecisionKind::StepFailed
-                    | HysteresisDecisionKind::SuppressedByBrainTool
+                HysteresisDecisionKind::Executed | HysteresisDecisionKind::Preempted
             ) {
                 continue;
             }

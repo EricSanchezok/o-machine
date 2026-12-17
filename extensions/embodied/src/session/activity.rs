@@ -261,35 +261,9 @@ fn extract_safe_tool_hint(tool_name: &str, args: &Value) -> Option<String> {
                 None => action,
             }
         }
-        "design_blueprint" => {
-            if obj.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
-                "dry_run".to_owned()
-            } else if obj
-                .get("preview_interior")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                "preview_interior".to_owned()
-            } else {
-                "commit".to_owned()
-            }
-        }
-        "inspect_blueprint" => {
-            if obj
-                .get("include_interior")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                "interior".to_owned()
-            } else {
-                "summary".to_owned()
-            }
-        }
-        "observe" | "materials" | "set_directive" | "stop" | "pin_waypoint" | "update_project" => {
-            safe_ident(obj.get("mode").and_then(Value::as_str))
-                .or_else(|| safe_ident(obj.get("kind").and_then(Value::as_str)))
-                .unwrap_or_default()
-        }
+        "observe" | "set_directive" | "stop" => safe_ident(obj.get("mode").and_then(Value::as_str))
+            .or_else(|| safe_ident(obj.get("kind").and_then(Value::as_str)))
+            .unwrap_or_default(),
         _ => return None,
     };
 
@@ -315,7 +289,7 @@ fn extract_exec_skeleton(cmd: &str) -> Option<String> {
         return Some(extract_om_call_skeleton(&tokens[1..]));
     }
     if matches!(bin, "python" | "python3" | "node" | "bash" | "sh" | "uv") {
-        // Look for the first safe script filename token (e.g. `mc_toolkit.py`), ignoring inline `-c`.
+        // Look for the first safe script filename token (e.g. `helper.py`), ignoring inline `-c`.
         for tok in tokens.iter().skip(1) {
             if *tok == "-c" || *tok == "-e" {
                 return Some(bin.to_owned());

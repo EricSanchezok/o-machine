@@ -249,6 +249,7 @@ impl SkillSyncer {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn reconcile_with_cancel(&self, cancel: &CancelToken) -> Result<SkillSyncSnapshot> {
         let mut state = cancel
             .run_until_cancelled(self.state_lock.lock())
@@ -285,9 +286,11 @@ impl SkillSyncer {
             .map(|s| (s.name.clone(), s))
             .collect();
 
-        remove_stale_skill_dirs(&self.skills_dir, &remote_by_name, &mut state).await?;
-
+        // Phase 1: Download and stage all new/updated skills BEFORE removing stale skill dirs or
+        // mutating live state, so a network/download failure leaves existing local skills intact.
         let mut saw_concurrent_change = false;
+        let mut staged_skills = Vec::new();
+        let mut deleted_mid_sync = Vec::new();
         for (name, summary) in &remote_by_name {
             if cancel.is_cancelled() {
                 return Err(WorkspaceError::Cancelled);
@@ -310,9 +313,8 @@ impl SkillSyncer {
                 })?;
 
             let Some(record) = maybe_record else {
-                // Skill was deleted between `list` and `get`; remove locally and trigger another pass.
-                remove_skill_dir_if_present(&self.skills_dir.join(name)).await?;
-                state.skills.remove(name);
+                // Skill was deleted between `list` and `get`; remove during commit and re-reconcile.
+                deleted_mid_sync.push(name.clone());
                 saw_concurrent_change = true;
                 continue;
             };
@@ -321,7 +323,7 @@ impl SkillSyncer {
             }
 
             let prev_files = state.skills.get(name).map_or_default(|s| s.files.clone());
-            let materialized = materialize_skill_atomic(
+            let staged = stage_skill_dir(
                 &self.skills_dir,
                 &self.staging_dir,
                 &self.omachine,
@@ -330,7 +332,38 @@ impl SkillSyncer {
                 cancel,
             )
             .await?;
-            state.skills.insert(name.clone(), materialized);
+            staged_skills.push(staged);
+        }
+
+        // Phase 2: Commit staged directory swaps and prune stale skill directories, clearing
+        // `state.root_sha256` immediately whenever `state.skills` mutates so a partial failure
+        // can never later short-circuit `if_none_match` against a stale root hash.
+        let commit_res: Result<()> = async {
+            for staged in staged_skills {
+                let (name, local_state) =
+                    commit_staged_skill(&self.skills_dir, &self.staging_dir, staged).await?;
+                state.root_sha256 = None;
+                state.skills.insert(name, local_state);
+            }
+            for name in deleted_mid_sync {
+                remove_skill_dir_if_present(&self.skills_dir.join(&name)).await?;
+                if state.skills.remove(&name).is_some() {
+                    state.root_sha256 = None;
+                }
+            }
+            remove_stale_skill_dirs(&self.skills_dir, &remote_by_name, &mut state).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = commit_res {
+            if state.root_sha256.is_none() {
+                let _ = persist_local_state_atomic(&self.state_path, &state);
+                self.snapshot_tx.send_modify(|snap| {
+                    snap.root_sha256 = None;
+                    snap.synced_skills = state.skills.len();
+                });
+            }
+            return Err(err);
         }
 
         state.root_sha256 = (!saw_concurrent_change).then_some(list_resp.root_sha256);
@@ -502,9 +535,25 @@ async fn remove_stale_skill_dirs(
 
     for name in to_remove {
         remove_skill_dir_if_present(&skills_dir.join(&name)).await?;
-        state.skills.remove(&name);
+        if state.skills.remove(&name).is_some() {
+            state.root_sha256 = None;
+        }
     }
     Ok(())
+}
+
+struct StagedSkill {
+    name: String,
+    staging_dir: Option<PathBuf>,
+    local_state: LocalSkillState,
+}
+
+impl Drop for StagedSkill {
+    fn drop(&mut self) {
+        if let Some(dir) = self.staging_dir.take() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 async fn remove_skill_dir_if_present(path: &Path) -> Result<()> {
@@ -522,14 +571,14 @@ async fn remove_skill_dir_if_present(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn materialize_skill_atomic(
+async fn stage_skill_dir(
     skills_dir: &Path,
     staging_root: &Path,
     omachine: &OMachineClient,
     record: &SkillRecord,
     prev_files: &BTreeMap<String, String>,
     cancel: &CancelToken,
-) -> Result<LocalSkillState> {
+) -> Result<StagedSkill> {
     for file in &record.files {
         if !is_valid_skill_file_path(&file.path) {
             return Err(WorkspaceError::PathViolation(format!(
@@ -566,19 +615,14 @@ async fn materialize_skill_atomic(
         record.name,
         rand::rng().random::<u64>()
     ));
-    let backup_dir = staging_root.join(format!(
-        "{}-old-{:016x}",
-        record.name,
-        rand::rng().random::<u64>()
-    ));
-    let dest_dir = skills_dir.join(&record.name);
+    let staging_dir_bg = staging_dir.clone();
     let record_files = record.files.clone();
 
     tokio::task::spawn_blocking(move || -> Result<()> {
         let stage_res = (|| -> Result<()> {
-            std::fs::create_dir_all(&staging_dir)?;
+            std::fs::create_dir_all(&staging_dir_bg)?;
             for file in &record_files {
-                let target = staging_dir.join(&file.path);
+                let target = staging_dir_bg.join(&file.path);
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -594,28 +638,62 @@ async fn materialize_skill_atomic(
                 }
                 apply_skill_file_permissions(&target, file.executable)?;
             }
-            swap_directory_atomic(&staging_dir, &dest_dir, &backup_dir)
+            Ok(())
         })();
 
         if stage_res.is_err() {
-            let _ = std::fs::remove_dir_all(&staging_dir);
+            let _ = std::fs::remove_dir_all(&staging_dir_bg);
         }
         stage_res
     })
     .await
-    .map_err(|err| {
-        WorkspaceError::Process(format!("skill materialization task panicked: {err}"))
-    })??;
+    .map_err(|err| WorkspaceError::Process(format!("skill staging task panicked: {err}")))??;
 
     let files = record
         .files
         .iter()
         .map(|f| (f.path.clone(), f.blob_id.to_string()))
         .collect();
-    Ok(LocalSkillState {
-        tree_sha256: record.tree_sha256.clone(),
-        files,
+    Ok(StagedSkill {
+        name: record.name.clone(),
+        staging_dir: Some(staging_dir),
+        local_state: LocalSkillState {
+            tree_sha256: record.tree_sha256.clone(),
+            files,
+        },
     })
+}
+
+async fn commit_staged_skill(
+    skills_dir: &Path,
+    staging_root: &Path,
+    mut staged: StagedSkill,
+) -> Result<(String, LocalSkillState)> {
+    let Some(staging_dir) = staged.staging_dir.take() else {
+        return Err(WorkspaceError::Process(format!(
+            "missing staged directory for skill '{}'",
+            staged.name
+        )));
+    };
+    let backup_dir = staging_root.join(format!(
+        "{}-old-{:016x}",
+        staged.name,
+        rand::rng().random::<u64>()
+    ));
+    let dest_dir = skills_dir.join(&staged.name);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let res = swap_directory_atomic(&staging_dir, &dest_dir, &backup_dir);
+        if res.is_err() {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+        }
+        res
+    })
+    .await
+    .map_err(|err| {
+        WorkspaceError::Process(format!("skill materialization task panicked: {err}"))
+    })??;
+
+    Ok((staged.name.clone(), staged.local_state.clone()))
 }
 
 async fn download_blobs_concurrent(

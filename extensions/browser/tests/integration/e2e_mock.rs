@@ -545,3 +545,125 @@ async fn assert_isolated_handoff(
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn pinchtab_trusted_cidrs_parse_host_port_rules_and_startup_timeout_kills_wedged_child()
+-> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use om_ext_browser::{BrowserConfig, BrowserManager};
+
+    // 1. Verify `collect_trusted_cidrs` writes whitelisted CIDRs into PinchTab's config.json for
+    //    `localhost:3000`, `127.0.0.1:8080`, `[::1]:3000`, port-ranged IPs, and raw CIDRs.
+    let tmp_cfg = tempdir()?;
+    let fail_bin = tmp_cfg.path().join("fake-pinchtab-exit");
+    std::fs::write(&fail_bin, "#!/bin/sh\nexit 1\n")?;
+    std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut cfg = BrowserConfig::new(tmp_cfg.path().join("data"));
+    cfg.pinchtab_bin = fail_bin;
+    cfg.allow_internal_hosts = vec![
+        "localhost:3000".to_owned(),
+        "127.0.0.1:8080".to_owned(),
+        "[::1]:3000".to_owned(),
+        "10.0.0.5:8000-8080".to_owned(),
+        "10.2.0.0/16".to_owned(),
+        "oms-workspace:3000".to_owned(),
+    ];
+    let start_err = BrowserManager::start(cfg, None).await;
+    assert!(
+        start_err.is_err(),
+        "prematurely exiting fake pinchtab must fail startup"
+    );
+
+    let config_json_path = tmp_cfg
+        .path()
+        .join("data")
+        .join("pinchtab")
+        .join("config.json");
+    let raw_cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_json_path)?)?;
+    let trusted: Vec<String> = raw_cfg
+        .pointer("/security/trustedResolveCIDRs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing security.trustedResolveCIDRs in generated pinchtab config.json")?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        trusted,
+        vec![
+            "10.0.0.5/32".to_owned(),
+            "10.2.0.0/16".to_owned(),
+            "127.0.0.1/32".to_owned(),
+            "::1/128".to_owned(),
+        ],
+        "host:port internal rules must be parsed via InternalHostRule into PinchTab trustedResolveCIDRs"
+    );
+
+    // 2. Verify a wedged PinchTab child that never becomes healthy is killed & cleared on STARTUP_TIMEOUT.
+    let tmp_hang = tempdir()?;
+    let pid_file = tmp_hang.path().join("wedged.pid");
+    let hang_bin = tmp_hang.path().join("fake-pinchtab-hang");
+    std::fs::write(
+        &hang_bin,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+            pid_file.display()
+        ),
+    )?;
+    std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut hang_cfg = BrowserConfig::new(tmp_hang.path().join("data"));
+    hang_cfg.pinchtab_bin = hang_bin;
+    let start_task = tokio::spawn(async move { BrowserManager::start(hang_cfg, None).await });
+
+    // Wait under real wall clock until the spawned child records its PID.
+    let mut wedged_pid = String::new();
+    for _ in 0..100 {
+        if let Ok(content) = std::fs::read_to_string(&pid_file) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                wedged_pid = trimmed.to_owned();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !wedged_pid.is_empty(),
+        "fake wedged pinchtab did not start and write PID"
+    );
+
+    // Pause Tokio clock so `STARTUP_TIMEOUT` (15s) elapses rapidly via auto-advance.
+    tokio::time::pause();
+    let timeout_res = start_task.await?;
+    tokio::time::resume();
+
+    let Err(err) = timeout_res else {
+        return Err("expected wedged pinchtab startup to fail with timeout".into());
+    };
+    assert!(
+        err.to_string().contains("did not become healthy"),
+        "expected STARTUP_TIMEOUT error, got: {err}"
+    );
+
+    // Confirm the wedged OS process was actually killed and reaped.
+    let mut still_alive = true;
+    for _ in 0..40 {
+        let status = std::process::Command::new("kill")
+            .args(["-0", &wedged_pid])
+            .status()?;
+        if !status.success() {
+            still_alive = false;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !still_alive,
+        "wedged pinchtab child PID {wedged_pid} must be killed on STARTUP_TIMEOUT"
+    );
+    Ok(())
+}

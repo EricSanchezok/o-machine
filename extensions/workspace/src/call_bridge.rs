@@ -12,7 +12,9 @@
 //! - **Framing**: compact `[u32 big-endian length][UTF-8 JSON]` frames reused across `List` +
 //!   `Invoke` on a single connection, replacing hand-rolled HTTP/1.1.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(not(unix))]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(not(unix))]
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -21,10 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use proto::capability::{
-    InvocationSurface, KERNEL_GROUP_NAME, decode_capability_name, derive_cli_group_aliases,
-    format_cli_capability_command,
-};
+use proto::capability::{InvocationSurface, decode_capability_name, format_cli_capability_command};
 use proto::control::{BotCapabilityInvokeRequest, BotTalkRequest};
 use proto::event::{Part, Priority};
 use proto::{BlobId, BotId, Value};
@@ -1174,38 +1173,17 @@ async fn handle_list(
         None => return bridge_err("cancelled", "session cancelled"),
     };
 
-    // Prefer kernel-derived authoritative `entry.alias`, falling back to shared alias derivation
-    // only when an older kernel omitted it.
-    let needs_fallback = resp
-        .capabilities
-        .iter()
-        .any(|e| e.group != KERNEL_GROUP_NAME && e.alias.is_none());
-    let fallback_aliases = if needs_fallback {
-        let mut group_ifaces: HashMap<&str, Option<&proto::InterfaceContract>> = HashMap::new();
-        for entry in &resp.capabilities {
-            group_ifaces
-                .entry(entry.group.as_str())
-                .or_insert(entry.interface.as_ref());
-        }
-        derive_cli_group_aliases(group_ifaces)
-    } else {
-        BTreeMap::new()
-    };
-
     let items: Vec<BridgeCapabilityItem> = resp
         .capabilities
         .into_iter()
         .map(|entry| {
             let (_, raw_name) = decode_capability_name(&entry.name);
-            let alias = entry
-                .alias
-                .or_else(|| fallback_aliases.get(&entry.group).cloned());
-            let command = format_cli_capability_command(alias.as_deref(), raw_name);
+            let command = format_cli_capability_command(entry.alias.as_deref(), raw_name);
             BridgeCapabilityItem {
                 raw_name: raw_name.to_owned(),
                 name: entry.name,
                 group: entry.group,
-                alias,
+                alias: entry.alias,
                 command,
                 surface: entry.surface,
                 description: entry.description,

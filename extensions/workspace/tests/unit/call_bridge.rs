@@ -410,3 +410,185 @@ fn om_call_cli_json_file_stdin_and_error_envelopes() -> TestResult {
     assert_eq!(err_env["error"]["code"], "invalid_arguments");
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn om_call_cli_buffers_stdin_before_opening_bridge_connection() -> TestResult {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    struct SlowStdin {
+        payload: Cursor<Vec<u8>>,
+        delay: Duration,
+        delayed: bool,
+        accepted_conns: Arc<AtomicUsize>,
+        conns_seen_during_read: Arc<AtomicUsize>,
+    }
+
+    impl Read for SlowStdin {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.delayed {
+                self.delayed = true;
+                std::thread::sleep(self.delay);
+                self.conns_seen_during_read
+                    .store(self.accepted_conns.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            self.payload.read(buf)
+        }
+    }
+
+    let tmp = tempdir()?;
+    let sock_path = tmp.path().join("short_timeout.s");
+    let listener = UnixListener::bind(&sock_path)?;
+    let accepted_conns = Arc::new(AtomicUsize::new(0));
+    let conns_clone = Arc::clone(&accepted_conns);
+    let caps = sample_capabilities();
+    let mock_bot_id = BotId::new("bot-test")?;
+
+    std::thread::spawn(move || {
+        for stream_res in listener.incoming() {
+            let Ok(mut stream) = stream_res else {
+                break;
+            };
+            conns_clone.fetch_add(1, Ordering::SeqCst);
+            // Enforce an aggressive inter-frame read timeout (60ms) shorter than SlowStdin (120ms).
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(60)));
+            while let Ok(frame) = read_frame_sync(&mut stream, MAX_REQUEST_FRAME_BYTES) {
+                let Ok(req) = serde_json::from_slice::<BridgeRequest>(&frame) else {
+                    break;
+                };
+                let resp = match req {
+                    BridgeRequest::List { .. } => BridgeResponse::List(BridgeListResponse {
+                        bot_id: mock_bot_id.clone(),
+                        capabilities: caps.clone(),
+                    }),
+                    BridgeRequest::Invoke(inv) => BridgeResponse::Invoke(BridgeInvokeResponse {
+                        parts: vec![Part::text(json!({ "args": inv.args }).to_string())],
+                        is_error: false,
+                        saved_blobs: Vec::new(),
+                    }),
+                    BridgeRequest::Notify(_) => BridgeResponse::Notify(
+                        om_ext_workspace::call_bridge::BridgeNotifyResponse { delivered: true },
+                    ),
+                };
+                let Ok(payload) = serde_json::to_vec(&resp) else {
+                    break;
+                };
+                if write_frame_sync(&mut stream, &payload).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let endpoint = OmCallEndpoint::UnixSocket(sock_path);
+    for cli_args in [
+        vec![
+            "-o".to_owned(),
+            "json".to_owned(),
+            "minecraft".to_owned(),
+            "query".to_owned(),
+            "--stdin".to_owned(),
+        ],
+        vec![
+            "-o".to_owned(),
+            "json".to_owned(),
+            "minecraft".to_owned(),
+            "query".to_owned(),
+            "--json".to_owned(),
+            "-".to_owned(),
+        ],
+    ] {
+        let conns_before = accepted_conns.load(Ordering::SeqCst);
+        let seen_during_read = Arc::new(AtomicUsize::new(usize::MAX));
+        let mut stdin = SlowStdin {
+            payload: Cursor::new(br#"{"kind":"inventory","dry_run":false}"#.to_vec()),
+            delay: Duration::from_millis(120),
+            delayed: false,
+            accepted_conns: Arc::clone(&accepted_conns),
+            conns_seen_during_read: Arc::clone(&seen_during_read),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_with_io(
+            &cli_args,
+            Some(&endpoint),
+            Some(tmp.path()),
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        );
+        let out = String::from_utf8_lossy(&stdout);
+        let err = String::from_utf8_lossy(&stderr);
+        assert_eq!(code, ExitCode::SUCCESS, "args={cli_args:?} stderr={err}");
+        assert_eq!(
+            seen_during_read.load(Ordering::SeqCst),
+            conns_before,
+            "stdin must finish buffering before opening bridge UDS connection"
+        );
+        let env: Value = serde_json::from_str(&out)?;
+        assert_eq!(env["data"]["args"]["kind"], "inventory");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn om_call_cli_no_prefix_preserves_real_properties_and_negates_only_missing_booleans() -> TestResult
+{
+    let caps = vec![BridgeCapabilityItem {
+        name: "ext_net_tools__fetch".to_owned(),
+        group: "ext_net_tools".to_owned(),
+        alias: Some("net".to_owned()),
+        raw_name: "fetch".to_owned(),
+        command: "net fetch".to_owned(),
+        surface: InvocationSurface::Direct,
+        description: "Fetch resource with proxy and boolean flags".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "no_proxy": { "type": "string", "description": "Comma-separated bypass hosts" },
+                "no_color": { "type": "boolean", "description": "Explicitly disable ANSI colors" },
+                "color": { "type": "boolean", "description": "Enable ANSI colors" },
+                "dry_run": { "type": "boolean", "description": "Preview without side effects" },
+                "proxy": { "type": "string", "description": "Upstream HTTP proxy" }
+            },
+            "additionalProperties": false
+        }),
+    }];
+    let srv = MockBridgeServer::start(caps)?;
+    let work = tempdir()?;
+
+    // Real `no_proxy` string property takes its value; real `no_color` bool sets `no_color=true`
+    // without toggling `color`; missing `no_dry_run` negates boolean `dry_run=false`.
+    let (code, out, err) = srv.run(
+        &[
+            "-o",
+            "json",
+            "net",
+            "fetch",
+            "--no-proxy",
+            "localhost,127.0.0.1",
+            "--no-color",
+            "--no-dry-run",
+        ],
+        work.path(),
+        "",
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "stderr={err}");
+    let env: Value = serde_json::from_str(&out)?;
+    let echoed = &env["data"]["args"];
+    assert_eq!(echoed["no_proxy"], "localhost,127.0.0.1");
+    assert_eq!(echoed["no_color"], true);
+    assert!(echoed.get("color").is_none());
+    assert_eq!(echoed["dry_run"], false);
+
+    // Unknown `--no-foo` where `foo` is not a boolean property must fail as invalid_arguments.
+    let (code, _out, err) = srv.run(&["-o", "json", "net", "fetch", "--no-foo"], work.path(), "");
+    assert_eq!(code, ExitCode::FAILURE);
+    let err_env: Value = serde_json::from_str(&err)?;
+    assert_eq!(err_env["error"]["code"], "invalid_arguments");
+    Ok(())
+}

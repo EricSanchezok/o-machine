@@ -9,4 +9,4 @@ pub(crate) mod driver;
 pub(crate) mod registry;
 
 pub(crate) use catalog::builtin_cerebellum_catalog;
-pub(crate) use registry::{CerebellumRegistry, ResolvedCerebellum};
+pub(crate) use registry::{CerebellumRegistry, ResolvedCerebellum, StepExecutionError};

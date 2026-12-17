@@ -2639,3 +2639,268 @@ async fn workspace_client_control_rpcs_signals_fs_and_hot_config_e2e() -> TestRe
     let _ = server_task.await;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn background_exec_reaps_untracked_unix_grandchild_handles_max_yield_and_sweeps_stale_spools()
+-> TestResult {
+    use std::os::unix::net::UnixListener;
+
+    struct RemoveDirOnDrop(std::path::PathBuf);
+    impl Drop for RemoveDirOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp = tempdir()?;
+    let spool_dir = tmp.path().join("spools");
+    let stale_tmp_file = spool_dir.join("default/tmp/p99/stale.txt");
+    let stale_log_file = spool_dir.join("default/logs/p99.log");
+    let persistent_home_file = spool_dir.join("default/home/.profile");
+    let helper_bin_file = spool_dir.join(".bin/om-call");
+    for path in [
+        &stale_tmp_file,
+        &stale_log_file,
+        &persistent_home_file,
+        &helper_bin_file,
+    ] {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, b"keep-or-sweep")?;
+    }
+
+    let nonce = u64::from(std::process::id());
+    let stale_omc_dir = std::path::PathBuf::from(format!("/tmp/omc-dead0000{nonce:08x}"));
+    let live_omc_dir = std::path::PathBuf::from(format!("/tmp/omc-live0000{nonce:08x}"));
+    let _cleanup_stale = RemoveDirOnDrop(stale_omc_dir.clone());
+    let _cleanup_live = RemoveDirOnDrop(live_omc_dir.clone());
+    std::fs::create_dir_all(&stale_omc_dir)?;
+    std::fs::create_dir_all(&live_omc_dir)?;
+    {
+        let dead_sock = stale_omc_dir.join("s");
+        let _ = std::fs::remove_file(&dead_sock);
+        let _dead_listener = UnixListener::bind(&dead_sock)?;
+    }
+    let live_sock = live_omc_dir.join("s");
+    let _ = std::fs::remove_file(&live_sock);
+    let _live_listener = UnixListener::bind(&live_sock)?;
+
+    let (pm, dirs) = make_local_manager(tmp.path(), test_limits())?;
+    assert!(
+        !stale_tmp_file.exists(),
+        "ProcessManager::new must sweep stale spool tmp/ dir"
+    );
+    assert!(
+        !stale_log_file.exists(),
+        "ProcessManager::new must sweep stale spool logs/ dir"
+    );
+    assert!(
+        persistent_home_file.exists(),
+        "ProcessManager::new must preserve persistent workspace home/ dir"
+    );
+    assert!(
+        helper_bin_file.exists(),
+        "ProcessManager::new must preserve .bin/ helper dir"
+    );
+    assert!(
+        !stale_omc_dir.exists(),
+        "ProcessManager::new must sweep stale owned /tmp/omc-* dir"
+    );
+    assert!(
+        live_omc_dir.exists(),
+        "ProcessManager::new must preserve live bound /tmp/omc-* dir"
+    );
+
+    let cancel = CancelToken::new();
+
+    // 1. Extreme `yield_ms = u64::MAX` must clamp cleanly without panicking in Instant::add.
+    let clamped = pm
+        .exec(
+            DEFAULT_WORKSPACE_ID,
+            Arc::clone(&dirs),
+            ExecRequest {
+                cmd: "echo clamped-ok".to_owned(),
+                cwd: None,
+                yield_ms: Some(u64::MAX),
+                background: false,
+                interactive: false,
+                notify_on_exit: None,
+            },
+            Actor::Foreground,
+            &cancel,
+            None,
+        )
+        .await?;
+    assert_eq!(clamped.state, ProcessState::Exited);
+    assert_eq!(clamped.output.trim(), "clamped-ok");
+
+    // 2. Background exec whose leader exits cleanly after spawning a detached-FD grandchild must
+    //    still reap the untracked grandchild via cleanup_residual_tree.
+    let bg = pm
+        .exec(
+            DEFAULT_WORKSPACE_ID,
+            dirs,
+            ExecRequest {
+                cmd: "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > bg_grandchild.pid; exit 0"
+                    .to_owned(),
+                cwd: None,
+                yield_ms: None,
+                background: true,
+                interactive: false,
+                notify_on_exit: Some(false),
+            },
+            Actor::Foreground,
+            &cancel,
+            None,
+        )
+        .await?;
+    let proc_id = bg.proc_id.ok_or("expected proc_id for background exec")?;
+    let waited = pm
+        .proc(
+            ProcRequest {
+                id: Some(proc_id),
+                wait_ms: Some(3_000),
+                ..ProcRequest::default()
+            },
+            &Actor::Foreground,
+            &cancel,
+        )
+        .await?;
+    assert_eq!(waited.state, ProcessState::Exited);
+
+    let pid_text = std::fs::read_to_string(tmp.path().join("workspace/bg_grandchild.pid"))?;
+    let grandchild_pid: u32 = pid_text.trim().parse()?;
+    assert!(
+        wait_pid_dead(grandchild_pid).await,
+        "untracked Unix grandchild PID {grandchild_pid} must be reaped when background leader exits"
+    );
+
+    pm.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn skill_sync_stages_downloads_before_removing_stale_dirs() -> TestResult {
+    use om_ext_workspace::skill_sync::SkillSyncer;
+
+    let tmp = tempdir()?;
+    let bundle = StorageBundle::in_memory();
+    let oracle = Arc::new(ScriptedOracle::new(Vec::new()));
+    let kernel = Arc::new(Kernel::with_clock(
+        KernelConfig::default(),
+        SystemClock::shared(),
+        bundle
+            .clone()
+            .into_kernel_deps(Arc::clone(&oracle) as Arc<dyn Oracle>),
+    ));
+
+    let ext_id = ExtensionId::new("skill-stage-ws")?;
+    let mut with_storage = ExtensionPermissions::minimal(ext_id.clone());
+    with_storage.syscalls.insert(SyscallScope::Storage);
+    let token = "tok_skill_stage_test";
+    kernel
+        .gateway()
+        .set_memory_token(token, TokenPolicy::extension(with_storage.clone()))?;
+
+    let alpha_md = bundle
+        .blobs
+        .put(BlobData::new(
+            "text/markdown",
+            Some("SKILL.md".to_owned()),
+            Bytes::from_static(b"---\nname: alpha\ndescription: Alpha skill\n---\n# Alpha\n"),
+        ))
+        .await?;
+    kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "alpha".to_owned(),
+            description: "Alpha skill".to_owned(),
+            files: vec![SkillPutFile {
+                path: "SKILL.md".to_owned(),
+                blob_id: alpha_md,
+                executable: false,
+            }],
+            content: None,
+            requires: Vec::new(),
+        })
+        .await?;
+    let root_v1 = kernel.skills().root_sha256();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
+    let server_handle = server.clone();
+    let server_task = tokio::spawn(async move { server_handle.serve_listener(listener).await });
+
+    let omachine = OMachineClient::new(ClientConfig::new(&endpoint, token))?;
+    let skills_dir = tmp.path().join("skills");
+    let syncer = SkillSyncer::start_with_signal_namespace(&skills_dir, omachine, None)?;
+    let cancel = CancelToken::new();
+
+    let snap_v1 = syncer.sync_now(&cancel).await?;
+    assert_eq!(snap_v1.root_sha256.as_deref(), Some(root_v1.as_str()));
+    assert!(skills_dir.join("alpha/SKILL.md").exists());
+
+    // Replace `alpha` with `beta` in cloud catalog, then strip `SyscallScope::Storage` so
+    // `skill.list`/`skill.get` succeed while blob downloads fail with HTTP 403.
+    let _ = kernel.skills().delete("alpha").await?;
+    let beta_md = bundle
+        .blobs
+        .put(BlobData::new(
+            "text/markdown",
+            Some("SKILL.md".to_owned()),
+            Bytes::from_static(b"---\nname: beta\ndescription: Beta skill\n---\n# Beta\n"),
+        ))
+        .await?;
+    kernel
+        .skills()
+        .put(SkillPutRequest {
+            name: "beta".to_owned(),
+            description: "Beta skill".to_owned(),
+            files: vec![SkillPutFile {
+                path: "SKILL.md".to_owned(),
+                blob_id: beta_md,
+                executable: false,
+            }],
+            content: None,
+            requires: Vec::new(),
+        })
+        .await?;
+    let root_v2 = kernel.skills().root_sha256();
+
+    kernel.gateway().set_memory_token(
+        token,
+        TokenPolicy::extension(ExtensionPermissions::minimal(ext_id)),
+    )?;
+    let failed_sync = syncer.sync_now(&cancel).await;
+    assert!(
+        failed_sync.is_err(),
+        "blob download without SyscallScope::Storage must fail reconcile"
+    );
+    assert!(
+        skills_dir.join("alpha/SKILL.md").exists(),
+        "stale local skill `alpha` must remain intact when staging `beta` fails"
+    );
+    assert!(
+        !skills_dir.join("beta").exists(),
+        "partially failed skill `beta` must not be committed"
+    );
+
+    // Restore Storage permission: next reconcile must commit `beta` and remove stale `alpha`.
+    kernel
+        .gateway()
+        .set_memory_token(token, TokenPolicy::extension(with_storage))?;
+    let snap_v2 = syncer.sync_now(&cancel).await?;
+    assert_eq!(snap_v2.root_sha256.as_deref(), Some(root_v2.as_str()));
+    assert!(!skills_dir.join("alpha").exists());
+    assert!(skills_dir.join("beta/SKILL.md").exists());
+
+    syncer.shutdown().await;
+    server.shutdown();
+    let _ = server_task.await;
+    Ok(())
+}

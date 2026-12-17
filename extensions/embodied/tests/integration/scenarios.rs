@@ -9266,7 +9266,8 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
     let lobby_stage_rev = lobby_snap.directive_revision;
     let esc_before_lobby_expiry = lobby_snap.total_escalations;
 
-    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    // Body enters inactive empty-options Lobby state before the 1s stage TTL expires; the
+    // per-directive TTL timer must then retire it silently without any further perception frames.
     body.send_perception(BodyPerceptionFrame {
         projection: None,
         control_revision: 0,
@@ -9281,6 +9282,17 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
         options: Vec::new(),
     })
     .await?;
+    assert!(
+        wait_until(Duration::from_secs(2), || async {
+            harness
+                .admin
+                .embodied_session_inspect("ttl_bot")
+                .await
+                .is_ok_and(|s| s.last_perception_sequence >= 2)
+        })
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
 
     assert!(
         wait_until(Duration::from_secs(3), || async {
@@ -9931,5 +9943,908 @@ async fn sideband_brain_activity_telemetry_coalescing_scrubbing_and_isolation() 
 
     body.disconnect().await;
     harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 36: Hysteresis-rejected options (`HeldByNonInterruptible` / `HeldByCommitWindow`) must
+/// NEVER overwrite `CommittedDecision` for steady-state continuation or inflate
+/// `recent_trajectory_runs` (`recent_steps`); only `Executed` and `Preempted` ticks qualify.
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_36_hysteresis_rejected_never_commits_steady_state_or_trajectory_runs()
+-> TestResult {
+    let tmp = tempdir()?;
+    let cfg = EmbodiedRuntimeConfig {
+        default_max_rate_hz: 20,
+        default_switch_margin: 0.40,
+        default_min_commit_ms: 5_000,
+        ..EmbodiedRuntimeConfig::default()
+    };
+    let harness = EmbodiedHarness::start(tmp.path(), cfg).await?;
+    let cereb_cfg = MockCerebellumConfig::default();
+    let mock_cereb = MockCerebellumServer::start(cereb_cfg.clone()).await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "custom_hyst".to_owned(),
+            display_name: Some("Mock Custom Hysteresis".to_owned()),
+            protocol: CerebellumProtocol::HttpCustom,
+            endpoint: Some(format!("{}/custom", mock_cereb.base_url)),
+            model: None,
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(2_000),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: None,
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: Some(ActionMode::DiscreteChoice),
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "hyst_guard".to_owned(),
+            display_name: Some("Hysteresis Guard Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("custom_hyst".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+            ..Default::default()
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("hyst_guard")
+        .await?;
+    let body = MockWsBody::connect(
+        harness.ws_addr,
+        &tok.bearer_token,
+        make_handshake(
+            "hyst_guard",
+            false,
+            vec![ActionMode::DiscreteChoice],
+            Vec::new(),
+        ),
+    )
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("hyst_guard")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("h1", cap_attach, json!({ "body_id": "hyst_guard" })),
+        CapabilityCall::new(
+            "h2",
+            cap_dir,
+            json!({ "body_id": "hyst_guard", "intent": "Hold steady safely" }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new(
+                "hyst-guard-bot",
+                "Verify hysteresis commit & trajectory guard",
+            )
+            .with_parts(vec![Part::text("Attach and start.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // Tick 1: opt_a executes cleanly.
+    *cereb_cfg
+        .selected_option
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = "opt_a".to_owned();
+    body.send_perception(simple_perception(1, "initial idle state", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !body.executes.lock().await.is_empty()
+        })
+        .await
+    );
+
+    // Ticks 2..=5: Body is running non-interruptible `opt_a`, while Cerebellum repeatedly proposes
+    // `opt_b`. Every tick must be `HeldByNonInterruptible`, must NOT enter steady-state coasting
+    // on `opt_b`, and must NEVER inject `opt_b` into `recent_steps`.
+    *cereb_cfg
+        .selected_option
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = "opt_b".to_owned();
+    for seq in 2..=5 {
+        let mut frame = simple_perception(
+            seq,
+            "holding non-interruptible opt_a",
+            Some(ActiveExecution {
+                action_id: "opt_a".to_owned(),
+                elapsed_ms: 100,
+                progress: Some(0.4),
+                interruptible: false,
+                stalled: false,
+            }),
+        );
+        // Keep substantive state identical across ticks 2..=5 to prove steady-state continuation
+        // would have falsely coasted if HeldByNonInterruptible had updated CommittedDecision.
+        frame.state = json!({ "phase": "steady_non_interruptible" });
+        body.send_perception(frame).await?;
+        assert!(
+            wait_until(Duration::from_secs(3), || async {
+                cereb_cfg.step_requests.lock().await.len() >= usize::try_from(seq).unwrap_or(0)
+            })
+            .await,
+            "hysteresis-rejected tick {seq} must still evaluate remote cerebellum (never coast on rejected opt_b)"
+        );
+    }
+
+    assert_eq!(
+        body.executes.lock().await.len(),
+        1,
+        "hysteresis-rejected opt_b must never dispatch body.execute or steady-state keepalive"
+    );
+    let snap_after_held = harness.admin.embodied_session_inspect("hyst_guard").await?;
+    assert_eq!(
+        snap_after_held.steady_state_continued_ticks, 0,
+        "hysteresis-rejected options must never enter steady-state continuation"
+    );
+
+    {
+        let reqs = cereb_cfg.step_requests.lock().await;
+        let last_req = reqs
+            .last()
+            .ok_or("expected recorded cerebellum step request")?;
+        let recent_steps = last_req
+            .get("recent_steps")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("expected recent_steps array on custom step request")?;
+        assert_eq!(
+            recent_steps.len(),
+            1,
+            "only executed opt_a should appear: {recent_steps:?}"
+        );
+        assert_eq!(
+            recent_steps[0]
+                .get("action_id")
+                .and_then(serde_json::Value::as_str),
+            Some("opt_a")
+        );
+        assert_eq!(
+            recent_steps[0]
+                .get("tick_count")
+                .and_then(serde_json::Value::as_u64),
+            Some(1),
+            "held ticks must not inflate trajectory run counts"
+        );
+    }
+
+    // Tick 6: Urgent preempt (`opt_escape`) MUST execute AND appear in Tick 7's `recent_steps`.
+    *cereb_cfg
+        .selected_option
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = "opt_escape".to_owned();
+    body.send_perception(simple_perception(
+        6,
+        "urgent hazard while running opt_a",
+        Some(ActiveExecution {
+            action_id: "opt_a".to_owned(),
+            elapsed_ms: 150,
+            progress: Some(0.5),
+            interruptible: false,
+            stalled: false,
+        }),
+    ))
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.iter().any(|e| {
+                matches!(&e.payload, BodyExecutePayload::Discrete { option_id, .. } if option_id == "opt_escape")
+            })
+        })
+        .await,
+        "Preempted opt_escape must execute"
+    );
+
+    body.send_perception(simple_perception(7, "post-escape observation", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            cereb_cfg.step_requests.lock().await.len() >= 7
+        })
+        .await
+    );
+    {
+        let reqs = cereb_cfg.step_requests.lock().await;
+        let seventh_step = reqs.get(6).ok_or("expected 7th cerebellum step request")?;
+        let recent_steps = seventh_step
+            .get("recent_steps")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("expected recent_steps on tick 7")?;
+        let ids: Vec<&str> = recent_steps
+            .iter()
+            .filter_map(|r| r.get("action_id").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["opt_a", "opt_escape"],
+            "recent_steps must record only Executed and Preempted actions, never held opt_b"
+        );
+    }
+
+    body.disconnect().await;
+    mock_cereb.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 37: Cerebellum circuit-breaker half-open cooldown recovery & failover integrity:
+/// - Failover rebuilds `session_id` (per `stateful_session`) & `budget_ms` (per fallback `timeout_ms`)
+/// - Actual executed `cerebellum_id` propagates to trace & `SessionSnapshot.active_cerebellum_id`
+/// - Half-open recovery cooldown keeps primary open before 30s and probes/closes primary after 30s
+/// - Primary + fallback failure is treated as exhausted -> halts & escalates `cerebellum_unavailable`
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_37_cerebellum_failover_half_open_cooldown_and_exhaustion() -> TestResult {
+    let tmp = tempdir()?;
+    let cfg = EmbodiedRuntimeConfig {
+        default_max_rate_hz: 20,
+        circuit_breaker_threshold: 2,
+        default_cerebellum_timeout_ms: 900,
+        ..EmbodiedRuntimeConfig::default()
+    };
+    let harness = EmbodiedHarness::start(tmp.path(), cfg).await?;
+
+    let primary_cfg = MockCerebellumConfig::default();
+    *primary_cfg
+        .selected_option
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = "opt_a".to_owned();
+    primary_cfg.fail_requests.store(true, Ordering::Relaxed);
+    let primary_srv = MockCerebellumServer::start(primary_cfg.clone()).await?;
+
+    let fb_cfg = MockCerebellumConfig::default();
+    *fb_cfg
+        .selected_option
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = "opt_b".to_owned();
+    let fb_srv = MockCerebellumServer::start(fb_cfg.clone()).await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "fb_stateful".to_owned(),
+            display_name: Some("Stateful Fallback".to_owned()),
+            protocol: CerebellumProtocol::HttpCustom,
+            endpoint: Some(format!("{}/custom", fb_srv.base_url)),
+            model: None,
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            stateful_session: true,
+            timeout_ms: Some(1_234),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: None,
+            api_key: None,
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_cerebellum_upsert(&CerebellumUpsertRequest {
+            id: "primary_stateless".to_owned(),
+            display_name: Some("Stateless Primary".to_owned()),
+            protocol: CerebellumProtocol::HttpCustom,
+            endpoint: Some(format!("{}/custom", primary_srv.base_url)),
+            model: None,
+            supported_action_modes: vec![ActionMode::DiscreteChoice],
+            supports_vision: false,
+            action_space_id: None,
+            stateful_session: false,
+            timeout_ms: Some(456),
+            max_tokens: None,
+            reasoning_effort: None,
+            fallback_id: Some("fb_stateful".to_owned()),
+            api_key: None,
+            clear_api_key: false,
+            auth_header_name: None,
+            extra: Map::new(),
+            set_default_for_mode: None,
+        })
+        .await?;
+
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "failover_bot".to_owned(),
+            display_name: Some("Failover Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: Some("primary_stateless".to_owned()),
+            cerebellum_disabled: false,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(20),
+            ..Default::default()
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("failover_bot")
+        .await?;
+    let mut hs = make_handshake(
+        "failover_bot",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    hs.watchdog_ms = Some(30_000);
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("failover_bot")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("f1", cap_attach, json!({ "body_id": "failover_bot" })),
+        CapabilityCall::new(
+            "f2",
+            cap_dir,
+            json!({
+                "body_id": "failover_bot",
+                "intent": "Verify failover and half-open recovery"
+            }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("failover-hardening", "Verify failover hardening")
+                .with_parts(vec![Part::text("Attach and start.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // 1. Two perceptions trip `primary_stateless` -> failover invokes `fb_stateful` with rebuilt
+    //    `session_id` (non-null) and `budget_ms == 1234`, and stores `fb_stateful` as executed ID.
+    body.send_perception(simple_perception(1, "trip primary #1", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !primary_cfg.step_requests.lock().await.is_empty()
+        })
+        .await
+    );
+    body.send_perception(simple_perception(2, "trip primary #2 -> failover", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !fb_cfg.step_requests.lock().await.is_empty()
+        })
+        .await,
+        "tripped primary must fail over to fb_stateful"
+    );
+
+    {
+        let fb_reqs = fb_cfg.step_requests.lock().await;
+        let fb_req = &fb_reqs[0];
+        assert!(
+            fb_req
+                .get("session_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "failover to stateful fallback must rebuild non-empty session_id: {fb_req}"
+        );
+        assert_eq!(
+            fb_req.get("budget_ms").and_then(serde_json::Value::as_u64),
+            Some(1_234),
+            "failover must rebuild budget_ms from fallback spec timeout_ms"
+        );
+    }
+
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect("failover_bot")
+                .await
+                .is_ok_and(|s| s.active_cerebellum_id.as_deref() == Some("fb_stateful"))
+        })
+        .await,
+        "SessionSnapshot.active_cerebellum_id must reflect actual executed fallback cerebellum"
+    );
+    let trace_after_fb = harness
+        .admin
+        .embodied_session_trace(&SessionTraceRequest {
+            body_id: "failover_bot".to_owned(),
+            limit: Some(10),
+            after_step_sequence: None,
+        })
+        .await?;
+    assert!(
+        trace_after_fb.entries.iter().any(|e| {
+            e.cerebellum_id == "fb_stateful"
+                && e.selected_option_id.as_deref() == Some("opt_b")
+                && e.disposition == HysteresisDecisionKind::Executed
+        }),
+        "trace must record actual executed fallback cerebellum_id: {:?}",
+        trace_after_fb.entries
+    );
+
+    // 2. Half-open recovery cooldown: make primary healthy again; at +16s (<30s cooldown) primary
+    //    must still be skipped in favor of `fb_stateful`; at +32s (>=30s cooldown) half-open probe
+    //    hits primary, succeeds, and closes the circuit breaker automatically.
+    primary_cfg.fail_requests.store(false, Ordering::Relaxed);
+    let primary_calls_before_cooldown = primary_cfg.step_requests.lock().await.len();
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+
+    body.send_perception(simple_perception(3, "before half-open cooldown", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            fb_cfg.step_requests.lock().await.len() >= 2
+        })
+        .await,
+        "before cooldown elapses, fb_stateful must continue serving ticks"
+    );
+    assert_eq!(
+        primary_cfg.step_requests.lock().await.len(),
+        primary_calls_before_cooldown,
+        "open primary must not be probed before cooldown elapses"
+    );
+    assert!(
+        harness
+            .admin
+            .embodied_cerebellum_get("primary_stateless")
+            .await?
+            .circuit_open
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+
+    body.send_perception(simple_perception(4, "after half-open cooldown", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_cerebellum_get("primary_stateless")
+                .await
+                .is_ok_and(|c| !c.circuit_open && c.consecutive_failures == 0)
+        })
+        .await,
+        "half-open probe after cooldown must close primary circuit breaker on success"
+    );
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.executes.lock().await.iter().any(|e| {
+                matches!(&e.payload, BodyExecutePayload::Discrete { option_id, .. } if option_id == "opt_a")
+            })
+        })
+        .await,
+        "recovered primary must execute opt_a"
+    );
+
+    // 3. Primary + fallback failure must be treated as exhausted (halts & escalates immediately,
+    //    even if fallback's own failure count has not yet reached circuit_breaker_threshold).
+    primary_cfg.fail_requests.store(true, Ordering::Relaxed);
+    fb_cfg.fail_requests.store(true, Ordering::Relaxed);
+    let esc_before_exhaust = harness
+        .admin
+        .embodied_session_inspect("failover_bot")
+        .await?
+        .total_escalations;
+
+    body.send_perception(simple_perception(5, "both failing #1", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_cerebellum_get("primary_stateless")
+                .await
+                .is_ok_and(|c| c.consecutive_failures >= 1)
+        })
+        .await
+    );
+    body.send_perception(simple_perception(6, "both failing #2 -> exhausted", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect("failover_bot")
+                .await
+                .is_ok_and(|s| {
+                    s.state == SessionState::ReadyIdle
+                        && s.directive.is_none()
+                        && s.total_escalations > esc_before_exhaust
+                })
+        })
+        .await,
+        "primary+fallback failure must be treated as exhausted and halt+escalate cerebellum_unavailable"
+    );
+
+    body.disconnect().await;
+    primary_srv.shutdown().await;
+    fb_srv.shutdown().await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 38:
+/// - Per-directive `ttl_secs` timer expires during complete perception silence & Brain-only mode
+/// - `DialogueWatermarkState::end_brain_call` does NOT advance `brain_seen_seq` to `enqueued_seq`
+///   (only `on_before_infer` advances `enqueued_seq`)
+/// - Stale/superseded connections preserve grace-retained & newer-connection mounts, and
+///   `set_enabled(false)` / `body.remove` cleanly reap per-Body slow workers
+/// - Reverse-WS `accept_hdr_async` honors cancellation on shutdown despite slowloris TCP clients
+/// - `activity.rs` has no hardcoded Minecraft tool hint arms (`design_blueprint`, `inspect_blueprint`)
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_38_ttl_silence_brain_only_dialogue_watermark_ws_hardening_and_activity()
+-> TestResult {
+    use om_ext_embodied::BodyActivityPhase;
+    use proto::actor::Actor;
+    use proto::event::StreamFrame;
+    use proto::signal::Signal;
+
+    let tmp = tempdir()?;
+    let cfg = EmbodiedRuntimeConfig {
+        disconnect_grace_secs: 60,
+        ..EmbodiedRuntimeConfig::default()
+    };
+    let harness = EmbodiedHarness::start(tmp.path(), cfg).await?;
+
+    // Brain-only Body (`cerebellum_disabled = true`, no `default_activity`) with a locked mutating
+    // tool (`arm_step`) + remote skill so we can verify TTL timer, dialogue watermark, reconnect
+    // mount preservation, and activity scrubbing in one cohesive run.
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "brain_only_body".to_owned(),
+            display_name: Some("Brain-Only Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: None,
+            cerebellum_disabled: true,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(10),
+            ..Default::default()
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("brain_only_body")
+        .await?;
+
+    let make_body_hs = || {
+        let mut hs = make_handshake(
+            "brain_only_body",
+            false,
+            vec![ActionMode::DiscreteChoice],
+            vec![CapabilitySpec {
+                name: "arm_step".to_owned(),
+                description: "Serialized actuating step".to_owned(),
+                params_schema: json!({
+                    "type": "object",
+                    "properties": { "step": { "type": "string" } },
+                    "additionalProperties": false
+                }),
+                locks: vec!["exclusive_arm".to_owned()],
+                interrupt_policy: InterruptPolicy::Cancel,
+                exposure: None,
+                effect: proto::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
+            }],
+        );
+        hs.skills = vec![BodySkillSpec {
+            name: "brain-only-manual".to_owned(),
+            description: "Operational manual".to_owned(),
+            content: "# Manual\nUse arm_step carefully.".to_owned(),
+            files: vec![BodySkillFileSpec {
+                path: "notes.md".to_owned(),
+                content: "extra note".to_owned(),
+                executable: false,
+            }],
+            requires: Vec::new(),
+        }];
+        hs
+    };
+
+    let body1 = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, make_body_hs()).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("brain_only_body")
+                .await
+                .is_ok_and(|b| b.online && b.dynamic_group_name.is_some())
+        })
+        .await
+    );
+
+    // Supersede body1 immediately with body2 and disconnect body1 -> body2's dynamic group and
+    // skills must remain mounted (stale disconnect must not unmount newer connection).
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, make_body_hs()).await?;
+    body1.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after_supersede = harness.admin.embodied_body_get("brain_only_body").await?;
+    assert!(after_supersede.online);
+    assert_eq!(
+        after_supersede.dynamic_group_name.as_deref(),
+        Some(body_dynamic_group_name("brain_only_body").as_str())
+    );
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    let cap_dir = encode_remote_capability_name(
+        &harness.ext_source,
+        DEFAULT_EMBODIED_GROUP,
+        TOOL_SET_DIRECTIVE,
+    );
+    let dyn_group = body_dynamic_group_name("brain_only_body");
+    let cap_arm = encode_remote_capability_name(&harness.ext_source, &dyn_group, "arm_step");
+
+    // 1. Brain-only mode + complete perception silence: `ttl_secs: 1` MUST fire via the per-directive
+    //    timer without receiving any perception frames!
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("b1", cap_attach, json!({ "body_id": "brain_only_body" })),
+        CapabilityCall::new(
+            "b2",
+            cap_dir,
+            json!({
+                "body_id": "brain_only_body",
+                "intent": "Timed brain-only phase",
+                "ttl_secs": 1
+            }),
+        ),
+    ]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("brain-only-bot", "Test Brain-only TTL and watermark")
+                .with_parts(vec![Part::text("Attach and set timed directive.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    let before_ttl = harness
+        .admin
+        .embodied_session_inspect("brain_only_body")
+        .await?;
+    assert_eq!(before_ttl.state, SessionState::ReadyIdle);
+    assert!(before_ttl.directive.is_some());
+    let ttl_rev = before_ttl.directive_revision;
+
+    // Wait with ZERO perceptions sent; timer must expire directive and wake Brain with `directive_expired`.
+    assert!(
+        wait_until(Duration::from_secs(4), || async {
+            harness
+                .admin
+                .embodied_session_inspect("brain_only_body")
+                .await
+                .is_ok_and(|s| {
+                    s.directive_revision > ttl_rev
+                        && s.directive.is_none()
+                        && s.total_escalations >= 1
+                })
+        })
+        .await,
+        "per-directive ttl_secs timer must fire during perception silence and Brain-only mode"
+    );
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // 2. Dialogue watermark: two lock-serialized direct calls in ONE LLM step (zero BeforeInfer
+    //    between them). Dialogue #55 arrives and enqueues during call 1 (`dialogue_watermark: None`).
+    //    `end_brain_call()` must NOT advance `brain_seen_seq` to `enqueued_seq` (55), so call 2
+    //    must still receive `dialogue_watermark == Some(0)`, while call 3 on the next turn (after
+    //    `BeforeInfer` runs at turn start) receives `Some(55)`.
+    body.tool_calls.lock().await.clear();
+    body.tool_delay_ms.store(350, Ordering::Relaxed);
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("w1", cap_arm.clone(), json!({ "step": "first" })),
+        CapabilityCall::new("w2", cap_arm.clone(), json!({ "step": "second" })),
+    ]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Run serialized arm steps.")],
+            proto::event::Priority::High,
+            None,
+        )
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.tool_calls.lock().await.len() == 1
+        })
+        .await,
+        "first serialized arm_step call must start"
+    );
+    // Inject relevant dialogue while call 1 is in flight; dialogue worker enqueues it (`enqueued_seq = 55`).
+    body.send_event(BodyEvent::Dialogue {
+        batch_id: "end_brain_call_guard".to_owned(),
+        pending: false,
+        lines: vec![om_ext_embodied::Utterance {
+            sequence: 55,
+            received_at_ms: 1_797_100_000_055,
+            channel: om_ext_embodied::DialogueChannel::Public,
+            peer: None,
+            speaker: "Operator".to_owned(),
+            text: "Hold on before step two!".to_owned(),
+            relevant: true,
+            scene: json!({}),
+        }],
+    })
+    .await?;
+    // Allow dialogue worker to complete `bot_talk` (`enqueued_seq = 55`) while call 1 is still
+    // sleeping inside its 350ms delay (before call 1 exits and drops its `BrainCallGuard`).
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    body.tool_delay_ms.store(0, Ordering::Relaxed);
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // Start a fresh turn so `BeforeInfer` fires at turn start and advances `brain_seen_seq` to 55.
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "w3",
+        cap_arm,
+        json!({ "step": "third_after_before_infer" }),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Run third step after BeforeInfer.")],
+            proto::event::Priority::High,
+            None,
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+    {
+        let calls = body.tool_calls.lock().await;
+        assert_eq!(calls.len(), 3, "expected all 3 arm_step invocations");
+        assert_eq!(calls[0].dialogue_watermark, Some(0));
+        assert_eq!(
+            calls[1].dialogue_watermark,
+            Some(0),
+            "end_brain_call must not advance brain_seen_seq to enqueued_seq (55) before BeforeInfer"
+        );
+        assert_eq!(
+            calls[2].dialogue_watermark,
+            Some(55),
+            "next turn after BeforeInfer must advance brain_seen_seq to enqueued_seq (55)"
+        );
+    }
+
+    // 3. `activity.rs` must no longer have hardcoded Minecraft tool hint arms (`design_blueprint`,
+    //    `inspect_blueprint`).
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    body.activities.lock().await.clear();
+    let bot_actor = Actor::Bot {
+        id: bot.id.clone(),
+        name: "brain-only-bot".to_owned(),
+        role: Some("test".to_owned()),
+        hop: 0,
+    };
+    let signals = harness.kernel.signals();
+    signals.publish(Signal::Stream {
+        actor: bot_actor.clone(),
+        turn_id: 700,
+        frame: StreamFrame::CapabilityCall {
+            call_id: "mc_rm_1".to_owned(),
+            name: "ext_embodied_b_generic__design_blueprint".to_owned(),
+            args: json!({ "dry_run": true }),
+        },
+    });
+    signals.publish(Signal::Stream {
+        actor: bot_actor.clone(),
+        turn_id: 700,
+        frame: StreamFrame::CapabilityCall {
+            call_id: "mc_rm_2".to_owned(),
+            name: "ext_embodied_b_generic__inspect_blueprint".to_owned(),
+            args: json!({ "include_interior": true }),
+        },
+    });
+    signals.publish(Signal::Stream {
+        actor: bot_actor,
+        turn_id: 700,
+        frame: StreamFrame::End { event_id: Some(2) },
+    });
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body.activities
+                .lock()
+                .await
+                .last()
+                .is_some_and(|ev| ev.phase == BodyActivityPhase::Idle)
+        })
+        .await
+    );
+    {
+        let acts = body.activities.lock().await;
+        for ev in acts
+            .iter()
+            .filter(|e| e.phase == BodyActivityPhase::ToolRunning)
+        {
+            assert_eq!(
+                ev.tool_hint, None,
+                "removed Minecraft tool names must not produce hardcoded tool_hint: {ev:?}"
+            );
+        }
+    }
+
+    // 4. Slowloris raw TCP socket stalling inside `accept_hdr_async` must not block shutdown or
+    //    prevent clean disable/remove slow-worker reaping.
+    let _stalled_tcp = tokio::net::TcpStream::connect(harness.ws_addr).await?;
+    let disabled = harness
+        .admin
+        .embodied_body_set_enabled("brain_only_body", false)
+        .await?;
+    assert!(!disabled.spec.enabled);
+    assert!(!disabled.online);
+    let removed = harness
+        .admin
+        .embodied_body_remove("brain_only_body")
+        .await?;
+    assert!(removed.removed);
+
+    body.disconnect().await;
+    tokio::time::timeout(Duration::from_secs(4), harness.shutdown())
+        .await
+        .map_err(|_| "harness.shutdown hung on stalled reverse-WS handshake")?;
     Ok(())
 }

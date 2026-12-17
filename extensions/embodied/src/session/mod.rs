@@ -25,6 +25,7 @@ mod takeover;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use proto::capability::{InvocationChannel, encode_remote_capability_name, namespace_remote_group};
 use proto::event::{Part, StreamFrame};
@@ -34,7 +35,7 @@ use tokio::sync::{Mutex, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::body::{BodyRegistry, ToolProgressSender};
-use crate::cerebellum::{CerebellumRegistry, ResolvedCerebellum};
+use crate::cerebellum::{CerebellumRegistry, ResolvedCerebellum, StepExecutionError};
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
     ActionMode, BodyControlCommand, BodyControlMode, BodyEvent, BodyExecuteAck, BodyHandshake,
@@ -236,6 +237,7 @@ impl SessionCoordinator {
             session.control_revision = frame.control_revision;
             session.last_perception_sequence = frame.sequence;
             session.last_perception_at_ms = Some(frame.timestamp_ms);
+            session.last_perception_options_empty = frame.options.is_empty();
             session.last_summary_preview = Some(preview);
             Arc::clone(&session.perception_slot)
         };
@@ -276,6 +278,7 @@ impl SessionCoordinator {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             sessions.remove(body_id).and_then(|mut s| {
                 s.cancel_in_flight_step();
+                s.cancel_directive_timer();
                 s.cancel_all_tools();
                 s.bound_bot_id
             })
@@ -576,7 +579,7 @@ impl SessionCoordinator {
     /// incrementing `directive_revision`, and starting the S1 loop.
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn set_directive(
-        &self,
+        self: &Arc<Self>,
         bot_id: &BotId,
         args: SetDirectiveToolArgs,
         label_body_id: Option<&str>,
@@ -640,7 +643,8 @@ impl SessionCoordinator {
         }
 
         let now_ms = self.now_ms();
-        let expires_at_ms = args.ttl_secs.map(|ttl| {
+        let ttl_secs = args.ttl_secs;
+        let expires_at_ms = ttl_secs.map(|ttl| {
             now_ms.saturating_add(i64::try_from(ttl.saturating_mul(1_000)).unwrap_or(i64::MAX))
         });
 
@@ -649,7 +653,7 @@ impl SessionCoordinator {
             .cerebellums
             .resolve_for_session(&body_spec, &handshake)?;
 
-        let (_call_guard, reset_old, slot, prev_snapshot) = {
+        let (_call_guard, next_rev, reset_old, slot, prev_snapshot) = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -747,6 +751,7 @@ impl SessionCoordinator {
                 .map(|seq| BrainCallGuard::from_entered(&self.sessions, &body_id, seq));
             (
                 call_guard,
+                next_rev,
                 reset_old,
                 Arc::clone(&session.perception_slot),
                 prev_snapshot,
@@ -772,6 +777,8 @@ impl SessionCoordinator {
             return Err(err);
         }
 
+        self.arm_directive_timer(&body_id, next_rev, ttl_secs);
+
         if let Err(error) = self.persist_active_work(&body_id).await {
             warn!(%body_id, %error, "could not persist active work record");
         }
@@ -784,6 +791,88 @@ impl SessionCoordinator {
         Ok(DirectiveOutcome::Applied(Box::new(
             self.snapshot_for_body(&body_id),
         )))
+    }
+
+    /// Arms (or clears) a cancellable per-directive TTL timer so stage directives expire
+    /// deterministically even during perception silence or Brain-only mode (`cerebellum = none`).
+    fn arm_directive_timer(
+        self: &Arc<Self>,
+        body_id: &str,
+        expected_revision: u64,
+        ttl_secs: Option<u64>,
+    ) {
+        let timer_cancel = {
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = sessions.get_mut(body_id) else {
+                return;
+            };
+            if session.directive_revision != expected_revision {
+                return;
+            }
+            session.cancel_directive_timer();
+            let Some(secs) = ttl_secs else {
+                return;
+            };
+            let cancel = CancelToken::new();
+            session.directive_timer_cancel = Some(cancel.clone());
+            (cancel, secs)
+        };
+
+        let (cancel, secs) = timer_cancel;
+        let coordinator = Arc::clone(self);
+        let body_id_owned = body_id.to_owned();
+        // Clamp sleep duration to 1 year so extreme `ttl_secs` never overflows Tokio's timer wheel.
+        let sleep_dur = Duration::from_secs(secs.min(86_400 * 365));
+        tokio::spawn(async move {
+            if cancel
+                .run_until_cancelled(tokio::time::sleep(sleep_dur))
+                .await
+                .is_none()
+            {
+                return;
+            }
+            let notify_brain =
+                coordinator.should_notify_directive_expiry(&body_id_owned, expected_revision);
+            coordinator
+                .handle_directive_expired(&body_id_owned, expected_revision, notify_brain)
+                .await;
+        });
+    }
+
+    fn should_notify_directive_expiry(&self, body_id: &str, expected_revision: u64) -> bool {
+        let last_empty = {
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(s) = sessions.get(body_id) else {
+                return false;
+            };
+            if s.directive_revision != expected_revision {
+                return false;
+            }
+            s.last_perception_at_ms.is_some() && s.last_perception_options_empty
+        };
+        if !last_empty {
+            return true;
+        }
+        let Some(body_spec) = self.bodies.get_spec(body_id) else {
+            return true;
+        };
+        let Some(handshake) = self.bodies.handshake(body_id) else {
+            return true;
+        };
+        let is_discrete = handshake.supported_action_modes == [ActionMode::DiscreteChoice]
+            || self
+                .cerebellums
+                .resolve_for_session(&body_spec, &handshake)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.action_mode == ActionMode::DiscreteChoice);
+        !is_discrete
     }
 
     /// Stops Cerebellum execution and Body actuation while retaining the Bot's write lease.
@@ -1399,8 +1488,17 @@ impl SessionCoordinator {
         }
     }
 
-    /// Stops all per-Body control loops and dialogue workers cleanly on daemon shutdown.
+    /// Stops all per-Body control loops, directive timers, and dialogue workers cleanly on daemon shutdown.
     pub(crate) async fn shutdown_all(&self) {
+        {
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for s in sessions.values_mut() {
+                s.cancel_directive_timer();
+            }
+        }
         let tasks: Vec<LoopTaskHandle> = {
             let mut guard = self.loop_tasks.lock().await;
             std::mem::take(&mut *guard).into_values().collect()
@@ -1728,20 +1826,41 @@ impl SessionCoordinator {
         self.bodies.resolve_cerebellum_frames(body_id, refs)
     }
 
+    /// Updates `last_used_cerebellum_id` when failover executes a different Cerebellum than initially resolved.
+    pub(crate) fn record_executed_cerebellum(
+        &self,
+        body_id: &str,
+        expected_directive_rev: u64,
+        cerebellum_id: &str,
+    ) {
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s) = sessions.get_mut(body_id)
+            && s.directive_revision == expected_directive_rev
+        {
+            s.last_used_cerebellum_id = Some(cerebellum_id.to_owned());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_cerebellum_step(
         &self,
         resolved: &ResolvedCerebellum,
         handshake: &BodyHandshake,
         req: &CerebellumStepRequest,
+        remote_session_id: &str,
         default_timeout_ms: u64,
         circuit_breaker_threshold: u32,
         cancel: &CancelToken,
-    ) -> Result<CerebellumStepResponse> {
+    ) -> std::result::Result<CerebellumStepResponse, StepExecutionError> {
         self.cerebellums
             .execute_step(
                 resolved,
                 handshake,
                 req,
+                remote_session_id,
                 default_timeout_ms,
                 circuit_breaker_threshold,
                 cancel,
@@ -1968,6 +2087,7 @@ impl SessionCoordinator {
         cerebellum_id: &str,
         option_count: usize,
         error: &str,
+        exhausted: bool,
     ) {
         self.record_trace(
             body_id,
@@ -1993,11 +2113,8 @@ impl SessionCoordinator {
                 note: Some(format!("step failed: {error}")),
             },
         );
-        // Check if the cerebellum circuit is now open and no fallback remains.
-        if let Ok(summary) = self.cerebellums.get(cerebellum_id)
-            && summary.circuit_open
-            && summary.spec.fallback_id.is_none()
-        {
+        // Halt and escalate whenever all available Cerebellum candidates (primary + fallback) are exhausted.
+        if exhausted {
             self.halt_and_escalate_unavailable(body_id, error).await;
         }
     }

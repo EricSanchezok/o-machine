@@ -145,6 +145,10 @@ pub const MAX_FS_LIST_DEPTH: usize = 8;
 
 /// Default synchronous wait window (`20` seconds) when `exec` omits `yield_ms`.
 pub const DEFAULT_YIELD_MS: u64 = 20_000;
+/// Hard safety ceiling (`1` hour) for caller-requested `exec.yield_ms` to prevent monotonic clock overflow.
+pub const MAX_YIELD_MS: u64 = 3_600_000;
+/// Hard safety ceiling (`1` hour) for caller-requested `proc.wait_ms` to prevent monotonic clock overflow.
+pub const MAX_WAIT_MS: u64 = 3_600_000;
 /// Default per-response inline UTF-8 output budget (`64 KiB`).
 pub const DEFAULT_INLINE_OUTPUT_BYTES: usize = 64 * 1024;
 /// Default per-process bounded in-memory output ring capacity (`256 KiB`).
@@ -459,28 +463,40 @@ impl Default for WorkspaceLimits {
 }
 
 impl WorkspaceLimits {
+    /// Returns the effective upper bound for caller-requested `exec.yield_ms` (narrowed by
+    /// `max_yield_ms` when non-zero, otherwise capped at [`MAX_YIELD_MS`]).
+    #[must_use]
+    pub fn effective_max_yield_ms(&self) -> u64 {
+        if self.max_yield_ms > 0 {
+            self.max_yield_ms.min(MAX_YIELD_MS)
+        } else {
+            MAX_YIELD_MS
+        }
+    }
+
+    /// Returns the effective upper bound for caller-requested `proc.wait_ms` (narrowed by
+    /// `max_wait_ms` when non-zero, otherwise capped at [`MAX_WAIT_MS`]).
+    #[must_use]
+    pub fn effective_max_wait_ms(&self) -> u64 {
+        if self.max_wait_ms > 0 {
+            self.max_wait_ms.min(MAX_WAIT_MS)
+        } else {
+            MAX_WAIT_MS
+        }
+    }
+
     /// Resolves the effective synchronous yield window for an `exec` call.
     #[must_use]
     pub fn resolve_yield_duration(&self, requested_ms: Option<u64>) -> Duration {
         let raw = requested_ms.unwrap_or(self.default_yield_ms);
-        let effective = if self.max_yield_ms > 0 {
-            raw.min(self.max_yield_ms)
-        } else {
-            raw
-        };
-        Duration::from_millis(effective)
+        Duration::from_millis(raw.min(self.effective_max_yield_ms()))
     }
 
     /// Resolves the effective wait duration for a `proc` call.
     #[must_use]
     pub fn resolve_wait_duration(&self, requested_ms: Option<u64>) -> Duration {
         let raw = requested_ms.unwrap_or(0);
-        let effective = if self.max_wait_ms > 0 {
-            raw.min(self.max_wait_ms)
-        } else {
-            raw
-        };
-        Duration::from_millis(effective)
+        Duration::from_millis(raw.min(self.effective_max_wait_ms()))
     }
 
     /// Returns the effective inline UTF-8 cap (floored to `512` bytes so diagnostics remain readable).

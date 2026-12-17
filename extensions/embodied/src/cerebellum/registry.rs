@@ -14,12 +14,13 @@ use std::time::Duration;
 use proto::identity::FieldPatch;
 use sdk::CancelToken;
 use serde_json::Value;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::cerebellum::catalog::ModelDiscoveryCache;
 use crate::cerebellum::driver::build_driver;
 use crate::contract::{
-    ActionMode, BodyHandshake, BodySpec, CerebellumDiscoverModelsRequest,
+    ActionMode, BodyHandshake, BodySpec, CerebellumChunkSpec, CerebellumDiscoverModelsRequest,
     CerebellumDiscoverModelsResponse, CerebellumDraftSpec, CerebellumListRequest,
     CerebellumListResponse, CerebellumPatchRequest, CerebellumSpec, CerebellumStepRequest,
     CerebellumStepResponse, CerebellumSummary, CerebellumTestReport, CerebellumTestRequest,
@@ -31,12 +32,53 @@ use crate::contract::{
 use crate::host_port::{EmbodiedHostPort, emit_typed_signal};
 use crate::vault::EmbodiedVault;
 
+/// Cooldown before a tripped Cerebellum circuit breaker transitions to half-open recovery
+/// and permits a single probe attempt.
+const DEFAULT_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Default, Clone)]
 struct CerebellumHealth {
     consecutive_failures: u32,
     circuit_open: bool,
+    circuit_opened_at: Option<Instant>,
+    half_open_in_flight: bool,
     last_latency_ms: Option<u64>,
     last_error: Option<String>,
+}
+
+impl CerebellumHealth {
+    fn is_blocking(&self, cooldown: Duration, now: Instant) -> bool {
+        if !self.circuit_open {
+            return false;
+        }
+        if self.half_open_in_flight {
+            return true;
+        }
+        self.circuit_opened_at
+            .is_none_or(|opened_at| now.saturating_duration_since(opened_at) < cooldown)
+    }
+}
+
+/// RAII guard clearing `half_open_in_flight` even if a half-open probe is cancelled or fails.
+struct HalfOpenAttemptGuard<'a> {
+    health: &'a RwLock<BTreeMap<String, CerebellumHealth>>,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for HalfOpenAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self
+            .health
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(&self.id) {
+            entry.half_open_in_flight = false;
+        }
+    }
 }
 
 /// Resolved remote Cerebellum and negotiated [`ActionMode`] ready for step execution.
@@ -46,12 +88,22 @@ pub(crate) struct ResolvedCerebellum {
     pub(crate) action_mode: ActionMode,
 }
 
+/// Failure outcome from [`CerebellumRegistry::execute_step`], carrying the actual last attempted
+/// `cerebellum_id` and whether all available candidates (including failover) were exhausted.
+#[derive(Debug)]
+pub(crate) struct StepExecutionError {
+    pub(crate) error: EmbodiedError,
+    pub(crate) cerebellum_id: String,
+    pub(crate) exhausted: bool,
+}
+
 /// Multi-model remote Cerebellum registry (`100%` remote API-driven).
 pub(crate) struct CerebellumRegistry {
     host: Arc<dyn EmbodiedHostPort>,
     vault: Arc<EmbodiedVault>,
     http: reqwest::Client,
     discovery_cache: ModelDiscoveryCache,
+    circuit_cooldown: Duration,
     specs: RwLock<BTreeMap<String, CerebellumSpec>>,
     mode_defaults: RwLock<BTreeMap<ActionMode, String>>,
     health: RwLock<BTreeMap<String, CerebellumHealth>>,
@@ -83,6 +135,7 @@ impl CerebellumRegistry {
             vault,
             http,
             discovery_cache: ModelDiscoveryCache::new(),
+            circuit_cooldown: DEFAULT_CIRCUIT_COOLDOWN,
             specs: RwLock::new(BTreeMap::new()),
             mode_defaults: RwLock::new(BTreeMap::new()),
             health: RwLock::new(BTreeMap::new()),
@@ -709,7 +762,9 @@ impl CerebellumRegistry {
             return Ok(None);
         };
 
-        // Walk primary -> fallback_id chain skipping open-circuit entries.
+        // Walk primary -> fallback_id chain skipping open-circuit entries whose half-open
+        // recovery cooldown has not yet elapsed.
+        let now = Instant::now();
         let specs = self
             .specs
             .read()
@@ -730,12 +785,14 @@ impl CerebellumRegistry {
                 EmbodiedError::NotFound(format!("configured cerebellum '{id}' is not registered"))
             })?;
             let action_mode = resolve_compatible_action_mode(handshake, spec)?;
-            let is_open = health.get(id).is_some_and(|h| h.circuit_open);
+            let is_blocking = health
+                .get(id)
+                .is_some_and(|h| h.is_blocking(self.circuit_cooldown, now));
             let candidate = ResolvedCerebellum {
                 spec: spec.clone(),
                 action_mode,
             };
-            if !is_open {
+            if !is_blocking {
                 return Ok(Some(candidate));
             }
             cursor = spec.fallback_id.as_deref();
@@ -747,51 +804,112 @@ impl CerebellumRegistry {
         )))
     }
 
-    /// Executes one remote Cerebellum step with automatic circuit-breaker accounting and single-hop
-    /// failover to `fallback_id` when the primary trips the threshold.
+    /// Executes one remote Cerebellum step with automatic circuit-breaker accounting, half-open
+    /// probe tracking, and cycle-safe failover along `fallback_id` when the primary trips.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) async fn execute_step(
         &self,
         resolved: &ResolvedCerebellum,
         handshake: &BodyHandshake,
         req: &CerebellumStepRequest,
+        remote_session_id: &str,
         default_timeout_ms: u64,
         circuit_breaker_threshold: u32,
         cancel: &CancelToken,
-    ) -> Result<CerebellumStepResponse> {
-        match self
-            .invoke_once(&resolved.spec, req, default_timeout_ms, cancel)
-            .await
-        {
-            Ok(resp) => {
+    ) -> std::result::Result<CerebellumStepResponse, StepExecutionError> {
+        let primary_res = {
+            let _half_open_guard = self.begin_half_open_attempt(&resolved.spec.id);
+            self.invoke_once(&resolved.spec, req, default_timeout_ms, cancel)
+                .await
+        };
+        match primary_res {
+            Ok(mut resp) => {
+                resp.cerebellum_id.clone_from(&resolved.spec.id);
                 self.record_success(&resolved.spec.id, resp.latency_ms);
                 Ok(resp)
             }
-            Err(EmbodiedError::Cancelled) => Err(EmbodiedError::Cancelled),
-            Err(EmbodiedError::InvalidArgument(msg)) => Err(EmbodiedError::InvalidArgument(msg)),
+            Err(EmbodiedError::Cancelled) => Err(StepExecutionError {
+                error: EmbodiedError::Cancelled,
+                cerebellum_id: resolved.spec.id.clone(),
+                exhausted: false,
+            }),
+            Err(EmbodiedError::InvalidArgument(msg)) => Err(StepExecutionError {
+                error: EmbodiedError::InvalidArgument(msg),
+                cerebellum_id: resolved.spec.id.clone(),
+                exhausted: false,
+            }),
             Err(primary_err) => {
                 let tripped = self.record_failure(
                     &resolved.spec.id,
                     &primary_err.to_string(),
                     circuit_breaker_threshold,
                 );
-                if tripped
-                    && let Some(ref fb_id) = resolved.spec.fallback_id
-                    && let Some(fb_spec) = self.get_spec(fb_id)
-                    && resolve_compatible_action_mode(handshake, &fb_spec).is_ok()
-                {
+                if !tripped {
+                    return Err(StepExecutionError {
+                        error: primary_err,
+                        cerebellum_id: resolved.spec.id.clone(),
+                        exhausted: false,
+                    });
+                }
+
+                let mut visited = BTreeSet::new();
+                visited.insert(resolved.spec.id.clone());
+                let mut cursor = resolved.spec.fallback_id.clone();
+                let mut last_err = primary_err;
+                let mut last_id = resolved.spec.id.clone();
+
+                while let Some(fb_id) = cursor.take() {
+                    if !visited.insert(fb_id.clone()) {
+                        break;
+                    }
+                    let Some(fb_spec) = self.get_spec(&fb_id) else {
+                        break;
+                    };
+                    cursor.clone_from(&fb_spec.fallback_id);
+
+                    let Ok(fb_mode) = resolve_compatible_action_mode(handshake, &fb_spec) else {
+                        continue;
+                    };
+                    if self.is_circuit_blocking(&fb_spec.id) {
+                        warn!(
+                            primary = %resolved.spec.id,
+                            fallback = %fb_spec.id,
+                            "skipping failover cerebellum whose circuit breaker is open"
+                        );
+                        continue;
+                    }
+
                     warn!(
                         primary = %resolved.spec.id,
                         fallback = %fb_spec.id,
-                        error = %primary_err,
+                        error = %last_err,
                         "cerebellum circuit tripped; failing over to fallback_id"
                     );
-                    match self
-                        .invoke_once(&fb_spec, req, default_timeout_ms, cancel)
-                        .await
-                    {
-                        Ok(fb_resp) => {
+                    let fb_req = build_failover_request(
+                        req,
+                        &fb_spec,
+                        fb_mode,
+                        handshake,
+                        remote_session_id,
+                        default_timeout_ms,
+                    );
+                    let fb_outcome = {
+                        let _fb_half_open_guard = self.begin_half_open_attempt(&fb_spec.id);
+                        self.invoke_once(&fb_spec, &fb_req, default_timeout_ms, cancel)
+                            .await
+                    };
+                    match fb_outcome {
+                        Ok(mut fb_resp) => {
+                            fb_resp.cerebellum_id.clone_from(&fb_spec.id);
                             self.record_success(&fb_spec.id, fb_resp.latency_ms);
                             return Ok(fb_resp);
+                        }
+                        Err(EmbodiedError::Cancelled) => {
+                            return Err(StepExecutionError {
+                                error: EmbodiedError::Cancelled,
+                                cerebellum_id: fb_spec.id,
+                                exhausted: false,
+                            });
                         }
                         Err(fb_err) => {
                             let _ = self.record_failure(
@@ -799,12 +917,49 @@ impl CerebellumRegistry {
                                 &fb_err.to_string(),
                                 circuit_breaker_threshold,
                             );
-                            return Err(fb_err);
+                            last_err = fb_err;
+                            last_id = fb_spec.id;
                         }
                     }
                 }
-                Err(primary_err)
+
+                // Primary tripped and no fallback candidate succeeded (either none configured,
+                // fallback circuits were already open/incompatible, or fallback also failed).
+                Err(StepExecutionError {
+                    error: last_err,
+                    cerebellum_id: last_id,
+                    exhausted: true,
+                })
             }
+        }
+    }
+
+    fn is_circuit_blocking(&self, id: &str) -> bool {
+        let now = Instant::now();
+        self.health
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .is_some_and(|h| h.is_blocking(self.circuit_cooldown, now))
+    }
+
+    fn begin_half_open_attempt(&self, id: &str) -> HalfOpenAttemptGuard<'_> {
+        let mut health = self
+            .health
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let armed = health.get_mut(id).is_some_and(|entry| {
+            if entry.circuit_open && !entry.half_open_in_flight {
+                entry.half_open_in_flight = true;
+                true
+            } else {
+                false
+            }
+        });
+        HalfOpenAttemptGuard {
+            health: &self.health,
+            id: id.to_owned(),
+            armed,
         }
     }
 
@@ -878,6 +1033,8 @@ impl CerebellumRegistry {
         let was_open = entry.circuit_open;
         entry.consecutive_failures = 0;
         entry.circuit_open = false;
+        entry.circuit_opened_at = None;
+        entry.half_open_in_flight = false;
         entry.last_latency_ms = Some(latency_ms);
         entry.last_error = None;
         was_open
@@ -891,8 +1048,10 @@ impl CerebellumRegistry {
         let entry = health.entry(id.to_owned()).or_default();
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         entry.last_error = Some(err.to_owned());
+        entry.half_open_in_flight = false;
         if entry.consecutive_failures >= threshold.max(1) {
             entry.circuit_open = true;
+            entry.circuit_opened_at = Some(Instant::now());
             true
         } else {
             false
@@ -914,4 +1073,38 @@ impl CerebellumRegistry {
             last_error: h.last_error,
         }
     }
+}
+
+fn build_failover_request(
+    primary_req: &CerebellumStepRequest,
+    fb_spec: &CerebellumSpec,
+    fb_mode: ActionMode,
+    handshake: &BodyHandshake,
+    remote_session_id: &str,
+    default_timeout_ms: u64,
+) -> CerebellumStepRequest {
+    let mut fb_req = primary_req.clone();
+    fb_req.session_id = fb_spec
+        .stateful_session
+        .then(|| remote_session_id.to_owned());
+    fb_req.budget_ms = fb_spec.timeout_ms.unwrap_or(default_timeout_ms);
+    fb_req.action_request.mode = fb_mode;
+    if fb_mode != ActionMode::ActionChunk {
+        fb_req.action_request.chunk_spec = None;
+    } else if fb_req.action_request.chunk_spec.is_none() {
+        fb_req.action_request.chunk_spec =
+            handshake
+                .action_space_spec
+                .as_ref()
+                .map(|space| CerebellumChunkSpec {
+                    action_space_id: space.action_space_id.clone(),
+                    dt_ms: space.dt_ms,
+                    horizon: space.horizon,
+                    rtc_frozen_prefix: Vec::new(),
+                });
+    }
+    if !fb_spec.supports_vision {
+        fb_req.perception.frames.clear();
+    }
+    fb_req
 }

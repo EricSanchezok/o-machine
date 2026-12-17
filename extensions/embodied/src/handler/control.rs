@@ -74,6 +74,7 @@ impl EmbodiedManager {
             .bodies
             .disconnect_and_unmount(body_id, reason, !sent_soft_pause)
             .await;
+        self.reap_slow_worker(body_id).await;
         if caps_changed {
             self.sync_all_capabilities().await;
         }
@@ -283,6 +284,7 @@ impl EmbodiedManager {
                 let req: BodyIdRequest = decode_args(payload)?;
                 self.sessions.remove_body_session(&req.body_id).await;
                 let (removed, group_removed) = self.bodies.remove(&req.body_id).await?;
+                self.reap_slow_worker(&req.body_id).await;
                 if group_removed {
                     self.sync_all_capabilities().await;
                 }

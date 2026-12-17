@@ -109,7 +109,7 @@ kernel.workspace = true
 om-ext-realtime = { path = "../realtime", default-features = false, features = ["host", "client"] }
 storage = { workspace = true, features = ["in-memory"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 tokio-tungstenite.workspace = true
 toml.workspace = true
 

@@ -97,6 +97,7 @@ enum SlowBodyWork {
 }
 
 struct SlowBodyWorker {
+    cancel: CancelToken,
     tx: mpsc::UnboundedSender<SlowBodyWork>,
     join: JoinHandle<()>,
 }
@@ -343,6 +344,7 @@ impl EmbodiedManager {
             std::mem::take(&mut *guard).into_values().collect()
         };
         for worker in workers {
+            worker.cancel.cancel();
             drop(worker.tx);
             let _ = worker.join.await;
         }
@@ -572,6 +574,21 @@ requires: Vec::new(),
         *self.grace_task.lock().await = Some(grace_handle);
     }
 
+    pub(super) async fn reap_slow_worker(&self, body_id: &str) {
+        let worker = {
+            let mut guard = self
+                .slow_workers
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(body_id)
+        };
+        if let Some(worker) = worker {
+            worker.cancel.cancel();
+            drop(worker.tx);
+            let _ = worker.join.await;
+        }
+    }
+
     fn enqueue_slow_body_work(self: &Arc<Self>, body_id: &str, work: SlowBodyWork) {
         let tx = {
             let mut workers = self
@@ -586,14 +603,17 @@ requires: Vec::new(),
                 let (tx, mut rx) = mpsc::unbounded_channel::<SlowBodyWork>();
                 let mgr = Arc::clone(self);
                 let cancel = self.lifecycle_cancel.child();
+                let worker_cancel = cancel.clone();
                 let join = tokio::spawn(async move {
-                    while let Some(Some(task)) = cancel.run_until_cancelled(rx.recv()).await {
+                    while let Some(Some(task)) = worker_cancel.run_until_cancelled(rx.recv()).await
+                    {
                         mgr.process_slow_body_work(task).await;
                     }
                 });
                 workers.insert(
                     body_id.to_owned(),
                     SlowBodyWorker {
+                        cancel,
                         tx: tx.clone(),
                         join,
                     },
@@ -837,6 +857,14 @@ requires: Vec::new(),
                 } else {
                     (false, None)
                 };
+                if !was_current && !self.bodies.is_enabled(&body_id) {
+                    // Body was already disabled or removed; fail any residual waiters in-memory
+                    // without re-spawning a reaped slow worker.
+                    self.bodies
+                        .fail_pending_for_connection(&body_id, connection_id)
+                        .await;
+                    return;
+                }
                 self.enqueue_slow_body_work(
                     &body_id,
                     SlowBodyWork::Disconnected {

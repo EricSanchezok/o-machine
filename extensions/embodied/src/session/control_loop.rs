@@ -554,6 +554,7 @@ async fn process_single_tick(
             &ctx.resolved,
             &ctx.handshake,
             &step_req,
+            &ctx.remote_session_id,
             ctx.runtime_cfg.default_cerebellum_timeout_ms,
             ctx.runtime_cfg.circuit_breaker_threshold,
             &ctx.step_cancel,
@@ -561,13 +562,14 @@ async fn process_single_tick(
         .await
     {
         Ok(resp) => resp,
-        Err(EmbodiedError::Cancelled) => return,
-        Err(err) => {
+        Err(step_err) if matches!(step_err.error, EmbodiedError::Cancelled) => return,
+        Err(step_err) => {
             coordinator.reset_steady_state(body_id);
             warn!(
                 body_id = %body_id,
-                cerebellum_id = %ctx.resolved.spec.id,
-                error = %err,
+                cerebellum_id = %step_err.cerebellum_id,
+                exhausted = step_err.exhausted,
+                error = %step_err.error,
                 "remote cerebellum step failed"
             );
             coordinator
@@ -576,14 +578,23 @@ async fn process_single_tick(
                     ctx.directive.directive_revision,
                     step_sequence,
                     frame.sequence,
-                    &ctx.resolved.spec.id,
+                    &step_err.cerebellum_id,
                     frame.options.len(),
-                    &err.to_string(),
+                    &step_err.error.to_string(),
+                    step_err.exhausted,
                 )
                 .await;
             return;
         }
     };
+
+    if response.cerebellum_id != ctx.resolved.spec.id {
+        coordinator.record_executed_cerebellum(
+            body_id,
+            ctx.directive.directive_revision,
+            &response.cerebellum_id,
+        );
+    }
 
     // Optimistic version check & S1/S2 arbitration AFTER remote RTT completes.
     let (current_rev, current_state, current_control_rev) =
@@ -893,10 +904,9 @@ async fn process_single_tick(
         ActionMode::DiscreteChoice | ActionMode::StructuredCommand
     ) && matches!(
         disposition,
-        HysteresisDecisionKind::Executed
-            | HysteresisDecisionKind::HeldByCommitWindow
-            | HysteresisDecisionKind::HeldByNonInterruptible
-    ) && escalation_decision.is_none()
+        HysteresisDecisionKind::Executed | HysteresisDecisionKind::Preempted
+    ) && execute_sequence.is_some()
+        && escalation_decision.is_none()
         && !frame.active_execution.as_ref().is_some_and(|a| a.stalled)
         && execute_status.is_none_or(|s| s == BodyExecuteStatus::Accepted))
     .then(|| {
@@ -914,6 +924,16 @@ async fn process_single_tick(
             })
     })
     .flatten();
+
+    let committed_fps = if response.cerebellum_id == ctx.resolved.spec.id {
+        continuation_fps
+    } else {
+        compute_continuation_fingerprints(
+            &step_req,
+            frame.control_revision,
+            &response.cerebellum_id,
+        )
+    };
 
     coordinator.record_trace(
         body_id,
@@ -948,7 +968,7 @@ async fn process_single_tick(
     if let Some(committed) = steady_decision {
         coordinator.record_steady_state_sample(
             body_id,
-            continuation_fps,
+            committed_fps,
             committed,
             frame.active_execution.as_ref(),
         );

@@ -204,6 +204,7 @@ impl WorkspaceManager {
             max_exited_retained: config.limits.max_exited_retained,
             exited_ttl_secs: config.limits.exited_ttl_secs,
         };
+        fallback_config.validate()?;
 
         let (default_root, workspaces) =
             open_default_workspace_map(&config.default_workdir, &effective_child_env)?;
@@ -1592,7 +1593,9 @@ impl ExtensionHandler for WorkspaceManager {
         let capabilities_changed = prev.allow_skill_write != next_cfg.allow_skill_write
             || prev.mirror_profile != next_mirror_profile
             || prev.sandbox.effective_level != next_sandbox.effective_level
-            || prev.limits.default_yield_ms != next_limits.default_yield_ms;
+            || prev.limits.default_yield_ms != next_limits.default_yield_ms
+            || prev.limits.effective_max_yield_ms() != next_limits.effective_max_yield_ms()
+            || prev.limits.effective_max_wait_ms() != next_limits.effective_max_wait_ms();
 
         {
             let mut live = self
@@ -2528,6 +2531,7 @@ fn exec_capability_spec(
 ) -> CapabilitySpec {
     let inline_budget = format_byte_budget(limits.effective_inline_output_bytes());
     let default_yield_ms = limits.default_yield_ms;
+    let max_yield_ms = limits.effective_max_yield_ms();
 
     let mut description = format!(
         "Execute a shell command inside your assigned workspace (see `<workspace_context>` for root and any extra directories). Each call spawns a fresh shell process \
@@ -2566,7 +2570,10 @@ fn exec_capability_spec(
                 "yield_ms": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": format!("Milliseconds to wait synchronously before handing off to background (default {default_yield_ms}; 0 hands off immediately unless the command already exited).")
+                    "maximum": max_yield_ms,
+                    "description": format!(
+                        "Bounded synchronous wait window in milliseconds (exact parameter name `yield_ms`; default {default_yield_ms}, max {max_yield_ms}). Returns immediately when the command exits; if still running after `yield_ms`, hands off to background and returns `proc_id` (0 hands off immediately unless already exited)."
+                    )
                 },
                 "background": {
                     "type": "boolean",
@@ -2591,7 +2598,8 @@ fn exec_capability_spec(
     }
 }
 
-fn proc_capability_spec() -> CapabilitySpec {
+fn proc_capability_spec(limits: &WorkspaceLimits) -> CapabilitySpec {
+    let max_wait_ms = limits.effective_max_wait_ms();
     CapabilitySpec {
         name: TOOL_PROC.to_owned(),
         description: "Inspect, interact with, or terminate background processes you spawned. \
@@ -2618,7 +2626,10 @@ fn proc_capability_spec() -> CapabilitySpec {
                 "wait_ms": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Wait up to wait_ms for new output or exit (0 or omitted polls immediately; returns immediately if unread output is already buffered)."
+                    "maximum": max_wait_ms,
+                    "description": format!(
+                        "Bounded wait window in milliseconds for new output or exit (max {max_wait_ms}; 0 or omitted polls immediately; returns immediately if unread output is already buffered)."
+                    )
                 },
                 "kill": {
                     "type": "boolean",
@@ -2726,7 +2737,7 @@ fn build_node_capability_group(
 
     let mut entries = Vec::with_capacity(if allow_skill_write { 6 } else { 4 });
     entries.push(exec_capability_spec(sandbox, limits, has_call_cli));
-    entries.push(proc_capability_spec());
+    entries.push(proc_capability_spec(limits));
     entries.extend(blob_capability_specs());
     if allow_skill_write {
         entries.extend(skill_write_capability_specs());

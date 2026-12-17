@@ -65,7 +65,14 @@ impl SessionCoordinator {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let s = sessions.get_mut(body_id)?;
-        if s.directive_revision != revision {
+        if s.directive_revision != revision
+            || s.directive.is_none()
+            || s.is_safety_locked()
+            || matches!(
+                s.state,
+                SessionState::Detached | SessionState::PausedByHuman | SessionState::EmergencyHold
+            )
+        {
             return None;
         }
         let expired_was_brain_directive = !s.is_default_activity;

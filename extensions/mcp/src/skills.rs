@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -23,6 +24,7 @@ use rmcp::model::{
     ReadResourceRequestParams, ResourceContents, Skill, SkillResource, SkillResources,
 };
 use rmcp::service::{Peer, RoleClient};
+use sdk::CancelToken;
 use tracing::warn;
 
 use crate::contract::{McpServerSpec, McpSkillMountStatus, McpSkillSummary};
@@ -160,19 +162,25 @@ pub(crate) fn summaries_blocked_by_pin(planned: &PlannedSkillBundle) -> Vec<McpS
 }
 
 /// Materializes all `planned.candidates` into `BlobStore` with proof-of-possession verification,
-/// `SKILL.md` frontmatter integrity checks, and bounded 8-way concurrent `resources/read` + upload.
+/// `SKILL.md` frontmatter integrity checks, bounded 8-way concurrent `resources/read` + upload,
+/// and per-read `read_timeout` selected against `shutdown`.
 pub(crate) async fn materialize_server_skills(
     server_name: &str,
     peer: &Peer<RoleClient>,
     host: &Arc<GatewayMcpHostPort>,
     planned: &PlannedSkillBundle,
     cache: &mut VerifiedSkillBlobCache,
+    read_timeout: Duration,
+    shutdown: &CancelToken,
 ) -> MaterializedSkillBundle {
     let mut specs = Vec::with_capacity(planned.candidates.len());
     let mut summaries = planned.skipped.clone();
 
     for candidate in &planned.candidates {
-        match materialize_single_skill(peer, host, candidate, cache).await {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        match materialize_single_skill(peer, host, candidate, cache, read_timeout, shutdown).await {
             Ok(spec) => {
                 summaries.push(McpSkillSummary {
                     raw_name: candidate.raw_name.clone(),
@@ -359,6 +367,8 @@ async fn materialize_single_skill(
     host: &Arc<GatewayMcpHostPort>,
     candidate: &PlannedSkill,
     cache: &mut VerifiedSkillBlobCache,
+    read_timeout: Duration,
+    shutdown: &CancelToken,
 ) -> std::result::Result<RemoteSkillSpec, String> {
     let expected_name = candidate.raw_name.clone();
     let expected_desc = candidate.description.clone();
@@ -388,6 +398,7 @@ async fn materialize_single_skill(
                 let host = Arc::clone(host);
                 let expected_name = expected_name.clone();
                 let expected_desc = expected_desc.clone();
+                let shutdown = shutdown.clone();
                 async move {
                     materialize_single_file(
                         peer,
@@ -396,6 +407,8 @@ async fn materialize_single_skill(
                         already_verified,
                         expected_name,
                         expected_desc,
+                        read_timeout,
+                        shutdown,
                     )
                     .await
                 }
@@ -437,6 +450,7 @@ async fn materialize_single_skill(
     })
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn materialize_single_file(
     peer: Peer<RoleClient>,
     host: Arc<GatewayMcpHostPort>,
@@ -444,6 +458,8 @@ async fn materialize_single_file(
     already_verified: bool,
     expected_name: String,
     expected_desc: String,
+    read_timeout: Duration,
+    shutdown: CancelToken,
 ) -> std::result::Result<(SkillPutFile, FileMaterializationRecord), String> {
     let expected_blob_id = BlobId::new(&file.digest)
         .map_err(|err| format!("invalid digest BlobId '{}': {err}", file.digest))?;
@@ -470,10 +486,31 @@ async fn materialize_single_file(
         }
     }
 
-    let read_result = peer
-        .read_resource(ReadResourceRequestParams::new(file.uri.clone()))
+    let read_result = match shutdown
+        .run_until_cancelled(tokio::time::timeout(
+            read_timeout,
+            peer.read_resource(ReadResourceRequestParams::new(file.uri.clone())),
+        ))
         .await
-        .map_err(|err| format!("resources/read '{}' failed: {err}", file.uri))?;
+    {
+        Some(Ok(Ok(res))) => res,
+        Some(Ok(Err(err))) => {
+            return Err(format!("resources/read '{}' failed: {err}", file.uri));
+        }
+        Some(Err(_)) => {
+            return Err(format!(
+                "resources/read '{}' timed out after {}s",
+                file.uri,
+                read_timeout.as_secs()
+            ));
+        }
+        None => {
+            return Err(format!(
+                "resources/read '{}' cancelled by shutdown",
+                file.uri
+            ));
+        }
+    };
 
     let (bytes, mime) = extract_resource_bytes(
         &file.uri,

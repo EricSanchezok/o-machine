@@ -14,7 +14,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use http::StatusCode;
 use sdk::CancelToken;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -31,6 +31,8 @@ use crate::vault::EmbodiedVault;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTBOUND_QUEUE_CAP: usize = 128;
+const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 
 /// Callback checking whether an authenticated `body_id` is currently enabled.
 pub(crate) type BodyEnabledCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -70,6 +72,8 @@ impl ReverseWsTransport {
         })?;
         let shutdown = parent_cancel.child();
         let loop_cancel = shutdown.clone();
+        let handshake_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+        let connection_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
         let accept_task = tokio::spawn(async move {
             info!(listen_addr = %bound_addr, "embodied ReverseWsTransport listening");
@@ -80,6 +84,29 @@ impl ReverseWsTransport {
                 };
                 match accept_res {
                     Ok((stream, peer)) => {
+                        let Ok(connection_permit) =
+                            Arc::clone(&connection_permits).try_acquire_owned()
+                        else {
+                            warn!(
+                                peer = %peer,
+                                limit = MAX_CONCURRENT_CONNECTIONS,
+                                "ReverseWsTransport rejecting connection: max concurrent connections reached"
+                            );
+                            drop(stream);
+                            continue;
+                        };
+                        let Ok(handshake_permit) =
+                            Arc::clone(&handshake_permits).try_acquire_owned()
+                        else {
+                            warn!(
+                                peer = %peer,
+                                limit = MAX_CONCURRENT_HANDSHAKES,
+                                "ReverseWsTransport rejecting connection: max concurrent handshakes reached"
+                            );
+                            drop(connection_permit);
+                            drop(stream);
+                            continue;
+                        };
                         let vault = Arc::clone(&vault);
                         let enabled_check = Arc::clone(&is_body_enabled);
                         let cfg = Arc::clone(&runtime_config);
@@ -94,6 +121,8 @@ impl ReverseWsTransport {
                                 cfg,
                                 tx,
                                 conn_cancel,
+                                handshake_permit,
+                                connection_permit,
                             )
                             .await;
                         });
@@ -128,7 +157,7 @@ impl ReverseWsTransport {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn handle_incoming_socket(
     stream: TcpStream,
     peer: SocketAddr,
@@ -137,6 +166,8 @@ async fn handle_incoming_socket(
     runtime_config: Arc<RwLock<EmbodiedRuntimeConfig>>,
     event_tx: mpsc::Sender<BodyTransportEvent>,
     conn_cancel: CancelToken,
+    handshake_permit: OwnedSemaphorePermit,
+    _connection_permit: OwnedSemaphorePermit,
 ) {
     let _ = stream.set_nodelay(true);
     let authed_body: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
@@ -144,55 +175,69 @@ async fn handle_incoming_socket(
     let vault_for_cb = Arc::clone(&vault);
     let enabled_for_cb = Arc::clone(&is_body_enabled);
 
-    let ws_stream = match accept_hdr_async(
-        stream,
-        move |req: &Request, response: Response| -> std::result::Result<Response, ErrorResponse> {
-            let path = req.uri().path();
-            if path != "/v1/body" && path != "/" {
-                return Err(http_reject(StatusCode::NOT_FOUND, "expected /v1/body"));
-            }
-            let Some(raw_auth) = req
-                .headers()
-                .get(http::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-            else {
-                return Err(http_reject(
-                    StatusCode::UNAUTHORIZED,
-                    "missing Authorization: Bearer <token> header",
-                ));
-            };
-            let Some(bearer) = raw_auth
-                .strip_prefix("Bearer ")
-                .or_else(|| raw_auth.strip_prefix("bearer "))
-            else {
-                return Err(http_reject(
-                    StatusCode::UNAUTHORIZED,
-                    "Authorization header must use Bearer scheme",
-                ));
-            };
-            let Some(body_id) = vault_for_cb.authenticate_body_token(bearer) else {
-                return Err(http_reject(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid or revoked body bearer token",
-                ));
-            };
-            if !enabled_for_cb(&body_id) {
-                return Err(http_reject(
-                    StatusCode::FORBIDDEN,
-                    "body is currently disabled by operator",
-                ));
-            }
-            *authed_for_cb
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body_id);
-            Ok(response)
-        },
-    )
-    .await
+    let ws_stream = match conn_cancel
+        .run_until_cancelled(tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            accept_hdr_async(
+                stream,
+                move |req: &Request,
+                      response: Response|
+                      -> std::result::Result<Response, ErrorResponse> {
+                    let path = req.uri().path();
+                    if path != "/v1/body" && path != "/" {
+                        return Err(http_reject(StatusCode::NOT_FOUND, "expected /v1/body"));
+                    }
+                    let Some(raw_auth) = req
+                        .headers()
+                        .get(http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                    else {
+                        return Err(http_reject(
+                            StatusCode::UNAUTHORIZED,
+                            "missing Authorization: Bearer <token> header",
+                        ));
+                    };
+                    let Some(bearer) = raw_auth
+                        .strip_prefix("Bearer ")
+                        .or_else(|| raw_auth.strip_prefix("bearer "))
+                    else {
+                        return Err(http_reject(
+                            StatusCode::UNAUTHORIZED,
+                            "Authorization header must use Bearer scheme",
+                        ));
+                    };
+                    let Some(body_id) = vault_for_cb.authenticate_body_token(bearer) else {
+                        return Err(http_reject(
+                            StatusCode::UNAUTHORIZED,
+                            "invalid or revoked body bearer token",
+                        ));
+                    };
+                    if !enabled_for_cb(&body_id) {
+                        return Err(http_reject(
+                            StatusCode::FORBIDDEN,
+                            "body is currently disabled by operator",
+                        ));
+                    }
+                    *authed_for_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body_id);
+                    Ok(response)
+                },
+            ),
+        ))
+        .await
     {
-        Ok(ws) => ws,
-        Err(err) => {
+        Some(Ok(Ok(ws))) => ws,
+        Some(Ok(Err(err))) => {
             debug!(peer = %peer, error = %err, "ReverseWsTransport upgrade rejected");
+            return;
+        }
+        Some(Err(_)) => {
+            warn!(peer = %peer, "ReverseWsTransport HTTP upgrade handshake timed out");
+            return;
+        }
+        None => {
+            debug!(peer = %peer, "ReverseWsTransport HTTP upgrade cancelled");
             return;
         }
     };
@@ -207,10 +252,13 @@ async fn handle_incoming_socket(
 
     let (mut ws_sink, mut ws_stream) = ws_stream.split();
 
-    // Expect `body.handshake` as the first Text message within HANDSHAKE_TIMEOUT.
-    let first_msg = match tokio::time::timeout(HANDSHAKE_TIMEOUT, ws_stream.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => text,
-        Ok(Some(Ok(_))) => {
+    // Expect `body.handshake` as the first Text message within HANDSHAKE_TIMEOUT (cancellable on shutdown).
+    let first_msg = match conn_cancel
+        .run_until_cancelled(tokio::time::timeout(HANDSHAKE_TIMEOUT, ws_stream.next()))
+        .await
+    {
+        Some(Ok(Some(Ok(Message::Text(text))))) => text,
+        Some(Ok(Some(Ok(_)))) => {
             let _ = send_ws_json(
                 &mut ws_sink,
                 &BodyOutboundEnvelope::HandshakeError {
@@ -273,12 +321,18 @@ async fn handle_incoming_socket(
     };
 
     let heartbeat_ms = ack.heartbeat_ms;
-    if send_ws_json(&mut ws_sink, &BodyOutboundEnvelope::HandshakeAck(ack))
-        .await
-        .is_err()
-    {
+    if !matches!(
+        conn_cancel
+            .run_until_cancelled(tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                send_ws_json(&mut ws_sink, &BodyOutboundEnvelope::HandshakeAck(ack)),
+            ))
+            .await,
+        Some(Ok(Ok(())))
+    ) {
         return;
     }
+    drop(handshake_permit);
 
     let connection_id = next_connection_id();
     let (out_tx, mut out_rx) = mpsc::channel::<BodyOutboundEnvelope>(OUTBOUND_QUEUE_CAP);

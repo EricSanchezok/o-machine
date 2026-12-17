@@ -145,6 +145,21 @@ pub fn run_with_io(
     };
     let cwd = cwd_override.or(owned_cwd.as_deref());
 
+    // Buffer `--stdin` / `--json -` completely before opening the bridge connection so slow piped
+    // producers cannot trigger the bridge's 5s inter-frame read timeout.
+    let prebuffered_stdin = if !matches!(rest[0].as_str(), "list" | "notify")
+        && invoke_args_need_stdin(rest)
+    {
+        let mut raw = String::new();
+        if let Err(err) = stdin.read_to_string(&mut raw) {
+            CliError::new("io_error", format!("read stdin: {err}")).write(output_format, stderr);
+            return ExitCode::FAILURE;
+        }
+        Some(raw)
+    } else {
+        None
+    };
+
     let mut client = match BridgeClient::connect(&endpoint) {
         Ok(c) => c,
         Err(err) => {
@@ -156,7 +171,15 @@ pub fn run_with_io(
     let (res, final_format) = match rest[0].as_str() {
         "list" => run_list(&mut client, &rest[1..], global_format, stdout),
         "notify" => run_notify(&mut client, &rest[1..], global_format, cwd, stdout),
-        _ => run_invoke(&mut client, rest, global_format, cwd, stdin, stdout),
+        _ => run_invoke(
+            &mut client,
+            rest,
+            global_format,
+            cwd,
+            prebuffered_stdin,
+            stdin,
+            stdout,
+        ),
     };
 
     match res {
@@ -467,12 +490,47 @@ enum ResolvedCommand<'a> {
     GroupListing(&'a str, Vec<&'a BridgeCapabilityItem>, &'a [String]),
 }
 
+fn invoke_args_need_stdin(rest: &[String]) -> bool {
+    let mut idx = 1_usize;
+    while idx < rest.len() {
+        let token = rest[idx].as_str();
+        if token == "--" {
+            break;
+        }
+        match token {
+            "--stdin" => return true,
+            "--json" => {
+                if rest
+                    .get(idx + 1)
+                    .is_some_and(|v| matches!(v.as_str(), "-" | "@-"))
+                {
+                    return true;
+                }
+                idx += 2;
+            }
+            "-o" | "--output" | "--blob-file" | "--save-blobs" => {
+                idx += 2;
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--json=")
+                    && matches!(val, "-" | "@-")
+                {
+                    return true;
+                }
+                idx += 1;
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_invoke(
     client: &mut BridgeClient,
     args: &[String],
     global_format: Option<OutputFormat>,
     cwd: Option<&Path>,
+    prebuffered_stdin: Option<String>,
     stdin: &mut dyn Read,
     stdout: &mut dyn Write,
 ) -> (std::result::Result<(), CliError>, OutputFormat) {
@@ -545,7 +603,14 @@ fn run_invoke(
             (Ok(()), format)
         }
         ResolvedCommand::Capability(item, rest) => {
-            let parsed = match parse_capability_flags(item, rest, global_format, cwd, stdin) {
+            let parsed = match parse_capability_flags(
+                item,
+                rest,
+                global_format,
+                cwd,
+                prebuffered_stdin,
+                stdin,
+            ) {
                 Ok(p) => p,
                 Err((err, fmt)) => return (Err(err), fmt),
             };
@@ -844,7 +909,12 @@ fn consume_property_flag(
         return Ok(((k.to_owned(), Some(v.to_owned())), 1));
     }
     let prop_schema = resolve_property_schema(props, flag_body).map(|(_, s)| s);
-    let is_bool = prop_schema.is_some_and(schema_is_boolean) || flag_body.starts_with("no-");
+    let is_negated_bool = prop_schema.is_none()
+        && flag_body
+            .strip_prefix("no-")
+            .and_then(|stripped| resolve_property_schema(props, stripped))
+            .is_some_and(|(_, s)| schema_is_boolean(s));
+    let is_bool = prop_schema.is_some_and(schema_is_boolean) || is_negated_bool;
     if is_bool {
         let next_is_bool_literal = rest
             .get(idx + 1)
@@ -873,6 +943,7 @@ fn parse_capability_flags(
     rest: &[String],
     global_format: Option<OutputFormat>,
     cwd: Option<&Path>,
+    mut prebuffered_stdin: Option<String>,
     stdin: &mut dyn Read,
 ) -> std::result::Result<ParsedFlags, (CliError, OutputFormat)> {
     let props = item
@@ -894,19 +965,28 @@ fn parse_capability_flags(
 
     let mut args = Map::new();
     if scanned.read_stdin {
-        let mut raw = String::new();
-        stdin
-            .read_to_string(&mut raw)
-            .map_err(|e| (CliError::new("io_error", format!("read stdin: {e}")), fmt))?;
-        merge_json_object(&mut args, raw.trim(), "--stdin").map_err(|e| (e, fmt))?;
-    }
-    if let Some(raw_json) = scanned.json_override {
-        let loaded = if matches!(raw_json.as_str(), "-" | "@-") {
+        let raw = if let Some(buf) = prebuffered_stdin.take() {
+            buf
+        } else {
             let mut raw = String::new();
             stdin
                 .read_to_string(&mut raw)
                 .map_err(|e| (CliError::new("io_error", format!("read stdin: {e}")), fmt))?;
             raw
+        };
+        merge_json_object(&mut args, raw.trim(), "--stdin").map_err(|e| (e, fmt))?;
+    }
+    if let Some(raw_json) = scanned.json_override {
+        let loaded = if matches!(raw_json.as_str(), "-" | "@-") {
+            if let Some(buf) = prebuffered_stdin.take() {
+                buf
+            } else {
+                let mut raw = String::new();
+                stdin
+                    .read_to_string(&mut raw)
+                    .map_err(|e| (CliError::new("io_error", format!("read stdin: {e}")), fmt))?;
+                raw
+            }
         } else {
             load_possible_at_file(&raw_json, cwd).map_err(|e| (e, fmt))?
         };
@@ -1139,16 +1219,15 @@ fn apply_typed_flag(
     maybe_val: Option<&str>,
     cwd: Option<&Path>,
 ) -> std::result::Result<(), CliError> {
-    if maybe_val.is_none()
-        && let Some(stripped) = raw_flag.strip_prefix("no-")
-        && let Some((prop_name, schema)) = resolve_property_schema(props, stripped)
-        && schema_is_boolean(schema)
-    {
-        args.insert(prop_name.to_owned(), Value::Bool(false));
-        return Ok(());
-    }
-
     let Some((prop_name, schema)) = resolve_property_schema(props, raw_flag) else {
+        if maybe_val.is_none()
+            && let Some(stripped) = raw_flag.strip_prefix("no-")
+            && let Some((prop_name, schema)) = resolve_property_schema(props, stripped)
+            && schema_is_boolean(schema)
+        {
+            args.insert(prop_name.to_owned(), Value::Bool(false));
+            return Ok(());
+        }
         return Err(CliError::new(
             "invalid_arguments",
             format!(

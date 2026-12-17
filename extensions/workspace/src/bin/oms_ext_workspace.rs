@@ -30,7 +30,8 @@ use om_ext_workspace::env::{
 };
 use om_ext_workspace::{
     DEFAULT_WORKSPACE_CONTROL_NAMESPACE, MirrorMode, Result, SandboxMode, WorkspaceConfig,
-    WorkspaceError, WorkspaceLimits, WorkspaceManager, resolve_mirror_profile,
+    WorkspaceError, WorkspaceLimits, WorkspaceManager, WorkspaceRuntimeConfig,
+    resolve_mirror_profile,
 };
 use proto::SourceId;
 use proto::event::Source;
@@ -260,6 +261,18 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let resolved = resolve_daemon_config(&args)?;
 
     let mirror_mode: MirrorMode = args.mirror_mode.into();
+    let sandbox_mode: SandboxMode = args.sandbox.into();
+    let fallback_config = WorkspaceRuntimeConfig {
+        mirror_mode,
+        sandbox_mode,
+        allow_skill_write: resolved.allow_skill_write,
+        reap_on_bot_close: args.reap_on_bot_close,
+        default_yield_ms: args.default_yield_ms,
+        max_concurrent_procs: args.max_concurrent_procs,
+        max_proc_lifetime_secs: args.max_proc_lifetime_secs,
+        ..WorkspaceRuntimeConfig::default()
+    };
+    fallback_config.validate()?;
     let mirror_profile = resolve_mirror_profile(mirror_mode).await;
     let child_env = capture_sanitized_child_env(&args.pass_env);
 
@@ -273,16 +286,11 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         allow_skill_write: resolved.allow_skill_write,
         child_env,
         mirror_profile,
-        sandbox_mode: args.sandbox.into(),
+        sandbox_mode,
         self_exe: current_exe_path(),
         reap_on_bot_close: args.reap_on_bot_close,
         control_namespace: resolved.control_namespace,
-        limits: WorkspaceLimits {
-            default_yield_ms: args.default_yield_ms,
-            max_concurrent_procs: args.max_concurrent_procs,
-            max_proc_lifetime_secs: args.max_proc_lifetime_secs,
-            ..WorkspaceLimits::default()
-        },
+        limits: fallback_config.apply_to_limits(&WorkspaceLimits::default()),
     };
 
     let manager = Arc::new(WorkspaceManager::new(config)?);
