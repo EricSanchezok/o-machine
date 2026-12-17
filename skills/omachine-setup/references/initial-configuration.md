@@ -84,12 +84,19 @@ Check runtime states (`Running`, `NeedsConfig`, `NeedsDependencies`):
 om ext list --json
 ```
 
-If an extension reports `NeedsConfig`, inspect its declared schema and apply required keys (`--secret-stdin` for secret fields):
+If an extension reports `NeedsConfig` (or to tune optional runtime defaults), inspect its declared schema and apply keys (`--secret-stdin` for secret fields):
 
 ```sh
 om ext config workspace show --json
-om ext config workspace set endpoint=http://oms-workspace:7070 --json
+om ext config workspace set mirror_mode=auto --json
 om ext config workspace test --json
+```
+
+When `scheduler` is installed on a UTC cloud VPS, configure the user's explicit IANA timezone so wall-clock cron expressions and quiet hours match their local time:
+
+```sh
+om ext config scheduler set default_timezone=Asia/Shanghai --json
+om scheduler status --json
 ```
 
 ## 4. Smoke-Test End-to-End

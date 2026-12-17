@@ -25,6 +25,7 @@ services:
       dockerfile: deploy/Dockerfile.oms
     restart: unless-stopped
     init: true
+    stop_grace_period: 25s
     command:
       - serve
       - --recovery-key-file
@@ -33,6 +34,7 @@ services:
       - path: .env
         required: false
     environment:
+      - TZ=${TZ:-UTC}
       - OMACHINE_DATA_DIR=/var/lib/o-machine
       - OMACHINE_BIND=0.0.0.0:8080
       - OMACHINE_LOG_FORMAT=${OMACHINE_LOG_FORMAT:-json}

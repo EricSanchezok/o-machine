@@ -5,17 +5,17 @@
 Supported official binary platforms: `linux-x86_64`, `linux-aarch64`, `macos-aarch64` (Windows users download the `.zip` archive from GitHub Releases). Every download is SHA-256 verified against `SHA256SUMS`.
 
 ```sh
-# Client-only (`om`) latest pre-release + automatically sync local AI agent skills
+# Client-only (`om`) latest stable release + automatically sync local AI agent skills
 curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh \
-  | sh -s -- --prerelease --sync-skills
+  | sh -s -- --sync-skills
 
-# Install both `om` and `oms` for local single-host operation
+# Install both `om` and `oms` (plus `oms-ext-ops`) for local single-host operation
 curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh \
-  | sh -s -- --prerelease --bin all --sync-skills
+  | sh -s -- --bin all --sync-skills
 
-# Pin an exact release tag
+# Pin an exact release tag (or pass `--prerelease` to test edge pre-releases)
 curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh \
-  | sh -s -- --version v0.1.0-alpha.7 --bin om --sync-skills
+  | sh -s -- --version v0.1.0 --bin om --sync-skills
 ```
 
 Verify installation and ensure `~/.local/bin` is on `PATH`:
@@ -33,7 +33,7 @@ om agent-skills sync --json
 
 ## 2A. Deploy `oms` on a Cloud Linux VPS (Docker Compose)
 
-Clone the `deploy/` stack (or full repo) onto the VPS and run the guided installer. Check `deploy/setup.sh --help` for the complete flag list.
+Clone the full repository onto the VPS (sidecar presets bind-mount `../extensions/<name>/extension.toml`, or set `OMS_WORKSPACE_MANIFEST_FILE` / `OMS_BROWSER_MANIFEST_FILE` explicitly) and run the guided installer. Pass `--tz <IANA_TZ>` if the VPS host timezone is UTC and `--channel edge` only when testing pre-release images. Check `deploy/setup.sh --help` for the complete flag list.
 
 ```sh
 # Zero-domain Auto-HTTPS on public IPv4/IPv6 + isolated workspace sidecar

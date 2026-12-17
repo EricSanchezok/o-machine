@@ -44,6 +44,7 @@ services:
       target: ${OMS_WORKSPACE_TARGET:-runtime}
     restart: unless-stopped
     init: true
+    stop_grace_period: 25s
     depends_on:
       oms:
         condition: service_healthy
@@ -59,6 +60,7 @@ services:
       - --workdir
       - /workspace
     environment:
+      - TZ=${TZ:-UTC}
       - OMACHINE_WORKSPACE_MIRROR=${OMACHINE_WORKSPACE_MIRROR:-auto}
       - HTTP_PROXY
       - HTTPS_PROXY

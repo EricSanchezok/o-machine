@@ -29,8 +29,8 @@ When `om ext list --json` shows `NeedsConfig`, inspect declared keys and apply v
 
 ```sh
 om ext config memory show --json
-om ext config memory set rerank_enabled=false --json
-printf '%s' "$API_KEY" | om ext config mcp set --secret-stdin api_key --json
+om ext config memory set reranker=disabled --json
+printf '%s' "$LIVEKIT_API_SECRET" | om ext config realtime set --secret-stdin api_secret --json
 om ext config memory test --json
 ```
 

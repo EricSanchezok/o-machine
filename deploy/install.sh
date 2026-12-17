@@ -10,8 +10,8 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh | sh -s -- --sync-skills
 #   curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh | sh -s -- --prerelease --sync-skills
-#   curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh | sh -s -- --version v0.1.0-alpha.7
 #   sh deploy/install.sh --version v0.1.0 --bin all --install-dir /usr/local/bin
 
 set -eu

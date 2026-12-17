@@ -14,7 +14,7 @@ Guided workflow for installing `om` / `oms`, deploying a new server or pairing t
 ## Quick Decision Tree
 
 1. **Client-only (connecting to an existing `oms` server)**:
-   - Install `om` via `deploy/install.sh` (with `--prerelease` during pre-1.0 alpha), sync local agent skills (`om agent-skills sync`), then redeem the user's pairing URI via `om pair join <uri>`.
+   - Install `om` via `deploy/install.sh` (add `--prerelease` only when intentionally testing pre-release builds), sync local agent skills (`om agent-skills sync`), then redeem the user's pairing URI via `om pair join <uri>`.
 2. **Local workstation (`om` + `oms` on macOS/Linux)**:
    - Install both binaries (`--bin all`), initialize with `oms init`, start `oms serve`, pair with `om pair join`, then configure models and extensions.
 3. **Cloud Linux VPS (recommended for 24/7 continuous agent)**:
@@ -31,7 +31,7 @@ Guided workflow for installing `om` / `oms`, deploying a new server or pairing t
 
 ## Guardrails
 
-- During `0.1.0-alpha.*`, always pass `--prerelease` to `deploy/install.sh` unless the user specifies an exact `--version vX.Y.Z` (GitHub `/releases/latest` only tracks non-prerelease tags).
+- Stable `v0.1.0+` releases resolve automatically via GitHub `/releases/latest` (and `om ext search` / `om ext install` target `/releases/latest/download/registry.json`). Pass `--prerelease` to `deploy/install.sh` (or `--channel edge` to `deploy/setup.sh`) only when intentionally testing pre-release builds.
 - Never echo the `oms` Recovery Key back unnecessarily or store it in a git repo; remind the user to save it in a password manager and wipe `/run/handoff/recovery.key` once saved.
 - Never install the `browser` sidecar/extension on small (<4 GiB RAM) VPS nodes unless explicitly requested.
 

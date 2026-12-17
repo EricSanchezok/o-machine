@@ -19,6 +19,8 @@ DOMAIN=""
 PUBLIC_IP=""
 ENDPOINT=""
 MODE=""
+CHANNEL=""
+HOST_TZ=""
 WORKSPACE_FLAVOR=""
 APT_MIRROR=""
 DEPLOY_DIR="$SCRIPT_DIR"
@@ -59,6 +61,10 @@ Options:
         Explicit `OMACHINE_ADVERTISED_ENDPOINTS` URL (e.g. `https://om.tailnet.ts.net`).
   --mode <pull|build>
         Image provisioning mode: `pull` prebuilt GHCR images or `build` from checkout.
+  --channel <stable|edge>
+        Container image release channel for `--mode pull`: `stable` (`:latest`, default) or `edge` (`:edge` pre-releases).
+  --tz <IANA_TZ>
+        Container timezone written as `TZ` in `deploy/.env` (e.g. `Asia/Shanghai`, `America/Los_Angeles`; auto-detected from host if omitted).
   --workspace-flavor <latest|slim>
         Workspace sidecar image flavor for `standard`/`full` (default: `latest`).
   --apt-mirror <HOST>
@@ -148,6 +154,16 @@ parse_args() {
         MODE="$2"
         shift 2
         ;;
+      --channel)
+        require_value "$1" "$#"
+        CHANNEL="$2"
+        shift 2
+        ;;
+      --tz)
+        require_value "$1" "$#"
+        HOST_TZ="$2"
+        shift 2
+        ;;
       --workspace-flavor)
         require_value "$1" "$#"
         WORKSPACE_FLAVOR="$2"
@@ -230,11 +246,47 @@ detect_tailscale_dns() {
   fi
 }
 
+detect_host_timezone() {
+  if [[ -n "${TZ:-}" && ! "${TZ}" =~ [[:space:]] ]]; then
+    printf '%s' "${TZ}"
+    return 0
+  fi
+  if command -v timedatectl >/dev/null 2>&1; then
+    local tz=""
+    tz="$(timedatectl show -p Timezone --value 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -n "$tz" ]]; then
+      printf '%s' "$tz"
+      return 0
+    fi
+  fi
+  if [[ -f /etc/timezone ]]; then
+    local tz=""
+    tz="$(tr -d '[:space:]' < /etc/timezone || true)"
+    if [[ -n "$tz" ]]; then
+      printf '%s' "$tz"
+      return 0
+    fi
+  fi
+  if [[ -L /etc/localtime ]]; then
+    local target=""
+    target="$(readlink /etc/localtime 2>/dev/null || true)"
+    if [[ "$target" == *zoneinfo/* ]]; then
+      printf '%s' "${target#*zoneinfo/}"
+      return 0
+    fi
+  fi
+  printf 'UTC'
+}
+
 prompt_missing() {
+  if [[ -z "$HOST_TZ" ]]; then
+    HOST_TZ="$(detect_host_timezone)"
+  fi
   if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
     [[ -n "$PRESET" ]] || PRESET="minimal"
     [[ -n "$EXPOSURE" ]] || EXPOSURE="local"
     [[ -n "$MODE" ]] || MODE="pull"
+    [[ -n "$CHANNEL" ]] || CHANNEL="stable"
     [[ -n "$WORKSPACE_FLAVOR" ]] || WORKSPACE_FLAVOR="latest"
     return 0
   fi
@@ -343,6 +395,7 @@ prompt_missing() {
     printf '\nOptional Debian APT mirror host for build (Enter for global upstream, e.g. mirrors.aliyun.com): '
     read -r APT_MIRROR
   fi
+  [[ -n "$CHANNEL" ]] || CHANNEL="stable"
 }
 
 validate_inputs() {
@@ -369,6 +422,15 @@ validate_inputs() {
     pull|build) ;;
     *) die "Invalid --mode '${MODE}'. Expected: pull | build." ;;
   esac
+
+  case "$CHANNEL" in
+    stable|edge) ;;
+    *) die "Invalid --channel '${CHANNEL}'. Expected: stable | edge." ;;
+  esac
+
+  if [[ -z "$HOST_TZ" || "$HOST_TZ" =~ [[:space:]] ]]; then
+    die "Invalid --tz '${HOST_TZ}': pass an IANA timezone name without whitespace (e.g. Asia/Shanghai or UTC)."
+  fi
 
   case "$WORKSPACE_FLAVOR" in
     latest|slim) ;;
@@ -622,8 +684,15 @@ write_env_file() {
 
   local env_content=""
   env_content+="${MANAGED_HEADER} on $(date -u +%Y-%m-%dT%H:%M:%SZ)\n"
-  env_content+="# Preset: ${PRESET} | Exposure: ${EXPOSURE} | Mode: ${MODE}\n"
+  env_content+="# Preset: ${PRESET} | Exposure: ${EXPOSURE} | Mode: ${MODE} | Channel: ${CHANNEL}\n"
   env_content+="COMPOSE_FILE=${compose_file}\n"
+  env_content+="TZ=${HOST_TZ}\n"
+  if [[ "$CHANNEL" == "edge" ]]; then
+    env_content+="OMS_IMAGE=ghcr.io/ericsanchezok/o-machine-server:edge\n"
+    if [[ "$PRESET" == "browser" || "$PRESET" == "full" ]]; then
+      env_content+="OMS_BROWSER_IMAGE=ghcr.io/ericsanchezok/o-machine-browser:edge\n"
+    fi
+  fi
   if [[ -n "$compose_profiles" ]]; then
     env_content+="COMPOSE_PROFILES=${compose_profiles}\n"
   fi
@@ -644,8 +713,14 @@ write_env_file() {
   fi
   if [[ "$PRESET" == "standard" || "$PRESET" == "full" ]]; then
     if [[ "$WORKSPACE_FLAVOR" == "slim" ]]; then
-      env_content+="OMS_WORKSPACE_IMAGE=ghcr.io/ericsanchezok/o-machine-workspace:slim\n"
+      if [[ "$CHANNEL" == "edge" ]]; then
+        env_content+="OMS_WORKSPACE_IMAGE=ghcr.io/ericsanchezok/o-machine-workspace:edge-slim\n"
+      else
+        env_content+="OMS_WORKSPACE_IMAGE=ghcr.io/ericsanchezok/o-machine-workspace:slim\n"
+      fi
       env_content+="OMS_WORKSPACE_TARGET=slim\n"
+    elif [[ "$CHANNEL" == "edge" ]]; then
+      env_content+="OMS_WORKSPACE_IMAGE=ghcr.io/ericsanchezok/o-machine-workspace:edge\n"
     fi
   fi
   env_content+="\n# Optional LLM provider API keys (recommended: manage remotely via \`om model provider add\`)\n"
@@ -814,8 +889,9 @@ print_onboarding() {
      printf '%s' '<API_KEY>' | om model provider add <provider> --api-key-stdin --model <model>
      om model route set default --target <provider>/<model>
 
-3. Install recommended starter runtime extensions (optional):
+3. Install recommended starter runtime extensions (optional) and set scheduler timezone:
      for ext in memory scheduler todo mcp; do om ext install "$ext"; done
+     om ext config scheduler set default_timezone=<your-IANA-TZ>   # e.g. Asia/Shanghai, America/New_York
 
 4. Schedule daily online backups:
      ./deploy/backup.sh --out-dir ./deploy/backups --keep 7
@@ -833,7 +909,7 @@ main() {
   validate_inputs
   check_prerequisites
 
-  log "Configuration: preset=${PRESET} exposure=${EXPOSURE} mode=${MODE} deploy_dir=${DEPLOY_DIR}"
+  log "Configuration: preset=${PRESET} exposure=${EXPOSURE} mode=${MODE} channel=${CHANNEL} tz=${HOST_TZ} deploy_dir=${DEPLOY_DIR}"
   provision_secrets
   manage_local_compose
   write_env_file

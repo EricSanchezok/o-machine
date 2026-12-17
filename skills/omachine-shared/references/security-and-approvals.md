@@ -13,7 +13,7 @@ printf '%s' "$DEEPSEEK_API_KEY" | om model provider add deepseek --api-key-stdin
 - **Extension config secrets** (`secret = true` fields declared in `extension.toml`): Prefer `--secret-stdin <KEY>` or `--secret-file <KEY>=<PATH>`:
 
 ```sh
-printf '%s' "$EXA_API_KEY" | om ext config mcp set --secret-stdin api_key --json
+printf '%s' "$LIVEKIT_API_SECRET" | om ext config realtime set --secret-stdin api_secret --json
 ```
 
 - **Embodied Cerebellum & Body secrets**: Prefer `--api-key-env <VAR>` for Cerebellums (`om embodied cerebellum add --help`) and `--secret-env-stdin` / `--secret-env-file` for `stdio` Bodies (`om embodied body add --help`).

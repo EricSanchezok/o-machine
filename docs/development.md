@@ -11,7 +11,7 @@ English is the working language of this repository. This document covers contrib
 
 ## Daily workflow
 
-1. Work directly on a clean mainline or short-lived branch per [CONTRIBUTING.md](../CONTRIBUTING.md), keeping a single canonical implementation path with zero legacy compatibility shims.
+1. Work directly on a clean mainline or short-lived branch per [CONTRIBUTING.md](../CONTRIBUTING.md), preserving backward compatibility from `v0.1.0` onward across persisted storage schemas, wire protocols, config/env keys, CLI flags, and versioned extension contracts while keeping internal implementations clean and free of dead paths.
 2. Make a focused change; update any affected spec, durable decision, documentation, and behavior evidence in the same change.
 3. Run the repository governance gates:
    ```sh
@@ -125,9 +125,9 @@ O-Machine's release pipeline is designed for multi-contributor, branch-protected
 3. **Protected tagging & atomic Draft → Verify → SLSA → Publish**:
    - After the Release PR merges, an authorized maintainer creates and pushes the annotated tag (`git tag -a v<ver> origin/<base_ref> -m "O-Machine v<ver>" && git push origin v<ver>`), protected by the `Protect release tags (v*)` Ruleset.
    - `.github/workflows/release.yml` executes `preflight` (verifying `tag == Cargo.toml == extensions/*/extension.toml`, `CHANGELOG.md` entry, and green CI check-runs on the tagged commit) → 4-platform 3-batch release builds (isolated `v1-release` cache; `[profile.release]` `strip = "symbols"`) → parallel Ed25519 signing/verification (`omachine-release-v2` inside the tag-restricted `release` Environment, verifying `SHA256SUMS`, `build-extension-bundle.mjs verify` against `crates/proto`'s embedded public key, and Linux binary `--version` ABI) + zero-recompile native multi-arch container packaging (`--build-context builder=./prebuilt`) + SLSA Build Provenance attestations (`actions/attest-build-provenance@v2`) → atomic promotion from Draft to Published.
-4. **Strict channel isolation**:
-   - **Stable (`vX.Y.Z`)**: promotes GitHub `Latest` and GHCR `:X.Y.Z`, `:X.Y`, `:latest` (plus `:slim` for `o-machine-workspace`).
-   - **Pre-release (`vX.Y.Z-<pre>`)**: marks GitHub `--prerelease` and pushes GHCR `:X.Y.Z-<pre>` and `:edge` (plus `:edge-slim`), never touching `Latest` or `:latest`/`:slim`.
+4. **Strict channel isolation & post-`v0.1.0` compatibility commitment**:
+   - **Stable (`vX.Y.Z`)**: promotes GitHub `Latest` and GHCR `:X.Y.Z`, `:X.Y`, `:latest` (plus `:slim` for `o-machine-workspace`). Starting from `v0.1.0`, every stable release preserves backward compatibility across `0.1.x` (forward-only SQLite migrations with auto-backup, additive wire/config/CLI evolution, and `<interface>@<major>.<minor>` contract compatibility).
+   - **Pre-release (`vX.Y.Z-<pre>`)**: marks GitHub `--prerelease` and pushes GHCR `:X.Y.Z-<pre>` and `:edge` (plus `:edge-slim`), never touching `Latest` or `:latest`/`:slim`. Pre-release `om` binaries automatically resolve their matching release tag `registry.json` (`.../releases/download/v<ver>/registry.json`).
 5. **Continuous drift detection & multi-maintainer scaling**:
    - `.github/workflows/release.yml` runs a weekly Monday `03:17 UTC` 4-platform dry-run (ephemeral key, zero publish) to surface runner retirements or cross-OS breakage early.
    - When adding additional maintainers, raise `required_approving_review_count` on `Protect main` from `0` to `1`, enable `Required reviewers` on the `release` Environment, and cut `release/vX.Y` hotfix branches (`prepare-release.yml -f base_ref=release/vX.Y`) without modifying any workflow code.

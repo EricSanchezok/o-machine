@@ -1,7 +1,7 @@
 # Hardened systemd service unit for O-Machine Server (`oms`).
 #
 # Install:
-#   sudo install -m 0755 oms /usr/local/bin/oms
+#   sudo install -m 0755 oms om oms-ext-ops /usr/local/bin/
 #   sudo cp deploy/systemd/oms.service /etc/systemd/system/oms.service
 #   sudo mkdir -p /etc/o-machine && sudo chmod 0700 /etc/o-machine
 #   # Optional: put OMACHINE_* / provider API keys in /etc/o-machine/oms.env (chmod 0600)
@@ -34,6 +34,8 @@ Environment=OMACHINE_DATA_DIR=/var/lib/o-machine
 Environment=OMACHINE_BIND=127.0.0.1:8080
 Environment=OMACHINE_LOG_FORMAT=json
 Environment=OMACHINE_LOG_FILE_ENABLED=false
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
 EnvironmentFile=-/etc/o-machine/oms.env
 
 # LoadCredential=workspace_token:/etc/o-machine/workspace_token

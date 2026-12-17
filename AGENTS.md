@@ -28,7 +28,7 @@ Write code for human readers. Keep the primary logic path visible; introduce an 
 Follow [docs/development.md](docs/development.md#naming-and-contract-alignment) for workspace-wide naming and contract alignment:
 
 - **Canonical ubiquitous language, abbreviation boundary & minimal public surface**: Public modules, types, constants, traits, struct fields, and method parameter orders must match the architecture baseline 1:1 with full domain words (100% `OMACHINE_*` for every env var — never `OM_*`; short forms reserved for binaries, compact protocol/key prefixes, and high-frequency model tools), shared pure validators/metadata helpers hoisted once into `crates/proto`, and internal mechanisms (`run_turn`, `execute_batch`, lock tables, guards, compactor workers, built-in capability structs) kept private or `pub(crate)`.
-- **Single-track pre-1.0 evolution & atomic upstream-downstream sync**: Never introduce backward-compatibility shims, deprecated aliases, dual-track flags, or dead fallback branches. Whenever an upstream contract, signature, field, or identifier changes, update every downstream caller, test, spec (`docs/specs/`), repository doc (`docs/`), and architecture baseline in the same atomic change so zero drift accumulates.
+- **Backward-compatible public contracts (`v0.1.0+`) & clean internal mainline**: Starting from formal `v0.1.0`, preserve backward compatibility across `0.1.x` releases for persisted storage schemas (forward-only SQLite migrations with pre-migration auto-backup), wire protocols (`om-ext/1` `api_level` / `features`, HTTP/WS frames, Homie IPC), `config.toml` / `extension.toml` / `OMACHINE_*` keys, CLI flags, and versioned extension contracts (`<interface>@<major>.<minor>`). Keep internal crate boundaries clean and single-track without dead branches or unowned code; whenever an internal or versioned contract evolves, update every in-repository caller, test, spec (`docs/specs/`), repository doc (`docs/`), and architecture baseline in the same atomic change so zero drift accumulates.
 
 ## Commands
 
@@ -42,7 +42,7 @@ Run relevant tests while working and both the Rust lint/test commands and the sh
 
 1. Run `node scripts/run-gates.mjs` and the Rust lint/test suite before every commit; install the optional pre-commit capability only with user authorization.
 2. Commit verified changes promptly in small, atomic commits (and push verified milestones to `origin` when requested or appropriate) so in-progress work is never lost; never commit broken states or force-push.
-3. Evolve along a single clean mainline without backward-compatibility shims or dual-track paths, updating all upstream/downstream callers, tests, specs, and docs atomically whenever any identifier or contract changes.
+3. Maintain backward compatibility from `v0.1.0` onward for persisted schemas, wire protocols, config/env keys, CLI flags, and versioned extension contracts via explicit versioned migrations or additive negotiation; keep internal code clean and single-track, updating all in-repository callers, tests, specs, and docs atomically whenever any identifier or contract changes.
 4. Record a decision in [docs/decisions/](docs/decisions/) when a change chooses among meaningful alternatives whose rationale may be revisited; decisions are not a change log.
 5. Risk-boundary changes start from an Approved spec in [docs/specs/](docs/specs/); routine changes are exempt.
 6. A subtle, systemic, or costly escaped failure earns a postmortem in [docs/postmortems/](docs/postmortems/) linked to a permanent guardrail.

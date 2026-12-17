@@ -50,6 +50,7 @@ services:
       dockerfile: deploy/Dockerfile.browser
     restart: unless-stopped
     init: true
+    stop_grace_period: 25s
     shm_size: "1gb"
     depends_on:
       oms:
@@ -68,6 +69,7 @@ services:
       - --data-dir
       - /var/lib/om-browser
     environment:
+      - TZ=${TZ:-UTC}
       - OMACHINE_BROWSER_STEALTH_LEVEL=${OMACHINE_BROWSER_STEALTH_LEVEL:-light}
       - OMACHINE_BROWSER_ALLOW_EVAL=${OMACHINE_BROWSER_ALLOW_EVAL:-false}
       - OMACHINE_BROWSER_ALLOW_SCREENCAST=${OMACHINE_BROWSER_ALLOW_SCREENCAST:-false}

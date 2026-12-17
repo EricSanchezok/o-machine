@@ -4,7 +4,7 @@ This directory contains production-ready container images, Docker Compose preset
 
 ## Architecture at a Glance
 
-- **Minimal Core Image (`deploy/Dockerfile.oms`)**: ships only `oms` (`debian:bookworm-slim`, non-root UID `10001`, zero pre-bundled extensions, optional `APT_MIRROR`/`RUST_IMAGE`/`DEBIAN_IMAGE` build overrides, and bounded `20m × 3` JSON log rotation). Persistent state lives strictly inside `/var/lib/o-machine` (SQLite WAL + content-addressed blob CAS + `0600` identity keystore + encrypted secret vault).
+- **Minimal Core Image (`deploy/Dockerfile.oms`)**: ships `oms` alongside co-located `om` and `oms-ext-ops` for default-on host-managed self-administration (`debian:bookworm-slim`, non-root UID `10001`, zero pre-bundled runtime extensions, glibc arena tuning `MALLOC_ARENA_MAX=2` / `MALLOC_MMAP_THRESHOLD_=131072`, `TZ=${TZ:-UTC}`, `stop_grace_period: 25s`, optional `APT_MIRROR`/`RUST_IMAGE`/`DEBIAN_IMAGE` build overrides, and bounded `20m × 3` JSON log rotation). Persistent state lives strictly inside `/var/lib/o-machine` (SQLite WAL + content-addressed blob CAS + `0600` identity keystore + encrypted secret vault).
 - **Isolated Workspace Sidecar (`deploy/Dockerfile.workspace`)**: ships `oms-ext-workspace` in its own unprivileged container (`cap_drop: [ALL]`, `no-new-privileges: true`) sharing a single file-mounted least-privilege secret (`/run/secrets/workspace_token`) with `oms`. Published in two tags: default `:latest` (standard dev & personal-agent environment with `git`, `rg`, `fd`, `jq`, `sqlite3`, `tmux`, `procps`, `python3` + `uv`/`uvx`, `node` 22 + `npm`/`npx`) and `:slim` (minimal shell + search base). Includes zero-config startup mirror detection (`OMACHINE_WORKSPACE_MIRROR=auto`) that automatically switches `uv`/`pip`/`npm`/`go`/`rustup`/`hf` to Mainland China mirrors when global registries are blocked or severely degraded.
 - **Isolated Browser Sidecar (`deploy/Dockerfile.browser`)**: ships `oms-ext-browser` alongside SHA-256-verified pinned `PinchTab` (`v0.15.2`), Debian `chromium`, and `fonts-noto-cjk` in its own unprivileged container (`UID 10001`, `init: true`, `shm_size: "1gb"`, `cap_drop: [ALL]`, `no-new-privileges: true`). Connects with manifest-scoped `TokenPolicy::extension(ExtensionPermissions)` (`ext:browser`, `/run/secrets/browser_token`, `extensions/browser/extension.toml`) and derives its AEAD credential vault & state-snapshot keys from `/run/secrets/browser_master_key`.
 - **Self-Hosted LiveKit SFU Preset (`deploy/docker-compose.livekit.yml` + `deploy/livekit.yaml.example`)**: single-node zero-Redis `livekit/livekit-server` deployment (`network_mode: host`, `room.auto_create: false`, UDP `50000-60000`, TCP `7881`, `sysctl` socket buffer guidance, and TURN SSRF egress hardening checklist) paired with the pure-Rust `realtime` extension (`om-ext-realtime`, installable directly via `om ext install realtime` with zero media-plane bloat inside `oms`).
@@ -20,9 +20,9 @@ Install the prebuilt `om` CLI on Linux (`x86_64`/`aarch64`) or macOS Apple Silic
 # Install latest stable `om` into ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh | sh
 
-# Install a specific pre-release or both `om` + `oms`
+# Install a specific release or both `om` + `oms` (including `oms-ext-ops`)
 curl -fsSL https://raw.githubusercontent.com/EricSanchezok/o-machine/main/deploy/install.sh \
-  | sh -s -- --version v0.1.0-alpha.4 --bin om
+  | sh -s -- --version v0.1.0 --bin all --sync-skills
 ```
 
 ---
@@ -53,7 +53,8 @@ Works identically on any Linux VPS (**Alibaba Cloud ECS**, **AWS EC2**, **Hetzne
 
 What `./deploy/setup.sh` configures automatically:
 - **Idempotent secrets (`deploy/secrets/`, `0700` dir / `0400` files)**: generates missing 256-bit tokens (`workspace_token`, `browser_token`, `browser_master_key`), applies `chown 10001:10001` on Linux for standalone Docker Engine, and never overwrites existing tokens on re-runs.
-- **Deterministic `deploy/.env` (`0600`)**: backs up any prior `.env` to `.env.bak.<timestamp>` (`0600`), sets `COMPOSE_FILE`, `COMPOSE_PROFILES`, `OMS_DOMAIN`, `OMACHINE_ADVERTISED_ENDPOINTS`, and `OMACHINE_TRUSTED_PROXIES`, and manages gitignored `deploy/docker-compose.local.yml` automatically for `--preset full`.
+- **Deterministic `deploy/.env` (`0600`)**: backs up any prior `.env` to `.env.bak.<timestamp>` (`0600`), sets `COMPOSE_FILE`, `TZ` (auto-detected from host or passed via `--tz <IANA_TZ>`), `COMPOSE_PROFILES`, `OMS_DOMAIN`, `OMACHINE_ADVERTISED_ENDPOINTS`, and `OMACHINE_TRUSTED_PROXIES`, pins `:edge` tags when `--channel edge` is selected, and manages gitignored `deploy/docker-compose.local.yml` automatically for `--preset full`.
+- **Full checkout for sidecars**: `standard`, `browser`, and `full` presets bind-mount `../extensions/<name>/extension.toml` by default — clone the full repository (not a `deploy/`-only sparse copy) or set `OMS_WORKSPACE_MANIFEST_FILE` / `OMS_BROWSER_MANIFEST_FILE` explicitly.
 - **Day-2 simplicity**: after setup, routine operations inside `deploy/` need zero `-f` flags (`cd deploy && docker compose ps / logs -f oms / pull && docker compose up -d`).
 - **Pre-release & Mainland China networking**: use `--mode pull` once GHCR release tags are published, or `--mode build` (with optional `--apt-mirror mirrors.aliyun.com`) to build directly from a git checkout.
 
@@ -261,7 +262,7 @@ O-Machine strictly isolates stable releases from pre-releases across GitHub Rele
   gh attestation verify o-machine-core-v0.1.0-linux-x86_64.tar.gz --repo EricSanchezok/o-machine
   gh attestation verify oci://ghcr.io/ericsanchezok/o-machine-server:latest --repo EricSanchezok/o-machine
   ```
-- **Testing pre-release (`edge`) builds**: Set `OMS_IMAGE=ghcr.io/ericsanchezok/o-machine-server:edge` (and `OMS_WORKSPACE_IMAGE=ghcr.io/ericsanchezok/o-machine-workspace:edge`) in `deploy/.env`, and pass `--registry https://github.com/EricSanchezok/o-machine/releases/download/<tag>/registry.json` (or `OMACHINE_EXT_REGISTRY`) to `om ext search` / `om ext install`.
+- **Testing pre-release (`edge`) builds**: Pass `--channel edge` to `./deploy/setup.sh` (or set `OMS_IMAGE=ghcr.io/ericsanchezok/o-machine-server:edge` and `OMS_WORKSPACE_IMAGE=ghcr.io/ericsanchezok/o-machine-workspace:edge` in `deploy/.env`). Pre-release `om` binaries automatically target their matching release tag `registry.json`; stable `om` (`v0.1.0+`) targets `/releases/latest/download/registry.json` by default.
 
 ---
 
