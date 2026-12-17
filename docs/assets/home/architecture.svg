@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 193" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" fill="none" role="img" aria-labelledby="title">
+  <title id="title">O-Machine architecture</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [stroke="#24423e"] { stroke: #cde1d3; }
+      [fill="#f4f8f6"] { fill: #31453f; }
+      [fill="#fff"] { fill: #213332; }
+      [fill="#c1d4d1"] { fill: #385952; }
+      [fill="#ffbd6a"] { fill: #bb7539; }
+      [fill="#24423e"] { fill: #cde1d3; }
+      [fill="#204440"] { fill: #122822; }
+      [fill="#1f2328"] { fill: #f0f6fc; }
+      [fill="#59636e"] { fill: #a9b4c0; }
+      [stroke="#227761"] { stroke: #86d0ac; }
+      [fill="#70ad96"] { fill: #42745e; }
+      [fill="#a2d5bc"] { fill: #345d50; }
+    }
+  </style>
+  <g transform="translate(29 4) scale(1.15)" stroke="#24423e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M17 13h88l5 4v62l-5 3H17l-6-4V17Z" fill="#f4f8f6"/>
+    <path d="M18 19h85v53H18Z" fill="#fff"/>
+    <path d="M32 94h53M52 82l-2 12h21l-2-12Z" fill="#c1d4d1"/>
+    <g fill="#ffbd6a">
+      <rect x="44" y="35" width="32" height="26" rx="10"/>
+      <path d="M60 35v-5"/>
+      <circle cx="60" cy="29" r="2.3"/>
+    </g>
+    <g fill="#24423e" stroke="none">
+      <ellipse cx="54" cy="48" rx="3.2" ry="4.5"/>
+      <ellipse cx="66" cy="48" rx="3.2" ry="4.5"/>
+    </g>
+    <rect x="79" y="48" width="63" height="45" rx="5" fill="#204440"/>
+    <path d="M79 58h62M87 53h1m5 0h1m5 0h1M90 68l7 6-7 6m13 0h10" stroke="#f1f0ce"/>
+  </g>
+  <text x="119" y="153" text-anchor="middle" font-size="20" font-weight="620" fill="#1f2328">Clients</text>
+  <text x="119" y="180" text-anchor="middle" font-size="17" font-weight="400" fill="#59636e">Homie and CLI</text>
+  <g transform="translate(242 42) scale(1.24)" stroke="#227761" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M2 13h62l-6-5m6 15H2l6 5"/>
+  </g>
+  <g transform="translate(360 4) scale(1.15)" stroke="#24423e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m12 69 58-28 73 19v10l-58 29L12 79Z" fill="#c1d4d1"/>
+    <path d="m12 69 58-28 73 19-58 29Z" fill="#f4f8f6"/>
+    <g stroke-width="1.4">
+      <path d="M22 76l40 11m-36-9 48 13M94 91l39-19M96 86l39-19"/>
+    </g>
+    <path d="m12 50 58-29 73 19v10L85 80 12 60Z" fill="#70ad96"/>
+    <path d="m12 50 58-29 73 19-58 30Z" fill="#a2d5bc"/>
+    <path d="m12 30 58-27 73 19v10L85 61 12 41Z" fill="#c1d4d1"/>
+    <path d="M12 30 70 3l73 19-58 29Z" fill="#fff"/>
+    <path d="M85 51v10m0 9v10m0 9v10M20 37l20 5m-20 14 20 5m68-36-17-4m9 10-12-3" stroke-width="1.35"/>
+    <path d="M48 34c11-5 3-18 28-12s37 3 41-1M48 34c11-5 27 7 37-2s28-9 32-11" stroke="#227761" stroke-width="2.55"/>
+    <g fill="#ffbd6a">
+      <ellipse cx="49" cy="34" rx="5" ry="3.1"/>
+      <ellipse cx="117" cy="21" rx="5" ry="3.1"/>
+    </g>
+    <path d="m106 46 3-1m5-3 3-1m5-3 3-1m-19 28 3-1m5-3 3-1m5-3 3-1" stroke-width="2.7"/>
+  </g>
+  <text x="450" y="153" text-anchor="middle" font-size="20" font-weight="620" fill="#1f2328">Rust kernel</text>
+  <text x="450" y="180" text-anchor="middle" font-size="17" font-weight="400" fill="#59636e">Scheduling and history</text>
+  <g transform="translate(573 42) scale(1.24)" stroke="#227761" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M2 13h62l-6-5m6 15H2l6 5"/>
+  </g>
+  <g transform="translate(691 4) scale(1.15)" stroke="#24423e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m13 22 37-16 39 11v43L52 78 13 65Z" fill="#c1d4d1"/>
+    <path d="m13 22 37-16 39 11-37 17Z" fill="#fff"/>
+    <path d="M13 22 52 34v44L13 65Z" fill="#f4f8f6"/>
+    <path d="m23 40 19 23m-19-7 19-11m-19 11V40m19 23V45" stroke-width="1.5"/>
+    <g fill="#a2d5bc">
+      <circle cx="23" cy="40" r="3.6"/>
+      <circle cx="23" cy="56" r="3.6"/>
+      <circle cx="42" cy="45" r="3.6"/>
+      <circle cx="42" cy="63" r="3.6"/>
+    </g>
+    <path d="m68 56 39-19 36 10v33l-39 19-36-10Z" fill="#70ad96"/>
+    <path d="m68 56 39-19 36 10-39 19Z" fill="#a2d5bc"/>
+    <path d="m68 56 36 10v33L68 89Z" fill="#f4f8f6"/>
+    <path d="M77 69l17 5v12l-17-5Z" fill="#204440"/>
+    <path d="m114 74 19-9m-19 17 19-9" stroke-width="2"/>
+    <path d="M110 14v13m-6-6h12m15 4v10m-5-5h10" stroke="#227761" stroke-width="2"/>
+  </g>
+  <text x="781" y="153" text-anchor="middle" font-size="20" font-weight="620" fill="#1f2328">Models and extensions</text>
+  <text x="781" y="180" text-anchor="middle" font-size="17" font-weight="400" fill="#59636e">Reasoning, tools and events</text>
+</svg>

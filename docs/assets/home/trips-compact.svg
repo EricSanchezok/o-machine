@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 438 326" fill="none" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" role="img" aria-labelledby="title">
+  <title id="title">From two itineraries to one comparison</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [fill="#e4f4ef"] { fill: #203f3f; }
+      [fill="#f88362"] { fill: #ed9470; }
+      [stroke="#fffcf1"] { stroke: #fbeed9; }
+      [fill="#8fb9be"] { fill: #61929c; }
+      [fill="#fffcf1"] { fill: #fbeed9; }
+      [fill="#66989f"] { fill: #31516a; }
+      [fill="#72a69e"] { fill: #51787c; }
+      [fill="#44847e"] { fill: #345f66; }
+      [stroke="#b9533a"] { stroke: #c96950; }
+      [fill="#b9533a"] { fill: #c96950; }
+      [fill="#21564c"] { fill: #102e35; }
+      [stroke="#21564c"] { stroke: #102e35; }
+      [fill="#173f3b"] { fill: #def8f1; }
+      [fill="#fff0d9"] { fill: #453324; }
+      [fill="#677349"] { fill: #244238; }
+      [fill="#ffd07c"] { fill: #f3ba6e; }
+      [fill="#e1c095"] { fill: #a67055; }
+      [stroke="#677349"] { stroke: #244238; }
+      [fill="#ebaa6d"] { fill: #ce915c; }
+      [fill="#d78a56"] { fill: #ad6d48; }
+      [fill="#ffda92"] { fill: #f3c57e; }
+      [stroke="#ffda92"] { stroke: #f3c57e; }
+      [fill="#91492f"] { fill: #673c32; }
+      [fill="#5a351f"] { fill: #ffe7cb; }
+      [stroke="#3b907d"] { stroke: #82c3b7; }
+      [fill="#3b907d"] { fill: #82c3b7; }
+      [stroke="#cb773b"] { stroke: #e9ab6d; }
+      [fill="#cb773b"] { fill: #e9ab6d; }
+      [stroke="#657f79"] { stroke: #a9c4bd; }
+      [stroke="#287465"] { stroke: #92cfba; }
+      [fill="#287465"] { fill: #92cfba; }
+      [fill="#1f2328"] { fill: #f0f6fc; }
+    }
+  </style>
+  <g transform="translate(0 0)">
+    <clipPath id="tokyo">
+      <rect width="212" height="176" rx="10"/>
+    </clipPath>
+    <g clip-path="url(#tokyo)">
+      <rect width="212" height="176" fill="#e4f4ef"/>
+      <g transform="translate(52 72) scale(.86)">
+        <circle cx="99" cy="48" r="29" fill="#f88362"/>
+        <g stroke="#fffcf1" stroke-linecap="round" stroke-width="3">
+          <path d="M41 31h41m5 0h12m-26 9h39m43-30h13M11 60h20"/>
+        </g>
+        <path d="M5 101Q32 84 47 66L63 47 74 47Q106 85 127 91L147 113H5Z" fill="#8fb9be"/>
+        <path d="m48 65 15-18h11l19 20-13-6 4 8-15-13-5 8-2-5-8 10 2-9Z" fill="#fffcf1"/>
+        <path d="M15 105Q47 80 65 56L41 99ZM86 84 73 61l38 38Z" fill="#66989f" opacity=".42"/>
+        <path d="M7 115C61 75 98 113 117 95Q151 69 186 68V122H2Z" fill="#72a69e"/>
+        <g fill="#44847e">
+          <path d="M46 122V100h8v-9h8v11h6V84h4v-5h2v5h4v18h6V91h9v10h7V73h9v29h9V89h7v18h11V80h8v10h5V71h12v20h4V59h8v-5h2v5h6v17h5v46Z"/>
+        </g>
+        <g stroke="#b9533a" stroke-linejoin="round">
+          <path d="M129 9v29m-2-19h4l1 12h-6Z" stroke-width="2.4"/>
+          <path d="M126 35Q125 89 103 115H112Q130 82 146 115H155Q134 89 132 35Z" fill="#b9533a" stroke-width="2"/>
+          <path d="M126 45l8 9-11 10 15 14-22 16h27l-23-15 15-14-11-12 8-10" stroke="#fffcf1" stroke-width="1.55"/>
+          <rect x="122" y="31" width="14" height="5" fill="#fffcf1" stroke-width="2.6"/>
+          <path d="M116 67h26v7h-26Z" fill="#fffcf1" stroke-width="3"/>
+          <path d="M106 107h10m27 0h10M119 68h20m-9-48h-1" stroke-width="2"/>
+        </g>
+        <path d="M0 122c4-8 9-7 13-7-1-7 9-11 17-8 1-9 17-14 22-5 6-4 14 1 15 8 15-6 23-3 28 4 12-3 21-7 38-3 13 3 25 1 28-10q4-14 18-11l7-4v36Z" fill="#21564c"/>
+        <path d="M168 15Q162 20 157 17m0 0q-4-5-8-3m-89 8q-5-3-9 0-1-5-6-5" stroke="#21564c" stroke-width="1.7" stroke-linecap="round"/>
+      </g>
+      <text x="16" y="33" font-weight="600" font-size="21" fill="#173f3b">Plan five days<tspan x="16" dy="1.28em">in Tokyo.</tspan>
+      </text>
+    </g>
+  </g>
+  <g transform="translate(226 0)">
+    <clipPath id="rome">
+      <rect width="212" height="176" rx="10"/>
+    </clipPath>
+    <g clip-path="url(#rome)">
+      <rect width="212" height="176" fill="#fff0d9"/>
+      <g transform="translate(52 72) scale(.86)">
+        <defs>
+          <path id="arc" d="M0 16V6Q0 0 4 0T8 6V16Z"/>
+          <g id="arches">
+            <use href="#arc"/>
+            <use href="#arc" x="13"/>
+            <use href="#arc" x="26"/>
+            <use href="#arc" x="39"/>
+            <use href="#arc" x="52"/>
+            <use href="#arc" x="65"/>
+            <use href="#arc" x="78"/>
+          </g>
+          <g id="roman-pine" fill="#677349">
+            <path d="M0 0 1-26l-11-11 3 1 9 7 8-16 1 4-7 15L3 0Z"/>
+            <path d="M-22-42q-3-8 6-8 6-7 14-5 3-6 16 0 12-2 12 6 9 5 0 9-1 4-12 4-21-2-25 0-14-1-11-6Z"/>
+          </g>
+        </defs>
+        <circle cx="100" cy="42" r="28" fill="#ffd07c"/>
+        <path d="M1 113Q40 72 71 83L119 70 150 80 186 56V122H1Z" fill="#e1c095"/>
+        <use href="#roman-pine" transform="translate(154 90) scale(1.18 1.31)"/>
+        <use href="#roman-pine" transform="translate(26 111) scale(.84 .94)"/>
+        <g stroke="#677349" stroke-width="1.6" stroke-linecap="round">
+          <path d="M72 18q5-1 8 4 3-5 8-5m30 15q4-2 7 2 3-5 7-4"/>
+        </g>
+        <path d="M41 119V43Q63 31 92 32L97 35 101 33 126 36V49L135 51V58L147 62V67Q159 67 168 74L173 117Z" fill="#ebaa6d"/>
+        <path d="M41 119V43Q59 34 88 32L89 118Z" fill="#d78a56"/>
+        <path d="m125 40-20-2-3 8 1 10 24 2 3-7-4-2Z" fill="#ffda92"/>
+        <path d="M43 47Q76 34 124 41M42 62Q74 52 134 57M41 80Q105 71 168 80M41 100Q100 94 170 100" stroke="#ffda92" stroke-width="3"/>
+        <g fill="#91492f">
+          <path d="M48 56v-6l4-2v7Zm13-3v-7l5-1v7Zm13-2v-7h5v7Zm15-1v-7h5v7Zm15 0v-6h5v6Zm14 1v-6h5v6Z"/>
+          <use href="#arches" transform="translate(47 65) skewY(-9) scale(.51 .72)"/>
+          <use href="#arches" transform="translate(95 60) skewY(3) scale(.56 .8)"/>
+          <use href="#arches" transform="translate(46 84) skewY(-6) scale(.58 .88)"/>
+          <use href="#arches" transform="translate(101 79) skewY(4) scale(.76 .88)"/>
+          <use href="#arches" transform="translate(46 104) skewY(-4) scale(.58 1.1)"/>
+          <use href="#arches" transform="translate(101 101) skewY(3) scale(.76 1.04)"/>
+        </g>
+        <path d="M0 122q8-8 21-5 5-12 19-8 8-9 23 0t19 5q18-10 32 0 15-3 24 4l13-2q-2-13 16-11 1-7 10-11l9-1v29Z" fill="#677349"/>
+        <path d="M29 120q-5-25 3-46 7 26 2 46m134 0q-4-37 3-61 9 27 3 61m-20 0q-3-26 2-39 7 18 3 39" fill="#677349"/>
+      </g>
+      <text x="16" y="33" font-weight="600" font-size="21" fill="#5a351f">And five days<tspan x="16" dy="1.28em">in Rome.</tspan>
+      </text>
+    </g>
+  </g>
+  <g stroke-width="2.5">
+    <path d="M39 176V268Q39 292 63 292H198" stroke="#3b907d"/>
+    <circle cx="39" cy="176" r="5" fill="#3b907d"/>
+    <path d="M399 176V268Q399 292 375 292H240" stroke="#cb773b"/>
+    <circle cx="399" cy="176" r="5" fill="#cb773b"/>
+    <path d="M219 308v16" stroke="#657f79"/>
+  </g>
+  <g transform="translate(209 282)" stroke="#287465" stroke-width="2" stroke-linecap="round">
+    <path d="M4 6c0 7 6 2 6 10M16 6c0 7-6 2-6 10"/>
+    <circle cx="4" cy="4" r="2.5"/>
+    <circle cx="16" cy="4" r="2.5"/>
+    <circle cx="10" cy="16.5" r="1.8" fill="#287465"/>
+  </g>
+  <g text-anchor="middle" fill="#1f2328" font-weight="500">
+    <text x="219" y="213" font-size="20">“Actually, skip both itineraries.</text>
+    <text x="219" y="240" font-size="20">Compare fall weather and</text>
+    <text x="219" y="267" font-size="20">prices in three bullets.”</text>
+  </g>
+</svg>

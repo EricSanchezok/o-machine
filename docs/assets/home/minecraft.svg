@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 432 328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" fill="none" role="img" aria-labelledby="title">
+  <title id="title">Minecraft</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [fill="#0969da"] { fill: #58a6ff; }
+      [fill="#1f2328"] { fill: #f0f6fc; }
+    }
+  </style>
+  <defs>
+    <pattern id="dust" width="6" height="6" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r=".6" fill="#f9e5cf"/>
+      <circle cx="4" cy="5" r=".52" fill="#2c5760"/>
+    </pattern>
+    <clipPath id="frame">
+      <rect width="432" height="222" rx="11"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <defs>
+      <linearGradient id="valley" x2="0" y2="1">
+        <stop stop-color="#83c0c3"/>
+        <stop offset=".52" stop-color="#ffe6a7"/>
+        <stop offset="1" stop-color="#ffe192"/>
+      </linearGradient>
+      <linearGradient id="stream" x2="0" y2="1">
+        <stop stop-color="#8cc4b6"/>
+        <stop offset="1" stop-color="#438c8e"/>
+      </linearGradient>
+      <linearGradient id="sod" x2=".3" y2=".92">
+        <stop stop-color="#b9ce72"/>
+        <stop offset="1" stop-color="#62a262"/>
+      </linearGradient>
+      <g id="tree">
+        <path d="M-9 0V-58h24V-3L5 3Z" fill="#744c34"/>
+        <path d="M6 2v-55h9v50Z" fill="#513c33"/>
+        <path d="M-16-27h-19v-36h14v-25h13v-13h33v16h13v48H25v12h-41Z" fill="#4c8953"/>
+        <path d="M-35-63v25h29v-10H8v-21h-18v-16l-11-3v25Z" fill="#88ac56"/>
+        <path d="M-35-34v-14h14v11h23v-11h10v-20h15v-15h11v46H25v12h-41v-2h-19Z" fill="#306a49"/>
+        <path d="M-35-63h14v-25h13v-13h33v8H2v8h-13v14h-9v12h-15Z" fill="#c5cf64"/>
+        <path d="M-33-60h11v10h-11zm29-18h8v9h-8zm-12 25h8v8h-8zm21-38h7v8H5Z" fill="#a0ba57"/>
+        <path d="M9-42h11v8H9zm19-16h10v9H28zM2-31h14v6H2Z" fill="#245c41"/>
+      </g>
+      <g id="bloom">
+        <path d="M-1 1H2V16H-1ZM-6 8H0V11H-6ZM2 5H7V9H2Z" fill="#295e45"/>
+        <path d="M-5-3H-2V-6H2V-3H5V2H2V5H-2V2H-5Z" fill="currentColor"/>
+        <path d="M-2-2h4v4h-4Z" fill="#ffc556"/>
+      </g>
+      <pattern id="wallwood" width="60" height="16" patternUnits="userSpaceOnUse">
+        <path fill="#f0b46d" d="M0 0h60v16H0Z"/>
+        <path d="M0 7H60M0 15H60M21 0v7m23 1v8" fill="none" stroke="#cd884f" stroke-width="1.5"/>
+      </pattern>
+      <pattern id="tile" width="26" height="14" patternUnits="userSpaceOnUse">
+        <path fill="#b65339" d="M0 0h26v14H0Z"/>
+        <path d="M0 1h26M0 8h26M8 2v6m12 0v6" stroke="#dd7849" stroke-width="2" fill="none"/>
+      </pattern>
+    </defs>
+    <path d="M0 0h432v222H0Z" fill="url(#valley)"/>
+    <path d="M97 26h70v70H97Z" fill="#ffdc8d" opacity=".42"/>
+    <path d="M112 40h40v40h-40Z" fill="#fff5c7"/>
+    <g fill="#fff6d8">
+      <path d="M15 30h25V21h41v6h22v9H15ZM306 31h26v-9h20v-8h39v10h19v8h-49v4h-55ZM76 53h37v4H76Zm99-18h49v4h-49Z"/>
+    </g>
+    <path d="M0 77h20V59h19v10h25v18h19v12h30V83h18V72h20V57h23V45h29v17h13v11h19v16h94V63h16V46h16V34h26v14h18v13h28v124H0Z" fill="#91b4a2"/>
+    <path d="M0 120V85h27v16h12v-8h22v22h72V95h11V81h15v-9h13v16h12v12h20V89h96V78h18V68h20V55h13v18h26v10h15v10h40v63H0Z" fill="#609886"/>
+    <path d="M0 98h17v-6h29v15h30v11h46v6h70v-9h118V92h32V81h30v18h14V85h31v-8h15v94H0Z" fill="#437e66"/>
+    <path d="M0 126h432v96H0Z" fill="url(#stream)"/>
+    <path d="M17 139h57v3H17Zm29 9h71v4H46Zm25-18h48v2H71Zm47 57h83v3h-83Zm89 22h47v4h-47Zm-35-10h17v2h-17Zm121 12h47v2h-47Z" fill="#bfddbc"/>
+    <path d="m101 136 110-26 221 4v72l-123 24-43-9-23 4-42-10v-9l-68-12v-11l-32-6Z" fill="#724b32"/>
+    <path d="m101 133 134-9 197-10v57l-121 26-49-11-24 7-38-12v-6l-62-12v-10l-37-9Z" fill="#487046"/>
+    <path d="m99 130 108-22 225 2v52l-121 29-49-13-26 7-36-11 24-4-82-18 11-6Z" fill="url(#sod)"/>
+    <use href="#tree" transform="translate(139 136) scale(.61)"/>
+    <use href="#tree" transform="translate(355 132) scale(.85)"/>
+    <use href="#tree" transform="translate(408 150) scale(1.3 1.22)"/>
+    <path d="m180 148 76-20 109 9-44 28-77 6Z" fill="#427c53"/>
+    <path d="M182 82h104v76H182Z" fill="url(#wallwood)"/>
+    <path d="M286 82l58-12v72l-58 16Z" fill="#9f633c"/>
+    <path d="m295 98 39-10v40l-39 10Z" fill="#5c382c"/>
+    <path d="m301 104 12-3v22l-12 3Zm17-4 10-3v22l-10 2Z" fill="#ffcf6d"/>
+    <path d="M179 92V79h13V67h13V55h15V42h24v13h14v12h14v12h16v13Z" fill="url(#wallwood)"/>
+    <path d="M270 37v-20h19v28" fill="#85584b"/>
+    <path d="M266 14h26v7h-26Z" fill="#563c39"/>
+    <path d="M236 39h16V28h48v11h13v11h12v10h13v10h16v10l-54 14h-17v-9h-13V74h-13V62h-14Z" fill="url(#tile)"/>
+    <path d="M169 96V82h13V71h13V60h13V49h13V38h13V27h15v11h9v11h13v11h12v11h13v11h13v13h-20V84h-13V73h-13V62h-13V51h-18v11h-13v11h-13v11h-13v12Z" fill="#693d30"/>
+    <path d="M165 86h14V75h13V64h13V53h13V42h13V31h15v9h-12v11h-13v11h-13v11h-13v11h-13v11h-17Z" fill="#e28a4d"/>
+    <path d="M183 96h8v60h-8zm94 0h10v62h-10zm-45-32h15v15h-15zm-4 41h28v52h-28zM198 101h24v28h-24zm63 1h12v28h-12Z" fill="#70452c"/>
+    <path d="M201 105h17v20h-17Zm36-37h6v7h-6Zm-3 42h16v13h-16zm30-3h6v19h-6Z" fill="#ffdf7f"/>
+    <path d="M209 105v21m-9-11h18m24-4v12m-6 7v18" stroke="#885236" stroke-width="3" fill="none"/>
+    <path d="M183 150h46v9h-46zm74 0h30v9h-30zm-34 7h39v6h-39zm10 8h40v5h-40zm22 9h38v6h-38zm42 7h20v6h-20Z" fill="#ffcf89"/>
+    <g color="#f87049">
+      <use href="#bloom" x="166" y="131"/>
+      <use href="#bloom" x="197" y="143"/>
+      <use href="#bloom" x="334" y="151"/>
+      <use href="#bloom" x="379" y="143"/>
+    </g>
+    <g color="#fff5d3">
+      <use href="#bloom" x="183" y="137"/>
+      <use href="#bloom" x="348" y="155"/>
+      <use href="#bloom" x="320" y="156"/>
+    </g>
+    <path d="M0 133 43 139v13l48 12v12l48 12v14l52 10v10H0Z" fill="#285d45"/>
+    <path d="m0 132 26-2 56 16-33 9 73 15-29 7 64 14-38 12 89 19H0Z" fill="#60934f"/>
+    <use href="#tree" transform="translate(16 154) scale(1.45 1.64)"/>
+    <path d="M77 172v-70h7v70ZM75 101h35v6H75Z" fill="#70452c"/>
+    <path d="M103 106v12h-8v20h19v-20h-7v-12Z" fill="#6e402a"/>
+    <path d="M99 121h11v13H99Z" fill="#ffbb54"/>
+    <path d="M102 124h5v8h-5Z" fill="#fff5bf"/>
+    <g color="#ff955c">
+      <use href="#bloom" transform="translate(46 178) scale(1.35)"/>
+      <use href="#bloom" transform="translate(98 191) scale(1.15)"/>
+    </g>
+    <g color="#fff9de">
+      <use href="#bloom" x="25" y="169"/>
+      <use href="#bloom" x="63" y="190"/>
+      <use href="#bloom" x="112" y="197"/>
+    </g>
+    <path d="m432 173-58 13 15 9-58 15-37 12h138Z" fill="#4c814e"/>
+    <path d="M432 176h-25v11h-22v10h-18v14h-19v11h84Z" fill="#295e47"/>
+    <path d="M0 0h432v222H0Z" fill="url(#dust)" opacity=".14"/>
+  </g>
+  <text x="1" y="256" text-anchor="start" font-size="21" font-weight="620" fill="#0969da" text-decoration="underline">Minecraft</text>
+  <text x="1" y="286" text-anchor="start" font-size="18.6" font-weight="400" fill="#1f2328">Walk through a shared world, gather materials</text>
+  <text x="1" y="312" text-anchor="start" font-size="18.6" font-weight="400" fill="#1f2328">and build alongside a player.</text>
+</svg>

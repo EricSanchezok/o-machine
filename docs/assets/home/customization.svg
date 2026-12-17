@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 288" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" fill="none" role="img" aria-labelledby="title">
+  <title id="title">Six ways to shape your agent</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [stroke="#699654"] { stroke: #75a665; }
+      [stroke="#91b8a7"] { stroke: #639482; }
+      [fill="#8dc4a9"] { fill: #307866; }
+      [fill="#ffc570"] { fill: #c77c36; }
+      [fill="#fff2d6"] { fill: #263b3e; }
+      [fill="#99ad78"] { fill: #294634; }
+      [color="#699654"] { color: #75a665; }
+      [color="#edab42"] { color: #ffd57d; }
+      [stroke="#234940"] { stroke: #e0e4d4; }
+      [fill="#fffaf0"] { fill: #243d41; }
+      [fill="#f38465"] { fill: #d97350; }
+      [fill="#1f2328"] { fill: #f0f6fc; }
+      [fill="#59636e"] { fill: #a9b4c0; }
+      [fill="#234940"] { fill: #183331; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="fur" x1="0.2" x2="0.6" y1="0" y2="1">
+      <stop stop-color="#E8B173"/>
+      <stop offset="1" stop-color="#CC8445"/>
+    </linearGradient>
+    <g id="grass" fill="currentColor">
+      <path d="M0 0Q-30-31-11-24Q-5-21-1-10Q-13-56 1-40Q7-31 5-12Q20-40 19-24Q19-14 7 0"/>
+    </g>
+    <g id="daisy">
+      <path d="M-1 1q5 9 1 18M1 11Q12 4 10 7T1 15" stroke="#699654" stroke-width="2" stroke-linecap="round"/>
+      <path d="M-2-2C-9-8-1-11 0-4 2-12 9-6 4-2 12-4 10 5 4 2 9 10 0 10 0 4-4 11-10 5-4 2-12 3-10-5-2-2Z" fill="#FFF6D8"/>
+      <circle r="2.9" fill="#EDA139"/>
+    </g>
+    <path id="sparkle" d="M0-9C1-2 2-1 8 0 2 1 1 2 0 9-1 2-2 1-8 0-2-1-1-2 0-9" fill="currentColor"/>
+  </defs>
+  <g transform="translate(297 0) scale(.72857 .96)">
+    <g stroke="#91b8a7" stroke-width="2.2" stroke-dasharray="3 6">
+      <path d="M4 49C77 49 34 130 120 136M4 150H126M4 251C77 251 34 172 125 172M416 49C343 49 386 130 300 136M416 150H294M416 251C343 251 386 172 295 172"/>
+    </g>
+    <g fill="#8dc4a9">
+      <circle cx="5" cy="49" r="4"/>
+      <circle cx="5" cy="150" r="4"/>
+      <circle cx="5" cy="251" r="4"/>
+    </g>
+    <g fill="#ffc570">
+      <circle cx="415" cy="49" r="4"/>
+      <circle cx="415" cy="150" r="4"/>
+      <circle cx="415" cy="251" r="4"/>
+    </g>
+  </g>
+  <g transform="translate(317 16) scale(1)">
+    <defs>
+      <linearGradient id="book" x1="0" y1="0" x2=".85" y2="1">
+        <stop stop-color="#68ae93"/>
+        <stop offset="1" stop-color="#377966"/>
+      </linearGradient>
+      <g id="apple">
+        <path d="M0-5Q2-18-7-23" stroke="#724326" stroke-width="3" stroke-linecap="round"/>
+        <path d="M0-14q3-14 19-11Q15-9 0-14Z" fill="#54913e" stroke="#33693a" stroke-width="1.4"/>
+        <path d="M0-8C-18-19-30-8-24 11Q-17 31-4 26C1 24 5 29 13 25 24 20 30 0 21-8Q15-15 0-8Z" fill="#eb5e3c" stroke="#823d29" stroke-width="2.1"/>
+        <path d="M-22 9Q-12 30 23 5Q18 28 5 24L-7 24Q-18 25-22 9" fill="#ca4233"/>
+        <path d="M-16 0Q-15-5-10-5" stroke="#ffcf8e" stroke-linecap="round" stroke-width="3.6"/>
+      </g>
+    </defs>
+    <circle cx="132" cy="131" r="103" fill="#fff2d6"/>
+    <path d="M27 208C28 191 59 192 63 190L194 184Q241 192 244 211T196 229L61 225Q27 220 27 208Z" fill="#8dc4a9" opacity=".5"/>
+    <ellipse cx="126" cy="214" rx="87" ry="11" fill="#99ad78"/>
+    <g stroke-linejoin="round" stroke-linecap="round" stroke-width="2.55" stroke="#5d3824">
+      <path d="M64 181Q33 169 43 144C49 128 45 103 44 97Q44 66 93 59Q126 34 164 54Q187 41 192 67Q193 73 188 78Q212 117 203 153C219 193 204 210 173 213Q146 218 131 212L103 212Q66 217 64 181Z" fill="url(#fur)"/>
+      <path d="M191 126Q204 159 183 175L166 184 163 210Q209 213 207 184Q205 165 201 154L202 133Z" stroke="none" fill="#ba703a" opacity=".6"/>
+      <path d="M55 82Q32 102 42 129T97 146Q106 111 90 100T55 82Z" fill="#e5a261" stroke="none"/>
+      <path d="M47 83C25 94 27 128 39 140Q48 151 83 149" fill="#e5a261"/>
+      <path d="M51 141Q58 144 66 138" stroke-width="2.8"/>
+      <ellipse cx="45" cy="110" rx="3.6" ry="3.1" fill="#5d3824" stroke="none"/>
+      <path d="M106 94q9 11 20 1" stroke-width="4.4"/>
+      <ellipse cx="131" cy="119" rx="15" ry="8" fill="#e88460" stroke="none"/>
+      <path d="m124 121 3-5m3 6 3-6m3 6 3-5" stroke="#b16142" stroke-width="1.65"/>
+      <path d="M174 62q4-10 10 0t-4 11Q173 70 174 62" fill="#ab633d" stroke="none"/>
+      <path d="M172 101l6 4m-3-12 6 4m2 10 5 3m-10 5 5 4m5 7 5 4m-12 2 4 3M163 89l6 5m14 61 6 5m-2 7 6 6m-9-1 5 4" stroke="#b7723e" stroke-width="2"/>
+      <path d="M67 182q-27 7-19 23c4 9 20 9 40 5l9-20m69 6q-3 17-14 18l-22-2-4-9" fill="#d48e50"/>
+    </g>
+    <use href="#apple" transform="translate(125 28) rotate(7) scale(.9)"/>
+    <g stroke="#234c42" stroke-width="2.25" stroke-linejoin="round">
+      <path d="M31 142Q61 136 85 155 107 130 149 132L140 198Q104 197 90 211 72 199 47 201Z" fill="#ffefd5"/>
+      <path d="M36 146Q69 141 85 157 101 142 142 137" stroke="#bd9f73" stroke-width="1.5"/>
+      <path d="M25 147Q57 141 86 160 110 142 155 140L142 204Q108 205 91 214L84 214Q65 205 39 205Z" fill="url(#book)"/>
+      <path d="M86 160l4 54-7-1-5-58" fill="#366658"/>
+      <path d="M118 161v24m-8-12h16" stroke="#ffe6a0" stroke-width="2"/>
+      <path d="M118 161c1 9 2 10 8 12-6 1-7 4-8 12-1-8-3-11-8-12 6-2 7-4 8-12Z" fill="#fbd281" stroke="#ffe6a0"/>
+      <path d="m67 149 7 3 1 17-5-6-4 3Z" fill="#e46f40" stroke="#8e4d30" stroke-width="1.2"/>
+    </g>
+    <g stroke="#5d3824" stroke-width="2.35" stroke-linecap="round">
+      <path d="M177 155Q173 172 155 176C134 173 126 183 136 192Q155 207 187 187" fill="#de9958"/>
+      <path d="M140 177q-4 5-2 9m5-10q-3 5-1 8m-106-17q-11-5-10 8 0 14 13 9 8-6 1-13Z" fill="#de9958"/>
+    </g>
+    <g color="#699654">
+      <use href="#grass" transform="translate(211 209) rotate(18) scale(.7 .94)"/>
+      <use href="#grass" transform="translate(202 219) rotate(-15) scale(.48 .44)"/>
+      <use href="#grass" transform="translate(32 214) scale(.58 .47)"/>
+    </g>
+    <g>
+      <use href="#daisy" transform="translate(221 194) scale(1.17)"/>
+      <use href="#daisy" transform="translate(183 212) rotate(16) scale(.8)"/>
+      <use href="#daisy" transform="translate(48 210) rotate(-23) scale(.85)"/>
+    </g>
+    <g color="#edab42">
+      <use href="#sparkle" transform="translate(39 55) scale(1.1)"/>
+      <use href="#sparkle" transform="translate(217 77) scale(1.32)"/>
+      <use href="#sparkle" transform="translate(194 24) scale(.65)"/>
+      <use href="#sparkle" transform="translate(63 31) scale(.55)"/>
+    </g>
+  </g>
+  <g transform="translate(232 19) scale(1)" stroke="#234940" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M9 14q0-6 7-6h32q6 0 6 6v24q0 5-6 5H31L18 51v-8h-3q-6 0-6-6Z" fill="#fffaf0"/>
+    <path d="M31 36q-17-11-11-17 4-5 11 1 6-6 11-1 6 7-11 17Z" fill="#f38465"/>
+  </g>
+  <text x="221" y="44" text-anchor="end" font-size="20" font-weight="650" fill="#1f2328">Personality</text>
+  <text x="221" y="70" text-anchor="end" font-size="16.5" font-weight="400" fill="#59636e">Keep replies brief.</text>
+  <g transform="translate(232 115) scale(1)" stroke="#234940" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M13 12 45 5l9 38-32 8Z" fill="#ffc570"/>
+    <rect x="8" y="13" width="36" height="38" rx="3" fill="#fffaf0"/>
+    <path d="M13 18h26v23H13Z" fill="#8dc4a9"/>
+    <path d="m13 37 7-9 7 6 4-4 8 7v4H13Z" fill="#fffaf0"/>
+    <circle cx="32" cy="24" r="3" fill="#ffc570"/>
+    <path d="M22 46h8"/>
+  </g>
+  <text x="221" y="140" text-anchor="end" font-size="20" font-weight="650" fill="#1f2328">Memory</text>
+  <text x="221" y="166" text-anchor="end" font-size="16.5" font-weight="400" fill="#59636e">Save my preferences.</text>
+  <g transform="translate(232 211) scale(1)" stroke="#234940" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M7 14q12-6 24 2 14-8 24-2v33q-14-4-24 3-10-7-24-3Z" fill="#8dc4a9"/>
+    <path d="M11 8q11-3 20 5 9-8 20-5v32q-12-2-20 5-8-7-20-5ZM31 13v32" fill="#fffaf0"/>
+    <path d="M16 17q4 0 9 3m-9 4q4 0 9 3m-9 4q4 0 9 3"/>
+    <path d="M39 9v17l4-4 4 3V8" fill="#ffc570"/>
+  </g>
+  <text x="221" y="236" text-anchor="end" font-size="20" font-weight="650" fill="#1f2328">Skills</text>
+  <text x="221" y="262" text-anchor="end" font-size="16.5" font-weight="400" fill="#59636e">Follow my checklist.</text>
+  <g transform="translate(606 19) scale(1)" stroke="#234940" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M13 7v10m12-10v10M8 16h22v5q0 10-11 10T8 21ZM19 31v9c0 14 25 13 25 1v-9" fill="#8dc4a9"/>
+    <path d="M34 31h20v-7q0-8-10-8t-10 8Z" fill="#ffc570"/>
+    <path d="M39 11V6m10 5 3-5M8 20h22m4 6h20"/>
+  </g>
+  <text x="679" y="44" text-anchor="start" font-size="20" font-weight="650" fill="#1f2328">Tools</text>
+  <text x="679" y="70" text-anchor="start" font-size="16.5" font-weight="400" fill="#59636e">Read issues via MCP.</text>
+  <g transform="translate(606 115) scale(1)" stroke="#234940" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="9" y="9" width="44" height="33" rx="4" fill="#8dc4a9"/>
+    <path d="M14 14h34v23H14Z" fill="#234940"/>
+    <path d="m20 20 6 5-6 5m10 0h8" stroke="#f5d5a4" fill="none"/>
+    <path d="M4 43h54l-3 6H7zm22 3h10" fill="#fffaf0"/>
+  </g>
+  <text x="679" y="140" text-anchor="start" font-size="20" font-weight="650" fill="#1f2328">Workspace</text>
+  <text x="679" y="166" text-anchor="start" font-size="16.5" font-weight="400" fill="#59636e">Run tests on my Mac.</text>
+  <g transform="translate(606 211) scale(1)" stroke="#234940" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M7 18Q5 2 24 7Zm48 0Q56 2 38 7Z" fill="#8dc4a9"/>
+    <path d="m15 43-4 8m36-8 4 8"/>
+    <circle cx="31" cy="30" r="20" fill="#ffc570"/>
+    <circle cx="31" cy="30" r="15" fill="#fffaf0"/>
+    <path d="M31 20v10l7 5M29 6h4"/>
+  </g>
+  <text x="679" y="236" text-anchor="start" font-size="20" font-weight="650" fill="#1f2328">Automation</text>
+  <text x="679" y="262" text-anchor="start" font-size="16.5" font-weight="400" fill="#59636e">Check again at noon.</text>
+</svg>
