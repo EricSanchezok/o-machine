@@ -125,10 +125,18 @@ export function ExtensionConfigForm({ extensionId, onSaved }: ExtensionConfigFor
   const handleSave = form.handleSubmit(async (values) => {
     setSaving(true);
     try {
+      const persistedValues = configView?.values ?? {};
+      const dirtyFields = form.formState.dirtyFields;
       const setPayload: Record<string, unknown> = {};
+      const unsetList = new Set<string>(unsetKeys);
+
       for (const field of fields) {
-        if (unsetKeys.has(field.key)) continue;
+        if (unsetList.has(field.key)) continue;
+        if (!isFieldVisible(field, values, effective)) continue;
+        if (!dirtyFields[field.key]) continue;
+
         const raw = values[field.key];
+        const wasPersisted = Object.hasOwn(persistedValues, field.key);
         if (field.secret) {
           if (typeof raw === 'string' && raw.trim().length > 0) {
             setPayload[field.key] = raw.trim();
@@ -136,26 +144,80 @@ export function ExtensionConfigForm({ extensionId, onSaved }: ExtensionConfigFor
           continue;
         }
         if (field.type === 'integer') {
-          const parsed = typeof raw === 'number' ? raw : Number.parseInt(String(raw ?? ''), 10);
-          if (!Number.isNaN(parsed)) setPayload[field.key] = parsed;
+          const str = String(raw ?? '').trim();
+          if (str.length === 0) {
+            if (wasPersisted) unsetList.add(field.key);
+            continue;
+          }
+          const parsed = typeof raw === 'number' ? raw : Number.parseInt(str, 10);
+          if (!Number.isNaN(parsed) && persistedValues[field.key] !== parsed) {
+            setPayload[field.key] = parsed;
+          }
         } else if (field.type === 'number') {
-          const parsed = typeof raw === 'number' ? raw : Number.parseFloat(String(raw ?? ''));
-          if (!Number.isNaN(parsed)) setPayload[field.key] = parsed;
+          const str = String(raw ?? '').trim();
+          if (str.length === 0) {
+            if (wasPersisted) unsetList.add(field.key);
+            continue;
+          }
+          const parsed = typeof raw === 'number' ? raw : Number.parseFloat(str);
+          if (!Number.isNaN(parsed) && persistedValues[field.key] !== parsed) {
+            setPayload[field.key] = parsed;
+          }
         } else if (field.type === 'boolean') {
-          setPayload[field.key] = Boolean(raw);
+          const nextBool = Boolean(raw);
+          if (!wasPersisted || persistedValues[field.key] !== nextBool) {
+            setPayload[field.key] = nextBool;
+          }
         } else if (field.type === 'string_list') {
-          setPayload[field.key] = Array.isArray(raw) ? raw : [];
-        } else if (typeof raw === 'string' && raw.length > 0) {
-          setPayload[field.key] = raw;
+          const nextList = Array.isArray(raw) ? raw : [];
+          if (nextList.length === 0 && wasPersisted && !field.required) {
+            unsetList.add(field.key);
+          } else if (JSON.stringify(persistedValues[field.key]) !== JSON.stringify(nextList)) {
+            setPayload[field.key] = nextList;
+          }
+        } else {
+          const str = typeof raw === 'string' ? raw : '';
+          if (str.length === 0) {
+            if (wasPersisted) unsetList.add(field.key);
+          } else if (persistedValues[field.key] !== str) {
+            setPayload[field.key] = str;
+          }
         }
+      }
+
+      if (Object.keys(setPayload).length === 0 && unsetList.size === 0) {
+        toast.info('配置未发生变化');
+        return;
       }
 
       await homieBridge.patchExtensionConfig({
         id: extensionId,
         setJson: JSON.stringify(setPayload),
-        unset: Array.from(unsetKeys),
+        unset: Array.from(unsetList),
       });
       setUnsetKeys(new Set());
+      const refreshedRaw = await homieBridge.getExtensionConfig(extensionId);
+      const refreshed = JSON.parse(refreshedRaw) as ExtensionConfigViewPayload;
+      setConfigView(refreshed);
+      const nextInitial: Record<string, unknown> = {};
+      for (const field of refreshed.schema?.fields ?? []) {
+        if (field.secret) {
+          nextInitial[field.key] = '';
+        } else if (refreshed.values && field.key in refreshed.values) {
+          nextInitial[field.key] = refreshed.values[field.key];
+        } else if (refreshed.effective_values && field.key in refreshed.effective_values) {
+          nextInitial[field.key] = refreshed.effective_values[field.key];
+        } else if (field.default !== undefined) {
+          nextInitial[field.key] = field.default;
+        } else if (field.type === 'boolean') {
+          nextInitial[field.key] = false;
+        } else if (field.type === 'string_list') {
+          nextInitial[field.key] = [];
+        } else {
+          nextInitial[field.key] = '';
+        }
+      }
+      form.reset(nextInitial);
       toast.success('配置已保存并热更新');
       onSaved?.();
     } catch (err) {

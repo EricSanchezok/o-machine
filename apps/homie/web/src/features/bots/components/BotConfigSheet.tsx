@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import type {
@@ -93,9 +93,12 @@ export function BotConfigSheet({
   const [name, setName] = useState('');
   const [role, setRole] = useState('');
   const [instructions, setInstructions] = useState('');
+  const [instructionsDirty, setInstructionsDirty] = useState(false);
   const [projectValue, setProjectValue] = useState(UNBOUND_PROJECT_VALUE);
   const [unrestrictedUnbound, setUnrestrictedUnbound] = useState(true);
   const [selectedNonWsGroups, setSelectedNonWsGroups] = useState<string[]>([]);
+  const [capsDirty, setCapsDirty] = useState(false);
+  const [overrideReadOnlyPolicy, setOverrideReadOnlyPolicy] = useState(false);
   const [model, setModel] = useState<string | null>(null);
   const [effort, setEffort] = useState<EffortSelectValue>('auto');
   const [saving, setSaving] = useState(false);
@@ -112,23 +115,46 @@ export function BotConfigSheet({
     [capabilityGroups],
   );
 
+  const hydratedBotIdRef = useRef<string | null>(null);
+  const nonWsGroupsRef = useRef(nonWsGroups);
+  nonWsGroupsRef.current = nonWsGroups;
+  const wsGroupNamesRef = useRef(wsGroupNames);
+  wsGroupNamesRef.current = wsGroupNames;
+
+  // Hydrate form state strictly on open or Bot identity transition so 30Hz streaming updates
+  // never wipe out in-progress operator edits.
   useEffect(() => {
-    if (!open || !detail) return;
+    if (!open || !detail) {
+      hydratedBotIdRef.current = null;
+      return;
+    }
+    if (hydratedBotIdRef.current === detail.id) {
+      return;
+    }
+    hydratedBotIdRef.current = detail.id;
     setName(detail.name);
     setRole(detail.role);
     setInstructions(detail.instructions ?? '');
+    setInstructionsDirty(false);
     setProjectValue(encodeProjectValue(detail.project));
-    if (detail.mountedGroups === null) {
+    setCapsDirty(false);
+    setOverrideReadOnlyPolicy(false);
+
+    const scope = detail.mountedScope;
+    if (scope.kind === 'all') {
       setUnrestrictedUnbound(true);
-      setSelectedNonWsGroups(nonWsGroups.map((g) => g.name));
-    } else {
+      setSelectedNonWsGroups(nonWsGroupsRef.current.map((g) => g.name));
+    } else if (scope.kind === 'allow_list') {
       setUnrestrictedUnbound(false);
-      setSelectedNonWsGroups(detail.mountedGroups.filter((g) => !wsGroupNames.has(g)));
+      setSelectedNonWsGroups(scope.groups.filter((g) => !wsGroupNamesRef.current.has(g)));
+    } else {
+      setUnrestrictedUnbound(true);
+      setSelectedNonWsGroups(nonWsGroupsRef.current.map((g) => g.name));
     }
     setModel(detail.model);
     setEffort(detail.reasoningEffort ?? 'auto');
     setConfirmArchive(false);
-  }, [detail, nonWsGroups, open, wsGroupNames]);
+  }, [detail, open]);
 
   const isArchived = detail?.status === 'closed';
   const nextProject = useMemo(() => decodeProjectValue(projectValue), [projectValue]);
@@ -167,7 +193,13 @@ export function BotConfigSheet({
   const resolvedModel = useMemo(() => resolveBotModelState(model, oracle), [model, oracle]);
   const showEffort = resolvedModel.supportsReasoning !== false;
 
+  const isReadOnlyPolicy =
+    detail !== null &&
+    (detail.mountedScope.kind === 'all_except' || detail.mountedScope.kind === 'custom_policy') &&
+    !overrideReadOnlyPolicy;
+
   function toggleNonWsGroup(groupName: string, checked: boolean) {
+    setCapsDirty(true);
     setSelectedNonWsGroups((prev) => {
       if (checked) {
         return prev.includes(groupName) ? prev : [...prev, groupName];
@@ -204,6 +236,10 @@ export function BotConfigSheet({
     const projectChanged = projectValue !== prevProjectVal;
     const nextEffort: OracleReasoningEffort | null =
       showEffort && effort !== 'auto' ? effort : null;
+    const trimmedInstructions = instructions.trim();
+    const origInstructions = (detail.instructions ?? '').trim();
+    const shouldMutateInstructions = instructionsDirty && trimmedInstructions !== origInstructions;
+    const shouldMutateCaps = capsDirty || projectChanged;
 
     setSaving(true);
     try {
@@ -211,16 +247,22 @@ export function BotConfigSheet({
         botId: detail.id,
         name: trimmedName !== detail.name ? trimmedName : null,
         role: trimmedRole !== detail.role ? trimmedRole : null,
-        instructions: instructions.trim() ? instructions.trim() : null,
-        clearInstructions: !instructions.trim() && Boolean(detail.instructions),
+        instructions:
+          shouldMutateInstructions && trimmedInstructions.length > 0 ? trimmedInstructions : null,
+        clearInstructions:
+          shouldMutateInstructions &&
+          trimmedInstructions.length === 0 &&
+          origInstructions.length > 0,
         project: projectChanged ? nextProject : null,
         clearProject: projectChanged && nextProject === null,
-        capabilityGroups: nextProject
-          ? selectedNonWsGroups
-          : unrestrictedUnbound
-            ? null
-            : selectedNonWsGroups,
-        clearCapabilityRestriction: !nextProject && unrestrictedUnbound,
+        capabilityGroups: !shouldMutateCaps
+          ? null
+          : nextProject
+            ? selectedNonWsGroups
+            : unrestrictedUnbound
+              ? null
+              : selectedNonWsGroups,
+        clearCapabilityRestriction: shouldMutateCaps && !nextProject && unrestrictedUnbound,
         model:
           model === detail.model
             ? { action: 'unchanged' }
@@ -369,7 +411,10 @@ export function BotConfigSheet({
                   rows={3}
                   value={instructions}
                   disabled={isArchived}
-                  onChange={(ev) => setInstructions(ev.target.value)}
+                  onChange={(ev) => {
+                    setInstructions(ev.target.value);
+                    setInstructionsDirty(true);
+                  }}
                   placeholder="可选：补充固定工作约束…"
                 />
               </div>
@@ -406,44 +451,86 @@ export function BotConfigSheet({
               </div>
             ) : null}
 
-            {!nextProject ? (
-              <div className="flex items-center justify-between gap-3 px-4 py-2.5">
-                <span className="text-xs font-medium text-primary">继承全部可用能力</span>
-                <Switch
-                  label="继承全部可用能力"
-                  checked={unrestrictedUnbound}
-                  disabled={isArchived}
-                  onCheckedChange={setUnrestrictedUnbound}
-                />
-              </div>
-            ) : null}
-
-            {(nextProject || !unrestrictedUnbound) && nonWsGroups.length > 0
-              ? nonWsGroups.map((group) => {
-                  const checked = selectedNonWsGroups.includes(group.name);
-                  return (
-                    <div
-                      key={group.name}
-                      className="flex items-center justify-between gap-3 px-4 py-2.5"
-                    >
-                      <div className="min-w-0">
-                        <span className="block truncate text-xs font-medium text-primary">
-                          {formatGroupDisplayName(group)}
-                        </span>
-                        <span className="block truncate font-mono text-2xs text-muted">
-                          {group.name} · {group.toolCount} 工具
-                        </span>
-                      </div>
-                      <Switch
-                        label={group.name}
-                        checked={checked}
-                        disabled={isArchived}
-                        onCheckedChange={(v) => toggleNonWsGroup(group.name, v)}
-                      />
+            {isReadOnlyPolicy ? (
+              <div className="space-y-2 px-4 py-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-medium text-primary">
+                        {detail.mountedScope.kind === 'all_except'
+                          ? '排除模式能力策略'
+                          : '高级策略规则'}
+                      </span>
+                      <Badge tone="neutral">只读保留</Badge>
                     </div>
-                  );
-                })
-              : null}
+                    <p className="mt-0.5 text-2xs text-muted">
+                      {detail.mountedScope.kind === 'all_except'
+                        ? `已排除：${detail.mountedScope.deniedGroups.join(', ') || '（无）'}`
+                        : '该分身使用自定义工具/多层策略，修改其他设置时将完整保留。'}
+                    </p>
+                  </div>
+                  {!isArchived ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setOverrideReadOnlyPolicy(true);
+                        setUnrestrictedUnbound(false);
+                        setSelectedNonWsGroups(nonWsGroups.map((g) => g.name));
+                        setCapsDirty(true);
+                      }}
+                    >
+                      重置为白名单
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+            ) : (
+              <>
+                {!nextProject ? (
+                  <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                    <span className="text-xs font-medium text-primary">继承全部可用能力</span>
+                    <Switch
+                      label="继承全部可用能力"
+                      checked={unrestrictedUnbound}
+                      disabled={isArchived}
+                      onCheckedChange={(checked) => {
+                        setUnrestrictedUnbound(checked);
+                        setCapsDirty(true);
+                      }}
+                    />
+                  </div>
+                ) : null}
+
+                {(nextProject || !unrestrictedUnbound) && nonWsGroups.length > 0
+                  ? nonWsGroups.map((group) => {
+                      const checked = selectedNonWsGroups.includes(group.name);
+                      return (
+                        <div
+                          key={group.name}
+                          className="flex items-center justify-between gap-3 px-4 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <span className="block truncate text-xs font-medium text-primary">
+                              {formatGroupDisplayName(group)}
+                            </span>
+                            <span className="block truncate font-mono text-2xs text-muted">
+                              {group.name} · {group.toolCount} 工具
+                            </span>
+                          </div>
+                          <Switch
+                            label={group.name}
+                            checked={checked}
+                            disabled={isArchived}
+                            onCheckedChange={(v) => toggleNonWsGroup(group.name, v)}
+                          />
+                        </div>
+                      );
+                    })
+                  : null}
+              </>
+            )}
           </SectionGroup>
 
           {/* Model & Usage */}

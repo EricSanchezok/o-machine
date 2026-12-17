@@ -80,6 +80,42 @@ export function SchedulerJobsTab({
 
   const [togglingJobId, setTogglingJobId] = useState<string | null>(null);
   const [heartbeatBusy, setHeartbeatBusy] = useState(false);
+  const [syncingTimezone, setSyncingTimezone] = useState(false);
+
+  const localTimezone = useMemo(() => {
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      return typeof tz === 'string' && tz.trim().length > 0 ? tz.trim() : null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const showTimezoneSyncBanner = Boolean(
+    extensionId &&
+      status &&
+      status.timezone_configured === false &&
+      localTimezone &&
+      localTimezone !== status.timezone,
+  );
+
+  async function handleSyncLocalTimezone() {
+    if (!extensionId || !localTimezone || syncingTimezone) return;
+    setSyncingTimezone(true);
+    try {
+      await homieBridge.patchExtensionConfig({
+        id: extensionId,
+        setJson: JSON.stringify({ default_timezone: localTimezone }),
+        unset: [],
+      });
+      toast.success(`已将定时任务时区同步为 ${localTimezone}`);
+      onMutated();
+    } catch (err) {
+      toast.error(formatBridgeError(err));
+    } finally {
+      setSyncingTimezone(false);
+    }
+  }
 
   const reqIdRef = useRef(0);
   const hasLoadedRef = useRef(false);
@@ -231,6 +267,28 @@ export function SchedulerJobsTab({
             ) : null
           }
         />
+      ) : null}
+
+      {/* Unconfigured UTC Fallback Warning Banner with 1-Click Local Timezone Sync */}
+      {showTimezoneSyncBanner && localTimezone && status ? (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-md bg-warn-wash px-3.5 py-2.5 text-xs text-warn">
+          <div className="flex min-w-0 items-center gap-2">
+            <WarningIcon className="h-4 w-4 shrink-0" />
+            <span className="truncate">
+              当前未配置默认时区，正在回退使用{' '}
+              <span className="font-mono font-medium">{status.timezone}</span>（本机为{' '}
+              <span className="font-mono font-medium">{localTimezone}</span>）
+            </span>
+          </div>
+          <Button
+            size="sm"
+            variant="soft"
+            disabled={syncingTimezone}
+            onClick={() => void handleSyncLocalTimezone()}
+          >
+            <span>{syncingTimezone ? '同步中…' : '同步本机时区'}</span>
+          </Button>
+        </div>
       ) : null}
 
       {/* Circuit-Breaker Alert Strip */}

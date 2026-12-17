@@ -38,10 +38,10 @@ pub use blob::{
     MAX_BLOB_TEXT_PREVIEW_BYTES,
 };
 pub use bot::{
-    BotCapabilityGroupItem, BotDetail, BotHistoryInput, BotPatchInput, BotProcessBlock,
-    BotProcessItem, BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSpawnInput,
-    BotSummary, BotTalkInput, BotThreadMessage, BotThreadSnapshot, BotToolCall, BotToolStatus,
-    BotUsageSummary, BotsSnapshot,
+    BotCapabilityGroupItem, BotDetail, BotHistoryInput, BotMountedScope, BotPatchInput,
+    BotProcessBlock, BotProcessItem, BotProjectRef, BotQueryInput, BotQueryPage, BotRunState,
+    BotSpawnInput, BotSummary, BotTalkInput, BotThreadMessage, BotThreadSnapshot, BotToolCall,
+    BotToolStatus, BotUsageSummary, BotsSnapshot,
 };
 pub use chat::{
     ChatActivity, ChatDeliveryState, ChatHistoryInput, ChatMessage, ChatMessageRole, ChatPart,
@@ -335,6 +335,7 @@ fn push_bot_contracts(out: &mut String, cfg: &Config) {
     push_decl::<BotProcessItem>(out, cfg);
     push_decl::<BotProcessBlock>(out, cfg);
     push_decl::<BotProjectRef>(out, cfg);
+    push_decl::<BotMountedScope>(out, cfg);
     push_decl::<BotUsageSummary>(out, cfg);
     push_decl::<BotSummary>(out, cfg);
     push_decl::<BotDetail>(out, cfg);

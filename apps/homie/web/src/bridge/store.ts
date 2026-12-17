@@ -71,6 +71,7 @@ interface HomieStoreState {
   avatar: AvatarIntent;
   chat: ChatSnapshot;
   bots: BotsSnapshot;
+  botsHydrated: boolean;
   botThread: BotThreadSnapshot | null;
   oracle: OracleSnapshot;
   extensions: ExtensionsSnapshot;
@@ -179,6 +180,7 @@ function applyMachineUpdate(
   if (switchedHost) {
     return {
       machine,
+      botsHydrated: false,
       botThread: null,
       oracle: DEFAULT_ORACLE,
       blobUploads: {},
@@ -310,6 +312,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   avatar: DEFAULT_AVATAR,
   chat: DEFAULT_CHAT,
   bots: DEFAULT_BOTS,
+  botsHydrated: false,
   botThread: null,
   oracle: DEFAULT_ORACLE,
   extensions: DEFAULT_EXTENSIONS,
@@ -394,6 +397,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       avatar,
       chat,
       bots,
+      botsHydrated: bots.bots.length > 0 || machine.connection !== 'connected',
       extensions,
       workspace,
       settings,
@@ -462,7 +466,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
               newlyFailed.statusNote ?? '任务执行异常',
             );
           }
-          set({ bots });
+          set({ bots, botsHydrated: true });
         }),
         homieBridge.onEvent<BotThreadSnapshot | null>(
           HOMIE_EVENTS.BOT_THREAD_CHANGED,
@@ -574,7 +578,11 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   openBot: async (botId) => {
     const botThread = await homieBridge.openBot(botId);
-    set({ botThread });
+    // Ignore superseded `null` returns from stale `openBot(nonNull)` races so an already-loaded
+    // newer Bot thread is never wiped out.
+    if (botId === null || botThread !== null) {
+      set({ botThread });
+    }
     return botThread;
   },
 

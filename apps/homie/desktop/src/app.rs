@@ -364,10 +364,6 @@ pub struct DesktopGeometryCache {
     pub pet_work_area: Option<DesktopWorkArea>,
     /// Cached backing scale factor of the primary monitor (for `tao`'s `cursor_position()`).
     pub primary_scale: Option<f64>,
-    /// Cached bounds of `pet-tray`.
-    pub tray: WindowBounds,
-    /// Cached bounds of `pet-bubble`.
-    pub bubble: WindowBounds,
     /// Monotonic timestamp when geometry was last refreshed from OS windows.
     pub refreshed_at: Option<Instant>,
 }
@@ -381,12 +377,6 @@ impl DesktopGeometryCache {
             && self
                 .refreshed_at
                 .is_some_and(|at| now.saturating_duration_since(at) < ttl)
-    }
-
-    /// Returns `true` when `(cx, cy)` falls within `pad` points of either visible satellite.
-    #[must_use]
-    pub fn point_in_satellite(&self, cx: f64, cy: f64, pad: f64) -> bool {
-        self.tray.contains_point(cx, cy, pad) || self.bubble.contains_point(cx, cy, pad)
     }
 
     /// Records a refreshed geometry snapshot sampled on the OS main thread.

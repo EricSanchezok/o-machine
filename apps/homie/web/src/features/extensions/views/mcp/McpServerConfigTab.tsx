@@ -28,6 +28,22 @@ export interface McpConfigDraft {
   timeoutSecs: string;
 }
 
+function quoteShellToken(token: string): string {
+  if (token.length === 0) return '""';
+  if (!/[\s"'\\]/.test(token)) return token;
+  return `"${token.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function sameStringRecord(
+  a: Readonly<Record<string, string>>,
+  b: Readonly<Record<string, string>>,
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => a[k] === b[k]);
+}
+
 export function hydrateMcpConfigDraft(detail: McpServerDetail): McpConfigDraft {
   const { spec } = detail;
   if (spec.transport.kind === 'http') {
@@ -45,10 +61,9 @@ export function hydrateMcpConfigDraft(detail: McpServerDetail): McpConfigDraft {
       timeoutSecs: spec.request_timeout_secs ? String(spec.request_timeout_secs) : '',
     };
   }
-  const args = spec.transport.args ?? [];
+  const tokens = [spec.transport.command, ...(spec.transport.args ?? [])].map(quoteShellToken);
   return {
-    target:
-      args.length > 0 ? `${spec.transport.command} ${args.join(' ')}` : spec.transport.command,
+    target: tokens.join(' '),
     cwd: spec.transport.cwd ?? '',
     plainRows: Object.entries(spec.transport.env ?? {}).map(([k, v]) =>
       makeKvDraftRow(k, v, false),
@@ -106,38 +121,61 @@ export function buildMcpConfigPatch(
         ? parsedTimeout
         : null;
 
-  let transportPatch: Record<string, unknown>;
-  if (isHttp) {
-    transportPatch = {
-      kind: 'http',
-      url: draft.target.trim(),
-      headers: nextPlain,
-      unset_headers: unsetPlain,
-    };
+  let transportPatch: Record<string, unknown> | null = null;
+  if (spec.transport.kind === 'http') {
+    const nextUrl = draft.target.trim();
+    const changed =
+      nextUrl !== spec.transport.url ||
+      unsetPlain.length > 0 ||
+      !sameStringRecord(origPlain, nextPlain);
+    if (changed) {
+      transportPatch = {
+        kind: 'http',
+        url: nextUrl,
+        headers: nextPlain,
+        unset_headers: unsetPlain,
+      };
+    }
   } else {
     const tokens = splitShellArgs(draft.target.trim());
     const command = tokens[0] ?? '';
     if (!command) {
       return { ok: false, error: '启动命令不能为空' };
     }
-    transportPatch = {
-      kind: 'stdio',
-      command,
-      args: tokens.slice(1),
-      cwd: draft.cwd.trim() || null,
-      env: nextPlain,
-      unset_env: unsetPlain,
-    };
+    const nextArgs = tokens.slice(1);
+    const prevArgs = spec.transport.args ?? [];
+    const nextCwd = draft.cwd.trim() || null;
+    const prevCwd = spec.transport.cwd ?? null;
+    const argsChanged =
+      nextArgs.length !== prevArgs.length || nextArgs.some((arg, i) => arg !== prevArgs[i]);
+    const changed =
+      command !== spec.transport.command ||
+      argsChanged ||
+      nextCwd !== prevCwd ||
+      unsetPlain.length > 0 ||
+      !sameStringRecord(origPlain, nextPlain);
+    if (changed) {
+      transportPatch = {
+        kind: 'stdio',
+        command,
+        args: nextArgs,
+        cwd: nextCwd,
+        env: nextPlain,
+        unset_env: unsetPlain,
+      };
+    }
   }
 
   const payload: Record<string, unknown> = {
     name: spec.name,
-    transport: transportPatch,
     exposure: draft.exposure,
     pin_policy: draft.pinPolicy,
     mount_skills: draft.mountSkills,
     request_timeout_secs: nextTimeout,
   };
+  if (transportPatch !== null) {
+    payload.transport = transportPatch;
+  }
   if (hasSecretUpdate(secrets)) {
     payload.secrets = secrets;
   }

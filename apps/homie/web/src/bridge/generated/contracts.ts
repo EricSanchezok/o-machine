@@ -382,6 +382,16 @@ node: string,
  */
 workspaceId: string, };
 
+export type BotMountedScope = { "kind": "all" } | { "kind": "allow_list",
+/**
+ * Exact capability group names permitted on this Bot.
+ */
+groups: Array<string>, } | { "kind": "all_except",
+/**
+ * Exact capability group names excluded from this Bot.
+ */
+deniedGroups: Array<string>, } | { "kind": "custom_policy" };
+
 export type BotUsageSummary = {
 /**
  * Total inference calls completed across all runs.
@@ -484,10 +494,9 @@ reasoningEffort: OracleReasoningEffort | null,
  */
 project: BotProjectRef | null,
 /**
- * Explicit mounted capability group names from the canonical `"mount"` policy layer
- * (`None` when the Bot inherits all `Bot`-delegatable groups unrestricted).
+ * Authoritative mounted capability scope from the Bot's policy layers.
  */
-mountedGroups: Array<string> | null,
+mountedScope: BotMountedScope,
 /**
  * Current lifecycle state.
  */

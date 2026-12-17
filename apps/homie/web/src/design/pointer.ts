@@ -120,6 +120,13 @@ export function bindPrimaryPointerSession(
     endSession(reason, ev);
   };
 
+  const onPointerLeave = (ev: PointerEvent) => {
+    if (!ev.isTrusted) return;
+    if ((ev.buttons & 1) === 0) {
+      endSession('chord', ev);
+    }
+  };
+
   const onBlur = () => {
     if (options.cancelOnBlur) {
       endSession('blur', null);
@@ -141,6 +148,7 @@ export function bindPrimaryPointerSession(
   window.addEventListener('pointerup', onRelease, true);
   window.addEventListener('mouseup', onRelease, true);
   window.addEventListener('pointercancel', onRelease, true);
+  document.documentElement.addEventListener('pointerleave', onPointerLeave, true);
   window.addEventListener('blur', onBlur);
   if (options.cancelOnEscape) {
     window.addEventListener('keydown', onKeyDown, true);
@@ -165,6 +173,7 @@ export function bindPrimaryPointerSession(
       window.removeEventListener('pointerup', onRelease, true);
       window.removeEventListener('mouseup', onRelease, true);
       window.removeEventListener('pointercancel', onRelease, true);
+      document.documentElement.removeEventListener('pointerleave', onPointerLeave, true);
       window.removeEventListener('blur', onBlur);
       if (options.cancelOnEscape) {
         window.removeEventListener('keydown', onKeyDown, true);

@@ -230,13 +230,6 @@ impl HomieStore {
         Ok(path)
     }
 
-    /// Returns the path of an existing verified `0600` workspace sidecar token file, if present.
-    pub fn existing_workspace_token_path(&self, machine_name: &str) -> Result<Option<PathBuf>> {
-        Ok(self
-            .existing_workspace_token(machine_name)?
-            .map(|(path, _)| path))
-    }
-
     /// Returns both the path and loaded secret of an existing verified `0600` workspace sidecar
     /// token file, if present.
     pub fn existing_workspace_token(

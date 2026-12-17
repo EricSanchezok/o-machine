@@ -647,3 +647,19 @@ fn trim_history_preserves_ack_raced_mapping_and_multihop_coalesced_error_chains(
     assert_eq!(chat.chat_activity().active_count, 0);
     Ok(())
 }
+
+#[test]
+fn clear_stream_transitions_unacked_sending_messages_to_failed() {
+    let mut chat = ChatState::default();
+    submit_user_message(&mut chat, "k-unacked", "hello offline");
+    assert!(matches!(
+        chat.snapshot().messages[0].delivery,
+        ChatDeliveryState::Sending
+    ));
+    assert!(chat.snapshot().messages[0].pending);
+
+    chat.clear_stream();
+    let msg = &chat.snapshot().messages[0];
+    assert!(!msg.pending);
+    assert!(matches!(msg.delivery, ChatDeliveryState::Failed { .. }));
+}

@@ -45,9 +45,52 @@ const THEME_MODES: readonly {
   { id: 'dark', label: '深色', icon: DarkThemeIcon },
 ];
 
+function resolveShortcutKeyFromCode(code: string, fallbackKey: string): string | null {
+  if (code === 'Space') return 'Space';
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^F(?:[1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
+  const codeMap: Record<string, string> = {
+    ArrowUp: 'Up',
+    ArrowDown: 'Down',
+    ArrowLeft: 'Left',
+    ArrowRight: 'Right',
+    Enter: 'Enter',
+    Tab: 'Tab',
+    Backspace: 'Backspace',
+    Delete: 'Delete',
+    Home: 'Home',
+    End: 'End',
+    PageUp: 'PageUp',
+    PageDown: 'PageDown',
+    Backquote: '`',
+    Minus: '-',
+    Equal: '=',
+    BracketLeft: '[',
+    BracketRight: ']',
+    Backslash: '\\',
+    Semicolon: ';',
+    Quote: "'",
+    Comma: ',',
+    Period: '.',
+    Slash: '/',
+  };
+  if (code in codeMap) return codeMap[code] ?? null;
+  if (fallbackKey === ' ' || fallbackKey === '\u00a0') return 'Space';
+  if (fallbackKey.length === 1 && /^[\x21-\x7e]$/.test(fallbackKey)) {
+    return fallbackKey.toUpperCase();
+  }
+  return null;
+}
+
 function formatRecordedShortcut(ev: KeyboardEvent<HTMLButtonElement>): string | null {
-  if (ev.key === 'Escape') return null;
-  if (['Meta', 'Control', 'Alt', 'Shift'].includes(ev.key)) return null;
+  if (ev.key === 'Escape' || ev.code === 'Escape') return null;
+  if (
+    ['Meta', 'Control', 'Alt', 'Shift'].includes(ev.key) ||
+    /^(?:Meta|Control|Alt|Shift)(?:Left|Right)$/.test(ev.code)
+  ) {
+    return null;
+  }
 
   const parts: string[] = [];
   if (ev.metaKey || ev.ctrlKey) parts.push('CmdOrCtrl');
@@ -55,7 +98,8 @@ function formatRecordedShortcut(ev: KeyboardEvent<HTMLButtonElement>): string | 
   if (ev.shiftKey) parts.push('Shift');
   if (parts.length === 0) return null;
 
-  const key = ev.key === ' ' ? 'Space' : ev.key.length === 1 ? ev.key.toUpperCase() : ev.key;
+  const key = resolveShortcutKeyFromCode(ev.code, ev.key);
+  if (!key) return null;
   parts.push(key);
   return parts.join('+');
 }
@@ -68,11 +112,13 @@ export function SettingsView() {
 
   const [recordingShortcut, setRecordingShortcut] = useState(false);
 
-  async function applyPatch(patch: Parameters<typeof patchSettings>[0]) {
+  async function applyPatch(patch: Parameters<typeof patchSettings>[0]): Promise<boolean> {
     try {
       await patchSettings(patch);
+      return true;
     } catch (err) {
       toast.error(formatBridgeError(err));
+      return false;
     }
   }
 
@@ -80,15 +126,17 @@ export function SettingsView() {
     if (!recordingShortcut) return;
     ev.preventDefault();
     ev.stopPropagation();
-    if (ev.key === 'Escape') {
+    if (ev.key === 'Escape' || ev.code === 'Escape') {
       setRecordingShortcut(false);
       return;
     }
     const recorded = formatRecordedShortcut(ev);
     if (!recorded) return;
     setRecordingShortcut(false);
-    void applyPatch({ wakeShortcut: recorded }).then(() => {
-      toast.success(`已绑定 ${recorded}`);
+    void applyPatch({ wakeShortcut: recorded }).then((ok) => {
+      if (ok) {
+        toast.success(`已绑定 ${recorded}`);
+      }
     });
   }
 

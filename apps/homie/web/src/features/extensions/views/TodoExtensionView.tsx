@@ -539,7 +539,7 @@ export default function TodoExtensionView({ extension, services }: ExtensionView
     (botId: string) => {
       const bot = botById.get(botId);
       const botStore = useBotWorkspaceStore.getState();
-      if (bot?.status === 'closed') {
+      if (!bot || bot.status === 'closed') {
         botStore.openArchivedView(false);
       } else {
         botStore.closeArchivedView();

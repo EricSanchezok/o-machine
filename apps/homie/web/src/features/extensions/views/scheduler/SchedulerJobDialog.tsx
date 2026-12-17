@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useMemo, useReducer, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
@@ -10,6 +10,7 @@ import {
   createInitialJobDraft,
   type JobDraft,
   jobDraftReducer,
+  TRIGGER_DRAFT_KEYS,
 } from '@/features/extensions/views/scheduler/jobDraft';
 import { SchedulerTargetFields } from '@/features/extensions/views/scheduler/SchedulerTargetFields';
 import { SchedulerTriggerFields } from '@/features/extensions/views/scheduler/SchedulerTriggerFields';
@@ -78,22 +79,40 @@ export function SchedulerJobDialog({
     createInitialJobDraft(null, ''),
   );
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [triggerDirty, setTriggerDirty] = useState(false);
   const [preview, setPreview] = useState<JobPreviewResponse | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  const patchDraft = (patch: Partial<JobDraft>) => dispatch({ type: 'patch', patch });
+  const botsRef = useRef(bots);
+  botsRef.current = bots;
 
+  const patchDraft = (patch: Partial<JobDraft>) => {
+    if (Object.keys(patch).some((k) => TRIGGER_DRAFT_KEYS.has(k as keyof JobDraft))) {
+      setTriggerDirty(true);
+    }
+    dispatch({ type: 'patch', patch });
+  };
+
+  // Reset form strictly when opening or changing `editingJob` so live Bot roster updates never
+  // wipe in-progress job edits.
   useEffect(() => {
     if (!open) return;
     setPreview(null);
     setPreviewError(null);
     setShowAdvanced(false);
-    dispatch({ type: 'reset', draft: createInitialJobDraft(editingJob, bots[0]?.id ?? '') });
-  }, [bots, editingJob, open]);
+    setTriggerDirty(false);
+    dispatch({
+      type: 'reset',
+      draft: createInitialJobDraft(editingJob, botsRef.current[0]?.id ?? ''),
+    });
+  }, [editingJob, open]);
 
-  const candidateTrigger = useMemo(() => buildTriggerInput(draft), [draft]);
+  const candidateTrigger = useMemo(
+    () => buildTriggerInput(draft, editingJob?.trigger),
+    [draft, editingJob?.trigger],
+  );
 
   useEffect(() => {
     if (!open || !namespace || !candidateTrigger) {
@@ -182,13 +201,15 @@ export function SchedulerJobDialog({
         const updatePayload: Record<string, unknown> = {
           job_id: editingJob.id,
           title: draft.title.trim(),
-          trigger: candidateTrigger,
           priority: draft.priority,
           overlap_policy: draft.overlapPolicy,
           misfire_policy: draft.misfirePolicy,
           tags,
           max_runs: maxRuns,
         };
+        if (triggerDirty) {
+          updatePayload.trigger = candidateTrigger;
+        }
         if (editingJob.target.kind === 'foreground') {
           updatePayload.quiet_policy = draft.quietPolicy;
         }

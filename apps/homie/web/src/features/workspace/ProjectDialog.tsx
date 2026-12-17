@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useMemo, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { CloseIcon, FolderIcon, PlusIcon, TrashIcon } from '@/design/icons';
@@ -61,17 +61,26 @@ export function ProjectDialog({
     [editing, nodes, remoteOnly],
   );
 
+  const selectableNodesRef = useRef(selectableNodes);
+  selectableNodesRef.current = selectableNodes;
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const editingKey = editing ? `${editing.node}::${editing.workspaceId}` : null;
+
+  // Reset form strictly when opening or changing target project so background `selectableNodes`
+  // or `editing` object refreshes never wipe operator input.
   useEffect(() => {
     if (!open) return;
-    if (editing) {
-      setSelectedNode(editing.node);
-      setName(editing.name);
-      setRoot(editing.root);
-      setExtraDirs(editing.extraDirs);
+    const target = editingKey !== null ? editingRef.current : null;
+    if (target) {
+      setSelectedNode(target.node);
+      setName(target.name);
+      setRoot(target.root);
+      setExtraDirs(target.extraDirs);
       setExtraDraft('');
       setCreateIfMissing(false);
     } else {
-      setSelectedNode(selectableNodes[0]?.namespace ?? '');
+      setSelectedNode(selectableNodesRef.current[0]?.namespace ?? '');
       setName('');
       setRoot('');
       setExtraDirs([]);
@@ -79,7 +88,16 @@ export function ProjectDialog({
       setCreateIfMissing(false);
     }
     setConfirmRemove(false);
-  }, [editing, open, selectableNodes]);
+  }, [editingKey, open]);
+
+  // Populate initial node lazily if `selectableNodes` arrives after the dialog opens.
+  useEffect(() => {
+    if (!open || editing || selectedNode) return;
+    const first = selectableNodes[0]?.namespace;
+    if (first) {
+      setSelectedNode(first);
+    }
+  }, [editing, open, selectableNodes, selectedNode]);
 
   const activeNode = useMemo(
     () => selectableNodes.find((n) => n.namespace === selectedNode) ?? null,

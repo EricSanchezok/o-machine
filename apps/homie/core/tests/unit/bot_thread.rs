@@ -3,8 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use o_machine_homie_core::contract::{
-    BotDetail, BotProcessBlock, BotProcessItem, BotRunState, BotThreadMessage, BotToolCall,
-    BotToolStatus, BotUsageSummary, ChatMessageRole, ChatPart, MessageOrigin, MessageOriginKind,
+    BotDetail, BotMountedScope, BotProcessBlock, BotProcessItem, BotRunState, BotThreadMessage,
+    BotToolCall, BotToolStatus, BotUsageSummary, ChatMessageRole, ChatPart, MessageOrigin,
+    MessageOriginKind,
 };
 use o_machine_homie_core::runtime::{
     BotThreadState, classify_message_origin, merge_orphan_process_into_live, parse_profile_json,
@@ -533,7 +534,7 @@ fn sample_bot_detail(status: BotRunState) -> BotDetail {
         model: None,
         reasoning_effort: None,
         project: None,
-        mounted_groups: None,
+        mounted_scope: BotMountedScope::All,
         status,
         status_note: None,
         total_usage: BotUsageSummary::default(),
@@ -641,5 +642,232 @@ fn bot_thread_snapshot_omits_phantom_thinking_after_terminal_assistant_commit() 
         Some("已汇报基地坐标 (10, 64, -5)")
     );
     assert!(refined_snap.live_process.is_none());
+    Ok(())
+}
+
+#[test]
+fn extract_project_ref_defaults_omitted_or_blank_workspace_id() {
+    use std::collections::BTreeMap;
+
+    use o_machine_homie_core::contract::BotProjectRef;
+    use o_machine_homie_core::runtime::{
+        LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, extract_project_ref,
+    };
+
+    let mut labels = BTreeMap::new();
+    labels.insert(LABEL_WORKSPACE_NODE.to_owned(), "workspace".to_owned());
+    assert_eq!(
+        extract_project_ref(&labels),
+        Some(BotProjectRef {
+            node: "workspace".to_owned(),
+            workspace_id: "default".to_owned(),
+        })
+    );
+
+    labels.insert(LABEL_WORKSPACE_ID.to_owned(), "   ".to_owned());
+    assert_eq!(
+        extract_project_ref(&labels),
+        Some(BotProjectRef {
+            node: "workspace".to_owned(),
+            workspace_id: "default".to_owned(),
+        })
+    );
+
+    labels.insert(LABEL_WORKSPACE_ID.to_owned(), "o-machine".to_owned());
+    assert_eq!(
+        extract_project_ref(&labels),
+        Some(BotProjectRef {
+            node: "workspace".to_owned(),
+            workspace_id: "o-machine".to_owned(),
+        })
+    );
+}
+
+fn sample_policy_patch_fixture() -> Result<
+    (
+        proto::store::BotRecord,
+        Vec<o_machine_homie_core::contract::BotCapabilityGroupItem>,
+        o_machine_homie_core::contract::BotPatchInput,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use std::collections::BTreeMap;
+
+    use o_machine_homie_core::contract::{
+        BotCapabilityGroupItem, BotPatchInput, OracleEffortOverridePatch, OracleModelOverridePatch,
+    };
+    use proto::policy::{BotPolicy, BotPolicyLayer, MOUNT_POLICY_LAYER, PolicyRule};
+    use proto::store::{BotRecord, BotStatus};
+    use proto::telemetry::UsageSummary;
+
+    let mut mount_layer = BotPolicyLayer::mount_groups(["ext_workspace_ws", "ext_embodied_mc"]);
+    mount_layer.skills = Some(PolicyRule::allow_skills(["minecraft-builder"]));
+    let mut layers = BTreeMap::new();
+    layers.insert(MOUNT_POLICY_LAYER.to_owned(), mount_layer);
+
+    let record = BotRecord {
+        id: BotId::new("bot_1")?,
+        owner: None,
+        name: "emily".to_owned(),
+        role: "Minecraft helper".to_owned(),
+        instructions: None,
+        policy: BotPolicy {
+            layers,
+            in_roster: true,
+        },
+        model: None,
+        reasoning_effort: None,
+        labels: BTreeMap::new(),
+        status: BotStatus::Idle,
+        status_note: None,
+        anchor: None,
+        compacted_through_id: 0,
+        compacted_summary: None,
+        total_usage: UsageSummary::default(),
+        created_at: 1_000,
+        updated_at: 1_000,
+    };
+    let catalog = vec![
+        BotCapabilityGroupItem {
+            name: "ext_workspace_ws".to_owned(),
+            owner: Some("ext:workspace".to_owned()),
+            interface: Some("workspace@1.0".to_owned()),
+            claim: None,
+            tool_count: 5,
+            is_workspace: true,
+        },
+        BotCapabilityGroupItem {
+            name: "ext_embodied_mc".to_owned(),
+            owner: Some("ext:embodied".to_owned()),
+            interface: Some("embodied@1.0".to_owned()),
+            claim: None,
+            tool_count: 4,
+            is_workspace: false,
+        },
+        BotCapabilityGroupItem {
+            name: "ext_todo_todo".to_owned(),
+            owner: Some("ext:todo".to_owned()),
+            interface: Some("todo@1.0".to_owned()),
+            claim: None,
+            tool_count: 3,
+            is_workspace: false,
+        },
+    ];
+    let base_input = BotPatchInput {
+        bot_id: "bot_1".to_owned(),
+        name: None,
+        role: None,
+        instructions: None,
+        clear_instructions: false,
+        project: None,
+        clear_project: false,
+        capability_groups: None,
+        clear_capability_restriction: false,
+        model: OracleModelOverridePatch::Unchanged,
+        reasoning_effort: OracleEffortOverridePatch::Unchanged,
+    };
+    Ok((record, catalog, base_input))
+}
+
+#[test]
+fn compute_bot_policy_patch_preserves_skills_and_untouched_workspace() -> TestResult {
+    use o_machine_homie_core::contract::BotPatchInput;
+    use o_machine_homie_core::runtime::compute_bot_policy_patch;
+    use proto::policy::{MOUNT_POLICY_LAYER, PolicyRule};
+
+    let (base_record, catalog, base_input) = sample_policy_patch_fixture()?;
+
+    // 1. Adding a non-workspace group on an unbound Bot preserves existing `skills` AND
+    //    existing `ext_workspace_ws`.
+    let patch_input = BotPatchInput {
+        capability_groups: Some(vec![
+            "ext_embodied_mc".to_owned(),
+            "ext_todo_todo".to_owned(),
+        ]),
+        ..base_input.clone()
+    };
+    let patch = compute_bot_policy_patch(&patch_input, &base_record, None, &catalog)
+        .ok_or("policy patch expected")?;
+    let mut updated_policy = base_record.policy.clone();
+    updated_policy.apply_patch(&patch);
+    let updated_layer = updated_policy
+        .layers
+        .get(MOUNT_POLICY_LAYER)
+        .ok_or("mount layer preserved")?;
+    assert_eq!(
+        updated_layer.skills,
+        Some(PolicyRule::allow_skills(["minecraft-builder"])),
+        "skills rule in mount layer must be preserved"
+    );
+    assert_eq!(
+        updated_policy.mounted_groups_summary(),
+        proto::policy::MountedScope::AllowList(vec![
+            "ext_workspace_ws".to_owned(),
+            "ext_embodied_mc".to_owned(),
+            "ext_todo_todo".to_owned(),
+        ])
+    );
+
+    // 2. Clearing capability restriction preserves `skills` in the `"mount"` layer.
+    let clear_caps = BotPatchInput {
+        clear_capability_restriction: true,
+        ..base_input
+    };
+    let patch = compute_bot_policy_patch(&clear_caps, &base_record, None, &catalog)
+        .ok_or("policy patch expected")?;
+    let mut cleared = base_record.policy.clone();
+    cleared.apply_patch(&patch);
+    assert_eq!(
+        cleared
+            .layers
+            .get(MOUNT_POLICY_LAYER)
+            .and_then(|l| l.skills.as_ref()),
+        Some(&PolicyRule::allow_skills(["minecraft-builder"]))
+    );
+    assert_eq!(
+        cleared.mounted_groups_summary(),
+        proto::policy::MountedScope::All
+    );
+    Ok(())
+}
+
+#[test]
+fn compute_bot_policy_patch_strips_offline_previous_workspace_node_group() -> TestResult {
+    use o_machine_homie_core::contract::{BotPatchInput, BotProjectRef};
+    use o_machine_homie_core::runtime::{
+        LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, compute_bot_policy_patch,
+    };
+    use proto::policy::{BotPolicyLayer, MOUNT_POLICY_LAYER};
+
+    let (mut base_record, catalog, base_input) = sample_policy_patch_fixture()?;
+    base_record
+        .labels
+        .insert(LABEL_WORKSPACE_NODE.to_owned(), "old-mac".to_owned());
+    base_record
+        .labels
+        .insert(LABEL_WORKSPACE_ID.to_owned(), "repo".to_owned());
+    base_record.policy.layers.insert(
+        MOUNT_POLICY_LAYER.to_owned(),
+        BotPolicyLayer::mount_groups(["ext_old-mac_ws", "ext_todo_todo"]),
+    );
+    let next_proj = BotProjectRef {
+        node: "workspace".to_owned(),
+        workspace_id: "default".to_owned(),
+    };
+    let switch_input = BotPatchInput {
+        project: Some(next_proj.clone()),
+        ..base_input
+    };
+    let patch = compute_bot_policy_patch(&switch_input, &base_record, Some(&next_proj), &catalog)
+        .ok_or("policy patch expected")?;
+    let mut switched = base_record.policy.clone();
+    switched.apply_patch(&patch);
+    assert_eq!(
+        switched.mounted_groups_summary(),
+        proto::policy::MountedScope::AllowList(vec![
+            "ext_workspace_ws".to_owned(),
+            "ext_todo_todo".to_owned(),
+        ])
+    );
     Ok(())
 }

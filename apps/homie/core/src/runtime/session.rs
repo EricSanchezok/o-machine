@@ -550,14 +550,13 @@ fn handle_signal_event(
 
     match event {
         SignalStreamEvent::Subscribed { reconnected, .. } => {
-            if reconnected {
-                spawn_roster_and_extension_refresh(
-                    Arc::clone(shared),
-                    client.clone(),
-                    generation,
-                    cancel.clone(),
-                );
-            }
+            tracing::info!(reconnected, source_id, "oms signal plane subscribed");
+            spawn_roster_and_extension_refresh(
+                Arc::clone(shared),
+                client.clone(),
+                generation,
+                cancel.clone(),
+            );
         }
         SignalStreamEvent::Frame(SignalServerFrame::Signal { signal }) => {
             handle_live_signal(shared, client, source_id, generation, cancel, signal);
@@ -578,9 +577,25 @@ fn handle_signal_event(
         SignalStreamEvent::Frame(SignalServerFrame::Error { code, message }) => {
             tracing::warn!(%code, %message, "signal stream reported server error");
         }
-        SignalStreamEvent::Frame(SignalServerFrame::Subscribed { .. })
-        | SignalStreamEvent::Disconnected { .. }
-        | SignalStreamEvent::Closed => {}
+        SignalStreamEvent::Disconnected { error, will_retry } => {
+            tracing::warn!(%error, will_retry, source_id, "oms signal plane disconnected");
+            if !will_retry {
+                let (machine_snap, avatar_snap) = {
+                    let mut guard = shared.write_state();
+                    guard.last_machine_error = Some(error);
+                    shared.record_cue(&mut guard, AvatarCueKind::Error);
+                    (guard.machine_snapshot(), guard.avatar_intent())
+                };
+                shared.emit(HomieEvent::MachineChanged(machine_snap));
+                shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+            }
+        }
+        SignalStreamEvent::Closed => {
+            if !cancel.is_cancelled() {
+                tracing::warn!(source_id, "oms signal plane closed unexpectedly");
+            }
+        }
+        SignalStreamEvent::Frame(SignalServerFrame::Subscribed { .. }) => {}
     }
 }
 
@@ -842,11 +857,18 @@ pub(crate) async fn refresh_bots_roster(
     }
     let (bots_snap, avatar_snap) = {
         let mut guard = shared.write_state();
+        let prev_avatar = guard.avatar_intent();
         guard.bots.replace_roster(&roster);
-        (guard.bots.snapshot(), guard.avatar_intent())
+        let next_avatar = guard.avatar_intent();
+        (
+            guard.bots.snapshot(),
+            (next_avatar != prev_avatar).then_some(next_avatar),
+        )
     };
     shared.emit(HomieEvent::BotChanged(bots_snap));
-    shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+    if let Some(avatar) = avatar_snap {
+        shared.emit(HomieEvent::AvatarChanged(avatar));
+    }
     Ok(())
 }
 

@@ -5,6 +5,7 @@ import type {
   Priority,
   QuietPolicy,
   TriggerInput,
+  TriggerSpec,
 } from '@/features/extensions/views/scheduler/types';
 
 export type TriggerMode = 'cron' | 'at' | 'every' | 'condition';
@@ -204,7 +205,28 @@ export function createInitialJobDraft(
   return draft;
 }
 
-export function buildTriggerInput(draft: JobDraft): TriggerInput | null {
+export const TRIGGER_DRAFT_KEYS: ReadonlySet<keyof JobDraft> = new Set([
+  'triggerMode',
+  'cronPreset',
+  'cronTime',
+  'cronDow',
+  'customCron',
+  'cronTz',
+  'atLocal',
+  'quickAfterSecs',
+  'everyAmount',
+  'everyUnit',
+  'conditionMode',
+  'idleMins',
+  'signalPattern',
+  'signalOneShot',
+  'signalTimeoutMins',
+]);
+
+export function buildTriggerInput(
+  draft: JobDraft,
+  existingTrigger?: TriggerSpec | null,
+): TriggerInput | null {
   if (draft.triggerMode === 'cron') {
     const expr = buildCronExpr(draft.cronPreset, draft.cronTime, draft.cronDow, draft.customCron);
     if (!expr) return null;
@@ -225,19 +247,47 @@ export function buildTriggerInput(draft: JobDraft): TriggerInput | null {
     const amount = Number.parseInt(draft.everyAmount, 10);
     if (!Number.isFinite(amount) || amount <= 0) return null;
     const mult = draft.everyUnit === 'd' ? 86400 : draft.everyUnit === 'h' ? 3600 : 60;
-    return { kind: 'every', interval_secs: amount * mult };
+    const out: TriggerInput = { kind: 'every', interval_secs: amount * mult };
+    if (
+      existingTrigger?.kind === 'every' &&
+      existingTrigger.jitter_secs !== undefined &&
+      existingTrigger.jitter_secs !== null
+    ) {
+      out.jitter_secs = existingTrigger.jitter_secs;
+    }
+    return out;
   }
   if (draft.conditionMode === 'idle') {
     const mins = Number.parseInt(draft.idleMins, 10);
     if (!Number.isFinite(mins) || mins <= 0) return null;
-    return { kind: 'idle', idle_secs: mins * 60 };
+    const out: TriggerInput = { kind: 'idle', idle_secs: mins * 60 };
+    if (existingTrigger?.kind === 'idle') {
+      out.cooldown_secs = existingTrigger.cooldown_secs;
+    }
+    return out;
   }
   const pat = draft.signalPattern.trim();
   if (!pat) return null;
   const out: TriggerInput = { kind: 'signal', pattern: pat, one_shot: draft.signalOneShot };
+  if (existingTrigger?.kind === 'signal') {
+    if (existingTrigger.payload_match) {
+      out.payload_match = existingTrigger.payload_match;
+    }
+    if (existingTrigger.cooldown_secs !== undefined && existingTrigger.cooldown_secs !== null) {
+      out.cooldown_secs = existingTrigger.cooldown_secs;
+    }
+  }
   const timeoutM = Number.parseInt(draft.signalTimeoutMins, 10);
   if (draft.signalOneShot && Number.isFinite(timeoutM) && timeoutM > 0) {
     out.timeout_secs = timeoutM * 60;
+  } else if (
+    draft.signalOneShot &&
+    draft.signalTimeoutMins.trim() === '' &&
+    existingTrigger?.kind === 'signal' &&
+    existingTrigger.timeout_at_ms !== undefined &&
+    existingTrigger.timeout_at_ms !== null
+  ) {
+    out.timeout_at = new Date(existingTrigger.timeout_at_ms).toISOString();
   }
   return out;
 }

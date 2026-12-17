@@ -215,10 +215,6 @@ fn reconcile_tick_geometry(
                 Some(fresh.primary_scale),
                 now,
             );
-            if let Some((tray, bubble)) = fresh.satellites {
-                geo.tray = tray;
-                geo.bubble = bubble;
-            }
         });
         Some((fresh.pet_rect, fresh.primary_scale, fresh.satellites))
     } else {

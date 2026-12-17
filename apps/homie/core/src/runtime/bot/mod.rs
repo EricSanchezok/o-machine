@@ -12,18 +12,22 @@ mod thread;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use proto::BotId;
-use proto::capability::{AgentExposure, CapabilityGroupSummary, KERNEL_GROUP_NAME};
+use proto::capability::{
+    AgentExposure, CapabilityGroupSummary, KERNEL_GROUP_NAME, namespace_remote_group,
+};
 use proto::control::{BotSpawnRequest, BotTalkRequest};
 use proto::event::{Part, Priority};
 use proto::identity::FieldPatch;
-use proto::policy::{BotPolicy, BotPolicyLayer, BotPolicyPatch, MOUNT_POLICY_LAYER, MountedScope};
+use proto::policy::{
+    BotPolicy, BotPolicyLayer, BotPolicyPatch, MOUNT_POLICY_LAYER, MountedScope, PolicyRule,
+};
 use proto::store::{BotPatch, BotQuery, BotRecord, BotStatus, BotSummary as ProtoBotSummary};
+use proto::{BotId, ExtensionId};
 
 use crate::contract::{
-    BotCapabilityGroupItem, BotDetail, BotHistoryInput, BotPatchInput, BotProjectRef,
-    BotQueryInput, BotQueryPage, BotRunState, BotSpawnInput, BotSummary, BotTalkInput,
-    BotThreadSnapshot, BotUsageSummary, BotsSnapshot, ChatPart, HomieEvent,
+    BotCapabilityGroupItem, BotDetail, BotHistoryInput, BotMountedScope, BotPatchInput,
+    BotProjectRef, BotQueryInput, BotQueryPage, BotRunState, BotSpawnInput, BotSummary,
+    BotTalkInput, BotThreadSnapshot, BotUsageSummary, BotsSnapshot, ChatPart, HomieEvent,
     OracleEffortOverridePatch, OracleModelOverridePatch,
 };
 use crate::error::{HomieError, Result};
@@ -34,7 +38,7 @@ use crate::runtime::oracle::{from_proto_reasoning_effort, to_proto_reasoning_eff
 use crate::runtime::session::refresh_bots_roster;
 
 pub use naming::parse_profile_json;
-pub(crate) use stream::ActiveBotStream;
+pub(crate) use stream::{ActiveBotStream, spawn_bot_stream};
 pub use thread::{
     BotThreadState, format_tool_args_json, format_tool_output, merge_orphan_process_into_live,
     project_bot_timeline, strip_bot_attribution, summarize_tool_args,
@@ -44,7 +48,7 @@ use naming::{
     AutoTitleRequest, build_placeholder_profile, build_recent_transcript_excerpt,
     generate_bot_profile, spawn_auto_title_task,
 };
-use stream::{spawn_bot_blob_hydration, spawn_bot_stream};
+use stream::spawn_bot_blob_hydration;
 
 /// Canonical `om-ext-workspace` Bot label key identifying the owning workspace node namespace.
 pub const LABEL_WORKSPACE_NODE: &str = "workspace.node";
@@ -92,13 +96,7 @@ impl BotState {
         if let Some(ref mut thread) = self.open_thread
             && thread.bot_id() == mapped.id
         {
-            thread.update_live_summary(
-                Some(&mapped.name),
-                mapped.role.as_deref(),
-                mapped.status,
-                mapped.status_note.as_deref(),
-                mapped.updated_at_ms,
-            );
+            thread.apply_bot_summary(&mapped);
             return Some(thread.snapshot());
         }
         None
@@ -210,16 +208,32 @@ const fn status_sort_rank(status: BotRunState) -> u8 {
     }
 }
 
-fn extract_project_ref(labels: &BTreeMap<String, String>) -> Option<BotProjectRef> {
+/// Extracts the canonical `workspace@1.0` project coordinate from Bot labels, defaulting an
+/// omitted or blank `workspace.id` to `"default"` whenever `workspace.node` is present (matching
+/// `extensions/workspace`'s runtime resolution).
+pub fn extract_project_ref(labels: &BTreeMap<String, String>) -> Option<BotProjectRef> {
     let node = labels.get(LABEL_WORKSPACE_NODE)?.trim();
-    let workspace_id = labels.get(LABEL_WORKSPACE_ID)?.trim();
-    if node.is_empty() || workspace_id.is_empty() {
+    if node.is_empty() {
         return None;
     }
+    let workspace_id = labels
+        .get(LABEL_WORKSPACE_ID)
+        .map(|raw| raw.trim())
+        .filter(|raw| !raw.is_empty())
+        .unwrap_or("default");
     Some(BotProjectRef {
         node: node.to_owned(),
         workspace_id: workspace_id.to_owned(),
     })
+}
+
+fn map_mounted_scope(policy: &BotPolicy) -> BotMountedScope {
+    match policy.mounted_groups_summary() {
+        MountedScope::All => BotMountedScope::All,
+        MountedScope::AllowList(groups) => BotMountedScope::AllowList { groups },
+        MountedScope::AllExcept(denied_groups) => BotMountedScope::AllExcept { denied_groups },
+        MountedScope::CustomPolicy => BotMountedScope::CustomPolicy,
+    }
 }
 
 fn mounted_allowlist_groups(policy: &BotPolicy) -> Option<Vec<String>> {
@@ -227,6 +241,11 @@ fn mounted_allowlist_groups(policy: &BotPolicy) -> Option<Vec<String>> {
         MountedScope::AllowList(groups) => Some(groups),
         MountedScope::All | MountedScope::AllExcept(_) | MountedScope::CustomPolicy => None,
     }
+}
+
+fn deterministic_workspace_group_name(node: &str) -> Option<String> {
+    let ext_id = ExtensionId::new(node).ok()?;
+    Some(namespace_remote_group(&ext_id.source_id(), "ws"))
 }
 
 fn map_proto_summary(summary: &ProtoBotSummary) -> BotSummary {
@@ -255,7 +274,7 @@ pub(super) fn map_proto_detail(record: &BotRecord) -> BotDetail {
         model: record.model.clone(),
         reasoning_effort: record.reasoning_effort.map(from_proto_reasoning_effort),
         project: extract_project_ref(&record.labels),
-        mounted_groups: mounted_allowlist_groups(&record.policy),
+        mounted_scope: map_mounted_scope(&record.policy),
         status: map_bot_status(record.status),
         status_note: record.status_note.clone(),
         total_usage: BotUsageSummary {
@@ -339,12 +358,16 @@ fn compute_project_mount_groups(
     project: &BotProjectRef,
     explicit_groups: Option<&[String]>,
     catalog: &[BotCapabilityGroupItem],
+    extra_excluded_ws: Option<&str>,
 ) -> Vec<String> {
-    let all_ws_names: HashSet<&str> = catalog
+    let mut all_ws_names: HashSet<&str> = catalog
         .iter()
         .filter(|g| g.is_workspace)
         .map(|g| g.name.as_str())
         .collect();
+    if let Some(extra) = extra_excluded_ws {
+        all_ws_names.insert(extra);
+    }
 
     let mut out = Vec::new();
     if let Some(target_ws) = resolve_workspace_group_name(&project.node, catalog) {
@@ -449,10 +472,11 @@ impl HomieRuntime {
     }
 
     /// Opens a specialist Bot thread (`Some(bot_id)`), hydrating `bot.get` + `Timeline::Bot` and
-    /// attaching a surgical per-Bot `WS /v1/signal` stream; or detaches (`None`) at zero cost.
+    /// attaching (or hot-swapping) the reusable session-scoped Bot `WS /v1/signal` stream; or
+    /// detaches (`None`) at zero cost.
     pub async fn open_bot(&self, bot_id: Option<&str>) -> Result<Option<BotThreadSnapshot>> {
-        let open_gen = self.shared.next_bot_open_gen();
         let Some(raw_id) = bot_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            let _ = self.shared.next_bot_open_gen();
             self.shared.stop_active_bot_stream();
             self.shared.write_state().bots.set_open_thread(None);
             self.shared.emit(HomieEvent::BotThreadChanged(None));
@@ -461,6 +485,24 @@ impl HomieRuntime {
 
         let session = self.active_session()?;
         let parsed = parse_bot_id(raw_id)?;
+
+        // Short-circuit redundant `open_bot(same_id)` calls (e.g. `BotsView` selecting the Bot
+        // right after `spawn_bot` already attached its thread and live stream).
+        let already_open = {
+            let guard = self.shared.read_state();
+            guard.bots.open_thread(parsed.as_str()).and_then(|thread| {
+                let live_ok = thread.status() == BotRunState::Closed
+                    || self
+                        .shared
+                        .has_active_bot_stream_for(session.generation, &parsed);
+                live_ok.then(|| thread.snapshot())
+            })
+        };
+        if let Some(existing_snap) = already_open {
+            return Ok(Some(existing_snap));
+        }
+
+        let open_gen = self.shared.next_bot_open_gen();
         let record = session
             .client
             .bots()
@@ -478,7 +520,7 @@ impl HomieRuntime {
         let detail = map_proto_detail(&record);
         let timeline = format!("bot:{parsed}");
 
-        // Install the initial BotThreadState BEFORE spawning the surgical per-Bot Signal stream
+        // Install the initial BotThreadState BEFORE attaching/hot-swapping the per-Bot Signal stream
         // so live frames arriving during `events_before` hydration are captured instead of dropped.
         {
             let mut guard = self.shared.write_state();
@@ -491,15 +533,7 @@ impl HomieRuntime {
             self.shared.stop_active_bot_stream();
             None
         } else {
-            let handle = spawn_bot_stream(
-                Arc::clone(&self.shared),
-                session.client.clone(),
-                session.generation,
-                parsed.clone(),
-            );
-            let cancel = handle.cancel.clone();
-            self.shared.replace_active_bot_stream(Some(handle));
-            Some(cancel)
+            Some(self.shared.attach_bot_stream(&session, parsed.clone()))
         };
 
         let page = match session
@@ -684,7 +718,8 @@ impl HomieRuntime {
             labels.insert(LABEL_WORKSPACE_NODE.to_owned(), proj.node.clone());
             labels.insert(LABEL_WORKSPACE_ID.to_owned(), proj.workspace_id.clone());
             let catalog = self.list_bot_capability_groups().await?;
-            let mount_groups = compute_project_mount_groups(proj, capability_groups, &catalog);
+            let mount_groups =
+                compute_project_mount_groups(proj, capability_groups, &catalog, None);
             let mut layers = BTreeMap::new();
             layers.insert(
                 MOUNT_POLICY_LAYER.to_owned(),
@@ -734,14 +769,7 @@ impl HomieRuntime {
             snap
         };
 
-        let stream_handle = spawn_bot_stream(
-            Arc::clone(&self.shared),
-            session.client.clone(),
-            session.generation,
-            created.id.clone(),
-        );
-        let stream_cancel = stream_handle.cancel.clone();
-        self.shared.replace_active_bot_stream(Some(stream_handle));
+        let stream_cancel = self.shared.attach_bot_stream(session, created.id.clone());
 
         self.shared.emit(HomieEvent::BotThreadChanged(Some(Box::new(
             initial_snap.clone(),
@@ -884,19 +912,27 @@ impl HomieRuntime {
         } else {
             session.client.bots().patch(&bot_id, &patch).await?
         };
+        if !self.shared.is_current_session(session.generation) {
+            return Err(HomieError::NotConnected);
+        }
         let detail = map_proto_detail(&updated);
 
-        let snap = {
+        let (snap, is_currently_open) = {
             let mut guard = self.shared.write_state();
             if let Some(thread) = guard.bots.open_thread_mut(bot_id.as_str()) {
                 thread.replace_detail(detail.clone());
-                thread.snapshot()
+                (thread.snapshot(), true)
             } else {
-                BotThreadState::new(detail, session.source_id.clone()).snapshot()
+                (
+                    BotThreadState::new(detail, session.source_id.clone()).snapshot(),
+                    false,
+                )
             }
         };
-        self.shared
-            .emit(HomieEvent::BotThreadChanged(Some(Box::new(snap.clone()))));
+        if is_currently_open {
+            self.shared
+                .emit(HomieEvent::BotThreadChanged(Some(Box::new(snap.clone()))));
+        }
         let _ = refresh_bots_roster(&self.shared, &session.client, session.generation).await;
         Ok(snap)
     }
@@ -914,48 +950,18 @@ impl HomieRuntime {
         if !caps_changed {
             return Ok(None);
         }
-        let mut layer_patch = BTreeMap::new();
-        if let Some(proj) = next_project {
-            let catalog = self.list_bot_capability_groups().await?;
-            let current_non_ws = mounted_allowlist_groups(&current.policy);
-            let explicit = input
-                .capability_groups
-                .as_deref()
-                .or(current_non_ws.as_deref());
-            let mount_groups = compute_project_mount_groups(proj, explicit, &catalog);
-            layer_patch.insert(
-                MOUNT_POLICY_LAYER.to_owned(),
-                Some(BotPolicyLayer::mount_groups(mount_groups)),
-            );
-        } else if input.clear_capability_restriction {
-            layer_patch.insert(MOUNT_POLICY_LAYER.to_owned(), None);
-        } else if let Some(ref groups) = input.capability_groups {
-            layer_patch.insert(
-                MOUNT_POLICY_LAYER.to_owned(),
-                Some(BotPolicyLayer::mount_groups(groups.iter().cloned())),
-            );
-        } else if input.clear_project {
-            let catalog = self.list_bot_capability_groups().await?;
-            let all_ws_names: HashSet<&str> = catalog
-                .iter()
-                .filter(|g| g.is_workspace)
-                .map(|g| g.name.as_str())
-                .collect();
-            if let Some(prev_groups) = mounted_allowlist_groups(&current.policy) {
-                let remaining: Vec<String> = prev_groups
-                    .into_iter()
-                    .filter(|g| !all_ws_names.contains(g.as_str()))
-                    .collect();
-                layer_patch.insert(
-                    MOUNT_POLICY_LAYER.to_owned(),
-                    Some(BotPolicyLayer::mount_groups(remaining)),
-                );
-            }
-        }
-        Ok((!layer_patch.is_empty()).then_some(BotPolicyPatch {
-            layers: layer_patch,
-            in_roster: None,
-        }))
+        let catalog =
+            if next_project.is_some() || input.clear_project || input.capability_groups.is_some() {
+                Some(self.list_bot_capability_groups().await?)
+            } else {
+                None
+            };
+        Ok(compute_bot_policy_patch(
+            input,
+            current,
+            next_project,
+            catalog.as_deref().unwrap_or(&[]),
+        ))
     }
 
     /// Explicitly re-summarizes a Bot's `name` and `role` from its recent `Timeline::Bot` messages
@@ -1012,19 +1018,27 @@ impl HomieRuntime {
             ..BotPatch::default()
         };
         let updated = session.client.bots().patch(&parsed, &patch).await?;
+        if !self.shared.is_current_session(session.generation) {
+            return Err(HomieError::NotConnected);
+        }
         let detail = map_proto_detail(&updated);
 
-        let snap = {
+        let (snap, is_currently_open) = {
             let mut guard = self.shared.write_state();
             if let Some(thread) = guard.bots.open_thread_mut(parsed.as_str()) {
                 thread.replace_detail(detail.clone());
-                thread.snapshot()
+                (thread.snapshot(), true)
             } else {
-                BotThreadState::new(detail, session.source_id.clone()).snapshot()
+                (
+                    BotThreadState::new(detail, session.source_id.clone()).snapshot(),
+                    false,
+                )
             }
         };
-        self.shared
-            .emit(HomieEvent::BotThreadChanged(Some(Box::new(snap.clone()))));
+        if is_currently_open {
+            self.shared
+                .emit(HomieEvent::BotThreadChanged(Some(Box::new(snap.clone()))));
+        }
         let _ = refresh_bots_roster(&self.shared, &session.client, session.generation).await;
         Ok(snap)
     }
@@ -1069,6 +1083,107 @@ impl HomieRuntime {
         let _ = refresh_bots_roster(&self.shared, &session.client, session.generation).await;
         Ok(self.bot_snapshot())
     }
+}
+
+/// Pure, deterministic builder for [`BotPolicyPatch`] that mutates ONLY `layer.capabilities`
+/// inside the canonical `"mount"` layer (preserving `skills`, `before_infer_hooks`,
+/// `static_slots`, and untouched workspace groups on unbound Bots) and strips deterministic
+/// `ext_<prev_node>_ws` groups even when the previous project node is offline.
+pub fn compute_bot_policy_patch(
+    input: &BotPatchInput,
+    current: &BotRecord,
+    next_project: Option<&BotProjectRef>,
+    catalog: &[BotCapabilityGroupItem],
+) -> Option<BotPolicyPatch> {
+    let prev_project = extract_project_ref(&current.labels);
+    let project_changed = input.clear_project || input.project.is_some();
+    let caps_changed =
+        input.clear_capability_restriction || input.capability_groups.is_some() || project_changed;
+    if !caps_changed {
+        return None;
+    }
+
+    let mut layer = current
+        .policy
+        .layers
+        .get(MOUNT_POLICY_LAYER)
+        .cloned()
+        .unwrap_or_default();
+    let mut mutated = false;
+
+    let mut all_ws_names: HashSet<String> = catalog
+        .iter()
+        .filter(|g| g.is_workspace)
+        .map(|g| g.name.clone())
+        .collect();
+    if let Some(prev) = prev_project.as_ref()
+        && let Some(prev_ws) = deterministic_workspace_group_name(&prev.node)
+    {
+        all_ws_names.insert(prev_ws);
+    }
+
+    if let Some(proj) = next_project {
+        let prev_ws_to_strip = prev_project
+            .as_ref()
+            .filter(|prev| prev.node != proj.node)
+            .and_then(|prev| deterministic_workspace_group_name(&prev.node));
+        let current_non_ws = mounted_allowlist_groups(&current.policy);
+        let explicit = input
+            .capability_groups
+            .as_deref()
+            .or(current_non_ws.as_deref());
+        let mount_groups =
+            compute_project_mount_groups(proj, explicit, catalog, prev_ws_to_strip.as_deref());
+        layer.capabilities = Some(PolicyRule::allow_groups_with_kernel(mount_groups));
+        mutated = true;
+    } else if input.clear_capability_restriction {
+        layer.capabilities = None;
+        mutated = true;
+    } else if let Some(ref groups) = input.capability_groups {
+        let mut merged = Vec::new();
+        // When editing non-workspace capabilities on an unbound Bot without clearing a project,
+        // preserve any existing workspace groups from its allowlist (e.g. a CLI-tool Bot that
+        // mounted `ext_workspace_ws` without a `workspace.node` label).
+        if !input.clear_project
+            && let Some(prev_groups) = mounted_allowlist_groups(&current.policy)
+        {
+            for prev in prev_groups {
+                if all_ws_names.contains(&prev) && !merged.contains(&prev) {
+                    merged.push(prev);
+                }
+            }
+        }
+        for group in groups {
+            let trimmed = group.trim();
+            if !trimmed.is_empty() && !merged.iter().any(|existing| existing == trimmed) {
+                merged.push(trimmed.to_owned());
+            }
+        }
+        layer.capabilities = Some(PolicyRule::allow_groups_with_kernel(merged));
+        mutated = true;
+    } else if input.clear_project
+        && let Some(prev_groups) = mounted_allowlist_groups(&current.policy)
+    {
+        let remaining: Vec<String> = prev_groups
+            .into_iter()
+            .filter(|g| !all_ws_names.contains(g))
+            .collect();
+        layer.capabilities = Some(PolicyRule::allow_groups_with_kernel(remaining));
+        mutated = true;
+    }
+
+    if !mutated {
+        return None;
+    }
+    let mut layers = BTreeMap::new();
+    layers.insert(
+        MOUNT_POLICY_LAYER.to_owned(),
+        (!layer.is_empty()).then_some(layer),
+    );
+    Some(BotPolicyPatch {
+        layers,
+        in_roster: None,
+    })
 }
 
 fn trim_non_empty(raw: Option<&str>) -> Option<String> {

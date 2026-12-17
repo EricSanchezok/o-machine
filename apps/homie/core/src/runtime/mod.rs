@@ -42,9 +42,9 @@ pub use blob::{
     sanitize_download_filename,
 };
 pub use bot::{
-    BotThreadState, LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, format_tool_args_json,
-    format_tool_output, merge_orphan_process_into_live, parse_profile_json, project_bot_timeline,
-    strip_bot_attribution, summarize_tool_args,
+    BotThreadState, LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, compute_bot_policy_patch,
+    extract_project_ref, format_tool_args_json, format_tool_output, merge_orphan_process_into_live,
+    parse_profile_json, project_bot_timeline, strip_bot_attribution, summarize_tool_args,
 };
 pub use chat::{
     ChatState, classify_message_origin, detect_attachment_mime, extract_bubble_preview,
@@ -362,21 +362,67 @@ impl SharedRuntime {
             .clear();
     }
 
-    pub(crate) fn replace_active_bot_stream(&self, next: Option<ActiveBotStream>) {
-        let prev = {
+    pub(crate) fn attach_bot_stream(
+        self: &Arc<Self>,
+        session: &ActiveSession,
+        bot_id: proto::BotId,
+    ) -> proto::cancel::CancelToken {
+        let mut old_to_cancel = None;
+        let cancel = {
             let mut guard = self
                 .active_bot_stream
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::replace(&mut *guard, next)
+            if let Some(existing) = guard.as_ref()
+                && existing.session_gen == session.generation
+                && !existing.cancel.is_cancelled()
+            {
+                existing.set_target(bot_id);
+                existing.cancel.clone()
+            } else {
+                let handle = crate::runtime::bot::spawn_bot_stream(
+                    Arc::clone(self),
+                    session.client.clone(),
+                    session.generation,
+                    &session.cancel,
+                    bot_id,
+                );
+                let cancel = handle.cancel.clone();
+                old_to_cancel = guard.replace(handle);
+                cancel
+            }
         };
-        if let Some(old) = prev {
+        if let Some(old) = old_to_cancel {
             old.cancel();
         }
+        cancel
+    }
+
+    pub(crate) fn has_active_bot_stream_for(
+        &self,
+        session_gen: u64,
+        bot_id: &proto::BotId,
+    ) -> bool {
+        self.active_bot_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|stream| {
+                stream.session_gen == session_gen
+                    && !stream.cancel.is_cancelled()
+                    && stream.is_targeting(bot_id)
+            })
     }
 
     pub(crate) fn stop_active_bot_stream(&self) {
-        self.replace_active_bot_stream(None);
+        let prev = self
+            .active_bot_stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(old) = prev {
+            old.cancel();
+        }
     }
 
     pub(crate) fn reload_machine_summaries_and_emit(&self) {
@@ -494,12 +540,6 @@ impl HomieRuntime {
         self.shared.approve_download_directory(path);
     }
 
-    /// Returns `true` when `path` was explicitly approved via the native directory picker.
-    #[must_use]
-    pub fn is_download_directory_approved(&self, path: &Path) -> bool {
-        self.shared.is_download_directory_approved(path)
-    }
-
     /// Subscribes to the live reactive [`HomieEvent`] broadcast stream.
     pub fn subscribe(&self) -> broadcast::Receiver<HomieEvent> {
         self.shared.events_tx.subscribe()
@@ -580,6 +620,8 @@ impl HomieRuntime {
         initial_since_id: u64,
     ) -> Result<()> {
         let generation = self.shared.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.shared.next_bot_open_gen();
+        self.shared.stop_active_bot_stream();
         let (new_session, data_rx) = prepare_session(&self.shared, loaded, generation)?;
         let (active, machines) = self.shared.store.list_machine_summaries()?;
 

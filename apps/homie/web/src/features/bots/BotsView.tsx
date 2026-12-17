@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
@@ -16,7 +16,10 @@ import { useWorkspaceProjects } from '@/features/workspace/projects';
  */
 export function BotsView() {
   const connection = useHomieStore((s) => s.machine.connection);
+  const hydrated = useHomieStore((s) => s.hydrated);
   const bots = useHomieStore((s) => s.bots.bots);
+  const botsHydrated = useHomieStore((s) => s.botsHydrated);
+  const controlServices = useHomieStore((s) => s.extensions.controlServices);
   const botThread = useHomieStore((s) => s.botThread);
   const openBot = useHomieStore((s) => s.openBot);
   const refreshOracle = useHomieStore((s) => s.refreshOracle);
@@ -40,17 +43,37 @@ export function BotsView() {
   const { nodes, projects, refresh: refreshProjects } = useWorkspaceProjects();
   const initializedRef = useRef(false);
 
-  // Hydrate Oracle model metadata & Bot-delegatable capability groups when connected.
-  useEffect(() => {
+  const controlServicesKey = useMemo(
+    () => controlServices.map((svc) => `${svc.namespace}:${svc.interface ?? ''}`).join('\0'),
+    [controlServices],
+  );
+
+  const refreshCapabilityGroups = useCallback(() => {
     if (connection !== 'connected') return;
-    void refreshOracle().catch(() => {});
     void homieBridge
       .listBotCapabilityGroups()
       .then((groups) => setCapabilityGroups(groups))
       .catch(() => {});
-  }, [connection, refreshOracle, setCapabilityGroups]);
+  }, [connection, setCapabilityGroups]);
 
-  // Auto-land on the last viewed active Bot, top active Bot, or clean unbound blank draft.
+  // Hydrate Oracle model metadata & Bot-delegatable capability groups when connected or when
+  // online extension control services change.
+  useEffect(() => {
+    if (connection !== 'connected') return;
+    void controlServicesKey;
+    void refreshOracle().catch(() => {});
+    refreshCapabilityGroups();
+  }, [connection, controlServicesKey, refreshCapabilityGroups, refreshOracle]);
+
+  // Refresh live capability groups whenever the operator opens BotConfigSheet.
+  useEffect(() => {
+    if (configSheetOpen) {
+      refreshCapabilityGroups();
+    }
+  }, [configSheetOpen, refreshCapabilityGroups]);
+
+  // Auto-land on the last viewed active Bot, top active Bot, or clean unbound blank draft
+  // strictly after roster hydration completes so slow cold starts don't snap to a blank draft.
   useEffect(() => {
     if (mode === 'draft') {
       initializedRef.current = true;
@@ -69,11 +92,24 @@ export function BotsView() {
       }
       return;
     }
+    if (!hydrated || (connection === 'connected' && !botsHydrated)) {
+      return;
+    }
     if (!initializedRef.current) {
       initializedRef.current = true;
       startDraft(null);
     }
-  }, [bots, lastSelectedBotId, mode, selectBot, selectedBotId, startDraft]);
+  }, [
+    bots,
+    botsHydrated,
+    connection,
+    hydrated,
+    lastSelectedBotId,
+    mode,
+    selectBot,
+    selectedBotId,
+    startDraft,
+  ]);
 
   // Keep surgical per-Bot Signal Bus subscription synced with the selected Bot ID.
   useEffect(() => {

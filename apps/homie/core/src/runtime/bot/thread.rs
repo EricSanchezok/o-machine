@@ -14,8 +14,8 @@ use proto::Value;
 use proto::event::{Event, EventKind, Part, StreamFrame};
 
 use crate::contract::{
-    BotDetail, BotProcessBlock, BotProcessItem, BotRunState, BotThreadMessage, BotThreadSnapshot,
-    BotToolCall, BotToolStatus, ChatMessageRole, ChatPart,
+    BotDetail, BotProcessBlock, BotProcessItem, BotRunState, BotSummary, BotThreadMessage,
+    BotThreadSnapshot, BotToolCall, BotToolStatus, ChatMessageRole, ChatPart,
 };
 use crate::runtime::chat::{classify_message_origin, now_epoch_ms};
 
@@ -94,6 +94,25 @@ impl BotThreadState {
         if !now_running {
             self.clear_stale_live_state();
         }
+    }
+
+    pub(crate) fn status(&self) -> BotRunState {
+        self.detail.status
+    }
+
+    /// Applies full live summary metadata (`name`, `role`, `model`, `reasoning_effort`, `project`,
+    /// `status`, `status_note`, `updated_at_ms`) from `Signal::BotUpdated`.
+    pub fn apply_bot_summary(&mut self, summary: &BotSummary) {
+        self.detail.model.clone_from(&summary.model);
+        self.detail.reasoning_effort = summary.reasoning_effort;
+        self.detail.project.clone_from(&summary.project);
+        self.update_live_summary(
+            Some(&summary.name),
+            summary.role.as_deref(),
+            summary.status,
+            summary.status_note.as_deref(),
+            summary.updated_at_ms,
+        );
     }
 
     /// Applies live status / summary updates from `Signal::BotStatusChanged` or `Signal::BotUpdated`.

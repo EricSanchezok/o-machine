@@ -272,9 +272,7 @@ export function useWorkspaceProjects(): {
   const nodes = useMemo<WorkspaceNodeInfo[]>(() => {
     const wsServices = controlServices.filter((svc) => svc.interface === 'workspace@1.0');
     const mapped = wsServices.map((svc) => {
-      const isLocal =
-        (localExtId !== null && svc.namespace === localExtId) ||
-        svc.namespace.startsWith('ws-homie-');
+      const isLocal = localExtId !== null && svc.namespace === localExtId;
       return {
         namespace: svc.namespace,
         isLocal,

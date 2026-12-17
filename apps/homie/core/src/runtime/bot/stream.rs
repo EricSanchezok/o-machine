@@ -17,6 +17,7 @@ use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::wire::SignalServerFrame;
 use proto::{BlobId, BotId};
 use sdk::{OMachineClient, SignalStreamEvent};
+use tokio::sync::watch;
 
 use crate::contract::HomieEvent;
 use crate::runtime::SharedRuntime;
@@ -25,32 +26,57 @@ use crate::runtime::chat::{DEFAULT_PRESIGN_TTL_SECS, resolve_presigned_url};
 const RECONNECT_REHYDRATE_LIMIT: usize = 60;
 const BOT_STREAM_COALESCE_INTERVAL: Duration = Duration::from_millis(33);
 
-/// Managed handle to the single active per-Bot Signal Bus subscription task.
+/// Managed handle to the single reusable session-scoped Bot Signal Bus subscription task.
+///
+/// Switching between open specialist Bots hot-swaps the server-side `SignalFilter` over the same
+/// `WS /v1/signal` socket via `conn.subscribe(...)` instead of tearing down and reconnecting.
 #[derive(Debug)]
 pub(crate) struct ActiveBotStream {
+    pub(crate) session_gen: u64,
     pub(crate) cancel: CancelToken,
+    target_tx: watch::Sender<BotId>,
 }
 
 impl ActiveBotStream {
     pub(crate) fn cancel(&self) {
         self.cancel.cancel();
     }
+
+    pub(crate) fn set_target(&self, bot_id: BotId) {
+        let _ = self.target_tx.send_if_modified(|cur| {
+            if *cur == bot_id {
+                false
+            } else {
+                *cur = bot_id;
+                true
+            }
+        });
+    }
+
+    pub(crate) fn is_targeting(&self, bot_id: &BotId) -> bool {
+        *self.target_tx.borrow() == *bot_id
+    }
 }
 
-/// Spawns a resilient surgical `WS /v1/signal` stream strictly for `bot_id` (`Events` + `Stream`).
+fn bot_signal_filter(bot_id: &BotId) -> SignalFilter {
+    SignalFilter::topics([SignalTopic::Events, SignalTopic::Stream]).with_bot_ids([bot_id.clone()])
+}
+
+/// Spawns a reusable session-linked `WS /v1/signal` stream for specialist Bot `Events` + `Stream`.
 pub(crate) fn spawn_bot_stream(
     shared: Arc<SharedRuntime>,
     client: OMachineClient,
     session_gen: u64,
-    bot_id: BotId,
+    session_cancel: &CancelToken,
+    initial_bot_id: BotId,
 ) -> ActiveBotStream {
-    let cancel = CancelToken::new();
+    let cancel = session_cancel.child();
     let task_cancel = cancel.clone();
+    let (target_tx, mut target_rx) = watch::channel(initial_bot_id.clone());
 
     tokio::spawn(async move {
-        let filter = SignalFilter::topics([SignalTopic::Events, SignalTopic::Stream])
-            .with_bot_ids([bot_id.clone()]);
-        let mut conn = client.connect_signals_resilient(filter);
+        let mut current_bot_id = initial_bot_id;
+        let mut conn = client.connect_signals_resilient(bot_signal_filter(&current_bot_id));
         let mut pending_flush = false;
         let flush_timer = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(flush_timer);
@@ -62,13 +88,31 @@ pub(crate) fn spawn_bot_stream(
                     conn.close();
                     break;
                 }
+                changed = target_rx.changed() => {
+                    if changed.is_err() {
+                        conn.close();
+                        break;
+                    }
+                    let next_bot_id = target_rx.borrow_and_update().clone();
+                    if next_bot_id != current_bot_id {
+                        current_bot_id = next_bot_id;
+                        pending_flush = false;
+                        if let Err(err) = conn.subscribe(bot_signal_filter(&current_bot_id)).await {
+                            tracing::warn!(
+                                bot_id = %current_bot_id,
+                                error = %err,
+                                "failed to hot-swap per-bot signal subscription filter"
+                            );
+                        }
+                    }
+                }
                 () = &mut flush_timer, if pending_flush => {
                     pending_flush = false;
                     if shared.is_current_session(session_gen) {
                         let maybe_snap = shared
                             .read_state()
                             .bots
-                            .open_thread(bot_id.as_str())
+                            .open_thread(current_bot_id.as_str())
                             .map(super::thread::BotThreadState::snapshot);
                         if let Some(snap) = maybe_snap {
                             shared.emit(HomieEvent::BotThreadChanged(Some(Box::new(snap))));
@@ -87,7 +131,7 @@ pub(crate) fn spawn_bot_stream(
                         &shared,
                         &client,
                         session_gen,
-                        &bot_id,
+                        &current_bot_id,
                         &task_cancel,
                         event,
                     );
@@ -110,7 +154,11 @@ pub(crate) fn spawn_bot_stream(
         }
     });
 
-    ActiveBotStream { cancel }
+    ActiveBotStream {
+        session_gen,
+        cancel,
+        target_tx,
+    }
 }
 
 enum BotSignalOutcome {
@@ -201,12 +249,20 @@ fn handle_bot_signal_event(
             tracing::warn!(%code, %message, bot_id = %bot_id, "per-bot signal stream error");
             BotSignalOutcome::Idle
         }
+        SignalStreamEvent::Disconnected { error, will_retry } => {
+            tracing::warn!(%error, will_retry, bot_id = %bot_id, "per-bot signal stream disconnected");
+            BotSignalOutcome::Idle
+        }
+        SignalStreamEvent::Closed => {
+            if !cancel.is_cancelled() {
+                tracing::info!(bot_id = %bot_id, "per-bot signal stream closed");
+            }
+            BotSignalOutcome::Idle
+        }
         SignalStreamEvent::Subscribed {
             reconnected: false, ..
         }
-        | SignalStreamEvent::Frame(SignalServerFrame::Subscribed { .. })
-        | SignalStreamEvent::Disconnected { .. }
-        | SignalStreamEvent::Closed => BotSignalOutcome::Idle,
+        | SignalStreamEvent::Frame(SignalServerFrame::Subscribed { .. }) => BotSignalOutcome::Idle,
     }
 }
 

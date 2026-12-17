@@ -172,6 +172,31 @@ pub struct BotSummary {
     pub updated_at_ms: i64,
 }
 
+/// Explicit mounted capability scope projected from a specialist `Bot`'s `"mount"` policy layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum BotMountedScope {
+    /// Unrestricted: inherits all `Bot`-delegatable capability groups.
+    All,
+    /// Explicitly restricted to the listed capability groups (plus built-in `kernel`).
+    AllowList {
+        /// Exact capability group names permitted on this Bot.
+        groups: Vec<String>,
+    },
+    /// Allows all `Bot`-delegatable capability groups except the explicitly denied groups.
+    AllExcept {
+        /// Exact capability group names excluded from this Bot.
+        denied_groups: Vec<String>,
+    },
+    /// Governed by custom per-capability or multi-layer policy rules not expressible as a flat
+    /// group list.
+    CustomPolicy,
+}
+
 /// Full authoritative detail for the currently opened specialist `Bot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -192,9 +217,8 @@ pub struct BotDetail {
     pub reasoning_effort: Option<OracleReasoningEffort>,
     /// Optional bound `workspace@1.0` project coordinate.
     pub project: Option<BotProjectRef>,
-    /// Explicit mounted capability group names from the canonical `"mount"` policy layer
-    /// (`None` when the Bot inherits all `Bot`-delegatable groups unrestricted).
-    pub mounted_groups: Option<Vec<String>>,
+    /// Authoritative mounted capability scope from the Bot's policy layers.
+    pub mounted_scope: BotMountedScope,
     /// Current lifecycle state.
     pub status: BotRunState,
     /// Optional concise progress note from the latest turn.

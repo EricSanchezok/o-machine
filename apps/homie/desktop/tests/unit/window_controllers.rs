@@ -222,7 +222,7 @@ fn desktop_geometry_cache_tracks_ttl_invalidation_and_satellite_hit_testing() {
     assert!(cache.is_fresh(t0 + Duration::from_millis(500), ttl));
     assert!(!cache.is_fresh(t0 + Duration::from_secs(2), ttl));
 
-    cache.tray = WindowBounds {
+    let tray = WindowBounds {
         visible: true,
         rect: PetBodyRect {
             x: 200.0,
@@ -231,9 +231,9 @@ fn desktop_geometry_cache_tracks_ttl_invalidation_and_satellite_hit_testing() {
             height: 44.0,
         },
     };
-    assert!(cache.point_in_satellite(250.0, 270.0, 8.0));
-    assert!(cache.point_in_satellite(194.0, 270.0, 8.0));
-    assert!(!cache.point_in_satellite(10.0, 10.0, 8.0));
+    assert!(tray.contains_point(250.0, 270.0, 8.0));
+    assert!(tray.contains_point(194.0, 270.0, 8.0));
+    assert!(!tray.contains_point(10.0, 10.0, 8.0));
 
     cache.invalidate();
     assert!(!cache.is_fresh(t0 + Duration::from_millis(100), ttl));

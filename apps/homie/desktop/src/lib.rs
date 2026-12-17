@@ -81,7 +81,13 @@ pub fn run() -> ExitCode {
             let app_state = app.state::<HomieAppState>();
             let settings = app_state.runtime().settings_snapshot();
             windows::apply_pet_always_on_top(app.handle(), settings.preferences.pet_always_on_top);
-            shortcuts::register_wake_shortcut(app.handle(), &settings.preferences.wake_shortcut);
+            if let Err(err) = shortcuts::register_wake_shortcut(
+                app.handle(),
+                &settings.preferences.wake_shortcut,
+                None,
+            ) {
+                tracing::warn!(error = %err, "startup wake shortcut registration skipped");
+            }
             app_state.start_background_bridge(app.handle().clone());
 
             tracing::info!(
@@ -97,10 +103,15 @@ pub fn run() -> ExitCode {
 
     match built {
         Ok(app) => {
-            app.run(|app_handle, event| {
-                if matches!(event, RunEvent::Exit) {
+            app.run(|app_handle, event| match event {
+                RunEvent::Exit => {
                     app_handle.state::<HomieAppState>().shutdown_blocking();
                 }
+                #[cfg(target_os = "macos")]
+                RunEvent::Reopen { .. } => {
+                    windows::focus_panel(app_handle);
+                }
+                _ => {}
             });
             ExitCode::SUCCESS
         }

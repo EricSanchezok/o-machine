@@ -603,10 +603,22 @@ impl ChatState {
         }
     }
 
-    /// Clears all active streaming trajectories when cancelling all turns or disconnecting.
+    /// Clears all active streaming trajectories when cancelling all turns or disconnecting, and
+    /// transitions unacknowledged optimistic sends out of `Sending` so disconnects never leave
+    /// stuck spinners.
     pub fn clear_stream(&mut self) {
         self.active_turns.clear();
         self.unbound_error = None;
+        for pending in &mut self.pending {
+            if pending.acked_event_id.is_none()
+                && matches!(pending.message.delivery, ChatDeliveryState::Sending)
+            {
+                pending.message.pending = false;
+                pending.message.delivery = ChatDeliveryState::Failed {
+                    message: "连接已断开，请确认发送状态或重试".to_owned(),
+                };
+            }
+        }
         let to_settle: Vec<u64> = self
             .live_delivery
             .iter()

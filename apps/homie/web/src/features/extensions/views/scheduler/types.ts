@@ -152,6 +152,7 @@ export interface NextJobBrief {
 
 export interface SchedulerStatusReport {
   timezone: string;
+  timezone_configured?: boolean;
   local_time: string;
   now_ms: number;
   quiet_hours_enabled: boolean;

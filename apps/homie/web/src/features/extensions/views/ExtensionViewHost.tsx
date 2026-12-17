@@ -31,7 +31,10 @@ export function ExtensionViewHost({ slotId }: ExtensionViewHostProps) {
 
   const matchedExtension = useMemo(() => {
     if (!spec) return null;
-    return extensionItems.find((ext) => extensionMatchesSlot(ext, controlServices, spec)) ?? null;
+    const matches = extensionItems.filter((ext) =>
+      extensionMatchesSlot(ext, controlServices, spec),
+    );
+    return matches.find((ext) => ext.management === 'supervised') ?? matches[0] ?? null;
   }, [controlServices, extensionItems, spec]);
 
   const rawMatchedServices = useMemo(() => {
