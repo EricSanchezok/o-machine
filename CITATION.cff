@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use O-Machine in your research, please cite the software."
+type: software
+title: O-Machine
+authors:
+  - name: O-Machine Contributors
+version: "0.1.0"
+date-released: 2026-12-17
+license: MPL-2.0
+repository-code: "https://github.com/EricSanchezok/o-machine"
+url: "https://github.com/EricSanchezok/o-machine/releases/tag/v0.1.0"
