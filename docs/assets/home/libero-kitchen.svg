@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 432 328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" fill="none" role="img" aria-labelledby="title">
+  <title id="title">LIBERO Kitchen</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [fill="#0969da"] { fill: #58a6ff; }
+      [fill="#1f2328"] { fill: #f0f6fc; }
+    }
+  </style>
+  <defs>
+    <pattern id="dust" width="6" height="6" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r=".6" fill="#f9e5cf"/>
+      <circle cx="4" cy="5" r=".52" fill="#2c5760"/>
+    </pattern>
+    <g id="apple">
+      <path d="M0-5Q2-18-7-23" stroke="#724326" stroke-width="3" stroke-linecap="round"/>
+      <path d="M0-14q3-14 19-11Q15-9 0-14Z" fill="#54913e" stroke="#33693a" stroke-width="1.4"/>
+      <path d="M0-8C-18-19-30-8-24 11Q-17 31-4 26C1 24 5 29 13 25 24 20 30 0 21-8Q15-15 0-8Z" fill="#eb5e3c" stroke="#823d29" stroke-width="2.1"/>
+      <path d="M-22 9Q-12 30 23 5Q18 28 5 24L-7 24Q-18 25-22 9" fill="#ca4233"/>
+      <path d="M-16 0Q-15-5-10-5" stroke="#ffcf8e" stroke-linecap="round" stroke-width="3.6"/>
+    </g>
+    <clipPath id="frame">
+      <rect width="432" height="222" rx="11"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <defs>
+      <linearGradient id="lab" x1="0" y1="0" x2=".4" y2="1">
+        <stop stop-color="#ffeac5"/>
+        <stop offset="1" stop-color="#d39964"/>
+      </linearGradient>
+      <linearGradient id="china" x1="0" x2=".96" y1=".3" y2=".45">
+        <stop stop-color="#ffe4b8"/>
+        <stop offset=".46" stop-color="#fffdf2"/>
+        <stop offset=".82" stop-color="#edf3e8"/>
+        <stop offset="1" stop-color="#b8d2c9"/>
+      </linearGradient>
+      <linearGradient id="stainless" x1=".15" y1=".22" x2=".94" y2=".85">
+        <stop stop-color="#637979"/>
+        <stop offset=".4" stop-color="#34494a"/>
+        <stop offset="1" stop-color="#192f32"/>
+      </linearGradient>
+      <pattern id="tiles" width="65" height="33" patternUnits="userSpaceOnUse">
+        <path d="M0 0h65v33H0Z" fill="#eedab9"/>
+        <path d="M0 16h65M0 32h65M32 0v16m-31 0v16" stroke="#fff3d6" stroke-width="2" fill="none"/>
+      </pattern>
+      <g id="hinge">
+        <circle r="17" fill="url(#china)"/>
+        <circle r="12.5" fill="url(#stainless)" stroke-width="1"/>
+        <circle r="7.5" fill="#294447" stroke="#708780"/>
+        <circle r="3.5" fill="#99bab3" stroke="none"/>
+        <path d="M-7 7q6 5 13 1" fill="none" stroke="#ffb453" stroke-width="1.8" stroke-linecap="round"/>
+      </g>
+    </defs>
+    <path d="M0 0h432v222H0Z" fill="url(#tiles)"/>
+    <path d="M0 0h127v122H0Z" fill="#e0b17a"/>
+    <path d="M0 0h122v115H0Z" fill="#fff2ce"/>
+    <path d="M0 0h114v108H0Z" fill="#b3dace"/>
+    <path d="m0 43 14-12 19 13 30-23 32 34 18-11v62H0Z" fill="#92b59e"/>
+    <path d="M0 67Q18 43 43 58T114 42v69H0Z" fill="#789a74"/>
+    <path d="M0 86Q26 68 62 75T114 65v46H0Z" fill="#407c66"/>
+    <path d="M53 0h6v108h-6ZM0 44h114v6H0Z" fill="#fff3d2"/>
+    <path d="M0 109h133v9H0Z" fill="#ba854b"/>
+    <path d="M0 33 88 0h160L0 166Z" fill="#fffbd6" opacity=".24"/>
+    <path d="M320 0h112v54H320Z" fill="#c3925b"/>
+    <path d="M324 0h54v48h-54zm58 0h54v48h-54z" fill="#eab978"/>
+    <path d="M330 0v42h41V0m18 0v42h38V0" stroke="#d3a462" stroke-width="2" fill="none"/>
+    <g fill="#895c38">
+      <circle cx="368" cy="35" r="3"/>
+      <circle cx="391" cy="35" r="3"/>
+    </g>
+    <path d="M0 123h432v21H0Z" fill="#99623e"/>
+    <path d="M0 120h432v9H0Z" fill="#c48757"/>
+    <g fill="none" stroke="#3e764e" stroke-linecap="round" stroke-width="2.5">
+      <path d="M66 100Q67 81 44 67M65 96Q56 71 76 54M67 93Q77 74 94 82"/>
+    </g>
+    <path d="M65 88Q24 87 37 61Q56 58 65 88Zm1-7Q56 60 80 49Q86 69 66 81Zm2 10q16-26 34-7-16 18-34 7Z" fill="#51855c"/>
+    <path d="M32 86q11-1 23 9-21 0-23-9Zm24-17Q39 59 50 48q13 5 6 21Zm30 3Q81 54 98 63q0 11-12 9Z" fill="#88aa56"/>
+    <path d="M45 91h42l-5 29H50Z" fill="#bb5c37"/>
+    <rect x="43" y="89" width="46" height="8" rx="3" fill="#ea8b51"/>
+    <path d="M354 116V98a6 6 0 0 1 6-6h17a6 6 0 0 1 6 6v18Z" fill="#cc914f"/>
+    <path d="M356 89h24v6h-24Z" fill="#396664"/>
+    <path d="M394 118v-16q0-11 8-13V73h8v16q9 3 9 13v16Z" fill="#607d55"/>
+    <path d="M0 132h432v90H0Z" fill="url(#lab)"/>
+    <path d="m76 133-63 36h81l63-36ZM0 133h69L6 169H0Z" fill="#fff2ce" opacity=".62"/>
+    <path d="M0 155H432M0 186H432M0 216H432" stroke="#b98751" stroke-width="1.2" opacity=".41"/>
+    <path d="m111 198 94 2m-20-35 63-1m55 41h76m-341-6h31m-10-57h40" stroke="#fcdda2" stroke-width="2"/>
+    <ellipse cx="317" cy="176" rx="73" ry="11" fill="#79523a" opacity=".26"/>
+    <g stroke="#304749" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M246 174V162l15-13h69l14 13v12Q299 185 246 174Z" fill="url(#stainless)"/>
+      <ellipse cx="295" cy="161" rx="48" ry="9" fill="#63847e"/>
+      <path d="M261 157v-18l7-11h54l7 11v18q-35 13-68 0Z" fill="url(#china)"/>
+      <path d="M261 144q37 11 68 0" fill="none"/>
+      <path d="M276 135V97h36v38q-11 7-36 0Z" fill="url(#stainless)"/>
+      <path d="M273 126q-9-12-2-24l-27-38-1-27 21-16q10-4 20 4l25 52c21 10 19 38 2 47Z" fill="url(#china)"/>
+      <path d="M275 72q11-4 19-13m-32-12 23 41" fill="none" stroke="#94aaa3" stroke-width="3"/>
+      <use href="#hinge" transform="translate(297 103) scale(1.28)"/>
+      <path d="m264 19-17-4-63 20-22 8q-16 5-10 23l7 9q7 5 15 2l71-22q14 19 29-1 12-20-10-35Z" fill="url(#china)"/>
+      <path d="M186 41l10 28 14-5-11-28Z" fill="url(#stainless)"/>
+      <path d="m213 39 21-7" stroke="#ea8748" stroke-width="5"/>
+      <use href="#hinge" transform="translate(259 39) scale(1.17)"/>
+      <path d="M152 54q-22 1-22 21l-1 14h34l5-10Z" fill="url(#stainless)"/>
+      <use href="#hinge" transform="translate(165 61) scale(.98)"/>
+      <path d="M124 78q22 6 44 0l-4 23q-18 10-36 0Z" fill="url(#china)"/>
+      <path d="M132 104h28v11h-28Z" fill="#425958"/>
+      <path d="M116 111h58v12h-58Z" fill="url(#stainless)"/>
+      <path d="M119 123v19h7v-19Zm46 0v19h7v-19Z" fill="#627674"/>
+    </g>
+    <ellipse cx="161" cy="188" rx="49" ry="7" fill="#885c37" opacity=".34"/>
+    <path d="M166 158q31-8 19 13-4 6-19 6" fill="none" stroke="#9f4226" stroke-width="8"/>
+    <path d="M166 157q29-7 18 12-5 7-18 7" fill="none" stroke="#e7843a" stroke-width="6"/>
+    <path d="M123 152h46l-3 30q-17 12-39 0Z" stroke="#954a27" stroke-width="1.7" fill="#df7337"/>
+    <ellipse cx="146" cy="152" rx="23" ry="5.8" fill="#ffc972" stroke="#973f21" stroke-width="1.6"/>
+    <ellipse cx="146" cy="153" rx="18" ry="3.4" fill="#913e29"/>
+    <path d="m130 162 2 14" stroke="#ffae69" stroke-width="4" stroke-linecap="round"/>
+    <ellipse cx="41" cy="194" rx="51" ry="9" fill="#85553a" opacity=".36"/>
+    <path d="M-7 174q31 48 88 0Z" fill="#347369"/>
+    <ellipse cx="36" cy="176" rx="45" ry="9" fill="#779e84"/>
+    <circle cx="51" cy="170" r="13" fill="#f6ad44"/>
+    <use href="#apple" transform="translate(28 164) scale(.58)"/>
+    <path d="M-6 176q50 12 88 0-6 7-29 15H12Z" fill="#478f81"/>
+    <path d="M0 0h432v222H0Z" fill="url(#dust)" opacity=".17"/>
+  </g>
+  <text x="1" y="256" text-anchor="start" font-size="21" font-weight="620" fill="#0969da" text-decoration="underline">LIBERO Kitchen</text>
+  <text x="1" y="286" text-anchor="start" font-size="18.6" font-weight="400" fill="#1f2328">See through two cameras and control a</text>
+  <text x="1" y="312" text-anchor="start" font-size="18.6" font-weight="400" fill="#1f2328">simulated robot arm in a kitchen.</text>
+</svg>
