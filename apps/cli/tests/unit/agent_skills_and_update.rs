@@ -227,6 +227,22 @@ fn build_mock_om_tar_gz(om_payload: &[u8]) -> Result<Vec<u8>, std::io::Error> {
     encoder.finish()
 }
 
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while buf.len() < 8 * 1024 {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 async fn spawn_mock_release_server(
     routes: BTreeMap<String, (u16, String, Vec<u8>)>,
 ) -> Result<(String, tokio::task::JoinHandle<()>), std::io::Error> {
@@ -240,14 +256,13 @@ async fn spawn_mock_release_server(
             };
             let routes_cloned = Arc::clone(&routes);
             tokio::spawn(async move {
-                let mut req_buf = [0u8; 4096];
-                let Ok(n) = stream.read(&mut req_buf).await else {
+                let Ok(req_buf) = read_http_head(&mut stream).await else {
                     return;
                 };
-                if n == 0 {
+                if req_buf.is_empty() {
                     return;
                 }
-                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let req_str = String::from_utf8_lossy(&req_buf);
                 let req_path = req_str
                     .lines()
                     .next()

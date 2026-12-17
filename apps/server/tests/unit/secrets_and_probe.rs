@@ -11,11 +11,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use host::theme::ColorMode;
+use o_machine_server::assembly::run_preflight_with_env;
 use o_machine_server::cli::ui::render_provider_env_table;
 use o_machine_server::env::OMACHINE_RECOVERY_KEY;
 use o_machine_server::{
-    DaemonConfig, EnvSource, SecretEnvOverlay, ServerLayout, assemble_oracle,
-    custom_provider_env_var, run_preflight, upsert_secrets_env_atomic,
+    DaemonConfig, EnvSource, SecretEnvOverlay, ServerLayout, custom_provider_env_var,
+    upsert_secrets_env_atomic,
 };
 use oracle::ModelCatalog;
 
@@ -206,18 +207,18 @@ fn upsert_secrets_env_preserves_comments_enforces_0600_and_blocks_recovery_key()
         Some(("sk-ds".to_owned(), EnvSource::SecretsFile))
     );
 
-    // Oracle assembly & preflight consume secrets.env automatically.
+    // Oracle assembly & preflight consume secrets.env cleanly even when ambient process env is empty.
     let mut cfg = DaemonConfig::default();
     "deepseek/deepseek-chat".clone_into(&mut cfg.kernel.default_model);
-    let assembled = assemble_oracle(&cfg, &layout)?;
-    assert!(
-        assembled
-            .router
-            .provider_ids()
-            .iter()
-            .any(|id| id == "deepseek")
-    );
-    let preflight = run_preflight(&cfg, &layout)?;
+    let secrets_only = |key: &str| {
+        loaded
+            .lookup_with_source_using(key, |_| None)
+            .map(|(value, _)| value)
+    };
+    let catalog = ModelCatalog::builtin();
+    let baseline = cfg.to_oracle_baseline_with_env(&catalog, secrets_only)?;
+    assert!(baseline.providers.contains_key("deepseek"));
+    let preflight = run_preflight_with_env(&cfg, secrets_only)?;
     assert!(
         !preflight
             .warnings
@@ -227,7 +228,7 @@ fn upsert_secrets_env_preserves_comments_enforces_0600_and_blocks_recovery_key()
 
     // Unconfigured provider in default_model emits an actionable warning.
     "nonexistent_vendor/model-x".clone_into(&mut cfg.kernel.default_model);
-    let preflight_warn = run_preflight(&cfg, &layout)?;
+    let preflight_warn = run_preflight_with_env(&cfg, secrets_only)?;
     assert!(
         preflight_warn
             .warnings

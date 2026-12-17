@@ -190,8 +190,8 @@ impl AutoExtConnector {
             let endpoint_path = ext_data_dir.join("endpoint.txt");
             loop {
                 if let (Ok(token), Ok(endpoint)) = (
-                    fs::read_to_string(&token_path),
-                    fs::read_to_string(&endpoint_path),
+                    tokio::fs::read_to_string(&token_path).await,
+                    tokio::fs::read_to_string(&endpoint_path).await,
                 ) && !token.is_empty()
                     && !endpoint.is_empty()
                     && token != last_token
@@ -220,7 +220,7 @@ impl Drop for AutoExtConnector {
 
 async fn wait_for_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     for _ in 0..400 {
-        if let Ok(content) = fs::read_to_string(path)
+        if let Ok(content) = tokio::fs::read_to_string(path).await
             && !content.is_empty()
         {
             return Ok(content);
@@ -231,7 +231,7 @@ async fn wait_for_file(path: &Path) -> Result<String, Box<dyn std::error::Error>
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extension_host_enforces_sandbox_ephemeral_tokens_and_deterministic_wipe() -> TestResult {
     let tmp = TempDir::new("lifecycle")?;
     let data_dir = tmp.0.join("server-data");
@@ -770,7 +770,7 @@ async fn upload_and_install(
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extension_host_graceful_shutdown_transactional_rollback_and_pinned_blob_preservation()
 -> TestResult {
     let tmp = TempDir::new("wave-c1")?;
@@ -826,14 +826,16 @@ async fn verify_graceful_term_flush_and_revoke(
         "mv \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
         "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\"\n",
         "mv \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
+        "sleep_pid=\"\"\n",
         "on_term() {\n",
         "  printf 'term' > \"$OMACHINE_EXT_DATA_DIR/got_term.txt.tmp\"\n",
         "  mv \"$OMACHINE_EXT_DATA_DIR/got_term.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/got_term.txt\"\n",
         "  while [ ! -f \"$OMACHINE_EXT_DATA_DIR/flush_done.txt\" ]; do sleep 0.01; done\n",
+        "  [ -n \"$sleep_pid\" ] && kill \"$sleep_pid\" 2>/dev/null || true\n",
         "  exit 0\n",
         "}\n",
         "trap on_term TERM INT\n",
-        "while true; do sleep 0.05; done\n",
+        "while true; do sleep 60 >/dev/null 2>&1 & sleep_pid=$!; wait \"$sleep_pid\" || true; done\n",
     );
     let (v1_archive, v1_sha) =
         build_worker_bundle(&scratch.join("v1"), "worker", "0.1.0", true, v1_script)?;
@@ -889,7 +891,7 @@ async fn verify_upgrade_rollback_and_pinned_blob(
         &scratch.join("v2-bad"),
         "worker",
         "0.2.0-bad",
-        false,
+        true,
         bad_script,
     )?;
     let bad_res = upload_and_install(admin, bad_archive, bad_sha, true).await;
@@ -1216,9 +1218,9 @@ visible_when = {{ field = "provider", equals = "comfyui" }}
     );
     fs::write(bundle_dir.join("extension.toml"), manifest)?;
     let script_path = bundle_dir.join("bin/ext.sh");
+    let tf = token_file.display();
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n%s\\n' \"$OMACHINE_EXT_ENDPOINT\" \"$OMACHINE_EXT_TOKEN\" > \"{}\"\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.05; done\n",
-        token_file.display()
+        "#!/bin/sh\nprintf '%s\\n%s\\n' \"$OMACHINE_EXT_ENDPOINT\" \"$OMACHINE_EXT_TOKEN\" > \"{tf}.tmp\" && mv \"{tf}.tmp\" \"{tf}\"\ntrap 'exit 0' TERM INT\nwhile true; do sleep 60 >/dev/null 2>&1 & wait $! || true; done\n"
     );
     fs::write(&script_path, script)?;
     let mut perms = fs::metadata(&script_path)?.permissions();
@@ -1234,9 +1236,9 @@ visible_when = {{ field = "provider", equals = "comfyui" }}
 async fn read_ext_client_from_dump(
     token_file: &Path,
 ) -> Result<OMachineClient, Box<dyn std::error::Error + Send + Sync>> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if let Ok(raw) = fs::read_to_string(token_file) {
+        if let Ok(raw) = tokio::fs::read_to_string(token_file).await {
             let lines: Vec<&str> = raw.lines().collect();
             if lines.len() >= 2 && !lines[0].is_empty() && !lines[1].is_empty() {
                 return Ok(OMachineClient::new(ClientConfig::new(lines[0], lines[1]))?);
@@ -1268,13 +1270,13 @@ fn spawn_test_ext_connector(
             ExtensionRegistration::new(Source::new(src_id, "extension"))
                 .with_control_services([ns]),
         );
-        let _ = tokio::time::timeout(Duration::from_secs(3), conn.recv()).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(10), conn.recv()).await?;
         Ok((client, conn))
     })
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn declarative_extension_config_lifecycle_vault_hot_reload_and_wipe() -> TestResult {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -1385,8 +1387,9 @@ async fn assert_runtime_extensions_signal(sig_sub: &mut kernel::signal::SignalSu
     use proto::signal::{RuntimeChangeKind, Signal};
 
     let mut saw_ext_signal = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while let Ok(kernel::signal::SignalRecv::Signal(sig)) =
-        tokio::time::timeout(Duration::from_millis(50), sig_sub.recv()).await
+        tokio::time::timeout_at(deadline, sig_sub.recv()).await
     {
         if matches!(
             *sig,
@@ -1421,7 +1424,7 @@ async fn verify_hot_reload_and_provider_toggle(
         let admin = admin.clone();
         tokio::spawn(async move { admin.extensions().config_test("img").await })
     };
-    let invoke = tokio::time::timeout(Duration::from_secs(3), ext_conn.recv()).await?;
+    let invoke = tokio::time::timeout(Duration::from_secs(10), ext_conn.recv()).await?;
     let Some(gateway::ExtensionEvent::Frame(frame)) = invoke else {
         return Err(format!("expected ControlInvoke for test_config, got {invoke:?}").into());
     };
@@ -1450,7 +1453,7 @@ async fn verify_hot_reload_and_provider_toggle(
         .await?;
     assert_eq!(hot.applied, ConfigApplyAction::HotNotified);
     assert_eq!(supervised_view(&hot.extension).2, Some(pid1));
-    let push = tokio::time::timeout(Duration::from_secs(3), ext_conn.recv()).await?;
+    let push = tokio::time::timeout(Duration::from_secs(10), ext_conn.recv()).await?;
     assert_eq!(
         push,
         Some(gateway::ExtensionEvent::ConfigChanged { revision: 2 })

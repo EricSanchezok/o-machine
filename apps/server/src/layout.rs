@@ -217,20 +217,6 @@ impl ServerLayout {
         self.self_ops.join("cli")
     }
 
-    /// Host extension Ed25519 trust ring and registry sequence watermark file
-    /// (`<root_dir>/extensions/trust.json`).
-    #[must_use]
-    pub fn extension_trust_path(&self) -> PathBuf {
-        self.extensions.join(EXTENSION_TRUST_FILE_NAME)
-    }
-
-    /// Host auto-maintained reproducible extension lockfile
-    /// (`<root_dir>/extensions/extensions.lock`).
-    #[must_use]
-    pub fn extension_lockfile_path(&self) -> PathBuf {
-        self.extensions.join(proto::EXTENSION_LOCKFILE_NAME)
-    }
-
     /// Lazily created directory holding consistent pre-migration hot backups (`<root_dir>/backups`).
     #[inline]
     #[must_use]

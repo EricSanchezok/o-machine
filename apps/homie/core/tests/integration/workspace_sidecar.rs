@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::time::Duration;
 
 use o_machine_homie_core::contract::{
     HomieEvent, LocalWorkspaceStatus, PairMachineInput, WorkspaceConfigureInput,
@@ -15,7 +14,7 @@ use proto::permissions::{SyscallScope, UpcallKind};
 use tempfile::TempDir;
 
 use crate::TestResult;
-use crate::harness::{HomieTestRig, wait_for_connected};
+use crate::harness::{HomieTestRig, wait_for_connected, wait_for_event};
 
 #[tokio::test]
 async fn configure_workspace_reports_missing_binary_without_minting_orphan_token() -> TestResult {
@@ -143,20 +142,25 @@ async fn sidecar_mints_least_privilege_token_and_reports_early_exit_diagnostic()
     // Even though the failing sidecar exits with status 0, Homie's exit watcher must catch the
     // unexpected termination, prefer the panic stderr line over the trailing 'stopped cleanly'
     // line, update workspace_snapshot() to Error, and emit WorkspaceChanged.
-    let err_state = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match rx.recv().await {
-                Ok(HomieEvent::WorkspaceChanged(state))
-                    if state.status == LocalWorkspaceStatus::Error =>
-                {
-                    return Ok::<_, Box<dyn std::error::Error>>(state);
-                }
-                Ok(_) => {}
-                Err(err) => return Err(err.into()),
+    let err_state = {
+        let current = runtime.workspace_snapshot();
+        if current.status == LocalWorkspaceStatus::Error {
+            current
+        } else {
+            let ev = wait_for_event(&mut rx, "WorkspaceChanged(Error)", |ev| {
+                matches!(
+                    ev,
+                    HomieEvent::WorkspaceChanged(state)
+                        if state.status == LocalWorkspaceStatus::Error
+                )
+            })
+            .await?;
+            match ev {
+                HomieEvent::WorkspaceChanged(state) => state,
+                _ => return Err("unexpected event variant".into()),
             }
         }
-    })
-    .await??;
+    };
 
     let msg = err_state.last_error.as_deref().unwrap_or_default();
     assert!(

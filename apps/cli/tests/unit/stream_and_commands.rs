@@ -90,10 +90,18 @@ fn slash_command_parser_handles_all_commands_quotes_and_plain_messages() {
         parse_slash_command("/think off"),
         Some(SlashCommand::Think(Some(false)))
     );
-    assert_eq!(
-        parse_slash_command("/cancel"),
-        Some(SlashCommand::Cancel(None))
-    );
+    for (raw, expected) in [
+        ("/cancel", SlashCommand::Cancel(None)),
+        ("/cancel 42", SlashCommand::Cancel(Some(42))),
+        ("/cancel #7", SlashCommand::Cancel(Some(7))),
+        ("/cancel 0", SlashCommand::Unknown("/cancel 0".to_owned())),
+        (
+            "/cancel nope",
+            SlashCommand::Unknown("/cancel nope".to_owned()),
+        ),
+    ] {
+        assert_eq!(parse_slash_command(raw), Some(expected));
+    }
     assert_eq!(parse_slash_command("/help"), Some(SlashCommand::Help));
     assert_eq!(parse_slash_command("/exit"), Some(SlashCommand::Exit));
     assert_eq!(parse_slash_command("/quit"), Some(SlashCommand::Exit));
@@ -107,30 +115,6 @@ fn slash_command_parser_handles_all_commands_quotes_and_plain_messages() {
             "slash help line should fit 60-col split panes: `{line}`"
         );
     }
-}
-
-#[test]
-fn slash_cancel_command_parses_optional_turn_id() {
-    assert_eq!(
-        parse_slash_command("/cancel"),
-        Some(SlashCommand::Cancel(None))
-    );
-    assert_eq!(
-        parse_slash_command("/cancel 42"),
-        Some(SlashCommand::Cancel(Some(42)))
-    );
-    assert_eq!(
-        parse_slash_command("/cancel #7"),
-        Some(SlashCommand::Cancel(Some(7)))
-    );
-    assert_eq!(
-        parse_slash_command("/cancel 0"),
-        Some(SlashCommand::Unknown("/cancel 0".to_owned()))
-    );
-    assert_eq!(
-        parse_slash_command("/cancel nope"),
-        Some(SlashCommand::Unknown("/cancel nope".to_owned()))
-    );
 }
 
 #[test]

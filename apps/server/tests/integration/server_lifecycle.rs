@@ -379,6 +379,22 @@ async fn durable_sqlite_fs_persists_tokens_slots_blobs_and_blocks_duplicate_daem
     Ok(())
 }
 
+fn read_http_head(stream: &mut std::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while buf.len() < 8 * 1024 {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_probe_resolves_0600_secrets_env_and_verifies_mock_upstream() -> TestResult {
     let listener = StdTcpListener::bind("127.0.0.1:0")?;
@@ -387,9 +403,8 @@ async fn config_probe_resolves_0600_secrets_env_and_verifies_mock_upstream() -> 
     let mock_handle = std::thread::spawn(move || -> Result<String, std::io::Error> {
         let (mut stream, _) = listener.accept()?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-        let mut buf = [0_u8; 4096];
-        let n = stream.read(&mut buf)?;
-        let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let buf = read_http_head(&mut stream)?;
+        let req_text = String::from_utf8_lossy(&buf).into_owned();
         let body = concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"

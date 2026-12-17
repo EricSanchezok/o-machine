@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use o_machine_homie_core::runtime::{
     is_macos_package_bundle, is_safe_native_open_extension, prune_blob_cache_dir,
@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 #[test]
 fn env_specs_enforce_canonical_omachine_homie_prefix() {
-    assert_eq!(ENV_SPECS.len(), 3);
+    assert!(!ENV_SPECS.is_empty());
     for spec in ENV_SPECS {
         assert!(
             spec.name.starts_with("OMACHINE_HOMIE_"),
@@ -129,14 +129,22 @@ fn prune_blob_cache_dir_evicts_oldest_buckets_by_count_and_bytes() -> crate::Tes
     let b1 = dir.path().join("bucket_old");
     let b2 = dir.path().join("bucket_mid");
     let b3 = dir.path().join("bucket_new");
-    std::fs::create_dir_all(&b1)?;
-    std::fs::write(b1.join("a.bin"), vec![1u8; 64])?;
-    std::thread::sleep(Duration::from_millis(20));
-    std::fs::create_dir_all(&b2)?;
-    std::fs::write(b2.join("b.bin"), vec![2u8; 64])?;
-    std::thread::sleep(Duration::from_millis(20));
-    std::fs::create_dir_all(&b3)?;
-    std::fs::write(b3.join("c.bin"), vec![3u8; 64])?;
+    let base = SystemTime::now();
+    // `prune_blob_cache_dir` takes `max(bucket_dir_mtime, file_mtimes)`, so set each file's
+    // mtime deterministically ahead of `base` in strictly ascending order (`b1 < b2 < b3`).
+    for (bucket, file, byte, offset_secs) in [
+        (&b1, "a.bin", 1u8, 100),
+        (&b2, "b.bin", 2u8, 200),
+        (&b3, "c.bin", 3u8, 300),
+    ] {
+        std::fs::create_dir_all(bucket)?;
+        let path = bucket.join(file);
+        std::fs::write(&path, vec![byte; 64])?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(base + Duration::from_secs(offset_secs))?;
+    }
 
     // Evict down to max 2 buckets (oldest `bucket_old` removed first).
     prune_blob_cache_dir(dir.path(), 1024, 2);

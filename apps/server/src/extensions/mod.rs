@@ -2079,6 +2079,23 @@ async fn wait_zero_upcall_stability(
     state_rx: &mut watch::Receiver<SupervisorStatus>,
     target_generation: u64,
 ) -> ReadinessOutcome {
+    let start_deadline = tokio::time::Instant::now() + CONNECT_WAIT_TIMEOUT;
+    loop {
+        if state_rx.borrow().generation >= target_generation {
+            break;
+        }
+        let sleep = tokio::time::sleep_until(start_deadline);
+        tokio::select! {
+            biased;
+            res = state_rx.changed() => {
+                if res.is_err() {
+                    return ReadinessOutcome::Failed("extension supervisor exited".to_owned());
+                }
+            }
+            () = sleep => return ReadinessOutcome::TimedOut,
+        }
+    }
+
     let deadline = tokio::time::Instant::now() + ZERO_UPCALL_STABILITY_WAIT;
     loop {
         if let Some(outcome) = inspect_supervisor_failure(state_rx, target_generation) {
@@ -2092,7 +2109,10 @@ async fn wait_zero_upcall_stability(
                     return ReadinessOutcome::Failed("extension supervisor exited".to_owned());
                 }
             }
-            () = sleep => return ReadinessOutcome::Ready,
+            () = sleep => {
+                return inspect_supervisor_failure(state_rx, target_generation)
+                    .unwrap_or(ReadinessOutcome::Ready);
+            }
         }
     }
 }

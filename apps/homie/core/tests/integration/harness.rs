@@ -37,6 +37,7 @@ pub(crate) enum ScriptedStep {
         reasoning: Vec<String>,
         chunks: Vec<String>,
         turn: AssistantTurn,
+        gate: Option<Arc<Notify>>,
     },
     WaitUntilCancelled {
         started: Arc<Notify>,
@@ -49,6 +50,7 @@ impl ScriptedStep {
             reasoning: Vec::new(),
             chunks: Vec::new(),
             turn,
+            gate: None,
         }
     }
 
@@ -57,6 +59,21 @@ impl ScriptedStep {
             reasoning: reasoning.into_iter().map(str::to_owned).collect(),
             chunks: chunks.into_iter().map(str::to_owned).collect(),
             turn,
+            gate: None,
+        }
+    }
+
+    pub(crate) fn streaming_gated(
+        reasoning: Vec<&str>,
+        chunks: Vec<&str>,
+        turn: AssistantTurn,
+        gate: Arc<Notify>,
+    ) -> Self {
+        Self::Immediate {
+            reasoning: reasoning.into_iter().map(str::to_owned).collect(),
+            chunks: chunks.into_iter().map(str::to_owned).collect(),
+            turn,
+            gate: Some(gate),
         }
     }
 }
@@ -129,7 +146,20 @@ impl Oracle for ScriptedOracle {
                 reasoning,
                 chunks,
                 turn,
+                gate,
             } => {
+                if let Some(gate) = gate {
+                    tokio::select! {
+                        () = gate.notified() => {}
+                        () = cancel.cancelled() => {
+                            return Ok(InferOutcome {
+                                turn: text_turn("cancelled"),
+                                usage: sample_usage(req.model),
+                                finish_reason: FinishReason::Cancelled,
+                            });
+                        }
+                    }
+                }
                 for r in &reasoning {
                     on_delta(InferDelta::Reasoning(r));
                 }
@@ -156,7 +186,7 @@ impl Oracle for ScriptedOracle {
                 }
                 let _guard = CancelDropGuard(&self.cancelled);
                 on_delta(InferDelta::Reasoning("working steadily..."));
-                started.notify_waiters();
+                started.notify_one();
                 cancel.cancelled().await;
                 Ok(InferOutcome {
                     turn: text_turn("cancelled"),

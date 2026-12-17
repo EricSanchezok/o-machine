@@ -273,6 +273,22 @@ fn build_sleep_bundle(
     Ok((archive, manifest_sha))
 }
 
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while buf.len() < 8 * 1024 {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 async fn spawn_mock_bundle_server(
     archive: Vec<u8>,
 ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), std::io::Error> {
@@ -282,9 +298,8 @@ async fn spawn_mock_bundle_server(
         while let Ok((mut sock, _)) = listener.accept().await {
             let body = archive.clone();
             tokio::spawn(async move {
-                let mut req_buf = [0_u8; 2048];
-                let n = sock.read(&mut req_buf).await.unwrap_or(0);
-                let req_line = std::str::from_utf8(&req_buf[..n])
+                let req_buf = read_http_head(&mut sock).await.unwrap_or_default();
+                let req_line = std::str::from_utf8(&req_buf)
                     .unwrap_or("")
                     .lines()
                     .next()

@@ -195,21 +195,33 @@ async fn wait_for_state(
     id: &str,
     want: ExtensionRuntimeState,
 ) -> Result<Option<u32>, Box<dyn std::error::Error>> {
-    for _ in 0..160 {
+    wait_for_state_matching(admin, id, want, |_| true).await
+}
+
+async fn wait_for_state_matching(
+    admin: &OMachineClient,
+    id: &str,
+    want: ExtensionRuntimeState,
+    mut predicate: impl FnMut(Option<u32>) -> bool,
+) -> Result<Option<u32>, Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
         let detail = admin.extensions().get(id).await?;
         if let ExtensionManagement::Supervised { state, pid, .. } = detail.summary.management
             && state == want
+            && predicate(pid)
         {
             return Ok(pid);
         }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for '{id}' to reach {want:?}, last management={:?}",
+                detail.summary.management
+            )
+            .into());
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let detail = admin.extensions().get(id).await?;
-    Err(format!(
-        "timed out waiting for '{id}' to reach {want:?}, last management={:?}",
-        detail.summary.management
-    )
-    .into())
 }
 
 struct AutoExtConnector {
@@ -230,8 +242,8 @@ impl AutoExtConnector {
             let endpoint_path = handoff_dir.join("endpoint.txt");
             loop {
                 if let (Ok(token), Ok(endpoint)) = (
-                    fs::read_to_string(&token_path),
-                    fs::read_to_string(&endpoint_path),
+                    tokio::fs::read_to_string(&token_path).await,
+                    tokio::fs::read_to_string(&endpoint_path).await,
                 ) && !token.is_empty()
                     && !endpoint.is_empty()
                     && token != last_token
@@ -267,15 +279,15 @@ fn handshake_script(handoff_dir: &Path, extra_before_sleep: &str) -> String {
          printf '%s' \"$OMACHINE_EXT_TOKEN\" > '{dir}/token.txt.tmp'\n\
          mv '{dir}/token.txt.tmp' '{dir}/token.txt'\n\
          trap 'exit 0' TERM INT\n\
-         while true; do sleep 1; done"
+         while true; do sleep 60 >/dev/null 2>&1 & wait $! || true; done"
     )
 }
 
 const SLEEP_CTRL_TOML: &str =
     "[permissions]\nupcalls = [\"control\"]\ncontrol_provide = [\"$self\"]";
-const SLEEP_SCRIPT: &str = "trap 'exit 0' TERM INT\nsleep 60";
+const SLEEP_SCRIPT: &str = "trap 'exit 0' TERM INT\nsleep 60 >/dev/null 2>&1 & wait $!";
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dag_needs_dependencies_event_wakeup_fault_isolation_and_reverse_dep_guards() -> TestResult
 {
     let tmp = TempDir::new("dag")?;
@@ -364,19 +376,42 @@ async fn dag_needs_dependencies_event_wakeup_fault_isolation_and_reverse_dep_gua
         .position(|id| id.as_str() == "consumer")
         .ok_or("missing consumer")?;
     assert!(pos_prov < pos_cons, "provider must boot before consumer");
-    assert!(daemon.layout().extension_lockfile_path().is_file());
+    assert!(
+        daemon
+            .layout()
+            .extensions_dir()
+            .join(proto::EXTENSION_LOCKFILE_NAME)
+            .is_file()
+    );
     assert_eq!(admin.extensions().lockfile().await?.extensions.len(), 2);
 
     // 4. Runtime fault isolation: reloading provider NEVER cascade-kills running consumer!
-    admin.extensions().reload("provider").await?;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let consumer_pid_after = wait_for_state(&admin, "consumer", ExtensionRuntimeState::Running)
-        .await?
-        .ok_or("consumer must remain Running after provider reload")?;
-    assert_eq!(consumer_pid_before, consumer_pid_after);
+    verify_provider_reload_fault_isolation(&admin, consumer_pid_before).await?;
 
     verify_reverse_dep_guards_and_cycles(&tmp.0, &admin).await?;
     daemon.shutdown().await?;
+    Ok(())
+}
+
+async fn verify_provider_reload_fault_isolation(
+    admin: &OMachineClient,
+    consumer_pid_before: u32,
+) -> TestResult {
+    let provider_pid_before = wait_for_state(admin, "provider", ExtensionRuntimeState::Running)
+        .await?
+        .ok_or("provider must have live PID before reload")?;
+    admin.extensions().reload("provider").await?;
+    let provider_pid_after =
+        wait_for_state_matching(admin, "provider", ExtensionRuntimeState::Running, |pid| {
+            pid.is_some_and(|p| p != provider_pid_before)
+        })
+        .await?
+        .ok_or("provider must reach Running with a new PID after reload")?;
+    assert_ne!(provider_pid_before, provider_pid_after);
+    let consumer_pid_after = wait_for_state(admin, "consumer", ExtensionRuntimeState::Running)
+        .await?
+        .ok_or("consumer must remain Running after provider reload")?;
+    assert_eq!(consumer_pid_before, consumer_pid_after);
     Ok(())
 }
 
@@ -437,7 +472,7 @@ async fn verify_reverse_dep_guards_and_cycles(tmp: &Path, admin: &OMachineClient
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_instance_as_and_diamond_major_version_coexistence() -> TestResult {
     let tmp = TempDir::new("diamond")?;
     let (daemon, admin) = start_daemon(
@@ -541,7 +576,7 @@ async fn multi_instance_as_and_diamond_major_version_coexistence() -> TestResult
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trust_ring_enforced_policy_permission_diff_hijack_and_downgrade_gates() -> TestResult {
     let tmp = TempDir::new("trust")?;
     let (daemon, admin) = start_daemon(
@@ -837,7 +872,7 @@ secret = true
 required = false
 "#;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn four_in_one_cold_state_auto_rollback_manual_rollback_and_crash_recovery() -> TestResult {
     let tmp = TempDir::new("rollback4")?;
     let daemon_dir = tmp.0.join("daemon");

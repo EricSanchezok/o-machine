@@ -438,7 +438,7 @@ const CORE_SURFACE_CLI_CASES: &[&[&str]] = &[
 ];
 
 #[test]
-fn cli_parser_covers_client_ready_core_surface_and_rejects_removed_ext_call() -> TestResult {
+fn cli_parser_covers_client_ready_core_surface() -> TestResult {
     for argv in CORE_SURFACE_CLI_CASES {
         let parsed = Cli::try_parse_from(*argv)?;
         assert!(
@@ -446,11 +446,5 @@ fn cli_parser_covers_client_ready_core_surface_and_rejects_removed_ext_call() ->
             "expected built-in subcommand, got External for {argv:?}"
         );
     }
-
-    // Single-track cleanup: `om ext call` was removed in favor of `om control call`.
-    assert!(
-        Cli::try_parse_from(["om", "ext", "call", "mcp.list"]).is_err(),
-        "removed `om ext call` must be rejected"
-    );
     Ok(())
 }

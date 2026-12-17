@@ -186,7 +186,7 @@ pub enum ExtTrustCommand {
         #[arg(long)]
         key_id: String,
         /// Base64URL-no-pad 32-byte Ed25519 verifying public key.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         public_key: String,
         /// Authorized publisher scope(s) (`*` or publisher slug like `omachine`, `acme`; repeatable).
         #[arg(long = "publisher", required = true)]

@@ -51,6 +51,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 gateway = { workspace = true, default-features = false, features = ["client"] }
+tokio = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true

@@ -58,6 +58,22 @@ impl Drop for TempDir {
     }
 }
 
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while buf.len() < 8 * 1024 {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 struct MockLlmServer {
     base_url: String,
     observed_requests: Arc<Mutex<Vec<String>>>,
@@ -75,14 +91,13 @@ impl MockLlmServer {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let log = Arc::clone(&log);
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 32 * 1024];
-                    let Ok(n) = stream.read(&mut buf).await else {
+                    let Ok(buf) = read_http_head(&mut stream).await else {
                         return;
                     };
-                    if n == 0 {
+                    if buf.is_empty() {
                         return;
                     }
-                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let req = String::from_utf8_lossy(&buf).into_owned();
                     let lower = req.to_ascii_lowercase();
                     if let Ok(mut guard) = log.lock() {
                         guard.push(req);

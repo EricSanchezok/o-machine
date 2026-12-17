@@ -76,8 +76,8 @@ impl AutoExtConnector {
             let endpoint_path = handoff_dir.join("endpoint.txt");
             loop {
                 if let (Ok(token), Ok(endpoint)) = (
-                    fs::read_to_string(&token_path),
-                    fs::read_to_string(&endpoint_path),
+                    tokio::fs::read_to_string(&token_path).await,
+                    tokio::fs::read_to_string(&endpoint_path).await,
                 ) && !token.is_empty()
                     && !endpoint.is_empty()
                     && token != last_token
@@ -202,10 +202,28 @@ cli_command = "bin/om-{name}"
     Ok((ext_dir, target_dir))
 }
 
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while buf.len() < 8 * 1024 {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 async fn spawn_static_dir_server(
     dir: PathBuf,
 ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), std::io::Error> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -214,9 +232,8 @@ async fn spawn_static_dir_server(
         while let Ok((mut sock, _)) = listener.accept().await {
             let root = dir.clone();
             tokio::spawn(async move {
-                let mut buf = [0_u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req_path = std::str::from_utf8(&buf[..n])
+                let buf = read_http_head(&mut sock).await.unwrap_or_default();
+                let req_path = std::str::from_utf8(&buf)
                     .unwrap_or("")
                     .lines()
                     .next()

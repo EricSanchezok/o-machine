@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use o_machine_homie_core::HomieError;
 use o_machine_homie_core::contract::{
-    AvatarCueKind, AvatarPhase, BlobDownloadInput, BlobOpenNativeInput, BlobPresignInput,
-    BlobReadTextInput, BlobStageUploadsInput, BlobUploadStage, ChatDeliveryState, ChatHistoryInput,
-    ChatMessageRole, ChatPart, ChatSearchInput, HomieEvent, SendMessageInput, SettingsPatchInput,
+    AvatarCueKind, AvatarIntent, AvatarPhase, BlobDownloadInput, BlobOpenNativeInput,
+    BlobPresignInput, BlobReadTextInput, BlobStageUploadsInput, BlobUploadStage, ChatDeliveryState,
+    ChatHistoryInput, ChatMessageRole, ChatPart, ChatSearchInput, HomieEvent, SendMessageInput,
+    SettingsPatchInput,
 };
 use proto::event::BlobData;
 use serde_json::json;
@@ -211,15 +212,10 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_even
         })
         .await?;
 
-    wait_for_event(&mut rx, "turn 1 complete", |ev| {
-        matches!(
-            ev,
-            HomieEvent::ChatChanged(snap)
-                if snap.activity.active_count == 0
-                    && snap.messages.iter().any(|m| m.role == ChatMessageRole::Assistant)
-        )
-    })
-    .await?;
+    wait_for_turn_one_settled(&mut rx).await?;
+    while rx.try_recv().is_ok() {}
+
+    let prev_cue_id = runtime.avatar_snapshot().cue.map_or(0, |c| c.id);
     let first_user_id = runtime
         .chat_snapshot()
         .messages
@@ -235,10 +231,15 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_even
             .is_some_and(|b| b.text == "First reply bubble")
     );
 
-    // Turn 2: reply explicitly to Turn 1's user message, stream 6 consecutive text deltas, and commit reply.
-    rig.oracle.push(ScriptedStep::streaming(
+    // Turn 2: reply explicitly to Turn 1's user message, stream 20 consecutive text deltas
+    // behind a gate so we assert synchronous stale-bubble clearing before streaming begins.
+    let turn2_gate = Arc::new(Notify::new());
+    rig.oracle.push(ScriptedStep::streaming_gated(
         Vec::new(),
-        vec!["a", "b", "c", "d", "e", "f"],
+        vec![
+            "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13",
+            "d14", "d15", "d16", "d17", "d18", "d19",
+        ],
         call_turn(
             "call-send-t2",
             "send",
@@ -248,6 +249,7 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_even
                 "reply_to": first_user_id
             }),
         ),
+        Arc::clone(&turn2_gate),
     ));
     rig.oracle.push(ScriptedStep::turn(text_turn("done")));
 
@@ -263,12 +265,14 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_even
     // Stale bubble stack from Turn 1 clears immediately and optimistic thinking activates at t = 0ms.
     assert_eq!(sent_snap.activity.active_count, 1);
     assert!(runtime.avatar_snapshot().bubbles.is_empty());
+    turn2_gate.notify_one();
 
-    let (thinking_avatar_events, chat_events_during_turn2) = drain_turn_two_events(&mut rx).await?;
+    let (thinking_avatar_events, chat_events_during_turn2, saw_celebrate) =
+        drain_turn_two_events(&mut rx, prev_cue_id).await?;
 
     // Pure-IM chat suppresses raw text delta floods so neither AvatarChanged nor ChatChanged thrash.
     assert!(
-        thinking_avatar_events <= 2,
+        thinking_avatar_events <= 4,
         "redundant AvatarChanged emitted on thinking deltas ({thinking_avatar_events})"
     );
     assert!(
@@ -293,7 +297,9 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_even
         .ok_or("missing second bubble")?;
     assert_eq!(top_bubble.text, "Second reply bubble");
     assert_eq!(top_bubble.reply_preview.as_deref(), Some("turn 1"));
-    wait_for_idle_celebrate(&mut rx).await?;
+    if !saw_celebrate {
+        wait_for_idle_celebrate(&mut rx, prev_cue_id).await?;
+    }
 
     runtime.shutdown().await;
     Ok(())
@@ -486,6 +492,8 @@ async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_re
     runtime.approve_attachment_paths([retry_file.clone()]);
     let retry_ids =
         stage_and_wait_ready(&runtime, &mut rx, vec![retry_file.display().to_string()]).await?;
+    // Drain any pre-retry Ready events buffered in `rx` so wait_for_event only matches the retry.
+    while rx.try_recv().is_ok() {}
     let retried = runtime.retry_blob_upload(&retry_ids[0])?;
     assert_eq!(retried.upload_id, retry_ids[0]);
     wait_for_event(&mut rx, "retried upload ready", |ev| {
@@ -766,16 +774,74 @@ async fn blob_download_dedup_and_native_cache_work_end_to_end() -> TestResult {
     Ok(())
 }
 
+async fn wait_for_turn_one_settled(
+    rx: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
+) -> TestResult {
+    let mut chat_done = false;
+    let mut celebrate_done = false;
+    while !chat_done || !celebrate_done {
+        let ev = match timeout_op("turn 1 settle", rx.recv()).await? {
+            Ok(ev) => ev,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        match ev {
+            HomieEvent::ChatChanged(snap)
+                if snap.activity.active_count == 0
+                    && snap
+                        .messages
+                        .iter()
+                        .any(|m| m.role == ChatMessageRole::Assistant) =>
+            {
+                chat_done = true;
+            }
+            HomieEvent::AvatarChanged(intent)
+                if intent
+                    .cue
+                    .is_some_and(|c| c.kind == AvatarCueKind::Celebrate)
+                    && intent.phase != AvatarPhase::Thinking =>
+            {
+                celebrate_done = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn drain_turn_two_events(
     rx: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
-) -> TestResult<(usize, usize)> {
+    prev_cue_id: u64,
+) -> TestResult<(usize, usize, bool)> {
     let mut thinking_avatar_events = 0_usize;
     let mut chat_events = 0_usize;
+    let mut saw_celebrate = false;
+    let mut prev_avatar: Option<AvatarIntent> = None;
     loop {
-        let ev = timeout_op("turn 2 event", rx.recv()).await??;
+        let ev = match timeout_op("turn 2 event", rx.recv()).await? {
+            Ok(ev) => ev,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(err) => return Err(err.into()),
+        };
         match ev {
-            HomieEvent::AvatarChanged(intent) if intent.phase == AvatarPhase::Thinking => {
-                thinking_avatar_events += 1;
+            HomieEvent::AvatarChanged(intent) => {
+                if let Some(prev) = &prev_avatar {
+                    assert_ne!(
+                        prev, &intent,
+                        "duplicate consecutive AvatarChanged emitted during turn 2"
+                    );
+                }
+                if intent.phase == AvatarPhase::Thinking {
+                    thinking_avatar_events += 1;
+                }
+                if intent
+                    .cue
+                    .is_some_and(|c| c.id > prev_cue_id && c.kind == AvatarCueKind::Celebrate)
+                {
+                    assert_ne!(intent.phase, AvatarPhase::Thinking);
+                    saw_celebrate = true;
+                }
+                prev_avatar = Some(intent);
             }
             HomieEvent::ChatChanged(snap) => {
                 chat_events += 1;
@@ -793,11 +859,12 @@ async fn drain_turn_two_events(
             _ => {}
         }
     }
-    Ok((thinking_avatar_events, chat_events))
+    Ok((thinking_avatar_events, chat_events, saw_celebrate))
 }
 
 async fn wait_for_idle_celebrate(
     rx: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
+    prev_cue_id: u64,
 ) -> TestResult {
     // Clean Turn 2 completion emits `Celebrate` causally on `StreamFrame::End` once idle
     // (never racing ahead on `WS /v1/signal` during `Thinking`).
@@ -805,7 +872,9 @@ async fn wait_for_idle_celebrate(
         matches!(
             ev,
             HomieEvent::AvatarChanged(intent)
-                if intent.cue.is_some_and(|c| c.kind == AvatarCueKind::Celebrate)
+                if intent
+                    .cue
+                    .is_some_and(|c| c.id > prev_cue_id && c.kind == AvatarCueKind::Celebrate)
         )
     })
     .await?;

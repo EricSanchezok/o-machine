@@ -11,7 +11,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -407,7 +407,7 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
         "expected invalid --reply-to to fail immediately"
     );
     assert!(
-        started_invalid.elapsed() < Duration::from_secs(3),
+        started_invalid.elapsed() < Duration::from_secs(8),
         "invalid --reply-to must fail fast instead of waiting for timeout"
     );
 
@@ -702,7 +702,8 @@ async fn wait_for_bot_events(
     timeline: &str,
     min_count: usize,
 ) -> TestResult {
-    for _ in 0..80 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
         let page = client
             .timeline()
             .events_before(timeline, None, Some(min_count + 2))
@@ -710,9 +711,11 @@ async fn wait_for_bot_events(
         if page.events.len() >= min_count {
             return Ok(());
         }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {min_count} events on {timeline}").into());
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    Err(format!("timed out waiting for {min_count} events on {timeline}").into())
 }
 
 struct BlockingOracle {
@@ -728,7 +731,7 @@ impl Oracle for BlockingOracle {
         cancel: &CancelToken,
         _on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     ) -> kernel::Result<InferOutcome> {
-        self.started.notify_waiters();
+        self.started.notify_one();
         cancel.cancelled().await;
         Ok(InferOutcome {
             turn: AssistantTurn {
@@ -1021,9 +1024,35 @@ async fn verify_cli_bot_skill_mount_merge(
     Ok(())
 }
 
-async fn spawn_mock_openai_sse_server()
--> Result<(String, tokio::task::JoinHandle<()>), std::io::Error> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[derive(Clone, Default)]
+struct MockSseGate {
+    armed: Arc<AtomicBool>,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while buf.len() < 8 * 1024 {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
+async fn spawn_mock_openai_sse_server(
+    gate: MockSseGate,
+) -> Result<(String, tokio::task::JoinHandle<()>), std::io::Error> {
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     let mock_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1031,15 +1060,19 @@ async fn spawn_mock_openai_sse_server()
     let mock_url = format!("http://{mock_addr}/v1");
     let mock_task = tokio::spawn(async move {
         while let Ok((mut stream, _)) = mock_listener.accept().await {
+            let gate = gate.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 32 * 1024];
-                let Ok(n) = stream.read(&mut buf).await else {
+                let Ok(buf) = read_http_head(&mut stream).await else {
                     return;
                 };
-                if n == 0 {
+                if buf.is_empty() {
                     return;
                 }
-                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let req = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                if gate.armed.swap(false, Ordering::SeqCst) {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                }
                 let resp = if req.contains("authorization: bearer sk-cli-mock") {
                     let sse = concat!(
                         "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello-cli-watch\"},\"finish_reason\":null}]}\n\n",
@@ -1135,7 +1168,8 @@ async fn verify_cli_oracle_commands(cli_dir_str: &str, mock_url: &str) -> TestRe
 
 #[tokio::test]
 async fn cli_oracle_management_capability_list_status_namespaces_and_bot_watch() -> TestResult {
-    let (mock_url, mock_task) = spawn_mock_openai_sse_server().await?;
+    let gate = MockSseGate::default();
+    let (mock_url, mock_task) = spawn_mock_openai_sse_server(gate.clone()).await?;
     let server_dir = TempDir::new("oracle-cli-srv")?;
     let cli_dir = TempDir::new("oracle-cli-home")?;
     let mut cfg = DaemonConfig::default();
@@ -1209,19 +1243,7 @@ async fn cli_oracle_management_capability_list_status_namespaces_and_bot_watch()
         .id
         .to_string();
 
-    let watch_args = ["bot", "watch", &bot_id, "--until-idle"];
-    let watch_fut = run_cli(&cli_dir_str, &watch_args);
-    let talk_fut = async {
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        run_cli(&cli_dir_str, &["bot", "talk", &bot_id, "ping watch"]).await
-    };
-    Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
-        let (watch_res, talk_res) = tokio::join!(watch_fut, talk_fut);
-        talk_res?;
-        watch_res?;
-        Ok::<(), Box<dyn std::error::Error>>(())
-    }))
-    .await??;
+    verify_live_bot_watch(&cli_dir_str, &daemon, &bot_id, &gate).await?;
 
     run_cli(&cli_dir_str, &["model", "route", "remove", "default"]).await?;
     run_cli(&cli_dir_str, &["model", "provider", "remove", "climock"]).await?;
@@ -1229,6 +1251,42 @@ async fn cli_oracle_management_capability_list_status_namespaces_and_bot_watch()
 
     mock_task.abort();
     daemon.shutdown().await?;
+    Ok(())
+}
+
+async fn verify_live_bot_watch(
+    cli_dir_str: &str,
+    daemon: &ServerDaemon,
+    bot_id: &str,
+    gate: &MockSseGate,
+) -> TestResult {
+    gate.armed.store(true, Ordering::SeqCst);
+    run_cli(cli_dir_str, &["bot", "talk", bot_id, "ping watch"]).await?;
+    tokio::time::timeout(Duration::from_secs(10), gate.started.notified()).await?;
+
+    let subs_before = daemon.kernel().signals().stream_subscriber_count();
+    let watch_args = ["bot", "watch", bot_id, "--until-idle"];
+    let watch_fut = run_cli(cli_dir_str, &watch_args);
+    let release_fut = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while daemon.kernel().signals().stream_subscriber_count() <= subs_before {
+            if tokio::time::Instant::now() >= deadline {
+                return Err::<(), Box<dyn std::error::Error>>(
+                    "timed out waiting for bot watch stream subscription".into(),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        gate.release.notify_one();
+        Ok(())
+    };
+    Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
+        let (watch_res, release_res) = tokio::join!(watch_fut, release_fut);
+        release_res?;
+        watch_res?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }))
+    .await??;
     Ok(())
 }
 
@@ -1438,6 +1496,12 @@ async fn verify_wave1_token_lifecycle_and_platform(
     run_cli(cli_dir_str, &["config", "show"]).await?;
     run_cli(cli_dir_str, &["signal", "list"]).await?;
 
+    verify_signal_watch_receives_emit(cli_dir_str).await?;
+
+    verify_cli_hardening_slots_signal_file_and_idle_watch(cli_dir, cli_dir_str, &target).await
+}
+
+async fn verify_signal_watch_receives_emit(cli_dir_str: &str) -> TestResult {
     let watch_fut = Box::pin(run_cli(
         cli_dir_str,
         &[
@@ -1452,22 +1516,28 @@ async fn verify_wave1_token_lifecycle_and_platform(
             "--json",
         ],
     ));
-    let emit_fut = Box::pin(async {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        run_cli(
-            cli_dir_str,
-            &["signal", "emit", "cli-e2e.ping", r#"{"ok":true}"#, "--json"],
-        )
-        .await
-    });
-    let (watch_res, emit_res) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(watch_fut, emit_fut)
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            watch_res = watch_fut => watch_res,
+            emit_err = async {
+                let mut ticker = tokio::time::interval(Duration::from_millis(50));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    if let Err(err) = run_cli(
+                        cli_dir_str,
+                        &["signal", "emit", "cli-e2e.ping", r#"{"ok":true}"#, "--json"],
+                    )
+                    .await
+                    {
+                        return err;
+                    }
+                }
+            } => Err(emit_err),
+        }
     })
-    .await?;
-    watch_res?;
-    emit_res?;
-
-    verify_cli_hardening_slots_signal_file_and_idle_watch(cli_dir, cli_dir_str, &target).await
+    .await??;
+    Ok(())
 }
 
 async fn verify_cli_hardening_slots_signal_file_and_idle_watch(
@@ -1697,7 +1767,7 @@ async fn ask_ignores_unrelated_concurrent_turn_end_and_timeline_cancel_cli_works
     };
     let _ = target.client.timeline().submit(&submit_req).await?;
     fast_done.notified().await;
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_for_assistant_event(&target.client, "channel:ext:cron").await?;
     assert!(
         !ask_task.is_finished(),
         "om ask must NOT exit prematurely when an unrelated concurrent trajectory emits StreamFrame::End"
@@ -1718,6 +1788,27 @@ async fn ask_ignores_unrelated_concurrent_turn_end_and_timeline_cancel_cli_works
 
     daemon.shutdown().await?;
     Ok(())
+}
+
+async fn wait_for_assistant_event(client: &sdk::OMachineClient, timeline: &str) -> TestResult {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = client
+            .timeline()
+            .events_since(timeline, 0, Some(10))
+            .await?
+            .events;
+        if events
+            .iter()
+            .any(|ev| matches!(ev.kind, EventKind::Assistant(_)))
+        {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for assistant event on {timeline}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

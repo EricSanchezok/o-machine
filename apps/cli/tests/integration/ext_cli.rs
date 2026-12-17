@@ -195,8 +195,8 @@ impl AutoDemoConnector {
             let endpoint_path = ext_data_dir.join("endpoint.txt");
             loop {
                 if let (Ok(token), Ok(endpoint)) = (
-                    fs::read_to_string(&token_path),
-                    fs::read_to_string(&endpoint_path),
+                    tokio::fs::read_to_string(&token_path).await,
+                    tokio::fs::read_to_string(&endpoint_path).await,
                 ) && !token.is_empty()
                     && !endpoint.is_empty()
                     && token != last_token
@@ -819,6 +819,25 @@ fn build_signed_mock_registry_json(
 }
 
 #[cfg(unix)]
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    while buf.len() < 8 * 1024 {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn spawn_mock_registry_server(
     platform: String,
@@ -829,7 +848,7 @@ async fn spawn_mock_registry_server(
     cli_sha: String,
     secret_seed: [u8; 32],
 ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), std::io::Error> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -848,9 +867,8 @@ async fn spawn_mock_registry_server(
             let arc = archive_bytes.clone();
             let cli = cli_bytes.clone();
             tokio::spawn(async move {
-                let mut buf = [0_u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let line = std::str::from_utf8(&buf[..n])
+                let buf = read_http_head(&mut sock).await.unwrap_or_default();
+                let line = std::str::from_utf8(&buf)
                     .unwrap_or("")
                     .lines()
                     .next()
@@ -962,6 +980,7 @@ suggestion_source = "oracle_models"
 #[cfg(unix)]
 struct ConfigDemoConnector {
     task: tokio::task::JoinHandle<()>,
+    active_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 #[cfg(unix)]
@@ -970,27 +989,31 @@ impl ConfigDemoConnector {
         let reg =
             ExtensionRegistration::new(Source::new(SourceId::new("ext:cfgdemo")?, "extension"))
                 .with_control_services(["cfgdemo"]);
+        let active_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let active_bg = Arc::clone(&active_task);
         let task = tokio::spawn(async move {
             let mut last_token = String::new();
-            let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
             let token_path = ext_data_dir.join("token.txt");
             let endpoint_path = ext_data_dir.join("endpoint.txt");
             loop {
                 if let (Ok(token), Ok(endpoint)) = (
-                    fs::read_to_string(&token_path),
-                    fs::read_to_string(&endpoint_path),
+                    tokio::fs::read_to_string(&token_path).await,
+                    tokio::fs::read_to_string(&endpoint_path).await,
                 ) && !token.is_empty()
                     && !endpoint.is_empty()
                     && token != last_token
                 {
-                    if let Some(prev) = active_task.take() {
+                    if let Ok(mut guard) = active_bg.lock()
+                        && let Some(prev) = guard.take()
+                    {
                         prev.abort();
                     }
                     if let Ok(client) = OMachineClient::new(ClientConfig::new(&endpoint, &token))
                         && let Ok(mut conn) = client.connect_extension(reg.clone()).await
                     {
                         last_token = token;
-                        active_task = Some(tokio::spawn(async move {
+                        let inner = tokio::spawn(async move {
                             while let Some(Ok(frame)) = conn.recv().await {
                                 if let proto::wire::ExtensionServerFrame::ControlInvoke {
                                     call_id,
@@ -1011,13 +1034,20 @@ impl ConfigDemoConnector {
                                         .await;
                                 }
                             }
-                        }));
+                        });
+                        if let Ok(mut guard) = active_bg.lock() {
+                            if let Some(prev) = guard.replace(inner) {
+                                prev.abort();
+                            }
+                        } else {
+                            inner.abort();
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         });
-        Ok(Self { task })
+        Ok(Self { task, active_task })
     }
 }
 
@@ -1025,6 +1055,11 @@ impl ConfigDemoConnector {
 impl Drop for ConfigDemoConnector {
     fn drop(&mut self) {
         self.task.abort();
+        if let Ok(mut guard) = self.active_task.lock()
+            && let Some(inner) = guard.take()
+        {
+            inner.abort();
+        }
     }
 }
 
