@@ -29,7 +29,9 @@ Homie follows a **Pet-First (95% Pet / 5% Panel)** interaction model: everyday q
 
 ## Download & Install (End Users)
 
-Prebuilt Homie installers are published automatically alongside every O-Machine release on [GitHub Releases](https://github.com/EricSanchezok/o-machine/releases), covered by `SHA256SUMS` and SLSA Build Provenance attestations, with the platform-native `oms-ext-workspace` sidecar already bundled inside the app for one-click opt-in local workspace execution:
+Look for `o-machine-homie-` installers in the assets for your version on [GitHub Releases](https://github.com/EricSanchezok/o-machine/releases). If your platform has no installer, [run Homie from source](#commands).
+
+The installers include the optional `oms-ext-workspace` sidecar for local execution. Each installer is covered by `SHA256SUMS` and a SLSA build provenance attestation.
 
 - **macOS (Apple Silicon)**: `o-machine-homie-<tag>-macos-aarch64.dmg` (drag **Homie** to Applications) or `o-machine-homie-<tag>-macos-aarch64.app.tar.gz`.
   - *First launch (ad-hoc signed builds)*: until Apple Developer ID notarization is enabled, macOS Gatekeeper may flag the downloaded app — either right-click **Homie.app → Open**, or run `xattr -cr /Applications/Homie.app` once before launching.

@@ -1,0 +1,183 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 248" fill="none" role="img" aria-labelledby="title">
+  <title id="title">O-Machine — Your personal AI agent, yours to shape.</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      [stop-color="#fff7e2"] { stop-color: #11253c; }
+      [stop-color="#ffe8c7"] { stop-color: #35646c; }
+      [stop-color="#ffca62"] { stop-color: #fbe6b1; }
+      [stop-color="#fa945e"] { stop-color: #e5b764; }
+      [fill="#142d27"] { fill: #10292e; }
+      [fill="#ffe8c7"] { fill: #35646c; }
+      [stroke="#72a768"] { stroke: #538766; }
+      [fill="#ffca62"] { fill: #fbe6b1; }
+      [fill="#fffdf4"] { fill: #466f7b; }
+      [stroke="#fffdf4"] { stroke: #466f7b; }
+      [color="#ffca62"] { color: #fbe6b1; }
+      [stroke="#1d423a"] { stroke: #fff2d6; }
+      [fill="#fffbef"] { fill: #407c76; }
+      [fill="#c3dacf"] { fill: #49787b; }
+      [fill="#95c1b3"] { fill: #306362; }
+      [fill="#bbdfd7"] { fill: #487881; }
+      [color="#48887b"] { color: #204a4b; }
+      [fill="#48887b"] { fill: #204a4b; }
+      [fill="#20594e"] { fill: #102f33; }
+      [fill="#a3bb75"] { fill: #577c62; }
+      [color="#72a768"] { color: #538766; }
+      [fill="#1d423a"] { fill: #fff2d6; }
+    }
+    .compact { display: none; }
+    @media (max-width: 530px) {
+      .tagline, .trail, .wisp { display: none; }
+      .compact { display: inline; }
+      text:first-child { transform: translateY(-33px); }
+    }
+  </style>
+  <defs>
+    <linearGradient id="sky" x1="0" x2="0" y1="0" y2="1">
+      <stop stop-color="#fff7e2"/>
+      <stop offset="1" stop-color="#ffe8c7"/>
+    </linearGradient>
+    <linearGradient id="sun" x1="0" x2="0" y1="0" y2="1">
+      <stop stop-color="#ffca62"/>
+      <stop offset="1" stop-color="#fa945e"/>
+    </linearGradient>
+    <linearGradient id="fur" x1="0.2" x2="0.6" y1="0" y2="1">
+      <stop stop-color="#E8B173"/><stop offset="1" stop-color="#CC8445"/>
+    </linearGradient>
+    <pattern id="stipple" width="7" height="7" patternUnits="userSpaceOnUse">
+      <circle cx="1.8" cy="1.8" r=".68" fill="#142d27" opacity=".14"/>
+      <circle cx="5.5" cy="5.4" r=".6" fill="#ffe8c7" opacity=".75"/>
+    </pattern>
+    <g id="pine" fill="currentColor">
+      <path d="M0 0 8-18 4-17 11-32 8-31 15-50 22-31 19-32 26-17 22-18 30 0Z"/>
+      <rect x="13" y="-4" width="4" height="9" rx="1"/>
+    </g>
+    <g id="daisy">
+      <path d="M-1 1q5 9 1 18M1 11Q12 4 10 7T1 15" stroke="#72a768" stroke-width="2" stroke-linecap="round"/>
+      <path d="M-2-2C-9-8-1-11 0-4 2-12 9-6 4-2 12-4 10 5 4 2 9 10 0 10 0 4-4 11-10 5-4 2-12 3-10-5-2-2Z" fill="#FFF6D8"/><circle r="2.9" fill="#EDA139"/>
+    </g>
+    <path id="sparkle" d="M0-9C1-2 2-1 8 0 2 1 1 2 0 9-1 2-2 1-8 0-2-1-1-2 0-9" fill="currentColor"/>
+    <g id="grass" fill="currentColor">
+      <path d="M0 0Q-30-31-11-24Q-5-21-1-10Q-13-56 1-40Q7-31 5-12Q20-40 19-24Q19-14 7 0"/>
+    </g>
+    <clipPath id="frame"><rect width="900" height="248" rx="11"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path fill="url(#sky)" d="M0 0H900V248H0Z"/>
+    <circle cx="512" cy="128" r="93" fill="#ffca62" opacity=".095"/>
+    <circle cx="512" cy="128" r="70" fill="#ffca62" opacity=".12"/>
+    <circle cx="512" cy="128" r="52" fill="url(#sun)"/>
+    <g fill="#fffdf4">
+      <path class="wisp" d="M344 46Q350 37 363 37C364 22 391 16 397 34 410 27 422 33 424 40Q446 39 450 46Z"/>
+      <path d="M733 73Q743 58 757 62C760 32 802 32 808 54 818 48 835 54 837 62Q856 61 864 73Z"/>
+      <path d="M425 117Q436 103 453 107 459 96 479 105L508 110Q525 112 534 117Z"/>
+    </g>
+    <g stroke="#fffdf4" stroke-width="2.6" stroke-linecap="round">
+      <path class="wisp" d="M392 52h36m9 0h23"/>
+      <path d="M744 80h52m14 0h19M445 123h58"/>
+    </g>
+    <g class="stars" color="#ffca62">
+      <use href="#sparkle" transform="translate(47 40) scale(.64)"/>
+      <use class="wisp" href="#sparkle" transform="translate(311 31) scale(.52)"/>
+      <use href="#sparkle" transform="translate(553 31) scale(.76)"/>
+      <use href="#sparkle" transform="translate(807 18) scale(.6)"/>
+      <use href="#sparkle" transform="translate(874 90) scale(.76)"/>
+      <use href="#sparkle" transform="translate(155 174) scale(.48)"/>
+    </g>
+    <path class="trail" d="M396 99C425 94 470 75 454 66S439 103 505 50" stroke="#1d423a" opacity=".6" stroke-dasharray="4 6" stroke-width="1.7" stroke-linecap="round"/>
+    <g transform="translate(491 32) rotate(-12 22 12)" stroke="#1d423a" stroke-width="1.8" stroke-linejoin="round">
+      <path d="m0 8 49-8-18 29-11-11-7 5 1-11Z" fill="#fffbef"/>
+      <path d="m13 23 6-9L49 0 14 12Z" fill="#ffca62"/>
+      <path d="m19 14 12 15" fill="none"/>
+    </g>
+    <g fill="#c3dacf">
+      <path d="M0 147Q95 140 192 195L260 181 308 193 421 139 457 151 499 122 557 158 602 143 703 182 784 140 823 153 900 98V248H0Z"/>
+      <path d="M152 207Q218 171 312 181L350 201Z"/>
+    </g>
+    <path d="M0 154q40-9 123 34 65 25 169 9T459 159Q497 148 574 163L715 193Q818 123 900 129V248H0Z" fill="#95c1b3"/>
+    <path d="M0 199 101 203Q236 198 347 188 465 172 527 174H784V247H0Z" fill="#bbdfd7"/>
+    <path d="M329 201h90m34-14h56m-18 9h44m-166 14h63m11-6h45m-166 9h27m158-32h32" stroke="#fffdf4" stroke-width="2.6" opacity=".75" stroke-linecap="round"/>
+    <g color="#48887b">
+      <use href="#pine" transform="translate(2 185) scale(1.1 1.22)"/>
+      <use href="#pine" transform="translate(38 193) scale(.68 .87)"/>
+      <use href="#pine" transform="translate(59 196) scale(.59 .66)"/>
+      <use href="#pine" transform="translate(80 201) scale(.81 .90)"/>
+      <use href="#pine" transform="translate(110 208) scale(.62 .92)"/>
+      <use href="#pine" transform="translate(133 208) scale(.67 .72)"/>
+      <use href="#pine" transform="translate(151 214) scale(.64 .86)"/>
+      <use href="#pine" transform="translate(174 212) scale(.5 .67)"/>
+      <use href="#pine" transform="translate(192 215) scale(.55 .47)"/>
+      <use href="#pine" transform="translate(499 182) scale(.63 .68)"/>
+      <use href="#pine" transform="translate(521 184) scale(.77 .92)"/>
+      <use href="#pine" transform="translate(786 177) scale(.84 1.23)"/>
+      <use href="#pine" transform="translate(817 177) scale(.78 .9)"/>
+      <use href="#pine" transform="translate(843 167) scale(1.17 1.53)"/>
+      <use href="#pine" transform="translate(869 174) scale(1.23 1.92)"/>
+    </g>
+    <path d="M0 176Q95 186 174 203T311 222Q431 226 514 176L614 174 798 177Q848 146 900 148V248H0Z" fill="#48887b"/>
+    <path d="M0 203Q74 183 157 218T355 234Q482 198 541 200L827 207 900 172V248H0Z" fill="#20594e"/>
+    <path d="M0 0H900V248H0Z" fill="url(#stipple)" opacity=".32"/>
+    <path d="M472 230Q589 201 799 209L885 246H453Z" fill="#a3bb75"/>
+    <ellipse cx="670" cy="227" rx="196" ry="13" fill="#142d27" opacity=".19"/>
+    <g stroke="#603A28" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M534 223C517 223 503 208 505 184 507 157 524 139 548 125 567 114 570 92 583 79 574 50 600 48 609 65 631 55 673 57 712 72 739 82 741 110 735 133 731 151 716 157 687 158 664 158 668 188 659 205 648 229 631 226 617 223 597 228 563 225 534 223Z" stroke-width="3" fill="url(#fur)"/>
+      <path d="M513 195C528 221 552 215 565 212Q583 220 616 213C636 222 643 207 654 202Q650 224 625 223L539 221Q516 220 513 195" stroke="none" fill="#B76C39" opacity=".65"/>
+      <path d="M591 75C581 57 601 53 604 70Q606 80 591 75" stroke="none" fill="#A86237"/>
+      <path d="M703 83Q733 76 735 107L731 136C725 149 704 155 688 154 667 144 676 104 703 83" fill="#DC9557" stroke="none"/>
+      <path d="M629 94q9 10 19-1" stroke-width="4.2"/>
+      <ellipse cx="724" cy="97" rx="3.8" ry="3.1" fill="#603A28" stroke="none"/>
+      <path d="M704 134q9 8 19 4" stroke-width="3"/>
+      <ellipse cx="627" cy="116" rx="16" ry="9" fill="#E67A62" opacity=".74" stroke="none"/>
+      <path d="M617 117l3-5m4 6 3-5m4 6 3-5" stroke="#BD5840" opacity=".52" stroke-width="1.6"/>
+      <path d="M578 157c17-21 39-7 51 15l11 15-17 16-16-14" stroke-width="2.8" fill="#DE9958"/>
+      <path d="m533 166 6-4m0 8 7-6m16-21 4-3m-13 7 6-5m5 2 5-5m12-23 5-5m-42 98 7-6m1 7 6-6m-28-13 5-5" stroke="#A25A36" opacity=".46" stroke-width="2.3"/>
+    </g>
+    <g stroke-linecap="round" stroke-linejoin="round">
+      <path d="M641 22Q640 11 632 8" stroke="#734A2A" stroke-width="3.1"/>
+      <path d="M641 18Q646 1 663 6Q658 21 641 18Z" fill="#438654" stroke="#30603E" stroke-width="1.5"/>
+      <path d="M641 24C633 18 614 19 614 34S621 62 632 60Q641 58 648 61C660 63 669 46 667 33 665 21 652 18 641 24Z" fill="#E5583E" stroke="#833F26" stroke-width="2.3"/>
+      <path d="M616 36C623 59 654 57 666 35Q664 57 651 59 637 56 631 59 618 59 616 36Z" fill="#C34132"/>
+      <path d="M622 33q2-6 8-6" stroke="#FFBE81" stroke-width="3"/>
+      <path d="M632 25q7 5 16-1" stroke="#B6382B" stroke-width="2"/>
+    </g>
+    <g stroke="#263F3D" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M547 206H696L731 224H568Z" fill="#84AEA5"/>
+      <path d="M548 206H688L807 222Q807 227 798 227H582Q570 226 561 221L546 211Z" fill="#6A9994"/>
+      <path d="M689 211 708 132Q709 126 716 126H832Q839 126 837 133L815 219Q814 225 807 225H686Z" fill="#6E9D91"/>
+      <path d="M683 221 705 133Q706 128 712 128H826Q833 128 831 135L809 221Z" fill="#315D5B"/>
+      <path d="m707 139-19 77m26-82h107" stroke="#658F83" stroke-width="1.5"/>
+      <path d="M584 217h10m6 0h5" stroke-width="2"/>
+      <ellipse cx="757" cy="173" rx="12" ry="13" transform="skewX(-13) translate(40)" stroke="#FFF0CE" stroke-width="5"/>
+      <path d="M764 165Q780 157 777 147Q763 145 764 165Z" stroke="none" fill="#FFD481"/>
+    </g>
+    <path d="M573 183Q573 210 597 214H646Q659 210 653 197C649 183 631 191 616 188L600 175" fill="#DB9554" stroke="#603A28" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M642 201q4 5 1 11m-13-10q5 6 2 11" fill="none" stroke="#81482C" stroke-width="2.3" stroke-linecap="round"/>
+    <path d="M0 245Q112 205 222 236T406 222Q478 212 540 233 604 255 745 238T900 206V248H0Z" fill="#20594e"/>
+    <g color="#72a768">
+      <use href="#grass" transform="translate(8 242) scale(.84 1.15)"/>
+      <use href="#grass" transform="translate(72 246) scale(.5 .75)"/>
+      <use href="#grass" transform="translate(296 250) scale(.61 .58)"/>
+      <use href="#grass" transform="translate(423 239) scale(.8 .97)"/>
+      <use href="#grass" transform="translate(465 231) scale(.86 1.2)"/>
+      <use href="#grass" transform="translate(863 225) scale(1.36 1.24)"/>
+      <use href="#grass" transform="translate(895 217) scale(1.55 2.31)"/>
+    </g>
+    <g>
+      <use href="#daisy" transform="translate(31 214) scale(.98)"/>
+      <use href="#daisy" transform="translate(50 223) scale(.63)"/>
+      <use href="#daisy" transform="translate(98 231) scale(.85)"/>
+      <use href="#daisy" transform="translate(223 237) scale(.63)"/>
+      <use href="#daisy" transform="translate(384 224) scale(.78)"/>
+      <use href="#daisy" transform="translate(442 209) scale(.76)"/>
+      <use href="#daisy" transform="translate(483 220) scale(.83)"/>
+      <use href="#daisy" transform="translate(826 235) scale(.63)"/>
+      <use href="#daisy" transform="translate(852 204) scale(.86)"/>
+      <use href="#daisy" transform="translate(880 189) scale(1.04)"/>
+    </g>
+  </g>
+  <g fill="#1d423a" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif">
+    <text x="49" y="104" font-size="65" font-weight="750" letter-spacing="-3.2">O-Machine</text>
+    <text class="tagline" x="51" y="141" font-size="20" font-weight="500" letter-spacing="-.35">Your personal AI agent, yours to shape.</text>
+    <text class="compact" x="51" y="109" font-size="30" font-weight="500" letter-spacing="-.6">Your personal AI agent,<tspan x="51" dy="34">yours to shape.</tspan></text>
+  </g>
+</svg>
