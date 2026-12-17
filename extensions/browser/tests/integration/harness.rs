@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -37,6 +37,7 @@ use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
 use serde_json::json;
 use storage::StorageBundle;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 pub(crate) type TestResult = std::result::Result<(), Box<dyn Error>>;
 
@@ -51,6 +52,7 @@ pub(crate) const TINY_JPEG: &[u8] = &[
 pub(crate) struct RecordingOracle {
     turns: Mutex<VecDeque<Vec<CapabilityCall>>>,
     pub(crate) contexts: Mutex<Vec<String>>,
+    pub(crate) infer_notify: Notify,
 }
 
 impl RecordingOracle {
@@ -58,6 +60,7 @@ impl RecordingOracle {
         Arc::new(Self {
             turns: Mutex::new(turns.into()),
             contexts: Mutex::new(Vec::new()),
+            infer_notify: Notify::new(),
         })
     }
 }
@@ -98,6 +101,7 @@ impl Oracle for RecordingOracle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(format!("{:?}", req.context));
+        self.infer_notify.notify_one();
         let calls = self
             .turns
             .lock()
@@ -236,7 +240,8 @@ impl LiveGateway {
         &self,
         source: &SourceId,
     ) -> std::result::Result<(), Box<dyn Error>> {
-        for _ in 0..200 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
             if self
                 .kernel
                 .gateway()
@@ -254,7 +259,8 @@ impl LiveGateway {
         &self,
         bot_id: &BotId,
     ) -> std::result::Result<Vec<Event>, Box<dyn Error>> {
-        for _ in 0..400 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             let events_now = self
                 .bundle
                 .events
@@ -325,12 +331,14 @@ pub(crate) struct E2eMockState {
 
 pub(crate) struct E2eMockBackend {
     pub(crate) state: Mutex<E2eMockState>,
+    pub(crate) tab_closed: Notify,
 }
 
 impl E2eMockBackend {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(E2eMockState::default()),
+            tab_closed: Notify::new(),
         })
     }
 
@@ -423,9 +431,12 @@ impl BrowserBackend for E2eMockBackend {
     }
 
     async fn close_tab(&self, tab_id: &str, _cancel: &CancelToken) -> Result<()> {
-        let mut st = self.lock_state();
-        st.tabs.remove(tab_id);
-        st.paused.remove(tab_id);
+        {
+            let mut st = self.lock_state();
+            st.tabs.remove(tab_id);
+            st.paused.remove(tab_id);
+        }
+        self.tab_closed.notify_one();
         Ok(())
     }
 

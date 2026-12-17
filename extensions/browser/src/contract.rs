@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use proto::Value;
 use serde::{Deserialize, Serialize};
@@ -249,6 +250,8 @@ pub struct BrowserConfig {
     pub stealth_level: StealthLevel,
     /// Pass `--no-sandbox` to Chromium inside unprivileged containers without user namespaces.
     pub chromium_no_sandbox: bool,
+    /// Optional override for supervised `PinchTab` startup health timeout (`None` uses the 15s default).
+    pub startup_timeout: Option<Duration>,
     /// Operational limits and hibernation timeouts.
     pub limits: BrowserLimits,
 }
@@ -267,6 +270,7 @@ impl fmt::Debug for BrowserConfig {
             .field("allow_screencast", &self.allow_screencast)
             .field("allow_internal_hosts", &self.allow_internal_hosts)
             .field("stealth_level", &self.stealth_level)
+            .field("startup_timeout", &self.startup_timeout)
             .field("limits", &self.limits)
             .finish_non_exhaustive()
     }
@@ -292,6 +296,7 @@ impl BrowserConfig {
             forbidden_oms_endpoints: Vec::new(),
             stealth_level: StealthLevel::Light,
             chromium_no_sandbox: false,
+            startup_timeout: None,
             limits: BrowserLimits::default(),
         }
     }

@@ -54,6 +54,9 @@ pub struct McpManagerConfig {
     pub workspace_dir: PathBuf,
     /// Sandboxed child-process environment snapshot (`safe baseline` + non-`OMACHINE_*` placeholders).
     pub env: McpEnvSnapshot,
+    /// Optional sub-second handshake/discovery timeout override (`None` uses
+    /// [`McpRuntimeConfig::handshake_timeout`]).
+    pub handshake_timeout_override: Option<Duration>,
 }
 
 /// Standalone extension runtime owning all supervised MCP server connections and implementing
@@ -66,6 +69,7 @@ pub struct McpManager {
     env: Arc<McpEnvSnapshot>,
     workspace_dir: PathBuf,
     runtime_config: Arc<RwLock<McpRuntimeConfig>>,
+    handshake_timeout_override: Option<Duration>,
     config_revision: AtomicU64,
     oauth: Arc<PendingAuthRegistry>,
     op_lock: Mutex<()>,
@@ -102,6 +106,7 @@ impl McpManager {
             env: Arc::new(config.env),
             workspace_dir: config.workspace_dir,
             runtime_config: Arc::new(RwLock::new(McpRuntimeConfig::default())),
+            handshake_timeout_override: config.handshake_timeout_override,
             config_revision: AtomicU64::new(0),
             oauth: Arc::new(PendingAuthRegistry::new()),
             op_lock: Mutex::new(()),
@@ -171,6 +176,7 @@ impl McpManager {
             env: Arc::clone(&self.env),
             workspace_dir: self.workspace_dir.clone(),
             runtime_config: Arc::clone(&self.runtime_config),
+            handshake_timeout_override: self.handshake_timeout_override,
         }
     }
 

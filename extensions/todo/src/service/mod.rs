@@ -352,15 +352,6 @@ impl TodoService {
         }
     }
 
-    /// Returns the number of per-Bot mutex entries currently retained in memory.
-    #[must_use]
-    pub fn tracked_lock_count(&self) -> usize {
-        self.bot_locks
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-    }
-
     /// Prunes archived snapshots older than the configured `archive_retention_days`.
     pub async fn prune_expired_history(&self) {
         let (cfg, _) = self.config_snapshot();

@@ -19,7 +19,7 @@ mod revocation_and_reconcile;
 mod session_and_grants;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ use om_ext_realtime::{
 use proto::Value;
 use proto::control::StateEntry;
 use sdk::CancelToken;
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 /// Controllable deterministic clock for TTL and expiry unit tests.
@@ -67,6 +68,8 @@ impl RealtimeClock for MockClock {
 #[derive(Default)]
 pub(crate) struct MockStateBackend {
     data: Mutex<BTreeMap<String, Value>>,
+    /// Fired whenever `get("session:...")` misses (indicating a concurrent `InFlight` check).
+    pub(crate) in_flight_session_miss: Notify,
 }
 
 impl MockStateBackend {
@@ -78,11 +81,16 @@ impl MockStateBackend {
 #[async_trait]
 impl RealtimeStateBackend for MockStateBackend {
     async fn get(&self, key: &str) -> Result<Option<Value>> {
-        let guard = self
+        let value = self
             .data
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard.get(key).cloned())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        if value.is_none() && key.starts_with("session:") {
+            self.in_flight_session_miss.notify_one();
+        }
+        Ok(value)
     }
 
     async fn set(&self, key: &str, value: Value) -> Result<()> {
@@ -212,7 +220,8 @@ pub(crate) struct MockRealtimeProvider {
     pub(crate) minted_specs: Mutex<Vec<MintTokenSpec>>,
     pub(crate) clock_skew_ms: RwLock<Option<i64>>,
     pub(crate) fail_remove_attempts: AtomicUsize,
-    pub(crate) create_room_delay_ms: AtomicU64,
+    pub(crate) removal_notify: Notify,
+    pub(crate) create_room_gate: RwLock<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 impl MockRealtimeProvider {
@@ -237,7 +246,8 @@ impl MockRealtimeProvider {
             minted_specs: Mutex::new(Vec::new()),
             clock_skew_ms: RwLock::new(Some(12)),
             fail_remove_attempts: AtomicUsize::new(0),
-            create_room_delay_ms: AtomicU64::new(0),
+            removal_notify: Notify::new(),
+            create_room_gate: RwLock::new(None),
         }
     }
 
@@ -323,9 +333,14 @@ impl RealtimeProvider for MockRealtimeProvider {
         _cancel: &CancelToken,
     ) -> Result<ProviderRoomInfo> {
         self.create_room_calls.fetch_add(1, Ordering::SeqCst);
-        let delay_ms = self.create_room_delay_ms.load(Ordering::Acquire);
-        if delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        let gate = self
+            .create_room_gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
         }
         let info = ProviderRoomInfo {
             sid: format!("RM_{}", spec.name),
@@ -445,6 +460,7 @@ impl RealtimeProvider for MockRealtimeProvider {
                 identity: identity.to_owned(),
                 revoke_token_ts_ms,
             });
+        self.removal_notify.notify_one();
         Ok(())
     }
 
@@ -603,11 +619,7 @@ impl UnitHarness {
             signal_sink: Arc::clone(&signals) as Arc<dyn RealtimeSignalSink>,
             fallback_config: cfg,
             revocation_retry_policy: RevocationRetryPolicy {
-                backoffs: vec![
-                    Duration::from_millis(5),
-                    Duration::from_millis(10),
-                    Duration::from_millis(20),
-                ],
+                backoffs: vec![Duration::ZERO, Duration::ZERO],
             },
         }));
 

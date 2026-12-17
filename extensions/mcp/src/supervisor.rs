@@ -453,6 +453,7 @@ pub(crate) struct SupervisorDeps {
     pub(crate) env: Arc<McpEnvSnapshot>,
     pub(crate) workspace_dir: PathBuf,
     pub(crate) runtime_config: Arc<RwLock<McpRuntimeConfig>>,
+    pub(crate) handshake_timeout_override: Option<Duration>,
 }
 
 pub(crate) fn spawn_server_supervisor(
@@ -907,7 +908,7 @@ impl ServerActor {
             })?;
 
         let runtime_cfg = self.runtime_config();
-        let handshake_timeout = runtime_cfg.handshake_timeout();
+        let handshake_timeout = self.effective_handshake_timeout();
 
         if let Some(stderr) = stderr_opt {
             if let Some(prev) = self.pending_stderr_task.take() {
@@ -945,8 +946,7 @@ impl ServerActor {
             }
             Some(Err(_)) => {
                 return Err(ConnectOutcome::Transient(format!(
-                    "MCP stdio handshake timed out after {}s",
-                    handshake_timeout.as_secs()
+                    "MCP stdio handshake timed out after {handshake_timeout:?}"
                 )));
             }
             None => {
@@ -997,15 +997,17 @@ impl ServerActor {
             build_http_headers(&self.name, headers, &secrets.secret_headers, &self.deps.env)
                 .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
 
-        let reqwest_client = reqwest::Client::builder()
+        let mut client_builder = reqwest::Client::builder()
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .tcp_nodelay(true)
-            .build()
-            .map_err(|err| {
-                ConnectOutcome::Transient(format!("failed to build HTTP client: {err}"))
-            })?;
+            .tcp_nodelay(true);
+        if is_loopback_http_url(url.as_str()) {
+            client_builder = client_builder.no_proxy();
+        }
+        let reqwest_client = client_builder.build().map_err(|err| {
+            ConnectOutcome::Transient(format!("failed to build HTTP client: {err}"))
+        })?;
 
-        let handshake_timeout = self.runtime_config().handshake_timeout();
+        let handshake_timeout = self.effective_handshake_timeout();
         let has_static_auth = custom_headers.contains_key(&http::header::AUTHORIZATION);
         let config = StreamableHttpClientTransportConfig::with_uri(url.as_str())
             .custom_headers(custom_headers)
@@ -1071,8 +1073,7 @@ impl ServerActor {
             }
             Some(Err(_)) => {
                 return Err(ConnectOutcome::Transient(format!(
-                    "MCP HTTP handshake timed out after {}s",
-                    handshake_timeout.as_secs()
+                    "MCP HTTP handshake timed out after {handshake_timeout:?}"
                 )));
             }
             None => {
@@ -1108,8 +1109,7 @@ impl ServerActor {
             Some(Ok(Ok(val))) => Ok(val),
             Some(Ok(Err(err))) => Err(McpError::Transport(format!("{op} failed: {err}"))),
             Some(Err(_)) => Err(McpError::Transport(format!(
-                "{op} timed out after {}s",
-                timeout.as_secs()
+                "{op} timed out after {timeout:?}"
             ))),
             None => Err(McpError::Transport(format!("{op} cancelled by shutdown"))),
         }
@@ -1127,7 +1127,7 @@ impl ServerActor {
             .peer_info()
             .is_none_or(|info| info.capabilities.tools.is_some() || !supports_skills);
 
-        let handshake_timeout = self.runtime_config().handshake_timeout();
+        let handshake_timeout = self.effective_handshake_timeout();
         let raw_tools = if supports_tools {
             self.await_discovery_rpc("tools/list", handshake_timeout, peer.list_all_tools())
                 .await?
@@ -1475,6 +1475,12 @@ impl ServerActor {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn effective_handshake_timeout(&self) -> Duration {
+        self.deps
+            .handshake_timeout_override
+            .unwrap_or_else(|| self.runtime_config().handshake_timeout())
     }
 
     async fn record_connect_failure(&mut self, reason: &str) -> Instant {
@@ -1945,4 +1951,19 @@ fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> 
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
     }
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }

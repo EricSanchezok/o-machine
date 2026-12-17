@@ -386,25 +386,24 @@ async fn hot_yield_gate_wakes_immediately_without_lost_wakeup_and_abandon_guard_
     // 2. Repeated concurrent enter_hot / drop / wait_for_hot_idle interleavings must never suffer a
     //    2s lost-wakeup stall on `Notify::notified()`.
     let gate = Arc::new(HotYieldGate::new());
-    let started = std::time::Instant::now();
-    for _ in 0..64 {
-        let gate_hot = Arc::clone(&gate);
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let hot_task = tokio::spawn(async move {
-            let mut guard = gate_hot.enter_hot();
-            let _ = entered_tx.send(());
-            tokio::task::yield_now().await;
-            guard.mark_completed();
-            drop(guard);
-        });
-        let _ = entered_rx.await;
-        gate.wait_for_hot_idle().await;
-        hot_task.await?;
-    }
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "wait_for_hot_idle stalled (possible lost wakeup): {:?}",
-        started.elapsed()
-    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..64 {
+            let gate_hot = Arc::clone(&gate);
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let hot_task = tokio::spawn(async move {
+                let mut guard = gate_hot.enter_hot();
+                let _ = entered_tx.send(());
+                tokio::task::yield_now().await;
+                guard.mark_completed();
+                drop(guard);
+            });
+            let _ = entered_rx.await;
+            gate.wait_for_hot_idle().await;
+            hot_task.await?;
+        }
+        Ok::<(), tokio::task::JoinError>(())
+    })
+    .await
+    .map_err(|_| "wait_for_hot_idle stalled (possible lost wakeup)")??;
     Ok(())
 }

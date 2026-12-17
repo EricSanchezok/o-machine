@@ -15,6 +15,7 @@ use om_ext_memory::{
     is_short_or_anaphoric, is_trivial_ack, pack_recalled_memory_xml, parse_temporal_cue,
 };
 use tempfile::tempdir;
+use tokio::sync::Notify;
 
 use crate::{DisabledEmbedder, DisabledReranker};
 
@@ -448,107 +449,14 @@ fn temporal_cues_coreference_helpers_and_utf8_xml_budget_behave_accurately() -> 
     Ok(())
 }
 
-struct SlowEmbedder {
-    delay: std::time::Duration,
+struct GatedCountingEmbedder {
+    park: AtomicBool,
+    gate: Notify,
+    calls: AtomicUsize,
 }
 
 #[async_trait]
-impl Embedder for SlowEmbedder {
-    fn model_id(&self) -> &'static str {
-        "slow-e5"
-    }
-
-    fn dim(&self) -> usize {
-        4
-    }
-
-    fn status(&self) -> ProviderStatus {
-        ProviderStatus::Ready
-    }
-
-    async fn embed_query(&self, _text: &str) -> MemoryResult<Option<Vec<f32>>> {
-        tokio::time::sleep(self.delay).await;
-        Ok(Some(vec![1.0, 0.0, 0.0, 0.0]))
-    }
-
-    async fn embed_passages(&self, texts: &[String]) -> MemoryResult<Vec<Option<Vec<f32>>>> {
-        Ok(vec![None; texts.len()])
-    }
-}
-
-#[tokio::test]
-async fn recall_soft_embed_timeout_degrades_to_bm25_and_graph_without_failing() -> TestResult {
-    let dir = tempdir()?;
-    let backend = Arc::new(SqliteBackend::open(dir.path().join("soft_timeout.db")).await?);
-    let now_ms = 1_796_644_800_000_i64;
-
-    backend
-        .remember(WriteMemoryInput {
-            bank: "work/o-machine".to_owned(),
-            kind: MemoryKind::World,
-            content: "Rust tokio runtime timeout fallback keeps recall hooks responsive".to_owned(),
-            tags: vec!["rust".to_owned()],
-            entities: vec!["Tokio".to_owned()],
-            origin: MemoryOrigin::Explicit,
-            source_actor: "foreground".to_owned(),
-            confidence: 1.0,
-            valid_from_ms: Some(now_ms),
-            ingested_at_ms: now_ms,
-            episode_id: None,
-            stream_key: None,
-            start_event_id: None,
-            end_event_id: None,
-            embedding: None,
-            calibration: EmbeddingCalibration::default(),
-        })
-        .await?;
-
-    let engine = RecallEngine::new(
-        backend,
-        Arc::new(SlowEmbedder {
-            delay: std::time::Duration::from_millis(400),
-        }),
-        Arc::new(DisabledReranker),
-    );
-    let started = std::time::Instant::now();
-    let resp = engine
-        .search(&RecallQuery {
-            query: "Rust tokio runtime timeout fallback".to_owned(),
-            actor_key: Some("foreground".to_owned()),
-            opts: CandidateQueryOpts {
-                allowed_bank_patterns: vec!["work/*".to_owned()],
-                requested_bank_pattern: None,
-                kind: None,
-                tags: Vec::new(),
-                since_ms: None,
-                until_ms: None,
-                include_historical: false,
-                limit: 5,
-            },
-            now_ms,
-            recency_alpha: 0.1,
-            allow_fast_skip: false,
-            use_coreference: false,
-            explain: true,
-            embed_timeout: Some(std::time::Duration::from_millis(40)),
-            limit: 5,
-        })
-        .await?;
-
-    // Soft timeout must degrade cleanly to BM25/graph well before the 400ms slow embedder finishes.
-    assert!(started.elapsed() < std::time::Duration::from_millis(250));
-    assert!(!resp.abstained);
-    assert_eq!(resp.hits.len(), 1);
-    Ok(())
-}
-
-struct CountingSlowEmbedder {
-    delay: std::time::Duration,
-    calls: std::sync::atomic::AtomicUsize,
-}
-
-#[async_trait]
-impl Embedder for CountingSlowEmbedder {
+impl Embedder for GatedCountingEmbedder {
     fn model_id(&self) -> &'static str {
         "counting-slow-e5"
     }
@@ -562,9 +470,10 @@ impl Embedder for CountingSlowEmbedder {
     }
 
     async fn embed_query(&self, _text: &str) -> MemoryResult<Option<Vec<f32>>> {
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        tokio::time::sleep(self.delay).await;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.park.load(Ordering::Acquire) {
+            self.gate.notified().await;
+        }
         Ok(Some(vec![1.0, 0.0, 0.0, 0.0]))
     }
 
@@ -574,7 +483,7 @@ impl Embedder for CountingSlowEmbedder {
 }
 
 struct CountingReranker {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
 }
 
 #[async_trait]
@@ -588,16 +497,13 @@ impl om_ext_memory::Reranker for CountingReranker {
     }
 
     async fn score_pairs(&self, _query: &str, passages: &[&str]) -> MemoryResult<Option<Vec<f32>>> {
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(Some(vec![0.9; passages.len()]))
     }
 }
 
 #[tokio::test]
 async fn recall_soft_timeout_negative_caches_sibling_hooks_and_skips_reranker() -> TestResult {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     let dir = tempdir()?;
     let backend = Arc::new(SqliteBackend::open(dir.path().join("neg_cache.db")).await?);
     let now_ms = 1_796_644_800_000_i64;
@@ -623,8 +529,9 @@ async fn recall_soft_timeout_negative_caches_sibling_hooks_and_skips_reranker() 
         })
         .await?;
 
-    let embedder = Arc::new(CountingSlowEmbedder {
-        delay: std::time::Duration::from_millis(120),
+    let embedder = Arc::new(GatedCountingEmbedder {
+        park: AtomicBool::new(true),
+        gate: Notify::new(),
         calls: AtomicUsize::new(0),
     });
     let reranker = Arc::new(CountingReranker {
@@ -658,42 +565,43 @@ async fn recall_soft_timeout_negative_caches_sibling_hooks_and_skips_reranker() 
         limit: 5,
     };
 
-    // 1. Hook #1 hits soft timeout: degrades cleanly to BM25/graph AND skips reranker.
+    // 1. Hook #1 hits soft timeout while embedder is parked: degrades to BM25/graph AND skips reranker.
     let r1 = engine
         .search(&make_query(Some(std::time::Duration::from_millis(30))))
         .await?;
     assert!(!r1.abstained && r1.hits.len() == 1);
-    assert_eq!(embedder.calls.load(Ordering::Relaxed), 1);
-    assert_eq!(reranker.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(embedder.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reranker.calls.load(Ordering::SeqCst), 0);
 
-    // 2. Sibling Hook #2 for the same turn & query hits the 2s negative cooldown in <15ms with
+    // 2. Sibling Hook #2 for the same turn & query hits the 2s negative cooldown with
     //    ZERO duplicate embedder or reranker calls.
-    let t2 = std::time::Instant::now();
     let r2 = engine
         .search(&make_query(Some(std::time::Duration::from_millis(30))))
         .await?;
-    assert!(t2.elapsed() < std::time::Duration::from_millis(25));
     assert!(!r2.abstained && r2.hits.len() == 1);
-    assert_eq!(embedder.calls.load(Ordering::Relaxed), 1);
-    assert_eq!(reranker.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(embedder.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reranker.calls.load(Ordering::SeqCst), 0);
 
-    // 3. Explicit `memory__recall` (`embed_timeout: None`) bypasses the soft-timeout cooldown and
-    //    runs both dense embedding and cross-encoder reranking.
+    // 3. Release gate: explicit `memory__recall` (`embed_timeout: None`) bypasses the soft-timeout
+    //    cooldown and runs both dense embedding and cross-encoder reranking.
+    embedder.park.store(false, Ordering::Release);
+    embedder.gate.notify_waiters();
     let r3 = engine.search(&make_query(None)).await?;
     assert!(!r3.abstained && r3.hits.len() == 1);
-    assert_eq!(embedder.calls.load(Ordering::Relaxed), 2);
-    assert_eq!(reranker.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(embedder.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(reranker.calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
-struct SlowGuardedReranker {
-    delay: std::time::Duration,
+struct GatedGuardedReranker {
+    park: AtomicBool,
+    gate: Notify,
     calls: AtomicUsize,
     abandoned_flags: Mutex<Vec<Arc<AtomicBool>>>,
 }
 
 #[async_trait]
-impl Reranker for SlowGuardedReranker {
+impl Reranker for GatedGuardedReranker {
     fn model_id(&self) -> &'static str {
         "slow-guarded-reranker"
     }
@@ -709,7 +617,9 @@ impl Reranker for SlowGuardedReranker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(guard.abandoned_flag());
-        tokio::time::sleep(self.delay).await;
+        if self.park.load(Ordering::Acquire) {
+            self.gate.notified().await;
+        }
         guard.mark_completed();
         Ok(Some(vec![0.92; passages.len()]))
     }
@@ -768,8 +678,9 @@ async fn recall_reranker_timeout_degrades_with_cooldown_and_triggers_abandon_gua
         })
         .await?;
 
-    let reranker = Arc::new(SlowGuardedReranker {
-        delay: std::time::Duration::from_millis(600),
+    let reranker = Arc::new(GatedGuardedReranker {
+        park: AtomicBool::new(true),
+        gate: Notify::new(),
         calls: AtomicUsize::new(0),
         abandoned_flags: Mutex::new(Vec::new()),
     });
@@ -779,16 +690,14 @@ async fn recall_reranker_timeout_degrades_with_cooldown_and_triggers_abandon_gua
         Arc::clone(&reranker) as Arc<dyn Reranker>,
     );
 
-    // 1. Soft budget of 320ms (>= 250ms MIN_RERANK_REMAINING) times out the 600ms reranker,
-    //    triggers its RAII AbandonOnDropGuard, and degrades cleanly to calibrated RRF hits.
-    let t1 = std::time::Instant::now();
+    // 1. Generous soft budget (500ms >= 250ms MIN_RERANK_REMAINING) ensures reranker always runs,
+    //    times out while parked, triggers its RAII AbandonOnDropGuard, and degrades cleanly.
     let r1 = engine
         .search(&make_espresso_query(
             now_ms,
-            Some(std::time::Duration::from_millis(320)),
+            Some(std::time::Duration::from_millis(500)),
         ))
         .await?;
-    assert!(t1.elapsed() < std::time::Duration::from_millis(520));
     assert!(!r1.abstained && r1.hits.len() == 1);
     assert!(
         r1.hits[0]
@@ -808,18 +717,18 @@ async fn recall_reranker_timeout_degrades_with_cooldown_and_triggers_abandon_gua
     );
 
     // 2. Sibling BeforeInfer hook immediately hits reranker timeout cooldown with 0 extra calls.
-    let t2 = std::time::Instant::now();
     let r2 = engine
         .search(&make_espresso_query(
             now_ms,
-            Some(std::time::Duration::from_millis(320)),
+            Some(std::time::Duration::from_millis(500)),
         ))
         .await?;
-    assert!(t2.elapsed() < std::time::Duration::from_millis(50));
     assert!(!r2.abstained && r2.hits.len() == 1);
     assert_eq!(reranker.calls.load(Ordering::SeqCst), 1);
 
-    // 3. Explicit recall (`embed_timeout: None`) bypasses cooldown and completes reranking cleanly.
+    // 3. Release gate: explicit recall (`embed_timeout: None`) bypasses cooldown and completes cleanly.
+    reranker.park.store(false, Ordering::Release);
+    reranker.gate.notify_waiters();
     let r3 = engine.search(&make_espresso_query(now_ms, None)).await?;
     assert!(!r3.abstained && r3.hits.len() == 1);
     assert_eq!(

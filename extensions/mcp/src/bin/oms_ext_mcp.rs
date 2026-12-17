@@ -60,6 +60,7 @@ async fn run() -> om_ext_mcp::Result<()> {
         McpManagerConfig {
             workspace_dir: env.runtime.workspace_dir,
             env: env.snapshot,
+            handshake_timeout_override: None,
         },
     ));
 

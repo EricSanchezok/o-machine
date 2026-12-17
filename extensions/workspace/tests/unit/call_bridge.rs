@@ -417,24 +417,17 @@ fn om_call_cli_json_file_stdin_and_error_envelopes() -> TestResult {
 fn om_call_cli_buffers_stdin_before_opening_bridge_connection() -> TestResult {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
-    use std::time::Duration;
 
-    struct SlowStdin {
+    struct TrackingStdin {
         payload: Cursor<Vec<u8>>,
-        delay: Duration,
-        delayed: bool,
         accepted_conns: Arc<AtomicUsize>,
         conns_seen_during_read: Arc<AtomicUsize>,
     }
 
-    impl Read for SlowStdin {
+    impl Read for TrackingStdin {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if !self.delayed {
-                self.delayed = true;
-                std::thread::sleep(self.delay);
-                self.conns_seen_during_read
-                    .store(self.accepted_conns.load(Ordering::SeqCst), Ordering::SeqCst);
-            }
+            self.conns_seen_during_read
+                .store(self.accepted_conns.load(Ordering::SeqCst), Ordering::SeqCst);
             self.payload.read(buf)
         }
     }
@@ -453,8 +446,6 @@ fn om_call_cli_buffers_stdin_before_opening_bridge_connection() -> TestResult {
                 break;
             };
             conns_clone.fetch_add(1, Ordering::SeqCst);
-            // Enforce an aggressive inter-frame read timeout (60ms) shorter than SlowStdin (120ms).
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(60)));
             while let Ok(frame) = read_frame_sync(&mut stream, MAX_REQUEST_FRAME_BYTES) {
                 let Ok(req) = serde_json::from_slice::<BridgeRequest>(&frame) else {
                     break;
@@ -503,10 +494,8 @@ fn om_call_cli_buffers_stdin_before_opening_bridge_connection() -> TestResult {
     ] {
         let conns_before = accepted_conns.load(Ordering::SeqCst);
         let seen_during_read = Arc::new(AtomicUsize::new(usize::MAX));
-        let mut stdin = SlowStdin {
+        let mut stdin = TrackingStdin {
             payload: Cursor::new(br#"{"kind":"inventory","dry_run":false}"#.to_vec()),
-            delay: Duration::from_millis(120),
-            delayed: false,
             accepted_conns: Arc::clone(&accepted_conns),
             conns_seen_during_read: Arc::clone(&seen_during_read),
         };

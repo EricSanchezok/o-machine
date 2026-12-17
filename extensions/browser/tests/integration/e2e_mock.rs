@@ -5,7 +5,7 @@
 //! Full Extension Plane E2E integration tests using loopback `GatewayServer` + real `/v1/blobs`
 //! + real `BeforeInfer` hook + real `Signal::BotStatusChanged` reaping + `BrowserControlClient`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use kernel::bot::BotSender;
@@ -283,20 +283,28 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
 
     // 7. Closing the Bot emits Signal::BotStatusChanged { status: Closed } -> automatic tab reap!
     gw.kernel.bots().close(&bot.id).await?;
-    let mut reaped = false;
-    for _ in 0..100 {
-        let rem = browser
-            .tab_list(&BrowserTabListRequest::default())
-            .await?
-            .tabs;
-        if rem.is_empty() {
-            reaped = true;
-            break;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if backend
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tabs
+                .is_empty()
+            {
+                break;
+            }
+            backend.tab_closed.notified().await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await
+    .map_err(|_| "BotStatus::Closed did not reap owned tab within 5s")?;
+    let rem = browser
+        .tab_list(&BrowserTabListRequest::default())
+        .await?
+        .tabs;
     assert!(
-        reaped,
+        rem.is_empty(),
         "BotStatus::Closed must reap all tabs owned by the closed Bot"
     );
 
@@ -445,23 +453,23 @@ async fn verify_multi_browser_control_and_before_infer(gw: &LiveGateway) -> Test
             None,
         )
         .await?;
-    let mut turn2_ctx = None;
-    for _ in 0..200 {
-        let maybe_ctx = {
-            let ctxs = gw
+    let turn2 = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let maybe_ctx = gw
                 .oracle
                 .contexts
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ctxs.get(2).cloned()
-        };
-        if maybe_ctx.is_some() {
-            turn2_ctx = maybe_ctx;
-            break;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(2)
+                .cloned();
+            if let Some(ctx) = maybe_ctx {
+                return ctx;
+            }
+            gw.oracle.infer_notify.notified().await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let turn2 = turn2_ctx.ok_or("expected Turn 2 InferRequest context")?;
+    })
+    .await
+    .map_err(|_| "expected Turn 2 InferRequest context within 5s")?;
     assert!(
         turn2.contains(r#"<browser_tabs open=\"1\">"#)
             && turn2.contains("https://cloud.example.com")
@@ -602,56 +610,47 @@ async fn pinchtab_trusted_cidrs_parse_host_port_rules_and_startup_timeout_kills_
         "host:port internal rules must be parsed via InternalHostRule into PinchTab trustedResolveCIDRs"
     );
 
-    // 2. Verify a wedged PinchTab child that never becomes healthy is killed & cleared on STARTUP_TIMEOUT.
+    // 2. Verify a wedged PinchTab child that never becomes healthy is killed & cleared on startup timeout.
     let tmp_hang = tempdir()?;
     let pid_file = tmp_hang.path().join("wedged.pid");
     let hang_bin = tmp_hang.path().join("fake-pinchtab-hang");
     std::fs::write(
         &hang_bin,
         format!(
-            "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
-            pid_file.display()
+            "#!/bin/sh\necho $$ > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\nexec sleep 60\n",
+            pid = pid_file.display()
         ),
     )?;
     std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755))?;
 
     let mut hang_cfg = BrowserConfig::new(tmp_hang.path().join("data"));
     hang_cfg.pinchtab_bin = hang_bin;
-    let start_task = tokio::spawn(async move { BrowserManager::start(hang_cfg, None).await });
+    hang_cfg.startup_timeout = Some(Duration::from_millis(1_500));
 
-    // Wait under real wall clock until the spawned child records its PID.
-    let mut wedged_pid = String::new();
-    for _ in 0..100 {
-        if let Ok(content) = std::fs::read_to_string(&pid_file) {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                wedged_pid = trimmed.to_owned();
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    let start_task = tokio::spawn(BrowserManager::start(hang_cfg, None));
+    let pid_deadline = Instant::now() + Duration::from_secs(5);
+    while !pid_file.is_file() && Instant::now() < pid_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let wedged_pid = std::fs::read_to_string(&pid_file)?.trim().to_owned();
     assert!(
         !wedged_pid.is_empty(),
         "fake wedged pinchtab did not start and write PID"
     );
 
-    // Pause Tokio clock so `STARTUP_TIMEOUT` (15s) elapses rapidly via auto-advance.
-    tokio::time::pause();
     let timeout_res = start_task.await?;
-    tokio::time::resume();
-
     let Err(err) = timeout_res else {
         return Err("expected wedged pinchtab startup to fail with timeout".into());
     };
     assert!(
         err.to_string().contains("did not become healthy"),
-        "expected STARTUP_TIMEOUT error, got: {err}"
+        "expected startup timeout error, got: {err}"
     );
 
     // Confirm the wedged OS process was actually killed and reaped.
+    let reap_deadline = Instant::now() + Duration::from_secs(5);
     let mut still_alive = true;
-    for _ in 0..40 {
+    while Instant::now() < reap_deadline {
         let status = std::process::Command::new("kill")
             .args(["-0", &wedged_pid])
             .status()?;
@@ -663,7 +662,7 @@ async fn pinchtab_trusted_cidrs_parse_host_port_rules_and_startup_timeout_kills_
     }
     assert!(
         !still_alive,
-        "wedged pinchtab child PID {wedged_pid} must be killed on STARTUP_TIMEOUT"
+        "wedged pinchtab child PID {wedged_pid} must be killed on startup timeout"
     );
     Ok(())
 }

@@ -311,7 +311,10 @@ impl TodoHarness {
         });
 
         wait_until(Duration::from_secs(5), || async {
-            manager.registered_epoch() > 0
+            kernel
+                .gateway()
+                .extension_session_epoch(&ext_source)
+                .is_some()
         })
         .await?;
 

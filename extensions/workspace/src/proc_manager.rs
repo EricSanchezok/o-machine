@@ -365,7 +365,17 @@ impl ProcessManager {
     /// directories and dead owned `/tmp/omc-*` fallback socket directories left by prior runs.
     #[must_use]
     pub fn new(config: ProcessManagerConfig) -> Self {
-        sweep_stale_runtime_dirs(&config.spool_dir);
+        Self::new_with_stale_socket_root(config, Path::new("/tmp"))
+    }
+
+    /// Creates a node-wide [`ProcessManager`] using `stale_socket_root` instead of `/tmp` when
+    /// sweeping dead `omc-*` fallback socket directories.
+    #[must_use]
+    pub fn new_with_stale_socket_root(
+        config: ProcessManagerConfig,
+        stale_socket_root: &Path,
+    ) -> Self {
+        sweep_stale_runtime_dirs(&config.spool_dir, stale_socket_root);
         let mut nonce_bytes = [0_u8; 8];
         rand::rng().fill_bytes(&mut nonce_bytes);
         Self {
@@ -532,12 +542,6 @@ impl ProcessManager {
             .cloned()
             .collect();
         sort_summaries_newest_first(entries)
-    }
-
-    /// Lists active and retained exited processes across this node, optionally filtered by `bot_id`.
-    #[must_use]
-    pub fn list_procs(&self, bot_filter: Option<&BotId>) -> Vec<ProcessSummary> {
-        self.list_procs_filtered(None, bot_filter, None)
     }
 
     /// Returns full non-destructive inspection details and an optional trailing output preview
@@ -1787,7 +1791,7 @@ fn bounded_deadline(dur: Duration) -> tokio::time::Instant {
     })
 }
 
-fn sweep_stale_runtime_dirs(spool_dir: &Path) {
+fn sweep_stale_runtime_dirs(spool_dir: &Path, stale_socket_root: &Path) {
     if let Ok(entries) = std::fs::read_dir(spool_dir) {
         for entry in entries.flatten() {
             let ws_dir = entry.path();
@@ -1818,8 +1822,10 @@ fn sweep_stale_runtime_dirs(spool_dir: &Path) {
 
     #[cfg(unix)]
     if let Some(uid) = current_process_uid(spool_dir) {
-        sweep_stale_omc_dirs_in(Path::new("/tmp"), uid);
+        sweep_stale_omc_dirs_in(stale_socket_root, uid);
     }
+    #[cfg(not(unix))]
+    let _ = stale_socket_root;
 }
 
 #[cfg(unix)]
@@ -1852,7 +1858,11 @@ fn sweep_stale_omc_dirs_in(base_dir: &Path, expected_uid: u32) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let Some(hex) = name_str.strip_prefix("omc-") else {
+        let (is_staging, hex) = if let Some(hex) = name_str.strip_prefix("omc-") {
+            (false, hex)
+        } else if let Some(hex) = name_str.strip_prefix(".omc-init-") {
+            (true, hex)
+        } else {
             continue;
         };
         if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1865,15 +1875,28 @@ fn sweep_stale_omc_dirs_in(base_dir: &Path, expected_uid: u32) {
         if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != expected_uid {
             continue;
         }
+        let is_old_orphan = || {
+            meta.modified()
+                .ok()
+                .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                .is_some_and(|age| age >= Duration::from_secs(60))
+        };
+        if is_staging {
+            if is_old_orphan() {
+                let _ = std::fs::remove_dir_all(&dir_path);
+            }
+            continue;
+        }
         let sock_path = dir_path.join("s");
-        if std::fs::symlink_metadata(&sock_path).is_ok() {
-            match UnixStream::connect(&sock_path) {
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                    ) => {}
+        match std::fs::symlink_metadata(&sock_path) {
+            Ok(_) => match UnixStream::connect(&sock_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
                 Ok(_) | Err(_) => continue,
+            },
+            Err(_) => {
+                if !is_old_orphan() {
+                    continue;
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&dir_path);

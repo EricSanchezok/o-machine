@@ -8,7 +8,9 @@
 //! and `dispatch.*`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use livekit_api::access_token::TokenVerifier;
 use om_ext_realtime::provider::{MintTokenSpec, default_provider_factory};
@@ -30,23 +32,31 @@ use om_ext_realtime::{
 use proto::{Actor, ExtensionId, SourceId};
 use sdk::CancelToken;
 use serde_json::json;
+use tokio::sync::Notify;
 
 use crate::{TestResult, UnitHarness, configured_runtime_config};
 
 #[tokio::test]
 async fn concurrent_resource_key_open_creates_exactly_one_sfu_room() -> TestResult {
     let h = UnitHarness::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *h.provider
+        .create_room_gate
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((Arc::clone(&entered), Arc::clone(&release)));
+
     let actor = Actor::Extension {
         id: ExtensionId::new("browser")?,
     };
     let cancel = CancelToken::new();
 
-    let mut handles = Vec::with_capacity(20);
-    for _ in 0..20 {
-        let mgr = std::sync::Arc::clone(&h.manager);
+    let spawn_open = || {
+        let mgr = Arc::clone(&h.manager);
         let act = actor.clone();
         let tok = cancel.clone();
-        handles.push(tokio::spawn(async move {
+        tokio::spawn(async move {
             let req = RealtimeSessionOpenRequest {
                 kind: RealtimeSessionKind::Browser,
                 title: Some("Checkout Tab".to_owned()),
@@ -62,8 +72,33 @@ async fn concurrent_resource_key_open_creates_exactly_one_sfu_room() -> TestResu
             Ok::<RealtimeSessionOpenResponse, Box<dyn std::error::Error + Send + Sync>>(
                 serde_json::from_value(raw)?,
             )
-        }));
+        })
+    };
+
+    // Start caller #1 and park it inside `create_room` before `session:<id>` is persisted.
+    let mut handles = Vec::with_capacity(20);
+    handles.push(spawn_open());
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .map_err(|_| "caller #1 did not enter create_room within 5s")?;
+
+    // Launch 19 concurrent peers and wait until at least one observes `ResourceClaim::InFlight`.
+    for _ in 1..20 {
+        handles.push(spawn_open());
     }
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.state.in_flight_session_miss.notified(),
+    )
+    .await
+    .map_err(|_| "concurrent caller did not observe ResourceClaim::InFlight within 5s")?;
+
+    // Release caller #1 so it persists `session:<id>` and all 19 peers reuse it.
+    *h.provider
+        .create_room_gate
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    release.notify_one();
 
     let mut responses = Vec::with_capacity(20);
     for handle in handles {
@@ -550,44 +585,6 @@ async fn send_data_caps_track_mute_session_update_and_dispatches() -> TestResult
             &cancel,
         )
         .await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn concurrent_resource_key_open_under_network_latency_creates_single_sfu_room() -> TestResult
-{
-    let h = UnitHarness::new();
-    // Simulate real SFU network latency during `CreateRoom` so the second concurrent caller hits
-    // `ResourceClaim::InFlight` before `session:<id>` is persisted.
-    h.provider.create_room_delay_ms.store(60, Ordering::Release);
-
-    let owner = Actor::Extension {
-        id: ExtensionId::new("browser")?,
-    };
-    let cancel = CancelToken::new();
-    let req = RealtimeSessionOpenRequest {
-        kind: RealtimeSessionKind::Browser,
-        title: Some("Delayed Tab 99".to_owned()),
-        resource_key: Some("tab:99".to_owned()),
-        if_exists: RealtimeIfExistsPolicy::Reuse,
-        ..Default::default()
-    };
-
-    let mgr_a = std::sync::Arc::clone(&h.manager);
-    let mgr_b = std::sync::Arc::clone(&h.manager);
-    let p1 = serde_json::to_value(&req)?;
-    let p2 = serde_json::to_value(&req)?;
-
-    let (r1, r2) = tokio::join!(
-        mgr_a.handle_control(CONTROL_SESSION_OPEN, p1, &owner, &cancel),
-        mgr_b.handle_control(CONTROL_SESSION_OPEN, p2, &owner, &cancel),
-    );
-    let resp1: RealtimeSessionOpenResponse = serde_json::from_value(r1?)?;
-    let resp2: RealtimeSessionOpenResponse = serde_json::from_value(r2?)?;
-
-    assert_eq!(resp1.session.session_id, resp2.session.session_id);
-    assert_ne!(resp1.reused, resp2.reused);
-    assert_eq!(h.provider.create_room_calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

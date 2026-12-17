@@ -664,13 +664,6 @@ impl CallSessionLease {
             );
         }
     }
-
-    /// Returns the Unix Domain Socket path bound for this session (`#[cfg(unix)]`).
-    #[cfg(unix)]
-    #[must_use]
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
 }
 
 impl Drop for CallSessionLease {
@@ -818,30 +811,28 @@ impl CallBridge {
             use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
             use tokio::net::UnixListener;
 
-            let (socket_path, fallback_dir) = choose_unix_socket_path(temp_dir)?;
-            if let Some(parent) = socket_path.parent() {
+            let target = choose_unix_socket_path(temp_dir)?;
+            let bind_path = target.bind_path();
+            if let Some(parent) = bind_path.parent() {
                 ensure_private_dir(parent)?;
             }
-            let _ = std::fs::remove_file(&socket_path);
-            let listener = UnixListener::bind(&socket_path).map_err(|err| {
-                if let Some(ref dir) = fallback_dir {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
+            let _ = std::fs::remove_file(&bind_path);
+            let listener = UnixListener::bind(&bind_path).map_err(|err| {
+                target.cleanup_staging();
                 WorkspaceError::Process(format!(
                     "failed to bind per-process om-call socket '{}': {err}",
-                    socket_path.display()
+                    bind_path.display()
                 ))
             })?;
             if let Err(err) =
-                std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+                std::fs::set_permissions(&bind_path, std::fs::Permissions::from_mode(0o600))
             {
-                let _ = std::fs::remove_file(&socket_path);
-                if let Some(ref dir) = fallback_dir {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
+                let _ = std::fs::remove_file(&bind_path);
+                target.cleanup_staging();
                 return Err(err.into());
             }
-            let expected_uid = std::fs::metadata(&socket_path)?.uid();
+            let expected_uid = std::fs::metadata(&bind_path)?.uid();
+            let (socket_path, fallback_dir) = target.publish()?;
             tokio::spawn(run_unix_session_loop(
                 listener,
                 self.client.clone(),
@@ -883,14 +874,65 @@ impl Drop for CallBridge {
 }
 
 #[cfg(unix)]
-fn choose_unix_socket_path(temp_dir: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+enum UnixSocketTarget {
+    Direct(PathBuf),
+    StagedFallback {
+        staging_dir: PathBuf,
+        final_dir: PathBuf,
+    },
+}
+
+#[cfg(unix)]
+impl UnixSocketTarget {
+    fn bind_path(&self) -> PathBuf {
+        match self {
+            Self::Direct(path) => path.clone(),
+            Self::StagedFallback { staging_dir, .. } => staging_dir.join("s"),
+        }
+    }
+
+    fn cleanup_staging(&self) {
+        if let Self::StagedFallback { staging_dir, .. } = self {
+            let _ = std::fs::remove_dir_all(staging_dir);
+        }
+    }
+
+    /// Atomically publishes a bound, listening, `0600` fallback socket under `/tmp/omc-<hex>/s`
+    /// so concurrent stale-socket sweeps can never observe an unbound or pre-`listen()` directory.
+    fn publish(self) -> Result<(PathBuf, Option<PathBuf>)> {
+        match self {
+            Self::Direct(path) => Ok((path, None)),
+            Self::StagedFallback {
+                staging_dir,
+                final_dir,
+            } => {
+                if let Err(err) = std::fs::rename(&staging_dir, &final_dir) {
+                    let _ = std::fs::remove_dir_all(&staging_dir);
+                    return Err(WorkspaceError::Process(format!(
+                        "failed to publish per-process om-call socket dir '{}': {err}",
+                        final_dir.display()
+                    )));
+                }
+                Ok((final_dir.join("s"), Some(final_dir)))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn choose_unix_socket_path(temp_dir: &Path) -> Result<UnixSocketTarget> {
     let primary = temp_dir.join(format!(".om-{:08x}.s", random_u32()));
     if primary.as_os_str().len() <= MAX_SUN_PATH_BYTES {
-        return Ok((primary, None));
+        return Ok(UnixSocketTarget::Direct(primary));
     }
-    let fallback_dir = PathBuf::from(format!("/tmp/omc-{:016x}", random_u64()));
-    ensure_private_dir(&fallback_dir)?;
-    Ok((fallback_dir.join("s"), Some(fallback_dir)))
+    let nonce = random_u64();
+    let staging_dir = PathBuf::from(format!("/tmp/.omc-init-{nonce:016x}"));
+    let final_dir = PathBuf::from(format!("/tmp/omc-{nonce:016x}"));
+    ensure_private_dir(&staging_dir)?;
+    Ok(UnixSocketTarget::StagedFallback {
+        staging_dir,
+        final_dir,
+    })
 }
 
 #[cfg(unix)]

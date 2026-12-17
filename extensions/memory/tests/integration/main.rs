@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use gateway::{GatewayServer, ServerConfig};
@@ -417,7 +417,6 @@ fn build_test_manager(
             observer: observer.clone(),
             coordinator: None,
             initial_config: fallback_config.clone(),
-            tick_override: None,
         }))
     });
     Arc::new(MemoryManager::new(MemoryManagerInit {
@@ -486,7 +485,7 @@ impl MemoryE2eHarness {
         debounce_override: Option<Duration>,
     ) -> Result<Self, Box<dyn Error>> {
         let h = Self::start_inner(root, fallback_config, true, false, debounce_override).await?;
-        h.await_registered_and_flush().await;
+        h.await_registered_and_flush().await?;
         Ok(h)
     }
 
@@ -496,20 +495,28 @@ impl MemoryE2eHarness {
         debounce_override: Option<Duration>,
     ) -> Result<Self, Box<dyn Error>> {
         let h = Self::start_inner(root, fallback_config, true, true, debounce_override).await?;
-        h.await_registered_and_flush().await;
+        h.await_registered_and_flush().await?;
         Ok(h)
     }
 
-    async fn await_registered_and_flush(&self) {
-        for _ in 0..400 {
-            if self.manager.registered_epoch() > 0 {
+    async fn await_registered_and_flush(&self) -> TestResult {
+        wait_for_extension_registration(&self.kernel, &self.ext_source).await?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if self.admin.memory_status().await.is_ok() {
+                ready = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !ready {
+            return Err("memory extension control plane did not respond within 5s".into());
         }
         if let Some(obs) = self.manager.observer() {
             let _ = obs.flush_now().await;
         }
+        Ok(())
     }
 
     async fn start_inner(
@@ -621,7 +628,8 @@ impl MemoryE2eHarness {
         bot_id: &BotId,
         min_assistant_turns: usize,
     ) -> Result<Vec<Event>, Box<dyn Error>> {
-        for _ in 0..600 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             let events = self
                 .bundle
                 .events
@@ -637,7 +645,7 @@ impl MemoryE2eHarness {
             {
                 return Ok(events);
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Err("bot did not finish turn in time".into())
     }
@@ -646,7 +654,8 @@ impl MemoryE2eHarness {
         &self,
         min_assistant_turns: usize,
     ) -> Result<Vec<Event>, Box<dyn Error>> {
-        for _ in 0..600 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             let events = self
                 .bundle
                 .events
@@ -659,7 +668,7 @@ impl MemoryE2eHarness {
             if assistant_count >= min_assistant_turns {
                 return Ok(events);
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Err("foreground turn did not finish in time".into())
     }
@@ -829,8 +838,9 @@ async fn verify_before_infer_memoization_and_drill_down(
     assert_eq!(h.embedder.query_calls(), calls_before + 1);
 
     // Async `BeforeInfer` `touch_accessed` feedback loop must increment `access_count` & `last_accessed_ms`.
+    let touch_deadline = Instant::now() + Duration::from_secs(5);
     let mut touched = false;
-    for _ in 0..100 {
+    while Instant::now() < touch_deadline {
         let inspected = h
             .admin
             .memory_inspect(&MemoryInspectRequest {
@@ -843,12 +853,14 @@ async fn verify_before_infer_memoization_and_drill_down(
             touched = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        touched,
-        "expected BeforeInfer injection to asynchronously update access_count and last_accessed_ms"
-    );
+    if !touched {
+        return Err(
+            "expected BeforeInfer injection to asynchronously update access_count and last_accessed_ms within 5s"
+                .into(),
+        );
+    }
 
     let (drill_err, drill_text) =
         find_cap_result(&fg_after, "fg_drill_1").ok_or("missing fg_drill_1 result")?;
@@ -1675,7 +1687,8 @@ async fn extension_plane_e2e_visualization_rpcs_and_control_introspection() -> T
 }
 
 async fn wait_for_extension_registration(kernel: &Kernel, ext_source: &SourceId) -> TestResult {
-    for _ in 0..400 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
         if kernel
             .gateway()
             .extension_session_epoch(ext_source)
@@ -1683,7 +1696,7 @@ async fn wait_for_extension_registration(kernel: &Kernel, ext_source: &SourceId)
         {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     Err("memory extension failed to register on WS /v1/extension".into())
 }

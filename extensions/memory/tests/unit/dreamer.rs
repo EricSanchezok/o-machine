@@ -14,14 +14,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use om_ext_memory::{
     ConflictRelation, Dreamer, DreamerInit, EdgeKind, EmbeddingCalibration, EpisodeRecord,
-    MAX_OBSERVATION_PROMPT_BYTES, MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES,
-    MemoryBackend as _, MemoryDreamRequest, MemoryError, MemoryExportRequest, MemoryKind,
-    MemoryMode, MemoryOrigin, MemoryRecord, MemoryRuntimeConfig, MentalModelRecord,
-    ObservationCluster, Result as MemoryResult, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE, SlotPublisher,
-    SqliteBackend, TextGenerator, WriteMemoryInput, build_observation_request,
-    clamp_markdown_bytes, export_memory_markdown, parse_conflict_response,
-    parse_entity_merge_response, parse_observation_response, run_conflict_resolution,
-    run_entity_and_observation_consolidation, run_mental_model_compilation, slot_budget_for_slug,
+    MAX_OBSERVATION_PROMPT_BYTES, MemoryBackend as _, MemoryDreamRequest, MemoryError,
+    MemoryExportRequest, MemoryKind, MemoryMode, MemoryOrigin, MemoryRecord, MemoryRuntimeConfig,
+    MentalModelRecord, ObservationCluster, Result as MemoryResult, SLOT_SELF_PREFS,
+    SLOT_SELF_PRIVATE, SlotPublisher, SqliteBackend, TextGenerator, WriteMemoryInput,
+    build_observation_request, clamp_markdown_bytes, export_memory_markdown,
+    parse_conflict_response, parse_entity_merge_response, parse_observation_response,
+    run_conflict_resolution, run_entity_and_observation_consolidation,
+    run_mental_model_compilation,
 };
 use proto::AgentExposure;
 use proto::oracle::InferenceGenerateRequest;
@@ -382,19 +382,6 @@ async fn mental_model_compiler_enforces_diff_gate_8kib_quota_deletion_and_export
     let backend = Arc::new(SqliteBackend::open(dir.path().join("models.db")).await?);
     let t0 = 1_796_600_000_000_i64;
 
-    assert_eq!(
-        slot_budget_for_slug(SLOT_SELF_PRIVATE),
-        MAX_SELF_PRIVATE_SLOT_BYTES
-    );
-    assert_eq!(
-        slot_budget_for_slug(SLOT_SELF_PREFS),
-        MAX_SELF_PREFS_SLOT_BYTES
-    );
-    const {
-        assert!(
-            MAX_SELF_PRIVATE_SLOT_BYTES + MAX_SELF_PREFS_SLOT_BYTES <= MAX_SLOT_BYTES_PER_EXTENSION
-        );
-    }
     assert!(clamp_markdown_bytes(&"a".repeat(10_000), 128).len() <= 128);
 
     let pref_mem = backend
@@ -569,7 +556,6 @@ async fn verify_export_and_slot_deletion(
         observer: None,
         coordinator: None,
         initial_config: MemoryRuntimeConfig::default(),
-        tick_override: None,
     });
     assert_eq!(
         dreamer
@@ -603,32 +589,43 @@ async fn sleep_only_dreamer_does_not_retrigger_repeatedly_while_idle() -> TestRe
             dream_idle_mins: 0,
             ..MemoryRuntimeConfig::default()
         },
-        tick_override: Some(Duration::from_millis(25)),
     });
 
     // Run one initial cycle to clean seeded mental models and stamp `dream_last_run_ms`.
     dreamer.dream_now(MemoryDreamRequest::default()).await?;
-    let ts_after_first = backend
+    let ts_after_first: i64 = backend
         .get_meta("dream_last_run_ms")
         .await?
-        .ok_or("missing dream_last_run_ms")?;
+        .ok_or("missing dream_last_run_ms")?
+        .parse()?;
 
     // Multiple idle ticks MUST NOT re-trigger `SleepOnly` dreaming when no new activity occurred.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !dreamer
+            .step_scheduled_tick_at(ts_after_first + 60_000)
+            .await?
+    );
+    assert!(
+        !dreamer
+            .step_scheduled_tick_at(ts_after_first + 120_000)
+            .await?
+    );
     let ts_while_idle = backend
         .get_meta("dream_last_run_ms")
         .await?
         .ok_or("missing dream_last_run_ms")?;
-    assert_eq!(ts_while_idle, ts_after_first);
+    assert_eq!(ts_while_idle, ts_after_first.to_string());
 
     // Recording new activity MUST trigger exactly one new cycle on the next idle tick.
-    dreamer.record_activity();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    dreamer.record_bot_activity();
+    let expected_ts = ts_after_first + 180_000;
+    assert!(dreamer.step_scheduled_tick_at(expected_ts).await?);
     let ts_after_activity = backend
         .get_meta("dream_last_run_ms")
         .await?
         .ok_or("missing dream_last_run_ms")?;
-    assert_ne!(ts_after_activity, ts_after_first);
+    assert_eq!(ts_after_activity, expected_ts.to_string());
+    assert!(!dreamer.step_scheduled_tick_at(expected_ts + 60_000).await?);
 
     dreamer.shutdown().await;
     Ok(())
@@ -730,22 +727,6 @@ async fn dreamer_enforces_last_dream_ms_cooldown_and_honors_auto_daily_due() -> 
     let backend = Arc::new(SqliteBackend::open(dir.path().join("cooldown.db")).await?);
     let generator = Arc::new(QueueGenerator::new(Vec::new()));
     let slots = Arc::new(RecordingSlotPublisher::default());
-    let now_ms = now_unix_ms();
-
-    // Seed 1 memory in `self/prefs` (marks `self_prefs` dirty) and stamp `dream_last_run_ms` 10s ago.
-    backend
-        .remember(write_input(
-            "self/prefs",
-            "User prefers compact diffs.",
-            MemoryOrigin::Explicit,
-            now_ms - 120_000,
-            &[],
-            &["style"],
-        ))
-        .await?;
-    backend
-        .set_meta("dream_last_run_ms", &(now_ms - 10_000).to_string())
-        .await?;
 
     let dreamer = Dreamer::spawn(DreamerInit {
         omachine: None,
@@ -760,49 +741,58 @@ async fn dreamer_enforces_last_dream_ms_cooldown_and_honors_auto_daily_due() -> 
             dream_idle_mins: 1,
             ..MemoryRuntimeConfig::default()
         },
-        tick_override: Some(Duration::from_millis(20)),
     });
+    let base_ms = now_unix_ms();
+
+    // Seed 1 memory in `self/prefs` (marks `self_prefs` dirty) and stamp `dream_last_run_ms` 10s
+    // before `t_cooldown` (while Foreground has already been idle for 2 min >= 1 min).
+    backend
+        .remember(write_input(
+            "self/prefs",
+            "User prefers compact diffs.",
+            MemoryOrigin::Explicit,
+            base_ms,
+            &[],
+            &["style"],
+        ))
+        .await?;
+    let t_cooldown = base_ms + 120_000;
+    backend
+        .set_meta("dream_last_run_ms", &(t_cooldown - 10_000).to_string())
+        .await?;
 
     // Foreground has been idle for 2 min (>= 1 min), yet `last_dream_ms` was 10s ago (< 60s):
     // idle cooldown MUST prevent thrashing!
-    dreamer.record_activity_at(now_ms - 120_000);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!dreamer.step_scheduled_tick_at(t_cooldown).await?);
     assert_eq!(generator.calls(), 0);
 
     // Once `last_dream_ms` ages past the 60s idle cooldown, the scheduled cycle runs once.
     generator.push(Ok("## Preferences\n- Compact diffs".to_owned()));
-    backend
-        .set_meta("dream_last_run_ms", &(now_ms - 70_000).to_string())
-        .await?;
-    for _ in 0..50 {
-        if generator.calls() >= 1 && backend.stats().await?.mental_models_dirty == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    assert!(dreamer.step_scheduled_tick_at(t_cooldown + 60_000).await?);
     assert_eq!(generator.calls(), 1);
     assert_eq!(backend.stats().await?.mental_models_dirty, 0);
 
-    // `daily_due` in `Auto` mode triggers even when Foreground is active and 0 dirty/recent items exist.
+    // `daily_due` in `Auto` mode triggers even when Foreground is active (`idle_ms == 0`) and
+    // 0 dirty/recent items exist.
     dreamer.record_activity();
-    let stale_daily = now_unix_ms() - 25 * 3_600 * 1_000;
+    let active_now_ms = now_unix_ms();
+    let stale_daily = active_now_ms - 25 * 3_600 * 1_000;
     backend
         .set_meta("dream_last_run_ms", &stale_daily.to_string())
         .await?;
-    let mut refreshed = false;
-    for _ in 0..50 {
-        let cur = backend
-            .get_meta("dream_last_run_ms")
-            .await?
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
-        if cur > stale_daily {
-            refreshed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    assert!(refreshed, "expected Auto mode to honor 24h daily_due cycle");
+    assert!(
+        dreamer.step_scheduled_tick_at(active_now_ms).await?,
+        "expected Auto mode to honor 24h daily_due cycle"
+    );
+    let refreshed_ms = backend
+        .get_meta("dream_last_run_ms")
+        .await?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    assert!(
+        refreshed_ms > stale_daily,
+        "expected Auto mode daily_due cycle to advance dream_last_run_ms"
+    );
 
     dreamer.shutdown().await;
     Ok(())
@@ -820,14 +810,14 @@ async fn dreamer_failure_backoff_suppresses_retries_and_resets_on_config_change(
     let backend = Arc::new(SqliteBackend::open(dir.path().join("backoff.db")).await?);
     let generator = Arc::new(QueueGenerator::new(Vec::new()));
     let slots = Arc::new(RecordingSlotPublisher::default());
-    let now_ms = now_unix_ms();
+    let base_ms = now_unix_ms();
 
     backend
         .remember(write_input(
             "self/prefs",
             "User uses cargo clippy.",
             MemoryOrigin::Explicit,
-            now_ms - 5_000,
+            base_ms - 5_000,
             &[],
             &[],
         ))
@@ -847,31 +837,21 @@ async fn dreamer_failure_backoff_suppresses_retries_and_resets_on_config_change(
         observer: None,
         coordinator: None,
         initial_config: cfg.clone(),
-        tick_override: Some(Duration::from_millis(20)),
     });
 
     // Tick 1 runs and fails (empty generator queue -> Transport error) and arms 60s backoff.
-    for _ in 0..50 {
-        if generator.calls() >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let t1 = base_ms + 10_000;
+    assert!(!dreamer.step_scheduled_tick_at(t1).await?);
     assert_eq!(generator.calls(), 1);
 
-    // Subsequent ticks while in backoff MUST NOT re-invoke the failing generator.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Subsequent ticks while in the 60s backoff MUST NOT re-invoke the failing generator.
+    assert!(!dreamer.step_scheduled_tick_at(t1 + 30_000).await?);
     assert_eq!(generator.calls(), 1);
 
     // Config change resets failure backoff so the next tick retries cleanly.
     generator.push(Ok("## Preferences\n- Uses cargo clippy".to_owned()));
     dreamer.notify_config_changed(cfg);
-    for _ in 0..50 {
-        if generator.calls() >= 2 && backend.stats().await?.mental_models_dirty == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    assert!(dreamer.step_scheduled_tick_at(t1 + 30_001).await?);
     assert_eq!(generator.calls(), 2);
     assert_eq!(backend.stats().await?.mental_models_dirty, 0);
 

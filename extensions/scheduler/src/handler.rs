@@ -11,7 +11,6 @@
 //! - Live hot configuration reconciliation via `on_config_changed`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use proto::actor::Actor;
@@ -65,17 +64,12 @@ const BEFORE_INFER_HOOK_TIMEOUT_MS: u64 = 100;
 /// Top-level persistent scheduler & proactive wake runtime implementing [`sdk::ExtensionHandler`].
 pub struct SchedulerManager {
     engine: Arc<SchedulerEngine>,
-    registered_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for SchedulerManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SchedulerManager")
             .field("engine", &self.engine)
-            .field(
-                "registered_epoch",
-                &self.registered_epoch.load(Ordering::Relaxed),
-            )
             .finish()
     }
 }
@@ -90,36 +84,12 @@ impl SchedulerManager {
     ) -> Result<Self> {
         let engine =
             SchedulerEngine::spawn(store, omachine, own_source_id, fallback_config).await?;
-        Ok(Self {
-            engine,
-            registered_epoch: AtomicU64::new(0),
-        })
+        Ok(Self { engine })
     }
 
     /// Gracefully stops the background wake loop before closing SQLite storage.
     pub async fn shutdown(&self) {
         self.engine.shutdown().await;
-    }
-
-    /// Returns the latest completed Extension Plane registration epoch (`0` before first handshake).
-    #[inline]
-    #[must_use]
-    pub fn registered_epoch(&self) -> u64 {
-        self.registered_epoch.load(Ordering::Acquire)
-    }
-
-    /// Returns `true` when the engine has completed connect + config sync + atomic reconciliation
-    /// and its timer loop is actively dispatching due jobs.
-    #[inline]
-    #[must_use]
-    pub fn is_connected_and_reconciled(&self) -> bool {
-        self.engine.is_connected_and_reconciled()
-    }
-
-    /// Pauses the engine timer loop on transport disconnect until the next `on_registered`
-    /// reconciliation completes.
-    pub fn mark_disconnected(&self) {
-        self.engine.set_connected(false);
     }
 
     /// Builds the complete [`ExtensionRegistration`] handshake for `WS /v1/extension`.
@@ -845,7 +815,6 @@ impl ExtensionHandler for SchedulerManager {
             reconnected, "scheduler extension registered on ExtensionPlane"
         );
         self.engine.reconcile_on_connect(epoch).await;
-        self.registered_epoch.store(epoch, Ordering::Release);
     }
 
     async fn on_config_changed(&self, snapshot: Arc<ExtensionConfigSnapshot>) {

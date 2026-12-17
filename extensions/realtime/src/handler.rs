@@ -162,7 +162,6 @@ pub struct RealtimeManager {
     fallback_config: RealtimeRuntimeConfig,
     live_config: RwLock<RealtimeRuntimeConfig>,
     config_revision: AtomicU64,
-    registered_epoch: AtomicU64,
 }
 
 impl fmt::Debug for RealtimeManager {
@@ -171,10 +170,6 @@ impl fmt::Debug for RealtimeManager {
             .field(
                 "config_revision",
                 &self.config_revision.load(Ordering::Relaxed),
-            )
-            .field(
-                "registered_epoch",
-                &self.registered_epoch.load(Ordering::Relaxed),
             )
             .field("machine_id", &self.registry.machine_id())
             .finish_non_exhaustive()
@@ -239,7 +234,6 @@ impl RealtimeManager {
             live_config: RwLock::new(init.fallback_config.clone()),
             fallback_config: init.fallback_config,
             config_revision: AtomicU64::new(0),
-            registered_epoch: AtomicU64::new(0),
         }
     }
 
@@ -281,13 +275,6 @@ impl RealtimeManager {
     #[must_use]
     pub fn config_revision(&self) -> u64 {
         self.config_revision.load(Ordering::Relaxed)
-    }
-
-    /// Returns the latest completed Extension Plane registration epoch (`0` before first handshake).
-    #[inline]
-    #[must_use]
-    pub fn registered_epoch(&self) -> u64 {
-        self.registered_epoch.load(Ordering::Acquire)
     }
 
     /// Applies a declarative [`ExtensionConfigSnapshot`], atomically swapping the active
@@ -2156,7 +2143,6 @@ impl ExtensionHandler for RealtimeManager {
     async fn on_registered(&self, epoch: u64, reconnected: bool) {
         let machine_id = self.ensure_machine_id().await;
         self.reconciler.start().await;
-        self.registered_epoch.store(epoch, Ordering::Release);
         info!(
             epoch,
             reconnected,

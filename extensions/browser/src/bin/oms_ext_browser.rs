@@ -219,6 +219,7 @@ async fn run(args: ServeArgs) -> Result<()> {
         forbidden_oms_endpoints: resolved.endpoints.clone(),
         stealth_level: args.stealth_level.into(),
         chromium_no_sandbox: args.chromium_no_sandbox,
+        startup_timeout: None,
         limits,
     };
 

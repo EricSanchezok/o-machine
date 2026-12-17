@@ -241,18 +241,22 @@ async fn token_revoked_retries_transient_sfu_errors_with_backoff() -> TestResult
         .await?;
     assert_eq!(outcome.scheduled_retries, 1);
 
-    for _ in 0..40 {
-        let done = !h
-            .provider
-            .removals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty();
-        if done {
-            break;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !h
+                .provider
+                .removals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+            {
+                break;
+            }
+            h.provider.removal_notify.notified().await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    })
+    .await
+    .map_err(|_| "transient SFU retry did not complete within 2s")?;
 
     let removals = h
         .provider

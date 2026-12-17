@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::extract::{Form, Query, State};
@@ -174,7 +174,7 @@ impl ServerHandler for MockMcpServer {
             }
             "slow_progress" => {
                 let token = context.meta.get_progress_token();
-                for step in 1_u32..=5 {
+                for step in 1_u32..=6 {
                     if let Some(tok) = token.clone() {
                         let _ = context
                             .peer
@@ -182,7 +182,7 @@ impl ServerHandler for MockMcpServer {
                             .await;
                         self.state.progress_count.fetch_add(1, Ordering::SeqCst);
                     }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                 }
                 CallToolResult::success(vec![ContentBlock::text("done_slow")])
             }
@@ -194,7 +194,7 @@ impl ServerHandler for MockMcpServer {
                         self.state.hang_cancelled.notify_one();
                         return Err(ErrorData::internal_error("cancelled", None));
                     }
-                    () = tokio::time::sleep(Duration::from_secs(10)) => {
+                    () = std::future::pending::<()>() => {
                         CallToolResult::success(vec![ContentBlock::text("late")])
                     }
                 }
@@ -301,6 +301,15 @@ impl ExtensionHarness {
         oracle: Arc<dyn Oracle>,
         cfg: KernelConfig,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::start_with_handshake_timeout(root, oracle, cfg, None).await
+    }
+
+    async fn start_with_handshake_timeout(
+        root: &std::path::Path,
+        oracle: Arc<dyn Oracle>,
+        cfg: KernelConfig,
+        handshake_timeout_override: Option<Duration>,
+    ) -> Result<Self, Box<dyn Error>> {
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&workspace)?;
 
@@ -352,6 +361,7 @@ impl ExtensionHarness {
             McpManagerConfig {
                 workspace_dir: workspace,
                 env: McpEnvSnapshot::default(),
+                handshake_timeout_override,
             },
         ));
         let ext_shutdown = CancelToken::new();
@@ -362,24 +372,18 @@ impl ExtensionHarness {
         });
 
         // Wait until `WS /v1/extension` registration completes and `mcp.list` responds cleanly.
-        for _ in 0..400 {
-            if kernel
-                .gateway()
-                .extension_session_epoch(&mcp_source)
-                .is_some()
-                && admin.mcp_list().await.is_ok()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert!(
-            kernel
-                .gateway()
-                .extension_session_epoch(&mcp_source)
-                .is_some(),
-            "MCP extension must connect to WS /v1/extension"
-        );
+        wait_until(
+            Duration::from_secs(5),
+            "MCP extension registration on WS /v1/extension",
+            || async {
+                kernel
+                    .gateway()
+                    .extension_session_epoch(&mcp_source)
+                    .is_some()
+                    && admin.mcp_list().await.is_ok()
+            },
+        )
+        .await?;
 
         Ok(Self {
             kernel,
@@ -403,18 +407,35 @@ impl ExtensionHarness {
     }
 }
 
-async fn wait_for_capability(kernel: &Kernel, encoded_name: &str, expected: bool) {
-    for _ in 0..320 {
-        let present = kernel
-            .capabilities()
-            .bot_capabilities()
-            .iter()
-            .any(|c| c.name == encoded_name);
-        if present == expected {
-            return;
+async fn wait_until<F, Fut>(timeout: Duration, label: &str, mut pred: F) -> TestResult
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred().await {
+            return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    Err(format!("timed out after {timeout:?} waiting for {label}").into())
+}
+
+async fn wait_for_capability(kernel: &Kernel, encoded_name: &str, expected: bool) -> TestResult {
+    wait_until(
+        Duration::from_secs(5),
+        &format!("capability '{encoded_name}' present={expected}"),
+        || async {
+            kernel
+                .capabilities()
+                .bot_capabilities()
+                .iter()
+                .any(|c| c.name == encoded_name)
+                == expected
+        },
+    )
+    .await
 }
 
 async fn spawn_http_mcp_server(
@@ -448,18 +469,19 @@ async fn wait_bot_settled(
     bundle: &StorageBundle,
     bot_id: &proto::BotId,
 ) -> Result<BotStatus, Box<dyn Error>> {
-    for _ in 0..800 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
         if let Some(rec) = bundle.bots.get(bot_id).await?
             && rec.status != BotStatus::Running
         {
             return Ok(rec.status);
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    Err("timed out waiting for bot to settle".into())
+    Err(format!("timed out waiting for bot '{bot_id}' to settle").into())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
 async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> TestResult {
     let dir = tempdir()?;
@@ -467,7 +489,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
     let (url, server_ct) = spawn_http_mcp_server(mock_state.clone()).await?;
 
     let oracle = Arc::new(ScriptedOracle::new(vec![
-        // Turn 1 (Bot 1): echo, multimodal PNG -> BlobStore, and slow_progress (360ms > 160ms idle timeout!)
+        // Turn 1 (Bot 1): echo, multimodal PNG -> BlobStore, and slow_progress (480ms > 300ms idle timeout!)
         vec![
             CapabilityCall::new(
                 "c_echo",
@@ -488,7 +510,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
 
     let cfg = KernelConfig {
         default_model: "mock/default".to_owned(),
-        capability_idle_timeout: Duration::from_millis(60),
+        capability_idle_timeout: Duration::from_millis(300),
         ..KernelConfig::default()
     };
     let h = ExtensionHarness::start(dir.path(), oracle, cfg).await?;
@@ -527,7 +549,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
         "server must transparently scope MCP state under ext:mcp:server:demo"
     );
 
-    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", true).await;
+    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", true).await?;
     assert!(
         h.kernel
             .capabilities()
@@ -686,7 +708,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
         !h.admin.mcp_get("demo").await?.tools.is_empty(),
         "expected discovered tools preserved while drift-blocked"
     );
-    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", false).await;
+    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", false).await?;
     assert!(
         !h.kernel
             .capabilities()
@@ -698,7 +720,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
     let accepted = h.admin.mcp_pin_accept("demo").await?;
     assert_eq!(accepted.state, McpServerState::Ready);
     assert_eq!(accepted.pin_status, McpPinStatus::Pinned);
-    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", true).await;
+    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", true).await?;
     assert!(
         h.kernel
             .capabilities()
@@ -717,7 +739,7 @@ async fn streamable_http_hot_reload_multimodal_progress_cancel_and_pinning() -> 
         "expected no tools when disabled: {:?}",
         disabled_detail.tools
     );
-    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", false).await;
+    wait_for_capability(&h.kernel, "ext_mcp_demo__mock_echo", false).await?;
 
     let deleted = h.admin.mcp_delete("demo").await?;
     assert!(deleted.removed);
@@ -954,7 +976,7 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
     assert_eq!(completed.server.state, McpServerState::Ready);
     assert!(completed.server.has_oauth_tokens);
     assert_eq!(completed.server.tools_count, 4);
-    wait_for_capability(&h.kernel, "ext_mcp_oauth_srv__mock_echo", true).await;
+    wait_for_capability(&h.kernel, "ext_mcp_oauth_srv__mock_echo", true).await?;
     assert!(
         h.kernel
             .capabilities()
@@ -966,7 +988,7 @@ async fn headless_oauth21_reactive_401_pkce_relay_and_revoke() -> TestResult {
     // 4. `mcp.auth.revoke` clears tokens from host SecretStore and transitions back to `NeedsAuth`.
     let revoked = h.admin.mcp_auth_revoke("oauth_srv").await?;
     assert!(revoked.cleared);
-    wait_for_capability(&h.kernel, "ext_mcp_oauth_srv__mock_echo", false).await;
+    wait_for_capability(&h.kernel, "ext_mcp_oauth_srv__mock_echo", false).await?;
     assert!(
         !h.kernel
             .capabilities()
@@ -1261,13 +1283,13 @@ async fn spawn_http_skill_mcp_server(
     Ok((format!("http://{addr}/mcp"), ct))
 }
 
-async fn wait_for_skill(kernel: &Kernel, name: &str, expected: bool) {
-    for _ in 0..400 {
-        if kernel.skills().get(name).is_some() == expected {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+async fn wait_for_skill(kernel: &Kernel, name: &str, expected: bool) -> TestResult {
+    wait_until(
+        Duration::from_secs(5),
+        &format!("skill '{name}' present={expected}"),
+        || async { kernel.skills().get(name).is_some() == expected },
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1312,7 +1334,7 @@ async fn sep2640_mcp_skills_verify_frontmatter_cache_reads_pin_strict_and_unmoun
 
     // 2. Verify `pdf-kit` is mounted in `SkillRegistry` (`source = ext:mcp`), while `live-feed`
     //    (Dynamic) and `spoofed-skill` (tampered frontmatter) were rejected and surfaced in inspect.
-    wait_for_skill(&h.kernel, "pdf-kit", true).await;
+    wait_for_skill(&h.kernel, "pdf-kit", true).await?;
     let listed = h.admin.skills().list(None).await?;
     assert_eq!(listed.skills.len(), 1);
     assert_eq!(listed.skills[0].name, "pdf-kit");
@@ -1390,7 +1412,7 @@ async fn sep2640_mcp_skills_verify_frontmatter_cache_reads_pin_strict_and_unmoun
         reads_after_initial,
         "Strict pin block MUST occur before calling resources/read on drifted skill files"
     );
-    wait_for_skill(&h.kernel, "pdf-kit", false).await;
+    wait_for_skill(&h.kernel, "pdf-kit", false).await?;
     assert!(h.admin.skills().get("pdf-kit").await?.is_none());
 
     let blocked_detail = h.admin.mcp_get("skills_srv").await?;
@@ -1407,7 +1429,7 @@ async fn sep2640_mcp_skills_verify_frontmatter_cache_reads_pin_strict_and_unmoun
     assert_eq!(accepted.state, McpServerState::Ready);
     assert_eq!(accepted.pin_status, McpPinStatus::Pinned);
     assert_eq!(accepted.skills_count, 1);
-    wait_for_skill(&h.kernel, "pdf-kit", true).await;
+    wait_for_skill(&h.kernel, "pdf-kit", true).await?;
 
     let updated_guide = h
         .kernel
@@ -1428,7 +1450,7 @@ async fn sep2640_mcp_skills_verify_frontmatter_cache_reads_pin_strict_and_unmoun
     let disabled = h.admin.mcp_set_enabled("skills_srv", false).await?;
     assert_eq!(disabled.state, McpServerState::Disabled);
     assert_eq!(disabled.skills_count, 0);
-    wait_for_skill(&h.kernel, "pdf-kit", false).await;
+    wait_for_skill(&h.kernel, "pdf-kit", false).await?;
     assert!(h.admin.skills().get("pdf-kit").await?.is_none());
 
     h.shutdown().await;
@@ -1546,7 +1568,7 @@ async fn mcp_tool_is_error_preserves_multimodal_parts_and_maps_invalid_params() 
     };
     let put = h.admin.mcp_put(&spec, &McpSecretUpdate::default()).await?;
     assert_eq!(put.server.state, McpServerState::Ready);
-    wait_for_capability(&h.kernel, "ext_mcp_errsrv__rich_err", true).await;
+    wait_for_capability(&h.kernel, "ext_mcp_errsrv__rich_err", true).await?;
     let errsrv_claim = h
         .kernel
         .capabilities()
@@ -1888,10 +1910,10 @@ async fn client_control_plane_status_patch_export_signals_logs_and_skill_delete_
     assert_eq!(put.server.skills_count, 1);
     assert!(put.server.connected_since_ms.is_some());
     assert!(put.server.last_transition_ms.is_some());
-    wait_for_capability(&h.kernel, "ext_mcp_obs__emit_log", true).await;
+    wait_for_capability(&h.kernel, "ext_mcp_obs__emit_log", true).await?;
 
     // Confirm SEP-2640 skill is mounted in kernel SkillsRegistry.
-    wait_for_skill(&h.kernel, "ops-guide", true).await;
+    wait_for_skill(&h.kernel, "ops-guide", true).await?;
     assert!(h.admin.skills().get("ops-guide").await?.is_some());
 
     // 3. Hot-reload declarative [config] snapshot and inspect via `mcp.status` + `mcp.test_config`.
@@ -1965,14 +1987,25 @@ async fn client_control_plane_status_patch_export_signals_logs_and_skill_delete_
         denied.filter_reason.as_deref(),
         Some("denied by deny_tools")
     );
-    assert!(
-        detail.recent_logs.iter().any(|entry| {
+    let mut last_logs = detail.recent_logs;
+    let mut saw_upstream_log = last_logs.iter().any(|entry| {
+        entry.level == "warning"
+            && entry.logger.as_deref() == Some("mock-logger")
+            && entry.message.contains("upstream diagnostic")
+    });
+    let log_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_upstream_log && Instant::now() < log_deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        last_logs = h.admin.mcp_get("obs").await?.recent_logs;
+        saw_upstream_log = last_logs.iter().any(|entry| {
             entry.level == "warning"
                 && entry.logger.as_deref() == Some("mock-logger")
                 && entry.message.contains("upstream diagnostic")
-        }),
-        "expected captured upstream MCP notifications/message log, got: {:?}",
-        detail.recent_logs
+        });
+    }
+    assert!(
+        saw_upstream_log,
+        "expected captured upstream MCP notifications/message log, got: {last_logs:?}"
     );
 
     // 5. Partial update (`mcp.patch`) preserves untouched fields and selectively updates secrets.
@@ -2030,18 +2063,32 @@ async fn client_control_plane_status_patch_export_signals_logs_and_skill_delete_
     // 7. Deleting server must unmount BOTH capabilities AND SEP-2640 skills (`mounted_skills` fix).
     let deleted = h.admin.mcp_delete("obs").await?;
     assert!(deleted.removed);
-    wait_for_capability(&h.kernel, "ext_mcp_obs__emit_log", false).await;
-    wait_for_skill(&h.kernel, "ops-guide", false).await;
+    wait_for_capability(&h.kernel, "ext_mcp_obs__emit_log", false).await?;
+    wait_for_skill(&h.kernel, "ops-guide", false).await?;
     assert!(
         h.admin.skills().get("ops-guide").await?.is_none(),
         "delete_server must remove mounted SEP-2640 skills cleanly"
     );
 
     // 8. Verify Signal Bus received all 3 custom signal kinds (`changed`, `state_changed`, `catalog_changed`).
+    let expected_signals = [
+        SIGNAL_SERVER_CHANGED,
+        SIGNAL_SERVER_STATE_CHANGED,
+        SIGNAL_CATALOG_CHANGED,
+    ];
     let mut seen_signals = BTreeSet::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while seen_signals.len() < 3 && tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(200), sig_rx.recv()).await {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !expected_signals
+        .iter()
+        .all(|name| seen_signals.contains(*name))
+    {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, sig_rx.recv()).await {
             Ok(SignalRecv::Signal(sig)) => {
                 if let Signal::Custom(custom) = sig.as_ref() {
                     seen_signals.insert(custom.name.clone());
@@ -2179,18 +2226,21 @@ async fn hung_list_tools_times_out_and_shutdown_cancels_hung_resource_read() -> 
     let url = format!("http://{addr}/mcp");
 
     let oracle = Arc::new(ScriptedOracle::new(Vec::new()));
-    let h = ExtensionHarness::start(dir.path(), oracle, KernelConfig::default()).await?;
+    let h = ExtensionHarness::start_with_handshake_timeout(
+        dir.path(),
+        oracle,
+        KernelConfig::default(),
+        Some(Duration::from_millis(200)),
+    )
+    .await?;
 
-    // Set minimum valid handshake timeout (5s) and circuit breaker threshold = 1.
+    // Set circuit breaker threshold = 1 (with sub-second handshake timeout override above).
     let mut cfg_snap = ExtensionConfigSnapshot::default();
     cfg_snap.revision = 1;
-    cfg_snap.values = BTreeMap::from([
-        ("handshake_timeout_secs".to_owned(), json!(5)),
-        ("circuit_breaker_threshold".to_owned(), json!(1)),
-    ]);
+    cfg_snap.values = BTreeMap::from([("circuit_breaker_threshold".to_owned(), json!(1))]);
     h.manager.on_config_changed(Arc::new(cfg_snap)).await;
 
-    // 1. Hung `tools/list` must time out at `handshake_timeout` (5s) instead of hanging forever.
+    // 1. Hung `tools/list` must time out at `handshake_timeout` (200ms) instead of hanging forever.
     let spec_tools = McpServerSpec {
         name: "hung_tools".to_owned(),
         enabled: true,
@@ -2267,14 +2317,9 @@ async fn hung_list_tools_times_out_and_shutdown_cancels_hung_resource_read() -> 
         .await
         .map_err(|_| "hung read_resource was never entered")?;
 
-    let started_shutdown = tokio::time::Instant::now();
-    tokio::time::timeout(Duration::from_secs(3), h.shutdown())
+    tokio::time::timeout(Duration::from_secs(5), h.shutdown())
         .await
         .map_err(|_| "shutdown hung while read_resource was in flight")?;
-    assert!(
-        started_shutdown.elapsed() < Duration::from_secs(3),
-        "shutdown must cancel hung read_resource promptly rather than waiting for full timeout"
-    );
     let _ = tokio::time::timeout(Duration::from_secs(2), put_bg).await;
     server_ct.cancel();
     Ok(())

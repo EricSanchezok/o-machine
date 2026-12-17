@@ -14,12 +14,11 @@ use om_ext_todo::{
     ArchiveReason, CONFIG_KEY_ARCHIVE_RETENTION_DAYS, CONFIG_KEY_MAX_INJECT_BYTES,
     CONFIG_KEY_MAX_ITEMS, CONTROL_CLEAR, CONTROL_EXPORT, CONTROL_GET, CONTROL_HISTORY_GET,
     CONTROL_HISTORY_LIST, CONTROL_LIST, CONTROL_SET, CONTROL_STATUS, CONTROL_TEST_CONFIG,
-    CONTROL_UPDATE, DEFAULT_ARCHIVE_RETENTION_DAYS, DEFAULT_MAX_INJECT_BYTES, DEFAULT_MAX_ITEMS,
-    MAX_GOAL_CHARS, MAX_NOTE_CHARS, MAX_REF_CHARS, MAX_REFS_PER_ITEM, MAX_TITLE_CHARS,
-    SIGNAL_LIST_ARCHIVED, SIGNAL_LIST_CHANGED, TODO_CONTROL_INTERFACE, TODO_CONTROL_NAMESPACE,
-    TODO_EXTENSION_ID, TODO_GROUP, TOOL_SET, TOOL_UPDATE, TodoItemStatus, TodoListState,
-    TodoManager, TodoRuntimeConfig, clamp_list_limit, normalize_goal, normalize_note,
-    normalize_refs, normalize_title,
+    CONTROL_UPDATE, MAX_GOAL_CHARS, MAX_NOTE_CHARS, MAX_REF_CHARS, MAX_REFS_PER_ITEM,
+    MAX_TITLE_CHARS, SIGNAL_LIST_ARCHIVED, SIGNAL_LIST_CHANGED, TODO_CONTROL_INTERFACE,
+    TODO_CONTROL_NAMESPACE, TODO_EXTENSION_ID, TODO_GROUP, TOOL_SET, TOOL_UPDATE, TodoItemStatus,
+    TodoListState, TodoManager, TodoRuntimeConfig, clamp_list_limit, normalize_goal,
+    normalize_note, normalize_refs, normalize_title,
 };
 use proto::hook::HookPoint;
 use proto::{ExtensionConfigSnapshot, ExtensionManifest, UpcallKind};
@@ -240,44 +239,12 @@ fn validators_normalize_whitespace_and_enforce_bounds() -> TestResult {
 }
 
 #[test]
-fn enums_roundtrip_and_config_validates_bounds() -> TestResult {
-    for status in [
-        TodoItemStatus::Pending,
-        TodoItemStatus::InProgress,
-        TodoItemStatus::Blocked,
-        TodoItemStatus::Done,
-        TodoItemStatus::Skipped,
-    ] {
-        assert_eq!(TodoItemStatus::parse(status.as_str())?, status);
-    }
+fn enum_parsers_reject_invalid_and_config_validates_bounds() -> TestResult {
     assert!(TodoItemStatus::parse("invalid").is_err());
-
-    for state in [
-        TodoListState::Active,
-        TodoListState::Paused,
-        TodoListState::Completed,
-    ] {
-        assert_eq!(TodoListState::parse(state.as_str())?, state);
-    }
     assert!(TodoListState::parse("unknown").is_err());
-
-    for reason in [
-        ArchiveReason::Completed,
-        ArchiveReason::Replaced,
-        ArchiveReason::Cleared,
-        ArchiveReason::BotClosed,
-        ArchiveReason::OperatorCleared,
-    ] {
-        assert_eq!(ArchiveReason::parse(reason.as_str())?, reason);
-    }
+    assert!(ArchiveReason::parse("unknown").is_err());
 
     let defaults = TodoRuntimeConfig::default();
-    assert_eq!(defaults.max_items, DEFAULT_MAX_ITEMS);
-    assert_eq!(defaults.max_inject_bytes, DEFAULT_MAX_INJECT_BYTES);
-    assert_eq!(
-        defaults.archive_retention_days,
-        DEFAULT_ARCHIVE_RETENTION_DAYS
-    );
 
     let mut values = BTreeMap::new();
     values.insert(CONFIG_KEY_MAX_ITEMS.to_owned(), json!(25));

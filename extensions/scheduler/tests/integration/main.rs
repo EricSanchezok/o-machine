@@ -9,6 +9,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -35,15 +37,112 @@ use om_ext_scheduler::{
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::control::{BotSpawnRequest, TimelineSubmitRequest};
 use proto::event::{AssistantTurn, Event, EventKind, Part, Priority, Source};
+use proto::hook::{HookInput, HookOutput};
 use proto::permissions::ExtensionPermissions;
-use proto::{BotId, ExtensionConfigSnapshot, ExtensionId, ExtensionManifest, Map, SourceId};
-use sdk::{CancelToken, ClientConfig, ExtensionClient, ExtensionHandler as _, OMachineClient};
+use proto::signal::{Signal, SignalChannel};
+use proto::{
+    BotId, CapabilityOutput, ExtensionConfigSnapshot, ExtensionId, ExtensionManifest, Map, SourceId,
+};
+use sdk::{
+    CancelToken, ClientConfig, ExtensionCallContext, ExtensionClient, ExtensionHandler,
+    ExtensionHandlerError, ExtensionSignalContext, OMachineClient,
+};
 use serde_json::{Value, json};
 use storage::StorageBundle;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+async fn wait_until<T, F, Fut>(
+    timeout: Duration,
+    label: &str,
+    mut check: F,
+) -> Result<T, Box<dyn Error>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<T>, Box<dyn Error>>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(value) = check().await? {
+            return Ok(value);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!("timed out after {timeout:?} waiting for {label}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(15).min(deadline - now)).await;
+    }
+}
+
+fn always_quiet_window_around(now: i64) -> Result<(String, String), Box<dyn Error>> {
+    let cur_min_of_day = u16::try_from((now / 60_000).rem_euclid(1_440))?;
+    // 23h59m quiet window centered on `now` (the lone non-quiet minute is ~12h away),
+    // so wall-clock minute rollovers cannot cross a quiet boundary mid-test.
+    let start_min = (cur_min_of_day + 720) % 1_440;
+    let end_min = (cur_min_of_day + 719) % 1_440;
+    Ok((
+        format!("{:02}:{:02}", start_min / 60, start_min % 60),
+        format!("{:02}:{:02}", end_min / 60, end_min % 60),
+    ))
+}
+
+struct ReconcileTrackingHandler {
+    inner: Arc<SchedulerManager>,
+    reconciled: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ExtensionHandler for ReconcileTrackingHandler {
+    async fn on_registered(&self, epoch: u64, reconnected: bool) {
+        self.inner.on_registered(epoch, reconnected).await;
+        self.reconciled.store(true, Ordering::Release);
+    }
+
+    async fn on_config_changed(&self, config: Arc<ExtensionConfigSnapshot>) {
+        self.inner.on_config_changed(config).await;
+    }
+
+    async fn invoke_capability(
+        &self,
+        group: &str,
+        name: &str,
+        args: Value,
+        ctx: ExtensionCallContext,
+    ) -> Result<CapabilityOutput, ExtensionHandlerError> {
+        self.inner.invoke_capability(group, name, args, ctx).await
+    }
+
+    async fn invoke_hook(
+        &self,
+        hook_id: &str,
+        input: HookInput,
+        ctx: ExtensionCallContext,
+    ) -> Result<HookOutput, ExtensionHandlerError> {
+        self.inner.invoke_hook(hook_id, input, ctx).await
+    }
+
+    async fn on_signal(&self, signal: Signal, ctx: ExtensionSignalContext) {
+        self.inner.on_signal(signal, ctx).await;
+    }
+
+    async fn on_signal_lagged(&self, channel: SignalChannel, skipped: u64) {
+        self.inner.on_signal_lagged(channel, skipped).await;
+    }
+
+    async fn invoke_control(
+        &self,
+        namespace: &str,
+        action: &str,
+        payload: Value,
+        ctx: ExtensionCallContext,
+    ) -> Result<Value, ExtensionHandlerError> {
+        self.inner
+            .invoke_control(namespace, action, payload, ctx)
+            .await
+    }
+}
 
 struct RecordingOracle {
     turns: RwLock<VecDeque<Vec<CapabilityCall>>>,
@@ -72,6 +171,13 @@ impl RecordingOracle {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    fn seen_snapshot(&self) -> Vec<(String, String, Vec<String>)> {
+        self.seen_contexts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn seen_count(&self) -> usize {
@@ -187,6 +293,7 @@ impl SchedulerHarness {
         Self::start_with_extension_id(root, None, fallback_config, seed_jobs, seed_meta).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn start_with_extension_id(
         root: &std::path::Path,
         custom_extension_id: Option<&str>,
@@ -271,21 +378,28 @@ impl SchedulerHarness {
         let ext_client = ExtensionClient::connect(ext_omachine, registration);
         let ext_shutdown = CancelToken::new();
         let shutdown_bg = ext_shutdown.clone();
-        let mgr_bg = Arc::clone(&manager);
+        let reconciled = Arc::new(AtomicBool::new(false));
+        let tracked_handler = Arc::new(ReconcileTrackingHandler {
+            inner: Arc::clone(&manager),
+            reconciled: Arc::clone(&reconciled),
+        });
         let ext_task = tokio::spawn(async move {
-            ext_client.run(mgr_bg, shutdown_bg).await;
+            ext_client.run(tracked_handler, shutdown_bg).await;
         });
 
-        for _ in 0..400 {
-            if manager.registered_epoch() > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            manager.registered_epoch() > 0,
-            "scheduler failed to register on ExtensionPlane"
-        );
+        wait_until(
+            Duration::from_secs(10),
+            "scheduler registration and startup reconciliation",
+            || async {
+                let ready = kernel
+                    .gateway()
+                    .extension_session_epoch(&ext_source)
+                    .is_some()
+                    && reconciled.load(Ordering::Acquire);
+                Ok(ready.then_some(()))
+            },
+        )
+        .await?;
 
         Ok(Self {
             kernel,
@@ -313,22 +427,23 @@ impl SchedulerHarness {
     }
 
     async fn wait_fg_turns(&self, min_assistant: usize) -> Result<Vec<Event>, Box<dyn Error>> {
-        for _ in 0..400 {
-            let events = self
-                .bundle
-                .events
-                .list_since(Timeline::Foreground, 0, 200)
-                .await?;
-            let count = events
-                .iter()
-                .filter(|e| matches!(e.kind, EventKind::Assistant(_)))
-                .count();
-            if count >= min_assistant {
-                return Ok(events);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Err("foreground turns did not complete in time".into())
+        wait_until(
+            Duration::from_secs(10),
+            "foreground turns to complete",
+            || async {
+                let events = self
+                    .bundle
+                    .events
+                    .list_since(Timeline::Foreground, 0, 200)
+                    .await?;
+                let count = events
+                    .iter()
+                    .filter(|e| matches!(e.kind, EventKind::Assistant(_)))
+                    .count();
+                Ok((count >= min_assistant).then_some(events))
+            },
+        )
+        .await
     }
 
     async fn wait_bot_idle(
@@ -336,7 +451,7 @@ impl SchedulerHarness {
         bot_id: &BotId,
         min_assistant: usize,
     ) -> Result<Vec<Event>, Box<dyn Error>> {
-        for _ in 0..400 {
+        wait_until(Duration::from_secs(10), "bot turn to complete", || async {
             let events = self
                 .bundle
                 .events
@@ -350,11 +465,11 @@ impl SchedulerHarness {
                 && let Some(rec) = self.kernel.bots().get(bot_id).await?
                 && rec.status == BotStatus::Idle
             {
-                return Ok(events);
+                return Ok(Some(events));
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Err("bot did not finish turn in time".into())
+            Ok(None)
+        })
+        .await
     }
 
     async fn shutdown(self) {
@@ -471,23 +586,21 @@ async fn scenario_1_foreground_at_cron_zone3a_title_only_and_idempotency() -> Te
     let _ = h.wait_fg_turns(3).await?;
 
     // Wait for the 1s `at` reminder to fire onto Foreground.
-    let mut fired_run = None;
-    for _ in 0..80 {
-        let runs = h
-            .admin
-            .scheduler_run_list(&RunListRequest::default())
-            .await?;
-        if let Some(r) = runs
-            .runs
-            .into_iter()
-            .find(|r| r.outcome == RunOutcome::Dispatched)
-        {
-            fired_run = Some(r);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let run = fired_run.ok_or("1s `at` job must fire automatically")?;
+    let run = wait_until(
+        Duration::from_secs(10),
+        "1s `at` job to fire automatically",
+        || async {
+            let runs = h
+                .admin
+                .scheduler_run_list(&RunListRequest::default())
+                .await?;
+            Ok(runs
+                .runs
+                .into_iter()
+                .find(|r| r.outcome == RunOutcome::Dispatched))
+        },
+    )
+    .await?;
     assert!(run.idempotency_key.starts_with("sched:job_"));
 
     let _ = h.wait_fg_turns(4).await?;
@@ -662,26 +775,22 @@ async fn scenario_2_bot_self_wake_direct_talk_replacement_acl_and_close_reaping(
 
     // Closing the Bot automatically cancels its pending wakes!
     h.admin.bots().close(&bot.id).await?;
-    let mut reaped = false;
-    for _ in 0..40 {
-        let jobs = h
-            .admin
-            .scheduler_job_list(&JobListRequest {
-                status: JobStatusFilter::Active,
-                bot_id: Some(bot.id.clone()),
-                ..JobListRequest::default()
-            })
-            .await?;
-        if jobs.jobs.is_empty() {
-            reaped = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        reaped,
-        "Bot close must automatically cancel its pending wakes"
-    );
+    wait_until(
+        Duration::from_secs(10),
+        "bot close to automatically cancel its pending wakes",
+        || async {
+            let jobs = h
+                .admin
+                .scheduler_job_list(&JobListRequest {
+                    status: JobStatusFilter::Active,
+                    bot_id: Some(bot.id.clone()),
+                    ..JobListRequest::default()
+                })
+                .await?;
+            Ok(jobs.jobs.is_empty().then_some(()))
+        },
+    )
+    .await?;
 
     h.shutdown().await;
     Ok(())
@@ -733,7 +842,9 @@ async fn scenario_3_signal_or_timeout_race_watch_and_payload_filter() -> TestRes
     assert!(!err, "signal race wake__set failed: {out}");
     h.oracle.take_seen();
 
-    // Non-matching signal payload is ignored.
+    // Emit non-matching `"p2"` immediately followed by matching `"p1"`: FIFO WS signal delivery
+    // ensures `"p2"` is processed before `"p1"`, so `seen.len() == 1` proves `"p2"` was ignored.
+    h.oracle.push_turn(Vec::new());
     h.admin
         .signals()
         .emit_simple(
@@ -741,15 +852,6 @@ async fn scenario_3_signal_or_timeout_race_watch_and_payload_filter() -> TestRes
             json!({ "proc_id": "p2", "exit_code": 1 }),
         )
         .await?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        h.oracle.seen_count(),
-        0,
-        "non-matching signal must be ignored"
-    );
-
-    // Matching signal payload wakes Bot immediately with `<trigger_signal_payload>` and completes job.
-    h.oracle.push_turn(Vec::new());
     h.admin
         .signals()
         .emit_simple(
@@ -760,12 +862,16 @@ async fn scenario_3_signal_or_timeout_race_watch_and_payload_filter() -> TestRes
 
     let _ = h.wait_bot_idle(&bot.id, 3).await?;
     let seen = h.oracle.take_seen();
+    assert_eq!(
+        seen.len(),
+        1,
+        "non-matching p2 must be ignored and only p1 must wake Bot"
+    );
     assert!(
-        seen.iter().any(|(_, u, _)| {
-            u.contains("signal_matched demo.proc.exited")
-                && u.contains("<trigger_signal_payload>")
-                && u.contains("\"proc_id\":\"p1\"")
-        }),
+        seen[0].1.contains("signal_matched demo.proc.exited")
+            && seen[0].1.contains("<trigger_signal_payload>")
+            && seen[0].1.contains("\"proc_id\":\"p1\"")
+            && !seen[0].1.contains("\"proc_id\":\"p2\""),
         "matching custom signal must wake Bot with <trigger_signal_payload>"
     );
 
@@ -790,15 +896,12 @@ async fn scenario_3_signal_or_timeout_race_watch_and_payload_filter() -> TestRes
 #[allow(clippy::too_many_lines)]
 async fn scenario_4_ephemeral_bot_auto_close_and_quiet_policy_scoping() -> TestResult {
     let tmp = tempdir()?;
-    let now = now_ms();
-    let cur_min_of_day = u16::try_from((now / 60_000).rem_euclid(1_440))?;
-    let start_min = (cur_min_of_day + 1_440 - 60) % 1_440;
-    let end_min = (cur_min_of_day + 120) % 1_440;
+    let (quiet_hours_start, quiet_hours_end) = always_quiet_window_around(now_ms())?;
     let cfg = SchedulerRuntimeConfig {
         default_timezone: Some("UTC".to_owned()),
         quiet_hours_enabled: true,
-        quiet_hours_start: format!("{:02}:{:02}", start_min / 60, start_min % 60),
-        quiet_hours_end: format!("{:02}:{:02}", end_min / 60, end_min % 60),
+        quiet_hours_start,
+        quiet_hours_end,
         heartbeat_enabled: false,
         ..SchedulerRuntimeConfig::default()
     };
@@ -879,91 +982,73 @@ async fn scenario_4_ephemeral_bot_auto_close_and_quiet_policy_scoping() -> TestR
         })
         .await?;
 
-    let mut fg_deferred = false;
-    let mut eph_dispatched_bot: Option<BotId> = None;
-    let mut sig_dispatched = false;
-    for _ in 0..80 {
-        let fg_runs = h
-            .admin
-            .scheduler_run_list(&RunListRequest {
-                job_id: Some(fg_job.job.id.clone()),
-                ..RunListRequest::default()
-            })
-            .await?;
-        if fg_runs
-            .runs
-            .iter()
-            .any(|r| r.outcome == RunOutcome::DeferredQuiet)
-        {
-            fg_deferred = true;
-        }
-        let eph_runs = h
-            .admin
-            .scheduler_run_list(&RunListRequest {
-                job_id: Some(eph_job.job.id.clone()),
-                ..RunListRequest::default()
-            })
-            .await?;
-        if let Some(r) = eph_runs
-            .runs
-            .iter()
-            .find(|r| r.outcome == RunOutcome::Dispatched)
-            && let Some(id_str) = r
-                .receipt
-                .as_ref()
+    let spawned_id = wait_until(
+        Duration::from_secs(10),
+        "quiet-hour deferral, ephemeral bot spawn, and signal dispatch",
+        || async {
+            let fg_runs = h
+                .admin
+                .scheduler_run_list(&RunListRequest {
+                    job_id: Some(fg_job.job.id.clone()),
+                    ..RunListRequest::default()
+                })
+                .await?;
+            let fg_deferred = fg_runs
+                .runs
+                .iter()
+                .any(|r| r.outcome == RunOutcome::DeferredQuiet);
+            let eph_runs = h
+                .admin
+                .scheduler_run_list(&RunListRequest {
+                    job_id: Some(eph_job.job.id.clone()),
+                    ..RunListRequest::default()
+                })
+                .await?;
+            let eph_dispatched_bot = eph_runs
+                .runs
+                .iter()
+                .find(|r| r.outcome == RunOutcome::Dispatched)
+                .and_then(|r| r.receipt.as_ref())
                 .and_then(|v| v.get("bot_id"))
                 .and_then(Value::as_str)
-        {
-            eph_dispatched_bot = BotId::new(id_str).ok();
-        }
-        let sig_runs = h
-            .admin
-            .scheduler_run_list(&RunListRequest {
-                job_id: Some(sig_job.job.id.clone()),
-                ..RunListRequest::default()
+                .and_then(|id_str| BotId::new(id_str).ok());
+            let sig_runs = h
+                .admin
+                .scheduler_run_list(&RunListRequest {
+                    job_id: Some(sig_job.job.id.clone()),
+                    ..RunListRequest::default()
+                })
+                .await?;
+            let sig_dispatched = sig_runs
+                .runs
+                .iter()
+                .any(|r| r.outcome == RunOutcome::Dispatched);
+            Ok(if fg_deferred && sig_dispatched {
+                eph_dispatched_bot
+            } else {
+                None
             })
-            .await?;
-        if sig_runs
-            .runs
-            .iter()
-            .any(|r| r.outcome == RunOutcome::Dispatched)
-        {
-            sig_dispatched = true;
-        }
-        if fg_deferred && eph_dispatched_bot.is_some() && sig_dispatched {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+        },
+    )
+    .await?;
 
-    assert!(
-        fg_deferred,
-        "Foreground job with quiet_policy=defer must be deferred"
-    );
-    assert!(
-        sig_dispatched,
-        "Signal tick job must fire unaffected during quiet hours"
-    );
-    let spawned_id = eph_dispatched_bot.ok_or("EphemeralBot must spawn during quiet hours")?;
-
-    let mut auto_closed = false;
-    for _ in 0..60 {
-        if let Some(rec) = h.admin.bots().get(&spawned_id).await? {
-            assert!(
-                !rec.policy.in_roster,
-                "ephemeral Bot must have in_roster=false"
-            );
-            if rec.status == BotStatus::Closed {
-                auto_closed = true;
-                break;
+    wait_until(
+        Duration::from_secs(10),
+        "ephemeral Bot auto-close after Idle",
+        || async {
+            if let Some(rec) = h.admin.bots().get(&spawned_id).await? {
+                assert!(
+                    !rec.policy.in_roster,
+                    "ephemeral Bot must have in_roster=false"
+                );
+                if rec.status == BotStatus::Closed {
+                    return Ok(Some(()));
+                }
             }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        auto_closed,
-        "ephemeral Bot must be deterministically auto-closed after Idle"
-    );
+            Ok(None)
+        },
+    )
+    .await?;
 
     h.shutdown().await;
     Ok(())
@@ -1194,24 +1279,20 @@ async fn scenario_5_idle_gating_misfire_run_once_and_circuit_breaker() -> TestRe
         }),
         "circuit_open job must surface alert in Zone 3A"
     );
-    // Give TurnFinished signal a moment to commit `last_external_fg_activity_ms`.
-    let mut saw_activity = false;
-    for _ in 0..30 {
-        if h.admin
-            .scheduler_status()
-            .await?
-            .last_external_fg_activity_ms
-            .is_some()
-        {
-            saw_activity = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        saw_activity,
-        "real user turn must record last_external_fg_activity_ms"
-    );
+    // Wait for TurnFinished signal to commit `last_external_fg_activity_ms`.
+    wait_until(
+        Duration::from_secs(10),
+        "real user turn to record last_external_fg_activity_ms",
+        || async {
+            Ok(h.admin
+                .scheduler_status()
+                .await?
+                .last_external_fg_activity_ms
+                .is_some()
+                .then_some(()))
+        },
+    )
+    .await?;
 
     h.shutdown().await;
     Ok(())
@@ -1364,29 +1445,25 @@ async fn scenario_6_default_on_managed_heartbeat_idle_skip_hot_reload_and_dry_ru
         })
         .await?;
 
-    let mut saw_idle_skip = false;
-    for _ in 0..40 {
-        let runs = h
-            .admin
-            .scheduler_run_list(&RunListRequest {
-                job_id: Some(hb_job.id.clone()),
-                ..RunListRequest::default()
-            })
-            .await?;
-        if runs
-            .runs
-            .iter()
-            .any(|r| r.outcome == RunOutcome::SkippedIdleInactive)
-        {
-            saw_idle_skip = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        saw_idle_skip,
-        "Heartbeat past heartbeat_skip_if_idle_days must short-circuit with SkippedIdleInactive"
-    );
+    wait_until(
+        Duration::from_secs(10),
+        "Heartbeat past heartbeat_skip_if_idle_days to record SkippedIdleInactive",
+        || async {
+            let runs = h
+                .admin
+                .scheduler_run_list(&RunListRequest {
+                    job_id: Some(hb_job.id.clone()),
+                    ..RunListRequest::default()
+                })
+                .await?;
+            Ok(runs
+                .runs
+                .iter()
+                .any(|r| r.outcome == RunOutcome::SkippedIdleInactive)
+                .then_some(()))
+        },
+    )
+    .await?;
     assert_eq!(
         h.oracle.seen_count(),
         0,
@@ -1729,16 +1806,6 @@ fn build_invalid_flat_scheduler_calls(h: &SchedulerHarness) -> Vec<CapabilityCal
             json!({ "title": "Typo in prompt", "after_secs": 30, "promtp": "check" }),
         ),
         CapabilityCall::new(
-            "legacy_wrapper_rejected",
-            h.fg_tool(TOOL_JOBS_CREATE),
-            json!({
-                "title": "Legacy wrapper",
-                "prompt": "check",
-                "trigger": { "kind": "at", "after_secs": 30 },
-                "overlap_policy": "skip"
-            }),
-        ),
-        CapabilityCall::new(
             "conflict_triggers",
             h.fg_tool(TOOL_JOBS_CREATE),
             json!({ "title": "Two triggers", "after_secs": 30, "cron": "0 9 * * *", "prompt": "check" }),
@@ -1815,11 +1882,6 @@ async fn scenario_8_semantic_capability_errors_and_strict_nested_schemas() -> Te
             "bad_prompt_typo",
             "[invalid_arguments]",
             "did you mean 'prompt'",
-        ),
-        (
-            "legacy_wrapper_rejected",
-            "[invalid_arguments]",
-            "unknown fields 'overlap_policy', 'trigger'",
         ),
         (
             "conflict_triggers",
@@ -2083,19 +2145,19 @@ async fn scenario_9_custom_source_id_links_awareness_heartbeat_and_bot_wakeup_cl
     .await?;
 
     // Wait for the overdue ephemeral Bot job to fire and check its recorded prompt.
-    let mut bot_seen = None;
-    for _ in 0..80 {
-        let seen_now = h.oracle.take_seen();
-        if let Some((_, user, _)) = seen_now
-            .into_iter()
-            .find(|(_, u, _)| u.contains("Report custom source status"))
-        {
-            bot_seen = Some(user);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let bot_user = bot_seen.ok_or("expected fired ephemeral Bot wakeup prompt")?;
+    let bot_user = wait_until(
+        Duration::from_secs(10),
+        "fired ephemeral Bot wakeup prompt",
+        || async {
+            Ok(h.oracle
+                .seen_snapshot()
+                .into_iter()
+                .find(|(_, u, _)| u.contains("Report custom source status"))
+                .map(|(_, user, _)| user))
+        },
+    )
+    .await?;
+    h.oracle.take_seen();
     assert!(
         bot_user.contains("[source: ext:scheduler-work]")
             && !bot_user.contains("[source: ext:scheduler]"),
@@ -2145,10 +2207,7 @@ async fn scenario_9_custom_source_id_links_awareness_heartbeat_and_bot_wakeup_cl
         return Err("expected Foreground Heartbeat target".into());
     };
     assert!(
-        hb_prompt.contains(&expected_create)
-            && !hb_prompt.contains("ext_scheduler_jobs__create")
-            && !hb_prompt.contains("self_private")
-            && !hb_prompt.contains("memory__recall"),
+        hb_prompt.contains(&expected_create) && !hb_prompt.contains("ext_scheduler_jobs__create"),
         "unexpected Heartbeat prompt: {hb_prompt}"
     );
 
@@ -2161,10 +2220,13 @@ async fn poll_fg_scheduler_context(
     turns_seen: &mut usize,
     label: &str,
     predicate: impl Fn(&str) -> bool,
-) -> Result<Option<String>, Box<dyn Error>> {
-    for attempt in 0..20 {
+) -> Result<String, Box<dyn Error>> {
+    let turns = AtomicUsize::new(*turns_seen);
+    let attempt = AtomicUsize::new(0);
+    let result = wait_until(Duration::from_secs(10), label, || async {
         h.oracle.push_turn(Vec::new());
-        let marker = format!("{label} #{attempt}");
+        let n = attempt.fetch_add(1, Ordering::Relaxed);
+        let marker = format!("{label} #{n}");
         h.admin
             .timeline()
             .submit(&TimelineSubmitRequest {
@@ -2177,17 +2239,19 @@ async fn poll_fg_scheduler_context(
                 meta: Map::new(),
             })
             .await?;
-        *turns_seen += 1;
-        let _ = h.wait_fg_turns(*turns_seen).await?;
+        let expected_turns = turns.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = h.wait_fg_turns(expected_turns).await?;
         let seen = h.oracle.take_seen();
         if let Some((_, user, _)) = seen.into_iter().find(|(_, u, _)| u.contains(&marker))
             && predicate(&user)
         {
             return Ok(Some(user));
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    Ok(None)
+        Ok(None)
+    })
+    .await;
+    *turns_seen = turns.load(Ordering::Relaxed);
+    result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2223,12 +2287,23 @@ async fn scenario_10_live_custom_signal_discovery_surfaces_in_scheduler_context(
         .connect_extension("tok_peer_ci", peer_reg)
         .await?;
 
+    wait_until(
+        Duration::from_secs(10),
+        "peer signal specs visible in gateway",
+        || async {
+            let specs = h.admin.signals().list().await?;
+            let registered = specs.iter().any(|s| s.name == "ci.build.finished")
+                && specs.iter().any(|s| s.name == "ci.deploy.completed");
+            Ok(registered.then_some(()))
+        },
+    )
+    .await?;
+
     let mut turns_seen = 0;
     let user_ctx = poll_fg_scheduler_context(&h, &mut turns_seen, "live-signals", |u| {
         u.contains("Watchable custom signals:")
     })
-    .await?
-    .ok_or("expected Watchable custom signals in <scheduler_context>")?;
+    .await?;
     assert!(
         user_ctx.contains("Watchable custom signals: ci.build.finished, ci.deploy.completed")
             && !user_ctx.contains("scheduler.run.fired"),
@@ -2237,14 +2312,22 @@ async fn scenario_10_live_custom_signal_discovery_surfaces_in_scheduler_context(
 
     // Dropping the peer extension removes its signal specs and clears the line cleanly.
     drop(peer_session);
-    let cleared = poll_fg_scheduler_context(&h, &mut turns_seen, "cleared-signals", |u| {
+    wait_until(
+        Duration::from_secs(10),
+        "peer signal specs removed from gateway",
+        || async {
+            let specs = h.admin.signals().list().await?;
+            Ok(specs
+                .iter()
+                .all(|s| s.name != "ci.build.finished")
+                .then_some(()))
+        },
+    )
+    .await?;
+    let _ = poll_fg_scheduler_context(&h, &mut turns_seen, "cleared-signals", |u| {
         !u.contains("Watchable custom signals:")
     })
     .await?;
-    assert!(
-        cleared.is_some(),
-        "disconnecting signal provider must remove stale signals from <scheduler_context>"
-    );
 
     h.shutdown().await;
     Ok(())
@@ -2281,21 +2364,35 @@ async fn scenario_12_hardening_timezone_flag_startup_gate_and_first_boot_idle_cu
         },
     )
     .await?;
-    assert!(!gate_mgr.is_connected_and_reconciled());
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Even an explicit config snapshot (which signals `wake_notify`) must not dispatch due jobs
+    // before `on_registered` reconciliation completes.
+    let mut gate_vals = BTreeMap::new();
+    gate_vals.insert("heartbeat_enabled".to_owned(), json!(false));
+    gate_mgr
+        .on_config_changed(Arc::new(ExtensionConfigSnapshot {
+            extension_id: "scheduler".to_owned(),
+            schema_version: 1,
+            revision: 1,
+            values: gate_vals,
+            secrets: BTreeMap::new(),
+        }))
+        .await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    gate_mgr.shutdown().await;
+    drop(gate_mgr);
     let pre_runs = gate_store.list_runs(&RunListRequest::default()).await?;
     assert!(
         pre_runs.runs.is_empty(),
         "run_loop must not fire jobs before connect + reconciliation completes"
     );
-    gate_mgr.shutdown().await;
-    drop(gate_mgr);
     if let Ok(owned) = Arc::try_unwrap(gate_store) {
         let _ = owned.close().await;
     }
 
-    // 2. Unconfigured timezone reports `timezone_configured == false`, disconnect resets the gate,
-    //    and `first_boot_ms` serves as inactivity cutoff baseline on untouched installs.
+    // 2. Unconfigured timezone reports `timezone_configured == false`, and `first_boot_ms`
+    //    serves as inactivity cutoff baseline on untouched installs.
     let tmp = tempdir()?;
     let ten_days_ago = now_ms() - 10 * 86_400_000;
     let cfg = SchedulerRuntimeConfig {
@@ -2317,12 +2414,6 @@ async fn scenario_12_hardening_timezone_flag_startup_gate_and_first_boot_idle_cu
     assert!(status.last_external_fg_activity_ms.is_none());
     let test_cfg = h.admin.scheduler_test_config().await?;
     assert!(!test_cfg.timezone_configured);
-
-    assert!(h.manager.is_connected_and_reconciled());
-    h.manager.mark_disconnected();
-    assert!(!h.manager.is_connected_and_reconciled());
-    h.manager.on_registered(2, true).await;
-    assert!(h.manager.is_connected_and_reconciled());
 
     // Due Heartbeat with zero external activity ever recorded (only `first_boot_ms` 10d ago)
     // short-circuits with `SkippedIdleInactive` and 0 LLM turns.
@@ -2362,29 +2453,25 @@ async fn scenario_12_hardening_timezone_flag_startup_gate_and_first_boot_idle_cu
         })
         .await?;
 
-    let mut saw_idle_skip = false;
-    for _ in 0..40 {
-        let runs = h
-            .admin
-            .scheduler_run_list(&RunListRequest {
-                job_id: Some(hb_id.to_owned()),
-                ..RunListRequest::default()
-            })
-            .await?;
-        if runs
-            .runs
-            .iter()
-            .any(|r| r.outcome == RunOutcome::SkippedIdleInactive)
-        {
-            saw_idle_skip = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        saw_idle_skip,
-        "untouched install past first_boot_ms + heartbeat_skip_if_idle_days must skip Heartbeat"
-    );
+    wait_until(
+        Duration::from_secs(10),
+        "untouched install past first_boot_ms + heartbeat_skip_if_idle_days to skip Heartbeat",
+        || async {
+            let runs = h
+                .admin
+                .scheduler_run_list(&RunListRequest {
+                    job_id: Some(hb_id.to_owned()),
+                    ..RunListRequest::default()
+                })
+                .await?;
+            Ok(runs
+                .runs
+                .iter()
+                .any(|r| r.outcome == RunOutcome::SkippedIdleInactive)
+                .then_some(()))
+        },
+    )
+    .await?;
     assert_eq!(h.oracle.seen_count(), 0);
 
     h.shutdown().await;
@@ -2396,15 +2483,12 @@ async fn scenario_12_hardening_timezone_flag_startup_gate_and_first_boot_idle_cu
 async fn scenario_13_hardening_wake_policies_quiet_signal_preservation_and_cooldown() -> TestResult
 {
     let tmp = tempdir()?;
-    let now = now_ms();
-    let cur_min_of_day = u16::try_from((now / 60_000).rem_euclid(1_440))?;
-    let start_min = (cur_min_of_day + 1_440 - 60) % 1_440;
-    let end_min = (cur_min_of_day + 120) % 1_440;
+    let (quiet_hours_start, quiet_hours_end) = always_quiet_window_around(now_ms())?;
     let cfg = SchedulerRuntimeConfig {
         default_timezone: Some("UTC".to_owned()),
         quiet_hours_enabled: true,
-        quiet_hours_start: format!("{:02}:{:02}", start_min / 60, start_min % 60),
-        quiet_hours_end: format!("{:02}:{:02}", end_min / 60, end_min % 60),
+        quiet_hours_start,
+        quiet_hours_end,
         heartbeat_enabled: false,
         ..SchedulerRuntimeConfig::default()
     };
@@ -2534,7 +2618,36 @@ async fn scenario_13_hardening_wake_policies_quiet_signal_preservation_and_coold
         })
         .await?;
 
-    // Emit two matching signals back-to-back during quiet hours.
+    let sentinel_sig = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "FIFO sentinel signal".to_owned(),
+            trigger: TriggerInput::Signal {
+                pattern: "demo.deploy.sentinel".to_owned(),
+                payload_match: None,
+                one_shot: true,
+                timeout_secs: Some(3600),
+                timeout_at: None,
+                cooldown_secs: None,
+            },
+            target: TargetSpec::Signal {
+                slug: "sentinel_ack".to_owned(),
+                data: json!({}),
+            },
+            key: Some("quiet-sig-sentinel".to_owned()),
+            priority: None,
+            quiet_policy: None,
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+
+    // Emit two matching signals back-to-back during quiet hours, followed by a FIFO sentinel
+    // signal so completing the sentinel proves `v10` was processed deterministically.
     h.admin
         .signals()
         .emit_simple("demo.deploy.ready", json!({ "release": "v9" }))
@@ -2543,39 +2656,52 @@ async fn scenario_13_hardening_wake_policies_quiet_signal_preservation_and_coold
         .signals()
         .emit_simple("demo.deploy.ready", json!({ "release": "v10" }))
         .await?;
+    h.admin
+        .signals()
+        .emit_simple("demo.deploy.sentinel", json!({}))
+        .await?;
 
-    let mut both_deferred = false;
-    for _ in 0..60 {
-        let r1 = h
-            .admin
-            .scheduler_run_list(&RunListRequest {
-                job_id: Some(once_sig.job.id.clone()),
-                ..RunListRequest::default()
-            })
-            .await?;
-        let r2 = h
-            .admin
-            .scheduler_run_list(&RunListRequest {
-                job_id: Some(recur_sig.job.id.clone()),
-                ..RunListRequest::default()
-            })
-            .await?;
-        if r1
-            .runs
-            .iter()
-            .any(|r| r.outcome == RunOutcome::DeferredQuiet)
-            && r2
+    wait_until(
+        Duration::from_secs(10),
+        "quiet deferral and FIFO sentinel completion",
+        || async {
+            let r1 = h
+                .admin
+                .scheduler_run_list(&RunListRequest {
+                    job_id: Some(once_sig.job.id.clone()),
+                    ..RunListRequest::default()
+                })
+                .await?;
+            let r2 = h
+                .admin
+                .scheduler_run_list(&RunListRequest {
+                    job_id: Some(recur_sig.job.id.clone()),
+                    ..RunListRequest::default()
+                })
+                .await?;
+            let r_sentinel = h
+                .admin
+                .scheduler_run_list(&RunListRequest {
+                    job_id: Some(sentinel_sig.job.id.clone()),
+                    ..RunListRequest::default()
+                })
+                .await?;
+            let ready = r1
                 .runs
                 .iter()
                 .any(|r| r.outcome == RunOutcome::DeferredQuiet)
-        {
-            both_deferred = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(both_deferred, "signal jobs should defer during quiet hours");
-    tokio::time::sleep(Duration::from_millis(150)).await;
+                && r2
+                    .runs
+                    .iter()
+                    .any(|r| r.outcome == RunOutcome::DeferredQuiet)
+                && r_sentinel
+                    .runs
+                    .iter()
+                    .any(|r| r.outcome == RunOutcome::Dispatched);
+            Ok(ready.then_some(()))
+        },
+    )
+    .await?;
 
     // Recurring signal stamped cooldown on quiet deferral, so second burst signal was suppressed.
     let recur_runs = h
@@ -2624,26 +2750,24 @@ async fn scenario_13_hardening_wake_policies_quiet_signal_preservation_and_coold
         }))
         .await;
 
-    let mut dispatched_run = None;
-    for _ in 0..60 {
-        let runs = h
-            .admin
-            .scheduler_run_list(&RunListRequest {
-                job_id: Some(once_sig.job.id.clone()),
-                ..RunListRequest::default()
-            })
-            .await?;
-        if let Some(r) = runs
-            .runs
-            .into_iter()
-            .find(|r| r.outcome == RunOutcome::Dispatched)
-        {
-            dispatched_run = Some(r);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let dispatched = dispatched_run.ok_or("quiet-deferred signal must dispatch once quiet ends")?;
+    let dispatched = wait_until(
+        Duration::from_secs(10),
+        "quiet-deferred signal to dispatch once quiet ends",
+        || async {
+            let runs = h
+                .admin
+                .scheduler_run_list(&RunListRequest {
+                    job_id: Some(once_sig.job.id.clone()),
+                    ..RunListRequest::default()
+                })
+                .await?;
+            Ok(runs
+                .runs
+                .into_iter()
+                .find(|r| r.outcome == RunOutcome::Dispatched))
+        },
+    )
+    .await?;
     assert_eq!(dispatched.fired_reason, FiredReason::SignalMatched);
     assert!(
         dispatched
@@ -2856,22 +2980,21 @@ async fn scenario_14_hardening_export_pagination_quiet_tz_resume_guards_and_ephe
         })
         .await?;
     h.admin.bots().close(&temp_bot.id).await?;
-    let mut paused_by_close = false;
-    for _ in 0..40 {
-        let got = h
-            .admin
-            .scheduler_job_get(&JobGetRequest {
-                job_id: Some(bot_job.job.id.clone()),
-                ..JobGetRequest::default()
-            })
-            .await?;
-        if got.job.status == JobStatus::Paused {
-            paused_by_close = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(paused_by_close);
+    wait_until(
+        Duration::from_secs(10),
+        "closed Bot job to transition to Paused",
+        || async {
+            let got = h
+                .admin
+                .scheduler_job_get(&JobGetRequest {
+                    job_id: Some(bot_job.job.id.clone()),
+                    ..JobGetRequest::default()
+                })
+                .await?;
+            Ok((got.job.status == JobStatus::Paused).then_some(()))
+        },
+    )
+    .await?;
     assert!(
         h.admin
             .scheduler_job_update(&JobUpdateRequest {

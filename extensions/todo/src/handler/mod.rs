@@ -12,7 +12,6 @@
 mod schema;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use proto::actor::Actor;
@@ -46,17 +45,12 @@ use crate::store::TodoStore;
 /// Top-level single-Bot todo extension runtime implementing [`sdk::ExtensionHandler`].
 pub struct TodoManager {
     service: Arc<TodoService>,
-    registered_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for TodoManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TodoManager")
             .field("service", &self.service)
-            .field(
-                "registered_epoch",
-                &self.registered_epoch.load(Ordering::Relaxed),
-            )
             .finish()
     }
 }
@@ -70,22 +64,12 @@ impl TodoManager {
         fallback_config: TodoRuntimeConfig,
     ) -> Result<Self> {
         let service = TodoService::spawn(store, omachine, own_source_id, fallback_config).await?;
-        Ok(Self {
-            service,
-            registered_epoch: AtomicU64::new(0),
-        })
+        Ok(Self { service })
     }
 
     /// Gracefully stops background maintenance tasks before closing `todo.db`.
     pub async fn shutdown(&self) {
         self.service.shutdown().await;
-    }
-
-    /// Returns the latest completed Extension Plane registration epoch (`0` before first handshake).
-    #[inline]
-    #[must_use]
-    pub fn registered_epoch(&self) -> u64 {
-        self.registered_epoch.load(Ordering::Acquire)
     }
 
     /// Builds the complete [`ExtensionRegistration`] handshake for `WS /v1/extension`.
@@ -236,7 +220,6 @@ impl TodoManager {
 #[async_trait]
 impl ExtensionHandler for TodoManager {
     async fn on_registered(&self, epoch: u64, reconnected: bool) {
-        self.registered_epoch.store(epoch, Ordering::Release);
         debug!(epoch, reconnected, "todo extension registered");
     }
 

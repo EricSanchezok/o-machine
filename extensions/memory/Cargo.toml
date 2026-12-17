@@ -89,7 +89,7 @@ gateway = { workspace = true, features = ["server"] }
 kernel.workspace = true
 storage = { workspace = true, features = ["in-memory"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 toml.workspace = true
 
 [lints]

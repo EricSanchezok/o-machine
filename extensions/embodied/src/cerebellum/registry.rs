@@ -101,7 +101,8 @@ pub(crate) struct StepExecutionError {
 pub(crate) struct CerebellumRegistry {
     host: Arc<dyn EmbodiedHostPort>,
     vault: Arc<EmbodiedVault>,
-    http: reqwest::Client,
+    loopback_http: reqwest::Client,
+    remote_http: reqwest::Client,
     discovery_cache: ModelDiscoveryCache,
     circuit_cooldown: Duration,
     specs: RwLock<BTreeMap<String, CerebellumSpec>>,
@@ -126,19 +127,33 @@ impl CerebellumRegistry {
     /// Creates an empty registry backed by `host` (`StateStore`) and `vault` (`EmbodiedVault`).
     #[must_use]
     pub(crate) fn new(host: Arc<dyn EmbodiedHostPort>, vault: Arc<EmbodiedVault>) -> Self {
-        let http = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let build_http = |no_proxy: bool| {
+            let mut builder = reqwest::Client::builder()
+                .pool_idle_timeout(Duration::from_secs(60))
+                .tcp_nodelay(true);
+            if no_proxy {
+                builder = builder.no_proxy();
+            }
+            builder.build().unwrap_or_else(|_| reqwest::Client::new())
+        };
         Self {
             host,
             vault,
-            http,
+            loopback_http: build_http(true),
+            remote_http: build_http(false),
             discovery_cache: ModelDiscoveryCache::new(),
             circuit_cooldown: DEFAULT_CIRCUIT_COOLDOWN,
             specs: RwLock::new(BTreeMap::new()),
             mode_defaults: RwLock::new(BTreeMap::new()),
             health: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    fn http_for(&self, endpoint: &str) -> &reqwest::Client {
+        if is_loopback_url(endpoint) {
+            &self.loopback_http
+        } else {
+            &self.remote_http
         }
     }
 
@@ -261,8 +276,12 @@ impl CerebellumRegistry {
         req: &CerebellumDiscoverModelsRequest,
         cancel: &CancelToken,
     ) -> Result<CerebellumDiscoverModelsResponse> {
+        let http = req
+            .endpoint
+            .as_deref()
+            .map_or(&self.remote_http, |ep| self.http_for(ep));
         self.discovery_cache
-            .discover(&self.http, req, self.host.now_ms(), cancel)
+            .discover(http, req, self.host.now_ms(), cancel)
             .await
     }
 
@@ -612,7 +631,7 @@ impl CerebellumRegistry {
                 let api_key = self.vault.get_cerebellum_secret(&id);
                 let timeout =
                     Duration::from_millis(spec.timeout_ms.unwrap_or(default_timeout_ms).max(1_000));
-                let driver = build_driver(spec.protocol, self.http.clone());
+                let driver = build_driver(spec.protocol, self.http_for(&spec.endpoint).clone());
                 let report = driver
                     .probe(
                         &spec,
@@ -712,7 +731,10 @@ impl CerebellumRegistry {
                 .unwrap_or(default_timeout_ms)
                 .max(1_000),
         );
-        let driver = build_driver(ephemeral.protocol, self.http.clone());
+        let driver = build_driver(
+            ephemeral.protocol,
+            self.http_for(&ephemeral.endpoint).clone(),
+        );
         let mut report = driver
             .probe(&ephemeral, api_key_owned.as_deref(), timeout, cancel)
             .await?;
@@ -973,7 +995,7 @@ impl CerebellumRegistry {
             return;
         }
         let api_key = self.vault.get_cerebellum_secret(cerebellum_id);
-        let driver = build_driver(spec.protocol, self.http.clone());
+        let driver = build_driver(spec.protocol, self.http_for(&spec.endpoint).clone());
         let timeout = Duration::from_millis(spec.timeout_ms.unwrap_or(2_000));
         if let Err(err) = driver
             .reset_session(
@@ -1002,7 +1024,7 @@ impl CerebellumRegistry {
     ) -> Result<CerebellumStepResponse> {
         let api_key = self.vault.get_cerebellum_secret(&spec.id);
         let timeout = Duration::from_millis(spec.timeout_ms.unwrap_or(default_timeout_ms));
-        let driver = build_driver(spec.protocol, self.http.clone());
+        let driver = build_driver(spec.protocol, self.http_for(&spec.endpoint).clone());
         driver
             .step(
                 spec,
@@ -1107,4 +1129,16 @@ fn build_failover_request(
         fb_req.perception.frames.clear();
     }
     fb_req
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => std::net::IpAddr::V6(v6).to_canonical().is_loopback(),
+        None => false,
+    }
 }

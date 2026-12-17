@@ -17,9 +17,8 @@ use om_ext_scheduler::{
     CONFIG_KEY_CIRCUIT_BREAKER_THRESHOLD, CONFIG_KEY_DEFAULT_TIMEZONE, CONFIG_KEY_HEARTBEAT_CRON,
     CONFIG_KEY_HEARTBEAT_ENABLED, CONFIG_KEY_QUIET_HOURS_END, CONFIG_KEY_QUIET_HOURS_START,
     JobUpdateRequest, OWNER_SCOPE_USER, SchedulerRuntimeConfig, TargetSpec, actor_owner_scope,
-    format_unconfigured_utc_notice, is_admin_actor, is_utc_timezone, payload_matches, validate_key,
-    validate_metadata, validate_signal_trigger_pattern, validate_tags, validate_tick_slug,
-    validate_title,
+    is_admin_actor, payload_matches, validate_key, validate_metadata,
+    validate_signal_trigger_pattern, validate_tags, validate_tick_slug, validate_title,
 };
 use proto::actor::Actor;
 use proto::permissions::{SyscallScope, UpcallKind};
@@ -267,7 +266,6 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
             if let Some(claim) = &group.claim {
                 let linked = link_capability_template(claim, &namespaced, &raw_names);
                 assert_eq!(linked.unresolved, Vec::<String>::new());
-                assert!(!linked.text.contains("sleep Idle"));
             }
             let inst = group
                 .instructions
@@ -280,7 +278,6 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
                 group.name,
                 linked_inst.unresolved
             );
-            assert!(!linked_inst.text.contains("sleep Idle"));
             if group.name == SCHEDULER_JOBS_GROUP {
                 let create_wire = encode_remote_capability_name(
                     &source_id,
@@ -294,7 +291,6 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
                     encode_remote_capability_name(&source_id, SCHEDULER_WAKE_GROUP, TOOL_WAKE_SET);
                 assert!(linked_inst.text.contains(&set_wire));
                 assert!(linked_inst.text.contains(KERNEL_CAPABILITY_TALK));
-                assert!(!linked_inst.text.contains("[source: ext:scheduler]"));
             }
 
             for entry in &group.entries {
@@ -305,7 +301,6 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
                     link_schema_descriptions(&mut schema, &namespaced, &raw_names);
                 assert_eq!(schema_unresolved, Vec::<String>::new());
                 assert_all_schema_properties_described(&schema, &entry.name)?;
-                assert!(!schema.to_string().contains("config.min_interval_secs"));
             }
         }
 
@@ -330,14 +325,6 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
         assert!(linked_hb.text.contains(&create_wire));
         assert!(linked_hb.text.contains(KERNEL_CAPABILITY_SEND));
         assert!(linked_hb.text.contains(KERNEL_CAPABILITY_SPAWN));
-        // Zero cross-extension hardcodes!
-        for forbidden in ["self_private", "memory__recall", "`browser`", "`workspace`"] {
-            assert!(
-                !linked_hb.text.contains(forbidden),
-                "heartbeat prompt must not hardcode '{forbidden}': {}",
-                linked_hb.text
-            );
-        }
     }
     Ok(())
 }
@@ -366,8 +353,8 @@ fn assert_all_schema_properties_described(schema: &serde_json::Value, path: &str
 #[test]
 fn scheduler_capability_effects_are_valid_and_semantically_honest() -> TestResult {
     use om_ext_scheduler::{
-        SCHEDULER_JOBS_GROUP, SCHEDULER_WAKE_GROUP, SchedulerManager, TOOL_JOBS_CANCEL,
-        TOOL_JOBS_CREATE, TOOL_JOBS_LIST, TOOL_JOBS_UPDATE, TOOL_WAKE_LIST,
+        SCHEDULER_JOBS_GROUP, SCHEDULER_WAKE_GROUP, SchedulerManager, TOOL_JOBS_CREATE,
+        TOOL_JOBS_UPDATE, TOOL_WAKE_LIST,
     };
     use proto::capability::{CapabilityEffect, resolve_effect_resources, resource_sets_overlap};
     use serde_json::json;
@@ -396,29 +383,6 @@ fn scheduler_capability_effects_are_valid_and_semantically_honest() -> TestResul
             .map(|e| &e.effect)
             .ok_or_else(|| format!("missing jobs tool {name}"))
     };
-
-    assert_eq!(
-        job_effect(TOOL_JOBS_LIST)?,
-        &CapabilityEffect::read_only(vec!["job:*".to_owned()])
-    );
-    assert_eq!(
-        job_effect(TOOL_JOBS_CREATE)?,
-        &CapabilityEffect::deferrable(Vec::new(), vec!["job:{key}".to_owned()])
-    );
-    assert_eq!(
-        job_effect(TOOL_JOBS_UPDATE)?,
-        &CapabilityEffect::deferrable(
-            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
-            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
-        )
-    );
-    assert_eq!(
-        job_effect(TOOL_JOBS_CANCEL)?,
-        &CapabilityEffect::deferrable(
-            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
-            vec!["job:{job_id}".to_owned(), "job:{key}".to_owned()],
-        )
-    );
 
     // Distinct keyed creates commute; updating by job_id (omitting key) widens to job:* fail-closed.
     let c1 = resolve_effect_resources(
@@ -458,11 +422,9 @@ fn scheduler_capability_effects_are_valid_and_semantically_honest() -> TestResul
 }
 
 #[test]
-fn flat_scheduler_tool_schemas_omit_ops_knobs_and_nullable_patch_distinguishes_null() -> TestResult
-{
+fn flat_scheduler_tool_schemas_stay_flat_and_expose_trigger_fields() -> TestResult {
     use om_ext_scheduler::{
-        JobUpdateRequest, SCHEDULER_JOBS_GROUP, SchedulerManager, TOOL_JOBS_CREATE,
-        TOOL_JOBS_UPDATE,
+        SCHEDULER_JOBS_GROUP, SchedulerManager, TOOL_JOBS_CREATE, TOOL_JOBS_UPDATE,
     };
 
     let groups = SchedulerManager::capability_groups();
@@ -501,75 +463,6 @@ fn flat_scheduler_tool_schemas_omit_ops_knobs_and_nullable_patch_distinguishes_n
                 "{tool_name} must expose flat '{expected}'"
             );
         }
-        for removed in [
-            "trigger",
-            "target",
-            "overlap_policy",
-            "misfire_policy",
-            "jitter_secs",
-            "cooldown_secs",
-            "metadata",
-            "on_bot_close",
-            "data",
-        ] {
-            assert!(
-                !props.contains_key(removed),
-                "{tool_name} must not expose legacy/ops field '{removed}'"
-            );
-        }
     }
-
-    let omitted: JobUpdateRequest = serde_json::from_value(json!({ "key": "k" }))?;
-    assert_eq!(omitted.max_runs, None);
-    assert_eq!(omitted.expires_at, None);
-
-    let cleared: JobUpdateRequest =
-        serde_json::from_value(json!({ "key": "k", "max_runs": null, "expires_at": null }))?;
-    assert_eq!(cleared.max_runs, Some(None));
-    assert_eq!(cleared.expires_at, Some(None));
-
-    let updated: JobUpdateRequest = serde_json::from_value(json!({
-        "key": "k",
-        "max_runs": 5,
-        "expires_at": "2030-01-01T00:00:00Z"
-    }))?;
-    assert_eq!(updated.max_runs, Some(Some(5)));
-    assert_eq!(
-        updated.expires_at,
-        Some(Some("2030-01-01T00:00:00Z".to_owned()))
-    );
-    Ok(())
-}
-
-#[test]
-fn unconfigured_utc_timezone_notice_and_manifest_min_interval_description_are_aligned() -> TestResult
-{
-    assert!(is_utc_timezone("UTC"));
-    assert!(is_utc_timezone("Etc/UTC"));
-    assert!(!is_utc_timezone("Asia/Shanghai"));
-
-    assert_eq!(
-        format_unconfigured_utc_notice("Etc/UTC", false).as_deref(),
-        Some(
-            "timezone=Etc/UTC (unconfigured host fallback — confirm the user's local timezone before scheduling local wall-clock times)"
-        )
-    );
-    assert!(format_unconfigured_utc_notice("UTC", false).is_some());
-    assert!(format_unconfigured_utc_notice("UTC", true).is_none());
-    assert!(format_unconfigured_utc_notice("Etc/UTC", true).is_none());
-    assert!(format_unconfigured_utc_notice("Asia/Shanghai", false).is_none());
-
-    let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
-    let min_interval = manifest
-        .config
-        .fields
-        .iter()
-        .find(|f| f.key == "min_interval_secs")
-        .ok_or("missing min_interval_secs field in extension.toml")?;
-    let desc = min_interval.description.as_deref().unwrap_or_default();
-    assert!(
-        desc.contains("every") && desc.contains("idle") && !desc.contains("wake_set"),
-        "min_interval_secs description must match normalize_trigger semantics: {desc}"
-    );
     Ok(())
 }

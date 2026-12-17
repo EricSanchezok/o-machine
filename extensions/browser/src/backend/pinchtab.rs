@@ -267,18 +267,23 @@ impl PinchTabBackend {
             *slot = Some(spawned);
         }
 
-        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        let startup_timeout = self.config.startup_timeout.unwrap_or(STARTUP_TIMEOUT);
+        let deadline = Instant::now() + startup_timeout;
         while Instant::now() < deadline {
             if self.shutting_down.load(Ordering::SeqCst) {
                 self.kill_and_clear_child().await;
                 return Err(BrowserError::Cancelled);
             }
-            if let Ok(resp) = self
-                .http
-                .get(format!("{}/health", self.base_url))
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
+            let probe_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(2));
+            if !probe_timeout.is_zero()
+                && let Ok(resp) = self
+                    .http
+                    .get(format!("{}/health", self.base_url))
+                    .timeout(probe_timeout)
+                    .send()
+                    .await
                 && resp.status().is_success()
             {
                 return Ok(());
@@ -297,13 +302,16 @@ impl PinchTabBackend {
                     "pinchtab server exited prematurely during startup ({status})"
                 )));
             }
-            tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(HEALTH_POLL_INTERVAL.min(remaining)).await;
         }
 
         self.kill_and_clear_child().await;
         Err(BrowserError::Backend(format!(
-            "pinchtab server did not become healthy within {}s on 127.0.0.1:{}",
-            STARTUP_TIMEOUT.as_secs(),
+            "pinchtab server did not become healthy within {startup_timeout:?} on 127.0.0.1:{}",
             self.port
         )))
     }

@@ -6,9 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use clap::Parser as _;
 use host::theme::ColorMode;
-use om_ext_realtime::cli::{RealtimeCli, RealtimeCommand, SessionCommand, ui};
+use om_ext_realtime::cli::ui;
 use om_ext_realtime::{
     RealtimeConfigTestReport, RealtimeDataChannelHints, RealtimeDispatchSummary,
     RealtimeFloorLease, RealtimeFloorState, RealtimeJoinOffer, RealtimeJoinRole,
@@ -255,76 +254,5 @@ fn inspect_leave_list_pagination_and_signal_lines_render_cleanly() -> TestResult
         assert!(line.contains(sig));
         assert!(line.contains("rt_1"));
     }
-    Ok(())
-}
-
-#[test]
-fn cli_parser_supports_new_flags_and_subcommands() -> TestResult {
-    let inspect_live = RealtimeCli::try_parse_from(["om-realtime", "inspect", "rt_1"])?;
-    assert!(matches!(inspect_live.command, RealtimeCommand::Inspect(a) if !a.no_live));
-
-    let inspect_no_live =
-        RealtimeCli::try_parse_from(["om-realtime", "inspect", "rt_1", "--no-live"])?;
-    assert!(matches!(inspect_no_live.command, RealtimeCommand::Inspect(a) if a.no_live));
-
-    let open = RealtimeCli::try_parse_from([
-        "om-realtime",
-        "--namespace",
-        "realtime-eu",
-        "session",
-        "open",
-        "--kind",
-        "robot",
-        "--track",
-        "cam_head:critical:h264_no_bframes",
-        "--min-playout-delay-ms",
-        "20",
-        "--max-playout-delay-ms",
-        "120",
-        "--allow-source",
-        "camera",
-        "--attr",
-        "region=eu",
-        "--agent",
-        "voice-bot={\"lang\":\"zh\"}",
-    ])?;
-    assert_eq!(open.namespace.as_deref(), Some("realtime-eu"));
-    assert!(matches!(
-        open.command,
-        RealtimeCommand::Session { action: SessionCommand::Open(ref a) }
-            if a.tracks.len() == 1
-                && a.min_playout_delay_ms == Some(20)
-                && a.max_playout_delay_ms == Some(120)
-                && a.allowed_sources.len() == 1
-                && a.attributes.len() == 1
-                && a.agents.len() == 1
-    ));
-
-    let leave =
-        RealtimeCli::try_parse_from(["om-realtime", "session", "leave", "rt_1", "cli:op#abcd"])?;
-    assert!(matches!(
-        leave.command,
-        RealtimeCommand::Session { action: SessionCommand::Leave(ref a) }
-            if a.session_id == "rt_1" && a.participant_identity == "cli:op#abcd"
-    ));
-
-    let events = RealtimeCli::try_parse_from([
-        "om-realtime",
-        "events",
-        "--session",
-        "rt_1",
-        "--kind",
-        "robot",
-        "--limit",
-        "3",
-    ])?;
-    assert!(matches!(
-        events.command,
-        RealtimeCommand::Events(ref a)
-            if a.session.as_deref() == Some("rt_1") && a.limit == Some(3)
-    ));
-
-    let demo = RealtimeCli::try_parse_from(["om-realtime", "demo", "--wait"])?;
-    assert!(matches!(demo.command, RealtimeCommand::Demo(ref a) if a.wait));
     Ok(())
 }

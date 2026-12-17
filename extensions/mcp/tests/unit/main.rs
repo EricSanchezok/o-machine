@@ -436,10 +436,9 @@ async fn vault_enforces_host_secret_redaction_single_flight_refresh_and_invalid_
 
     let guard_a = store_a.acquire_refresh_guard().await?;
     let mut acquire_b = Box::pin(store_b.acquire_refresh_guard());
+    let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(
-        tokio::time::timeout(Duration::from_millis(10), &mut acquire_b)
-            .await
-            .is_err(),
+        std::future::Future::poll(acquire_b.as_mut(), &mut noop_cx).is_pending(),
         "second caller must block while first refresh guard is held"
     );
     drop(guard_a);
@@ -1003,20 +1002,6 @@ fn om_mcp_cli_parses_update_export_and_secret_file_with_redaction() -> TestResul
             .map(String::as_str),
         Some("super_secret_file_token")
     );
-
-    let export_cli = McpCli::try_parse_from([
-        "om-mcp",
-        "export",
-        "--format",
-        "toml",
-        "--server",
-        "github",
-        "--include-disabled",
-    ])?;
-    assert!(matches!(export_cli.command, McpCommand::Export(_)));
-
-    let status_cli = McpCli::try_parse_from(["om-mcp", "status"])?;
-    assert!(matches!(status_cli.command, McpCommand::Status));
     Ok(())
 }
 

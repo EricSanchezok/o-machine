@@ -13,7 +13,7 @@ use std::error::Error;
 use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use gateway::{GatewayServer, ServerConfig};
@@ -195,6 +195,7 @@ fn connect_mcp_extension(
         McpManagerConfig {
             workspace_dir: workspace,
             env,
+            handshake_timeout_override: None,
         },
     ));
     let shutdown = CancelToken::new();
@@ -267,6 +268,25 @@ async fn start_stdio_gateway(
     })
 }
 
+async fn wait_until<F, Fut>(
+    timeout: Duration,
+    label: &str,
+    mut pred: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred().await {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Err(format!("timed out after {timeout:?} waiting for {label}").into())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
@@ -311,15 +331,22 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
             ("OMACHINE_DATA_DIR".to_owned(), "/secret/data".to_owned()),
         ]),
     );
+    let mcp_source = SourceId::new("ext:mcp")?;
     let (mgr, ext_shutdown, ext_task) =
         connect_mcp_extension(&endpoint, ext_token, workspace.clone(), env_snap)?;
 
-    for _ in 0..400 {
-        if admin.mcp_list().await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until(
+        Duration::from_secs(5),
+        "initial MCP stdio extension registration",
+        || async {
+            kernel
+                .gateway()
+                .extension_session_epoch(&mcp_source)
+                .is_some()
+                && admin.mcp_list().await.is_ok()
+        },
+    )
+    .await?;
 
     let exe = std::env::current_exe()?;
     let spec = McpServerSpec {
@@ -353,17 +380,18 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
     assert_eq!(added.server.state, McpServerState::Ready);
     assert_eq!(added.server.tools_count, 1);
 
-    for _ in 0..320 {
-        if kernel
-            .capabilities()
-            .bot_capabilities()
-            .iter()
-            .any(|c| c.name == "ext_mcp_local_stdio__env_audit")
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until(
+        Duration::from_secs(5),
+        "capability ext_mcp_local_stdio__env_audit",
+        || async {
+            kernel
+                .capabilities()
+                .bot_capabilities()
+                .iter()
+                .any(|c| c.name == "ext_mcp_local_stdio__env_audit")
+        },
+    )
+    .await?;
 
     let audit_json = execute_env_audit_bot(&admin, &bundle).await?;
     let child_env_keys: BTreeSet<String> = audit_json["env_keys"]
@@ -399,11 +427,21 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
     assert_eq!(detail.secret_env_keys, vec!["VAULT_SECRET".to_owned()]);
 
     // Simulate reload: shut down first extension instance, boot second instance, call recover().
+    let prev_epoch = kernel.gateway().extension_session_epoch(&mcp_source);
     ext_shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(3), ext_task).await;
     mgr.shutdown().await;
 
-    verify_stdio_recovery(&endpoint, ext_token, &admin, workspace).await?;
+    verify_stdio_recovery(
+        &kernel,
+        &mcp_source,
+        prev_epoch,
+        &endpoint,
+        ext_token,
+        &admin,
+        workspace,
+    )
+    .await?;
 
     server.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
@@ -427,14 +465,20 @@ async fn execute_env_audit_bot(
         .await?;
     let bot_id = proto::BotId::new(resp["bot"]["id"].as_str().ok_or("missing id")?)?;
 
-    for _ in 0..800 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut settled = false;
+    while Instant::now() < deadline {
         if let Some(rec) = bundle.bots.get(&bot_id).await?
             && rec.status != BotStatus::Running
         {
             assert_eq!(rec.status, BotStatus::Idle);
+            settled = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !settled {
+        return Err(format!("timed out waiting for bot '{bot_id}' to settle").into());
     }
 
     let events = bundle
@@ -461,6 +505,9 @@ async fn execute_env_audit_bot(
 }
 
 async fn verify_stdio_recovery(
+    kernel: &Kernel,
+    mcp_source: &SourceId,
+    prev_epoch: Option<u64>,
     endpoint: &str,
     ext_token: &str,
     admin: &OMachineClient,
@@ -475,15 +522,27 @@ async fn verify_stdio_recovery(
             BTreeMap::from([("REF_VAL".to_owned(), "expanded_from_overlay".to_owned())]),
         ),
     )?;
+    wait_until(
+        Duration::from_secs(5),
+        "reconnected MCP stdio extension registration",
+        || async {
+            let epoch = kernel.gateway().extension_session_epoch(mcp_source);
+            epoch.is_some() && epoch != prev_epoch && admin.mcp_list().await.is_ok()
+        },
+    )
+    .await?;
     assert_eq!(mgr2.recover().await?, 1);
-    for _ in 0..500 {
-        if let Ok(detail) = admin.mcp_get("local_stdio").await
-            && detail.summary.state == McpServerState::Ready
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until(
+        Duration::from_secs(5),
+        "recovered local_stdio Ready state",
+        || async {
+            admin
+                .mcp_get("local_stdio")
+                .await
+                .is_ok_and(|detail| detail.summary.state == McpServerState::Ready)
+        },
+    )
+    .await?;
     assert_eq!(
         admin.mcp_get("local_stdio").await?.summary.state,
         McpServerState::Ready

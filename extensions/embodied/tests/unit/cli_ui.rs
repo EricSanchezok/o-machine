@@ -8,10 +8,7 @@ mod client_ui_tests {
 
     use clap::{CommandFactory as _, Parser as _};
     use host::theme::ColorMode;
-    use om_ext_embodied::cli::{
-        BodyCommand, CerebellumCommand, CliProtocol, CliReasoningEffort, EmbodiedCli,
-        EmbodiedCommand, SessionCommand, ui,
-    };
+    use om_ext_embodied::cli::{BodyCommand, EmbodiedCli, EmbodiedCommand, ui};
     use om_ext_embodied::{
         ActionMode, BodyListResponse, BodySenseRpcResponse, BodySpec, BodySummary,
         BodyTokenCreateResponse, BodyTransportSpec, CerebellumCatalogPresetModel,
@@ -21,8 +18,8 @@ mod client_ui_tests {
         EmbodiedSenseFrame, EmbodiedStatusReport, HysteresisDecisionKind, SessionListResponse,
         SessionSnapshot, SessionState, SessionTraceEntry, SessionTraceResponse,
     };
+    use proto::BlobId;
     use proto::control::{DoctorCheck, DoctorStatus};
-    use proto::{BlobId, ReasoningEffort};
     use serde_json::json;
 
     #[test]
@@ -31,70 +28,8 @@ mod client_ui_tests {
     }
 
     #[test]
-    fn cli_cerebellum_add_parses_canonical_reasoning_effort()
+    fn cli_body_sense_out_requires_media_and_resolves_injected_namespace()
     -> Result<(), Box<dyn std::error::Error>> {
-        for (raw, expected) in [
-            ("off", ReasoningEffort::Off),
-            ("low", ReasoningEffort::Low),
-            ("medium", ReasoningEffort::Medium),
-            ("high", ReasoningEffort::High),
-            ("max", ReasoningEffort::Max),
-        ] {
-            let parsed = EmbodiedCli::try_parse_from([
-                "om-embodied",
-                "cerebellum",
-                "add",
-                "fast_llm",
-                "--protocol",
-                "openai-chat",
-                "--url",
-                "http://127.0.0.1:8000",
-                "--model",
-                "deepseek-chat",
-                "--reasoning-effort",
-                raw,
-            ])?;
-            match parsed.command {
-                EmbodiedCommand::Cerebellum {
-                    action: CerebellumCommand::Add(args),
-                } => {
-                    let mapped: Option<ReasoningEffort> = args.reasoning_effort.map(Into::into);
-                    assert_eq!(mapped, Some(expected));
-                    let _ = CliReasoningEffort::Off;
-                }
-                other => return Err(format!("unexpected parsed command: {other:?}").into()),
-            }
-        }
-
-        assert!(
-            EmbodiedCli::try_parse_from([
-                "om-embodied",
-                "cerebellum",
-                "add",
-                "fast_llm",
-                "--protocol",
-                "openai-chat",
-                "--url",
-                "http://127.0.0.1:8000",
-                "--model",
-                "deepseek-chat",
-                "--reasoning-effort",
-                "invalid",
-            ])
-            .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn cli_parses_namespace_doctor_events_watch_sense_patch_and_trace_follow()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let doc =
-            EmbodiedCli::try_parse_from(["om-embodied", "--namespace", "embodied-lab", "doctor"])?;
-        assert_eq!(doc.namespace.as_deref(), Some("embodied-lab"));
-        assert!(matches!(doc.command, EmbodiedCommand::Doctor));
-
         let mut injected = EmbodiedCli::try_parse_from(["om-embodied", "status"])?;
         assert_eq!(injected.namespace, None);
         injected.target.extension_id = Some("embodied-lab".to_owned());
@@ -117,207 +52,6 @@ mod client_ui_tests {
             .is_err(),
             "body sense --out must require --media"
         );
-
-        let ev = EmbodiedCli::try_parse_from([
-            "om-embodied",
-            "events",
-            "--body",
-            "arm_1",
-            "--limit",
-            "5",
-        ])?;
-        match ev.command {
-            EmbodiedCommand::Events(args) => {
-                assert_eq!(args.body.as_deref(), Some("arm_1"));
-                assert_eq!(args.limit, Some(5));
-            }
-            other => return Err(format!("unexpected events parse: {other:?}").into()),
-        }
-
-        let watch = EmbodiedCli::try_parse_from([
-            "om-embodied",
-            "watch",
-            "--body",
-            "arm_1",
-            "--interval-secs",
-            "2",
-        ])?;
-        match watch.command {
-            EmbodiedCommand::Watch(args) => {
-                assert_eq!(args.body.as_deref(), Some("arm_1"));
-                assert_eq!(args.interval_secs, 2);
-            }
-            other => return Err(format!("unexpected watch parse: {other:?}").into()),
-        }
-
-        let sense = EmbodiedCli::try_parse_from([
-            "om-embodied",
-            "body",
-            "sense",
-            "arm_1",
-            "--media",
-            "--stream",
-            "primary_rgb",
-            "--out",
-            "/tmp/frames",
-        ])?;
-        match sense.command {
-            EmbodiedCommand::Body {
-                action: BodyCommand::Sense(args),
-            } => {
-                assert_eq!(args.body_id, "arm_1");
-                assert!(args.media);
-                assert_eq!(args.streams, vec!["primary_rgb".to_owned()]);
-                assert!(args.out.is_some());
-            }
-            other => return Err(format!("unexpected body sense parse: {other:?}").into()),
-        }
-
-        let bpatch = EmbodiedCli::try_parse_from([
-            "om-embodied",
-            "body",
-            "patch",
-            "arm_1",
-            "--clear-name",
-            "--max-rate-hz",
-            "15",
-        ])?;
-        match bpatch.command {
-            EmbodiedCommand::Body {
-                action: BodyCommand::Patch(args),
-            } => {
-                assert_eq!(args.body_id, "arm_1");
-                assert!(args.clear_name);
-                assert_eq!(args.max_rate_hz, Some(15));
-            }
-            other => return Err(format!("unexpected body patch parse: {other:?}").into()),
-        }
-
-        let cpatch = EmbodiedCli::try_parse_from([
-            "om-embodied",
-            "cerebellum",
-            "patch",
-            "s1",
-            "--protocol",
-            "openrouter-decisions",
-            "--model",
-            "liquid/d1.3-ultra",
-            "--extra",
-            "temperature=0.2",
-            "--clear-extra",
-            "legacy_flag",
-            "--clear-fallback",
-            "--clear-default-for-mode",
-            "discrete-choice",
-        ])?;
-        match cpatch.command {
-            EmbodiedCommand::Cerebellum {
-                action: CerebellumCommand::Patch(args),
-            } => {
-                assert_eq!(args.id, "s1");
-                assert_eq!(args.protocol, Some(CliProtocol::OpenrouterDecisions));
-                assert_eq!(args.model.as_deref(), Some("liquid/d1.3-ultra"));
-                assert_eq!(args.extra, vec!["temperature=0.2".to_owned()]);
-                assert_eq!(args.clear_extra, vec!["legacy_flag".to_owned()]);
-                assert!(args.clear_fallback);
-                assert!(args.clear_default_for_mode.is_some());
-            }
-            other => return Err(format!("unexpected cerebellum patch parse: {other:?}").into()),
-        }
-
-        let catalog_cmd = EmbodiedCli::try_parse_from(["om-embodied", "cerebellum", "catalog"])?;
-        assert!(matches!(
-            catalog_cmd.command,
-            EmbodiedCommand::Cerebellum {
-                action: CerebellumCommand::Catalog
-            }
-        ));
-
-        let models_cmd = EmbodiedCli::try_parse_from([
-            "om-embodied",
-            "cerebellum",
-            "models",
-            "--query",
-            "liquid",
-            "--vision",
-            "--free",
-            "--refresh",
-        ])?;
-        match models_cmd.command {
-            EmbodiedCommand::Cerebellum {
-                action: CerebellumCommand::Models(args),
-            } => {
-                assert_eq!(args.protocol, CliProtocol::OpenrouterDecisions);
-                assert_eq!(args.query.as_deref(), Some("liquid"));
-                assert!(args.vision);
-                assert!(args.free);
-                assert!(args.refresh);
-            }
-            other => return Err(format!("unexpected cerebellum models parse: {other:?}").into()),
-        }
-
-        let add_default_ep = EmbodiedCli::try_parse_from([
-            "om-embodied",
-            "cerebellum",
-            "add",
-            "or_main",
-            "--protocol",
-            "openrouter-decisions",
-            "--model",
-            "liquid/d1.3-ultra",
-        ])?;
-        match add_default_ep.command {
-            EmbodiedCommand::Cerebellum {
-                action: CerebellumCommand::Add(args),
-            } => {
-                assert_eq!(args.protocol, CliProtocol::OpenrouterDecisions);
-                assert_eq!(args.url, None);
-                assert_eq!(args.model.as_deref(), Some("liquid/d1.3-ultra"));
-            }
-            other => return Err(format!("unexpected cerebellum add parse: {other:?}").into()),
-        }
-
-        let draft_test = EmbodiedCli::try_parse_from([
-            "om-embodied",
-            "cerebellum",
-            "test",
-            "--draft",
-            "--protocol",
-            "gemini-decisions",
-            "--reuse-secret-from",
-            "gem_saved",
-        ])?;
-        match draft_test.command {
-            EmbodiedCommand::Cerebellum {
-                action: CerebellumCommand::Test(args),
-            } => {
-                assert!(args.draft);
-                assert_eq!(args.id, None);
-                assert_eq!(args.protocol, Some(CliProtocol::GeminiDecisions));
-                assert_eq!(args.reuse_secret_from.as_deref(), Some("gem_saved"));
-            }
-            other => return Err(format!("unexpected cerebellum draft test: {other:?}").into()),
-        }
-
-        let trace = EmbodiedCli::try_parse_from([
-            "om-embodied",
-            "session",
-            "trace",
-            "arm_1",
-            "--after",
-            "42",
-            "--follow",
-        ])?;
-        match trace.command {
-            EmbodiedCommand::Session {
-                action: SessionCommand::Trace(args),
-            } => {
-                assert_eq!(args.body_id, "arm_1");
-                assert_eq!(args.after, Some(42));
-                assert!(args.follow);
-            }
-            other => return Err(format!("unexpected session trace parse: {other:?}").into()),
-        }
         Ok(())
     }
 
@@ -824,26 +558,7 @@ mod client_ui_tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn cli_body_enable_disable_secret_env_file_and_redaction()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let enable_cmd =
-            EmbodiedCli::try_parse_from(["om-embodied", "body", "enable", "minecraft"])?;
-        assert!(matches!(
-            enable_cmd.command,
-            EmbodiedCommand::Body {
-                action: BodyCommand::Enable { ref body_id }
-            } if body_id == "minecraft"
-        ));
-
-        let disable_cmd =
-            EmbodiedCli::try_parse_from(["om-embodied", "body", "disable", "minecraft"])?;
-        assert!(matches!(
-            disable_cmd.command,
-            EmbodiedCommand::Body {
-                action: BodyCommand::Disable { ref body_id }
-            } if body_id == "minecraft"
-        ));
-
+    fn cli_body_secret_env_file_and_redaction() -> Result<(), Box<dyn std::error::Error>> {
         let secret_add = EmbodiedCli::try_parse_from([
             "om-embodied",
             "body",

@@ -168,7 +168,6 @@ pub struct MemoryManager {
     fallback_config: MemoryRuntimeConfig,
     live_config: RwLock<MemoryRuntimeConfig>,
     config_revision: AtomicU64,
-    registered_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for MemoryManager {
@@ -210,7 +209,6 @@ impl MemoryManager {
             fallback_config: init.fallback_config,
             live_config: RwLock::new(live_config),
             config_revision: AtomicU64::new(0),
-            registered_epoch: AtomicU64::new(0),
         }
     }
 
@@ -263,7 +261,6 @@ impl MemoryManager {
             observer: Some(Arc::clone(&observer)),
             coordinator: Some(Arc::clone(&coordinator)),
             initial_config: fallback_config.clone(),
-            tick_override: None,
         }));
         Self::new(MemoryManagerInit {
             db_path,
@@ -305,13 +302,6 @@ impl MemoryManager {
     #[must_use]
     pub fn config_revision(&self) -> u64 {
         self.config_revision.load(Ordering::Relaxed)
-    }
-
-    /// Returns the latest completed Extension Plane registration epoch (`0` before first handshake).
-    #[inline]
-    #[must_use]
-    pub fn registered_epoch(&self) -> u64 {
-        self.registered_epoch.load(Ordering::Acquire)
     }
 
     /// Gracefully stops any background runtime workers before closing [`SqliteBackend`].
@@ -1270,7 +1260,6 @@ impl ExtensionHandler for MemoryManager {
         if let Some(ref observer) = self.observer {
             observer.notify_registered();
         }
-        self.registered_epoch.store(epoch, Ordering::Release);
     }
 
     async fn on_config_changed(&self, snapshot: Arc<ExtensionConfigSnapshot>) {

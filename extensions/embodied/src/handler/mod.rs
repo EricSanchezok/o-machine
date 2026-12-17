@@ -137,7 +137,6 @@ pub struct EmbodiedManager {
     grace_task: Mutex<Option<JoinHandle<()>>>,
     slow_workers: RwLock<BTreeMap<String, SlowBodyWorker>>,
     hydrated: AtomicBool,
-    registered_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for EmbodiedManager {
@@ -152,10 +151,6 @@ impl std::fmt::Debug for EmbodiedManager {
             .field("cerebellum_count", &self.cerebellums.count())
             .field("body_count", &self.bodies.body_count())
             .field("online_body_count", &self.bodies.online_body_count())
-            .field(
-                "registered_epoch",
-                &self.registered_epoch.load(Ordering::Relaxed),
-            )
             .finish_non_exhaustive()
     }
 }
@@ -256,7 +251,6 @@ impl EmbodiedManager {
             grace_task: Mutex::new(None),
             slow_workers: RwLock::new(BTreeMap::new()),
             hydrated: AtomicBool::new(false),
-            registered_epoch: AtomicU64::new(0),
         });
 
         manager.spawn_background_tasks(event_rx).await;
@@ -315,13 +309,6 @@ impl EmbodiedManager {
                 warn!(addr = %addr, error = %err, "failed to rebind reverse-WS listener on hot reload");
             }
         }
-    }
-
-    /// Returns the latest completed Extension Plane registration epoch (`0` before first handshake).
-    #[inline]
-    #[must_use]
-    pub fn registered_epoch(&self) -> u64 {
-        self.registered_epoch.load(Ordering::Acquire)
     }
 
     /// Gracefully stops Reverse-WS listener, managed Body connectors, per-Body control loops,
@@ -1116,7 +1103,6 @@ impl ExtensionHandler for EmbodiedManager {
         self.ensure_hydrated().await;
         self.sync_all_capabilities().await;
         self.sync_all_skills().await;
-        self.registered_epoch.store(epoch, Ordering::Release);
         info!(epoch, reconnected, "oms-ext-embodied registered with oms");
     }
 

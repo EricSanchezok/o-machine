@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use om_ext_memory::{
@@ -368,21 +368,36 @@ async fn model_upgrade_reconciles_space_and_re_embeds_all_active_rows() -> TestR
 #[tokio::test]
 async fn coordinator_handles_unavailable_mirror_and_disabled_hot_reload_without_blocking()
 -> TestResult {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     let dir = tempdir()?;
     let backend = Arc::new(SqliteBackend::open(dir.path().join("coord.db")).await?);
     let embedder = Arc::new(LocalOnnxEmbedder::new(EmbedderMode::LocalOnnx));
     let reranker = Arc::new(LocalOnnxReranker::new(RerankerMode::LocalOnnx));
 
-    // Bind and immediately drop a loopback listener to obtain a guaranteed unreachable port.
-    let dead_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let dead_addr = dead_listener.local_addr()?;
-    drop(dead_listener);
-    let dead_endpoint = format!("http://{dead_addr}");
+    // Deterministic loopback HTTP 500 mirror (avoids ephemeral-port reuse races).
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock_server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let unavailable_endpoint = format!("http://{addr}");
 
     let cfg = MemoryRuntimeConfig {
         embedder: EmbedderMode::LocalOnnx,
         reranker: RerankerMode::LocalOnnx,
-        hf_endpoint: Some(dead_endpoint.clone()),
+        hf_endpoint: Some(unavailable_endpoint.clone()),
         ..MemoryRuntimeConfig::default()
     };
 
@@ -395,8 +410,9 @@ async fn coordinator_handles_unavailable_mirror_and_disabled_hot_reload_without_
         false,
     );
 
-    // Wait briefly for the non-blocking worker to hit connection-refused and surface Unavailable.
-    for _ in 0..200 {
+    // Wait for the non-blocking worker to hit HTTP 500 and surface Unavailable.
+    let unavail_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < unavail_deadline {
         if matches!(embedder.status(), ProviderStatus::Unavailable { .. }) {
             break;
         }
@@ -406,7 +422,10 @@ async fn coordinator_handles_unavailable_mirror_and_disabled_hot_reload_without_
         embedder.status(),
         ProviderStatus::Unavailable { .. }
     ));
-    assert_eq!(coordinator.resolved_hf_endpoint(), Some(dead_endpoint));
+    assert_eq!(
+        coordinator.resolved_hf_endpoint(),
+        Some(unavailable_endpoint)
+    );
 
     // Hot-reload to disabled clears sessions and resets status immediately.
     coordinator.notify_config_changed(MemoryRuntimeConfig {
@@ -415,7 +434,8 @@ async fn coordinator_handles_unavailable_mirror_and_disabled_hot_reload_without_
         hf_endpoint: None,
         ..MemoryRuntimeConfig::default()
     });
-    for _ in 0..200 {
+    let disabled_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < disabled_deadline {
         if embedder.status() == ProviderStatus::Disabled
             && reranker.status() == ProviderStatus::Disabled
         {
@@ -428,12 +448,13 @@ async fn coordinator_handles_unavailable_mirror_and_disabled_hot_reload_without_
     assert_eq!(coordinator.resolved_hf_endpoint(), None);
 
     coordinator.shutdown().await;
+    mock_server.abort();
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn supervised_coordinator_waits_for_initial_config_before_external_probe() -> TestResult {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     let dir = tempdir()?;
     let backend = Arc::new(SqliteBackend::open(dir.path().join("supervised.db")).await?);
@@ -465,20 +486,32 @@ async fn supervised_coordinator_waits_for_initial_config_before_external_probe()
         true,
     );
 
-    // Host immediately delivers `embedder = disabled` before the startup grace window elapses.
+    // Advance virtual time well past immediate scheduling while staying inside the 5s startup grace
+    // window: `await_initial_config` must hold back any outbound probe until host config arrives.
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "await_initial_config must suppress outbound mirror probes before initial config"
+    );
+
+    // Host delivers `embedder = disabled` before the grace window elapses.
     coordinator.notify_config_changed(MemoryRuntimeConfig {
         embedder: EmbedderMode::Disabled,
         reranker: RerankerMode::Disabled,
         hf_endpoint: None,
         ..MemoryRuntimeConfig::default()
     });
-    for _ in 0..100 {
-        if embedder.status() == ProviderStatus::Disabled {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if embedder.status() == ProviderStatus::Disabled
+            && reranker.status() == ProviderStatus::Disabled
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     assert_eq!(embedder.status(), ProviderStatus::Disabled);
     assert_eq!(reranker.status(), ProviderStatus::Disabled);

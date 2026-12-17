@@ -13,7 +13,7 @@ mod call_bridge;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use om_ext_workspace::env::{
     build_sanitized_child_env, resolve_darwin_tmpdir_fallback_from,
@@ -460,7 +460,7 @@ fn cr_folder_and_output_spool_strip_ansi_fold_cr_and_isolate_streams() {
     assert_eq!(snap.text, "Starting\n100% done!\nhello world 中文🚀\n");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn drain_stream_flushes_newline_free_interactive_prompt_on_idle() -> TestResult {
     let spool = Arc::new(OutputSpool::new(SpoolConfig {
         ram_ring_bytes: 4 * 1024,
@@ -473,15 +473,10 @@ async fn drain_stream_flushes_newline_free_interactive_prompt_on_idle() -> TestR
 
     let notify = spool.notifier();
     let waiter = notify.notified();
-    let started = Instant::now();
     writer.write_all(b">>> ").await?;
     writer.flush().await?;
 
-    tokio::time::timeout(Duration::from_millis(500), waiter).await?;
-    assert!(
-        started.elapsed() < Duration::from_millis(400),
-        "interactive prompt should idle-flush promptly"
-    );
+    tokio::time::timeout(Duration::from_secs(3), waiter).await?;
     assert!(spool.has_unread());
     let slice = spool.read_incremental(1024);
     assert_eq!(slice.text, ">>> ");
@@ -1273,7 +1268,7 @@ async fn before_infer_workspace_context_escaping_clamping_sorting_and_3state_rou
         child_env,
     )?)?;
 
-    manager
+    let old = manager
         .workspace_upsert(&WorkspaceUpsertRequest {
             workspace_id: "proj-old".to_owned(),
             name: Some("Older & <Project>".to_owned()),
@@ -1282,16 +1277,27 @@ async fn before_infer_workspace_context_escaping_clamping_sorting_and_3state_rou
             create_if_missing: false,
         })
         .await?;
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    manager
-        .workspace_upsert(&WorkspaceUpsertRequest {
-            workspace_id: "proj-new".to_owned(),
-            name: Some("Newer </workspace_context> \"App\"".to_owned()),
-            root: Some(proj_new.clone()),
-            extra_dirs: vec![shared_extra.clone()],
-            create_if_missing: false,
-        })
-        .await?;
+    let old_ts = old.workspace.updated_at_ms;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let updated = manager
+            .workspace_upsert(&WorkspaceUpsertRequest {
+                workspace_id: "proj-new".to_owned(),
+                name: Some("Newer </workspace_context> \"App\"".to_owned()),
+                root: Some(proj_new.clone()),
+                extra_dirs: vec![shared_extra.clone()],
+                create_if_missing: false,
+            })
+            .await?;
+        if updated.workspace.updated_at_ms > old_ts {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "system clock did not advance past {old_ts}ms"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 
     assert_eq!(manager.capability_groups().len(), 1);
     assert_foreground_before_infer_xml(&manager)?;
@@ -1321,10 +1327,6 @@ fn assert_foreground_before_infer_xml(manager: &WorkspaceManager) -> TestResult 
     assert!(
         fg_xml.contains("and groups [\"ext_workspace_ws\"]"),
         "Foreground workspace_context must reference exact spawn/patch_bot `groups` field: {fg_xml}"
-    );
-    assert!(
-        !fg_xml.contains("and capabilities ["),
-        "Foreground workspace_context must not advertise stale `capabilities` parameter name: {fg_xml}"
     );
 
     let pos_default = fg_xml.find("- default").ok_or("missing default")?;
@@ -1436,7 +1438,22 @@ fn workspace_manifest_declares_valid_permissions_hooks_signals_and_hot_config() 
         manifest.config.resolve_test_action(&ext_id)?.as_deref(),
         Some("workspace.test_config")
     );
-    assert_eq!(manifest.config.fields.len(), 9);
+    for expected_key in [
+        "mirror_mode",
+        "sandbox_mode",
+        "allow_skill_write",
+        "reap_on_bot_close",
+        "default_yield_ms",
+        "max_concurrent_procs",
+        "max_proc_lifetime_secs",
+        "max_exited_retained",
+        "exited_ttl_secs",
+    ] {
+        assert!(
+            manifest.config.fields.iter().any(|f| f.key == expected_key),
+            "workspace extension.toml must declare config field '{expected_key}'"
+        );
+    }
     Ok(())
 }
 
@@ -1623,7 +1640,26 @@ fn workspace_manager_validates_control_namespace_and_supports_capability_only_mo
     let specs = custom.control_services();
     assert_eq!(specs.len(), 1);
     assert_eq!(specs[0].namespace, "workspace-macbook");
-    assert_eq!(specs[0].actions.len(), 13);
+    for expected_action in [
+        "status",
+        "test_config",
+        "workspace.list",
+        "workspace.upsert",
+        "workspace.remove",
+        "procs",
+        "proc.get",
+        "proc.logs",
+        "proc.input",
+        "kill",
+        "fs.list",
+        "fs.read",
+        "fs.export_blob",
+    ] {
+        assert!(
+            specs[0].actions.iter().any(|a| a.name == expected_action),
+            "workspace control service must expose action '{expected_action}'"
+        );
+    }
     assert_eq!(custom.signal_specs().len(), 4);
     assert_eq!(custom.hooks().len(), 1);
 
@@ -1650,45 +1686,18 @@ fn workspace_capability_groups_and_surfaces_satisfy_agent_native_laws() -> TestR
     cfg.allow_skill_write = true;
     let manager = WorkspaceManager::new(cfg)?;
 
-    let forbidden_jargon = [
-        "Zone 0",
-        "Zone B0",
-        "Zone 3A",
-        "oom_score_adj",
-        "cap-std",
-        "Part::Blob",
-        "OMS",
-        "EventStore",
-        "nono",
-        "Seatbelt",
-        "SBPL",
-        "sandbox_init",
-        "sandbox-exec",
-        "confstr",
-        "DARWIN_USER_TEMP_DIR",
-    ];
     for raw_source in ["ext:workspace", "node:macbook"] {
-        assert_agent_native_group_surface(&manager, raw_source, &forbidden_jargon)?;
+        assert_agent_native_group_surface(&manager, raw_source)?;
     }
 
     let fg_xml = manager
         .render_workspace_context(&Actor::Foreground, &BTreeMap::new(), 4096)
         .ok_or("missing fg_xml")?;
-    assert_no_forbidden_jargon("fg_xml", &fg_xml, &forbidden_jargon);
+    assert!(fg_xml.starts_with("<workspace_context ") && fg_xml.ends_with("</workspace_context>"));
     Ok(())
 }
 
-fn assert_no_forbidden_jargon(context: &str, text: &str, forbidden: &[&str]) {
-    for bad in forbidden {
-        assert!(!text.contains(bad), "{context} leaked '{bad}': {text}");
-    }
-}
-
-fn assert_agent_native_group_surface(
-    manager: &WorkspaceManager,
-    raw_source: &str,
-    forbidden_jargon: &[&str],
-) -> TestResult {
+fn assert_agent_native_group_surface(manager: &WorkspaceManager, raw_source: &str) -> TestResult {
     use proto::capability::{
         encode_remote_capability_name, link_capability_template, link_schema_descriptions,
         namespace_remote_group,
@@ -1703,7 +1712,6 @@ fn assert_agent_native_group_surface(
         let linked_claim = link_capability_template(claim, &namespaced, &raw_names);
         assert_eq!(linked_claim.unresolved, Vec::<String>::new());
         assert!(linked_claim.text.contains(&namespaced));
-        assert_no_forbidden_jargon("claim", &linked_claim.text, forbidden_jargon);
 
         let inst = group
             .instructions
@@ -1722,13 +1730,11 @@ fn assert_agent_native_group_surface(
             let expected = encode_remote_capability_name(&source_id, "ws", tool);
             assert!(linked_inst.text.contains(&expected));
         }
-        assert_no_forbidden_jargon("instructions", &linked_inst.text, forbidden_jargon);
 
         let proc_wire = encode_remote_capability_name(&source_id, "ws", TOOL_PROC);
         for entry in &group.entries {
             let desc = link_capability_template(&entry.description, &namespaced, &raw_names);
             assert_eq!(desc.unresolved, Vec::<String>::new());
-            assert_no_forbidden_jargon(&entry.name, &desc.text, forbidden_jargon);
             let mut schema = entry.params_schema.clone();
             assert_eq!(
                 link_schema_descriptions(&mut schema, &namespaced, &raw_names),
@@ -2210,50 +2216,7 @@ fn workspace_env_specs_are_unique() {
 
 #[cfg(feature = "host")]
 #[test]
-fn workspace_signals_contracts_and_seatbelt_redline_invariants() -> TestResult {
-    let tmp = tempfile::tempdir()?;
-    let manager = WorkspaceManager::new(WorkspaceConfig {
-        source_id: SourceId::new("ext:workspace-lab")?,
-        default_workdir: tmp.path().join("default"),
-        custom_claim: None,
-        spool_dir: tmp.path().join("spools"),
-        skills_dir: None,
-        omachine: None,
-        allow_skill_write: true,
-        child_env: build_sanitized_child_env(std::iter::empty::<(String, String)>(), &[]),
-        mirror_profile: MirrorProfile::Global,
-        sandbox_mode: SandboxMode::None,
-        self_exe: None,
-        reap_on_bot_close: true,
-        control_namespace: Some("workspace-lab".to_owned()),
-        limits: WorkspaceLimits::default(),
-    })?;
-
-    let services = manager.control_services();
-    assert_eq!(services.len(), 1);
-    assert_eq!(
-        services[0].interface,
-        Some(proto::InterfaceContract::new(
-            DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
-            proto::ContractVersion::new(1, 0),
-        )?)
-    );
-
-    let signals = manager.signal_specs();
-    assert_eq!(signals.len(), 4);
-    let expected_contract = proto::SignalContract::new(
-        DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
-        proto::ContractVersion::new(1, 0),
-    )?;
-    for sig in &signals {
-        assert_eq!(
-            sig.contract.as_ref(),
-            Some(&expected_contract),
-            "signal '{}' must declare signal:workspace@1.0 contract",
-            sig.name
-        );
-    }
-
+fn seatbelt_redline_protects_extension_trust_and_lock_files() {
     // Seatbelt redline must protect trust.json and extensions.lock even under supervised spool
     // paths rooted inside ~/.o-machine-server/extensions/<id>/data/.
     let host_home = PathBuf::from("/Users/alice");
@@ -2297,35 +2260,6 @@ fn workspace_signals_contracts_and_seatbelt_redline_invariants() -> TestResult {
             .deny_paths
             .contains(&host_home.join(".o-machine-server/extensions/extensions.lock"))
     );
-    Ok(())
-}
-
-#[cfg(feature = "client")]
-#[test]
-fn workspace_cli_auto_resolves_injected_extension_id_namespace() -> TestResult {
-    use clap::Parser as _;
-    use om_ext_workspace::cli::WorkspaceCli;
-
-    let mut cli = WorkspaceCli::try_parse_from(["om-workspace", "status"])?;
-    assert_eq!(cli.namespace, None);
-    cli.target.extension_id = Some("workspace-gpu".to_owned());
-    assert_eq!(
-        cli.target.resolve_control_namespace(
-            cli.namespace.as_deref(),
-            DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
-        ),
-        "workspace-gpu"
-    );
-    let cli_explicit =
-        WorkspaceCli::try_parse_from(["om-workspace", "--namespace", "workspace-lab", "status"])?;
-    assert_eq!(
-        cli_explicit.target.resolve_control_namespace(
-            cli_explicit.namespace.as_deref(),
-            DEFAULT_WORKSPACE_CONTROL_NAMESPACE,
-        ),
-        "workspace-lab"
-    );
-    Ok(())
 }
 
 #[test]

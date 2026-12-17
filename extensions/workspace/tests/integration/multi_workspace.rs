@@ -153,7 +153,7 @@ async fn verify_hot_upsert_and_foreground_hook(
     let mut saw_changed = false;
     for _ in 0..16 {
         let Ok(kernel::signal::SignalRecv::Signal(sig)) =
-            tokio::time::timeout(Duration::from_millis(500), sig_sub.recv()).await
+            tokio::time::timeout(Duration::from_secs(5), sig_sub.recv()).await
         else {
             break;
         };
@@ -693,16 +693,18 @@ async fn reconnect_restarted_workspace_sidecar(
         ext_client.run(restart_mgr_bg, restart_shutdown_bg).await;
     });
 
-    for _ in 0..400 {
-        if kernel
-            .gateway()
-            .extension_session_epoch(&sidecar_source)
-            .is_some()
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    crate::wait_until(
+        Duration::from_secs(10),
+        "restarted workspace extension registration",
+        || async {
+            Ok(kernel
+                .gateway()
+                .extension_session_epoch(&sidecar_source)
+                .is_some()
+                .then_some(()))
+        },
+    )
+    .await?;
     Ok((restarted, restart_shutdown, restart_task))
 }
 

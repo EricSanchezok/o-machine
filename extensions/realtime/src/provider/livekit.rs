@@ -73,7 +73,7 @@ impl LiveKitProvider {
     pub(crate) fn from_config(cfg: &RealtimeRuntimeConfig) -> Result<Self> {
         cfg.validate()?;
         let (server_url, api_url, api_key, api_secret) = require_configured_fields(cfg)?;
-        let http = build_ring_http_client()?;
+        let http = build_ring_http_client(&api_url)?;
         let api =
             LiveKitApi::with_api_key_and_client(&api_url, &api_key, &api_secret, http.clone())
                 .with_request_timeout(LIVEKIT_REQUEST_TIMEOUT);
@@ -411,7 +411,7 @@ impl RealtimeProvider for LiveKitProvider {
     }
 }
 
-fn build_ring_http_client() -> Result<reqwest::Client> {
+fn build_ring_http_client(api_url: &str) -> Result<reqwest::Client> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -422,11 +422,30 @@ fn build_ring_http_client() -> Result<reqwest::Client> {
     .with_root_certificates(roots)
     .with_no_client_auth();
 
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(LIVEKIT_CONNECT_TIMEOUT)
-        .tls_backend_preconfigured(tls)
+        .tls_backend_preconfigured(tls);
+    if is_loopback_url(api_url) {
+        builder = builder.no_proxy();
+    }
+    builder
         .build()
         .map_err(|err| RealtimeError::Provider(format!("build LiveKit HTTP client failed: {err}")))
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 async fn run_cancellable<T, F>(cancel: &CancelToken, fut: F) -> Result<T>

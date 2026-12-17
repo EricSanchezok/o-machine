@@ -19,7 +19,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use gateway::{GatewayServer, ServerConfig};
 use http::Request;
@@ -33,13 +32,18 @@ use om_ext_embodied::{
     BodyExecuteAck, BodyExecuteCommand, BodyExecuteStatus, BodyHandshake, BodyHandshakeAck,
     BodyInboundEnvelope, BodyInvokeToolCommand, BodyOutboundEnvelope, BodyPerceptionFrame,
     BodyProjectionContext, BodySenseRequest, BodyToolCancelCommand, BodyToolPart, BodyToolProgress,
-    BodyToolResult, EMBODIED_CONTROL_NAMESPACE, EmbodiedLayout, EmbodiedManager,
+    BodyToolResult, DiscreteOption, EMBODIED_CONTROL_NAMESPACE, EmbodiedLayout, EmbodiedManager,
     EmbodiedRuntimeConfig, MediaFrameCodec, MediaFrameHeader, MediaKindByte,
 };
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, Event, EventKind, Part, Source};
-use proto::{BotId, ExtensionManifest, SourceId};
-use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
+use proto::hook::{HookInput, HookOutput};
+use proto::signal::{Signal, SignalChannel};
+use proto::{BotId, CapabilityOutput, ExtensionConfigSnapshot, ExtensionManifest, SourceId};
+use sdk::{
+    CancelToken, ClientConfig, ExtensionCallContext, ExtensionClient, ExtensionHandler,
+    ExtensionHandlerError, ExtensionSignalContext, OMachineClient,
+};
 use serde_json::{Value, json};
 use storage::StorageBundle;
 use tokio::net::TcpListener;
@@ -52,11 +56,147 @@ pub(crate) type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
 pub(crate) const TINY_JPEG: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF_MOCK_FRAME\xff\xd9";
 
+/// Deterministic one-shot rendezvous barrier for synchronizing tests with in-flight async work
+/// without timing sleeps.
+pub(crate) struct BarrierGate {
+    entered_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    release_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl BarrierGate {
+    pub(crate) fn pair() -> (
+        Self,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                entered_tx: Some(entered_tx),
+                release_rx,
+            },
+            entered_rx,
+            release_tx,
+        )
+    }
+
+    pub(crate) async fn enter_and_wait(mut self) {
+        if let Some(tx) = self.entered_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.release_rx.await;
+    }
+}
+
+/// Test-only `ExtensionHandler` wrapper tracking completion of `EmbodiedManager::on_registered`
+/// and selected `on_signal` deliveries so tests synchronize without timing sleeps.
+pub(crate) struct TrackedEmbodiedHandler {
+    inner: Arc<EmbodiedManager>,
+    registered: Arc<AtomicBool>,
+    handled_custom_signals: Arc<Mutex<Vec<String>>>,
+    bot_idle_signals_handled: Arc<AtomicU64>,
+}
+
+impl TrackedEmbodiedHandler {
+    pub(crate) fn new(inner: Arc<EmbodiedManager>, registered: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            registered,
+            handled_custom_signals: Arc::new(Mutex::new(Vec::new())),
+            bot_idle_signals_handled: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn with_signal_trackers(
+        inner: Arc<EmbodiedManager>,
+        registered: Arc<AtomicBool>,
+        handled_custom_signals: Arc<Mutex<Vec<String>>>,
+        bot_idle_signals_handled: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            inner,
+            registered,
+            handled_custom_signals,
+            bot_idle_signals_handled,
+        }
+    }
+}
+
+#[async_trait]
+impl ExtensionHandler for TrackedEmbodiedHandler {
+    async fn on_registered(&self, epoch: u64, reconnected: bool) {
+        self.inner.on_registered(epoch, reconnected).await;
+        self.registered.store(true, Ordering::Release);
+    }
+
+    async fn on_config_changed(&self, config: Arc<ExtensionConfigSnapshot>) {
+        self.inner.on_config_changed(config).await;
+    }
+
+    async fn invoke_capability(
+        &self,
+        group: &str,
+        name: &str,
+        args: Value,
+        ctx: ExtensionCallContext,
+    ) -> Result<CapabilityOutput, ExtensionHandlerError> {
+        self.inner.invoke_capability(group, name, args, ctx).await
+    }
+
+    async fn invoke_hook(
+        &self,
+        hook_id: &str,
+        input: HookInput,
+        ctx: ExtensionCallContext,
+    ) -> Result<HookOutput, ExtensionHandlerError> {
+        self.inner.invoke_hook(hook_id, input, ctx).await
+    }
+
+    async fn on_signal(&self, signal: Signal, ctx: ExtensionSignalContext) {
+        let custom_name = match &signal {
+            Signal::Custom(c) => Some(c.name.clone()),
+            _ => None,
+        };
+        let is_bot_idle = matches!(
+            signal,
+            Signal::BotStatusChanged {
+                status: BotStatus::Idle,
+                ..
+            }
+        );
+        self.inner.on_signal(signal, ctx).await;
+        if let Some(name) = custom_name {
+            self.handled_custom_signals.lock().await.push(name);
+        }
+        if is_bot_idle {
+            self.bot_idle_signals_handled
+                .fetch_add(1, Ordering::Release);
+        }
+    }
+
+    async fn on_signal_lagged(&self, channel: SignalChannel, skipped: u64) {
+        self.inner.on_signal_lagged(channel, skipped).await;
+    }
+
+    async fn invoke_control(
+        &self,
+        namespace: &str,
+        action: &str,
+        payload: Value,
+        ctx: ExtensionCallContext,
+    ) -> Result<Value, ExtensionHandlerError> {
+        self.inner
+            .invoke_control(namespace, action, payload, ctx)
+            .await
+    }
+}
+
 /// Deterministic scripted `Oracle` recording `Zone 3A` `BeforeInfer` injections and user prompts.
 pub(crate) struct RecordingOracle {
     turns: RwLock<VecDeque<Vec<CapabilityCall>>>,
     seen_contexts: RwLock<Vec<(String, String, Vec<String>)>>,
-    infer_gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    infer_gate: Mutex<Option<BarrierGate>>,
 }
 
 impl RecordingOracle {
@@ -68,10 +208,15 @@ impl RecordingOracle {
         }
     }
 
-    pub(crate) async fn arm_infer_gate(&self) -> tokio::sync::oneshot::Sender<()> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        *self.infer_gate.lock().await = Some(rx);
-        tx
+    pub(crate) async fn arm_infer_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (gate, entered_rx, release_tx) = BarrierGate::pair();
+        *self.infer_gate.lock().await = Some(gate);
+        (entered_rx, release_tx)
     }
 
     pub(crate) fn push_turn(&self, calls: Vec<CapabilityCall>) {
@@ -88,6 +233,13 @@ impl RecordingOracle {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    pub(crate) fn seen_snapshot(&self) -> Vec<(String, String, Vec<String>)> {
+        self.seen_contexts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -133,8 +285,8 @@ impl Oracle for RecordingOracle {
             .push((sys, user, caps));
 
         let gate = self.infer_gate.lock().await.take();
-        if let Some(rx) = gate {
-            let _ = rx.await;
+        if let Some(gate) = gate {
+            gate.enter_and_wait().await;
         }
         let next = self
             .turns
@@ -186,13 +338,17 @@ pub(crate) struct EmbodiedHarness {
     pub(crate) ext_token: String,
     pub(crate) manager: Arc<EmbodiedManager>,
     pub(crate) ws_addr: SocketAddr,
+    handled_custom_signals: Arc<Mutex<Vec<String>>>,
+    pub(crate) bot_idle_signals_handled: Arc<AtomicU64>,
     ext_shutdown: CancelToken,
     ext_task: tokio::task::JoinHandle<()>,
     server: GatewayServer,
     server_task: tokio::task::JoinHandle<gateway::Result<()>>,
+    bot_event_cursors: Mutex<BTreeMap<BotId, usize>>,
 }
 
 impl EmbodiedHarness {
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn start(
         data_dir: &std::path::Path,
         mut fallback_config: EmbodiedRuntimeConfig,
@@ -264,21 +420,30 @@ impl EmbodiedHarness {
 
         let ext_shutdown = CancelToken::new();
         let shutdown_bg = ext_shutdown.clone();
-        let mgr_bg = Arc::clone(&manager);
+        let registered = Arc::new(AtomicBool::new(false));
+        let handled_custom_signals = Arc::new(Mutex::new(Vec::new()));
+        let bot_idle_signals_handled = Arc::new(AtomicU64::new(0));
+        let tracked = Arc::new(TrackedEmbodiedHandler::with_signal_trackers(
+            Arc::clone(&manager),
+            Arc::clone(&registered),
+            Arc::clone(&handled_custom_signals),
+            Arc::clone(&bot_idle_signals_handled),
+        ));
         let ext_task = tokio::spawn(async move {
-            ext_client.run(mgr_bg, shutdown_bg).await;
+            ext_client.run(tracked, shutdown_bg).await;
         });
 
-        for _ in 0..400 {
-            if manager.registered_epoch() > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let ready = wait_until(Duration::from_secs(10), || async {
+            kernel
+                .gateway()
+                .extension_session_epoch(&ext_source)
+                .is_some()
+                && registered.load(Ordering::Acquire)
+        })
+        .await;
+        if !ready {
+            return Err("embodied extension failed to register on ExtensionPlane".into());
         }
-        assert!(
-            manager.registered_epoch() > 0,
-            "embodied extension failed to register on ExtensionPlane"
-        );
 
         Ok(Self {
             kernel,
@@ -291,34 +456,107 @@ impl EmbodiedHarness {
             ext_token,
             manager,
             ws_addr,
+            handled_custom_signals,
+            bot_idle_signals_handled,
             ext_shutdown,
             ext_task,
             server,
             server_task,
+            bot_event_cursors: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Emits a harmless custom sentinel signal and waits until `EmbodiedManager::on_signal`
+    /// has finished processing it, providing a FIFO happens-after barrier for prior custom signals.
+    pub(crate) async fn sync_custom_signals(&self, marker: &str) -> TestResult {
+        self.admin
+            .signals()
+            .emit(&proto::signal::SignalEmitRequest::new(marker, json!({})))
+            .await?;
+        let seen = wait_until(Duration::from_secs(5), || async {
+            self.handled_custom_signals
+                .lock()
+                .await
+                .iter()
+                .any(|name| name == marker)
+        })
+        .await;
+        if !seen {
+            return Err(format!("timed out waiting for custom signal barrier '{marker}'").into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn bot_events(
+        &self,
+        bot_id: &BotId,
+    ) -> Result<Vec<Event>, Box<dyn Error + Send + Sync>> {
+        Ok(self
+            .bundle
+            .events
+            .list_since(Timeline::Bot(bot_id.as_str()), 0, 500)
+            .await?)
     }
 
     pub(crate) async fn wait_bot_idle(
         &self,
         bot_id: &BotId,
     ) -> Result<Vec<Event>, Box<dyn Error + Send + Sync>> {
-        for _ in 0..400 {
+        let prev_events = self
+            .bot_event_cursors
+            .lock()
+            .await
+            .get(bot_id)
+            .copied()
+            .unwrap_or(0);
+        self.wait_bot_idle_after(bot_id, prev_events).await
+    }
+
+    pub(crate) async fn wait_bot_idle_after(
+        &self,
+        bot_id: &BotId,
+        prev_events: usize,
+    ) -> Result<Vec<Event>, Box<dyn Error + Send + Sync>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let events = self
+                .bundle
+                .events
+                .list_since(Timeline::Bot(bot_id.as_str()), 0, 500)
+                .await?;
             if let Some(rec) = self.admin.bots().get(bot_id).await?
                 && matches!(
                     rec.status,
                     BotStatus::Idle | BotStatus::Failed | BotStatus::Closed
                 )
             {
-                break;
+                let terminal = matches!(rec.status, BotStatus::Failed | BotStatus::Closed);
+                let tail = events.get(prev_events..).unwrap_or(&[]);
+                let completed_new_turn = !tail.is_empty()
+                    && (terminal
+                        || (tail.iter().any(
+                            |ev| matches!(&ev.kind, EventKind::Assistant(t) if t.calls.is_empty()),
+                        ) && events.last().is_some_and(
+                            |ev| matches!(&ev.kind, EventKind::Assistant(t) if t.calls.is_empty()),
+                        )));
+                if completed_new_turn {
+                    self.bot_event_cursors
+                        .lock()
+                        .await
+                        .insert(bot_id.clone(), events.len());
+                    return Ok(events);
+                }
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "timed out waiting for bot '{bot_id}' to finish turn after {prev_events} events and return Idle (saw {} events)",
+                    events.len()
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(10).min(deadline - now)).await;
         }
-        let events = self
-            .bundle
-            .events
-            .list_since(Timeline::Bot(bot_id.as_str()), 0, 200)
-            .await?;
-        Ok(events)
     }
 
     pub(crate) async fn wait_bot_call_idle(
@@ -326,11 +564,12 @@ impl EmbodiedHarness {
         bot_id: &BotId,
         expected_call_id: &str,
     ) -> Result<Vec<Event>, Box<dyn Error + Send + Sync>> {
-        for _ in 0..400 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
             let events = self
                 .bundle
                 .events
-                .list_since(Timeline::Bot(bot_id.as_str()), 0, 200)
+                .list_since(Timeline::Bot(bot_id.as_str()), 0, 500)
                 .await?;
             let seen_call = events.iter().any(|ev| {
                 matches!(
@@ -345,14 +584,28 @@ impl EmbodiedHarness {
                     BotStatus::Idle | BotStatus::Failed | BotStatus::Closed
                 )
             {
-                return Ok(events);
+                let terminal = matches!(rec.status, BotStatus::Failed | BotStatus::Closed);
+                let settled = terminal
+                    || events.last().is_some_and(
+                        |ev| matches!(&ev.kind, EventKind::Assistant(t) if t.calls.is_empty()),
+                    );
+                if settled {
+                    self.bot_event_cursors
+                        .lock()
+                        .await
+                        .insert(bot_id.clone(), events.len());
+                    return Ok(events);
+                }
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "timed out waiting for bot '{bot_id}' to finish call '{expected_call_id}' and return Idle"
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(10).min(deadline - now)).await;
         }
-        Err(format!(
-            "timed out waiting for bot '{bot_id}' to finish call '{expected_call_id}' and return Idle"
-        )
-        .into())
     }
 
     pub(crate) async fn shutdown(self) {
@@ -386,6 +639,20 @@ pub(crate) struct MockCerebellumConfig {
     pub(crate) step_requests: Arc<Mutex<Vec<Value>>>,
     pub(crate) step_headers: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
     pub(crate) reset_calls: Arc<Mutex<Vec<String>>>,
+    pub(crate) step_gate: Arc<Mutex<Option<BarrierGate>>>,
+}
+
+impl MockCerebellumConfig {
+    pub(crate) async fn arm_step_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (gate, entered_rx, release_tx) = BarrierGate::pair();
+        *self.step_gate.lock().await = Some(gate);
+        (entered_rx, release_tx)
+    }
 }
 
 impl Default for MockCerebellumConfig {
@@ -406,6 +673,7 @@ impl Default for MockCerebellumConfig {
             step_requests: Arc::new(Mutex::new(Vec::new())),
             step_headers: Arc::new(Mutex::new(Vec::new())),
             reset_calls: Arc::new(Mutex::new(Vec::new())),
+            step_gate: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -464,6 +732,13 @@ impl MockCerebellumServer {
     }
 }
 
+async fn wait_step_gate(cfg: &MockCerebellumConfig) {
+    let gate = cfg.step_gate.lock().await.take();
+    if let Some(gate) = gate {
+        gate.enter_and_wait().await;
+    }
+}
+
 async fn maybe_delay_and_fail(cfg: &MockCerebellumConfig) -> Option<(StatusCode, Json<Value>)> {
     let delay = cfg.delay_ms.load(Ordering::Relaxed);
     if delay > 0 {
@@ -490,6 +765,7 @@ async fn handle_djev(
     Json(payload): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     cfg.step_requests.lock().await.push(payload.clone());
+    wait_step_gate(&cfg).await;
     if let Some(err) = maybe_delay_and_fail(&cfg).await {
         return err;
     }
@@ -595,6 +871,7 @@ async fn handle_typesafe_systemone(
 ) -> (StatusCode, Json<Value>) {
     cfg.step_headers.lock().await.push(record_headers(&headers));
     cfg.step_requests.lock().await.push(payload.clone());
+    wait_step_gate(&cfg).await;
     if let Some(err) = maybe_delay_and_fail(&cfg).await {
         return err;
     }
@@ -739,6 +1016,7 @@ async fn handle_openai_decisions(
 ) -> (StatusCode, Json<Value>) {
     cfg.step_headers.lock().await.push(record_headers(&headers));
     cfg.step_requests.lock().await.push(payload.clone());
+    wait_step_gate(&cfg).await;
     if let Some(err) = maybe_delay_and_fail(&cfg).await {
         return err;
     }
@@ -873,6 +1151,7 @@ async fn handle_openai(
     Json(payload): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     cfg.step_requests.lock().await.push(payload);
+    wait_step_gate(&cfg).await;
     if let Some(err) = maybe_delay_and_fail(&cfg).await {
         return err;
     }
@@ -912,6 +1191,7 @@ async fn handle_action_chunk(
     Json(payload): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     cfg.step_requests.lock().await.push(payload.clone());
+    wait_step_gate(&cfg).await;
     if let Some(err) = maybe_delay_and_fail(&cfg).await {
         return err;
     }
@@ -958,6 +1238,7 @@ async fn handle_custom(
     Json(payload): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     cfg.step_requests.lock().await.push(payload.clone());
+    wait_step_gate(&cfg).await;
     if let Some(err) = maybe_delay_and_fail(&cfg).await {
         return err;
     }
@@ -1004,6 +1285,7 @@ async fn handle_reset(
 // ---------------------------------------------------------------------------
 
 pub(crate) type MockToolOverride = (bool, String, Option<u64>);
+pub(crate) type MockSenseOverride = (Value, Vec<DiscreteOption>);
 
 pub(crate) struct MockWsBody {
     pub(crate) ack: BodyHandshakeAck,
@@ -1015,9 +1297,12 @@ pub(crate) struct MockWsBody {
     pub(crate) tool_calls: Arc<Mutex<Vec<BodyInvokeToolCommand>>>,
     pub(crate) tool_cancels: Arc<Mutex<Vec<BodyToolCancelCommand>>>,
     pub(crate) tool_delay_ms: Arc<AtomicU64>,
+    pub(crate) tool_gate: Arc<Mutex<Option<BarrierGate>>>,
     pub(crate) control_ack_delay_ms: Arc<AtomicU64>,
+    pub(crate) control_ack_gate: Arc<Mutex<Option<BarrierGate>>>,
     pub(crate) next_tool_override: Arc<Mutex<Option<MockToolOverride>>>,
     pub(crate) sense_with_media: Arc<AtomicBool>,
+    pub(crate) sense_override: Arc<Mutex<Option<MockSenseOverride>>>,
     cancel: CancelToken,
     task: tokio::task::JoinHandle<()>,
 }
@@ -1060,9 +1345,12 @@ impl MockWsBody {
         let tool_calls = Arc::new(Mutex::new(Vec::new()));
         let tool_cancels = Arc::new(Mutex::new(Vec::new()));
         let tool_delay_ms = Arc::new(AtomicU64::new(0));
+        let tool_gate: Arc<Mutex<Option<BarrierGate>>> = Arc::new(Mutex::new(None));
         let control_ack_delay_ms = Arc::new(AtomicU64::new(0));
+        let control_ack_gate: Arc<Mutex<Option<BarrierGate>>> = Arc::new(Mutex::new(None));
         let next_tool_override: Arc<Mutex<Option<MockToolOverride>>> = Arc::new(Mutex::new(None));
         let sense_with_media = Arc::new(AtomicBool::new(false));
+        let sense_override: Arc<Mutex<Option<MockSenseOverride>>> = Arc::new(Mutex::new(None));
         let cancel = CancelToken::new();
 
         let executes_bg = Arc::clone(&executes);
@@ -1072,9 +1360,12 @@ impl MockWsBody {
         let tool_calls_bg = Arc::clone(&tool_calls);
         let tool_cancels_bg = Arc::clone(&tool_cancels);
         let delay_bg = Arc::clone(&tool_delay_ms);
+        let tool_gate_bg = Arc::clone(&tool_gate);
         let control_ack_delay_bg = Arc::clone(&control_ack_delay_ms);
+        let control_ack_gate_bg = Arc::clone(&control_ack_gate);
         let override_bg = Arc::clone(&next_tool_override);
         let sense_media_bg = Arc::clone(&sense_with_media);
+        let sense_override_bg = Arc::clone(&sense_override);
         let tx_bg = out_tx.clone();
         let cancel_bg = cancel.clone();
 
@@ -1113,9 +1404,16 @@ impl MockWsBody {
                                         held: matches!(cmd.mode, om_ext_embodied::BodyControlMode::SafetyLock | om_ext_embodied::BodyControlMode::EmergencyHold | om_ext_embodied::BodyControlMode::Manual),
                                     };
                                     controls_bg.lock().await.push(cmd);
+                                    let ack_gate = control_ack_gate_bg.lock().await.take();
                                     let ack_delay = control_ack_delay_bg.load(Ordering::Relaxed);
                                     if let Ok(s) = serde_json::to_string(&ack) {
-                                        if ack_delay > 0 {
+                                        if let Some(gate) = ack_gate {
+                                            let tx_delayed = tx_bg.clone();
+                                            tokio::spawn(async move {
+                                                gate.enter_and_wait().await;
+                                                let _ = tx_delayed.send(Message::Text(s.into())).await;
+                                            });
+                                        } else if ack_delay > 0 {
                                             let tx_delayed = tx_bg.clone();
                                             tokio::spawn(async move {
                                                 tokio::time::sleep(Duration::from_millis(ack_delay)).await;
@@ -1151,6 +1449,11 @@ impl MockWsBody {
                                             data_base64: None,
                                         });
                                     }
+                                    let (sense_state, sense_options) = sense_override_bg
+                                        .lock()
+                                        .await
+                                        .clone()
+                                        .unwrap_or_else(|| (json!({ "observed": true }), Vec::new()));
                                     let res = BodyInboundEnvelope::SenseResult {
                                         request_id,
                                         perception: Box::new(BodyPerceptionFrame {
@@ -1159,12 +1462,12 @@ impl MockWsBody {
                                             sequence: 900,
                                             timestamp_ms: 1_796_738_000_000,
                                             summary_text: "fresh sense snapshot".to_owned(),
-                                            state: json!({ "observed": true }),
+                                            state: sense_state,
                                             tensors: Vec::new(),
                                             frames,
                                             cues: Vec::new(),
                                             active_execution: None,
-                                            options: Vec::new(),
+                                            options: sense_options,
                                         }),
                                     };
                                     if let Ok(s) = serde_json::to_string(&res) {
@@ -1178,6 +1481,7 @@ impl MockWsBody {
                                     tool_calls_bg.lock().await.push(cmd);
                                     let tx_tool = tx_bg.clone();
                                     let d_ms = delay_bg.load(Ordering::Relaxed);
+                                    let gate = tool_gate_bg.lock().await.take();
                                     let override_val = override_bg.lock().await.take();
                                     tokio::spawn(async move {
                                         if let Ok(s) = serde_json::to_string(&BodyInboundEnvelope::ToolProgress(BodyToolProgress {
@@ -1185,6 +1489,9 @@ impl MockWsBody {
                                             message: Some(format!("running {tool_name}")),
                                         })) {
                                             let _ = tx_tool.send(Message::Text(s.into())).await;
+                                        }
+                                        if let Some(gate) = gate {
+                                            gate.enter_and_wait().await;
                                         }
                                         if d_ms > 0 {
                                             tokio::time::sleep(Duration::from_millis(d_ms)).await;
@@ -1240,12 +1547,37 @@ impl MockWsBody {
             tool_calls,
             tool_cancels,
             tool_delay_ms,
+            tool_gate,
             control_ack_delay_ms,
+            control_ack_gate,
             next_tool_override,
             sense_with_media,
+            sense_override,
             cancel,
             task,
         })
+    }
+
+    pub(crate) async fn arm_tool_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (gate, entered_rx, release_tx) = BarrierGate::pair();
+        *self.tool_gate.lock().await = Some(gate);
+        (entered_rx, release_tx)
+    }
+
+    pub(crate) async fn arm_control_ack_gate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (gate, entered_rx, release_tx) = BarrierGate::pair();
+        *self.control_ack_gate.lock().await = Some(gate);
+        (entered_rx, release_tx)
     }
 
     pub(crate) async fn send_perception(&self, frame: BodyPerceptionFrame) -> TestResult {
@@ -1336,15 +1668,14 @@ where
     Fut: std::future::Future<Output = bool>,
 {
     let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
+    loop {
         if pred().await {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10).min(deadline - now)).await;
     }
-    pred().await
-}
-
-pub(crate) fn dummy_bytes_eq(a: &Bytes, b: &[u8]) -> bool {
-    a.as_ref() == b
 }

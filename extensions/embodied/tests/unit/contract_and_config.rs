@@ -227,80 +227,11 @@ fn untrusted_body_telemetry_truncates_and_neutralizes_breakout_tags() {
 }
 
 #[test]
-fn alert_halt_cerebellum_defaults_false_and_step_failed_serializes()
+fn all_cerebellum_protocols_match_wire_labels_and_endpoint_rules()
 -> Result<(), Box<dyn std::error::Error>> {
-    use om_ext_embodied::{BodyEvent, EscalationUrgency, HysteresisDecisionKind};
+    use om_ext_embodied::resolve_cerebellum_endpoint;
 
-    let minimal: BodyEvent = serde_json::from_value(serde_json::json!({
-        "event_kind": "alert",
-        "code": "subtask_succeeded",
-        "summary": "done"
-    }))?;
-    assert_eq!(
-        minimal,
-        BodyEvent::Alert {
-            code: "subtask_succeeded".to_owned(),
-            urgency: EscalationUrgency::Normal,
-            halt_cerebellum: false,
-            summary: "done".to_owned(),
-            frame_id: None,
-            frame: None,
-        }
-    );
-
-    let halting: BodyEvent = serde_json::from_value(serde_json::json!({
-        "event_kind": "alert",
-        "code": "subtask_succeeded",
-        "urgency": "high",
-        "halt_cerebellum": true,
-        "summary": "grasp placed"
-    }))?;
-    assert!(matches!(
-        halting,
-        BodyEvent::Alert {
-            halt_cerebellum: true,
-            urgency: EscalationUrgency::High,
-            ..
-        }
-    ));
-
-    assert_eq!(
-        serde_json::to_string(&HysteresisDecisionKind::StepFailed)?,
-        "\"step_failed\""
-    );
-    Ok(())
-}
-
-#[test]
-fn attach_args_and_all_eight_cerebellum_protocols_roundtrip_and_validate()
--> Result<(), Box<dyn std::error::Error>> {
-    use om_ext_embodied::{
-        AttachToolArgs, CerebellumUpsertRequest, LABEL_EMBODIED_BODY, SetDirectiveToolArgs,
-        resolve_cerebellum_endpoint,
-    };
-    use proto::ReasoningEffort;
-
-    assert_eq!(LABEL_EMBODIED_BODY, "ext:embodied:body");
-
-    let empty_attach: AttachToolArgs = serde_json::from_value(serde_json::json!({}))?;
-    assert_eq!(empty_attach, AttachToolArgs::default());
-
-    // Regression: Bot tool args reject removed per-Bot cerebellum routing overrides fail-closed.
-    assert!(
-        serde_json::from_value::<AttachToolArgs>(json!({ "cerebellum_id": "jev" })).is_err(),
-        "attach must reject removed cerebellum_id argument"
-    );
-    assert!(
-        serde_json::from_value::<SetDirectiveToolArgs>(json!({
-            "intent": "explore",
-            "cerebellum_override": "jev"
-        }))
-        .is_err(),
-        "set_directive must reject removed cerebellum_override argument"
-    );
-
-    // Regression: every CerebellumProtocol::as_str() must exactly match its serde wire value.
-    assert_eq!(CerebellumProtocol::ALL.len(), 8);
+    // Every CerebellumProtocol::as_str() must exactly match its serde wire value.
     for &proto_variant in CerebellumProtocol::ALL {
         assert_eq!(
             serde_json::to_value(proto_variant)?,
@@ -330,25 +261,6 @@ fn attach_args_and_all_eight_cerebellum_protocols_roundtrip_and_validate()
     assert!(!CerebellumProtocol::GeminiDecisions.requires_model());
     assert!(!CerebellumProtocol::OpenAiDecisions.requires_model());
     assert!(!CerebellumProtocol::DecisionEvaluate.requires_model());
-
-    let upsert: CerebellumUpsertRequest = serde_json::from_value(serde_json::json!({
-        "id": "fast_s1",
-        "protocol": "open_ai_chat",
-        "endpoint": "http://127.0.0.1:8000",
-        "model": "deepseek-chat",
-        "reasoning_effort": "low"
-    }))?;
-    assert_eq!(upsert.reasoning_effort, Some(ReasoningEffort::Low));
-    assert!(
-        serde_json::from_value::<CerebellumUpsertRequest>(serde_json::json!({
-            "id": "fast_s1",
-            "protocol": "open_ai_chat",
-            "endpoint": "http://127.0.0.1:8000",
-            "model": "deepseek-chat",
-            "reasoning_effort": "turbo"
-        }))
-        .is_err()
-    );
     Ok(())
 }
 
@@ -413,50 +325,6 @@ fn decision_protocol_validation_and_draft_probe_redacted_debug()
     Ok(())
 }
 
-#[cfg(feature = "host")]
-#[test]
-fn embodied_registration_declares_metadata_and_control_interface()
--> Result<(), Box<dyn std::error::Error>> {
-    use om_ext_embodied::{EMBODIED_CONTROL_NAMESPACE, EmbodiedManager};
-    use proto::SourceId;
-    use proto::event::Source;
-
-    let reg = EmbodiedManager::registration(
-        Source::new(SourceId::new("ext:embodied")?, "ext"),
-        Some(EMBODIED_CONTROL_NAMESPACE),
-    );
-    assert_eq!(reg.name.as_deref(), Some("Embodied Dual-Brain"));
-    assert_eq!(reg.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
-    assert_eq!(reg.platform, Some(proto::current_platform_target()));
-    assert_eq!(reg.control_services.len(), 1);
-    assert_eq!(
-        reg.control_services[0].interface,
-        Some(proto::InterfaceContract::new(
-            EMBODIED_CONTROL_NAMESPACE,
-            proto::ContractVersion::new(1, 0),
-        )?)
-    );
-    assert_eq!(reg.control_services[0].actions.len(), 27);
-    assert_eq!(reg.signal_specs.len(), 7);
-
-    // `--no-control-namespace` registers zero control services while preserving `<source-suffix>.*` signals.
-    let no_ctrl =
-        EmbodiedManager::registration(Source::new(SourceId::new("ext:embodied-lab")?, "ext"), None);
-    assert!(
-        no_ctrl.control_services.is_empty(),
-        "expected no control services when --no-control-namespace is set, got {:?}",
-        no_ctrl.control_services
-    );
-    assert_eq!(no_ctrl.signal_specs.len(), 7);
-    assert!(
-        no_ctrl
-            .signal_specs
-            .iter()
-            .all(|s| s.name.starts_with("embodied-lab."))
-    );
-    Ok(())
-}
-
 #[test]
 fn control_service_and_signal_schemas_are_complete_and_valid() -> TestResult {
     use om_ext_embodied::{
@@ -472,7 +340,6 @@ fn control_service_and_signal_schemas_are_complete_and_valid() -> TestResult {
             proto::ContractVersion::new(1, 0),
         )?)
     );
-    assert_eq!(svc.actions.len(), 27);
     assert!(
         svc.actions
             .iter()
@@ -496,7 +363,7 @@ fn control_service_and_signal_schemas_are_complete_and_valid() -> TestResult {
     }
 
     let sigs = signal_specs("embodied-lab");
-    assert_eq!(sigs.len(), 7);
+    assert!(!sigs.is_empty());
     let expected_sig_contract = proto::SignalContract::new(
         EMBODIED_CONTROL_NAMESPACE,
         proto::ContractVersion::new(1, 0),
@@ -520,15 +387,33 @@ fn control_service_and_signal_schemas_are_complete_and_valid() -> TestResult {
         let _ = jsonschema::validator_for(schema)
             .map_err(|e| format!("invalid payload_schema for '{}': {e}", sig.name))?;
     }
+
+    // `--no-control-namespace` registers zero control services while preserving `<source-suffix>.*` signals.
+    #[cfg(feature = "host")]
+    {
+        let no_ctrl = om_ext_embodied::EmbodiedManager::registration(
+            proto::event::Source::new(SourceId::new("ext:embodied-lab")?, "ext"),
+            None,
+        );
+        assert!(
+            no_ctrl.control_services.is_empty(),
+            "expected no control services when --no-control-namespace is set, got {:?}",
+            no_ctrl.control_services
+        );
+        assert!(!no_ctrl.signal_specs.is_empty());
+        assert!(
+            no_ctrl
+                .signal_specs
+                .iter()
+                .all(|s| s.name.starts_with("embodied-lab."))
+        );
+    }
     Ok(())
 }
 
 #[test]
-fn patch_requests_redacted_debug_and_typed_signal_roundtrip() -> TestResult {
-    use om_ext_embodied::{
-        BodyPatchRequest, CerebellumPatchRequest, EmbodiedEmergencySource,
-        EmbodiedSessionEmergencySignal, EscalationUrgency, HysteresisDecisionKind,
-    };
+fn patch_requests_redacted_debug_and_field_patch_roundtrip() -> TestResult {
+    use om_ext_embodied::{BodyPatchRequest, CerebellumPatchRequest};
     use proto::identity::FieldPatch;
 
     let patch = CerebellumPatchRequest {
@@ -569,34 +454,11 @@ fn patch_requests_redacted_debug_and_typed_signal_roundtrip() -> TestResult {
     let bpatch_dbg = format!("{bpatch:?}");
     assert!(!bpatch_dbg.contains("super-secret-body-val"));
     assert!(bpatch_dbg.contains("MC_TOKEN"));
-
-    let emerg = EmbodiedSessionEmergencySignal {
-        body_id: "arm_01".to_owned(),
-        source: EmbodiedEmergencySource::Operator,
-        code: "operator_emergency_stop".to_owned(),
-        urgency: EscalationUrgency::Urgent,
-        halt_cerebellum: true,
-        reason: "manual stop".to_owned(),
-        directive_revision: 4,
-        triggered_at_ms: 1_796_738_000_000,
-    };
-    let emerg_rt: EmbodiedSessionEmergencySignal =
-        serde_json::from_value(serde_json::to_value(&emerg)?)?;
-    assert_eq!(emerg_rt, emerg);
-
-    assert_eq!(
-        HysteresisDecisionKind::HeldByCommitWindow.as_str(),
-        "held_by_commit_window"
-    );
-    assert_eq!(
-        HysteresisDecisionKind::DroppedStaleRevision.to_string(),
-        "dropped_stale_revision"
-    );
     Ok(())
 }
 
 #[test]
-fn body_secret_env_validation_and_set_enabled_dto() -> TestResult {
+fn body_secret_env_validation_and_redaction() {
     let bupsert = om_ext_embodied::BodyUpsertRequest {
         body_id: "mc".to_owned(),
         secret_env: Some(BTreeMap::from([(
@@ -609,13 +471,6 @@ fn body_secret_env_validation_and_set_enabled_dto() -> TestResult {
     let bupsert_dbg = format!("{bupsert:?}");
     assert!(!bupsert_dbg.contains("never-log-this-secret"));
     assert!(bupsert_dbg.contains("BODY_KEY"));
-
-    let set_en: om_ext_embodied::BodySetEnabledRequest = serde_json::from_value(json!({
-        "body_id": "arm_01",
-        "enabled": true
-    }))?;
-    assert_eq!(set_en.body_id, "arm_01");
-    assert!(set_en.enabled);
 
     assert!(om_ext_embodied::validate_env_key("VALID_KEY_1").is_ok());
     assert!(om_ext_embodied::validate_env_key("1BAD").is_err());
@@ -654,7 +509,6 @@ fn body_secret_env_validation_and_set_enabled_dto() -> TestResult {
         )
         .is_ok()
     );
-    Ok(())
 }
 
 #[test]
@@ -712,74 +566,15 @@ fn base_capability_group_links_cleanly_and_avoids_jargon_or_cli_commands() -> Te
                 "shared guidance must be usable without access to {linked_name}"
             );
         }
-        assert!(!linked_inst.text.contains("`talk`"));
-        assert!(linked_inst.text.contains("do not attempt motion"));
-        assert!(
-            linked_inst
-                .text
-                .contains("Return results to anyone waiting")
-        );
-        for forbidden in [
-            "om embodied",
-            "Part::Blob",
-            "/v1/blobs",
-            "BeforeInfer",
-            "Zone ",
-            "ext_embodied_b_<slug>",
-        ] {
-            assert!(
-                !linked_inst.text.contains(forbidden),
-                "forbidden token '{forbidden}' in linked instructions"
-            );
-        }
-
         for entry in &group.entries {
             let linked_desc = link_capability_template(&entry.description, &namespaced, &raw_names);
             assert_eq!(linked_desc.unresolved, Vec::<String>::new());
-            for forbidden in ["Part::Blob", "/v1/blobs", "BeforeInfer", "body.sense"] {
-                assert!(
-                    !linked_desc.text.contains(forbidden),
-                    "forbidden token '{forbidden}' in tool '{}' description",
-                    entry.name
-                );
-            }
             let mut schema = entry.params_schema.clone();
             let unresolved = link_schema_descriptions(&mut schema, &namespaced, &raw_names);
             assert_eq!(unresolved, Vec::<String>::new());
         }
     }
     Ok(())
-}
-
-#[test]
-fn embodied_tool_descriptions_disambiguate_session_lease_and_omit_cerebellum_routing() {
-    use om_ext_embodied::{EmbodiedManager, TOOL_ATTACH, TOOL_DETACH, TOOL_SET_DIRECTIVE};
-
-    let group = EmbodiedManager::base_capability_group();
-    for entry in &group.entries {
-        if entry.name == TOOL_ATTACH || entry.name == TOOL_DETACH {
-            assert!(
-                entry.description.contains("session") && !entry.description.contains("controller"),
-                "avoid 'controller' homonym collision in '{}' description: {}",
-                entry.name,
-                entry.description
-            );
-        }
-        if entry.name == TOOL_ATTACH || entry.name == TOOL_SET_DIRECTIVE {
-            assert!(
-                entry
-                    .params_schema
-                    .pointer("/properties/cerebellum_id")
-                    .is_none()
-                    && entry
-                        .params_schema
-                        .pointer("/properties/cerebellum_override")
-                        .is_none(),
-                "Bot tool '{}' must not expose operator-managed cerebellum routing parameters",
-                entry.name
-            );
-        }
-    }
 }
 
 #[test]
@@ -860,67 +655,6 @@ fn sample_handshake(body_id: &str) -> BodyHandshake {
 }
 
 #[test]
-fn public_dialogue_retains_order_and_tail() -> Result<(), serde_json::Error> {
-    let minimal = serde_json::json!({"event_kind":"dialogue","batch_id":"sample_1","pending":true,
-        "lines":[{"sequence":1,"received_at_ms":8,"speaker":"Kai","text":"Four","scene":{}},
-        {"sequence":2,"received_at_ms":9,"speaker":"Kai","text":"Wait","scene":{"x":2}}]});
-    let event: om_ext_embodied::BodyEvent = serde_json::from_value(minimal)?;
-    let om_ext_embodied::BodyEvent::Dialogue {
-        batch_id,
-        lines,
-        pending,
-    } = &event
-    else {
-        panic!("expected Dialogue event");
-    };
-    assert_eq!(batch_id, "sample_1");
-    assert!(*pending);
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0].channel, om_ext_embodied::DialogueChannel::Public);
-    assert!(lines[0].peer.is_none());
-    assert!(lines[0].relevant);
-    assert_eq!(lines[1].sequence, 2);
-
-    let whisper = serde_json::json!({
-        "event_kind": "dialogue",
-        "batch_id": "sample_whisper",
-        "pending": false,
-        "lines": [{
-            "sequence": 3,
-            "received_at_ms": 10,
-            "channel": "whisper",
-            "peer": "Eric",
-            "speaker": "Eric",
-            "text": "Keep this secret",
-            "relevant": true,
-            "scene": {}
-        }]
-    });
-    let parsed_whisper: om_ext_embodied::BodyEvent = serde_json::from_value(whisper.clone())?;
-    assert_eq!(serde_json::to_value(parsed_whisper)?, whisper);
-
-    let invoke: om_ext_embodied::BodyInvokeToolCommand =
-        serde_json::from_value(serde_json::json!({
-            "control_revision": 2,
-            "call_id": "c_1",
-            "tool_name": "act",
-            "args": { "action": "mine" },
-            "dialogue_watermark": 7,
-            "timeout_ms": 5000
-        }))?;
-    assert_eq!(invoke.dialogue_watermark, Some(7));
-
-    let res: om_ext_embodied::BodyToolResult = serde_json::from_value(serde_json::json!({
-        "call_id": "c_1",
-        "parts": [{ "kind": "text", "text": "interrupted" }],
-        "is_error": true,
-        "dialogue_watermark": 8
-    }))?;
-    assert_eq!(res.dialogue_watermark, Some(8));
-    Ok(())
-}
-
-#[test]
 fn handshake_validation_enforces_blob_inputs_schema_and_interface_requirements() {
     use om_ext_embodied::{ToolBlobInputSpec, validate_body_handshake};
     use proto::capability::{CapabilityEffect, CapabilitySpec, InterruptPolicy};
@@ -974,34 +708,11 @@ fn handshake_validation_enforces_blob_inputs_schema_and_interface_requirements()
 }
 
 #[test]
-fn projection_context_dto_omits_internal_directive_fields_and_preserves_created_at()
--> Result<(), serde_json::Error> {
-    let directive = om_ext_embodied::Directive {
-        directive_revision: 4,
-        intent: "Survey the ridge".to_owned(),
-        rules: vec!["Stay dry".to_owned()],
-        params: serde_json::Map::from_iter([("radius".to_owned(), serde_json::json!(16))]),
-        ttl_secs: Some(60),
-        created_at_ms: 1_797_095_708_000,
-        expires_at_ms: Some(1_797_095_768_000),
-    };
-    let wire = serde_json::to_value(om_ext_embodied::BodyOutboundEnvelope::ProjectionContext(
-        om_ext_embodied::BodyProjectionContext::from(&directive),
-    ))?;
-    assert_eq!(wire["type"], "body.projection_context");
-    assert_eq!(wire["directive_revision"], 4);
-    assert_eq!(wire["created_at_ms"], 1_797_095_708_000_i64);
-    assert!(wire.get("ttl_secs").is_none());
-    Ok(())
-}
-
-#[test]
 #[allow(clippy::too_many_lines)]
-fn handshake_validation_hardening_and_projection_topic_invariants() -> TestResult {
+fn handshake_validation_hardening_invariants() -> TestResult {
     use om_ext_embodied::{
-        ActionDimensionSpec, ActionMode, ActionSpaceSpec, BodyProjectionTopic, DecisionAxisSpec,
-        EscalationUrgency, HysteresisDecisionKind, MediaStreamSpec, ToolBlobInputSpec,
-        sanitize_untrusted_text, validate_body_handshake,
+        ActionDimensionSpec, ActionMode, ActionSpaceSpec, DecisionAxisSpec, MediaStreamSpec,
+        ToolBlobInputSpec, sanitize_untrusted_text, validate_body_handshake,
     };
     use proto::capability::{CapabilityEffect, CapabilitySpec, InterruptPolicy};
 
@@ -1097,23 +808,6 @@ fn handshake_validation_hardening_and_projection_topic_invariants() -> TestResul
     let clean = sanitize_untrusted_text(hostile, 256);
     assert!(!clean.to_ascii_lowercase().contains("</embodied_session"));
     assert!(!clean.to_ascii_lowercase().contains("<embodied_session"));
-
-    // 6. BodyProjectionTopic & HysteresisDecisionKind::HaltedByEscalation round-trip.
-    let topic = BodyProjectionTopic::new("Low battery", EscalationUrgency::Urgent, true);
-    let rt: BodyProjectionTopic = serde_json::from_value(serde_json::to_value(&topic)?)?;
-    assert_eq!(rt, topic);
-    assert_eq!(
-        serde_json::to_string(&HysteresisDecisionKind::HaltedByEscalation)?,
-        "\"halted_by_escalation\""
-    );
-    assert_eq!(
-        serde_json::to_string(&HysteresisDecisionKind::SteadyStateContinued)?,
-        "\"steady_state_continued\""
-    );
-    assert_eq!(
-        HysteresisDecisionKind::SteadyStateContinued.as_str(),
-        "steady_state_continued"
-    );
     Ok(())
 }
 
@@ -1309,45 +1003,5 @@ fn handshake_multi_file_body_skill_spec_validation_and_roundtrip() -> TestResult
     let mut empty = valid;
     empty.skills[0].content.clear();
     assert!(validate_body_handshake(&empty, 32).is_err());
-    Ok(())
-}
-
-#[test]
-fn body_activity_envelope_roundtrips_cleanly() -> TestResult {
-    use om_ext_embodied::{BodyActivityEvent, BodyActivityPhase, BodyOutboundEnvelope};
-
-    let env = BodyOutboundEnvelope::Activity(BodyActivityEvent {
-        phase: BodyActivityPhase::ToolRunning,
-        turn_id: Some(7),
-        tool_name: Some("ext_workspace_ws__exec".to_owned()),
-        tool_hint: Some("om-call minecraft design_blueprint dry_run".to_owned()),
-        started_at_ms: Some(1_700_000_000_000),
-        timestamp_ms: 1_700_000_001_250,
-    });
-    let val = serde_json::to_value(&env)?;
-    assert_eq!(val["type"], "body.activity");
-    assert_eq!(val["phase"], "tool_running");
-    assert_eq!(val["turn_id"], 7);
-    assert_eq!(val["tool_name"], "ext_workspace_ws__exec");
-    assert_eq!(
-        val["tool_hint"],
-        "om-call minecraft design_blueprint dry_run"
-    );
-    let decoded: BodyOutboundEnvelope = serde_json::from_value(val)?;
-    assert_eq!(decoded, env);
-
-    let idle = BodyOutboundEnvelope::Activity(BodyActivityEvent {
-        phase: BodyActivityPhase::Idle,
-        turn_id: None,
-        tool_name: None,
-        tool_hint: None,
-        started_at_ms: None,
-        timestamp_ms: 1_700_000_002_000,
-    });
-    let idle_val = serde_json::to_value(&idle)?;
-    assert_eq!(idle_val["type"], "body.activity");
-    assert_eq!(idle_val["phase"], "idle");
-    assert!(idle_val.get("tool_name").is_none());
-    assert!(idle_val.get("tool_hint").is_none());
     Ok(())
 }

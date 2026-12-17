@@ -10,9 +10,10 @@
 //!    `memory.models`, and `memory.export`.
 //! 2. `mode = sleep_only` deferred tape extraction executed cleanly on `memory.dream`.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kernel::bot::BotSender;
 use kernel::capability::Caller;
@@ -23,13 +24,16 @@ use om_ext_memory::{
     MemoryRuntimeConfig, RerankerMode, SIGNAL_DREAM_COMPLETED, WriteMemoryInput,
 };
 use proto::AgentExposure;
+use proto::ExtensionConfigSnapshot;
 use proto::control::TimelineSubmitRequest;
 use proto::event::{Part, Priority};
 use proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION;
 use proto::signal::{CustomSignal, Signal, SignalFilter};
+use sdk::ExtensionHandler as _;
 use serde_json::json;
 use tempfile::tempdir;
 
+use crate::warm_path::next_ingested_signal;
 use crate::{ColdPromptRouter, MemoryE2eHarness};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -352,7 +356,11 @@ async fn extension_plane_e2e_sleep_only_defers_ingestion_until_memory_dream() ->
         })
         .await?;
     let _ = h.wait_foreground_turns(1).await?;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    h.manager
+        .observer()
+        .ok_or("missing observer")?
+        .flush_now()
+        .await?;
 
     // Live chat under `sleep_only` makes ZERO Warm Path extraction calls.
     assert_eq!(h.oracle.seen_extraction_prompts(), Vec::<String>::new());
@@ -397,24 +405,54 @@ async fn extension_plane_e2e_sleep_only_defers_ingestion_until_memory_dream() ->
     Ok(())
 }
 
+fn now_unix_ms() -> i64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
+}
+
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn extension_plane_e2e_bot_signals_do_not_starve_dreamer_foreground_idle_timer() -> TestResult
 {
     let dir = tempdir()?;
     let cfg = MemoryRuntimeConfig {
-        mode: MemoryMode::ExplicitOnly,
+        mode: MemoryMode::SleepOnly,
+        dream_idle_mins: 5,
         reranker: RerankerMode::Disabled,
         ..MemoryRuntimeConfig::default()
     };
-    let h = MemoryE2eHarness::start_with_full_pipeline(dir.path(), cfg, None).await?;
+    let h = MemoryE2eHarness::start_with_full_pipeline(
+        dir.path(),
+        cfg,
+        Some(Duration::from_millis(40)),
+    )
+    .await?;
+    h.oracle.set_cold_router(cold_router());
     let dreamer = Arc::clone(h.manager.dreamer().ok_or("missing dreamer")?);
 
-    // Let wall clock advance slightly past startup timestamp.
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    let activity_before_bot = dreamer.last_activity_ms();
+    // Run one initial dream to clean seeded mental models and stamp `dream_last_run_ms`.
+    h.admin.memory_dream(&MemoryDreamRequest::default()).await?;
+    let t_initial = h
+        .backend
+        .get_meta("dream_last_run_ms")
+        .await?
+        .and_then(|v| v.parse::<i64>().ok())
+        .ok_or("missing initial dream_last_run_ms")?;
+    let idle_window_ms = 5 * 60_000_i64;
 
-    // Background Bot traffic emits `EventAppended(Bot)` and `BotStatusChanged` signals,
-    // which MUST NOT reset Dreamer's Foreground idle activity timestamp.
+    // Baseline: idle tick with no new activity since `t_initial` does nothing.
+    assert!(
+        !dreamer
+            .step_scheduled_tick_at(t_initial + idle_window_ms)
+            .await?,
+        "idle tick with no pending work must not run a dream cycle"
+    );
+
+    // 1. Background Bot traffic emits `EventAppended(Bot)` and `BotStatusChanged` signals,
+    //    which mark pending Bot tape for SleepOnly consolidation WITHOUT resetting Foreground's
+    //    idle timer (so `t_initial + 5m` still satisfies `dream_idle_mins = 5`).
     let bot = h
         .kernel
         .bots()
@@ -435,24 +473,64 @@ async fn extension_plane_e2e_bot_signals_do_not_starve_dreamer_foreground_idle_t
         )
         .await?;
     let _ = h.wait_bot_idle(&bot.id, 1).await?;
-    // Wait deterministically for the Bot signal to reach MemoryManager::on_signal, then verify
-    // it marked `has_pending_bot_tape` for SleepOnly WITHOUT resetting Foreground's idle timer.
-    let bot_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while !dreamer.has_pending_bot_tape() && tokio::time::Instant::now() < bot_deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let bot_deadline = Instant::now() + Duration::from_secs(5);
+    let mut bot_dream_ran = false;
+    while Instant::now() < bot_deadline {
+        if dreamer
+            .step_scheduled_tick_at(t_initial + idle_window_ms)
+            .await?
+        {
+            bot_dream_ran = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
     assert!(
-        dreamer.has_pending_bot_tape(),
-        "Bot signals must mark pending Bot tape for SleepOnly consolidation"
-    );
-    assert_eq!(
-        dreamer.last_activity_ms(),
-        activity_before_bot,
-        "Bot signals must NOT starve Dreamer's Foreground idle timer"
+        bot_dream_ran,
+        "Bot signals must mark pending Bot tape without starving Dreamer's Foreground idle timer"
     );
 
-    // A live Foreground turn MUST advance Dreamer's activity timestamp.
+    // 2. Switch to Auto mode so `WarmObserver` deterministically signals once the live Foreground
+    //    turn has passed through `MemoryManager::on_signal` (advancing Dreamer's activity timer).
+    let mut sig_sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::custom(["memory.*"]));
+    h.manager
+        .on_config_changed(Arc::new(ExtensionConfigSnapshot {
+            extension_id: "memory".to_owned(),
+            schema_version: 1,
+            revision: 1,
+            values: BTreeMap::from([
+                ("mode".to_owned(), json!("auto")),
+                ("dream_idle_mins".to_owned(), json!(5)),
+                ("reranker".to_owned(), json!("disabled")),
+            ]),
+            secrets: BTreeMap::new(),
+        }))
+        .await;
+    h.manager
+        .observer()
+        .ok_or("missing observer")?
+        .flush_now()
+        .await?;
+
+    let t_before_fg = now_unix_ms();
     h.oracle.push_turn(Vec::new());
+    h.oracle.push_extraction_response(Ok(json!({
+        "episode_summary": "Foreground activity test turn.",
+        "episode_tags": ["testing"],
+        "memories": [
+            {
+                "content": "User prefers deterministic clock-driven tests.",
+                "kind": "experience",
+                "bank": "self/prefs",
+                "tags": ["testing"]
+            }
+        ]
+    })
+    .to_string()));
     h.admin
         .timeline()
         .submit(&TimelineSubmitRequest {
@@ -466,16 +544,30 @@ async fn extension_plane_e2e_bot_signals_do_not_starve_dreamer_foreground_idle_t
         })
         .await?;
     let _ = h.wait_foreground_turns(1).await?;
-    let fg_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while dreamer.last_activity_ms() <= activity_before_bot
-        && tokio::time::Instant::now() < fg_deadline
-    {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let _ = next_ingested_signal(&mut sig_sub, "foreground").await?;
+    let t_after_fg = now_unix_ms();
+
+    // Backdate `dream_last_run_ms` well past cooldown so ONLY Foreground's updated activity
+    // timestamp suppresses dreaming at `+2m`, while `+5m5s` runs the scheduled dream cleanly.
+    h.backend
+        .set_meta(
+            "dream_last_run_ms",
+            &(t_before_fg - 2 * idle_window_ms).to_string(),
+        )
+        .await?;
     assert!(
-        dreamer.last_activity_ms() > activity_before_bot,
-        "Foreground activity must advance Dreamer's idle activity timer"
+        !dreamer
+            .step_scheduled_tick_at(t_before_fg + 120_000)
+            .await?,
+        "Foreground activity must advance Dreamer's idle timer and suppress premature dreaming"
     );
+    assert!(
+        dreamer
+            .step_scheduled_tick_at(t_after_fg + idle_window_ms + 5_000)
+            .await?,
+        "scheduled dreaming must run once dream_idle_mins elapses after Foreground activity"
+    );
+    assert_eq!(h.backend.stats().await?.mental_models_dirty, 0);
 
     h.shutdown().await;
     Ok(())

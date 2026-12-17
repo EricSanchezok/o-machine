@@ -34,11 +34,11 @@ use crate::MemoryE2eHarness;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-async fn next_ingested_signal(
+pub(crate) async fn next_ingested_signal(
     sub: &mut SignalSubscription,
     expected_stream: &str,
 ) -> Result<CustomSignal, Box<dyn Error>> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -443,6 +443,10 @@ async fn extension_plane_e2e_warm_modes_transient_failure_cursor_and_signal_lagg
     assert_eq!(h.admin.memory_status().await?.active_memories, 0);
 
     // Recover Oracle & simulate Fact SignalLagged -> catches up both missed turns via `event.list`.
+    let mut sig_sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::custom(["memory.*"]));
     h.oracle.push_extraction_response(Ok(json!({
         "episode_summary": "Caught up editor and Rust testing preferences after lag.",
         "episode_tags": ["rust", "tooling"],
@@ -458,12 +462,7 @@ async fn extension_plane_e2e_warm_modes_transient_failure_cursor_and_signal_lagg
     .to_string()));
     h.manager.on_signal_lagged(SignalChannel::Fact, 5).await;
 
-    for _ in 0..200 {
-        if h.backend.get_stream_cursor("foreground").await?.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let _ = next_ingested_signal(&mut sig_sub, "foreground").await?;
 
     let cursor = h
         .backend
@@ -629,7 +628,7 @@ async fn verify_bot_idle_burst_coalescing() -> TestResult {
     let h1 = MemoryE2eHarness::start_with_warm_observer(
         dir1.path(),
         auto_runtime_config(),
-        Some(Duration::from_millis(500)),
+        Some(Duration::from_millis(1_500)),
     )
     .await?;
     let mut sig_sub1 = h1
@@ -669,7 +668,7 @@ async fn verify_bot_idle_burst_coalescing() -> TestResult {
         .await?;
     let _ = h1.wait_bot_idle(&bot1.id, 1).await?;
 
-    // Second turn arrives immediately before the 250ms debounce elapses -> slides deadline!
+    // Second turn arrives immediately before the 1500ms debounce elapses -> slides deadline!
     h1.oracle.push_turn(Vec::new());
     h1.kernel
         .bots()
@@ -752,7 +751,7 @@ async fn verify_bot_closed_urgent_flush() -> TestResult {
     let sig2 = next_ingested_signal(&mut sig_sub2, &bot2_stream).await?;
     assert_eq!(sig2.payload["created"].as_u64(), Some(1));
     assert!(
-        close_started.elapsed() < Duration::from_secs(3),
+        close_started.elapsed() < Duration::from_secs(10),
         "BotStatus::Closed must flush urgently without waiting for the 30s idle debounce"
     );
     h2.shutdown().await;
@@ -769,7 +768,7 @@ async fn extension_plane_e2e_warm_bot_prefers_async_refined_status_note_from_bot
     let h = MemoryE2eHarness::start_with_warm_observer(
         dir.path(),
         auto_runtime_config(),
-        Some(Duration::from_millis(450)),
+        Some(Duration::from_secs(30)),
     )
     .await?;
     let mut sig_sub = h
@@ -836,6 +835,11 @@ async fn extension_plane_e2e_warm_bot_prefers_async_refined_status_note_from_bot
     h.kernel.signals().publish_fact_with(|| Signal::BotUpdated {
         bot: Box::new(kernel::store::BotSummary::from(&updated_rec)),
     });
+    h.manager
+        .observer()
+        .ok_or("missing warm observer")?
+        .flush_now()
+        .await?;
 
     let sig = next_ingested_signal(&mut sig_sub, &bot_stream).await?;
     assert_eq!(sig.payload["created"].as_u64(), Some(1));
@@ -896,11 +900,11 @@ async fn extension_plane_e2e_sleep_only_bot_failure_in_flush_for_dream_does_not_
     let flush_res = observer.flush_for_dream(false).await;
     assert!(flush_res.is_err(), "expected transient flush error");
 
-    // Wait well beyond the 20ms override: in SleepOnly mode, ObserverWorker must stay completely
-    // idle (no spurious retry loop) and shut down promptly.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Verify ObserverWorker stays responsive and performs a clean no-op under SleepOnly (no
+    // spurious retry loop or busy-spin) and shuts down promptly.
+    observer.flush_now().await?;
     assert_eq!(h.oracle.seen_extraction_prompts().len(), 1);
-    tokio::time::timeout(Duration::from_secs(3), h.shutdown())
+    tokio::time::timeout(Duration::from_secs(5), h.shutdown())
         .await
         .map_err(|_| "shutdown timed out — observer worker may be spinning")?;
     Ok(())

@@ -16,7 +16,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
 use kernel::store::Timeline;
-use om_ext_workspace::DEFAULT_WORKSPACE_GROUP;
+use om_ext_workspace::{
+    DEFAULT_WORKSPACE_GROUP, ProcessState, WorkspaceControlClient, WorkspaceProcGetRequest,
+};
 use proto::capability::{
     AgentExposure, CapabilityEffect, CapabilitySpec, InvocationSurface,
     encode_remote_capability_name,
@@ -27,7 +29,7 @@ use serde_json::json;
 use storage::StorageBundle;
 use tempfile::tempdir;
 
-use crate::{BotToolDriver, ScriptedOracle, SidecarE2eHarness, TINY_PNG, TestResult};
+use crate::{BotToolDriver, ScriptedOracle, SidecarE2eHarness, TINY_PNG, TestResult, wait_until};
 
 struct MockQueryCap {
     spec: CapabilitySpec,
@@ -307,12 +309,12 @@ async fn om_call_background_notify_and_default_notify_on_exit_wake_bot() -> Test
 
     let ext_source = SourceId::new("ext:workspace")?;
     let exec_cap = encode_remote_capability_name(&ext_source, DEFAULT_WORKSPACE_GROUP, "exec");
+    let ws_ctrl = WorkspaceControlClient::default_namespace(&h.admin);
     let bot =
         BotToolDriver::spawn(Arc::clone(&h.kernel), bundle.clone(), Arc::clone(&oracle)).await?;
 
     let bg_cmd = r#"
 om-call notify "milestone 1 reached"
-sleep 0.25
 echo "FINAL_WATCHER_RESULT=42"
 "#;
     let res = bot
@@ -323,66 +325,125 @@ echo "FINAL_WATCHER_RESULT=42"
         "expected background running response, got: {res}"
     );
 
-    // Wait up to 5s for both the interim `om-call notify` AND the `notify_on_exit` wakeup to
-    // land on Timeline::Bot.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut saw_interim = false;
-    let mut saw_exit = false;
-    while tokio::time::Instant::now() < deadline {
+    // Wait for both the interim `om-call notify` AND the `notify_on_exit` wakeup on Timeline::Bot.
+    if let Err(err) = wait_until(
+        Duration::from_secs(10),
+        "om-call notify and default notify_on_exit wakeups",
+        || async {
+            let events = h
+                .bundle
+                .events
+                .list_since(Timeline::Bot(&bot.bot_id), 0, 400)
+                .await?;
+            let mut saw_interim = false;
+            let mut saw_exit = false;
+            for ev in &events {
+                if let EventKind::User { parts } = &ev.kind {
+                    let text: String = parts
+                        .iter()
+                        .filter_map(Part::as_text)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if text.contains("milestone 1 reached") {
+                        saw_interim = true;
+                    }
+                    if text.contains("exited]") && text.contains("FINAL_WATCHER_RESULT=42") {
+                        saw_exit = true;
+                    }
+                }
+            }
+            Ok((saw_interim && saw_exit).then_some(()))
+        },
+    )
+    .await
+    {
         let events = h
             .bundle
             .events
-            .list_since(Timeline::Bot(&bot.bot_id), 0, 200)
+            .list_since(Timeline::Bot(&bot.bot_id), 0, 400)
             .await?;
-        for ev in &events {
-            if let EventKind::User { parts } = &ev.kind {
-                let text: String = parts
-                    .iter()
-                    .filter_map(Part::as_text)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if text.contains("milestone 1 reached") {
-                    saw_interim = true;
-                }
-                if text.contains("exited]") && text.contains("FINAL_WATCHER_RESULT=42") {
-                    saw_exit = true;
-                }
-            }
-        }
-        if saw_interim && saw_exit {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let user_texts: Vec<String> = events
+            .iter()
+            .filter_map(|ev| match &ev.kind {
+                EventKind::User { parts } => Some(
+                    parts
+                        .iter()
+                        .filter_map(Part::as_text)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => None,
+            })
+            .collect();
+        return Err(format!("{err}; initial_res={res:?}; user_events={user_texts:?}").into());
     }
-    assert!(saw_interim, "expected Bot wakeup from `om-call notify`");
-    assert!(
-        saw_exit,
-        "expected Bot wakeup from default-on `notify_on_exit` with output tail"
-    );
 
-    // Verify `notify_on_exit: false` suppresses the exit wakeup cleanly.
+    // Verify `notify_on_exit: false` suppresses the exit wakeup cleanly:
+    // wait until the muted process exits, then wait for a follow-up sentinel exit wakeup.
     let before_muted = h
         .bundle
         .events
-        .list_since(Timeline::Bot(&bot.bot_id), 0, 200)
+        .list_since(Timeline::Bot(&bot.bot_id), 0, 400)
         .await?
         .len();
-    let _ = bot
+    let muted = bot
         .call_text(
             &exec_cap,
             json!({
-                "cmd": "sleep 0.1; echo MUTED_BG_DONE",
+                "cmd": "echo MUTED_BG_DONE",
                 "background": true,
                 "notify_on_exit": false
             }),
         )
         .await?;
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    let after_muted_events = h
-        .bundle
-        .events
-        .list_since(Timeline::Bot(&bot.bot_id), 0, 200)
+    let muted_proc_id = muted
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("proc_id="))
+        .ok_or_else(|| format!("missing proc_id in {muted}"))?
+        .to_owned();
+    wait_until(
+        Duration::from_secs(10),
+        "muted background process exit",
+        || async {
+            let detail = ws_ctrl
+                .proc_get(&WorkspaceProcGetRequest {
+                    proc_id: muted_proc_id.clone(),
+                    tail_bytes: Some(0),
+                })
+                .await?;
+            Ok((detail.summary.state == ProcessState::Exited).then_some(()))
+        },
+    )
+    .await?;
+    let _ = bot
+        .call_text(
+            &exec_cap,
+            json!({
+                "cmd": "echo SENTINEL_EXIT_WAKE",
+                "background": true
+            }),
+        )
         .await?;
+    let after_muted_events = wait_until(
+        Duration::from_secs(10),
+        "sentinel notify_on_exit wakeup after muted process",
+        || async {
+            let events = h
+                .bundle
+                .events
+                .list_since(Timeline::Bot(&bot.bot_id), 0, 400)
+                .await?;
+            let saw_sentinel = events.iter().skip(before_muted).any(|ev| match &ev.kind {
+                EventKind::User { parts } => parts
+                    .iter()
+                    .filter_map(Part::as_text)
+                    .any(|t| t.contains("SENTINEL_EXIT_WAKE")),
+                _ => false,
+            });
+            Ok(saw_sentinel.then_some(events))
+        },
+    )
+    .await?;
     let saw_muted_wakeup = after_muted_events
         .iter()
         .skip(before_muted)
@@ -399,19 +460,22 @@ echo "FINAL_WATCHER_RESULT=42"
     );
 
     // Verify `proc(id, wait_ms=...)` observing background exit suppresses duplicate exit wakeup.
+    // Gate child exit on stdin (`read _`) released from within `proc(input, eof, wait_ms)` so
+    // `ProcWaiterGuard` is guaranteed active before the child can exit.
     let proc_cap = encode_remote_capability_name(&ext_source, DEFAULT_WORKSPACE_GROUP, "proc");
     let before_proc_wait = h
         .bundle
         .events
-        .list_since(Timeline::Bot(&bot.bot_id), 0, 200)
+        .list_since(Timeline::Bot(&bot.bot_id), 0, 400)
         .await?
         .len();
     let started = bot
         .call_text(
             &exec_cap,
             json!({
-                "cmd": "sleep 0.15",
-                "background": true
+                "cmd": "read _",
+                "background": true,
+                "interactive": true
             }),
         )
         .await?;
@@ -421,18 +485,52 @@ echo "FINAL_WATCHER_RESULT=42"
         .ok_or_else(|| format!("missing proc_id in {started}"))?
         .to_owned();
     let waited = bot
-        .call_text(&proc_cap, json!({ "id": &proc_id, "wait_ms": 3000 }))
+        .call_text(
+            &proc_cap,
+            json!({
+                "id": &proc_id,
+                "input": "go\n",
+                "eof": true,
+                "wait_ms": 5000
+            }),
+        )
         .await?;
     assert!(
         waited.contains("state=exited"),
         "expected proc(wait_ms) to observe exit directly, got: {waited}"
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let after_proc_wait = h
-        .bundle
-        .events
-        .list_since(Timeline::Bot(&bot.bot_id), 0, 200)
+    let _ = bot
+        .call_text(
+            &exec_cap,
+            json!({
+                "cmd": "echo SENTINEL_DEDUP_WAKE",
+                "background": true
+            }),
+        )
         .await?;
+    let after_proc_wait = wait_until(
+        Duration::from_secs(10),
+        "sentinel exit wakeup after proc(wait_ms) dedup",
+        || async {
+            let events = h
+                .bundle
+                .events
+                .list_since(Timeline::Bot(&bot.bot_id), 0, 400)
+                .await?;
+            let saw_sentinel = events
+                .iter()
+                .skip(before_proc_wait)
+                .any(|ev| match &ev.kind {
+                    EventKind::User { parts } => parts
+                        .iter()
+                        .filter_map(Part::as_text)
+                        .any(|t| t.contains("SENTINEL_DEDUP_WAKE")),
+                    _ => false,
+                });
+            Ok(saw_sentinel.then_some(events))
+        },
+    )
+    .await?;
     let proc_marker = format!("[background process {proc_id} ");
     let saw_dup_wakeup = after_proc_wait
         .iter()
@@ -524,9 +622,19 @@ sleep 30
             .find_map(|tok| tok.strip_prefix("proc_id="))
             .ok_or_else(|| format!("missing proc_id in {bg}"))?
             .to_owned();
-        let _ = bot
-            .call_text(&proc_cap, json!({ "id": &proc_id, "wait_ms": 2000 }))
+        if !bg.contains("READY") {
+            wait_until(
+                Duration::from_secs(10),
+                "SIGTERM-trapping child to print READY",
+                || async {
+                    let out = bot
+                        .call_text(&proc_cap, json!({ "id": &proc_id, "wait_ms": 1000 }))
+                        .await?;
+                    Ok(out.contains("READY").then_some(()))
+                },
+            )
             .await?;
+        }
         let before_kill_calls = query_calls.load(Ordering::Relaxed);
         let _ = bot
             .call_text(&proc_cap, json!({ "id": &proc_id, "kill": true }))

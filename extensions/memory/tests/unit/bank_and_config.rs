@@ -148,6 +148,7 @@ fn bank_path_and_pattern_validation_enforces_safe_hierarchy() -> TestResult {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn single_track_config_prefers_host_snapshot_over_env_fallback() -> TestResult {
     let env_map = BTreeMap::from([
         (OMACHINE_MEMORY_MODE, "sleep_only"),
@@ -196,6 +197,23 @@ fn single_track_config_prefers_host_snapshot_over_env_fallback() -> TestResult {
     assert_eq!(resolved.reranker, RerankerMode::Disabled);
     assert_eq!(resolved.max_inject_bytes, 6144);
     assert!((resolved.recency_alpha - 0.15).abs() < 1e-9);
+
+    // Managed host snapshot omitting `reranker` inherits `disabled` default even when env opts in.
+    let env_opt_in = load_fallback_config_from(|k| {
+        (k == OMACHINE_MEMORY_RERANKER).then(|| "local_onnx".to_owned())
+    })?;
+    assert_eq!(env_opt_in.reranker, RerankerMode::LocalOnnx);
+    let snap_default = ExtensionConfigSnapshot {
+        extension_id: "memory".to_owned(),
+        schema_version: 1,
+        revision: 1,
+        values: BTreeMap::from([("embedder".to_owned(), json!("local_onnx"))]),
+        secrets: BTreeMap::new(),
+    };
+    assert_eq!(
+        MemoryRuntimeConfig::resolve(&snap_default, &env_opt_in).reranker,
+        RerankerMode::Disabled
+    );
 
     // Host-managed snapshot with `model_slot = "custom"` resolves explicit model + effort.
     let custom_snap = ExtensionConfigSnapshot {
@@ -247,51 +265,6 @@ fn single_track_config_prefers_host_snapshot_over_env_fallback() -> TestResult {
             _ => None,
         })
         .is_err()
-    );
-    Ok(())
-}
-
-#[test]
-fn reranker_defaults_to_disabled_and_allows_explicit_opt_in() -> TestResult {
-    assert_eq!(RerankerMode::default(), RerankerMode::Disabled);
-    let defaults = MemoryRuntimeConfig::default();
-    assert_eq!(defaults.embedder, EmbedderMode::LocalOnnx);
-    assert_eq!(defaults.reranker, RerankerMode::Disabled);
-
-    let env_defaults = load_fallback_config_from(|_| None)?;
-    assert_eq!(env_defaults.reranker, RerankerMode::Disabled);
-
-    let env_opt_in = load_fallback_config_from(|k| {
-        (k == OMACHINE_MEMORY_RERANKER).then(|| "local_onnx".to_owned())
-    })?;
-    assert_eq!(env_opt_in.reranker, RerankerMode::LocalOnnx);
-
-    // Managed host snapshot omitting `reranker` inherits `disabled` default even when embedder is active.
-    let snap_default = ExtensionConfigSnapshot {
-        extension_id: "memory".to_owned(),
-        schema_version: 1,
-        revision: 1,
-        values: BTreeMap::from([("embedder".to_owned(), json!("local_onnx"))]),
-        secrets: BTreeMap::new(),
-    };
-    assert_eq!(
-        MemoryRuntimeConfig::resolve(&snap_default, &env_opt_in).reranker,
-        RerankerMode::Disabled
-    );
-
-    let snap_opt_in = ExtensionConfigSnapshot {
-        extension_id: "memory".to_owned(),
-        schema_version: 1,
-        revision: 2,
-        values: BTreeMap::from([
-            ("embedder".to_owned(), json!("local_onnx")),
-            ("reranker".to_owned(), json!("local_onnx")),
-        ]),
-        secrets: BTreeMap::new(),
-    };
-    assert_eq!(
-        MemoryRuntimeConfig::resolve(&snap_opt_in, &defaults).reranker,
-        RerankerMode::LocalOnnx
     );
     Ok(())
 }

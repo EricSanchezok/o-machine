@@ -18,7 +18,6 @@ use std::time::{Duration, Instant as StdInstant};
 use sdk::{CancelToken, OMachineClient};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::Instant as TokioInstant;
 use tracing::{debug, info, warn};
 
 use crate::backend::MemoryBackend;
@@ -82,8 +81,6 @@ pub struct DreamerInit {
     pub coordinator: Option<Arc<ModelRuntimeCoordinator>>,
     /// Initial validated runtime configuration (`mode`, `dream_idle_mins`, `cluster_min_items`, `model`).
     pub initial_config: MemoryRuntimeConfig,
-    /// Optional polling tick override for fast deterministic tests (defaults to `60 s`).
-    pub tick_override: Option<Duration>,
 }
 
 /// Non-blocking Cold Path sleep-time consolidation actor.
@@ -107,6 +104,10 @@ enum DreamCommand {
         req: MemoryDreamRequest,
         reply: oneshot::Sender<Result<MemoryDreamReport>>,
     },
+    StepScheduledTick {
+        now_ms: i64,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 impl Dreamer {
@@ -126,11 +127,10 @@ impl Dreamer {
             observer: init.observer,
             coordinator: init.coordinator,
             config: init.initial_config,
-            tick_interval: init.tick_override.unwrap_or(DEFAULT_IDLE_POLL_INTERVAL),
             last_activity_ms: Arc::clone(&last_activity_ms),
             has_pending_bot_tape: Arc::clone(&has_pending_bot_tape),
             consecutive_failures: 0,
-            retry_not_before: None,
+            retry_not_before_ms: None,
             cancel: cancel.clone(),
         };
         let handle = tokio::spawn(worker.run(rx));
@@ -148,8 +148,7 @@ impl Dreamer {
         self.record_activity_at(current_unix_ms());
     }
 
-    /// Records Foreground/write activity at an explicit Unix epoch millisecond timestamp.
-    pub fn record_activity_at(&self, epoch_ms: i64) {
+    fn record_activity_at(&self, epoch_ms: i64) {
         self.last_activity_ms.store(epoch_ms, Ordering::Relaxed);
     }
 
@@ -172,23 +171,21 @@ impl Dreamer {
         self.has_pending_bot_tape.store(true, Ordering::Release);
     }
 
-    /// Returns whether un-consolidated Bot tape activity has been observed since the last dream flush.
-    #[inline]
-    #[must_use]
-    pub fn has_pending_bot_tape(&self) -> bool {
-        self.has_pending_bot_tape.load(Ordering::Acquire)
-    }
-
-    /// Returns the last recorded Foreground/write activity timestamp in Unix epoch milliseconds.
-    #[inline]
-    #[must_use]
-    pub fn last_activity_ms(&self) -> i64 {
-        self.last_activity_ms.load(Ordering::Relaxed)
-    }
-
     /// Applies hot-reloaded [`MemoryRuntimeConfig`] (`mode`, `dream_idle_mins`, `cluster_min_items`, `model`).
     pub fn notify_config_changed(&self, config: MemoryRuntimeConfig) {
         let _ = self.tx.send(DreamCommand::ConfigUpdated(config));
+    }
+
+    /// Evaluates one scheduled idle/daily consolidation tick at an explicit Unix epoch millisecond
+    /// timestamp `now_ms`, returning `true` if a cycle ran and succeeded.
+    pub async fn step_scheduled_tick_at(&self, now_ms: i64) -> Result<bool> {
+        let (reply, reply_rx) = oneshot::channel();
+        self.tx
+            .send(DreamCommand::StepScheduledTick { now_ms, reply })
+            .map_err(|_| MemoryError::Transport("dreamer worker stopped".to_owned()))?;
+        reply_rx
+            .await
+            .map_err(|_| MemoryError::Transport("dreamer reply channel closed".to_owned()))
     }
 
     /// Executes an immediate serialized Cold Path consolidation cycle (`memory.dream`).
@@ -221,17 +218,16 @@ struct DreamerWorker {
     observer: Option<Arc<WarmObserver>>,
     coordinator: Option<Arc<ModelRuntimeCoordinator>>,
     config: MemoryRuntimeConfig,
-    tick_interval: Duration,
     last_activity_ms: Arc<AtomicI64>,
     has_pending_bot_tape: Arc<AtomicBool>,
     consecutive_failures: u32,
-    retry_not_before: Option<TokioInstant>,
+    retry_not_before_ms: Option<i64>,
     cancel: CancelToken,
 }
 
 impl DreamerWorker {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<DreamCommand>) {
-        let mut ticker = tokio::time::interval(self.tick_interval);
+        let mut ticker = tokio::time::interval(DEFAULT_IDLE_POLL_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Consume immediate first tick so startup does not dream before registration completes.
         ticker.tick().await;
@@ -244,7 +240,9 @@ impl DreamerWorker {
                     self.handle_command(cmd).await;
                 }
                 _ = ticker.tick() => {
-                    self.maybe_run_scheduled_dream().await;
+                    let _ = self
+                        .maybe_run_scheduled_dream_at(current_unix_ms(), false)
+                        .await;
                 }
             }
         }
@@ -258,38 +256,46 @@ impl DreamerWorker {
                 self.reset_failure_backoff();
             }
             DreamCommand::DreamNow { req, reply } => {
-                let res = self.execute_cycle(req).await;
+                let res = self.execute_cycle(req, None).await;
                 if res.is_ok() {
                     self.reset_failure_backoff();
                 }
                 let _ = reply.send(res);
+            }
+            DreamCommand::StepScheduledTick { now_ms, reply } => {
+                let ran = self.maybe_run_scheduled_dream_at(now_ms, true).await;
+                let _ = reply.send(ran);
             }
         }
     }
 
     fn reset_failure_backoff(&mut self) {
         self.consecutive_failures = 0;
-        self.retry_not_before = None;
+        self.retry_not_before_ms = None;
     }
 
-    fn record_failure_backoff(&mut self) -> Duration {
+    fn record_failure_backoff(&mut self, now_ms: i64) -> Duration {
         let delay = Dreamer::failure_backoff(self.consecutive_failures);
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        self.retry_not_before = Some(TokioInstant::now() + delay);
+        let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+        self.retry_not_before_ms = Some(now_ms.saturating_add(delay_ms));
         delay
     }
 
-    async fn maybe_run_scheduled_dream(&mut self) {
+    async fn maybe_run_scheduled_dream_at(
+        &mut self,
+        now_ms: i64,
+        use_injected_clock: bool,
+    ) -> bool {
         if self.config.mode == MemoryMode::ExplicitOnly {
-            return;
+            return false;
         }
         if self
-            .retry_not_before
-            .is_some_and(|deadline| TokioInstant::now() < deadline)
+            .retry_not_before_ms
+            .is_some_and(|deadline_ms| now_ms < deadline_ms)
         {
-            return;
+            return false;
         }
-        let now_ms = current_unix_ms();
         let last_activity_ms = self.last_activity_ms.load(Ordering::Relaxed);
         let idle_ms = now_ms.saturating_sub(last_activity_ms);
         let idle_threshold_ms = i64::try_from(self.config.dream_idle_mins)
@@ -311,7 +317,7 @@ impl DreamerWorker {
         let idle_due = idle_ms >= idle_threshold_ms && idle_cooldown_elapsed;
 
         if !idle_due && !daily_due {
-            return;
+            return false;
         }
         let has_work = match self
             .has_pending_work(last_activity_ms, last_dream_ms, daily_due)
@@ -319,33 +325,44 @@ impl DreamerWorker {
         {
             Ok(flag) => flag,
             Err(err) => {
-                let delay = self.record_failure_backoff();
+                let delay = self.record_failure_backoff(now_ms);
                 warn!(
                     error = %err,
                     consecutive_failures = self.consecutive_failures,
                     retry_in_secs = delay.as_secs(),
                     "dreamer pending work probe failed; backing off"
                 );
-                return;
+                return false;
             }
         };
         if !has_work {
-            return;
+            return false;
         }
 
-        match self.execute_cycle(MemoryDreamRequest::default()).await {
-            Ok(_) => self.reset_failure_backoff(),
+        match self
+            .execute_cycle(
+                MemoryDreamRequest::default(),
+                use_injected_clock.then_some(now_ms),
+            )
+            .await
+        {
+            Ok(_) => {
+                self.reset_failure_backoff();
+                true
+            }
             Err(MemoryError::Cancelled) => {
                 debug!("scheduled sleep-time dreamer cycle cancelled during shutdown");
+                false
             }
             Err(err) => {
-                let delay = self.record_failure_backoff();
+                let delay = self.record_failure_backoff(now_ms);
                 warn!(
                     error = %err,
                     consecutive_failures = self.consecutive_failures,
                     retry_in_secs = delay.as_secs(),
                     "scheduled sleep-time dreamer cycle failed; backing off and preserving state for retry"
                 );
+                false
             }
         }
     }
@@ -382,12 +399,16 @@ impl DreamerWorker {
         Ok(false)
     }
 
-    async fn execute_cycle(&self, req: MemoryDreamRequest) -> Result<MemoryDreamReport> {
+    async fn execute_cycle(
+        &self,
+        req: MemoryDreamRequest,
+        now_ms_override: Option<i64>,
+    ) -> Result<MemoryDreamReport> {
         if self.cancel.is_cancelled() {
             return Err(MemoryError::Cancelled);
         }
         let started = StdInstant::now();
-        let now_ms = current_unix_ms();
+        let now_ms = now_ms_override.unwrap_or_else(current_unix_ms);
         let target = &self.config.inference_target;
 
         // Stage 0: Flush deferred Warm Path tape spans under `auto` / `sleep_only` (or explicit `--ingest`).
@@ -452,7 +473,7 @@ impl DreamerWorker {
         .await?;
 
         // Persist completion watermark only after all stages succeed without transient error.
-        let done_ms = current_unix_ms();
+        let done_ms = now_ms_override.unwrap_or_else(current_unix_ms);
         self.backend
             .set_meta(META_KEY_LAST_DREAM_MS, &done_ms.to_string())
             .await?;

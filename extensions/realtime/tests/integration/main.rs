@@ -22,7 +22,7 @@ mod live_livekit;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use gateway::{GatewayServer, ServerConfig};
@@ -53,13 +53,14 @@ use om_ext_realtime::{
 };
 use proto::event::{AssistantTurn, Part, Source};
 use proto::permissions::{CreateTokenRequest, ExtensionPermissions, RotateTokenRequest};
-use proto::signal::{Signal, SignalFilter};
+use proto::signal::{Signal, SignalFilter, SignalTopic, TokenRevocationReason};
 use proto::wire::SignalServerFrame;
 use proto::{ExtensionId, ExtensionManifest, PlaneAccess, SourceId};
 use sdk::{CancelToken, ClientConfig, ExtensionClient, OMachineClient};
 use serde_json::json;
 use storage::StorageBundle;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -120,6 +121,7 @@ pub(crate) struct RecordingMockProvider {
     rooms: RwLock<HashMap<String, ProviderRoomInfo>>,
     dispatches: RwLock<HashMap<String, Vec<RealtimeDispatchSummary>>>,
     pub(crate) evictions: Mutex<Vec<RecordedEviction>>,
+    pub(crate) eviction_notify: Notify,
     pub(crate) sent_packets: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
@@ -137,6 +139,7 @@ impl RecordingMockProvider {
             rooms: RwLock::new(HashMap::new()),
             dispatches: RwLock::new(HashMap::new()),
             evictions: Mutex::new(Vec::new()),
+            eviction_notify: Notify::new(),
             sent_packets: Mutex::new(Vec::new()),
         }
     }
@@ -266,6 +269,7 @@ impl RealtimeProvider for RecordingMockProvider {
                 identity: identity.to_owned(),
                 revoke_token_ts_ms,
             });
+        self.eviction_notify.notify_one();
         Ok(())
     }
 
@@ -523,14 +527,22 @@ impl RealtimeGatewayHarness {
             ext_client.run(mgr_bg, shutdown_bg).await;
         });
 
-        for _ in 0..400 {
-            if manager.registered_epoch() > 0 {
+        let reg_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < reg_deadline {
+            if kernel
+                .gateway()
+                .extension_session_epoch(&ext_source)
+                .is_some()
+            {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
-            manager.registered_epoch() > 0,
+            kernel
+                .gateway()
+                .extension_session_epoch(&ext_source)
+                .is_some(),
             "oms-ext-realtime failed to register with loopback GatewayServer"
         );
 
@@ -811,16 +823,33 @@ async fn gateway_manifest_least_privilege_and_full_19_rpc_signal_roundtrip() -> 
     assert_eq!(closed.session.status, RealtimeSessionStatus::Closed);
 
     // 8. Verify all 5 custom signals arrived over live `WS /v1/signal`.
+    let expected_signals = [
+        SIGNAL_SESSION_OPENED,
+        SIGNAL_SESSION_UPDATED,
+        SIGNAL_FLOOR_CHANGED,
+        SIGNAL_PARTICIPANT_EVICTED,
+        SIGNAL_SESSION_CLOSED,
+    ];
     let mut seen = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline && seen.len() < 7 {
-        match tokio::time::timeout(Duration::from_millis(200), sig_sub.recv()).await {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !expected_signals
+        .iter()
+        .all(|exp| seen.iter().any(|name| name == exp))
+    {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, sig_sub.recv()).await {
             Ok(Some(Ok(SignalServerFrame::Signal {
                 signal: Signal::Custom(custom),
             }))) => {
                 seen.push(custom.name);
             }
-            _ => break,
+            Ok(None) | Err(_) => break,
+            Ok(Some(_)) => {}
         }
     }
     assert!(
@@ -919,6 +948,10 @@ async fn real_token_rotate_preserves_session_while_token_revoke_evicts_automatic
     // 3. Rotate `cli:phone`'s token via real `token.rotate(grace_secs = 0)` -> emits
     //    `Signal::TokenRevoked { reason: Rotated, has_other_active_tokens: true }`.
     //    `oms-ext-realtime` MUST NOT evict the live WebRTC joins!
+    let mut auth_sub = h
+        .admin
+        .connect_signals(SignalFilter::topics([SignalTopic::Auth]))
+        .await?;
     let rotated = h
         .admin
         .tokens()
@@ -928,7 +961,46 @@ async fn real_token_rotate_preserves_session_while_token_revoke_evicts_automatic
             grace_secs: Some(0),
         })
         .await?;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let auth_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_rotated_signal = false;
+    while !saw_rotated_signal {
+        let Some(remaining) = auth_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, auth_sub.recv()).await {
+            Ok(Some(Ok(SignalServerFrame::Signal {
+                signal:
+                    Signal::TokenRevoked {
+                        token_id,
+                        reason: TokenRevocationReason::Rotated,
+                        has_other_active_tokens: true,
+                        ..
+                    },
+            }))) if token_id == created.summary.id => {
+                saw_rotated_signal = true;
+            }
+            Ok(None) | Err(_) => break,
+            Ok(Some(_)) => {}
+        }
+    }
+    assert!(
+        saw_rotated_signal,
+        "expected Signal::TokenRevoked(Rotated, has_other_active_tokens=true) on SignalTopic::Auth"
+    );
+    let after_rotate = h
+        .admin
+        .realtime_session_get(&RealtimeSessionGetRequest {
+            session_id: sid.clone(),
+            include_live: false,
+        })
+        .await?;
+    assert_eq!(
+        after_rotate.session.floor.state,
+        RealtimeFloorState::HumanOwned
+    );
     assert!(
         mock.evictions
             .lock()
@@ -942,17 +1014,22 @@ async fn real_token_rotate_preserves_session_while_token_revoke_evicts_automatic
     let revoked = h.admin.tokens().revoke(&rotated.summary.id).await?;
     assert!(revoked);
 
-    for _ in 0..200 {
-        let count = mock
-            .evictions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len();
-        if count >= 2 {
-            break;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if mock
+                .evictions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+                >= 2
+            {
+                break;
+            }
+            mock.eviction_notify.notified().await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await
+    .map_err(|_| "expected both windows to be evicted within 5s")?;
 
     let evictions = mock
         .evictions
@@ -1000,14 +1077,13 @@ async fn real_token_rotate_preserves_session_while_token_revoke_evicts_automatic
 #[tokio::test]
 async fn sibling_extension_call_context_invokes_realtime_with_causal_propagation() -> TestResult {
     struct SiblingHelperExt {
-        registered: std::sync::atomic::AtomicBool,
+        registered: Arc<Notify>,
     }
 
     #[async_trait]
     impl sdk::ExtensionHandler for SiblingHelperExt {
         async fn on_registered(&self, _epoch: u64, _reconnected: bool) {
-            self.registered
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.registered.notify_one();
         }
 
         async fn invoke_control(
@@ -1070,33 +1146,19 @@ async fn sibling_extension_call_context_invokes_realtime_with_causal_propagation
                     "Open a realtime session via ExtensionCallContext and leave cleanly",
                 )],
             )]);
+    let helper_registered = Arc::new(Notify::new());
     let helper_handler = Arc::new(SiblingHelperExt {
-        registered: std::sync::atomic::AtomicBool::new(false),
+        registered: Arc::clone(&helper_registered),
     });
     let helper_client = ExtensionClient::connect(helper_omachine, helper_reg);
     let helper_shutdown = CancelToken::new();
     let helper_shutdown_bg = helper_shutdown.clone();
-    let helper_handler_bg = Arc::clone(&helper_handler);
     let helper_task = tokio::spawn(async move {
-        helper_client
-            .run(helper_handler_bg, helper_shutdown_bg)
-            .await;
+        helper_client.run(helper_handler, helper_shutdown_bg).await;
     });
-    for _ in 0..200 {
-        if helper_handler
-            .registered
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        helper_handler
-            .registered
-            .load(std::sync::atomic::Ordering::Acquire),
-        "helper extension failed to register"
-    );
+    tokio::time::timeout(Duration::from_secs(5), helper_registered.notified())
+        .await
+        .map_err(|_| "helper extension failed to register within 5s")?;
 
     let res = h
         .admin

@@ -307,9 +307,9 @@ async fn self_ops_enabled_mounts_surface_executes_om_enforces_control_only_and_r
         &fake_om,
         format!(
             "#!/bin/sh\n\
-             printf '%s' \"$OMACHINE_TOKEN\" > '{}'\n\
+             printf '%s' \"$OMACHINE_TOKEN\" > '{tok}.tmp' && /bin/mv '{tok}.tmp' '{tok}'\n\
              printf '{{\"ok\":true,\"args\":\"%s\",\"endpoint\":\"%s\"}}\\n' \"$*\" \"$OMACHINE_ENDPOINT\"\n",
-            captured_token_file.display()
+            tok = captured_token_file.display()
         ),
     )?;
     fs::set_permissions(&fake_om, fs::Permissions::from_mode(0o755))?;
