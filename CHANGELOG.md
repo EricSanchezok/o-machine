@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v0.1.0] - 2026-12-17
+
+First formal `v0.1.0` stable release of O-Machine (`oms`, `om`, `oms-ext-ops`, all 8 official extensions, and Homie desktop/web companion), initiating forward backward-compatibility across `0.1.x` for persisted SQLite/state schemas, wire protocols (`om-ext/1`, HTTP/WS frames, Homie IPC), configuration/environment keys, CLI flags, and versioned extension contracts.
+
+### Fixes
+
+- **kernel, gateway, storage, server, sdk**: harden WebSocket keepalive prioritization and peer-close teardown, Bot pool activation/compaction/idempotency/closed-state invariants, foreground coalescing races, epoch-guarded remote tool/skill mounts, `snake_case` parameter validation suggestions, inference limiter daily-cap seeding, concurrent extension shutdown, Linux glibc arena defaults, and compile-time stable vs. pre-release `DEFAULT_REGISTRY_URL` (`d151510`)
+- **memory**: default `reranker` to `disabled` and switch quantized INT8 ONNX sessions to `Level1`, harden Dreamer idle cooldown & failure backoff, mental-model budget convergence & `force_compile` republish, bounded observation clusters & prompt ceilings, durable conflict/entity progress, reranker soft-timeout degradation & `HotYieldGate` wakeup, backfill concurrency & `.part` sweeping, and `WarmObserver` terminal-bot suppression (`06785a4`)
+- **scheduler**: surface unconfigured `UTC` fallback across status reports, CLI, Homie UI, and `<scheduler_context>`, gate timer dispatch behind connect + config sync + reconciliation, persist `Signal` delivery context across quiet-hours/coalesce/retry via SQLite migration v2, fix DST fall-back repeated-hour quiet boundaries, paginate `scheduler.export`, and enforce resume/CLI validation guards (`06785a4`)
+- **ops**: harden `oms-ext-ops` CLI guard against short-flag clusters (`-a`, `-f`, `-o`, `-m`), `--out`, `--follow`, interactive/import subcommands, non-HTTP `--registry` paths, and `ext install` verification flags (`06785a4`)
+- **workspace, embodied, mcp, browser**: pre-buffer `om-call` stdin before UDS connect, fix `--no-*` negation, bound `yield_ms`/`wait_ms`, reap untracked Unix grandchildren & stale spools, stage skill sync atomically, harden Cerebellum failover & 30s half-open circuit breaker, fix hysteresis commit & dialogue watermark advancement, add per-directive `ttl_secs` timer & Reverse-WS handshake caps, bound MCP discovery/resource timeouts & atomic `SetEnabled` persistence, and harden PinchTab CIDR parsing & wedged-child cleanup (`5656f89`)
+- **homie**: replace ambiguous `mounted_groups` with `BotMountedScope`, preserve skills & workspace groups during policy patching, consolidate Bot thread streaming onto a single hot-swapping subscription, validate desktop shortcuts/autostart before persisting settings, prune unused Tauri window permissions, and fix web scheduler/project/config state races (`534625e`)
+
+### Deploy, Skills & Governance
+
+- **deploy, skills, docs**: add Linux glibc arena tuning, host `TZ` auto-detection, `--channel stable|edge`, and `stop_grace_period: 25s` to container/setup templates; align bundled `skills/` examples and `v0.1.0` stable install channel; adopt post-`v0.1.0` backward-compatibility rules in `AGENTS.md`, `docs/development.md`, and `repo-review` (`ad54ebe`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.0-alpha.8...v0.1.0
+
 ## [v0.1.0-alpha.8] - 2026-12-16
 
 ### Features
