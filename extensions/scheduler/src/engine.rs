@@ -837,7 +837,14 @@ impl SchedulerEngine {
         if let Err(err) = self.reconcile_managed_heartbeat(&cfg).await {
             warn!(error = %err, "startup managed Heartbeat reconciliation failed");
         }
-        self.run_misfire_recovery().await;
+        self.run_misfire_recovery(session_token).await;
+        if self.cancel.is_cancelled() || !self.is_active_session_token(session_token) {
+            return;
+        }
+        // Drain coalesced jobs under reconnect misfire policy strictly BEFORE opening
+        // `connected_tx` so `run_loop` cannot race with `apply_misfire_policy = false`.
+        self.drain_ready_coalesced_jobs(true, Some(session_token))
+            .await;
 
         self.refresh_awareness_cache().await;
         self.refresh_watchable_signals().await;
@@ -855,7 +862,6 @@ impl SchedulerEngine {
             }
         };
         if opened {
-            self.drain_ready_coalesced_jobs(true).await;
             self.wake_notify.notify_one();
         }
     }
@@ -873,7 +879,7 @@ impl SchedulerEngine {
     pub(crate) async fn reconcile_bots_after_lag(&self) {
         self.reconcile_bots().await;
         self.refresh_awareness_cache().await;
-        self.drain_ready_coalesced_jobs(false).await;
+        self.drain_ready_coalesced_jobs(false, None).await;
         self.wake_notify.notify_one();
     }
 
@@ -1410,8 +1416,19 @@ impl SchedulerEngine {
         self.wake_notify.notify_one();
     }
 
-    async fn drain_ready_coalesced_jobs(&self, apply_misfire_policy: bool) {
-        if self.cancel.is_cancelled() || !self.is_connected_and_reconciled() {
+    async fn drain_ready_coalesced_jobs(
+        &self,
+        apply_misfire_policy: bool,
+        session_token: Option<u64>,
+    ) {
+        let can_proceed = || {
+            !self.cancel.is_cancelled()
+                && match session_token {
+                    Some(tok) => self.is_active_session_token(tok),
+                    None => self.is_connected_and_reconciled(),
+                }
+        };
+        if !can_proceed() {
             return;
         }
         let Ok(pending_jobs) = self.store.list_pending_coalesce_jobs().await else {
@@ -1427,7 +1444,7 @@ impl SchedulerEngine {
             .map(|job| job.id)
             .collect();
         for job_id in ready_ids {
-            if self.cancel.is_cancelled() || !self.is_connected_and_reconciled() {
+            if !can_proceed() {
                 break;
             }
             self.dispatch_coalesced_job(&job_id, apply_misfire_policy)
@@ -1658,7 +1675,7 @@ impl SchedulerEngine {
     }
 
     /// Evaluates overdue active jobs at startup/reconnect against `misfire_policy` + grace window.
-    async fn run_misfire_recovery(&self) {
+    async fn run_misfire_recovery(&self, session_token: u64) {
         let now = now_ms();
         let cfg = self.current_config();
         let grace_ms = secs_to_ms(cfg.default_misfire_grace_secs);
@@ -1667,6 +1684,9 @@ impl SchedulerEngine {
         };
 
         for job in active_jobs {
+            if self.cancel.is_cancelled() || !self.is_active_session_token(session_token) {
+                break;
+            }
             let Some(scheduled_ms) = job.next_fire_at_ms else {
                 continue;
             };

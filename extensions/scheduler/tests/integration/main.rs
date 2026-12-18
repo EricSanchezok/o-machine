@@ -3417,9 +3417,12 @@ async fn scenario_15_pending_coalesce_self_heals_and_preserves_scheduled_delay()
         "delayed coalesced Bot wake must annotate delayed_by, got:\n{delivered_text}"
     );
 
-    // 2. Seed two stranded `pending_coalesce = true, next_fire_at_ms = None` jobs (one RunOnce,
-    //    one SkipAll past grace) and simulate reconnect (`on_disconnected` -> `on_registered`):
-    //    RunOnce drains and completes; SkipAll records `SkippedMisfire` and completes!
+    // 2. Simulate going offline FIRST (`on_disconnected`), seed two stranded
+    //    `pending_coalesce = true, next_fire_at_ms = None` jobs (one RunOnce, one SkipAll past
+    //    grace), then reconnect (`on_registered`): RunOnce drains and completes; SkipAll records
+    //    `SkippedMisfire` and completes without `run_loop` racing misfire policy!
+    h.manager.on_disconnected(true).await;
+
     let mut run_once_stranded = seed_custom_source_job(
         "job_coal_reconn_ok",
         "Stranded run-once",
@@ -3464,7 +3467,6 @@ async fn scenario_15_pending_coalesce_self_heals_and_preserves_scheduled_delay()
     });
     h.store.upsert_job(skip_all_stranded, None).await?;
 
-    h.manager.on_disconnected(true).await;
     h.manager.on_registered(99, true).await;
 
     wait_until(
