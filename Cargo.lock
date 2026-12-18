@@ -3221,6 +3221,7 @@ dependencies = [
  "gateway",
  "host",
  "http",
+ "jsonschema",
  "kernel",
  "process-wrap",
  "proto",

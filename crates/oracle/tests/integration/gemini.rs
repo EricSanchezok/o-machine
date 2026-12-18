@@ -448,3 +448,128 @@ async fn gemini_reasoning_effort_off_sets_zero_budget_and_max_sets_32768() -> Te
     assert_eq!(max_cfg["thinkingBudget"], 32_768);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn gemini_serializes_tools_with_parameters_json_schema_and_wire_only_adaptation() -> TestResult
+{
+    let server = MockServer::start(vec![MockResponse::sse(&[
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ready\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+    ])])
+    .await?;
+
+    let mut cfg = OracleConfig::default();
+    cfg.providers.insert(
+        "google".to_owned(),
+        ProviderConfig::new(WireProtocol::Gemini, server.url(), Some("k".to_owned())),
+    );
+    let router = OracleRouter::new(cfg)?;
+    let blobs = InMemoryBlobStore::new();
+    let cancel = CancelToken::new();
+    let ctx = Context {
+        system: Vec::new(),
+        items: vec![EventKind::User {
+            parts: vec![Part::text("create notion page")],
+        }],
+    };
+
+    let builtin_patch = proto::capability::CapabilitySpec::new(
+        "patch_bot",
+        "Update bot metadata",
+        json!({
+            "type": "object",
+            "properties": {
+                "bot_id": { "type": "string" },
+                "labels": {
+                    "type": "object",
+                    "additionalProperties": { "type": ["string", "null"] }
+                }
+            },
+            "required": ["bot_id"],
+            "additionalProperties": false
+        }),
+    );
+    let notion_create = proto::capability::CapabilitySpec::new(
+        "ext_mcp_notion__notion-create-pages",
+        "Create pages in Notion",
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "const": { "type": "string", "description": "Parameter literally named const" },
+                "parent": {
+                    "oneOf": [
+                        { "const": "memory" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "type": { "const": "data_source_id" },
+                                "data_source_id": { "type": "string" }
+                            },
+                            "required": ["data_source_id"],
+                            "additionalProperties": false
+                        }
+                    ]
+                }
+            },
+            "required": ["parent"],
+            "additionalProperties": false
+        }),
+    );
+    let caps = vec![builtin_patch, notion_create];
+
+    let _ = router
+        .infer(
+            InferRequest {
+                model: "google/gemini-4-argon",
+                context: &ctx,
+                capabilities: &caps,
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &cancel,
+            &|_| {},
+        )
+        .await?;
+
+    let body = server.recorded()[0].json_body()?;
+    let decls = body["tools"][0]["functionDeclarations"]
+        .as_array()
+        .ok_or("missing functionDeclarations")?;
+    assert_eq!(decls.len(), 2);
+
+    // Must use standard `parametersJsonSchema` (never legacy OpenAPI `parameters`).
+    for decl in decls {
+        assert!(decl.get("parameters").is_none());
+        assert!(decl.get("parametersJsonSchema").is_some());
+    }
+
+    // Built-in schema retains `additionalProperties: false` and nullable `type: ["string", "null"]`.
+    let patch_schema = &decls[0]["parametersJsonSchema"];
+    assert_eq!(patch_schema["additionalProperties"], false);
+    assert_eq!(
+        patch_schema["properties"]["labels"]["additionalProperties"]["type"],
+        json!(["string", "null"])
+    );
+
+    // MCP union schema strips `$schema`, keeps literal property named `"const"`, rewrites
+    // `oneOf` -> `anyOf`, rewrites `const` -> `enum: [v]`, and preserves every branch!
+    let notion_schema = &decls[1]["parametersJsonSchema"];
+    assert!(notion_schema.get("$schema").is_none());
+    assert_eq!(notion_schema["properties"]["const"]["type"], "string");
+    assert!(notion_schema["properties"]["parent"].get("oneOf").is_none());
+    let branches = notion_schema["properties"]["parent"]["anyOf"]
+        .as_array()
+        .ok_or("expected parent.anyOf")?;
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[0], json!({ "type": "string", "enum": ["memory"] }));
+    assert_eq!(
+        branches[1]["properties"]["type"],
+        json!({ "type": "string", "enum": ["data_source_id"] })
+    );
+    assert_eq!(branches[1]["additionalProperties"], false);
+    Ok(())
+}

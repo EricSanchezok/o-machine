@@ -15,7 +15,7 @@ use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, EventKind, Part, ReasoningBlock};
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Map, json};
 
 use super::{
     DispatchTarget, PreparedHttpRequest, SseAccumulator, TokenCounts, build_call_name_index,
@@ -89,7 +89,7 @@ pub(crate) fn build_request(
                     json!({
                         "name": cap.name,
                         "description": cap.description,
-                        "parameters": cap.params_schema,
+                        "parametersJsonSchema": prepare_gemini_parameters_json_schema(&cap.params_schema),
                     })
                 })
                 .collect();
@@ -494,4 +494,132 @@ struct GeminiUsage {
     candidates: u64,
     #[serde(rename = "thoughtsTokenCount", default)]
     thoughts: u64,
+}
+
+const MAX_GEMINI_SCHEMA_DEPTH: usize = 32;
+
+const GEMINI_STRIPPED_META_KEYWORDS: &[&str] = &[
+    "$schema",
+    "$id",
+    "$comment",
+    "$vocabulary",
+    "$anchor",
+    "$dynamicAnchor",
+];
+
+/// Wire-only non-destructive adapter for Google Gemini `FunctionDeclaration.parametersJsonSchema`.
+///
+/// Leaves kernel `CapabilitySpec.params_schema` and all other providers untouched while stripping
+/// document meta-headers, rewriting `"const"` → `"enum": [v]`, and rewriting `"oneOf"` → `"anyOf"`
+/// when no sibling `"anyOf"` is present.
+fn prepare_gemini_parameters_json_schema(schema: &Value) -> Value {
+    adapt_gemini_schema_node(schema, 0)
+}
+
+fn adapt_gemini_schema_node(node: &Value, depth: usize) -> Value {
+    if depth >= MAX_GEMINI_SCHEMA_DEPTH {
+        return node.clone();
+    }
+    let Value::Object(map) = node else {
+        return node.clone();
+    };
+
+    let has_sibling_any_of = map.contains_key("anyOf");
+    let mut out = Map::with_capacity(map.len());
+    for (key, val) in map {
+        if GEMINI_STRIPPED_META_KEYWORDS.contains(&key.as_str()) || key == "const" {
+            continue;
+        }
+        match key.as_str() {
+            "properties" | "patternProperties" | "dependentSchemas" | "$defs" | "definitions" => {
+                if let Value::Object(entries) = val {
+                    let mut adapted = Map::with_capacity(entries.len());
+                    for (entry_key, entry_val) in entries {
+                        adapted.insert(
+                            entry_key.clone(),
+                            adapt_gemini_schema_node(entry_val, depth + 1),
+                        );
+                    }
+                    out.insert(key.clone(), Value::Object(adapted));
+                } else {
+                    out.insert(key.clone(), val.clone());
+                }
+            }
+            "oneOf" if !has_sibling_any_of => {
+                if let Value::Array(branches) = val {
+                    let adapted: Vec<Value> = branches
+                        .iter()
+                        .map(|b| adapt_gemini_schema_node(b, depth + 1))
+                        .collect();
+                    out.insert("anyOf".to_owned(), Value::Array(adapted));
+                } else {
+                    out.insert(key.clone(), val.clone());
+                }
+            }
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                if let Value::Array(branches) = val {
+                    let adapted: Vec<Value> = branches
+                        .iter()
+                        .map(|b| adapt_gemini_schema_node(b, depth + 1))
+                        .collect();
+                    out.insert(key.clone(), Value::Array(adapted));
+                } else {
+                    out.insert(key.clone(), val.clone());
+                }
+            }
+            "items" => match val {
+                Value::Object(_) => {
+                    out.insert("items".to_owned(), adapt_gemini_schema_node(val, depth + 1));
+                }
+                Value::Array(tuple) => {
+                    let adapted: Vec<Value> = tuple
+                        .iter()
+                        .map(|item| adapt_gemini_schema_node(item, depth + 1))
+                        .collect();
+                    out.insert("items".to_owned(), Value::Array(adapted));
+                }
+                _ => {
+                    out.insert("items".to_owned(), val.clone());
+                }
+            },
+            "additionalProperties"
+            | "unevaluatedProperties"
+            | "unevaluatedItems"
+            | "contains"
+            | "propertyNames"
+            | "not"
+            | "if"
+            | "then"
+            | "else" => {
+                out.insert(key.clone(), adapt_gemini_schema_node(val, depth + 1));
+            }
+            _ => {
+                out.insert(key.clone(), val.clone());
+            }
+        }
+    }
+
+    if let Some(const_val) = map.get("const") {
+        if out.contains_key("enum") {
+            out.insert("const".to_owned(), const_val.clone());
+        } else {
+            out.insert("enum".to_owned(), Value::Array(vec![const_val.clone()]));
+            out.entry("type".to_owned())
+                .or_insert_with(|| Value::String(infer_gemini_const_type(const_val).to_owned()));
+        }
+    }
+
+    Value::Object(out)
+}
+
+fn infer_gemini_const_type(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }

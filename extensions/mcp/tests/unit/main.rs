@@ -156,51 +156,299 @@ fn sanitize_tool_name_handles_punctuation_length_and_collisions() {
 }
 
 #[test]
-fn schema_normalizer_inlines_defs_breaks_cycles_and_strips_strict_keywords() {
+#[allow(clippy::too_many_lines)]
+fn schema_normalizer_is_lossless_across_unions_refs_maps_tuples_and_untyped_values() -> TestResult {
+    // 1. Real-world Notion `notion-create-pages` + `notion-move-pages` + `$defs` + dynamic maps +
+    //    nullable fields + multi-type arrays + non-string enum/const + tuples + untyped values.
     let raw = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://example.invalid/notion-create-pages.json",
         "$defs": {
             "Filter": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "field": { "const": "status" },
+                    "flag": { "const": true },
+                    "rank": { "const": 2 },
                     "values": { "type": "array" },
-                    "next": { "$ref": "#/$defs/Filter" }
+                    "next": { "$ref": "#/$defs/Filter", "description": "Recursive child filter" }
                 },
-                "required": ["field", "ghost_missing_prop"]
+                "required": ["field"]
+            },
+            "Nested": {
+                "$defs": {
+                    "Deep Leaf": { "type": "integer", "minimum": 1 }
+                }
             }
         },
         "type": "object",
         "additionalProperties": false,
         "properties": {
-            "query": { "type": ["string", "null"], "default": "abc", "examples": ["x"] },
+            "parent": {
+                "description": "Target parent destination",
+                "anyOf": [
+                    { "const": "memory" },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "type": { "const": "page_id" },
+                            "page_id": { "type": "string" }
+                        },
+                        "required": ["page_id"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "type": { "const": "database_id" },
+                            "database_id": { "type": "string" }
+                        },
+                        "required": ["database_id"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "type": { "const": "data_source_id" },
+                            "data_source_id": { "type": "string" }
+                        },
+                        "required": ["data_source_id"],
+                        "additionalProperties": false
+                    }
+                ]
+            },
+            "properties_map": {
+                "type": "object",
+                "additionalProperties": {
+                    "anyOf": [
+                        { "type": "string" },
+                        { "type": "number" },
+                        { "type": "boolean" },
+                        { "type": "null" }
+                    ]
+                }
+            },
+            "query": { "type": ["string", "number", "null"], "default": "abc", "examples": ["x"] },
             "filter": { "anyOf": [{ "$ref": "#/$defs/Filter" }, { "type": "null" }] },
-            "tags": { "type": "array" }
+            "wrapped_ref": {
+                "allOf": [{ "$ref": "#/$defs/Nested/$defs/Deep%20Leaf" }],
+                "description": "Wrapped Pydantic-style ref"
+            },
+            "multi_all_of": {
+                "allOf": [
+                    { "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"] },
+                    { "type": "object", "properties": { "b": { "type": "integer" } }, "required": ["b"] }
+                ]
+            },
+            "at_least_one": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "slug": { "type": "string" }
+                },
+                "anyOf": [
+                    { "required": ["id"] },
+                    { "required": ["slug"] }
+                ]
+            },
+            "mixed_enum": { "enum": ["asc", "desc", 0, null] },
+            "any_payload": { "description": "Arbitrary JSON value" },
+            "tags": { "type": "array" },
+            "pair_2020": {
+                "type": "array",
+                "prefixItems": [{ "type": "string" }, { "type": "integer" }]
+            },
+            "pair_draft7": {
+                "type": "array",
+                "items": [{ "type": "string" }, { "type": "boolean" }],
+                "additionalItems": false
+            },
+            "draft04_positive": {
+                "type": "number",
+                "minimum": 0,
+                "exclusiveMinimum": true
+            },
+            "ref_with_validation_sibling": {
+                "$ref": "#/$defs/Nested/$defs/Deep%20Leaf",
+                "maximum": 10,
+                "description": "Bounded leaf"
+            }
         },
-        "required": ["query", "nonexistent"]
+        "required": ["parent", "nonexistent_ghost"]
     });
     let map: Map<String, Value> = raw.as_object().cloned().unwrap_or_default();
     let norm = normalize_mcp_input_schema(&map);
 
+    // Pure meta-keywords stripped; validation keywords & annotations preserved.
     assert_eq!(norm["type"], "object");
     assert!(norm.get("$schema").is_none());
+    assert!(norm.get("$id").is_none());
     assert!(norm.get("$defs").is_none());
-    assert!(norm.get("additionalProperties").is_none());
-    assert_eq!(norm["required"], json!(["query"]));
+    assert_eq!(norm["additionalProperties"], false);
+    // Impossible ghost key on closed root object pruned; real required key preserved.
+    assert_eq!(norm["required"], json!(["parent"]));
 
-    assert_eq!(norm["properties"]["query"]["type"], "string");
-    assert!(norm["properties"]["query"].get("default").is_none());
-    assert!(norm["properties"]["query"].get("examples").is_none());
+    // All 4 Notion `parent` union branches preserved with lossless const -> enum.
+    let parent_branches = norm["properties"]["parent"]["anyOf"]
+        .as_array()
+        .ok_or("parent.anyOf must be preserved")?;
+    assert_eq!(parent_branches.len(), 4);
+    assert_eq!(
+        parent_branches[0],
+        json!({ "type": "string", "enum": ["memory"] })
+    );
+    assert_eq!(
+        parent_branches[3]["properties"]["type"],
+        json!({ "type": "string", "enum": ["data_source_id"] })
+    );
+    assert_eq!(parent_branches[3]["additionalProperties"], false);
 
-    assert_eq!(norm["properties"]["tags"]["type"], "array");
-    assert_eq!(norm["properties"]["tags"]["items"]["type"], "string");
+    // Dynamic map `additionalProperties` sub-schema preserved intact.
+    assert_eq!(
+        norm["properties"]["properties_map"]["additionalProperties"]["anyOf"]
+            .as_array()
+            .map(Vec::len),
+        Some(4)
+    );
 
-    let filter = &norm["properties"]["filter"];
-    assert_eq!(filter["type"], "object");
-    assert_eq!(filter["properties"]["field"]["enum"], json!(["status"]));
-    assert_eq!(filter["properties"]["values"]["items"]["type"], "string");
-    assert_eq!(filter["properties"]["next"]["type"], "object");
+    // Multi-type nullable array + annotations preserved verbatim.
+    assert_eq!(
+        norm["properties"]["query"]["type"],
+        json!(["string", "number", "null"])
+    );
+    assert_eq!(norm["properties"]["query"]["default"], "abc");
+    assert_eq!(norm["properties"]["query"]["examples"], json!(["x"]));
+
+    // Nullable union preserves both resolved `$ref` branch and `null` branch; cycles degrade to `{}`.
+    let filter_branches = norm["properties"]["filter"]["anyOf"]
+        .as_array()
+        .ok_or("filter.anyOf must preserve both branches")?;
+    assert_eq!(filter_branches.len(), 2);
+    assert_eq!(
+        filter_branches[0]["properties"]["field"],
+        json!({ "type": "string", "enum": ["status"] })
+    );
+    assert_eq!(
+        filter_branches[0]["properties"]["flag"],
+        json!({ "type": "boolean", "enum": [true] })
+    );
+    assert_eq!(
+        filter_branches[0]["properties"]["rank"],
+        json!({ "type": "integer", "enum": [2] })
+    );
+    // Untyped array does NOT fabricate `items: {type: "string"}`.
+    assert!(
+        filter_branches[0]["properties"]["values"]
+            .get("items")
+            .is_none()
+    );
+    // Cyclic `$ref` degrades to permissive `{}` + sibling description (NOT `{type: "object"}`).
+    assert_eq!(
+        filter_branches[0]["properties"]["next"],
+        json!({ "description": "Recursive child filter" })
+    );
+    assert_eq!(filter_branches[1], json!({ "type": "null" }));
+
+    // Single-element `allOf` wrapper around percent-encoded nested JSON Pointer unwraps cleanly.
+    assert_eq!(
+        norm["properties"]["wrapped_ref"],
+        json!({ "type": "integer", "minimum": 1, "description": "Wrapped Pydantic-style ref" })
+    );
+    // Multi-branch `allOf`, sibling `properties` + `anyOf`, mixed `enum`, untyped `{}`, and tuples
+    // are all preserved without truncation or fabrication.
+    assert_eq!(
+        norm["properties"]["multi_all_of"]["allOf"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    assert!(norm["properties"]["at_least_one"]["properties"].is_object());
+    assert_eq!(
+        norm["properties"]["at_least_one"]["anyOf"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        norm["properties"]["mixed_enum"]["enum"],
+        json!(["asc", "desc", 0, null])
+    );
+    assert!(norm["properties"]["any_payload"].get("type").is_none());
+    assert!(norm["properties"]["tags"].get("items").is_none());
+    assert_eq!(
+        norm["properties"]["pair_2020"]["prefixItems"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        norm["properties"]["pair_draft7"]["prefixItems"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(norm["properties"]["pair_draft7"]["items"], false);
+    assert!(
+        norm["properties"]["pair_draft7"]
+            .get("additionalItems")
+            .is_none()
+    );
+    assert_eq!(
+        norm["properties"]["draft04_positive"],
+        json!({ "type": "number", "exclusiveMinimum": 0 })
+    );
+    assert_eq!(
+        norm["properties"]["ref_with_validation_sibling"]["allOf"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+
+    // End-to-end `jsonschema` validation proof: every valid Notion / union / dynamic-map / null /
+    // untyped / tuple argument passes, while invalid variants still fail cleanly!
+    let validator = jsonschema::options().build(&norm)?;
+    assert!(validator.is_valid(&json!({ "parent": "memory" })));
+    assert!(validator.is_valid(&json!({
+        "parent": { "type": "data_source_id", "data_source_id": "d383ed08-1234" },
+        "properties_map": { "Title": "Fix MCP", "Score": 100, "Done": true, "Cleared": null },
+        "query": 42,
+        "filter": null,
+        "wrapped_ref": 5,
+        "multi_all_of": { "a": "ok", "b": 7 },
+        "at_least_one": { "slug": "my-page" },
+        "mixed_enum": 0,
+        "any_payload": { "nested": [1, true, "x"] },
+        "tags": [1, { "k": "v" }],
+        "pair_2020": ["label", 9],
+        "pair_draft7": ["flag", true],
+        "draft04_positive": 0.5,
+        "ref_with_validation_sibling": 8
+    })));
+    assert!(!validator.is_valid(&json!({
+        "parent": "memory",
+        "pair_draft7": ["flag", true, "extra-rejected-by-items-false"]
+    })));
+    assert!(!validator.is_valid(&json!({
+        "parent": "memory",
+        "draft04_positive": 0
+    })));
+    assert!(validator.is_valid(&json!({
+        "parent": { "type": "page_id", "page_id": "p-1" },
+        "query": null,
+        "filter": { "field": "status", "flag": true, "rank": 2, "values": [1, 2], "next": "any-cycle-leaf" }
+    })));
+    assert!(validator.is_valid(&json!({
+        "parent": { "type": "database_id", "database_id": "db-1" }
+    })));
+    assert!(!validator.is_valid(&json!({
+        "parent": { "type": "bogus", "page_id": "p-1" }
+    })));
+    assert!(!validator.is_valid(&json!({
+        "parent": "memory",
+        "ref_with_validation_sibling": 99
+    })));
+    Ok(())
 }
 
 #[test]
@@ -1269,6 +1517,7 @@ fn mcp_tool_effect_resolution_and_group_snapshot_hash() -> TestResult {
     Ok(())
 }
 
+#[cfg(feature = "client")]
 #[test]
 fn mcp_tool_effect_patch_validation_and_cli_parsing() -> TestResult {
     use om_ext_mcp::cli::parse_tool_effect_arg;

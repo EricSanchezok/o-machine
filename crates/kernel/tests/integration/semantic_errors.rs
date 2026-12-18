@@ -537,10 +537,14 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
                             "type": "object",
                             "required": ["type", "id"],
                             "properties": {
-                                "type": { "const": "blob" },
+                                "type": { "type": "string", "enum": ["blob"] },
                                 "id": { "type": "string" }
                             },
                             "additionalProperties": false
+                        },
+                        {
+                            "type": "string",
+                            "enum": ["memory"]
                         }
                     ]
                 }
@@ -696,8 +700,9 @@ async fn schema_validation_reports_rich_diagnostics_before_hooks_and_automatical
         t_oneof.starts_with("[invalid_arguments]")
             && t_oneof.contains("payload")
             && t_oneof.contains("type=\"text\"")
-            && t_oneof.contains("type=\"blob\""),
-        "expected generic oneOf variant summary: {t_oneof}"
+            && t_oneof.contains("type=\"blob\"")
+            && t_oneof.contains("\"memory\""),
+        "expected generic oneOf variant summary including single-element enum tags: {t_oneof}"
     );
 
     let (e_nested, _, t_nested) =

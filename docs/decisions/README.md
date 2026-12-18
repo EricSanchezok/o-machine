@@ -118,3 +118,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0048 — Single-Option Quiet Continuation and Event-Driven Cruise Throttling in `oms-ext-embodied`](0048-embodied-single-option-quiet-and-cruise-continuation.md)
 - [0049 — Agent-Native Kernel Bot Orchestration Surface, Incremental `patch_bot`, Same-Lock Batch FIFO Ordering, and Typed `MountedScope`](0049-agent-native-bot-orchestration-surface.md)
 - [0050 — Cooperative `InterruptPolicy::Detach` and Unified Four-Tier Priority Ladder](0050-cooperative-capability-detach-and-priority-ladder.md)
+- [0051 — Lossless MCP JSON Schema Normalization and Provider-Layer Wire Adaptation](0051-lossless-mcp-schemas-and-provider-layer-adaptation.md)

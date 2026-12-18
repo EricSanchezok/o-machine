@@ -792,10 +792,23 @@ fn preview_json_value(val: &Value) -> String {
     }
 }
 
-fn summarize_compact_schema(node: &Value) -> Option<String> {
+fn single_literal_value(node: &Value) -> Option<&Value> {
     let obj = node.as_object()?;
     if let Some(const_val) = obj.get("const") {
-        return Some(preview_json_value(const_val));
+        return Some(const_val);
+    }
+    if let Some(Value::Array(enums)) = obj.get("enum")
+        && enums.len() == 1
+    {
+        return enums.first();
+    }
+    None
+}
+
+fn summarize_compact_schema(node: &Value) -> Option<String> {
+    let obj = node.as_object()?;
+    if let Some(lit) = single_literal_value(node) {
+        return Some(preview_json_value(lit));
     }
     if let Some(Value::Array(variants)) = obj.get("oneOf").or_else(|| obj.get("anyOf")) {
         let parts: Vec<String> = variants
@@ -804,6 +817,15 @@ fn summarize_compact_schema(node: &Value) -> Option<String> {
             .collect();
         if !parts.is_empty() {
             return Some(parts.join(" | "));
+        }
+    }
+    if let Some(Value::Array(branches)) = obj.get("allOf") {
+        let parts: Vec<String> = branches
+            .iter()
+            .filter_map(summarize_compact_schema)
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join(" & "));
         }
     }
     let ty = obj.get("type").map(|t| match t {
@@ -828,8 +850,8 @@ fn summarize_compact_schema(node: &Value) -> Option<String> {
             keys.sort_by_key(|k| (!required.contains(k), *k));
             for key in keys {
                 let is_req = required.contains(key);
-                if let Some(c) = props.get(key).and_then(|p| p.get("const")) {
-                    fields.push(format!("{key}={}", preview_json_value(c)));
+                if let Some(lit) = props.get(key).and_then(single_literal_value) {
+                    fields.push(format!("{key}={}", preview_json_value(lit)));
                 } else if is_req {
                     fields.push(key.to_owned());
                 } else {
@@ -850,5 +872,5 @@ fn summarize_compact_schema(node: &Value) -> Option<String> {
             None => Some("array".to_owned()),
         };
     }
-    ty
+    Some(ty.unwrap_or_else(|| "any".to_owned()))
 }

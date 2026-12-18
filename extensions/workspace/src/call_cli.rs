@@ -1343,12 +1343,13 @@ fn coerce_scalar_or_json(
             )),
         };
     }
-    if (schema_allows_type(s, "object") || schema_allows_type(s, "array"))
-        && !schema_allows_type(s, "string")
-    {
+    let allows_obj = schema_allows_type(s, "object");
+    let allows_arr = schema_allows_type(s, "array");
+    let allows_str = schema_allows_type(s, "string");
+    if (allows_obj || allows_arr) && !allows_str {
         let loaded = load_possible_at_file(raw, cwd)?;
         let trimmed = loaded.trim();
-        if schema_allows_type(s, "object")
+        if allows_obj
             && !trimmed.starts_with('{')
             && let Some(coord_obj) = try_parse_compact_coord_object(trimmed, s)
         {
@@ -1360,6 +1361,17 @@ fn coerce_scalar_or_json(
                 format!("invalid JSON for '--{flag}': {e}"),
             )
         });
+    }
+    if allows_obj || allows_arr {
+        let trimmed = raw.trim();
+        let looks_like_json_container =
+            (allows_obj && trimmed.starts_with('{')) || (allows_arr && trimmed.starts_with('['));
+        if looks_like_json_container
+            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            && ((allows_obj && parsed.is_object()) || (allows_arr && parsed.is_array()))
+        {
+            return Ok(parsed);
+        }
     }
     Ok(Value::String(raw.to_owned()))
 }
@@ -1474,6 +1486,20 @@ fn schema_allows_type_depth(schema: &Value, wanted: &str, depth: usize) -> bool 
         Some(Value::Array(arr)) if arr.iter().any(|v| v.as_str() == Some(wanted)) => return true,
         _ => {}
     }
+    if wanted == "object"
+        && (schema.get("properties").is_some_and(Value::is_object)
+            || schema
+                .get("additionalProperties")
+                .is_some_and(Value::is_object))
+    {
+        return true;
+    }
+    if wanted == "array" && (schema.get("items").is_some() || schema.get("prefixItems").is_some()) {
+        return true;
+    }
+    if wanted == "string" && schema.get("const").is_some_and(Value::is_string) {
+        return true;
+    }
     for key in ["anyOf", "oneOf"] {
         if let Some(branches) = schema.get(key).and_then(Value::as_array)
             && branches
@@ -1505,15 +1531,24 @@ fn schema_array_items(schema: &Value, depth: usize) -> Option<&Value> {
     None
 }
 
+fn format_enum_scalar(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 fn schema_enum_values(schema: &Value, depth: usize) -> Vec<String> {
     if depth > MAX_SCHEMA_DEPTH {
         return Vec::new();
     }
+    if let Some(const_val) = schema.get("const").and_then(format_enum_scalar) {
+        return vec![const_val];
+    }
     if let Some(enums) = schema.get("enum").and_then(Value::as_array) {
-        return enums
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect();
+        return enums.iter().filter_map(format_enum_scalar).collect();
     }
     let mut out = Vec::new();
     for key in ["anyOf", "oneOf"] {
@@ -1537,6 +1572,23 @@ fn describe_schema_type(schema: &Value) -> String {
 fn describe_schema_type_depth(schema: &Value, depth: usize) -> String {
     if depth > MAX_SCHEMA_DEPTH {
         return "json".to_owned();
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(branches) = schema.get(key).and_then(Value::as_array) {
+            let mut names = Vec::new();
+            for b in branches {
+                if b.get("type").and_then(Value::as_str) == Some("null") {
+                    continue;
+                }
+                let ty = describe_schema_type_depth(b, depth + 1);
+                if !names.contains(&ty) {
+                    names.push(ty);
+                }
+            }
+            if !names.is_empty() {
+                return names.join("|");
+            }
+        }
     }
     if let Some(obj_schema) = find_object_schema(schema, depth)
         && let Some(props) = obj_schema.get("properties").and_then(Value::as_object)
@@ -1565,26 +1617,7 @@ fn describe_schema_type_depth(schema: &Value, depth: usize) -> String {
                 names.join("|")
             }
         }
-        _ => {
-            for key in ["anyOf", "oneOf"] {
-                if let Some(branches) = schema.get(key).and_then(Value::as_array) {
-                    let mut names = Vec::new();
-                    for b in branches {
-                        if b.get("type").and_then(Value::as_str) == Some("null") {
-                            continue;
-                        }
-                        let ty = describe_schema_type_depth(b, depth + 1);
-                        if !names.contains(&ty) {
-                            names.push(ty);
-                        }
-                    }
-                    if !names.is_empty() {
-                        return names.join("|");
-                    }
-                }
-            }
-            "json".to_owned()
-        }
+        _ => "json".to_owned(),
     }
 }
 

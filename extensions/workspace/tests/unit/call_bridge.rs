@@ -581,3 +581,103 @@ fn om_call_cli_no_prefix_preserves_real_properties_and_negates_only_missing_bool
     assert_eq!(err_env["error"]["code"], "invalid_arguments");
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn om_call_cli_parses_mixed_string_object_unions_and_renders_all_union_variants_in_help()
+-> TestResult {
+    let caps = vec![BridgeCapabilityItem {
+        name: "ext_mcp_notion__notion-create-pages".to_owned(),
+        group: "ext_mcp_notion".to_owned(),
+        alias: Some("notion".to_owned()),
+        raw_name: "notion-create-pages".to_owned(),
+        command: "notion notion-create-pages".to_owned(),
+        surface: InvocationSurface::Direct,
+        description: "Create one or more Notion pages".to_owned(),
+        params_schema: json!({
+            "type": "object",
+            "required": ["parent"],
+            "properties": {
+                "parent": {
+                    "description": "Parent destination",
+                    "anyOf": [
+                        { "type": "string", "enum": ["memory"] },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "type": { "type": "string", "enum": ["page_id"] },
+                                "page_id": { "type": "string" }
+                            },
+                            "required": ["page_id"]
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "type": { "type": "string", "enum": ["data_source_id"] },
+                                "data_source_id": { "type": "string" }
+                            },
+                            "required": ["data_source_id"]
+                        }
+                    ]
+                }
+            }
+        }),
+    }];
+    let srv = MockBridgeServer::start(caps)?;
+    let work = tempdir()?;
+
+    // 1. `--help` renders all union branches (not just the first object branch!).
+    let (code, help_out, help_err) = srv.run(
+        &["notion", "notion-create-pages", "--help"],
+        work.path(),
+        "",
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "stderr={help_err}");
+    assert!(
+        help_out.contains("string|{page_id,type}|{data_source_id,type}"),
+        "expected full union type summary in --help, got:\n{help_out}"
+    );
+    assert!(
+        help_out.contains("[values: memory]"),
+        "expected literal enum value in --help, got:\n{help_out}"
+    );
+
+    // 2. String branch `--parent memory` stays a JSON string.
+    let (code, out_str, err_str) = srv.run(
+        &[
+            "-o",
+            "json",
+            "notion",
+            "notion-create-pages",
+            "--parent",
+            "memory",
+        ],
+        work.path(),
+        "",
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "stderr={err_str}");
+    let env_str: Value = serde_json::from_str(&out_str)?;
+    assert_eq!(env_str["data"]["args"]["parent"], "memory");
+
+    // 3. Object branch `--parent '{"type":"data_source_id","data_source_id":"ds_1"}'` parses as a
+    //    JSON object even though the union also allows strings!
+    let (code, out_obj, err_obj) = srv.run(
+        &[
+            "-o",
+            "json",
+            "notion",
+            "notion-create-pages",
+            "--parent",
+            r#"{"type":"data_source_id","data_source_id":"ds_1"}"#,
+        ],
+        work.path(),
+        "",
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "stderr={err_obj}");
+    let env_obj: Value = serde_json::from_str(&out_obj)?;
+    assert_eq!(
+        env_obj["data"]["args"]["parent"],
+        json!({ "type": "data_source_id", "data_source_id": "ds_1" })
+    );
+    Ok(())
+}

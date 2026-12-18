@@ -2,9 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Deterministic MCP tool-name sanitization (`<= 32` chars), cross-provider JSON Schema
-//! normalization (Gemini / `OpenAI` / Anthropic), and canonical SHA-256 manifest hashing for
-//! anti-rug-pull detection.
+//! Deterministic MCP tool-name sanitization (`<= 32` chars), lossless self-contained JSON Schema
+//! normalization (internal RFC 6901 `$ref` inlining, meta-keyword stripping, universal `const` →
+//! `enum`), and canonical SHA-256 manifest hashing for anti-rug-pull detection.
+//!
+//! Provider-specific wire adaptations (such as Google Gemini `parametersJsonSchema` tweaks) live
+//! strictly in `crates/oracle/src/protocol/` so kernel pre-validation and all providers observe
+//! complete, untruncated tool schemas.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -16,24 +20,32 @@ use sha2::{Digest as _, Sha256};
 
 use crate::contract::McpServerSpec;
 
-const MAX_SCHEMA_DEPTH: usize = 12;
+const MAX_SCHEMA_DEPTH: usize = 32;
 
-/// Keywords stripped from normalized tool parameter schemas so strict provider validators
-/// (especially Google Gemini `functionDeclarations.parameters`) accept every MCP tool cleanly.
-const STRIPPED_SCHEMA_KEYWORDS: &[&str] = &[
+/// Pure document-level / reference-container meta-keywords stripped once internal `$ref` pointers
+/// have been inlined. Validation keywords (`anyOf`, `oneOf`, `allOf`, `additionalProperties`,
+/// `prefixItems`, multi-type `type: [...]`, non-string `enum`, etc.) are never stripped.
+const STRIPPED_META_KEYWORDS: &[&str] = &[
     "$schema",
     "$id",
     "$defs",
     "definitions",
     "$comment",
     "$vocabulary",
-    "additionalProperties",
+    "$anchor",
+    "$dynamicAnchor",
+];
+
+/// Non-validating JSON Schema annotation keywords safe to overlay onto a resolved `$ref` or
+/// single-element `allOf` wrapper without altering validation semantics.
+const ANNOTATION_KEYWORDS: &[&str] = &[
+    "title",
+    "description",
     "default",
     "examples",
+    "deprecated",
     "readOnly",
     "writeOnly",
-    "deprecated",
-    "title",
 ];
 
 /// Canonical descriptor of one normalized MCP tool used to compute a stable manifest hash.
@@ -135,13 +147,14 @@ pub fn sanitize_mcp_tool_name<S: BuildHasher>(
     unreachable!("unbounded salt loop always produces a unique tool name")
 }
 
-/// Normalizes an MCP Draft 2020-12 `inputSchema` object into a portable, strict-provider-safe
-/// root `{"type": "object", "properties": ...}` JSON Schema.
+/// Normalizes an MCP Draft 7 / Draft 2020-12 `inputSchema` object into a lossless, self-contained
+/// root `{"type": "object", "properties": ...}` JSON Schema without truncating unions, multi-type
+/// arrays, dynamic maps, tuples, or unconstrained JSON values.
 #[must_use]
 pub fn normalize_mcp_input_schema(root: &Map<String, Value>) -> Value {
-    let defs = collect_definitions(root);
+    let root_val = Value::Object(root.clone());
     let mut active_refs = HashSet::new();
-    let normalized = normalize_node(&Value::Object(root.clone()), &defs, &mut active_refs, 0);
+    let normalized = normalize_schema_object(&root_val, &root_val, &mut active_refs, 0);
 
     let mut obj = match normalized {
         Value::Object(map) => map,
@@ -151,7 +164,14 @@ pub fn normalize_mcp_input_schema(root: &Map<String, Value>) -> Value {
     if !obj.get("properties").is_some_and(Value::is_object) {
         obj.insert("properties".to_owned(), Value::Object(Map::new()));
     }
-    if let Some(Value::Array(req)) = obj.get("required") {
+    // Only prune mathematically unsatisfiable `required` keys (absent from `properties` on an
+    // explicitly closed simple object with `additionalProperties: false` and no combinators).
+    let is_closed_simple_object = obj.get("additionalProperties") == Some(&Value::Bool(false))
+        && !obj.contains_key("anyOf")
+        && !obj.contains_key("oneOf")
+        && !obj.contains_key("allOf")
+        && !obj.contains_key("patternProperties");
+    if is_closed_simple_object && let Some(Value::Array(req)) = obj.get("required") {
         let prop_keys: HashSet<String> = obj
             .get("properties")
             .and_then(Value::as_object)
@@ -289,122 +309,202 @@ pub fn compute_group_snapshot_sha256(
     encode_hex(&hasher.finalize())
 }
 
-fn collect_definitions(root: &Map<String, Value>) -> BTreeMap<String, Value> {
-    let mut defs = BTreeMap::new();
-    for section in ["$defs", "definitions"] {
-        if let Some(Value::Object(map)) = root.get(section) {
-            for (k, v) in map {
-                defs.insert(format!("#/{section}/{k}"), v.clone());
-            }
-        }
+fn resolve_json_pointer<'a>(root: &'a Value, ref_ptr: &str) -> Option<&'a Value> {
+    if ref_ptr == "#" {
+        return Some(root);
     }
-    defs
+    let fragment = ref_ptr.strip_prefix("#/")?;
+    let decoded = percent_decode_fragment(fragment);
+    let pointer = format!("/{decoded}");
+    root.pointer(&pointer)
 }
 
-fn normalize_node(
+fn percent_decode_fragment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Normalizes a JSON Schema node into a JSON Schema object (`Value::Object`) so every property,
+/// combinator branch, and sub-schema slot is accepted by all providers without fabricating types.
+fn normalize_schema_object(
     node: &Value,
-    defs: &BTreeMap<String, Value>,
+    root: &Value,
     active_refs: &mut HashSet<String>,
     depth: usize,
 ) -> Value {
     if depth >= MAX_SCHEMA_DEPTH {
-        return json!({ "type": "object" });
+        return Value::Object(Map::new());
     }
-    let Value::Object(map) = node else {
-        return json!({ "type": "object" });
-    };
+    match node {
+        Value::Object(map) => normalize_object(map, root, active_refs, depth),
+        Value::Bool(false) => json!({ "not": {} }),
+        _ => Value::Object(Map::new()),
+    }
+}
 
+fn normalize_subschema_or_bool(
+    node: &Value,
+    root: &Value,
+    active_refs: &mut HashSet<String>,
+    depth: usize,
+) -> Value {
+    match node {
+        Value::Bool(b) => Value::Bool(*b),
+        other => normalize_schema_object(other, root, active_refs, depth),
+    }
+}
+
+fn normalize_object(
+    map: &Map<String, Value>,
+    root: &Value,
+    active_refs: &mut HashSet<String>,
+    depth: usize,
+) -> Value {
     if let Some(Value::String(ref_ptr)) = map.get("$ref") {
-        return resolve_ref_node(ref_ptr, map, defs, active_refs, depth);
+        return resolve_ref_node(ref_ptr, map, root, active_refs, depth);
     }
 
-    if let Some(Value::Array(variants)) = map.get("anyOf").or_else(|| map.get("oneOf"))
-        && let Some(collapsed) = collapse_union_variants(variants, map, defs, active_refs, depth)
-    {
-        return collapsed;
-    }
-
-    if let Some(Value::Array(all_of)) = map.get("allOf")
-        && let Some(merged) = merge_all_of(all_of, map, defs, active_refs, depth)
-    {
-        return merged;
-    }
-
-    let mut out = Map::new();
+    let has_tuple_items = matches!(map.get("items"), Some(Value::Array(_)));
+    let mut out = Map::with_capacity(map.len());
     for (key, val) in map {
-        if STRIPPED_SCHEMA_KEYWORDS.contains(&key.as_str()) {
+        if STRIPPED_META_KEYWORDS.contains(&key.as_str())
+            || key == "const"
+            || (has_tuple_items && key == "additionalItems")
+        {
             continue;
         }
-        apply_schema_keyword(&mut out, key, val, defs, active_refs, depth);
+        normalize_keyword(&mut out, key, val, root, active_refs, depth);
     }
 
-    finalize_schema_object(&mut out);
+    // Draft-07 tuple `items: [...]` + optional `additionalItems` upgrades losslessly to
+    // Draft 2020-12 `prefixItems: [...]` + `items`.
+    if has_tuple_items && let Some(addl_items) = map.get("additionalItems") {
+        out.insert(
+            "items".to_owned(),
+            normalize_subschema_or_bool(addl_items, root, active_refs, depth + 1),
+        );
+    }
+
+    // Draft-04 boolean `exclusiveMinimum` / `exclusiveMaximum` upgrades losslessly to Draft 2020-12
+    // numeric bounds so `jsonschema` Draft 2020-12 compilation never rejects legacy schemas.
+    upgrade_draft04_exclusive_bound(&mut out, "exclusiveMinimum", "minimum");
+    upgrade_draft04_exclusive_bound(&mut out, "exclusiveMaximum", "maximum");
+
+    if let Some(const_val) = map.get("const") {
+        apply_lossless_const(&mut out, const_val);
+    }
+
+    // Unwrap pure single-element `allOf` annotation wrappers (common in Pydantic/Zod around
+    // `$ref`) while preserving multi-branch `allOf` and any sibling validation constraints intact.
+    if let Some(Value::Array(branches)) = out.get("allOf")
+        && branches.len() == 1
+        && branches[0].is_object()
+        && out
+            .keys()
+            .all(|k| k == "allOf" || ANNOTATION_KEYWORDS.contains(&k.as_str()))
+        && let Some(Value::Array(mut arr)) = out.remove("allOf")
+        && let Some(Value::Object(mut unwrapped)) = arr.pop()
+    {
+        for (k, v) in out {
+            unwrapped.insert(k, v);
+        }
+        return Value::Object(unwrapped);
+    }
+
     Value::Object(out)
 }
 
-fn apply_schema_keyword(
+fn normalize_keyword(
     out: &mut Map<String, Value>,
     key: &str,
     val: &Value,
-    defs: &BTreeMap<String, Value>,
+    root: &Value,
     active_refs: &mut HashSet<String>,
     depth: usize,
 ) {
     match key {
-        "type" => {
-            if let Some(ty) = normalize_type_field(val) {
-                out.insert("type".to_owned(), Value::String(ty));
-            }
-        }
-        "properties" => {
-            if let Value::Object(props) = val {
-                let mut clean_props = Map::new();
-                for (prop_name, prop_schema) in props {
-                    clean_props.insert(
-                        prop_name.clone(),
-                        normalize_node(prop_schema, defs, active_refs, depth + 1),
+        "properties" | "patternProperties" | "dependentSchemas" => {
+            if let Value::Object(entries) = val {
+                let mut clean = Map::with_capacity(entries.len());
+                for (entry_name, entry_schema) in entries {
+                    clean.insert(
+                        entry_name.clone(),
+                        normalize_schema_object(entry_schema, root, active_refs, depth + 1),
                     );
                 }
-                out.insert("properties".to_owned(), Value::Object(clean_props));
+                out.insert(key.to_owned(), Value::Object(clean));
+            }
+        }
+        "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+            if let Value::Array(branches) = val {
+                let normalized: Vec<Value> = branches
+                    .iter()
+                    .map(|branch| normalize_schema_object(branch, root, active_refs, depth + 1))
+                    .collect();
+                out.insert(key.to_owned(), Value::Array(normalized));
             }
         }
         "items" => match val {
             Value::Object(_) => {
                 out.insert(
                     "items".to_owned(),
-                    normalize_node(val, defs, active_refs, depth + 1),
+                    normalize_schema_object(val, root, active_refs, depth + 1),
                 );
             }
             Value::Array(tuple_items) => {
-                let first = tuple_items.first().map_or_else(
-                    || json!({ "type": "string" }),
-                    |item| normalize_node(item, defs, active_refs, depth + 1),
-                );
-                out.insert("items".to_owned(), first);
+                let normalized: Vec<Value> = tuple_items
+                    .iter()
+                    .map(|item| normalize_schema_object(item, root, active_refs, depth + 1))
+                    .collect();
+                out.insert("prefixItems".to_owned(), Value::Array(normalized));
             }
-            _ => {
-                out.insert("items".to_owned(), json!({ "type": "string" }));
+            Value::Bool(b) => {
+                out.insert("items".to_owned(), Value::Bool(*b));
             }
+            _ => {}
         },
-        "const" => apply_const_field(out, val),
-        "enum" => {
-            if let Value::Array(items) = val
-                && !items.is_empty()
-            {
-                if items.iter().all(Value::is_string) {
-                    out.insert("type".to_owned(), Value::String("string".to_owned()));
-                    out.insert("enum".to_owned(), Value::Array(items.clone()));
-                } else if let Some(inferred) = infer_json_type(&items[0]) {
-                    out.entry("type".to_owned())
-                        .or_insert_with(|| Value::String(inferred.to_owned()));
-                }
-            }
+        "additionalProperties" | "unevaluatedProperties" | "unevaluatedItems" => {
+            out.insert(
+                key.to_owned(),
+                normalize_subschema_or_bool(val, root, active_refs, depth + 1),
+            );
+        }
+        "contains" | "propertyNames" | "not" | "if" | "then" | "else" => {
+            out.insert(
+                key.to_owned(),
+                normalize_schema_object(val, root, active_refs, depth + 1),
+            );
         }
         "required" => {
             if let Value::Array(req) = val {
+                let mut seen = HashSet::with_capacity(req.len());
                 let clean: Vec<Value> = req
                     .iter()
                     .filter_map(Value::as_str)
+                    .filter(|s| seen.insert(*s))
                     .map(|s| Value::String(s.to_owned()))
                     .collect();
                 if !clean.is_empty() {
@@ -412,178 +512,113 @@ fn apply_schema_keyword(
                 }
             }
         }
-        "description" => {
-            if let Some(text) = val.as_str() {
-                out.insert("description".to_owned(), Value::String(text.to_owned()));
-            }
-        }
-        "format" | "pattern" | "minimum" | "maximum" | "minLength" | "maxLength" | "minItems"
-        | "maxItems" => {
+        _ => {
             out.insert(key.to_owned(), val.clone());
         }
-        _ => {}
     }
 }
 
 fn resolve_ref_node(
     ref_ptr: &str,
     siblings: &Map<String, Value>,
-    defs: &BTreeMap<String, Value>,
+    root: &Value,
     active_refs: &mut HashSet<String>,
     depth: usize,
 ) -> Value {
-    let Some(target) = defs.get(ref_ptr) else {
-        return json!({ "type": "object" });
+    let target = if let Some(target_val) = resolve_json_pointer(root, ref_ptr)
+        && active_refs.insert(ref_ptr.to_owned())
+    {
+        let resolved = normalize_schema_object(target_val, root, active_refs, depth + 1);
+        active_refs.remove(ref_ptr);
+        resolved
+    } else {
+        Value::Object(Map::new())
     };
-    if !active_refs.insert(ref_ptr.to_owned()) {
-        return json!({ "type": "object" });
-    }
-    let mut resolved = normalize_node(target, defs, active_refs, depth + 1);
-    active_refs.remove(ref_ptr);
 
-    if let (Value::Object(obj), Some(Value::String(desc))) =
-        (&mut resolved, siblings.get("description"))
-    {
-        obj.insert("description".to_owned(), Value::String(desc.clone()));
-    }
-    resolved
-}
-
-fn collapse_union_variants(
-    variants: &[Value],
-    parent: &Map<String, Value>,
-    defs: &BTreeMap<String, Value>,
-    active_refs: &mut HashSet<String>,
-    depth: usize,
-) -> Option<Value> {
-    let non_null: Vec<&Value> = variants
-        .iter()
-        .filter(|v| v.get("type").and_then(Value::as_str) != Some("null"))
-        .collect();
-    let chosen = non_null.first()?;
-    let mut resolved = normalize_node(chosen, defs, active_refs, depth + 1);
-    if let (Value::Object(obj), Some(Value::String(desc))) =
-        (&mut resolved, parent.get("description"))
-    {
-        obj.entry("description".to_owned())
-            .or_insert_with(|| Value::String(desc.clone()));
-    }
-    Some(resolved)
-}
-
-fn merge_all_of(
-    all_of: &[Value],
-    parent: &Map<String, Value>,
-    defs: &BTreeMap<String, Value>,
-    active_refs: &mut HashSet<String>,
-    depth: usize,
-) -> Option<Value> {
-    if all_of.is_empty() {
-        return None;
-    }
-    let mut merged = Map::new();
-    let mut merged_props = Map::new();
-    let mut merged_req: Vec<String> = Vec::new();
-    let mut seen_req = HashSet::new();
-
-    for branch in all_of {
-        let normalized = normalize_node(branch, defs, active_refs, depth + 1);
-        let Value::Object(obj) = normalized else {
+    let mut annotations = Map::new();
+    let mut validation_siblings = Map::new();
+    for (k, v) in siblings {
+        if k == "$ref" || STRIPPED_META_KEYWORDS.contains(&k.as_str()) {
             continue;
-        };
-        for (k, v) in obj {
-            match k.as_str() {
-                "properties" => {
-                    if let Value::Object(props) = v {
-                        merged_props.extend(props);
-                    }
-                }
-                "required" => {
-                    if let Value::Array(arr) = v {
-                        for item in arr.iter().filter_map(Value::as_str) {
-                            if seen_req.insert(item.to_owned()) {
-                                merged_req.push(item.to_owned());
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    merged.insert(k, v);
-                }
-            }
         }
-    }
-    if !merged_props.is_empty() {
-        merged.insert("type".to_owned(), Value::String("object".to_owned()));
-        merged.insert("properties".to_owned(), Value::Object(merged_props));
-    }
-    if !merged_req.is_empty() {
-        merged.insert(
-            "required".to_owned(),
-            Value::Array(merged_req.into_iter().map(Value::String).collect()),
-        );
-    }
-    if let Some(Value::String(desc)) = parent.get("description") {
-        merged.insert("description".to_owned(), Value::String(desc.clone()));
-    }
-    finalize_schema_object(&mut merged);
-    Some(Value::Object(merged))
-}
-
-fn normalize_type_field(val: &Value) -> Option<String> {
-    match val {
-        Value::String(s) if s != "null" => Some(s.clone()),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .find(|s| *s != "null")
-            .map(str::to_owned),
-        _ => None,
-    }
-}
-
-fn apply_const_field(out: &mut Map<String, Value>, val: &Value) {
-    match val {
-        Value::String(s) => {
-            out.insert("type".to_owned(), Value::String("string".to_owned()));
-            out.insert(
-                "enum".to_owned(),
-                Value::Array(vec![Value::String(s.clone())]),
-            );
-        }
-        other => {
-            if let Some(ty) = infer_json_type(other) {
-                out.entry("type".to_owned())
-                    .or_insert_with(|| Value::String(ty.to_owned()));
-            }
-        }
-    }
-}
-
-fn finalize_schema_object(out: &mut Map<String, Value>) {
-    if !out.contains_key("type") {
-        if out.contains_key("properties") {
-            out.insert("type".to_owned(), Value::String("object".to_owned()));
-        } else if out.contains_key("items") {
-            out.insert("type".to_owned(), Value::String("array".to_owned()));
+        if ANNOTATION_KEYWORDS.contains(&k.as_str()) {
+            annotations.insert(k.clone(), v.clone());
         } else {
-            out.insert("type".to_owned(), Value::String("string".to_owned()));
+            validation_siblings.insert(k.clone(), v.clone());
         }
     }
-    if out.get("type").and_then(Value::as_str) == Some("array") && !out.contains_key("items") {
-        out.insert("items".to_owned(), json!({ "type": "string" }));
+
+    if validation_siblings.is_empty() {
+        let mut out = match target {
+            Value::Object(obj) => obj,
+            _ => Map::new(),
+        };
+        for (k, v) in annotations {
+            out.insert(k, v);
+        }
+        return Value::Object(out);
+    }
+
+    let sibling_norm = normalize_object(&validation_siblings, root, active_refs, depth + 1);
+    let target_is_empty = target.as_object().is_some_and(Map::is_empty);
+    if target_is_empty {
+        let mut out = match sibling_norm {
+            Value::Object(obj) => obj,
+            _ => Map::new(),
+        };
+        for (k, v) in annotations {
+            out.insert(k, v);
+        }
+        return Value::Object(out);
+    }
+
+    let mut out = annotations;
+    out.insert("allOf".to_owned(), Value::Array(vec![target, sibling_norm]));
+    Value::Object(out)
+}
+
+fn upgrade_draft04_exclusive_bound(
+    out: &mut Map<String, Value>,
+    exclusive_key: &str,
+    inclusive_key: &str,
+) {
+    match out.get(exclusive_key) {
+        Some(Value::Bool(true)) => {
+            if let Some(bound) = out.remove(inclusive_key) {
+                out.insert(exclusive_key.to_owned(), bound);
+            } else {
+                out.remove(exclusive_key);
+            }
+        }
+        Some(Value::Bool(false)) => {
+            out.remove(exclusive_key);
+        }
+        _ => {}
     }
 }
 
-fn infer_json_type(val: &Value) -> Option<&'static str> {
+/// Losslessly normalizes `"const": v` into `"enum": [v]` (preserving any existing `"type"`, or
+/// inferring it from `v` across all JSON types) so providers like `DeepSeek` and Gemini accept
+/// constant discriminators without losing validation semantics.
+fn apply_lossless_const(out: &mut Map<String, Value>, const_val: &Value) {
+    if out.contains_key("enum") {
+        out.insert("const".to_owned(), const_val.clone());
+        return;
+    }
+    out.insert("enum".to_owned(), Value::Array(vec![const_val.clone()]));
+    out.entry("type".to_owned())
+        .or_insert_with(|| Value::String(infer_json_type(const_val).to_owned()));
+}
+
+fn infer_json_type(val: &Value) -> &'static str {
     match val {
-        Value::Bool(_) => Some("boolean"),
-        Value::Number(n) if n.is_i64() || n.is_u64() => Some("integer"),
-        Value::Number(_) => Some("number"),
-        Value::String(_) => Some("string"),
-        Value::Array(_) => Some("array"),
-        Value::Object(_) => Some("object"),
-        Value::Null => None,
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 

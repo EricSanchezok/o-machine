@@ -95,6 +95,7 @@ tracing = { workspace = true, optional = true }
 axum.workspace = true
 gateway = { workspace = true, features = ["server"] }
 host = { workspace = true, features = ["bundle"] }
+jsonschema.workspace = true
 kernel.workspace = true
 rmcp = { workspace = true, features = ["server", "transport-io", "transport-streamable-http-server"] }
 storage = { workspace = true, features = ["in-memory"] }
