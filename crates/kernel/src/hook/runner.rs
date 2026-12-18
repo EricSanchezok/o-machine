@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use proto::event::Part;
+use proto::event::{Part, Source};
 use proto::hook::{
     AfterCapabilityOutput, AfterCapabilityPayload, BeforeCapabilityPayload,
     BeforeCapabilityVerdict, BeforeInferPayload, BeforeInputPayload, BeforeInputVerdict,
@@ -269,7 +269,9 @@ pub(crate) struct BeforeInferParams<'a> {
     pub(crate) policy: Option<&'a BotPolicy>,
     pub(crate) bot_labels: &'a Arc<BTreeMap<String, String>>,
     pub(crate) model_id: &'a str,
+    pub(crate) turn_id: Option<u64>,
     pub(crate) trigger_parts: Vec<Part>,
+    pub(crate) trigger_sources: Vec<Source>,
     pub(crate) max_dynamic_bytes: usize,
     pub(crate) now_ms: i64,
     pub(crate) cancel: &'a CancelToken,
@@ -311,6 +313,8 @@ pub(crate) async fn run_before_infer(
             actor: params.actor.clone(),
             model_id: params.model_id.to_owned(),
             trigger_parts: params.trigger_parts.clone(),
+            turn_id: params.turn_id,
+            trigger_sources: params.trigger_sources.clone(),
             now_ms: params.now_ms,
             remaining_bytes: remaining,
         };

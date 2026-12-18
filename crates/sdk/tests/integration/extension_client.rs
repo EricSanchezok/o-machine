@@ -2015,3 +2015,83 @@ async fn sdk_capability_detach_fires_detach_token_while_keeping_hard_cancel_arme
     sdk_task.await?;
     Ok(())
 }
+
+struct DisconnectLifecycleHandler {
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+    disconnected: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl ExtensionHandler for DisconnectLifecycleHandler {
+    async fn on_registered(&self, epoch: u64, reconnected: bool) {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(format!("registered:{epoch}:{reconnected}"));
+    }
+
+    async fn on_disconnected(&self, will_retry: bool) {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(format!("disconnected:{will_retry}"));
+        self.disconnected.notify_waiters();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk_on_disconnected_fires_when_transport_drops() -> TestResult {
+    let rig = SdkTestRig::start().await?;
+
+    let ext_id = ExtensionId::new("dcprobe")?;
+    let ext_source = ext_id.source_id();
+    let perms = ExtensionPermissions::minimal(ext_id);
+    let token_id = "tok_id_dcprobe";
+    let token_secret = "tok_dcprobe_secret";
+    rig.kernel
+        .gateway()
+        .put_token(token_id, token_secret, TokenPolicy::extension(perms))
+        .await?;
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let disconnected = Arc::new(tokio::sync::Notify::new());
+    let handler = DisconnectLifecycleHandler {
+        events: Arc::clone(&events),
+        disconnected: Arc::clone(&disconnected),
+    };
+
+    let reg = ExtensionRegistration::new(Source::new(ext_source, "extension"));
+    let shutdown = CancelToken::new();
+    let sdk_task = tokio::spawn(
+        ExtensionClient::connect(rig.client(token_secret)?, reg)
+            .run(Arc::new(handler), shutdown.clone()),
+    );
+
+    wait_for_condition("dcprobe registered", || async {
+        let log = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Ok(log.iter().any(|e| e.starts_with("registered:")))
+    })
+    .await?;
+
+    // Revoking the extension token closes the WebSocket transport and triggers `on_disconnected`.
+    assert!(rig.kernel.gateway().revoke_token(token_id).await?);
+    timeout_op("on_disconnected callback", disconnected.notified()).await?;
+
+    let log = events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        log.len() >= 2
+            && log[0].starts_with("registered:")
+            && log.iter().any(|e| e.starts_with("disconnected:")),
+        "expected registered followed by disconnected lifecycle event, got {log:?}"
+    );
+
+    shutdown.cancel();
+    sdk_task.await?;
+    Ok(())
+}

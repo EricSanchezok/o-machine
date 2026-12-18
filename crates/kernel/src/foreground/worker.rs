@@ -258,7 +258,9 @@ async fn prepare_attempt(
         media_pruned_through_id: core.media_pruned_through_id.load(Ordering::Acquire),
         media_cache_ttl_ms,
         media_keep_recent_turns: cfg.media_keep_recent_turns,
+        turn_id: handle.turn_id,
         trigger_parts: trajectory.trigger_parts(),
+        trigger_sources: trajectory.trigger_sources(),
         pending_items: &pending_items,
         hooks: core.hooks.as_ref(),
         max_dynamic_bytes: cfg.max_dynamic_hook_bytes,
@@ -721,6 +723,12 @@ async fn finish_error(
     );
     core.data_plane
         .broadcast_stream(handle.turn_id, &StreamFrame::End { event_id: None });
+    core.signals.publish(Signal::TurnFinished {
+        actor: Actor::Foreground,
+        turn_id: handle.turn_id,
+        aborted: true,
+        final_event_id: None,
+    });
     WorkerExit::Error(err)
 }
 
@@ -1025,7 +1033,9 @@ impl TurnHost for ForegroundTurnHost {
                     compaction: Some(&compaction),
                     model_id: &self.cfg.default_model,
                     committed_events: &remaining,
+                    turn_id: self.turn_id,
                     trigger_parts: self.trajectory.trigger_parts(),
+                    trigger_sources: self.trajectory.trigger_sources(),
                     pending_items: &pending_items,
                     media_pruned_through_id: self.media_pruned_through_id,
                     max_dynamic_bytes: self.cfg.max_dynamic_hook_bytes,

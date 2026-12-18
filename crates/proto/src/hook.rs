@@ -190,6 +190,12 @@ pub struct BeforeInferPayload {
     pub model_id: String,
     /// Incoming user parts triggering this turn.
     pub trigger_parts: Vec<Part>,
+    /// Monotonic kernel turn identifier matching [`crate::signal::Signal::TurnFinished::turn_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
+    /// Structured trigger sources for this turn (human channels, Bots, or extensions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_sources: Vec<Source>,
     /// Current Unix epoch timestamp in milliseconds.
     pub now_ms: i64,
     /// Remaining `Zone 3A` UTF-8 byte budget available for dynamic context injection.
