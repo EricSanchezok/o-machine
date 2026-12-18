@@ -2311,6 +2311,7 @@ async fn scenario_11_action_chunk_lockstep_alert_halt_and_step_failed_trace() ->
         code: "subtask_succeeded".to_owned(),
         urgency: om_ext_embodied::EscalationUrgency::High,
         halt_cerebellum: true,
+        cooldown_secs: None,
         summary: "Task 1 finished".to_owned(),
         frame_id: None,
         frame: None,
@@ -2361,6 +2362,7 @@ async fn scenario_11_action_chunk_lockstep_alert_halt_and_step_failed_trace() ->
         code: "subtask_succeeded".to_owned(),
         urgency: om_ext_embodied::EscalationUrgency::High,
         halt_cerebellum: true,
+        cooldown_secs: None,
         summary: "Task 2 finished".to_owned(),
         frame_id: None,
         frame: None,
@@ -4662,6 +4664,7 @@ async fn dialogue_formats_rfc3339_and_interrupted_work_notifies_once_across_reco
             code: "reconnect_sentinel".to_owned(),
             urgency: om_ext_embodied::EscalationUrgency::Normal,
             halt_cerebellum: false,
+            cooldown_secs: None,
             summary: "reconnect sentinel".to_owned(),
             frame_id: None,
             frame: None,
@@ -10997,5 +11000,181 @@ async fn scenario_38_ttl_silence_brain_only_dialogue_watermark_ws_hardening_and_
     tokio::time::timeout(Duration::from_secs(4), harness.shutdown())
         .await
         .map_err(|_| "harness.shutdown hung on stalled reverse-WS handshake")?;
+    Ok(())
+}
+
+/// Scenario 39: Per-alert additive `cooldown_secs` override on `BodyEvent::Alert`:
+/// - Alerts omitting `cooldown_secs` retain `runtime_config.escalation_cooldown_secs` (15s default),
+///   throttling rapid repeating sensor alerts (`low_health_danger`).
+/// - Discrete alerts specifying `cooldown_secs: Some(1)` wake the Bot on consecutive turns `< 15s`
+///   apart while still throttling sub-second duplicates within the 1s floor.
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn scenario_39_alert_per_event_cooldown_override() -> TestResult {
+    let tmp = tempdir()?;
+    let cfg = EmbodiedRuntimeConfig {
+        escalation_cooldown_secs: 15,
+        ..EmbodiedRuntimeConfig::default()
+    };
+    let harness = EmbodiedHarness::start(tmp.path(), cfg).await?;
+
+    harness
+        .admin
+        .embodied_body_upsert(&BodyUpsertRequest {
+            body_id: "chess_body".to_owned(),
+            display_name: Some("Chess Body".to_owned()),
+            transport: BodyTransportSpec::ReverseWs,
+            default_cerebellum_id: None,
+            cerebellum_disabled: true,
+            force_require_safety_unlock: false,
+            hysteresis_override: None,
+            max_rate_hz_override: Some(10),
+            ..Default::default()
+        })
+        .await?;
+    let tok = harness
+        .admin
+        .embodied_body_token_create("chess_body")
+        .await?;
+    let hs = make_handshake(
+        "chess_body",
+        false,
+        vec![ActionMode::DiscreteChoice],
+        Vec::new(),
+    );
+    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_body_get("chess_body")
+                .await
+                .is_ok_and(|b| b.online)
+        })
+        .await
+    );
+
+    let cap_attach =
+        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "a1",
+        cap_attach,
+        json!({ "body_id": "chess_body" }),
+    )]);
+    let bot = harness
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            BotSpawnRequest::new("chess-bot", "Test alert cooldown override")
+                .with_parts(vec![Part::text("Attach chess_body.")]),
+        )
+        .await?;
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    // 1. Default sensor alert (cooldown_secs = None): 2 rapid alerts -> only 1 delivered.
+    body.send_event(BodyEvent::Alert {
+        code: "low_health_danger".to_owned(),
+        urgency: om_ext_embodied::EscalationUrgency::High,
+        halt_cerebellum: false,
+        cooldown_secs: None,
+        summary: "low_hp_first".to_owned(),
+        frame_id: None,
+        frame: None,
+    })
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            count_bot_text_events(&harness, &bot.id, "low_hp_first")
+                .await
+                .unwrap_or(0)
+                >= 1
+        })
+        .await
+    );
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    body.send_event(BodyEvent::Alert {
+        code: "low_health_danger".to_owned(),
+        urgency: om_ext_embodied::EscalationUrgency::High,
+        halt_cerebellum: false,
+        cooldown_secs: None,
+        summary: "low_hp_second_suppressed".to_owned(),
+        frame_id: None,
+        frame: None,
+    })
+    .await?;
+
+    // 2. Discrete turn alert (cooldown_secs = Some(1)): 1st delivered, immediate 2nd within 1s
+    //    suppressed, and 3rd after 1.15s (well inside global 15s cooldown!) MUST be delivered.
+    body.send_event(BodyEvent::Alert {
+        code: "interactive_turn".to_owned(),
+        urgency: om_ext_embodied::EscalationUrgency::High,
+        halt_cerebellum: false,
+        cooldown_secs: Some(1),
+        summary: "turn_one_e4".to_owned(),
+        frame_id: None,
+        frame: None,
+    })
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            count_bot_text_events(&harness, &bot.id, "turn_one_e4")
+                .await
+                .unwrap_or(0)
+                >= 1
+        })
+        .await
+    );
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    body.send_event(BodyEvent::Alert {
+        code: "interactive_turn".to_owned(),
+        urgency: om_ext_embodied::EscalationUrgency::High,
+        halt_cerebellum: false,
+        cooldown_secs: Some(1),
+        summary: "turn_duplicate_within_1s".to_owned(),
+        frame_id: None,
+        frame: None,
+    })
+    .await?;
+
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+
+    body.send_event(BodyEvent::Alert {
+        code: "interactive_turn".to_owned(),
+        urgency: om_ext_embodied::EscalationUrgency::High,
+        halt_cerebellum: false,
+        cooldown_secs: Some(1),
+        summary: "turn_two_nf3".to_owned(),
+        frame_id: None,
+        frame: None,
+    })
+    .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            count_bot_text_events(&harness, &bot.id, "turn_two_nf3")
+                .await
+                .unwrap_or(0)
+                >= 1
+        })
+        .await,
+        "second interactive_turn alert after 1s override must bypass global 15s cooldown"
+    );
+    let _ = harness.wait_bot_idle(&bot.id).await?;
+
+    assert_eq!(
+        count_bot_text_events(&harness, &bot.id, "low_hp_second_suppressed").await?,
+        0,
+        "default sensor alert within 15s cooldown must stay suppressed"
+    );
+    assert_eq!(
+        count_bot_text_events(&harness, &bot.id, "turn_duplicate_within_1s").await?,
+        0,
+        "duplicate discrete alert inside its 1s cooldown override must stay suppressed"
+    );
+
+    body.disconnect().await;
+    harness.shutdown().await;
     Ok(())
 }

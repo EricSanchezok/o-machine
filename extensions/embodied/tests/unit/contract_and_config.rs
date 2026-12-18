@@ -1005,3 +1005,43 @@ fn handshake_multi_file_body_skill_spec_validation_and_roundtrip() -> TestResult
     assert!(validate_body_handshake(&empty, 32).is_err());
     Ok(())
 }
+
+#[test]
+fn body_alert_event_cooldown_secs_backward_compatible_serde_roundtrip() -> TestResult {
+    // Legacy alert without `cooldown_secs` deserializes cleanly as `None`.
+    let legacy_json = serde_json::json!({
+        "event_kind": "alert",
+        "code": "low_health_danger",
+        "urgency": "high",
+        "halt_cerebellum": false,
+        "summary": "Low health warning"
+    });
+    let decoded: om_ext_embodied::BodyEvent = serde_json::from_value(legacy_json)?;
+    match decoded {
+        om_ext_embodied::BodyEvent::Alert {
+            code,
+            cooldown_secs,
+            ..
+        } => {
+            assert_eq!(code, "low_health_danger");
+            assert_eq!(cooldown_secs, None);
+        }
+        other => panic!("expected Alert, got {other:?}"),
+    }
+
+    // Discrete alert with explicit `cooldown_secs` round-trips cleanly.
+    let discrete = om_ext_embodied::BodyEvent::Alert {
+        code: "interactive_turn".to_owned(),
+        urgency: om_ext_embodied::EscalationUrgency::High,
+        halt_cerebellum: false,
+        cooldown_secs: Some(1),
+        summary: "It's your turn.".to_owned(),
+        frame_id: None,
+        frame: None,
+    };
+    let encoded = serde_json::to_value(&discrete)?;
+    assert_eq!(encoded["cooldown_secs"], serde_json::json!(1));
+    let roundtrip: om_ext_embodied::BodyEvent = serde_json::from_value(encoded)?;
+    assert_eq!(roundtrip, discrete);
+    Ok(())
+}

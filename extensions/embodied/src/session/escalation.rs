@@ -245,12 +245,15 @@ impl EscalationGate {
                 code,
                 urgency,
                 halt_cerebellum,
+                cooldown_secs: alert_cooldown_secs,
                 summary,
                 frame_id,
                 frame,
             } => {
+                let effective_cooldown =
+                    alert_cooldown_secs.map_or(cooldown_secs, |s| s.min(3_600));
                 if *urgency != EscalationUrgency::Urgent
-                    && !self.cooldown_elapsed(code, cooldown_secs, now_ms)
+                    && !self.cooldown_elapsed(code, effective_cooldown, now_ms)
                 {
                     return None;
                 }

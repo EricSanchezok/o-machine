@@ -692,6 +692,13 @@ pub enum BodyEvent {
         /// halt into `EmergencyHold` regardless of this flag.
         #[serde(default)]
         halt_cerebellum: bool,
+        /// Optional per-alert cooldown override in seconds (`0..=3600`, clamped server-side).
+        /// When omitted (`None`), `EscalationGate` applies `runtime_config.escalation_cooldown_secs`.
+        /// Discrete external state-transition alerts (e.g. turn handoffs, action requests) set a
+        /// short value (such as `1`) so consecutive events are not swallowed by the global sensor
+        /// cooldown while keeping continuous condition alerts (`low_health_danger`, etc.) throttled.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cooldown_secs: Option<u64>,
         /// Concise summary.
         summary: String,
         /// Optional `frame_id`.
