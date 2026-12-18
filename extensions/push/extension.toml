@@ -1,0 +1,29 @@
+schema_version = 2
+
+[extension]
+package = "omachine/push"
+version = "0.1.1"
+name = "Push Notification Broker"
+description = "Pure-Rust remote push notification broker (APNs, FCM, UnifiedPush, WebPush, and zero-plaintext Push Relay) waking offline mobile and web clients from SignalBus events"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["push@1.0", "signal:push@1.0"]
+
+[runtime]
+command = "bin/oms-ext-push"
+args = []
+cli_command = "bin/om-push"
+pass_env = []
+
+[permissions]
+upcalls = ["control", "signal"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
+syscalls = ["storage", "timeline_read"]
+
+[config]
+schema_version = 1
+reload = "hot"
+test_action = "$self.test_config"

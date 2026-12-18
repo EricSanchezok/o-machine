@@ -1,0 +1,34 @@
+[package]
+name = "o-machine-roamie-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Pure-Rust, zero-GUI, offline-first mobile domain core for Roamie built directly over crates/proto and crates/sdk"
+
+[lib]
+name = "o_machine_roamie_core"
+path = "src/lib.rs"
+test = false
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[dependencies]
+proto = { workspace = true, features = ["verify"] }
+sdk = { workspace = true, features = ["client"] }
+
+[dev-dependencies]
+gateway = { path = "../../../crates/gateway", features = ["server", "client"] }
+kernel = { path = "../../../crates/kernel" }
+storage = { path = "../../../crates/storage" }
+
+[lints]
+workspace = true

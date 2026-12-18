@@ -1,0 +1,53 @@
+[package]
+name = "om-ext-push"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "First-party hot-pluggable OS push notification broker extension for O-Machine (oms-ext-push runtime + om-push companion CLI)"
+
+[lib]
+test = false
+
+[[bin]]
+name = "oms-ext-push"
+path = "src/bin/oms_ext_push.rs"
+test = false
+required-features = ["host"]
+
+[[bin]]
+name = "om-push"
+path = "src/bin/om_push.rs"
+test = false
+required-features = ["client"]
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+required-features = ["host"]
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+required-features = ["host", "client"]
+
+[features]
+default = ["host", "client"]
+ext-client = ["sdk/ext"]
+client = ["sdk/ext-cli", "host/tui"]
+host = ["ext-client", "sdk/ext-daemon", "host/process"]
+
+[dependencies]
+proto.workspace = true
+host.workspace = true
+sdk = { workspace = true, default-features = false, features = ["client"] }
+
+[dev-dependencies]
+gateway = { workspace = true, features = ["server"] }
+kernel.workspace = true
+storage = { workspace = true, features = ["in-memory"] }
+
+[lints]
+workspace = true

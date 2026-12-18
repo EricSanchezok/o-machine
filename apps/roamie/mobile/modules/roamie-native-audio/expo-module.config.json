@@ -1,0 +1,16 @@
+{
+  "platforms": [
+    "apple",
+    "android"
+  ],
+  "apple": {
+    "modules": [
+      "RoamieNativeAudioModule"
+    ]
+  },
+  "android": {
+    "modules": [
+      "dev.omachine.roamie.audio.RoamieNativeAudioModule"
+    ]
+  }
+}

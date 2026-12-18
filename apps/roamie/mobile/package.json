@@ -1,0 +1,14 @@
+{
+  "name": "@o-machine/roamie-mobile",
+  "private": true,
+  "version": "0.1.1",
+  "description": "First-party native mobile companion app (iOS & Android) for O-Machine built on React Native New Architecture, Expo CNG, and UniFFI Rust Core",
+  "scripts": {
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "lint:design": "node ../scripts/verify-ui.mjs",
+    "typecheck": "tsc --noEmit",
+    "ffi:build": "node ../scripts/build-ffi.mjs",
+    "ffi:sync": "node ../scripts/sync-bindings.mjs"
+  }
+}
