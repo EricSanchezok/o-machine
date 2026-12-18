@@ -2018,7 +2018,6 @@ async fn sdk_capability_detach_fires_detach_token_while_keeping_hard_cancel_arme
 
 struct DisconnectLifecycleHandler {
     events: Arc<std::sync::Mutex<Vec<String>>>,
-    disconnected: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -2035,7 +2034,6 @@ impl ExtensionHandler for DisconnectLifecycleHandler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(format!("disconnected:{will_retry}"));
-        self.disconnected.notify_waiters();
     }
 }
 
@@ -2054,10 +2052,8 @@ async fn sdk_on_disconnected_fires_when_transport_drops() -> TestResult {
         .await?;
 
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let disconnected = Arc::new(tokio::sync::Notify::new());
     let handler = DisconnectLifecycleHandler {
         events: Arc::clone(&events),
-        disconnected: Arc::clone(&disconnected),
     };
 
     let reg = ExtensionRegistration::new(Source::new(ext_source, "extension"));
@@ -2078,7 +2074,14 @@ async fn sdk_on_disconnected_fires_when_transport_drops() -> TestResult {
 
     // Revoking the extension token closes the WebSocket transport and triggers `on_disconnected`.
     assert!(rig.kernel.gateway().revoke_token(token_id).await?);
-    timeout_op("on_disconnected callback", disconnected.notified()).await?;
+    wait_for_condition("on_disconnected callback", || async {
+        let log = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Ok(log.iter().any(|e| e.starts_with("disconnected:")))
+    })
+    .await?;
 
     let log = events
         .lock()
