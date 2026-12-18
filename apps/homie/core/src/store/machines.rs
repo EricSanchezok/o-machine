@@ -204,6 +204,7 @@ impl MachineProfile {
             endpoint: self.endpoints.first().cloned().unwrap_or_default(),
             source_id: self.source_id.as_str().to_owned(),
             display_name: self.display_name.clone(),
+            planes: self.planes.into(),
             active,
         }
     }

@@ -39,6 +39,7 @@ import {
   type ChatSearchResult,
   type ChatSnapshot,
   type ClientErrorReportInput,
+  type CreatePairingTicketInput,
   type DirectConnectInput,
   type ExtensionConfigPatchInput,
   type ExtensionControlCallInput,
@@ -48,6 +49,7 @@ import {
   HOMIE_COMMANDS,
   HOMIE_EVENTS,
   type HomieEventName,
+  type IssuedPairingTicket,
   type LocalWorkspaceState,
   type MachineSnapshot,
   type OAuthLoopbackCallback,
@@ -62,6 +64,7 @@ import {
   type OracleSnapshot,
   type PairMachineInput,
   type PanelWindowState,
+  type PendingPairingTicket,
   type PetOverlayState,
   type PetSatelliteKind,
   type PetTrayMode,
@@ -136,6 +139,25 @@ export const homieBridge = {
   async reconnectMachine(): Promise<MachineSnapshot> {
     if (!isTauriRuntime()) return DEFAULT_MACHINE;
     return invoke<MachineSnapshot>(HOMIE_COMMANDS.MACHINE_RECONNECT);
+  },
+
+  async createPairingTicket(input: CreatePairingTicketInput): Promise<IssuedPairingTicket> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后生成配对码');
+    }
+    return invoke<IssuedPairingTicket>(HOMIE_COMMANDS.MACHINE_CREATE_PAIRING_TICKET, { input });
+  },
+
+  async listPairingTickets(): Promise<PendingPairingTicket[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<PendingPairingTicket[]>(HOMIE_COMMANDS.MACHINE_LIST_PAIRING_TICKETS);
+  },
+
+  async revokePairingTicket(ticketId: string): Promise<boolean> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面端连接 O-Machine 后撤销配对码');
+    }
+    return invoke<boolean>(HOMIE_COMMANDS.MACHINE_REVOKE_PAIRING_TICKET, { ticketId });
   },
 
   // Domain 2: chat

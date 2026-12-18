@@ -22,6 +22,12 @@ pub const CMD_MACHINE_RENAME: &str = "homie_machine_rename";
 pub const CMD_MACHINE_REMOVE: &str = "homie_machine_remove";
 /// Force a clean reconnection to the active paired O-Machine server.
 pub const CMD_MACHINE_RECONNECT: &str = "homie_machine_reconnect";
+/// Mint a short-lived, single-use KERI pairing ticket (`pair.create`) with QR vector geometry.
+pub const CMD_MACHINE_CREATE_PAIRING_TICKET: &str = "homie_machine_create_pairing_ticket";
+/// List active unredeemed pairing tickets on the active server (`pair.list`).
+pub const CMD_MACHINE_LIST_PAIRING_TICKETS: &str = "homie_machine_list_pairing_tickets";
+/// Revoke an active unredeemed pairing ticket on the active server (`pair.revoke`).
+pub const CMD_MACHINE_REVOKE_PAIRING_TICKET: &str = "homie_machine_revoke_pairing_ticket";
 
 // ---------------------------------------------------------------------------
 // Domain 2: chat (channel ledger, multimodal send, history, search, cancel)
@@ -263,6 +269,18 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("MACHINE_RENAME", CMD_MACHINE_RENAME),
     ("MACHINE_REMOVE", CMD_MACHINE_REMOVE),
     ("MACHINE_RECONNECT", CMD_MACHINE_RECONNECT),
+    (
+        "MACHINE_CREATE_PAIRING_TICKET",
+        CMD_MACHINE_CREATE_PAIRING_TICKET,
+    ),
+    (
+        "MACHINE_LIST_PAIRING_TICKETS",
+        CMD_MACHINE_LIST_PAIRING_TICKETS,
+    ),
+    (
+        "MACHINE_REVOKE_PAIRING_TICKET",
+        CMD_MACHINE_REVOKE_PAIRING_TICKET,
+    ),
     ("CHAT_SNAPSHOT", CMD_CHAT_SNAPSHOT),
     ("CHAT_SEND", CMD_CHAT_SEND),
     ("CHAT_CANCEL", CMD_CHAT_CANCEL),

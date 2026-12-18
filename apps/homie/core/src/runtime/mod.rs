@@ -14,6 +14,7 @@ pub mod extension;
 pub mod image_compress;
 mod machine;
 mod oracle;
+pub mod qr;
 pub mod reducer;
 mod session;
 mod settings;
@@ -55,6 +56,7 @@ pub use image_compress::{
     TARGET_CLIENT_IMAGE_BYTES, is_compressible_raster_mime, optimize_image_for_upload,
     sync_filename_extension,
 };
+pub use qr::{EncodedQrVector, encode_qr_svg_path};
 pub use reducer::{ForegroundActivity, RuntimeSignals, reduce_avatar_intent};
 pub use workspace::{
     WORKSPACE_SIDECAR_BINARY, build_workspace_permissions, derive_workspace_extension_id,

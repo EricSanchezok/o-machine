@@ -35,6 +35,9 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         machine::homie_machine_rename,
         machine::homie_machine_remove,
         machine::homie_machine_reconnect,
+        machine::homie_machine_create_pairing_ticket,
+        machine::homie_machine_list_pairing_tickets,
+        machine::homie_machine_revoke_pairing_ticket,
         // Domain 2: chat
         chat::homie_chat_snapshot,
         chat::homie_chat_send,

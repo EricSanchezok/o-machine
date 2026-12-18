@@ -3,9 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use o_machine_homie_core::contract::{
-    AvatarCueKind, AvatarGaze, AvatarInteraction, AvatarMood, AvatarPhase, DEFAULT_AVATAR_SIZE,
-    HomieEvent, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE, PetDockSide, PetDockState, SendMessageInput,
-    SettingsPatchInput, ThemeMode,
+    AvatarCueKind, AvatarGaze, AvatarInteraction, AvatarMood, AvatarPhase,
+    CreatePairingTicketInput, DEFAULT_AVATAR_SIZE, HomieEvent, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE,
+    PetDockSide, PetDockState, SendMessageInput, SettingsPatchInput, ThemeMode,
 };
 use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
 use tempfile::TempDir;
@@ -113,6 +113,21 @@ async fn unpaired_runtime_persists_settings_and_rejects_online_ops_cleanly() -> 
         })
         .await;
     assert!(matches!(send_err, Err(HomieError::NotConnected)));
+
+    assert!(matches!(
+        runtime
+            .create_pairing_ticket(&CreatePairingTicketInput::default())
+            .await,
+        Err(HomieError::NotConnected)
+    ));
+    assert!(matches!(
+        runtime.list_pairing_tickets().await,
+        Err(HomieError::NotConnected)
+    ));
+    assert!(matches!(
+        runtime.revoke_pairing_ticket("pt_1").await,
+        Err(HomieError::NotConnected)
+    ));
     Ok(())
 }
 
