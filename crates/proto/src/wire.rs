@@ -372,6 +372,11 @@ pub enum ExtensionServerFrame {
     },
     /// Upcall #1: cancels an in-flight capability `call_id` according to its `InterruptPolicy`.
     CapabilityCancel { call_id: String },
+    /// Upcall #1: cooperatively detaches an in-flight `InterruptPolicy::Detach` capability
+    /// `call_id` so the extension hands off background work and returns its normal
+    /// `CapabilityResult` handle. Only emitted when `ExtensionFeature::CapabilityDetach`
+    /// (`"capability_detach"`) was negotiated during handshake.
+    CapabilityDetach { call_id: String },
 
     /// Upcall #3: dispatches a synchronous boundary hook invocation to the extension.
     HookInvoke {

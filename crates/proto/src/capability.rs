@@ -135,7 +135,10 @@ pub enum InterruptPolicy {
     /// Propagate cancellation immediately and abort execution.
     #[default]
     Cancel,
-    /// Detach long-running external execution without aborting the remote process.
+    /// Cooperatively hand off long-running work to background on `Priority::High` or
+    /// `Priority::Urgent` inbox arrivals (`ctx.detach` / `CapabilityDetach`), returning the
+    /// capability's normal handle payload while hard turn abort (`turn_abort` / budget expiry)
+    /// still cancels execution via `ctx.cancel`.
     Detach,
     /// Run critical execution to completion before honoring non-fatal cancellation.
     Atomic,

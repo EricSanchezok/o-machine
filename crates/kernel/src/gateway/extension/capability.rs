@@ -9,14 +9,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use proto::capability::{CapabilityGroup, CapabilitySpec, InterruptPolicy};
+use proto::capability::{
+    CapabilityGroup, CapabilitySpec, InterruptPolicy, encode_remote_capability_name,
+};
+use proto::event::Part;
 use proto::wire::ExtensionServerFrame;
 use proto::{CapabilityOutput, SourceId, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use super::pending::{PendingCallGuard, PendingCallTable, PendingEntry, PendingExtensionCalls};
 use super::{ActiveSourceGuard, REMOTE_CANCEL_SEND_TIMEOUT};
-use crate::capability::{Capability, InvokeContext, RemoteCapabilityGroup};
+use crate::capability::{Capability, InvokeContext, RemoteCapabilityGroup, format_detached};
 use crate::error::{KernelError, Result};
 
 struct RemoteCapability {
@@ -24,6 +27,7 @@ struct RemoteCapability {
     raw_group: String,
     source_id: SourceId,
     epoch: u64,
+    supports_detach: bool,
     outbound_tx: mpsc::Sender<ExtensionServerFrame>,
     table: Arc<PendingCallTable<CapabilityOutput>>,
     active_foreground_upcalls: Arc<RwLock<HashMap<SourceId, usize>>>,
@@ -60,7 +64,7 @@ impl Capability for RemoteCapability {
         );
         let mut guard = PendingCallGuard::new(
             Arc::clone(&self.table),
-            (policy == InterruptPolicy::Cancel).then(|| self.outbound_tx.clone()),
+            (policy != InterruptPolicy::Atomic).then(|| self.outbound_tx.clone()),
             |id| ExtensionServerFrame::CapabilityCancel { call_id: id },
             call_id.clone(),
         );
@@ -101,7 +105,7 @@ async fn await_capability_response(
     cap: &RemoteCapability,
     call_id: String,
     policy: InterruptPolicy,
-    rx: oneshot::Receiver<Result<CapabilityOutput>>,
+    mut rx: oneshot::Receiver<Result<CapabilityOutput>>,
     ctx: &InvokeContext,
     mut guard: PendingCallGuard<CapabilityOutput>,
 ) -> Result<CapabilityOutput> {
@@ -116,7 +120,11 @@ async fn await_capability_response(
         return res;
     }
 
-    if let Some(res) = ctx.cancel.run_until_cancelled(rx).await {
+    if policy == InterruptPolicy::Detach {
+        return await_detachable_capability_response(cap, call_id, rx, ctx, guard).await;
+    }
+
+    if let Some(res) = ctx.cancel.run_until_cancelled(&mut rx).await {
         guard.disarm();
         res.unwrap_or_else(|_| {
             Err(KernelError::ExtensionDisconnected {
@@ -127,7 +135,7 @@ async fn await_capability_response(
     } else {
         let removed = cap.table.remove_unconditional(&call_id);
         guard.disarm();
-        if removed.is_some() && policy == InterruptPolicy::Cancel {
+        if removed.is_some() {
             let _ = tokio::time::timeout(
                 REMOTE_CANCEL_SEND_TIMEOUT,
                 cap.outbound_tx
@@ -139,9 +147,82 @@ async fn await_capability_response(
     }
 }
 
+async fn await_detachable_capability_response(
+    cap: &RemoteCapability,
+    call_id: String,
+    mut rx: oneshot::Receiver<Result<CapabilityOutput>>,
+    ctx: &InvokeContext,
+    mut guard: PendingCallGuard<CapabilityOutput>,
+) -> Result<CapabilityOutput> {
+    let mut detach_sent = false;
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut rx => {
+                guard.disarm();
+                return res.unwrap_or_else(|_| {
+                    Err(KernelError::ExtensionDisconnected {
+                        source_id: cap.source_id.clone(),
+                        call_id,
+                    })
+                });
+            }
+            () = ctx.cancel.cancelled() => {
+                let removed = cap.table.remove_unconditional(&call_id);
+                guard.disarm();
+                if removed.is_some() {
+                    let _ = tokio::time::timeout(
+                        REMOTE_CANCEL_SEND_TIMEOUT,
+                        cap.outbound_tx
+                            .send(ExtensionServerFrame::CapabilityCancel { call_id }),
+                    )
+                    .await;
+                }
+                return Err(KernelError::Cancelled);
+            }
+            () = ctx.detach.cancelled(), if !detach_sent => {
+                detach_sent = true;
+                if cap.supports_detach {
+                    let sent = tokio::time::timeout(
+                        REMOTE_CANCEL_SEND_TIMEOUT,
+                        cap.outbound_tx.send(ExtensionServerFrame::CapabilityDetach {
+                            call_id: call_id.clone(),
+                        }),
+                    )
+                    .await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        let _ = cap.table.remove_unconditional(&call_id);
+                        guard.disarm();
+                        return Err(KernelError::ExtensionDisconnected {
+                            source_id: cap.source_id.clone(),
+                            call_id,
+                        });
+                    }
+                } else {
+                    // Legacy v0.1.0 wire compatibility: never emit `CapabilityDetach` to an
+                    // extension that did not negotiate `"capability_detach"`; detach passively
+                    // without sending `CapabilityCancel` so the remote process keeps running.
+                    let _ = cap.table.remove_unconditional(&call_id);
+                    guard.disarm();
+                    let encoded = encode_remote_capability_name(
+                        &cap.source_id,
+                        &cap.raw_group,
+                        &cap.spec.name,
+                    );
+                    return Ok(CapabilityOutput::error(vec![Part::text(format_detached(
+                        &encoded,
+                    ))]));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_remote_capability_groups(
     source_id: &SourceId,
     epoch: u64,
+    supports_detach: bool,
     prepared: Vec<(String, CapabilityGroup)>,
     outbound_tx: &mpsc::Sender<ExtensionServerFrame>,
     pending: &PendingExtensionCalls,
@@ -160,6 +241,7 @@ pub(super) fn build_remote_capability_groups(
                         raw_group: raw_group.name.clone(),
                         source_id: source_id.clone(),
                         epoch,
+                        supports_detach,
                         outbound_tx: outbound_tx.clone(),
                         table: Arc::clone(&pending.capabilities),
                         active_foreground_upcalls: Arc::clone(active_foreground_upcalls),

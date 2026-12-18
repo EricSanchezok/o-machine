@@ -84,6 +84,9 @@ pub struct InvokeContext {
     pub blobs: Arc<dyn BlobStore>,
     /// Cooperative cancellation token for this invocation.
     pub cancel: CancelToken,
+    /// Cooperative detach token fired for `InterruptPolicy::Detach` capabilities on `Priority::High`
+    /// or `Priority::Urgent` inbox arrivals so backgroundable work hands off and returns its handle.
+    pub detach: CancelToken,
     /// Liveness handle resetting the sliding `capability_idle_timeout` watchdog via [`Heartbeat::touch`].
     pub heartbeat: Heartbeat,
     /// Optional active [`BotPolicy`] when invoked by a specialist `Bot` (`None` for Foreground).
@@ -103,11 +106,19 @@ impl InvokeContext {
             caller,
             blobs,
             cancel,
+            detach: CancelToken::new(),
             heartbeat: Heartbeat::new(),
             bot_policy: None,
             bot_labels: Arc::clone(crate::hook::empty_bot_labels()),
             invocation_channel: InvocationChannel::DirectTool,
         }
+    }
+
+    /// Attaches a cooperative detach [`CancelToken`] for `InterruptPolicy::Detach` handlers.
+    #[must_use]
+    pub fn with_detach(mut self, detach: CancelToken) -> Self {
+        self.detach = detach;
+        self
     }
 
     /// Attaches the calling specialist `Bot`'s active [`BotPolicy`] for runtime enforcement.
@@ -137,6 +148,7 @@ impl std::fmt::Debug for InvokeContext {
         f.debug_struct("InvokeContext")
             .field("caller", &self.caller)
             .field("cancelled", &self.cancel.is_cancelled())
+            .field("detached", &self.detach.is_cancelled())
             .finish_non_exhaustive()
     }
 }

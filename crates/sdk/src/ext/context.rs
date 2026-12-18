@@ -31,6 +31,7 @@ pub(super) struct CallContextInit {
     pub(super) invocation_channel: InvocationChannel,
     pub(super) parent_signal_id: Option<String>,
     pub(super) cancel: CancelToken,
+    pub(super) detach: CancelToken,
     pub(super) sender: ExtensionSender,
     pub(super) omachine: OMachineClient,
     pub(super) config: LiveExtensionConfig,
@@ -46,6 +47,7 @@ pub struct ExtensionCallContext {
     invocation_channel: InvocationChannel,
     parent_signal_id: Option<String>,
     cancel: CancelToken,
+    detach: CancelToken,
     sender: ExtensionSender,
     omachine: OMachineClient,
     config: LiveExtensionConfig,
@@ -61,6 +63,7 @@ impl ExtensionCallContext {
             invocation_channel: init.invocation_channel,
             parent_signal_id: init.parent_signal_id,
             cancel: init.cancel,
+            detach: init.detach,
             sender: init.sender,
             omachine: init.omachine,
             config: init.config,
@@ -123,6 +126,14 @@ impl ExtensionCallContext {
     #[inline]
     pub fn cancel(&self) -> &CancelToken {
         &self.cancel
+    }
+
+    /// Returns the cooperative detach [`CancelToken`] fired when the server sends
+    /// `CapabilityDetach` for an `InterruptPolicy::Detach` capability so the handler can hand off
+    /// work to background and return its normal handle payload without terminating the job.
+    #[inline]
+    pub fn detach(&self) -> &CancelToken {
+        &self.detach
     }
 
     /// Returns the authenticated [`OMachineClient`] for invoking host Syscalls and blob uploads.

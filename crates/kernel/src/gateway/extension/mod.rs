@@ -55,6 +55,7 @@ struct ActiveExtensionSession {
     token_id: String,
     outbound_tx: mpsc::Sender<ExtensionServerFrame>,
     revoked: CancelToken,
+    supports_capability_detach: bool,
 }
 
 /// Extension Plane registry state owned by [`Gateway`] (symmetric with `DataPlaneState`).
@@ -213,6 +214,7 @@ impl Drop for ExtensionSession {
 struct MountUpcallRequest<'a> {
     source_id: &'a SourceId,
     epoch: u64,
+    supports_capability_detach: bool,
     prepared_groups: Vec<(String, CapabilityGroup)>,
     hooks: Vec<HookMeta>,
     control_services: Vec<ControlServiceSpec>,
@@ -406,6 +408,8 @@ impl Gateway {
             .intersection(&supported_features)
             .cloned()
             .collect();
+        let supports_capability_detach =
+            negotiated_features.contains(ExtensionFeature::CapabilityDetach.as_str());
         let _ = outbound_tx.try_send(ExtensionServerFrame::Registered {
             protocol_version: EXTENSION_PROTOCOL_VERSION.to_owned(),
             api_level: negotiated_api_level,
@@ -416,6 +420,7 @@ impl Gateway {
         self.mount_extension_upcalls(MountUpcallRequest {
             source_id,
             epoch,
+            supports_capability_detach,
             prepared_groups,
             hooks: registration.hooks,
             control_services: registration.control_services,
@@ -434,6 +439,7 @@ impl Gateway {
                 token_id,
                 outbound_tx: outbound_tx.clone(),
                 revoked: revoked.clone(),
+                supports_capability_detach,
             },
         );
         if let Some(peer) = peer_meta {
@@ -523,6 +529,7 @@ impl Gateway {
         let cap_groups = build_remote_capability_groups(
             req.source_id,
             req.epoch,
+            req.supports_capability_detach,
             req.prepared_groups,
             req.outbound_tx,
             req.pending,
@@ -877,7 +884,7 @@ impl Gateway {
         epoch: u64,
         groups: Vec<CapabilityGroup>,
     ) -> Result<()> {
-        let (outbound_tx, pending, active_foreground_upcalls, call_seq) = {
+        let (outbound_tx, supports_capability_detach, pending, active_foreground_upcalls, call_seq) = {
             let plane = self
                 .extension_plane
                 .read()
@@ -893,6 +900,7 @@ impl Gateway {
             }
             (
                 active.outbound_tx.clone(),
+                active.supports_capability_detach,
                 Arc::clone(&plane.pending),
                 Arc::clone(&plane.active_foreground_upcalls),
                 Arc::clone(&plane.call_seq),
@@ -905,6 +913,7 @@ impl Gateway {
         let built = build_remote_capability_groups(
             source_id,
             epoch,
+            supports_capability_detach,
             prepared,
             &outbound_tx,
             &pending,

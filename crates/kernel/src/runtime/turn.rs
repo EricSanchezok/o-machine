@@ -23,7 +23,7 @@ use serde_json::json;
 
 use crate::cancel::CancelToken;
 use crate::capability::{
-    BatchDeps, BatchOutcome, BudgetTracker, Caller, CapabilityRegistry, ExecutionMode,
+    BatchDeps, BatchOutcome, BudgetTracker, CallSignals, Caller, CapabilityRegistry, ExecutionMode,
     ObservedCall, ResourceAccess, RunBudget, StagedAction, StuckDetector, StuckVerdict,
     execute_batch,
 };
@@ -31,7 +31,7 @@ use crate::clock::Clock;
 use crate::error::{KernelError, Result};
 use crate::hook::HookRegistry;
 use crate::oracle::{Context, InferCaller, InferDelta};
-use crate::runtime::inbox::{Envelope, PriorityInbox};
+use crate::runtime::inbox::{Envelope, PriorityInbox, StepSignals};
 use crate::runtime::recovery::infer_with_recovery;
 use crate::store::BlobStore;
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage};
@@ -212,8 +212,8 @@ pub(crate) async fn run_turn<H: TurnHost>(
             });
         }
 
-        let (step_cancel, step_guard) = inbox.begin_step(turn_abort);
-        if !await_step_gate(host, &step_cancel).await? {
+        let (step_signals, step_guard) = inbox.begin_step(turn_abort);
+        if !await_step_gate(host, &step_signals.cancel).await? {
             drop(step_guard);
             if let Some(aborted) = abort_or_drain(host, ctx, inbox, turn_abort).await? {
                 return Ok(aborted);
@@ -222,7 +222,8 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
 
         let outcome =
-            match infer_with_recovery(deps, host, ctx, &budget_tracker, &step_cancel).await {
+            match infer_with_recovery(deps, host, ctx, &budget_tracker, &step_signals.cancel).await
+            {
                 Ok(out) => out,
                 Err(KernelError::Cancelled) => {
                     drop(step_guard);
@@ -237,7 +238,7 @@ pub(crate) async fn run_turn<H: TurnHost>(
         let usage_breach = budget_tracker.record_and_check_usage(&outcome.usage);
         host.record_step_usage(&outcome.usage).await?;
 
-        if outcome.is_cancelled() || step_cancel.is_cancelled() {
+        if outcome.is_cancelled() || step_signals.cancel.is_cancelled() {
             drop(step_guard);
             if let Some(aborted) =
                 finish_interrupted_step(host, ctx, inbox, outcome.turn, turn_abort).await?
@@ -274,8 +275,9 @@ pub(crate) async fn run_turn<H: TurnHost>(
         }
 
         let batch_outcome =
-            run_and_record_calls(deps, host, ctx, &calls, &budget_tracker, &step_cancel).await?;
-        let step_was_preempted = step_cancel.is_cancelled();
+            run_and_record_calls(deps, host, ctx, &calls, &budget_tracker, &step_signals).await?;
+        let step_disrupted =
+            step_signals.cancel.is_cancelled() || step_signals.detach.is_cancelled();
         drop(step_guard);
 
         let (result_kinds, last_event) = match batch_outcome {
@@ -294,7 +296,7 @@ pub(crate) async fn run_turn<H: TurnHost>(
                 partial_event: last_event,
             });
         }
-        if !step_was_preempted {
+        if !step_disrupted {
             let obs = pair_observations(&calls, &result_kinds);
             check_stuck_detector(deps, host, ctx, &mut stuck_detector, &obs).await?;
         }
@@ -411,19 +413,25 @@ async fn run_and_record_calls<H: TurnHost>(
     ctx: &mut Context,
     calls: &[CapabilityCall],
     budget_tracker: &BudgetTracker,
-    step_cancel: &CancelToken,
+    step_signals: &StepSignals,
 ) -> Result<CallBatchResult> {
     host.on_capability_calls(calls);
     let caller = host.caller();
-    let call_cancel = step_cancel.child();
+    let call_signals = CallSignals {
+        hard_cancel: step_signals.hard_cancel.child(),
+        step_cancel: step_signals.cancel.child(),
+        step_detach: step_signals.detach.clone(),
+    };
     let budget_expired = Arc::new(AtomicBool::new(false));
     let budget_timer = budget_tracker.remaining_duration().map(|remaining| {
-        let cancel_clone = call_cancel.clone();
+        let hard_clone = call_signals.hard_cancel.clone();
+        let step_clone = call_signals.step_cancel.clone();
         let expired_flag = Arc::clone(&budget_expired);
         AbortOnDrop(tokio::spawn(async move {
             tokio::time::sleep(remaining).await;
             expired_flag.store(true, Ordering::Release);
-            cancel_clone.cancel();
+            hard_clone.cancel();
+            step_clone.cancel();
         }))
     });
 
@@ -441,7 +449,7 @@ async fn run_and_record_calls<H: TurnHost>(
     };
 
     let completed =
-        match execute_batch_with_barrier(batch_deps, host, ctx, calls, &caller, &call_cancel)
+        match execute_batch_with_barrier(batch_deps, host, ctx, calls, &caller, &call_signals)
             .await?
         {
             BarrierExecution::Completed(items) => items,
@@ -494,21 +502,13 @@ async fn execute_batch_with_barrier<H: TurnHost>(
     ctx: &mut Context,
     calls: &[CapabilityCall],
     caller: &Caller,
-    call_cancel: &CancelToken,
+    signals: &CallSignals,
 ) -> Result<BarrierExecution> {
-    match execute_batch(
-        batch_deps,
-        calls,
-        caller,
-        host.execution_mode(),
-        call_cancel,
-    )
-    .await
-    {
+    match execute_batch(batch_deps, calls, caller, host.execution_mode(), signals).await {
         BatchOutcome::Completed(items) => Ok(BarrierExecution::Completed(items)),
         BatchOutcome::ImmediateBarrier { immediate_names } => {
             match host
-                .on_immediate_barrier(&immediate_names, call_cancel)
+                .on_immediate_barrier(&immediate_names, &signals.step_cancel)
                 .await?
             {
                 BarrierDecision::Rebase => {
@@ -535,14 +535,8 @@ async fn execute_batch_with_barrier<H: TurnHost>(
                     ))
                 }
                 BarrierDecision::ExecuteDirect => {
-                    match execute_batch(
-                        batch_deps,
-                        calls,
-                        caller,
-                        ExecutionMode::Direct,
-                        call_cancel,
-                    )
-                    .await
+                    match execute_batch(batch_deps, calls, caller, ExecutionMode::Direct, signals)
+                        .await
                     {
                         BatchOutcome::Completed(items) => Ok(BarrierExecution::Completed(items)),
                         BatchOutcome::ImmediateBarrier { .. } => {

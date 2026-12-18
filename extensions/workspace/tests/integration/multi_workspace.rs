@@ -882,6 +882,7 @@ async fn linux_landlock_multi_dir_and_oom_score_adj_enforced_e2e() -> TestResult
                 },
                 proto::Actor::Foreground,
                 cancel,
+                &CancelToken::new(),
                 None,
             )
             .await
@@ -1030,6 +1031,7 @@ async fn run_macos_seatbelt_cmd(
             },
             proto::Actor::Foreground,
             cancel,
+            &CancelToken::new(),
             None,
         )
         .await?)
@@ -1219,6 +1221,7 @@ async fn macos_seatbelt_write_boundary_toolchains_and_redline_denies_e2e() -> Te
             },
             proto::Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;

@@ -179,6 +179,7 @@ async fn fast_exec_returns_immediately_and_exited_kill_returns_false() -> TestRe
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -209,6 +210,7 @@ async fn fast_exec_returns_immediately_and_exited_kill_returns_false() -> TestRe
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -248,6 +250,7 @@ async fn long_exec_auto_backgrounds_returns_buffered_unread_immediately_and_kill
             },
             owner.clone(),
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -286,6 +289,7 @@ async fn long_exec_auto_backgrounds_returns_buffered_unread_immediately_and_kill
             },
             &owner,
             &cancel,
+            &CancelToken::new(),
         )
         .await?;
     assert!(
@@ -305,6 +309,7 @@ async fn long_exec_auto_backgrounds_returns_buffered_unread_immediately_and_kill
             },
             &owner,
             &cancel,
+            &CancelToken::new(),
         )
         .await?;
     assert_eq!(killed.state, ProcessState::Killed);
@@ -335,6 +340,7 @@ async fn sync_exec_does_not_hang_on_grandchild_inheriting_stdout_and_cleans_up()
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -387,6 +393,7 @@ async fn output_flood_stays_bounded_and_never_deadlocks_child() -> TestResult {
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -424,6 +431,7 @@ async fn interactive_newline_free_prompt_stdin_and_eof_work_cleanly() -> TestRes
             },
             owner.clone(),
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -444,6 +452,7 @@ async fn interactive_newline_free_prompt_stdin_and_eof_work_cleanly() -> TestRes
                         },
                         &owner,
                         &cancel,
+                        &CancelToken::new(),
                     )
                     .await?;
                 let mut buf = prompt_buf
@@ -468,6 +477,7 @@ async fn interactive_newline_free_prompt_stdin_and_eof_work_cleanly() -> TestRes
             },
             &owner,
             &cancel,
+            &CancelToken::new(),
         )
         .await?;
     collected.push_str(&first.output);
@@ -483,6 +493,7 @@ async fn interactive_newline_free_prompt_stdin_and_eof_work_cleanly() -> TestRes
                 },
                 &owner,
                 &cancel,
+                &CancelToken::new(),
             )
             .await?;
         collected.push_str(&second.output);
@@ -528,6 +539,7 @@ async fn cancelling_sync_exec_terminates_process_tree() -> TestResult {
                 },
                 Actor::Foreground,
                 &cancel_bg,
+                &CancelToken::new(),
                 None,
             )
             .await
@@ -1217,6 +1229,7 @@ notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -1248,6 +1261,7 @@ notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -1273,6 +1287,7 @@ notify_on_exit: None,
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -1312,6 +1327,7 @@ async fn truncated_spool_path_lives_under_workspace_logs_dir_and_gc_is_per_works
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -1338,6 +1354,7 @@ async fn truncated_spool_path_lives_under_workspace_logs_dir_and_gc_is_per_works
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -1361,6 +1378,7 @@ async fn truncated_spool_path_lives_under_workspace_logs_dir_and_gc_is_per_works
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -2808,6 +2826,7 @@ async fn background_exec_reaps_untracked_unix_grandchild_handles_max_yield_and_s
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -2831,6 +2850,7 @@ async fn background_exec_reaps_untracked_unix_grandchild_handles_max_yield_and_s
             },
             Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
             None,
         )
         .await?;
@@ -2844,6 +2864,7 @@ async fn background_exec_reaps_untracked_unix_grandchild_handles_max_yield_and_s
             },
             &Actor::Foreground,
             &cancel,
+            &CancelToken::new(),
         )
         .await?;
     assert_eq!(waited.state, ProcessState::Exited);

@@ -4,10 +4,16 @@
 
 //! Unified four-tier `PriorityInbox` shared identically by Foreground and every specialist `Bot`.
 //!
-//! Enforces two distinct cancellation scopes:
-//! - `PreemptStep` (`Priority::Urgent`): cancels only the active step's `step_cancel` so the agent
-//!   commits any partial/cancelled work and immediately starts the next step with the `Urgent` message.
-//! - `AbortTurn` (`DataClientFrame::Cancel`, `stop`, `close`, `shutdown`): cancels `turn_abort` to exit `run_turn`.
+//! Enforces one unified priority interruption ladder across two cancellation scopes:
+//! - `AbortTurn` (`DataClientFrame::Cancel`, `stop`, `close`, `shutdown`): cancels `turn_abort` to
+//!   hard-abort `run_turn` (and hard-cancel `Cancel` and `Detach` capabilities).
+//! - `PreemptStep` (`Priority::Urgent` or coalescing `force_preempt`): cancels both `step_cancel`
+//!   (preempting LLM generation and hard-cancelling `Cancel` capabilities) and `step_detach`
+//!   (cooperatively detaching `InterruptPolicy::Detach` capabilities).
+//! - `DetachStep` (`Priority::High`): cancels only `step_detach` so `InterruptPolicy::Detach`
+//!   capabilities hand off background work immediately without disturbing LLM inference or
+//!   `Cancel`/`Atomic` capabilities.
+//! - `Priority::Normal` / `Priority::Low`: strictly non-interrupting FIFO queueing.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +47,18 @@ pub struct Envelope {
 struct ActiveStep {
     seq: u64,
     cancel: CancelToken,
+    detach: CancelToken,
+}
+
+/// Per-step cancellation and cooperative detach handles returned by [`PriorityInbox::begin_step`].
+pub(crate) struct StepSignals {
+    /// Fired strictly on `turn_abort` (hard-cancels `Cancel` and `Detach` tools).
+    pub(crate) hard_cancel: CancelToken,
+    /// Fired on `turn_abort`, `Priority::Urgent`, or `force_preempt` (preempts LLM & `Cancel` tools).
+    pub(crate) cancel: CancelToken,
+    /// Fired on `Priority::Urgent`, `Priority::High`, or `force_preempt` (cooperatively detaches
+    /// `InterruptPolicy::Detach` tools without cancelling `turn_abort` or LLM inference).
+    pub(crate) detach: CancelToken,
 }
 
 #[derive(Default)]
@@ -202,14 +220,16 @@ impl PriorityInbox {
         self.deliver_with_preempt(envelope, false)
     }
 
-    /// Delivers `envelope` into its priority bucket and preempts any active step when either
-    /// `envelope.priority == Priority::Urgent` or `force_preempt` is `true` (mid-flight coalescing).
+    /// Delivers `envelope` into its priority bucket and triggers step signals per the four-tier
+    /// priority ladder (`Urgent` / `force_preempt` -> `cancel` + `detach`; `High` -> `detach` only;
+    /// `Normal` / `Low` -> non-interrupting queue).
     pub(crate) fn deliver_with_preempt(
         &self,
         envelope: Envelope,
         force_preempt: bool,
     ) -> Result<()> {
         let mut step_to_preempt: Option<CancelToken> = None;
+        let mut step_to_detach: Option<CancelToken> = None;
 
         {
             let mut state = self
@@ -231,11 +251,17 @@ impl PriorityInbox {
                 });
             }
 
-            if (envelope.priority == Priority::Urgent || force_preempt)
-                && let Some(active) = &state.active_step
-                && !active.cancel.is_cancelled()
-            {
-                step_to_preempt = Some(active.cancel.clone());
+            if let Some(active) = &state.active_step {
+                if envelope.priority == Priority::Urgent || force_preempt {
+                    if !active.cancel.is_cancelled() {
+                        step_to_preempt = Some(active.cancel.clone());
+                    }
+                    if !active.detach.is_cancelled() {
+                        step_to_detach = Some(active.detach.clone());
+                    }
+                } else if envelope.priority == Priority::High && !active.detach.is_cancelled() {
+                    step_to_detach = Some(active.detach.clone());
+                }
             }
 
             state.bucket_mut(envelope.priority).push_back(envelope);
@@ -250,6 +276,9 @@ impl PriorityInbox {
             if let Some(metrics) = &self.inner.metrics {
                 metrics.inc_preempted_steps();
             }
+            token.cancel();
+        }
+        if let Some(token) = step_to_detach {
             token.cancel();
         }
         self.inner.notify.notify_one();
@@ -312,13 +341,16 @@ impl PriorityInbox {
         }
     }
 
-    /// Registers a per-step child [`CancelToken`] of `turn_abort` so incoming `Priority::Urgent`
-    /// envelopes preempt the step immediately without races.
-    pub(crate) fn begin_step(&self, turn_abort: &CancelToken) -> (CancelToken, StepGuard) {
-        let step_cancel = turn_abort.child();
+    /// Registers per-step cancellation (`step_cancel`, child of `turn_abort`) and cooperative detach
+    /// (`step_detach`, fired on `Urgent` or `High`) tokens without races against queued envelopes.
+    pub(crate) fn begin_step(&self, turn_abort: &CancelToken) -> (StepSignals, StepGuard) {
+        let hard_cancel = turn_abort.child();
+        let step_cancel = hard_cancel.child();
+        let step_detach = CancelToken::new();
         let seq = self.inner.next_step_seq.fetch_add(1, Ordering::Relaxed);
 
         let mut preempt_immediately = false;
+        let mut detach_immediately = false;
         {
             let mut state = self
                 .inner
@@ -327,10 +359,14 @@ impl PriorityInbox {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !state.urgent.is_empty() {
                 preempt_immediately = true;
+                detach_immediately = true;
+            } else if !state.high.is_empty() {
+                detach_immediately = true;
             }
             state.active_step = Some(ActiveStep {
                 seq,
                 cancel: step_cancel.clone(),
+                detach: step_detach.clone(),
             });
         }
 
@@ -340,9 +376,16 @@ impl PriorityInbox {
             }
             step_cancel.cancel();
         }
+        if detach_immediately {
+            step_detach.cancel();
+        }
 
         (
-            step_cancel,
+            StepSignals {
+                hard_cancel,
+                cancel: step_cancel,
+                detach: step_detach,
+            },
             StepGuard {
                 inner: Arc::clone(&self.inner),
                 seq,

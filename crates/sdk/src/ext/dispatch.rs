@@ -108,6 +108,9 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
                     parent_signal_id,
                 });
             }
+            ExtensionServerFrame::CapabilityDetach { call_id } => {
+                self.inflight.detach_one(&call_id);
+            }
             ExtensionServerFrame::CapabilityCancel { call_id }
             | ExtensionServerFrame::HookCancel { call_id }
             | ExtensionServerFrame::ControlCancel { call_id } => {
@@ -137,7 +140,7 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
         let bot_labels = job.bot_labels();
         let invocation_channel = job.invocation_channel();
         let parent_signal_id = job.parent_signal_id().map(str::to_owned);
-        let cancel = self.inflight.register(&call_id);
+        let (cancel, detach) = self.inflight.register(&call_id);
         let call_ctx = ExtensionCallContext::new(CallContextInit {
             call_id: call_id.clone(),
             kind,
@@ -146,6 +149,7 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
             invocation_channel,
             parent_signal_id,
             cancel: cancel.clone(),
+            detach,
             sender: self.sender.clone(),
             omachine: self.omachine.clone(),
             config: self.config.clone(),
@@ -228,29 +232,52 @@ impl<H: ExtensionHandler> UpcallDispatcher<H> {
     }
 }
 
+#[derive(Clone)]
+struct InflightTokens {
+    cancel: CancelToken,
+    detach: CancelToken,
+}
+
 #[derive(Clone, Default)]
 struct InflightRegistry {
-    map: Arc<RwLock<HashMap<String, CancelToken>>>,
+    map: Arc<RwLock<HashMap<String, InflightTokens>>>,
 }
 
 impl InflightRegistry {
-    fn register(&self, call_id: &str) -> CancelToken {
-        let tok = CancelToken::new();
+    fn register(&self, call_id: &str) -> (CancelToken, CancelToken) {
+        let tokens = InflightTokens {
+            cancel: CancelToken::new(),
+            detach: CancelToken::new(),
+        };
         self.map
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(call_id.to_owned(), tok.clone());
-        tok
+            .insert(call_id.to_owned(), tokens.clone());
+        (tokens.cancel, tokens.detach)
+    }
+
+    fn detach_one(&self, call_id: &str) {
+        // Keep the entry registered so a subsequent hard `CapabilityCancel` or disconnect
+        // still cancels `tokens.cancel` while the handler is winding down.
+        let tok = self
+            .map
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(call_id)
+            .map(|t| t.detach.clone());
+        if let Some(tok) = tok {
+            tok.cancel();
+        }
     }
 
     fn cancel_one(&self, call_id: &str) {
-        if let Some(tok) = self
+        if let Some(tokens) = self
             .map
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(call_id)
         {
-            tok.cancel();
+            tokens.cancel.cancel();
         }
     }
 
@@ -262,7 +289,7 @@ impl InflightRegistry {
     }
 
     fn cancel_all(&self) {
-        let tokens: Vec<CancelToken> = self
+        let tokens: Vec<InflightTokens> = self
             .map
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -270,7 +297,7 @@ impl InflightRegistry {
             .map(|(_, tok)| tok)
             .collect();
         for tok in tokens {
-            tok.cancel();
+            tok.cancel.cancel();
         }
     }
 }

@@ -34,9 +34,8 @@ use crate::capability::staging::{
     ExecutionMode, ResourceAccess, StagedAction, format_staged_receipt, resolve_scoped_access,
 };
 use crate::capability::validate::{
-    format_cancelled, format_detached, format_hook_denied, format_hook_failed, format_kernel_error,
-    format_panic, format_parse_error, format_resolve_rejection, format_schema_errors,
-    format_timeout_error,
+    format_cancelled, format_hook_denied, format_hook_failed, format_kernel_error, format_panic,
+    format_parse_error, format_resolve_rejection, format_schema_errors, format_timeout_error,
 };
 use crate::clock::Clock;
 use crate::error::KernelError;
@@ -55,6 +54,33 @@ struct CallOutcome {
     staged: bool,
     access: ResourceAccess,
     staged_action: Option<StagedAction>,
+}
+
+/// Per-batch interruption signals distinguishing hard turn abort (`hard_cancel`), `Urgent` step
+/// preemption (`step_cancel`), and cooperative detach (`step_detach`, fired on `High` or `Urgent`).
+#[derive(Clone)]
+pub(crate) struct CallSignals {
+    pub(crate) hard_cancel: CancelToken,
+    pub(crate) step_cancel: CancelToken,
+    pub(crate) step_detach: CancelToken,
+}
+
+impl CallSignals {
+    fn single(cancel: &CancelToken) -> Self {
+        Self {
+            hard_cancel: cancel.child(),
+            step_cancel: cancel.child(),
+            step_detach: CancelToken::new(),
+        }
+    }
+
+    fn tokens_for(&self, policy: InterruptPolicy) -> (CancelToken, CancelToken) {
+        match policy {
+            InterruptPolicy::Cancel => (self.step_cancel.child(), CancelToken::new()),
+            InterruptPolicy::Detach => (self.hard_cancel.child(), self.step_detach.child()),
+            InterruptPolicy::Atomic => (CancelToken::new(), CancelToken::new()),
+        }
+    }
 }
 
 /// Shared execution dependencies passed to [`execute_batch`] and [`execute_staged_action`].
@@ -111,9 +137,9 @@ pub(crate) async fn execute_batch(
     calls: &[CapabilityCall],
     caller: &Caller,
     mode: ExecutionMode,
-    cancel: &CancelToken,
+    signals: &CallSignals,
 ) -> BatchOutcome {
-    if cancel.is_cancelled() {
+    if signals.step_cancel.is_cancelled() {
         return BatchOutcome::Completed(cancelled_batch(calls));
     }
 
@@ -180,7 +206,10 @@ pub(crate) async fn execute_batch(
             chain_batch_lock_predecessors(&mut lock_frontiers, &resolved, &call.args);
 
         fallback_access[idx] = pre_access;
-        let invoke_ctx = InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
+        let (call_cancel, call_detach) =
+            signals.tokens_for(resolved.capability.spec().interrupt_policy);
+        let invoke_ctx = InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), call_cancel)
+            .with_detach(call_detach)
             .with_bot_policy(shared_policy.clone())
             .with_bot_labels(Arc::clone(&shared_labels));
         let abort_handle = spawn_batch_call(
@@ -208,7 +237,7 @@ pub(crate) async fn execute_batch(
     BatchOutcome::Completed(assemble_batch_outcomes(
         calls,
         outcomes,
-        cancel.is_cancelled(),
+        signals.step_cancel.is_cancelled(),
     ))
 }
 
@@ -252,8 +281,12 @@ pub(crate) async fn execute_staged_action(
             let shared_labels = deps
                 .bot_labels
                 .map_or_else(|| Arc::clone(empty_bot_labels()), Arc::clone);
+            let signals = CallSignals::single(cancel);
+            let (call_cancel, call_detach) =
+                signals.tokens_for(resolved.capability.spec().interrupt_policy);
             let invoke_ctx =
-                InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
+                InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), call_cancel)
+                    .with_detach(call_detach)
                     .with_bot_policy(shared_policy)
                     .with_bot_labels(shared_labels);
             execute_call(
@@ -334,8 +367,12 @@ pub(crate) async fn execute_bot_capability(
             let shared_labels = deps
                 .bot_labels
                 .map_or_else(|| Arc::clone(empty_bot_labels()), Arc::clone);
+            let signals = CallSignals::single(cancel);
+            let (call_cancel, call_detach) =
+                signals.tokens_for(resolved.capability.spec().interrupt_policy);
             let invoke_ctx =
-                InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), cancel.child())
+                InvokeContext::new(caller.clone(), Arc::clone(deps.blobs), call_cancel)
+                    .with_detach(call_detach)
                     .with_bot_policy(shared_policy)
                     .with_bot_labels(shared_labels)
                     .with_invocation_channel(InvocationChannel::CliBridge);
@@ -660,9 +697,7 @@ async fn execute_call(
         }
     };
 
-    let policy = resolved.capability.spec().interrupt_policy;
     let blobs = Arc::clone(&ctx.blobs);
-    let caller_cancel = ctx.cancel.clone();
     let mut outcome = await_capability_execution(
         &deps,
         actor,
@@ -671,9 +706,7 @@ async fn execute_call(
         resolved.capability,
         effective_args,
         lease_guard,
-        policy,
         blobs,
-        caller_cancel,
         ctx,
     )
     .await;
@@ -690,42 +723,19 @@ async fn await_capability_execution(
     capability: Arc<dyn Capability>,
     effective_args: Value,
     lease_guard: crate::capability::lease::ResourceLease,
-    policy: InterruptPolicy,
     blobs: Arc<dyn BlobStore>,
-    caller_cancel: CancelToken,
     ctx: InvokeContext,
 ) -> CallOutcome {
     let heartbeat = ctx.heartbeat.clone();
     let bot_labels = Arc::clone(&ctx.bot_labels);
-    let child_cancel = match policy {
-        InterruptPolicy::Cancel => caller_cancel.child(),
-        InterruptPolicy::Atomic | InterruptPolicy::Detach => CancelToken::new(),
-    };
-    let invoke_ctx = InvokeContext {
-        cancel: child_cancel.clone(),
-        ..ctx
-    };
+    let child_cancel = ctx.cancel.clone();
 
     let mut join_handle = tokio::spawn(async move {
         let _lease = lease_guard;
-        capability.invoke(effective_args, invoke_ctx).await
+        capability.invoke(effective_args, ctx).await
     });
 
-    let watched = if policy == InterruptPolicy::Detach {
-        let Some(res) = caller_cancel
-            .run_until_cancelled(run_with_idle_timeout(
-                deps.idle_timeout,
-                &heartbeat,
-                &mut join_handle,
-            ))
-            .await
-        else {
-            return detached_outcome(encoded_name);
-        };
-        res
-    } else {
-        run_with_idle_timeout(deps.idle_timeout, &heartbeat, &mut join_handle).await
-    };
+    let watched = run_with_idle_timeout(deps.idle_timeout, &heartbeat, &mut join_handle).await;
 
     match watched {
         Ok(Ok(Ok(output))) => {
@@ -738,7 +748,7 @@ async fn await_capability_execution(
                 output.is_error,
                 &bot_labels,
                 blobs.as_ref(),
-                &caller_cancel,
+                &child_cancel,
             )
             .await
         }
@@ -753,7 +763,7 @@ async fn await_capability_execution(
                 true,
                 &bot_labels,
                 blobs.as_ref(),
-                &caller_cancel,
+                &child_cancel,
             )
             .await
         }
@@ -771,11 +781,9 @@ async fn await_capability_execution(
             }
         }
         Err(_idle_timed_out) => {
-            if policy != InterruptPolicy::Detach {
-                child_cancel.cancel();
-                join_handle.abort();
-                let _ = join_handle.await;
-            }
+            child_cancel.cancel();
+            join_handle.abort();
+            let _ = join_handle.await;
             record_timeout_outcome(deps, encoded_name)
         }
     }
@@ -873,17 +881,6 @@ fn cancelled_batch(calls: &[CapabilityCall]) -> Vec<BatchCallOutcome> {
             staged_action: None,
         })
         .collect()
-}
-
-fn detached_outcome(encoded_name: &str) -> CallOutcome {
-    CallOutcome {
-        parts: vec![Part::text(format_detached(encoded_name))],
-        is_error: true,
-        was_cancelled: true,
-        staged: false,
-        access: ResourceAccess::default(),
-        staged_action: None,
-    }
 }
 
 fn cancelled_outcome(encoded_name: &str) -> CallOutcome {

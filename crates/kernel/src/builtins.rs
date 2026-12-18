@@ -805,7 +805,7 @@ impl TalkCapability {
                         "priority": {
                             "type": "string",
                             "enum": ["low", "normal", "high", "urgent"],
-                            "description": "Delivery priority (default 'normal'; 'urgent' preempts and interrupts the recipient's active step—use sparingly)"
+                            "description": "Delivery priority (default 'normal'; 'high' lets waiting background-capable tools hand off early; 'urgent' preempts and interrupts the recipient's active step—use sparingly)"
                         }
                     },
                     "additionalProperties": false

@@ -471,8 +471,9 @@ pub(super) fn format_cancelled(capability_name: &str) -> String {
     )
 }
 
-/// Formats `InterruptPolicy::Detach` feedback for `capability_name`.
-pub(super) fn format_detached(capability_name: &str) -> String {
+/// Formats legacy `InterruptPolicy::Detach` fallback feedback for `capability_name` when a
+/// `v0.1.0` remote extension has not negotiated cooperative `ExtensionFeature::CapabilityDetach`.
+pub(crate) fn format_detached(capability_name: &str) -> String {
     format_capability_error(
         "detached",
         &format!(

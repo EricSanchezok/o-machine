@@ -368,6 +368,7 @@ impl Capability for HeartbeatingTool {
 }
 
 #[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines)]
 async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records_usage()
 -> TestResult {
     let mut cfg = TestHarness::default_config();
@@ -388,24 +389,46 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
             instructions: None,
             requires: Vec::new(),
         },
-        vec![Arc::new(HeartbeatingTool {
-            spec: CapabilitySpec {
-                name: "forever".to_owned(),
-                description: "heartbeats forever".to_owned(),
-                params_schema: json!({"type": "object"}),
-                exposure: None,
-                locks: Vec::new(),
-                interrupt_policy: InterruptPolicy::Cancel,
-                effect: proto::capability::CapabilityEffect::default(),
-                surface: proto::InvocationSurface::Direct,
-            },
-        })],
+        vec![
+            Arc::new(HeartbeatingTool {
+                spec: CapabilitySpec {
+                    name: "forever".to_owned(),
+                    description: "heartbeats forever".to_owned(),
+                    params_schema: json!({"type": "object"}),
+                    exposure: None,
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Cancel,
+                    effect: proto::capability::CapabilityEffect::default(),
+                    surface: proto::InvocationSurface::Direct,
+                },
+            }),
+            Arc::new(HeartbeatingTool {
+                spec: CapabilitySpec {
+                    name: "forever_detach".to_owned(),
+                    description: "detachable tool that heartbeats until hard-cancelled".to_owned(),
+                    params_schema: json!({"type": "object"}),
+                    exposure: None,
+                    locks: Vec::new(),
+                    interrupt_policy: InterruptPolicy::Detach,
+                    effect: proto::capability::CapabilityEffect::default(),
+                    surface: proto::InvocationSurface::Direct,
+                },
+            }),
+        ],
     )?;
 
-    // 1. `max_duration_ms` aborts heartbeating tool, preserves 1:1 call_id pairing, and records usage!
+    // 1. `max_duration_ms` hard-cancels both `Cancel` and `Detach` heartbeating tools, preserves
+    //    1:1 call_id pairing, and records usage!
     h.oracle.push_step(
         "bot",
-        ScriptedStep::turn(call_turn("hb_1", "hb__forever", json!({}))),
+        ScriptedStep::turn(proto::event::AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall::new("hb_1", "hb__forever", json!({})),
+                CapabilityCall::new("hb_det", "hb__forever_detach", json!({})),
+            ],
+        }),
     );
     let bot = h
         .kernel
@@ -434,6 +457,10 @@ async fn max_duration_enforces_during_heartbeating_tool_and_aborted_step_records
     assert!(bot_events.iter().any(|ev| matches!(
         &ev.kind,
         EventKind::CapabilityResult { call_id, is_error: true, .. } if call_id == "hb_1"
+    )));
+    assert!(bot_events.iter().any(|ev| matches!(
+        &ev.kind,
+        EventKind::CapabilityResult { call_id, is_error: true, .. } if call_id == "hb_det"
     )));
 
     // 2. Preempted/stopped Bot step STILL records partial `Usage` into `BotRecord::total_usage`!

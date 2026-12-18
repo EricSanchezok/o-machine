@@ -12,8 +12,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kernel::KernelError;
-use kernel::capability::{Capability, CapabilityGroupMeta, CapabilityOutput, InvokeContext};
-use kernel::store::BlobStore;
+use kernel::capability::{
+    Caller, Capability, CapabilityGroupMeta, CapabilityOutput, InvokeContext,
+};
+use kernel::store::{BlobStore, EventStore, Timeline};
 use proto::Value;
 use proto::capability::{
     AgentExposure, CapabilityCall, CapabilityGroup, CapabilitySpec, InterruptPolicy,
@@ -400,8 +402,67 @@ impl Capability for DataPayloadCap {
     }
 }
 
+struct DetachableLocalCap {
+    spec: CapabilitySpec,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    detach_seen: Arc<AtomicBool>,
+    cancel_seen: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    normal_output: String,
+    detached_output: String,
+    /// When set, waits for this notify after observing `ctx.detach` so tests can verify
+    /// `turn_abort` still escalates to `ctx.cancel` mid-detach.
+    hold_after_detach: Option<Arc<Notify>>,
+}
+
+#[async_trait]
+impl Capability for DetachableLocalCap {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn invoke(
+        &self,
+        _args: Value,
+        ctx: InvokeContext,
+    ) -> kernel::Result<kernel::capability::CapabilityOutput> {
+        self.started.notify_one();
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => {
+                self.cancel_seen.store(true, Ordering::Release);
+                Err(KernelError::Cancelled)
+            }
+            () = ctx.detach.cancelled() => {
+                self.detach_seen.store(true, Ordering::Release);
+                if let Some(ref gate) = self.hold_after_detach {
+                    tokio::select! {
+                        biased;
+                        () = ctx.cancel.cancelled() => {
+                            self.cancel_seen.store(true, Ordering::Release);
+                            return Err(KernelError::Cancelled);
+                        }
+                        () = gate.notified() => {}
+                    }
+                }
+                Ok(kernel::capability::CapabilityOutput::text(
+                    self.detached_output.clone(),
+                ))
+            }
+            () = self.release.notified() => {
+                self.finished.store(true, Ordering::Release);
+                Ok(kernel::capability::CapabilityOutput::text(
+                    self.normal_output.clone(),
+                ))
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResult {
+#[allow(clippy::too_many_lines)]
+async fn remote_cooperative_detach_and_legacy_v010_fallback() -> TestResult {
     let h = Arc::new(TestHarness::new());
     let ext_id = proto::ExtensionId::new("ci-runner")?;
     let node_id = ext_id.source_id();
@@ -416,7 +477,7 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     let group = CapabilityGroup {
         interface: None,
         name: "build".to_owned(),
-        exposure: AgentExposure::Foreground,
+        exposure: AgentExposure::Both,
         claim: None,
         instructions: None,
         entries: vec![detach_spec],
@@ -427,16 +488,21 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
         .gateway()
         .connect_extension(
             "tok-ci",
-            ExtensionRegistration::new(node_src).with_capability_groups(vec![group]),
+            ExtensionRegistration::new(node_src.clone())
+                .with_capability_groups(vec![group.clone()]),
         )
         .await?;
-    let Some(ExtensionServerFrame::Registered { .. }) = cap_rx.recv().await else {
+    let Some(ExtensionServerFrame::Registered { features, .. }) = cap_rx.recv().await else {
         return Err("expected Registered handshake frame".into());
     };
+    assert!(
+        features.contains(proto::ExtensionFeature::CapabilityDetach.as_str()),
+        "modern extension must negotiate capability_detach"
+    );
 
     let (session, _rx) = h.connect_channel("cli:det", "cli", "tok-det")?;
 
-    // 1. Normal run (no cancel): remote Detach MUST wait and deliver real output (not fire-and-forget).
+    // 1. Normal run (no interrupt): remote Detach waits and delivers real output.
     send_text_frame(&h, &session, "d1", "deploy v1").await?;
     h.oracle.push_step(
         "foreground",
@@ -474,7 +540,8 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
             if call_id == "r1" && concat_parts_text(parts) == "deploy-v1-ok"
     )));
 
-    // 2. Interrupted via Urgent: detaches immediately with `[detached]` and sends NO Cancel frame!
+    // 2. Modern extension interrupted via Urgent: receives CapabilityDetach (never Cancel) and
+    //    returns its real structured background handle payload!
     send_text_frame(&h, &session, "d2", "deploy v2").await?;
     h.oracle.push_step(
         "foreground",
@@ -482,54 +549,204 @@ async fn remote_detach_waits_normally_and_skips_cancel_on_preempt() -> TestResul
     );
     h.oracle.push_step(
         "foreground",
-        ScriptedStep::turn(text_turn("switched focus")),
+        ScriptedStep::turn(text_turn("switched focus with handle")),
     );
 
     let h_step2 = Arc::clone(&h);
     let step2 = tokio::spawn(async move { h_step2.kernel.step().await });
-    let Some(ExtensionServerFrame::CapabilityInvoke { .. }) = cap_rx.recv().await else {
+    let Some(ExtensionServerFrame::CapabilityInvoke { call_id: cid2, .. }) = cap_rx.recv().await
+    else {
         return Err("expected second remote CapabilityInvoke".into());
     };
     send_priority_frame(&h, &session, "d2-urg", "pivot now", Priority::Urgent).await?;
+    let Some(ExtensionServerFrame::CapabilityDetach { call_id: det_id }) =
+        tokio::time::timeout(Duration::from_secs(3), cap_rx.recv()).await?
+    else {
+        return Err("expected CapabilityDetach frame for negotiated extension".into());
+    };
+    assert_eq!(det_id, cid2);
+    gw.handle_extension_frame(
+        &cap_sess,
+        ExtensionClientFrame::CapabilityResult {
+            call_id: cid2,
+            parts: vec![Part::text("state=running job_id=j2 handoff=detached")],
+            is_error: false,
+        },
+    )
+    .await?;
     step2.await??;
 
-    assert!(cap_rx.try_recv().is_err());
+    let req_after_modern = h
+        .oracle
+        .recorded_requests()
+        .into_iter()
+        .last()
+        .ok_or("missing post-detach fg request")?;
+    assert!(req_after_modern.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, parts, is_error: false }
+            if call_id == "r2" && concat_parts_text(parts) == "state=running job_id=j2 handoff=detached"
+    )));
+
+    // 3. Hard turn_abort (Bot::stop) escalates from CapabilityDetach to CapabilityCancel!
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(call_turn("rb1", "ext_ci-runner_build__deploy", json!({}))),
+    );
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::Agent(Caller::Foreground),
+            proto::control::BotSpawnRequest::new("ci-bot", "Run deploy")
+                .with_parts(vec![Part::text("start deploy")]),
+        )
+        .await?;
+    let Some(ExtensionServerFrame::CapabilityInvoke { call_id: cid_b, .. }) =
+        tokio::time::timeout(Duration::from_secs(3), cap_rx.recv()).await?
+    else {
+        return Err("expected bot remote CapabilityInvoke".into());
+    };
+    // High triggers CapabilityDetach first...
+    h.kernel
+        .bots()
+        .talk(
+            &kernel::bot::BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("status check")],
+            Priority::High,
+            None,
+        )
+        .await?;
+    let Some(ExtensionServerFrame::CapabilityDetach { call_id: det_b }) =
+        tokio::time::timeout(Duration::from_secs(3), cap_rx.recv()).await?
+    else {
+        return Err("expected CapabilityDetach on Bot Priority::High".into());
+    };
+    assert_eq!(det_b, cid_b);
+    // ...then explicit Bot::stop escalates to hard CapabilityCancel while awaiting detach reply!
+    h.kernel.bots().stop(&bot.id).await?;
+    let Some(ExtensionServerFrame::CapabilityCancel { call_id: can_b }) =
+        tokio::time::timeout(Duration::from_secs(3), cap_rx.recv()).await?
+    else {
+        return Err("expected CapabilityCancel escalation on Bot::stop".into());
+    };
+    assert_eq!(can_b, cid_b);
+    drop(cap_sess);
+
+    // 4. Legacy v0.1.0 extension omitting `capability_detach`: receives NO CapabilityDetach or
+    //    CapabilityCancel frame on Urgent and falls back cleanly to `[detached]`.
+    let (legacy_sess, mut legacy_rx, _) = h
+        .kernel
+        .gateway()
+        .connect_extension(
+            "tok-ci",
+            ExtensionRegistration::new(node_src)
+                .with_features(std::collections::BTreeSet::new())
+                .with_capability_groups(vec![group]),
+        )
+        .await?;
+    let Some(ExtensionServerFrame::Registered {
+        features: legacy_features,
+        ..
+    }) = legacy_rx.recv().await
+    else {
+        return Err("expected legacy Registered frame".into());
+    };
+    assert!(!legacy_features.contains(proto::ExtensionFeature::CapabilityDetach.as_str()));
+
+    send_text_frame(&h, &session, "d3", "deploy legacy").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(call_turn("r3", "ext_ci-runner_build__deploy", json!({}))),
+    );
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::turn(text_turn("handled legacy detach")),
+    );
+    let h_step3 = Arc::clone(&h);
+    let step3 = tokio::spawn(async move { h_step3.kernel.step().await });
+    let Some(ExtensionServerFrame::CapabilityInvoke { .. }) = legacy_rx.recv().await else {
+        return Err("expected legacy CapabilityInvoke".into());
+    };
+    send_priority_frame(&h, &session, "d3-urg", "pivot legacy", Priority::Urgent).await?;
+    step3.await??;
+
+    assert!(
+        legacy_rx.try_recv().is_err(),
+        "legacy v0.1.0 extension must not receive CapabilityDetach or CapabilityCancel"
+    );
     let final_req = h
         .oracle
         .recorded_requests()
         .into_iter()
         .last()
-        .ok_or("missing final fg request")?;
+        .ok_or("missing final legacy fg request")?;
     assert!(final_req.items.iter().any(|item| matches!(
         item,
         EventKind::CapabilityResult { call_id, parts, is_error: true }
-            if call_id == "r2" && concat_parts_text(parts).starts_with("[detached]")
+            if call_id == "r3" && concat_parts_text(parts).starts_with("[detached]")
     )));
-    drop(cap_sess);
+    drop(legacy_sess);
     Ok(())
 }
 
-#[tokio::test]
+struct SuffixAfterHook;
+
+#[async_trait]
+impl kernel::hook::Hook for SuffixAfterHook {
+    async fn call(
+        &self,
+        input: proto::hook::HookInput,
+        _ctx: kernel::hook::HookContext,
+    ) -> kernel::Result<proto::hook::HookOutput> {
+        let proto::hook::HookInput::AfterCapability(mut payload) = input else {
+            return Ok(proto::hook::HookOutput::AfterCapability(
+                proto::hook::AfterCapabilityOutput::Keep,
+            ));
+        };
+        if payload.is_error {
+            return Ok(proto::hook::HookOutput::AfterCapability(
+                proto::hook::AfterCapabilityOutput::Keep,
+            ));
+        }
+        payload.parts.push(Part::text("after_ok"));
+        Ok(proto::hook::HookOutput::AfterCapability(
+            proto::hook::AfterCapabilityOutput::Replace {
+                parts: payload.parts,
+                is_error: Some(false),
+            },
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
-async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestResult {
+async fn local_cooperative_detach_priority_ladder_and_after_hook() -> TestResult {
     let h = Arc::new(TestHarness::new());
     let atomic_started = Arc::new(Notify::new());
     let atomic_release = Arc::new(Notify::new());
     let atomic_done = Arc::new(AtomicBool::new(false));
+    let cancel_started = Arc::new(Notify::new());
+    let cancel_release = Arc::new(Notify::new());
+    let cancel_done = Arc::new(AtomicBool::new(false));
     let detach_started = Arc::new(Notify::new());
     let detach_release = Arc::new(Notify::new());
+    let detach_seen = Arc::new(AtomicBool::new(false));
+    let detach_cancel_seen = Arc::new(AtomicBool::new(false));
     let detach_done = Arc::new(AtomicBool::new(false));
 
     let mut atomic_spec = simple_spec("commit");
     atomic_spec.interrupt_policy = InterruptPolicy::Atomic;
+    let mut cancel_spec = simple_spec("query");
+    cancel_spec.interrupt_policy = InterruptPolicy::Cancel;
     let mut detach_spec = simple_spec("bg_job");
     detach_spec.interrupt_policy = InterruptPolicy::Detach;
-    detach_spec.locks = vec!["job_slot".to_owned()];
 
     h.kernel.capabilities().register_group(
         CapabilityGroupMeta {
             name: "ops".to_owned(),
-            exposure: AgentExposure::Foreground,
+            exposure: AgentExposure::Both,
             interface: None,
             claim: None,
             instructions: None,
@@ -544,81 +761,265 @@ async fn local_atomic_completes_and_detach_preserves_lease_on_preempt() -> TestR
                 output: "atomic-committed".to_owned(),
             }),
             Arc::new(GatedLocalCap {
+                spec: cancel_spec,
+                started: Arc::clone(&cancel_started),
+                release: Arc::clone(&cancel_release),
+                finished: Arc::clone(&cancel_done),
+                output: "query-completed".to_owned(),
+            }),
+            Arc::new(DetachableLocalCap {
                 spec: detach_spec,
                 started: Arc::clone(&detach_started),
                 release: Arc::clone(&detach_release),
+                detach_seen: Arc::clone(&detach_seen),
+                cancel_seen: Arc::clone(&detach_cancel_seen),
                 finished: Arc::clone(&detach_done),
-                output: "bg-finished".to_owned(),
+                normal_output: "bg-finished".to_owned(),
+                detached_output: "bg-detached-handle".to_owned(),
+                hold_after_detach: None,
             }),
         ],
     )?;
 
-    let (session, _rx) = h.connect_channel("cli:pol", "cli", "tok-pol")?;
-    send_text_frame(&h, &session, "p1", "run ops").await?;
+    // Register an AfterCapability hook to prove cooperative Detach & Atomic outputs still
+    // survive finalization even when Urgent cancelled `step_cancel`!
+    h.kernel.hooks().register(
+        "test",
+        proto::hook::HookMeta::new("suffix_after", proto::hook::HookPoint::AfterCapability),
+        Arc::new(SuffixAfterHook),
+    )?;
+
+    // --- Part A: Bot Priority::Normal does NOT detach; Priority::High detaches ONLY Detach
+    //     without disturbing Cancel or Atomic! ---
     h.oracle.push_step(
-        "foreground",
+        "bot",
         ScriptedStep::turn(AssistantTurn {
             parts: Vec::new(),
             reasoning: Vec::new(),
             calls: vec![
                 CapabilityCall::new("c_atomic", "ops__commit", json!({})),
+                CapabilityCall::new("c_cancel", "ops__query", json!({})),
                 CapabilityCall::new("c_detach", "ops__bg_job", json!({})),
             ],
         }),
     );
-    h.oracle.push_step(
-        "foreground",
-        ScriptedStep::turn(text_turn("handled urgent")),
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("answered high chat")));
+
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &kernel::bot::BotSender::Agent(Caller::Foreground),
+            proto::control::BotSpawnRequest::new("ladder-bot", "Verify 4-tier priority ladder")
+                .with_parts(vec![Part::text("start batch")]),
+        )
+        .await?;
+    tokio::join!(
+        atomic_started.notified(),
+        cancel_started.notified(),
+        detach_started.notified()
     );
 
-    let h_step = Arc::clone(&h);
-    let step_task = tokio::spawn(async move { h_step.kernel.step().await });
-    tokio::join!(atomic_started.notified(), detach_started.notified());
-    assert_eq!(h.kernel.capabilities().active_lease_count(), 1);
+    // Normal arrival must NOT trigger detach or cancel.
+    h.kernel
+        .bots()
+        .talk(
+            &kernel::bot::BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("low-urgency fyi")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    tokio::task::yield_now().await;
+    assert!(
+        !detach_seen.load(Ordering::Acquire),
+        "Priority::Normal must never trigger ctx.detach"
+    );
 
-    // Urgent preempts the step: `ops__bg_job` detaches while keeping its lease; `ops__commit` finishes!
-    send_priority_frame(&h, &session, "p-urg", "urgent notice", Priority::Urgent).await?;
+    // High arrival triggers ONLY `ops__bg_job`'s ctx.detach; Cancel & Atomic keep running.
+    h.kernel
+        .bots()
+        .talk(
+            &kernel::bot::BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("hey player question")],
+            Priority::High,
+            None,
+        )
+        .await?;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while h.kernel.metrics().snapshot().preempted_steps_total < 1 {
+        while !detach_seen.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
         }
     })
     .await?;
-    tokio::task::yield_now().await;
+    assert!(!detach_cancel_seen.load(Ordering::Acquire));
+    assert_eq!(h.kernel.metrics().snapshot().preempted_steps_total, 0);
+
+    // Release Cancel and Atomic -> both complete normally!
+    cancel_release.notify_one();
     atomic_release.notify_one();
-    step_task.await??;
+    h.wait_until_bots_idle().await;
+    assert!(atomic_done.load(Ordering::Acquire));
+    assert!(cancel_done.load(Ordering::Acquire));
+    assert!(!detach_done.load(Ordering::Acquire));
+
+    let bot_reqs = h.oracle.recorded_requests();
+    let second_bot_req = bot_reqs.last().ok_or("missing second bot step")?;
+    assert!(second_bot_req.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, parts, is_error: false }
+            if call_id == "c_detach" && concat_parts_text(parts) == "bg-detached-handle\nafter_ok"
+    )));
+    assert!(second_bot_req.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, parts, is_error: false }
+            if call_id == "c_cancel" && concat_parts_text(parts) == "query-completed\nafter_ok"
+    )));
+    assert!(second_bot_req.items.iter().any(|item| matches!(
+        item,
+        EventKind::User { parts } if concat_parts_text(parts).contains("hey player question")
+    )));
+
+    // --- Part B: Priority::Urgent cancels Cancel, cooperatively detaches Detach (with
+    //     AfterCapability preserved!), and lets Atomic finish! ---
+    atomic_done.store(false, Ordering::Release);
+    cancel_done.store(false, Ordering::Release);
+    detach_seen.store(false, Ordering::Release);
+    detach_cancel_seen.store(false, Ordering::Release);
+
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::turn(AssistantTurn {
+            parts: Vec::new(),
+            reasoning: Vec::new(),
+            calls: vec![
+                CapabilityCall::new("u_atomic", "ops__commit", json!({})),
+                CapabilityCall::new("u_cancel", "ops__query", json!({})),
+                CapabilityCall::new("u_detach", "ops__bg_job", json!({})),
+            ],
+        }),
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("handled urgent")));
+    h.kernel
+        .bots()
+        .talk(
+            &kernel::bot::BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("start batch 2")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    tokio::join!(
+        atomic_started.notified(),
+        cancel_started.notified(),
+        detach_started.notified()
+    );
+
+    h.kernel
+        .bots()
+        .talk(
+            &kernel::bot::BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("urgent emergency")],
+            Priority::Urgent,
+            None,
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !detach_seen.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    atomic_release.notify_one();
+    h.wait_until_bots_idle().await;
 
     assert!(atomic_done.load(Ordering::Acquire));
-    assert!(!detach_done.load(Ordering::Acquire));
-    assert_eq!(h.kernel.capabilities().active_lease_count(), 1);
+    assert!(!cancel_done.load(Ordering::Acquire));
+    assert!(!detach_cancel_seen.load(Ordering::Acquire));
 
-    let last_req = h
+    let final_req = h
         .oracle
         .recorded_requests()
         .into_iter()
         .last()
-        .ok_or("missing post-preempt request")?;
-    assert!(last_req.items.iter().any(|item| matches!(
+        .ok_or("missing post-urgent bot step")?;
+    assert!(final_req.items.iter().any(|item| matches!(
         item,
         EventKind::CapabilityResult { call_id, parts, is_error: false }
-            if call_id == "c_atomic" && concat_parts_text(parts) == "atomic-committed"
+            if call_id == "u_atomic" && concat_parts_text(parts) == "atomic-committed\nafter_ok"
     )));
-    assert!(last_req.items.iter().any(|item| matches!(
+    assert!(final_req.items.iter().any(|item| matches!(
         item,
-        EventKind::CapabilityResult { call_id, parts, is_error: true }
-            if call_id == "c_detach" && concat_parts_text(parts).starts_with("[detached]")
+        EventKind::CapabilityResult { call_id, is_error: true, .. } if call_id == "u_cancel"
+    )));
+    assert!(final_req.items.iter().any(|item| matches!(
+        item,
+        EventKind::CapabilityResult { call_id, parts, is_error: false }
+            if call_id == "u_detach" && concat_parts_text(parts) == "bg-detached-handle\nafter_ok"
     )));
 
-    // Once the detached background task completes, it releases its exclusive lease cleanly.
-    detach_release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !detach_done.load(Ordering::Acquire)
-            || h.kernel.capabilities().active_lease_count() > 0
-        {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await?;
+    // --- Part C: Priority::High must NOT interrupt an in-flight `Oracle::infer` call! ---
+    let preempted_before_llm = h.kernel.metrics().snapshot().preempted_steps_total;
+    let infer_started = Arc::new(Notify::new());
+    let infer_release = Arc::new(Notify::new());
+    h.oracle.push_step(
+        "bot",
+        ScriptedStep::Gated {
+            started: Some(Arc::clone(&infer_started)),
+            release: Arc::clone(&infer_release),
+            turn: text_turn("llm-finished-uninterrupted"),
+        },
+    );
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("answered-queued-high")));
+    h.kernel
+        .bots()
+        .talk(
+            &kernel::bot::BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("start llm generation")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    infer_started.notified().await;
+    // Deliver Priority::High while LLM inference is mid-flight -> must NOT cancel infer!
+    h.kernel
+        .bots()
+        .talk(
+            &kernel::bot::BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("follow-up during llm")],
+            Priority::High,
+            None,
+        )
+        .await?;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        h.kernel.metrics().snapshot().preempted_steps_total,
+        preempted_before_llm,
+        "Priority::High must not preempt Oracle::infer"
+    );
+    infer_release.notify_one();
+    h.wait_until_bots_idle().await;
+
+    let bot_events = h.events.list_since(Timeline::Bot(&bot.id), 0, 256).await?;
+    assert!(
+        bot_events.iter().any(|ev| !ev.interrupted
+            && matches!(&ev.kind, EventKind::Assistant(t) if concat_parts_text(&t.parts) == "llm-finished-uninterrupted")),
+        "in-flight LLM step must complete uninterrupted under Priority::High"
+    );
+    assert!(
+        bot_events.iter().any(|ev| !ev.interrupted
+            && matches!(&ev.kind, EventKind::Assistant(t) if concat_parts_text(&t.parts) == "answered-queued-high")),
+        "queued Priority::High message must be answered immediately on the following step"
+    );
     Ok(())
 }
 

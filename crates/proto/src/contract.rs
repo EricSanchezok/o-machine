@@ -794,6 +794,10 @@ pub enum ExtensionFeature {
     ConfigHotReload,
     /// Stateless Ed25519-signed `blob.presign` `?ticket=` download URLs.
     BlobTickets,
+    /// Cooperative non-destructive detach (`ExtensionServerFrame::CapabilityDetach`) for
+    /// `InterruptPolicy::Detach` capabilities so extensions hand off background work and return
+    /// their normal `CapabilityResult` handle on `Priority::High` / `Priority::Urgent` arrivals.
+    CapabilityDetach,
 }
 
 impl ExtensionFeature {
@@ -803,6 +807,7 @@ impl ExtensionFeature {
         Self::SignalContractsV1,
         Self::ConfigHotReload,
         Self::BlobTickets,
+        Self::CapabilityDetach,
     ];
 
     /// Canonical lowercase `snake_case` wire label.
@@ -814,6 +819,7 @@ impl ExtensionFeature {
             Self::SignalContractsV1 => "signal_contracts_v1",
             Self::ConfigHotReload => "config_hot_reload",
             Self::BlobTickets => "blob_tickets",
+            Self::CapabilityDetach => "capability_detach",
         }
     }
 
@@ -825,6 +831,7 @@ impl ExtensionFeature {
             "signal_contracts_v1" => Some(Self::SignalContractsV1),
             "config_hot_reload" => Some(Self::ConfigHotReload),
             "blob_tickets" => Some(Self::BlobTickets),
+            "capability_detach" => Some(Self::CapabilityDetach),
             _ => None,
         }
     }

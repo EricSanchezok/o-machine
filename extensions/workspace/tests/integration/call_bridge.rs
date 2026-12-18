@@ -708,3 +708,332 @@ echo "RATE_HIT=$RATE_HIT"
     h.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn ws_exec_and_proc_cooperatively_detach_on_high_priority_and_hard_cancel_on_bot_stop()
+-> TestResult {
+    use kernel::bot::BotSender;
+    use kernel::capability::Caller;
+    use kernel::store::BotStatus;
+    use proto::capability::CapabilityCall;
+    use proto::event::Priority;
+    use std::time::Instant;
+
+    let tmp = tempdir()?;
+    let ws_dir = tmp.path().join("default_ws");
+    let ext_source = SourceId::new("ext:workspace")?;
+    let exec_cap = encode_remote_capability_name(&ext_source, DEFAULT_WORKSPACE_GROUP, "exec");
+    let proc_cap = encode_remote_capability_name(&ext_source, DEFAULT_WORKSPACE_GROUP, "proc");
+
+    let oracle = Arc::new(ScriptedOracle::new(vec![
+        // Turn 1, step 1: long-running ws__exec (yield_ms=60s) gated on `release_exec` sentinel file.
+        vec![CapabilityCall::new(
+            "c_exec",
+            exec_cap.clone(),
+            json!({
+                "cmd": "touch exec_ready; while [ ! -f release_exec ]; do sleep 0.05; done; echo EXEC_DONE",
+                "yield_ms": 60_000
+            }),
+        )],
+        // Turn 1, step 2: bot immediately answers the Priority::High message after cooperative detach.
+        vec![],
+    ]));
+    let bundle = StorageBundle::in_memory();
+    let h = SidecarE2eHarness::start(tmp.path(), Arc::clone(&oracle) as Arc<_>, bundle).await?;
+
+    let bot = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            proto::control::BotSpawnRequest::new("coop-ws-bot", "Workspace cooperative detach E2E")
+                .with_parts(vec![Part::text("start long build")]),
+        )
+        .await?;
+
+    // Wait deterministically until the child process is live inside ws__exec's sync wait.
+    wait_until(
+        Duration::from_secs(10),
+        "ws__exec child to write exec_ready sentinel",
+        || async { Ok(ws_dir.join("exec_ready").exists().then_some(())) },
+    )
+    .await?;
+
+    // 1. Priority::Normal arrival must NOT early-detach ws__exec!
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("low priority background fyi")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let status_after_normal = h
+        .bundle
+        .bots
+        .get(&bot.id)
+        .await?
+        .ok_or("missing bot after Normal")?
+        .status;
+    assert_eq!(
+        status_after_normal,
+        BotStatus::Running,
+        "Priority::Normal must not early-detach ws__exec"
+    );
+
+    // 2. Priority::High arrival cooperatively detaches ws__exec well before yield_ms=60s,
+    //    returns state=running + proc_id + handoff=detached, and lets Bot answer immediately.
+    let t_high = Instant::now();
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("hey bot, quick question")],
+            Priority::High,
+            None,
+        )
+        .await?;
+    wait_until(
+        Duration::from_secs(10),
+        "bot idle after Priority::High detached ws__exec",
+        || async {
+            Ok(h.bundle
+                .bots
+                .get(&bot.id)
+                .await?
+                .is_some_and(|b| b.status == BotStatus::Idle)
+                .then_some(()))
+        },
+    )
+    .await?;
+    assert!(
+        t_high.elapsed() < Duration::from_secs(5),
+        "cooperative detach must yield long before yield_ms=60s (took {:?})",
+        t_high.elapsed()
+    );
+
+    let events_after_exec_detach = h
+        .bundle
+        .events
+        .list_since(Timeline::Bot(&bot.id), 0, 128)
+        .await?;
+    let exec_result_text = events_after_exec_detach
+        .iter()
+        .find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == "c_exec" => Some(
+                parts
+                    .iter()
+                    .filter_map(Part::as_text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .ok_or("missing non-error CapabilityResult for c_exec")?;
+    assert!(
+        exec_result_text.contains("state=running") && exec_result_text.contains("handoff=detached"),
+        "expected state=running & handoff=detached in ws__exec output, got: {exec_result_text}"
+    );
+    let proc_id = exec_result_text
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("proc_id="))
+        .ok_or_else(|| format!("missing proc_id in ws__exec output: {exec_result_text}"))?
+        .to_owned();
+
+    // Child process must still be alive in background!
+    let ws_ctrl = WorkspaceControlClient::new(&h.admin, "workspace")?;
+    let proc_view = ws_ctrl
+        .proc_get(&WorkspaceProcGetRequest {
+            proc_id: proc_id.clone(),
+            tail_bytes: None,
+        })
+        .await?;
+    assert_eq!(
+        proc_view.summary.state,
+        ProcessState::Running,
+        "cooperatively detached ws__exec child must remain running"
+    );
+
+    // 3. ws__proc(wait_ms=60000) also cooperatively detaches on Priority::High, returning
+    //    state=running + handoff=detached and preserving notify_on_exit!
+    let captured_before_proc = oracle.take_captured().len();
+    let _ = captured_before_proc;
+    {
+        let mut turns = oracle
+            .turns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns.push_back(vec![CapabilityCall::new(
+            "c_proc",
+            proc_cap,
+            json!({ "id": &proc_id, "wait_ms": 60_000 }),
+        )]);
+        turns.push_back(vec![]); // Reply after ws__proc detaches
+        turns.push_back(vec![]); // Reply to notify_on_exit wakeup
+    }
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("wait on background process")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+    // Wait until oracle issued the ws__proc call.
+    wait_until(
+        Duration::from_secs(10),
+        "oracle to emit ws__proc(wait_ms=60000)",
+        || async {
+            let count = oracle
+                .captured
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len();
+            Ok((count >= 1).then_some(()))
+        },
+    )
+    .await?;
+    // Give ws__proc a brief moment to enter its wait_for_output_or_exit select! (even if High
+    // arrives before entry, begin_step arms step_detach immediately so both timings work cleanly).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let t_proc_high = Instant::now();
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("another urgent player chat")],
+            Priority::High,
+            None,
+        )
+        .await?;
+    wait_until(
+        Duration::from_secs(10),
+        "bot idle after Priority::High detached ws__proc",
+        || async {
+            Ok(h.bundle
+                .bots
+                .get(&bot.id)
+                .await?
+                .is_some_and(|b| b.status == BotStatus::Idle)
+                .then_some(()))
+        },
+    )
+    .await?;
+    assert!(
+        t_proc_high.elapsed() < Duration::from_secs(5),
+        "ws__proc(wait_ms=60s) must detach promptly on Priority::High (took {:?})",
+        t_proc_high.elapsed()
+    );
+
+    let events_after_proc_detach = h
+        .bundle
+        .events
+        .list_since(Timeline::Bot(&bot.id), 0, 200)
+        .await?;
+    let proc_result_text = events_after_proc_detach
+        .iter()
+        .find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == "c_proc" => Some(
+                parts
+                    .iter()
+                    .filter_map(Part::as_text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .ok_or("missing non-error CapabilityResult for c_proc")?;
+    assert!(
+        proc_result_text.contains("state=running") && proc_result_text.contains("handoff=detached"),
+        "expected state=running & handoff=detached in ws__proc output, got: {proc_result_text}"
+    );
+
+    // Release the background child -> ProcWaiterGuard released active_proc_waiters on detach so
+    // default-on notify_on_exit MUST still wake the Bot with EXEC_DONE!
+    let events_before_release = events_after_proc_detach.len();
+    std::fs::write(ws_dir.join("release_exec"), b"go")?;
+    wait_until(
+        Duration::from_secs(10),
+        "notify_on_exit wakeup after detached ws__exec & ws__proc",
+        || async {
+            let events = h
+                .bundle
+                .events
+                .list_since(Timeline::Bot(&bot.id), 0, 256)
+                .await?;
+            let woke = events
+                .iter()
+                .skip(events_before_release)
+                .any(|ev| match &ev.kind {
+                    EventKind::User { parts } => parts.iter().filter_map(Part::as_text).any(|t| {
+                        t.contains(&format!("[background process {proc_id} exited]"))
+                            && t.contains("EXEC_DONE")
+                    }),
+                    _ => false,
+                });
+            Ok(woke.then_some(()))
+        },
+    )
+    .await?;
+
+    // 4. Explicit Bot::stop (turn_abort) during synchronous ws__exec STILL hard-cancels and kills
+    //    the child process cleanly rather than detaching it!
+    {
+        let mut turns = oracle
+            .turns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns.push_back(vec![CapabilityCall::new(
+            "c_kill",
+            exec_cap,
+            json!({
+                "cmd": "echo $$ > killme.pid; touch kill_ready; sleep 60",
+                "yield_ms": 60_000
+            }),
+        )]);
+    }
+    let bot2 = h
+        .kernel
+        .bots()
+        .spawn(
+            &BotSender::Agent(Caller::Foreground),
+            proto::control::BotSpawnRequest::new("hard-stop-bot", "Hard stop kills sync exec")
+                .with_parts(vec![Part::text("run sleep")]),
+        )
+        .await?;
+    wait_until(
+        Duration::from_secs(10),
+        "hard-stop child to write kill_ready",
+        || async { Ok(ws_dir.join("kill_ready").exists().then_some(())) },
+    )
+    .await?;
+    let pid: u32 = std::fs::read_to_string(ws_dir.join("killme.pid"))?
+        .trim()
+        .parse()?;
+
+    h.kernel.bots().stop(&bot2.id).await?;
+    assert!(
+        crate::wait_pid_dead(pid).await,
+        "Bot::stop (turn_abort) must hard-cancel and kill synchronous ws__exec child pid={pid}"
+    );
+
+    h.shutdown().await;
+    Ok(())
+}

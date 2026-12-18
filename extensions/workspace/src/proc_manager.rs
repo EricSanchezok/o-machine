@@ -129,7 +129,7 @@ pub struct ExecResponse {
     /// Optional private on-disk spool log file path when spooling is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spool_path: Option<String>,
-    /// Optional reason why `exec` returned while still running (`"background"` or `"yield_timeout"`).
+    /// Optional reason why `exec` returned while still running (`"background"`, `"yield_timeout"`, or `"detached"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_reason: Option<String>,
 }
@@ -194,6 +194,9 @@ pub struct ProcResponse {
     /// Optional private on-disk spool log path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spool_path: Option<String>,
+    /// Optional reason why `proc(wait_ms=...)` returned early while still running (e.g. `"detached"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_reason: Option<String>,
 }
 
 const MAX_FULL_COMMAND_CHARS: usize = 4_096;
@@ -676,6 +679,7 @@ impl ProcessManager {
     /// Executes `req` inside `workspace_id` / `dirs` under unforgeable `owner`, returning
     /// immediately on completion or handing off to background after `yield_ms` (or immediately
     /// when `req.background == true`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn exec(
         &self,
         workspace_id: &str,
@@ -683,6 +687,7 @@ impl ProcessManager {
         req: ExecRequest,
         owner: Actor,
         cancel: &CancelToken,
+        detach: &CancelToken,
         progress_ctx: Option<&ExtensionCallContext>,
     ) -> Result<ExecResponse> {
         let policy = self.current_policy();
@@ -701,7 +706,14 @@ impl ProcessManager {
 
         let yield_dur = policy.limits.resolve_yield_duration(req.yield_ms);
         let outcome = self
-            .await_sync_completion(&entry, yield_dur, cancel, progress_ctx, &policy.limits)
+            .await_sync_completion(
+                &entry,
+                yield_dur,
+                cancel,
+                detach,
+                progress_ctx,
+                &policy.limits,
+            )
             .await?;
 
         match outcome {
@@ -713,7 +725,11 @@ impl ProcessManager {
                     &policy.limits,
                 ))
             }
-            SyncWaitOutcome::Yielded => {
+            SyncWaitOutcome::YieldedTimeout | SyncWaitOutcome::Detached => {
+                let reason = match outcome {
+                    SyncWaitOutcome::Detached => "detached",
+                    SyncWaitOutcome::YieldedTimeout | SyncWaitOutcome::Exited => "yield_timeout",
+                };
                 let already_exited = {
                     let mut st = entry
                         .state
@@ -737,7 +753,7 @@ impl ProcessManager {
                 Ok(build_running_exec_response(
                     &entry,
                     &spool_path,
-                    "yield_timeout",
+                    reason,
                     &policy.limits,
                 ))
             }
@@ -751,6 +767,7 @@ impl ProcessManager {
         req: ProcRequest,
         caller: &Actor,
         cancel: &CancelToken,
+        detach: &CancelToken,
     ) -> Result<ProcResponse> {
         let Some(id) = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
             return Err(WorkspaceError::InvalidArgument(
@@ -766,9 +783,9 @@ impl ProcessManager {
         }
         let limits = self.current_policy().limits;
 
-        let snap = if req.kill {
+        let (snap, detached_wait) = if req.kill {
             let _ = self.kill_entry(&entry).await;
-            entry.snapshot()
+            (entry.snapshot(), false)
         } else {
             let waiter_guard = ProcWaiterGuard::enter(&entry);
             let wrote_stdin = req.input.is_some() || req.eof;
@@ -780,11 +797,13 @@ impl ProcessManager {
                 close_entry_stdin(&entry).await;
             }
             let wait_dur = limits.resolve_wait_duration(req.wait_ms);
-            if !wait_dur.is_zero() {
+            let detached = if wait_dur.is_zero() {
+                false
+            } else {
                 let min_bytes = wrote_stdin.then_some(pre_write_bytes);
-                wait_for_output_or_exit(&entry, wait_dur, min_bytes, cancel).await?;
-            }
-            waiter_guard.finish_and_snapshot()
+                wait_for_output_or_exit(&entry, wait_dur, min_bytes, cancel, detach).await?
+            };
+            (waiter_guard.finish_and_snapshot(), detached)
         };
         let slice = entry
             .spool
@@ -805,6 +824,8 @@ impl ProcessManager {
             dropped_bytes: slice.dropped_bytes,
             stdin_open: entry.stdin_open.load(Ordering::Acquire),
             spool_path: entry.spool.spool_path().map(|p| p.display().to_string()),
+            handoff_reason: (detached_wait && snap.state == ProcessState::Running)
+                .then(|| "detached".to_owned()),
         })
     }
 
@@ -1083,6 +1104,7 @@ impl ProcessManager {
         entry: &Arc<ProcessEntry>,
         yield_dur: Duration,
         cancel: &CancelToken,
+        detach: &CancelToken,
         progress_ctx: Option<&ExtensionCallContext>,
         limits: &WorkspaceLimits,
     ) -> Result<SyncWaitOutcome> {
@@ -1103,8 +1125,15 @@ impl ProcessManager {
             if entry.snapshot().state != ProcessState::Running {
                 return Ok(SyncWaitOutcome::Exited);
             }
+            if cancel.is_cancelled() {
+                let _ = self.kill_entry(entry).await;
+                return Err(WorkspaceError::Cancelled);
+            }
+            if detach.is_cancelled() {
+                return Ok(SyncWaitOutcome::Detached);
+            }
             if tokio::time::Instant::now() >= deadline {
-                return Ok(SyncWaitOutcome::Yielded);
+                return Ok(SyncWaitOutcome::YieldedTimeout);
             }
 
             tokio::select! {
@@ -1112,6 +1141,12 @@ impl ProcessManager {
                 () = cancel.cancelled() => {
                     let _ = self.kill_entry(entry).await;
                     return Err(WorkspaceError::Cancelled);
+                }
+                () = detach.cancelled() => {
+                    if entry.snapshot().state != ProcessState::Running {
+                        return Ok(SyncWaitOutcome::Exited);
+                    }
+                    return Ok(SyncWaitOutcome::Detached);
                 }
                 () = &mut notified => {
                     if entry.snapshot().state != ProcessState::Running {
@@ -1122,7 +1157,7 @@ impl ProcessManager {
                     if entry.snapshot().state != ProcessState::Running {
                         return Ok(SyncWaitOutcome::Exited);
                     }
-                    return Ok(SyncWaitOutcome::Yielded);
+                    return Ok(SyncWaitOutcome::YieldedTimeout);
                 }
                 () = async {
                     if let Some(ref mut iv) = hb_interval {
@@ -1346,7 +1381,8 @@ fn emit_proc_started_signal(
 
 enum SyncWaitOutcome {
     Exited,
-    Yielded,
+    YieldedTimeout,
+    Detached,
 }
 
 struct SupervisorConfig {
@@ -1515,7 +1551,8 @@ async fn wait_for_output_or_exit(
     wait_dur: Duration,
     min_bytes_after_write: Option<u64>,
     cancel: &CancelToken,
-) -> Result<()> {
+    detach: &CancelToken,
+) -> Result<bool> {
     let output_notify = entry.spool.notifier();
     let deadline = bounded_deadline(wait_dur);
 
@@ -1526,22 +1563,29 @@ async fn wait_for_output_or_exit(
     exit_fut.as_mut().enable();
 
     if entry.snapshot().state != ProcessState::Running {
-        return Ok(());
+        return Ok(false);
     }
     let already_ready = match min_bytes_after_write {
         Some(before) => entry.spool.total_bytes() > before,
         None => entry.spool.has_unread(),
     };
     if already_ready {
-        return Ok(());
+        return Ok(false);
+    }
+    if cancel.is_cancelled() {
+        return Err(WorkspaceError::Cancelled);
+    }
+    if detach.is_cancelled() {
+        return Ok(true);
     }
 
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(WorkspaceError::Cancelled),
-        () = &mut exit_fut => Ok(()),
-        () = &mut out_fut => Ok(()),
-        () = tokio::time::sleep_until(deadline) => Ok(()),
+        () = detach.cancelled() => Ok(true),
+        () = &mut exit_fut => Ok(false),
+        () = &mut out_fut => Ok(false),
+        () = tokio::time::sleep_until(deadline) => Ok(false),
     }
 }
 

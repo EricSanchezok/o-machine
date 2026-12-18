@@ -287,3 +287,39 @@ fn client_surface_control_dtos_and_reserved_names_round_trip() -> TestResult {
     assert!(serde_json::from_value::<ControlListRequest>(json!({ "extra": 1 })).is_err());
     Ok(())
 }
+
+#[test]
+fn capability_detach_feature_and_server_frame_round_trip() -> TestResult {
+    use proto::ExtensionFeature;
+    use proto::wire::ExtensionServerFrame;
+
+    assert_eq!(
+        ExtensionFeature::CapabilityDetach.as_str(),
+        "capability_detach"
+    );
+    assert_eq!(
+        ExtensionFeature::from_wire_name("capability_detach"),
+        Some(ExtensionFeature::CapabilityDetach)
+    );
+    assert!(ExtensionFeature::supported_wire_names().contains("capability_detach"));
+
+    let reg = ExtensionRegistration::new(proto::event::Source::new(
+        proto::SourceId::new("ext:ws")?,
+        "extension",
+    ));
+    assert!(reg.features.contains("capability_detach"));
+
+    let frame = ExtensionServerFrame::CapabilityDetach {
+        call_id: "cap_1_7".to_owned(),
+    };
+    let encoded = serde_json::to_value(&frame)?;
+    assert_eq!(
+        encoded,
+        json!({ "type": "capability_detach", "call_id": "cap_1_7" })
+    );
+    assert_eq!(
+        serde_json::from_value::<ExtensionServerFrame>(encoded)?,
+        frame
+    );
+    Ok(())
+}

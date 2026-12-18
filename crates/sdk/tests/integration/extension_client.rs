@@ -1835,3 +1835,183 @@ async fn sdk_extension_call_context_exposes_bot_labels_across_capability_and_hoo
     sdk_task.await?;
     Ok(())
 }
+
+struct DetachProbeHandler {
+    started: Arc<tokio::sync::Notify>,
+    detach_seen: Arc<tokio::sync::Notify>,
+    cancel_seen: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl ExtensionHandler for DetachProbeHandler {
+    async fn invoke_capability(
+        &self,
+        _group: &str,
+        _name: &str,
+        args: Value,
+        ctx: ExtensionCallContext,
+    ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
+        let mode = args.get("mode").and_then(Value::as_str).unwrap_or("detach");
+        self.started.notify_one();
+        ctx.detach().cancelled().await;
+        if ctx.cancel().is_cancelled() {
+            return Err(ExtensionHandlerError::internal(
+                "ctx.cancel() must remain unfired on cooperative CapabilityDetach",
+            ));
+        }
+        self.detach_seen.notify_one();
+        if mode == "escalate" {
+            ctx.cancel().cancelled().await;
+            self.cancel_seen.notify_one();
+            return Err(ExtensionHandlerError::cancelled(
+                "hard cancelled after detach",
+            ));
+        }
+        Ok(CapabilityOutput::text("sdk-detached-handle"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn sdk_capability_detach_fires_detach_token_while_keeping_hard_cancel_armed() -> TestResult {
+    let rig = SdkTestRig::start().await?;
+    let admin = rig.client(TOKEN_CONTROL)?;
+
+    let ext_id = ExtensionId::new("detprobe")?;
+    let ext_source = ext_id.source_id();
+    let mut perms = ExtensionPermissions::minimal(ext_id);
+    perms.upcalls.insert(UpcallKind::Capability);
+    let ext_token = "tok_detprobe";
+    rig.kernel
+        .gateway()
+        .set_memory_token(ext_token, TokenPolicy::extension(perms))?;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let detach_seen = Arc::new(tokio::sync::Notify::new());
+    let cancel_seen = Arc::new(tokio::sync::Notify::new());
+
+    let handler = DetachProbeHandler {
+        started: Arc::clone(&started),
+        detach_seen: Arc::clone(&detach_seen),
+        cancel_seen: Arc::clone(&cancel_seen),
+    };
+    let reg = ExtensionRegistration::new(Source::new(ext_source, "extension"))
+        .with_capability_groups(vec![CapabilityGroup {
+            interface: None,
+            name: "ops".to_owned(),
+            exposure: AgentExposure::Both,
+            claim: None,
+            instructions: None,
+            entries: vec![CapabilitySpec {
+                name: "hold".to_owned(),
+                description: "holds until detached or cancelled".to_owned(),
+                params_schema: json!({"type": "object"}),
+                exposure: None,
+                locks: Vec::new(),
+                interrupt_policy: InterruptPolicy::Detach,
+                effect: proto::capability::CapabilityEffect::default(),
+                surface: proto::InvocationSurface::Direct,
+            }],
+            requires: Vec::new(),
+        }]);
+
+    let shutdown = CancelToken::new();
+    let sdk_task = tokio::spawn(
+        ExtensionClient::connect(rig.client(ext_token)?, reg)
+            .run(Arc::new(handler), shutdown.clone()),
+    );
+    wait_for_condition("detprobe registered", || async {
+        let caps = admin.runtime().capabilities().await?;
+        Ok(caps
+            .capabilities
+            .iter()
+            .any(|c| c.name == "ext_detprobe_ops__hold"))
+    })
+    .await?;
+
+    // 1. Cooperative detach via Priority::High delivers ctx.detach() without firing ctx.cancel()
+    //    and returns the real structured CapabilityOutput.
+    rig.oracle.push(ScriptedStep::turn(call_turn(
+        "c_det",
+        "ext_detprobe_ops__hold",
+        json!({ "mode": "detach" }),
+    )));
+    rig.oracle
+        .push(ScriptedStep::turn(text_turn("handled sdk detach")));
+
+    let bot = admin
+        .bots()
+        .spawn(
+            &proto::control::BotSpawnRequest::new("det-bot", "SDK detach test")
+                .with_parts(vec![Part::text("start hold")]),
+        )
+        .await?;
+    timeout_op("first hold start", started.notified()).await?;
+
+    admin
+        .bots()
+        .talk(&proto::control::BotTalkRequest {
+            bot_id: bot.id.clone(),
+            parts: vec![Part::text("interrupt cleanly")],
+            priority: Priority::High,
+            idempotency_key: None,
+        })
+        .await?;
+    timeout_op("first detach signal", detach_seen.notified()).await?;
+
+    wait_for_condition("det-bot idle after cooperative detach", || async {
+        Ok(admin
+            .bots()
+            .get(&bot.id)
+            .await?
+            .is_some_and(|b| b.status == proto::store::BotStatus::Idle))
+    })
+    .await?;
+    let events = admin
+        .timeline()
+        .events_since(&format!("bot:{}", bot.id), 0, Some(64))
+        .await?
+        .events;
+    assert!(events.iter().any(|ev| matches!(
+        &ev.kind,
+        EventKind::CapabilityResult { call_id, parts, is_error: false }
+            if call_id == "c_det"
+                && parts.iter().filter_map(Part::as_text).collect::<String>() == "sdk-detached-handle"
+    )));
+
+    // 2. After CapabilityDetach fires ctx.detach(), the inflight entry remains registered so a
+    //    subsequent Bot::stop (CapabilityCancel) still fires ctx.cancel() cleanly.
+    rig.oracle.push(ScriptedStep::turn(call_turn(
+        "c_esc",
+        "ext_detprobe_ops__hold",
+        json!({ "mode": "escalate" }),
+    )));
+    admin
+        .bots()
+        .talk(&proto::control::BotTalkRequest {
+            bot_id: bot.id.clone(),
+            parts: vec![Part::text("start escalate")],
+            priority: Priority::Normal,
+            idempotency_key: None,
+        })
+        .await?;
+    timeout_op("second hold start", started.notified()).await?;
+
+    admin
+        .bots()
+        .talk(&proto::control::BotTalkRequest {
+            bot_id: bot.id.clone(),
+            parts: vec![Part::text("detach first")],
+            priority: Priority::High,
+            idempotency_key: None,
+        })
+        .await?;
+    timeout_op("second detach signal", detach_seen.notified()).await?;
+
+    admin.bots().stop(&bot.id).await?;
+    timeout_op("escalated hard cancel signal", cancel_seen.notified()).await?;
+
+    shutdown.cancel();
+    sdk_task.await?;
+    Ok(())
+}

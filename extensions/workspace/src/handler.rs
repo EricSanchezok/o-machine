@@ -1692,7 +1692,15 @@ impl ExtensionHandler for WorkspaceManager {
                 })?;
                 let res = self
                     .procs
-                    .exec(&workspace_id, dirs, req, owner, ctx.cancel(), Some(&ctx))
+                    .exec(
+                        &workspace_id,
+                        dirs,
+                        req,
+                        owner,
+                        ctx.cancel(),
+                        ctx.detach(),
+                        Some(&ctx),
+                    )
                     .await
                     .map_err(|err| map_handler_err(&err))?;
                 Ok(CapabilityOutput::text(format_exec_output(&res)))
@@ -1710,7 +1718,7 @@ impl ExtensionHandler for WorkspaceManager {
                 }
                 let res = self
                     .procs
-                    .proc(req, &owner, ctx.cancel())
+                    .proc(req, &owner, ctx.cancel(), ctx.detach())
                     .await
                     .map_err(|err| map_handler_err(&err))?;
                 Ok(CapabilityOutput::text(format_proc_output(&res)))
@@ -2539,7 +2547,7 @@ fn exec_capability_spec(
          Stdout and stderr are merged; output exceeding {inline_budget} is head+tail truncated with the full log saved to `spool_path` \
          (readable via `rg`, `sed`, or `tail`). Stdin defaults to `/dev/null` with non-interactive defaults (`CI=true`, `PAGER=cat`, `GIT_TERMINAL_PROMPT=0`); \
          pass `interactive: true` only when sending stdin via `{{{{tool:{TOOL_PROC}}}}}`. Fast commands return immediately on exit; \
-         commands still running past `yield_ms` (default {default_yield_ms} ms) or with `background: true` return `state=running` and `proc_id` and notify you automatically on exit (unless `notify_on_exit: false`; follow up via `{{{{tool:{TOOL_PROC}}}}}` instead of re-running)."
+         commands still running past `yield_ms` (default {default_yield_ms} ms), started with `background: true`, or interrupted by a high-priority incoming message hand off to background (`state=running`, `proc_id`) without terminating the process and notify you automatically on exit (unless `notify_on_exit: false`; follow up via `{{{{tool:{TOOL_PROC}}}}}` instead of re-running)."
     );
     if has_call_cli {
         description.push_str(
@@ -2592,7 +2600,7 @@ fn exec_capability_spec(
         }),
         exposure: None,
         locks: Vec::new(),
-        interrupt_policy: InterruptPolicy::Cancel,
+        interrupt_policy: InterruptPolicy::Detach,
         effect: proto::capability::CapabilityEffect::default(),
         surface: proto::InvocationSurface::Direct,
     }
@@ -2605,7 +2613,7 @@ fn proc_capability_spec(limits: &WorkspaceLimits) -> CapabilitySpec {
         description: "Inspect, interact with, or terminate background processes you spawned. \
                       Omit `id` to list your active and recently exited processes (each showing `workspace_id` and `cwd`). \
                       With `id`, reads incremental output past the last cursor: omitting `wait_ms` (or `0`) polls immediately; \
-                      `wait_ms > 0` returns immediately if unread output is already buffered, otherwise waits cleanly for new output or process exit. \
+                      `wait_ms > 0` returns immediately if unread output is already buffered, otherwise waits cleanly for new output, process exit, or an early handoff (`handoff=detached`) if a high-priority incoming message arrives (keeping the process alive and exit notifications active). \
                       Combine `input` (and optional `eof: true`) with `wait_ms` for interactive commands, or pass `kill: true` to terminate the entire process tree."
             .to_owned(),
         params_schema: json!({
@@ -2628,7 +2636,7 @@ fn proc_capability_spec(limits: &WorkspaceLimits) -> CapabilitySpec {
                     "minimum": 0,
                     "maximum": max_wait_ms,
                     "description": format!(
-                        "Bounded wait window in milliseconds for new output or exit (max {max_wait_ms}; 0 or omitted polls immediately; returns immediately if unread output is already buffered)."
+                        "Bounded wait window in milliseconds for new output or exit (max {max_wait_ms}; 0 or omitted polls immediately; returns immediately if unread output is already buffered or a high-priority incoming message arrives)."
                     )
                 },
                 "kill": {
@@ -2640,9 +2648,9 @@ fn proc_capability_spec(limits: &WorkspaceLimits) -> CapabilitySpec {
         }),
         exposure: None,
         locks: Vec::new(),
-        interrupt_policy: InterruptPolicy::Cancel,
+        interrupt_policy: InterruptPolicy::Detach,
         effect: proto::capability::CapabilityEffect::default(),
-surface: proto::InvocationSurface::Direct,
+        surface: proto::InvocationSurface::Direct,
     }
 }
 
@@ -2921,6 +2929,9 @@ fn format_proc_output(res: &ProcResponse) -> String {
         " elapsed_ms={} silent_for_ms={} stdin_open={}",
         res.elapsed_ms, res.silent_for_ms, res.stdin_open
     );
+    if let Some(ref reason) = res.handoff_reason {
+        let _ = write!(header, " handoff={reason}");
+    }
     if res.skipped_bytes > 0 {
         let _ = write!(header, " skipped_bytes={}", res.skipped_bytes);
     }
