@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v0.1.1] - 2026-12-18
+
+### Features
+
+- **kernel, workspace**: add cooperative `InterruptPolicy::Detach` (`ExtensionFeature::CapabilityDetach` / `ctx.detach`) and unified four-tier priority ladder so `ws__exec` and `ws__proc(wait_ms)` hand work off to background cleanly on `Priority::High`/`Priority::Urgent` arrivals (`c2138c2`)
+- **embodied**: support optional per-alert `cooldown_secs` override on `BodyEvent::Alert` (`79610b7`)
+- **brand**: add O-Machine S2 brand icons and Homie tray/favicon assets (`18965c2`)
+- **release**: add 4-platform Homie desktop installers and version lockstep to the automated release pipeline (`96ca691`)
+
+### Fixes
+
+- **mcp, oracle**: make MCP JSON Schema normalization lossless (preserving `anyOf`/`oneOf`/`allOf`, multi-type & nullable arrays, `additionalProperties` maps, tuples, non-string `enum`/`const`, untyped values, and RFC 6901 `$ref` pointers), adapt Google Gemini wire schemas via `parametersJsonSchema`, align kernel union diagnostics, and fix mixed `string | object` union parsing in `om-call` (`4059a90`)
+- **release**: match tar-relative paths in Homie `.deb` verification (`8bd6e78`)
+
+### Other Changes
+
+- **docs**: redesign the O-Machine homepage, expand illustrations, and add software citation metadata (#25, #26) (`3219af4`, `de9f6fa`)
+- **tests**: prune redundant tests and stabilize barriers, proxy/UDS staging, Homie, server, and CLI suites (`b8baad8`, `57a57f2`, `142e940`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.0...v0.1.1
+
 ## [v0.1.0] - 2026-12-17
 
 First formal `v0.1.0` stable release of O-Machine (`oms`, `om`, `oms-ext-ops`, all 8 official extensions, and Homie desktop/web companion), initiating forward backward-compatibility across `0.1.x` for persisted SQLite/state schemas, wire protocols (`om-ext/1`, HTTP/WS frames, Homie IPC), configuration/environment keys, CLI flags, and versioned extension contracts.
