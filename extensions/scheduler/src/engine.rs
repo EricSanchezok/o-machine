@@ -8,8 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::Duration;
 
 use jiff::tz::TimeZone;
@@ -19,7 +19,7 @@ use proto::capability::{
     link_capability_template, namespace_remote_group,
 };
 use proto::control::{BotSpawnRequest, BotTalkRequest, TimelineSubmitRequest};
-use proto::event::{Part, Priority};
+use proto::event::{Part, Priority, Source};
 use proto::permissions::signal_pattern_matches;
 use proto::policy::{BotPolicy, BotPolicyLayer, MOUNT_POLICY_LAYER, PolicyRule};
 use proto::signal::{CustomSignal, SignalEmitRequest};
@@ -28,7 +28,7 @@ use proto::{BotId, ExtensionConfigSnapshot, Map, SourceId, Value};
 use rand::RngExt as _;
 use sdk::{CancelToken, ControlCallMeta, OMachineClient};
 use serde_json::json;
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, watch};
 use tracing::{debug, info, warn};
 
 use crate::config::SchedulerRuntimeConfig;
@@ -74,6 +74,8 @@ const MAX_AWARENESS_JOBS: usize = 5;
 const MAX_AWARENESS_ALERTS: usize = 2;
 const MAX_AWARENESS_SIGNALS: usize = 12;
 const FORTY_EIGHT_HOURS_MS: i64 = 48 * 60 * 60 * 1_000;
+const PENDING_SUBMIT_TTL_MS: i64 = 15_000;
+const MAX_BOT_STATUS_CACHE_ENTRIES: usize = 256;
 
 /// In-memory snapshot powering sub-millisecond `Zone 3A` `BeforeInfer` context injection with zero
 /// SQLite I/O or network calls on the LLM hot path.
@@ -257,6 +259,18 @@ impl AwarenessSnapshot {
 }
 
 fn format_awareness_schedule(job: &JobRecord, tz: &TimeZone, now: i64) -> String {
+    if job.pending_coalesce {
+        return match job.next_fire_at_ms {
+            Some(next_ms) => {
+                let rel = format_relative_secs((next_ms - now) / 1_000);
+                format!(
+                    "pending (fires when idle); next {} ({rel})",
+                    format_compact_local(next_ms, tz)
+                )
+            }
+            None => "pending (fires when idle)".to_owned(),
+        };
+    }
     match (&job.trigger, job.next_fire_at_ms) {
         (TriggerSpec::Signal { pattern, .. }, Some(timeout_ms)) => {
             let rel = format_relative_secs((timeout_ms - now) / 1_000);
@@ -298,6 +312,231 @@ fn clamp_awareness_xml(mut text: String, max_bytes: usize) -> String {
     text
 }
 
+/// Per-key async lock table serializing mutations and dispatches on the same job (or upsert key)
+/// without blocking unrelated jobs, signal callbacks, or network HTTP calls.
+#[derive(Default)]
+struct PerJobLocks {
+    map: StdMutex<HashMap<String, Weak<Mutex<()>>>>,
+}
+
+impl PerJobLocks {
+    fn lock_arc(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(weak) = map.get(key)
+            && let Some(existing) = weak.upgrade()
+        {
+            return existing;
+        }
+        if map.len() >= 64 {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        let arc = Arc::new(Mutex::new(()));
+        map.insert(key.to_owned(), Arc::downgrade(&arc));
+        arc
+    }
+
+    async fn acquire(&self, key: &str) -> OwnedMutexGuard<()> {
+        self.lock_arc(key).lock_owned().await
+    }
+}
+
+/// Atomic connection/reconciliation session gate preventing out-of-order disconnect/reconnect races.
+#[derive(Default)]
+struct ConnectionGate {
+    next_token: u64,
+    active_token: u64,
+    latest_epoch: u64,
+}
+
+/// Live status of one in-flight Foreground trajectory tracked by `turn_id`.
+#[derive(Debug, Clone, Copy)]
+struct ActiveFgTurn {
+    started_at_ms: i64,
+    has_human_input: bool,
+}
+
+/// Tracks concurrent ADR 0030 Foreground trajectories by `turn_id` plus short-lived optimistic
+/// `timeline.submit` markers so concurrent turns never clobber busyness or human-activity signals.
+#[derive(Default)]
+struct ForegroundTurnTracker {
+    active: HashMap<u64, ActiveFgTurn>,
+    next_submit_token: u64,
+    pending_submits: Vec<(u64, i64)>,
+}
+
+impl ForegroundTurnTracker {
+    fn prune_expired(&mut self, now: i64) {
+        self.active
+            .retain(|_, turn| now.saturating_sub(turn.started_at_ms) < FOREGROUND_IN_FLIGHT_TTL_MS);
+        self.pending_submits
+            .retain(|(_, ts)| now.saturating_sub(*ts) < PENDING_SUBMIT_TTL_MS);
+    }
+
+    fn register_before_infer(&mut self, turn_id: Option<u64>, now: i64, is_human: bool) {
+        self.prune_expired(now);
+        if !is_human && !self.pending_submits.is_empty() {
+            self.pending_submits.remove(0);
+        }
+        let key = turn_id.unwrap_or(0);
+        self.active
+            .entry(key)
+            .and_modify(|turn| {
+                turn.started_at_ms = now;
+                turn.has_human_input |= is_human;
+            })
+            .or_insert(ActiveFgTurn {
+                started_at_ms: now,
+                has_human_input: is_human,
+            });
+    }
+
+    fn begin_submit(&mut self, now: i64) -> u64 {
+        self.prune_expired(now);
+        self.next_submit_token = self.next_submit_token.saturating_add(1);
+        let token = self.next_submit_token;
+        self.pending_submits.push((token, now));
+        token
+    }
+
+    fn cancel_submit(&mut self, token: u64) {
+        self.pending_submits.retain(|(t, _)| *t != token);
+    }
+
+    fn finish_turn(&mut self, turn_id: u64, now: i64) -> (bool, bool) {
+        self.prune_expired(now);
+        let removed = self
+            .active
+            .remove(&turn_id)
+            .or_else(|| self.active.remove(&0));
+        if removed.is_none() && !self.pending_submits.is_empty() {
+            self.pending_submits.remove(0);
+        }
+        let had_human = removed.is_some_and(|turn| turn.has_human_input);
+        let now_idle = self.active.is_empty() && self.pending_submits.is_empty();
+        (had_human, now_idle)
+    }
+
+    fn is_busy(&mut self, now: i64) -> bool {
+        self.prune_expired(now);
+        !self.active.is_empty() || !self.pending_submits.is_empty()
+    }
+
+    fn next_expiry_ms(&mut self, now: i64) -> Option<i64> {
+        self.prune_expired(now);
+        let active_exp = self
+            .active
+            .values()
+            .map(|t| t.started_at_ms.saturating_add(FOREGROUND_IN_FLIGHT_TTL_MS))
+            .min();
+        let submit_exp = self
+            .pending_submits
+            .iter()
+            .map(|(_, ts)| ts.saturating_add(PENDING_SUBMIT_TTL_MS))
+            .min();
+        match (active_exp, submit_exp) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.active.clear();
+        self.pending_submits.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrackedBotStatus {
+    status: BotStatus,
+    epoch: u64,
+}
+
+/// Epoch-stamped live Bot status cache preventing fast `BotStatusChanged` signals from being
+/// overwritten by slow HTTP `bot.talk` / `bot.spawn` rollbacks without holding a global lock.
+#[derive(Default)]
+struct BotStatusCache {
+    next_epoch: u64,
+    entries: HashMap<BotId, TrackedBotStatus>,
+}
+
+impl BotStatusCache {
+    fn get(&self, bot_id: &BotId) -> Option<BotStatus> {
+        self.entries.get(bot_id).map(|e| e.status)
+    }
+
+    fn set(&mut self, bot_id: BotId, status: BotStatus) -> u64 {
+        self.next_epoch = self.next_epoch.saturating_add(1);
+        let epoch = self.next_epoch;
+        self.entries
+            .insert(bot_id, TrackedBotStatus { status, epoch });
+        if self.entries.len() > MAX_BOT_STATUS_CACHE_ENTRIES {
+            // Keep live statuses and the newest Closed tombstones for ephemeral-bot fast-finish checks.
+            let mut closed: Vec<(u64, BotId)> = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.status == BotStatus::Closed)
+                .map(|(id, entry)| (entry.epoch, id.clone()))
+                .collect();
+            closed.sort_by_key(|(ep, _)| *ep);
+            let excess = self
+                .entries
+                .len()
+                .saturating_sub(MAX_BOT_STATUS_CACHE_ENTRIES);
+            for (_, id) in closed.into_iter().take(excess) {
+                self.entries.remove(&id);
+            }
+        }
+        epoch
+    }
+
+    fn mark_running_optimistic(&mut self, bot_id: BotId) -> (Option<BotStatus>, u64) {
+        let prev = self.get(&bot_id);
+        let epoch = self.set(bot_id, BotStatus::Running);
+        (prev, epoch)
+    }
+
+    fn rollback_if_unchanged(
+        &mut self,
+        bot_id: &BotId,
+        expected_epoch: u64,
+        prev: Option<BotStatus>,
+    ) {
+        if self
+            .entries
+            .get(bot_id)
+            .is_none_or(|e| e.epoch != expected_epoch)
+        {
+            return;
+        }
+        match prev {
+            Some(status) => {
+                self.set(bot_id.clone(), status);
+            }
+            None => {
+                self.entries.remove(bot_id);
+            }
+        }
+    }
+
+    fn any_running(&self) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.status == BotStatus::Running)
+    }
+
+    fn active_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| matches!(entry.status, BotStatus::Running | BotStatus::Idle))
+            .count()
+    }
+}
+
 /// Core scheduling runtime coordinating durable SQLite jobs, `jiff` time evaluation, signal
 /// triggers, Bot lifecycle reaping, managed Heartbeat, and Control/Capability operations.
 pub(crate) struct SchedulerEngine {
@@ -308,16 +547,15 @@ pub(crate) struct SchedulerEngine {
     live_config: RwLock<SchedulerRuntimeConfig>,
     config_revision: AtomicU64,
     awareness: RwLock<AwarenessSnapshot>,
-    bot_statuses: RwLock<HashMap<BotId, BotStatus>>,
-    fg_in_flight_since_ms: AtomicI64,
-    fg_turn_has_external_input: AtomicBool,
+    bot_statuses: RwLock<BotStatusCache>,
+    fg_tracker: StdMutex<ForegroundTurnTracker>,
     last_external_fg_activity_ms: AtomicI64,
     first_boot_ms: i64,
     last_retention_sweep_ms: AtomicI64,
     reconcile_lock: Mutex<()>,
-    latest_connect_epoch: AtomicU64,
+    connection_gate: StdMutex<ConnectionGate>,
     connected_tx: watch::Sender<bool>,
-    dispatch_lock: Mutex<()>,
+    job_locks: PerJobLocks,
     wake_notify: Arc<Notify>,
     cancel: CancelToken,
     worker_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -372,16 +610,15 @@ impl SchedulerEngine {
             live_config: RwLock::new(fallback_config.clone()),
             config_revision: AtomicU64::new(0),
             awareness: RwLock::new(AwarenessSnapshot::new(fallback_config)),
-            bot_statuses: RwLock::new(HashMap::new()),
-            fg_in_flight_since_ms: AtomicI64::new(0),
-            fg_turn_has_external_input: AtomicBool::new(false),
+            bot_statuses: RwLock::new(BotStatusCache::default()),
+            fg_tracker: StdMutex::new(ForegroundTurnTracker::default()),
             last_external_fg_activity_ms: AtomicI64::new(saved_activity),
             first_boot_ms,
             last_retention_sweep_ms: AtomicI64::new(0),
             reconcile_lock: Mutex::new(()),
-            latest_connect_epoch: AtomicU64::new(0),
+            connection_gate: StdMutex::new(ConnectionGate::default()),
             connected_tx,
-            dispatch_lock: Mutex::new(()),
+            job_locks: PerJobLocks::default(),
             wake_notify: Arc::new(Notify::new()),
             cancel: CancelToken::new(),
             worker_handle: Mutex::new(None),
@@ -409,7 +646,24 @@ impl SchedulerEngine {
 
     /// Updates the connection/reconciliation gate observed by `run_loop`.
     pub(crate) fn set_connected(&self, ready: bool) {
+        let mut gate = self
+            .connection_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !ready {
+            gate.active_token = 0;
+        }
         let _ = self.connected_tx.send(ready);
+    }
+
+    /// Invoked immediately when the Extension Plane transport disconnects or closes so `run_loop`
+    /// pauses before attempting dispatches against a dead host link.
+    pub(crate) fn on_disconnected(&self) {
+        self.set_connected(false);
+        self.fg_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Returns `true` when the engine has completed connect + config sync + reconciliation and is
@@ -449,21 +703,23 @@ impl SchedulerEngine {
         (v > 0).then_some(v)
     }
 
-    /// Renders the `<1 ms` in-memory `Zone 3A` `<scheduler_context>` block and records whether a
-    /// `Foreground` turn contains real external (non-scheduler) input.
+    /// Renders the `<1 ms` in-memory `Zone 3A` `<scheduler_context>` block and records active
+    /// `Foreground` trajectories and whether each turn carries genuine human/external input.
     pub(crate) fn handle_before_infer(
         &self,
         actor: &Actor,
+        turn_id: Option<u64>,
+        trigger_sources: &[Source],
         trigger_parts: &[Part],
         now: i64,
         remaining_bytes: usize,
     ) -> Option<String> {
         if matches!(actor, Actor::Foreground) {
-            self.fg_in_flight_since_ms.store(now, Ordering::Release);
-            if has_external_non_scheduler_input(trigger_parts, &self.own_source_id) {
-                self.fg_turn_has_external_input
-                    .store(true, Ordering::Release);
-            }
+            let is_human = is_real_human_input(trigger_sources, trigger_parts, &self.own_source_id);
+            self.fg_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .register_before_infer(turn_id, now, is_human);
         }
         let guard = self
             .awareness
@@ -541,60 +797,96 @@ impl SchedulerEngine {
         );
     }
 
-    /// Runs startup / reconnect reconciliation: pauses `run_loop`, syncs host config, holds
-    /// `dispatch_lock` atomically across Bot roster sync, stale `active_ephemeral_bot_id` cleanup,
-    /// managed Heartbeat upsert, and misfire recovery, then opens the `connected_and_reconciled`
-    /// gate.
+    /// Runs startup / reconnect reconciliation: pauses `run_loop`, syncs host config, reconciles
+    /// Bot roster + stale `active_ephemeral_bot_id` + managed Heartbeat + misfires using per-job
+    /// locks (never holding a global lock across network I/O), opens the connection gate if still
+    /// on the active session token, and drains any ready `pending_coalesce` jobs.
     pub(crate) async fn reconcile_on_connect(&self, epoch: u64) {
-        self.latest_connect_epoch.fetch_max(epoch, Ordering::AcqRel);
-        self.set_connected(false);
+        let session_token = {
+            let mut gate = self
+                .connection_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if epoch < gate.latest_epoch {
+                return;
+            }
+            gate.latest_epoch = epoch;
+            gate.next_token = gate.next_token.saturating_add(1).max(1);
+            gate.active_token = gate.next_token;
+            let _ = self.connected_tx.send(false);
+            gate.active_token
+        };
+        // Pre-disconnect in-flight Foreground turns belong to the previous transport session.
+        self.fg_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
 
         let _reconcile_guard = self.reconcile_lock.lock().await;
-        if self.cancel.is_cancelled() || epoch < self.latest_connect_epoch.load(Ordering::Acquire) {
+        if self.cancel.is_cancelled() || !self.is_active_session_token(session_token) {
             return;
         }
 
         self.sync_config_on_connect().await;
-
-        {
-            let _guard = self.dispatch_lock.lock().await;
-            self.reconcile_bots_locked().await;
-            let cfg = self.current_config();
-            if let Err(err) = self.reconcile_managed_heartbeat_locked(&cfg).await {
-                warn!(error = %err, "startup managed Heartbeat reconciliation failed");
-            }
-            self.run_misfire_recovery_locked().await;
+        if self.cancel.is_cancelled() || !self.is_active_session_token(session_token) {
+            return;
         }
+
+        self.reconcile_bots().await;
+        let cfg = self.current_config();
+        if let Err(err) = self.reconcile_managed_heartbeat(&cfg).await {
+            warn!(error = %err, "startup managed Heartbeat reconciliation failed");
+        }
+        self.run_misfire_recovery().await;
 
         self.refresh_awareness_cache().await;
         self.refresh_watchable_signals().await;
 
-        if !self.cancel.is_cancelled() && epoch >= self.latest_connect_epoch.load(Ordering::Acquire)
-        {
-            self.set_connected(true);
+        let opened = {
+            let gate = self
+                .connection_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.cancel.is_cancelled() && gate.active_token == session_token {
+                let _ = self.connected_tx.send(true);
+                true
+            } else {
+                false
+            }
+        };
+        if opened {
+            self.drain_ready_coalesced_jobs(true).await;
             self.wake_notify.notify_one();
         }
     }
 
-    /// Reconciles Bot roster and ephemeral-Bot locks after a `Fact` channel lag notification.
+    fn is_active_session_token(&self, token: u64) -> bool {
+        let gate = self
+            .connection_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gate.active_token == token && token != 0
+    }
+
+    /// Reconciles Bot roster, ephemeral-Bot locks, and ready `pending_coalesce` jobs after a
+    /// `Fact` channel lag notification.
     pub(crate) async fn reconcile_bots_after_lag(&self) {
-        let guard = self.dispatch_lock.lock().await;
-        self.reconcile_bots_locked().await;
-        drop(guard);
+        self.reconcile_bots().await;
         self.refresh_awareness_cache().await;
+        self.drain_ready_coalesced_jobs(false).await;
         self.wake_notify.notify_one();
     }
 
-    async fn reconcile_bots_locked(&self) {
+    async fn reconcile_bots(&self) {
         // 1. Refresh roster statuses.
         match self.omachine.bots().roster().await {
             Ok(bots) => {
-                let mut map = self
+                let mut cache = self
                     .bot_statuses
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for summary in bots {
-                    map.insert(summary.id, summary.status);
+                    cache.set(summary.id, summary.status);
                 }
             }
             Err(err) => {
@@ -602,9 +894,9 @@ impl SchedulerEngine {
             }
         }
 
-        // 2. Reconcile persisted `active_ephemeral_bot_id` locks so restarts never wedge jobs.
+        // 2. Reconcile persisted `active_ephemeral_bot_id` locks so restarts/lag never wedge jobs.
         if let Ok(jobs) = self.store.list_jobs_with_active_ephemeral_bot().await {
-            for mut job in jobs {
+            for job in jobs {
                 let Some(bot_id) = job.active_ephemeral_bot_id.clone() else {
                     continue;
                 };
@@ -615,22 +907,17 @@ impl SchedulerEngine {
                             BotStatus::Running => {}
                             BotStatus::Idle | BotStatus::Failed | BotStatus::Cancelled => {
                                 let _ = self.omachine.bots().close(&bot_id).await;
-                                self.set_bot_status(bot_id, BotStatus::Closed);
-                                job.active_ephemeral_bot_id = None;
-                                job.updated_at_ms = now_ms();
-                                let _ = self.store.update_job(job).await;
+                                self.set_bot_status(bot_id.clone(), BotStatus::Closed);
+                                self.clear_ephemeral_bot_lock(&job.id, &bot_id).await;
                             }
                             BotStatus::Closed => {
-                                job.active_ephemeral_bot_id = None;
-                                job.updated_at_ms = now_ms();
-                                let _ = self.store.update_job(job).await;
+                                self.clear_ephemeral_bot_lock(&job.id, &bot_id).await;
                             }
                         }
                     }
                     Ok(None) => {
-                        job.active_ephemeral_bot_id = None;
-                        job.updated_at_ms = now_ms();
-                        let _ = self.store.update_job(job).await;
+                        self.set_bot_status(bot_id.clone(), BotStatus::Closed);
+                        self.clear_ephemeral_bot_lock(&job.id, &bot_id).await;
                     }
                     Err(err) => {
                         debug!(
@@ -644,42 +931,57 @@ impl SchedulerEngine {
             }
         }
 
-        // 3. Reconcile active persistent Bot targets (including non-roster Bots) and reap closed ones.
-        if let Ok(active_jobs) = self.store.list_active_jobs().await {
+        // 3. Reconcile all live (active + paused) persistent Bot targets and reap closed ones.
+        if let Ok(live_bot_jobs) = self.store.list_live_bot_target_jobs().await {
             let mut checked: HashMap<BotId, BotStatus> = HashMap::new();
-            for job in active_jobs {
-                let Some(bot_id) = job.target.target_bot_id() else {
+            for job in live_bot_jobs {
+                let Some(bot_id) = job.target.target_bot_id().cloned() else {
                     continue;
                 };
-                if let Some(&status) = checked.get(bot_id) {
-                    if status == BotStatus::Closed {
-                        let _ = self.reap_closed_bot_job_locked(job, now_ms()).await;
-                    }
-                    continue;
-                }
-                match self.omachine.bots().get(bot_id).await {
-                    Ok(Some(rec)) => {
-                        self.set_bot_status(bot_id.clone(), rec.status);
-                        checked.insert(bot_id.clone(), rec.status);
-                        if rec.status == BotStatus::Closed {
-                            let _ = self.reap_closed_bot_job_locked(job, now_ms()).await;
+                let status = if let Some(&cached) = checked.get(&bot_id) {
+                    cached
+                } else {
+                    match self.omachine.bots().get(&bot_id).await {
+                        Ok(Some(rec)) => {
+                            self.set_bot_status(bot_id.clone(), rec.status);
+                            checked.insert(bot_id.clone(), rec.status);
+                            rec.status
+                        }
+                        Ok(None) => {
+                            self.set_bot_status(bot_id.clone(), BotStatus::Closed);
+                            checked.insert(bot_id.clone(), BotStatus::Closed);
+                            BotStatus::Closed
+                        }
+                        Err(err) => {
+                            debug!(bot_id = %bot_id, error = %err, "non-fatal: bot.get failed on startup");
+                            continue;
                         }
                     }
-                    Ok(None) => {
-                        self.set_bot_status(bot_id.clone(), BotStatus::Closed);
-                        checked.insert(bot_id.clone(), BotStatus::Closed);
-                        let _ = self.reap_closed_bot_job_locked(job, now_ms()).await;
-                    }
-                    Err(err) => {
-                        debug!(bot_id = %bot_id, error = %err, "non-fatal: bot.get failed on startup");
-                    }
+                };
+                if status == BotStatus::Closed {
+                    let _ = self.reap_closed_bot_job(&job.id, now_ms()).await;
                 }
             }
         }
     }
 
+    async fn clear_ephemeral_bot_lock(&self, job_id: &str, bot_id: &BotId) -> bool {
+        let _job_guard = self.job_locks.acquire(job_id).await;
+        let Ok(Some(mut job)) = self.store.get_job(job_id).await else {
+            return false;
+        };
+        if job.active_ephemeral_bot_id.as_ref() != Some(bot_id) {
+            return false;
+        }
+        let should_coalesce = job.pending_coalesce && job.status == JobStatus::Active;
+        job.active_ephemeral_bot_id = None;
+        job.updated_at_ms = now_ms();
+        let _ = self.store.update_job(job).await;
+        should_coalesce
+    }
+
     async fn reconcile_managed_heartbeat(&self, cfg: &SchedulerRuntimeConfig) -> Result<()> {
-        let _guard = self.dispatch_lock.lock().await;
+        let _hb_guard = self.job_locks.acquire(HEARTBEAT_JOB_KEY).await;
         self.reconcile_managed_heartbeat_locked(cfg).await
     }
 
@@ -799,49 +1101,30 @@ impl SchedulerEngine {
         Ok(())
     }
 
-    /// Handles `Signal::TurnFinished` for `Foreground` (serialized under `dispatch_lock`:
-    /// clearing `in_flight`, committing real external activity for `idle` triggers, and draining
-    /// `pending_coalesce`).
-    pub(crate) async fn on_turn_finished(&self, actor: &Actor) {
+    /// Handles `Signal::TurnFinished` for `Foreground`: removes only `turn_id` from
+    /// [`ForegroundTurnTracker`], commits genuine human activity for `idle` triggers, and drains
+    /// `pending_coalesce` Foreground jobs strictly once all concurrent trajectories have finished.
+    pub(crate) async fn on_turn_finished(&self, actor: &Actor, turn_id: u64) {
         if !matches!(actor, Actor::Foreground) {
             return;
         }
         let now = now_ms();
-        let (idle_changed, coalesced_ids) = {
-            let _guard = self.dispatch_lock.lock().await;
-            self.fg_in_flight_since_ms.store(0, Ordering::Release);
+        let (had_human_input, now_idle) = self
+            .fg_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish_turn(turn_id, now);
 
-            // Commit external user activity ONLY if this turn contained non-scheduler input.
-            let idle_changed = if self
-                .fg_turn_has_external_input
-                .swap(false, Ordering::AcqRel)
-            {
-                self.last_external_fg_activity_ms
-                    .store(now, Ordering::Release);
-                let _ = self
-                    .store
-                    .set_meta(META_LAST_EXTERNAL_FG_ACTIVITY_MS, &now.to_string())
-                    .await;
-                self.arm_idle_jobs_after_activity_locked(now).await
-            } else {
-                false
-            };
-
-            let coalesced_ids = self
+        let idle_changed = if had_human_input {
+            self.last_external_fg_activity_ms
+                .store(now, Ordering::Release);
+            let _ = self
                 .store
-                .list_active_jobs()
-                .await
-                .map(|jobs| {
-                    jobs.into_iter()
-                        .filter(|j| {
-                            j.pending_coalesce && matches!(j.target, TargetSpec::Foreground { .. })
-                        })
-                        .map(|j| j.id)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-
-            (idle_changed, coalesced_ids)
+                .set_meta(META_LAST_EXTERNAL_FG_ACTIVITY_MS, &now.to_string())
+                .await;
+            self.arm_idle_jobs_after_activity(now).await
+        } else {
+            false
         };
 
         if idle_changed {
@@ -849,18 +1132,66 @@ impl SchedulerEngine {
             self.wake_notify.notify_one();
         }
 
-        // Fire any coalesced Foreground jobs now that Foreground is idle.
-        for job_id in coalesced_ids {
-            self.dispatch_coalesced_job(&job_id).await;
+        if now_idle {
+            let coalesced_ids: Vec<String> = self
+                .store
+                .list_pending_coalesce_jobs()
+                .await
+                .map(|jobs| {
+                    jobs.into_iter()
+                        .filter(|j| matches!(j.target, TargetSpec::Foreground { .. }))
+                        .map(|j| j.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for job_id in coalesced_ids {
+                self.dispatch_coalesced_job(&job_id, false).await;
+            }
         }
     }
 
-    async fn arm_idle_jobs_after_activity_locked(&self, activity_ms: i64) -> bool {
+    fn arm_idle_next_fire_ms(
+        &self,
+        trigger: &TriggerSpec,
+        last_fired_at_ms: Option<i64>,
+        now: i64,
+    ) -> Option<i64> {
+        let TriggerSpec::Idle {
+            idle_secs,
+            cooldown_secs,
+        } = trigger
+        else {
+            return None;
+        };
+        let last_act = self.last_external_fg_activity_ms()?;
+        if last_fired_at_ms.is_some_and(|lf| lf >= last_act) {
+            return None;
+        }
+        let idle_due = last_act.saturating_add(secs_to_ms(*idle_secs));
+        let cooldown_due =
+            last_fired_at_ms.map_or(0, |lf| lf.saturating_add(secs_to_ms(*cooldown_secs)));
+        let target_due = idle_due.max(cooldown_due);
+        (target_due > now).then_some(target_due)
+    }
+
+    async fn arm_idle_jobs_after_activity(&self, activity_ms: i64) -> bool {
         let Ok(active_jobs) = self.store.list_active_jobs().await else {
             return false;
         };
+        let idle_ids: Vec<String> = active_jobs
+            .into_iter()
+            .filter(|j| matches!(j.trigger, TriggerSpec::Idle { .. }))
+            .map(|j| j.id)
+            .collect();
         let mut changed = false;
-        for mut job in active_jobs {
+        for job_id in idle_ids {
+            let _job_guard = self.job_locks.acquire(&job_id).await;
+            let Ok(Some(mut job)) = self.store.get_job(&job_id).await else {
+                continue;
+            };
+            if job.status != JobStatus::Active {
+                continue;
+            }
             let TriggerSpec::Idle {
                 idle_secs,
                 cooldown_secs,
@@ -884,97 +1215,108 @@ impl SchedulerEngine {
         changed
     }
 
-    /// Handles `Signal::BotStatusChanged`: serialized under `dispatch_lock`, updates live status
-    /// cache, reaps closed Bots, auto-closes completed ephemeral Bots, and triggers
-    /// `pending_coalesce` jobs when a Bot returns to `Idle`.
+    /// Handles `Signal::BotStatusChanged`: updates epoch-stamped live status cache immediately
+    /// without global HTTP locking, reaps closed Bots, auto-closes completed ephemeral Bots, and
+    /// drains `pending_coalesce` jobs whenever a target Bot leaves `Running`.
     pub(crate) async fn on_bot_status_changed(&self, bot_id: &BotId, status: BotStatus) {
         let now = now_ms();
+        self.set_bot_status(bot_id.clone(), status);
 
         let mut coalesce_job_ids: Vec<String> = Vec::new();
-        {
-            let _guard = self.dispatch_lock.lock().await;
-            self.set_bot_status(bot_id.clone(), status);
+        let mut reaped_any = false;
 
-            // 1. Check ephemeral Bot completion/termination -> deterministic `bot.close`.
-            if matches!(
-                status,
-                BotStatus::Idle | BotStatus::Failed | BotStatus::Cancelled | BotStatus::Closed
-            ) && let Ok(eph_jobs) = self.store.list_jobs_with_active_ephemeral_bot().await
-            {
-                for mut job in eph_jobs {
-                    if job.active_ephemeral_bot_id.as_ref() != Some(bot_id) {
-                        continue;
+        // 1. Check ephemeral Bot completion/termination -> deterministic `bot.close`.
+        if matches!(
+            status,
+            BotStatus::Idle | BotStatus::Failed | BotStatus::Cancelled | BotStatus::Closed
+        ) && let Ok(eph_jobs) = self.store.list_jobs_with_active_ephemeral_bot().await
+        {
+            for job in eph_jobs {
+                if job.active_ephemeral_bot_id.as_ref() != Some(bot_id) {
+                    continue;
+                }
+                if status != BotStatus::Closed {
+                    if let Err(err) = self.omachine.bots().close(bot_id).await {
+                        debug!(
+                            bot_id = %bot_id,
+                            job_id = %job.id,
+                            error = %err,
+                            "non-fatal: ephemeral bot close returned error"
+                        );
+                    } else {
+                        self.set_bot_status(bot_id.clone(), BotStatus::Closed);
                     }
-                    if status != BotStatus::Closed {
-                        if let Err(err) = self.omachine.bots().close(bot_id).await {
-                            debug!(
-                                bot_id = %bot_id,
-                                job_id = %job.id,
-                                error = %err,
-                                "non-fatal: ephemeral bot close returned error"
-                            );
-                        } else {
-                            self.set_bot_status(bot_id.clone(), BotStatus::Closed);
-                        }
-                    }
-                    let should_coalesce = job.pending_coalesce && job.status == JobStatus::Active;
-                    let job_id = job.id.clone();
-                    job.active_ephemeral_bot_id = None;
-                    job.updated_at_ms = now;
-                    let _ = self.store.update_job(job).await;
-                    if should_coalesce {
-                        coalesce_job_ids.push(job_id);
+                }
+                if self.clear_ephemeral_bot_lock(&job.id, bot_id).await {
+                    coalesce_job_ids.push(job.id);
+                }
+                reaped_any = true;
+            }
+        }
+
+        // 2. Reap persistent Bot targets on `Closed`, or drain `pending_coalesce` whenever the
+        //    persistent Bot leaves `Running` (`Idle | Failed | Cancelled`).
+        if status == BotStatus::Closed {
+            if let Ok(bot_jobs) = self.store.list_live_jobs_for_bot(bot_id).await {
+                for job in bot_jobs {
+                    if self.reap_closed_bot_job(&job.id, now).await.is_ok() {
+                        reaped_any = true;
                     }
                 }
             }
-
-            // 2. Reap persistent Bot targets when `BotStatus::Closed`.
-            if status == BotStatus::Closed {
-                if let Ok(bot_jobs) = self.store.list_live_jobs_for_bot(bot_id).await {
-                    for job in bot_jobs {
-                        let _ = self.reap_closed_bot_job_locked(job, now).await;
-                    }
-                }
-            } else if status == BotStatus::Idle
-                && let Ok(bot_jobs) = self.store.list_live_jobs_for_bot(bot_id).await
-            {
-                for job in bot_jobs {
-                    if job.status == JobStatus::Active && job.pending_coalesce {
-                        coalesce_job_ids.push(job.id);
-                    }
+        } else if matches!(
+            status,
+            BotStatus::Idle | BotStatus::Failed | BotStatus::Cancelled
+        ) && let Ok(bot_jobs) = self.store.list_live_jobs_for_bot(bot_id).await
+        {
+            for job in bot_jobs {
+                if job.status == JobStatus::Active && job.pending_coalesce {
+                    coalesce_job_ids.push(job.id);
                 }
             }
         }
 
-        self.refresh_awareness_cache().await;
+        if reaped_any {
+            self.refresh_awareness_cache().await;
+        }
         for job_id in coalesce_job_ids {
-            self.dispatch_coalesced_job(&job_id).await;
+            self.dispatch_coalesced_job(&job_id, false).await;
         }
     }
 
-    async fn reap_closed_bot_job_locked(&self, mut job: JobRecord, now: i64) -> Result<()> {
-        let on_close = match &job.target {
-            TargetSpec::Bot { on_bot_close, .. } => *on_bot_close,
-            _ => return Ok(()),
-        };
-        let action = match on_close {
-            OnBotClose::Cancel => {
-                job.status = JobStatus::Cancelled;
-                job.pause_reason = Some("bot_closed".to_owned());
-                "cancelled"
+    async fn reap_closed_bot_job(&self, job_id: &str, now: i64) -> Result<()> {
+        let updated = {
+            let _job_guard = self.job_locks.acquire(job_id).await;
+            let Some(mut job) = self.store.get_job(job_id).await? else {
+                return Ok(());
+            };
+            if !job.status.is_live() {
+                return Ok(());
             }
-            OnBotClose::Pause => {
-                job.status = JobStatus::Paused;
-                job.pause_reason = Some("bot_closed".to_owned());
-                "paused"
-            }
+            let on_close = match &job.target {
+                TargetSpec::Bot { on_bot_close, .. } => *on_bot_close,
+                _ => return Ok(()),
+            };
+            let action = match on_close {
+                OnBotClose::Cancel => {
+                    job.status = JobStatus::Cancelled;
+                    job.pause_reason = Some("bot_closed".to_owned());
+                    "cancelled"
+                }
+                OnBotClose::Pause => {
+                    job.status = JobStatus::Paused;
+                    job.pause_reason = Some("bot_closed".to_owned());
+                    "paused"
+                }
+            };
+            job.next_fire_at_ms = None;
+            job.pending_coalesce = false;
+            job.pending_delivery = None;
+            job.updated_at_ms = now;
+            let updated = self.store.update_job(job).await?;
+            (action, updated)
         };
-        job.next_fire_at_ms = None;
-        job.pending_coalesce = false;
-        job.pending_delivery = None;
-        job.updated_at_ms = now;
-        let updated = self.store.update_job(job).await?;
-        self.emit_job_changed(action, &updated, None).await;
+        self.emit_job_changed(updated.0, &updated.1, None).await;
         Ok(())
     }
 
@@ -1020,7 +1362,7 @@ impl SchedulerEngine {
         let signal_summary = build_signal_summary(custom);
         let parent_id = parent_signal_id.unwrap_or(&custom.id);
         for job_id in matching_ids {
-            let _guard = self.dispatch_lock.lock().await;
+            let job_guard = self.job_locks.acquire(&job_id).await;
             let Ok(Some(job)) = self.store.get_job(&job_id).await else {
                 continue;
             };
@@ -1060,6 +1402,7 @@ impl SchedulerEngine {
                     false,
                     Some(signal_summary.clone()),
                     Some(parent_id),
+                    job_guard,
                 )
                 .await;
         }
@@ -1067,19 +1410,101 @@ impl SchedulerEngine {
         self.wake_notify.notify_one();
     }
 
-    async fn dispatch_coalesced_job(&self, job_id: &str) {
-        let guard = self.dispatch_lock.lock().await;
+    async fn drain_ready_coalesced_jobs(&self, apply_misfire_policy: bool) {
+        if self.cancel.is_cancelled() || !self.is_connected_and_reconciled() {
+            return;
+        }
+        let Ok(pending_jobs) = self.store.list_pending_coalesce_jobs().await else {
+            return;
+        };
+        if pending_jobs.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let ready_ids: Vec<String> = pending_jobs
+            .into_iter()
+            .filter(|job| apply_misfire_policy || !self.is_target_busy(job, now))
+            .map(|job| job.id)
+            .collect();
+        for job_id in ready_ids {
+            if self.cancel.is_cancelled() || !self.is_connected_and_reconciled() {
+                break;
+            }
+            self.dispatch_coalesced_job(&job_id, apply_misfire_policy)
+                .await;
+        }
+    }
+
+    async fn dispatch_coalesced_job(&self, job_id: &str, apply_misfire_policy: bool) {
+        let job_guard = self.job_locks.acquire(job_id).await;
         let Ok(Some(mut job)) = self.store.get_job(job_id).await else {
             return;
         };
         if job.status != JobStatus::Active || !job.pending_coalesce {
             return;
         }
-        job.pending_coalesce = false;
         let now = now_ms();
-        let scheduled_for = job.last_fired_at_ms.unwrap_or(now);
+        let scheduled_for = resolve_coalesced_scheduled_ms(&job, now);
         let (reason, idem_key, signal_summary, parent_signal_id) =
-            resolve_pending_or_coalesced_fire(&job, now);
+            resolve_pending_or_coalesced_fire(&job, scheduled_for);
+
+        if apply_misfire_policy {
+            let cfg = self.current_config();
+            let grace_ms = secs_to_ms(cfg.default_misfire_grace_secs);
+            let lag_ms = now.saturating_sub(scheduled_for);
+            if lag_ms > 5_000 {
+                let should_skip = match job.misfire_policy {
+                    MisfirePolicy::RunOnce => false,
+                    MisfirePolicy::SkipAll => true,
+                    MisfirePolicy::SkipStale => lag_ms > grace_ms,
+                };
+                if should_skip {
+                    let run = JobRunRecord {
+                        run_id: next_run_id(),
+                        job_id: job.id.clone(),
+                        scheduled_for_ms: scheduled_for,
+                        fired_at_ms: now,
+                        outcome: RunOutcome::SkippedMisfire,
+                        fired_reason: reason,
+                        idempotency_key: idem_key,
+                        receipt: None,
+                        signal_summary,
+                        error_message: Some(format!(
+                            "missed coalesced fire by {} (misfire_policy={})",
+                            format_duration_compact(u64::try_from(lag_ms / 1_000).unwrap_or(0)),
+                            job.misfire_policy
+                        )),
+                        duration_ms: 0,
+                    };
+                    let _ = self.store.insert_run(&run).await;
+                    job.pending_coalesce = false;
+                    job.pending_delivery = None;
+                    if job.trigger.is_one_shot() || job.next_fire_at_ms.is_none_or(|ms| ms <= now) {
+                        Self::advance_or_complete_job(&mut job, now, false);
+                    }
+                    job.updated_at_ms = now;
+                    let completed = job.status == JobStatus::Completed;
+                    let updated = self.store.update_job(job).await;
+                    drop(job_guard);
+                    if let Ok(updated) = updated {
+                        self.emit_run_skipped(&updated, &run, "skipped_misfire")
+                            .await;
+                        if completed {
+                            self.emit_job_changed("completed", &updated, None).await;
+                        }
+                    }
+                    self.refresh_awareness_cache().await;
+                    self.wake_notify.notify_one();
+                    return;
+                }
+            }
+        }
+
+        if self.is_target_busy(&job, now) {
+            return;
+        }
+
+        job.pending_coalesce = false;
         let _ = self
             .execute_job_locked(
                 job,
@@ -1090,9 +1515,9 @@ impl SchedulerEngine {
                 false,
                 signal_summary,
                 parent_signal_id.as_deref(),
+                job_guard,
             )
             .await;
-        drop(guard);
         self.refresh_awareness_cache().await;
         self.wake_notify.notify_one();
     }
@@ -1131,8 +1556,14 @@ impl SchedulerEngine {
 
             let due_or_next = self.collect_due_and_next_wake(now).await;
             match due_or_next {
-                Ok((due_ids, next_wake_ms)) => {
-                    if !due_ids.is_empty() {
+                Ok((due_ids, ready_coalesced_ids, next_wake_ms)) => {
+                    if !due_ids.is_empty() || !ready_coalesced_ids.is_empty() {
+                        for job_id in ready_coalesced_ids {
+                            if self.cancel.is_cancelled() || !self.is_connected_and_reconciled() {
+                                break;
+                            }
+                            self.dispatch_coalesced_job(&job_id, false).await;
+                        }
                         for job_id in due_ids {
                             if self.cancel.is_cancelled() || !self.is_connected_and_reconciled() {
                                 break;
@@ -1183,12 +1614,24 @@ impl SchedulerEngine {
         }
     }
 
-    async fn collect_due_and_next_wake(&self, now: i64) -> Result<(Vec<String>, Option<i64>)> {
+    async fn collect_due_and_next_wake(
+        &self,
+        now: i64,
+    ) -> Result<(Vec<String>, Vec<String>, Option<i64>)> {
         let active = self.store.list_active_jobs().await?;
         let mut due: Vec<(i64, String)> = Vec::new();
+        let mut ready_coalesced: Vec<String> = Vec::new();
         let mut earliest_future: Option<i64> = None;
+        let mut waiting_fg_coalesce = false;
 
         for job in active {
+            if job.pending_coalesce {
+                if !self.is_target_busy(&job, now) {
+                    ready_coalesced.push(job.id.clone());
+                } else if matches!(job.target, TargetSpec::Foreground { .. }) {
+                    waiting_fg_coalesce = true;
+                }
+            }
             if let Some(next_ms) = job.next_fire_at_ms {
                 if next_ms <= now {
                     due.push((next_ms, job.id));
@@ -1197,14 +1640,25 @@ impl SchedulerEngine {
                 }
             }
         }
+        if waiting_fg_coalesce
+            && let Some(exp) = self
+                .fg_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next_expiry_ms(now)
+        {
+            earliest_future = Some(earliest_future.map_or(exp, |e| e.min(exp)));
+        }
         due.sort_by_key(|(ms, _)| *ms);
-        Ok((due.into_iter().map(|(_, id)| id).collect(), earliest_future))
+        Ok((
+            due.into_iter().map(|(_, id)| id).collect(),
+            ready_coalesced,
+            earliest_future,
+        ))
     }
 
     /// Evaluates overdue active jobs at startup/reconnect against `misfire_policy` + grace window.
-    ///
-    /// Caller MUST hold `dispatch_lock`.
-    async fn run_misfire_recovery_locked(&self) {
+    async fn run_misfire_recovery(&self) {
         let now = now_ms();
         let cfg = self.current_config();
         let grace_ms = secs_to_ms(cfg.default_misfire_grace_secs);
@@ -1219,12 +1673,18 @@ impl SchedulerEngine {
             if scheduled_ms > now {
                 continue;
             }
-            let lag_ms = now.saturating_sub(scheduled_ms);
+            let effective_scheduled_ms = job
+                .pending_delivery
+                .as_ref()
+                .and_then(|p| p.scheduled_for_ms)
+                .unwrap_or(scheduled_ms);
+            let lag_ms = now.saturating_sub(effective_scheduled_ms);
             if lag_ms <= 5_000 {
                 // Essentially on-time; let the regular loop fire it immediately.
                 continue;
             }
 
+            let job_guard = self.job_locks.acquire(&job.id).await;
             let Ok(Some(mut fresh)) = self.store.get_job(&job.id).await else {
                 continue;
             };
@@ -1238,7 +1698,7 @@ impl SchedulerEngine {
                 MisfirePolicy::SkipStale => lag_ms > grace_ms,
             };
 
-            let (reason, idem_key, signal_summary, parent_signal_id) =
+            let (orig_scheduled_ms, reason, idem_key, signal_summary, parent_signal_id) =
                 resolve_pending_or_timer_fire(&fresh, scheduled_ms);
 
             if should_skip {
@@ -1246,7 +1706,7 @@ impl SchedulerEngine {
                 let run = JobRunRecord {
                     run_id,
                     job_id: fresh.id.clone(),
-                    scheduled_for_ms: scheduled_ms,
+                    scheduled_for_ms: orig_scheduled_ms,
                     fired_at_ms: now,
                     outcome: RunOutcome::SkippedMisfire,
                     fired_reason: reason,
@@ -1264,19 +1724,28 @@ impl SchedulerEngine {
                 fresh.pending_delivery = None;
                 Self::advance_or_complete_job(&mut fresh, now, false);
                 fresh.updated_at_ms = now;
-                let _ = self.store.update_job(fresh.clone()).await;
-                self.emit_run_skipped(&fresh, &run, "skipped_misfire").await;
+                let completed = fresh.status == JobStatus::Completed;
+                let updated = self.store.update_job(fresh).await;
+                drop(job_guard);
+                if let Ok(updated) = updated {
+                    self.emit_run_skipped(&updated, &run, "skipped_misfire")
+                        .await;
+                    if completed {
+                        self.emit_job_changed("completed", &updated, None).await;
+                    }
+                }
             } else {
                 let _ = self
                     .execute_job_locked(
                         fresh,
-                        scheduled_ms,
+                        orig_scheduled_ms,
                         now,
                         reason,
                         idem_key,
                         false,
                         signal_summary,
                         parent_signal_id.as_deref(),
+                        job_guard,
                     )
                     .await;
             }
@@ -1284,7 +1753,7 @@ impl SchedulerEngine {
     }
 
     async fn fire_due_job(&self, job_id: &str) {
-        let _guard = self.dispatch_lock.lock().await;
+        let job_guard = self.job_locks.acquire(job_id).await;
         if !self.is_connected_and_reconciled() {
             return;
         }
@@ -1301,18 +1770,19 @@ impl SchedulerEngine {
         if scheduled_ms > now {
             return;
         }
-        let (reason, idem_key, signal_summary, parent_signal_id) =
+        let (orig_scheduled_ms, reason, idem_key, signal_summary, parent_signal_id) =
             resolve_pending_or_timer_fire(&job, scheduled_ms);
         let _ = self
             .execute_job_locked(
                 job,
-                scheduled_ms,
+                orig_scheduled_ms,
                 now,
                 reason,
                 idem_key,
                 false,
                 signal_summary,
                 parent_signal_id.as_deref(),
+                job_guard,
             )
             .await;
     }
@@ -1328,6 +1798,7 @@ impl SchedulerEngine {
         bypass_quiet: bool,
         signal_summary: Option<Value>,
         parent_signal_id: Option<&str>,
+        job_guard: OwnedMutexGuard<()>,
     ) -> Result<JobRunRecord> {
         let cfg = self.current_config();
         let (tz, tz_name) = resolve_effective_timezone(cfg.default_timezone.as_deref())?;
@@ -1344,6 +1815,7 @@ impl SchedulerEngine {
             job.pending_delivery = None;
             job.updated_at_ms = fired_at_ms;
             let updated = self.store.update_job(job).await?;
+            drop(job_guard);
             self.emit_job_changed("completed", &updated, None).await;
             return Err(SchedulerError::InvalidArgument("job expired".to_owned()));
         }
@@ -1374,6 +1846,7 @@ impl SchedulerEngine {
             Self::advance_or_complete_job(&mut job, fired_at_ms, false);
             job.updated_at_ms = fired_at_ms;
             let updated = self.store.update_job(job).await?;
+            drop(job_guard);
             self.emit_run_skipped(&updated, &run, "skipped_idle_inactive")
                 .await;
             return Ok(run);
@@ -1395,8 +1868,8 @@ impl SchedulerEngine {
                 apply_quiet_deferral(fired_at_ms, &tz, &cfg, job.quiet_policy);
             if did_defer {
                 let pending = capture_pending_delivery(
-                    &job.trigger,
                     reason,
+                    scheduled_for_ms,
                     signal_summary.as_ref(),
                     parent_signal_id,
                 );
@@ -1418,9 +1891,7 @@ impl SchedulerEngine {
                 };
                 self.store.insert_run(&run).await?;
                 job.next_fire_at_ms = Some(deferred_ms);
-                if pending.is_some() {
-                    job.pending_delivery = pending;
-                }
+                job.pending_delivery = Some(pending);
                 if matches!(
                     job.trigger,
                     TriggerSpec::Signal {
@@ -1432,27 +1903,26 @@ impl SchedulerEngine {
                 }
                 job.updated_at_ms = fired_at_ms;
                 let updated = self.store.update_job(job).await?;
+                drop(job_guard);
                 self.emit_run_skipped(&updated, &run, "deferred_quiet")
                     .await;
                 return Ok(run);
             }
         }
 
-        // 3. Exact overlap check (non-manual fires, and manual fires still respect target state if configured).
+        // 3. Exact overlap check (non-manual fires).
         if reason != FiredReason::ManualTrigger
             && job.overlap_policy != OverlapPolicy::Queue
             && self.is_target_busy(&job, fired_at_ms)
         {
-            let pending = if job.overlap_policy == OverlapPolicy::Coalesce {
+            let pending = (job.overlap_policy == OverlapPolicy::Coalesce).then(|| {
                 capture_pending_delivery(
-                    &job.trigger,
                     reason,
+                    scheduled_for_ms,
                     signal_summary.as_ref(),
                     parent_signal_id,
                 )
-            } else {
-                None
-            };
+            });
             let run = JobRunRecord {
                 run_id: next_run_id(),
                 job_id: job.id.clone(),
@@ -1472,9 +1942,7 @@ impl SchedulerEngine {
             self.store.insert_run(&run).await?;
             if job.overlap_policy == OverlapPolicy::Coalesce {
                 job.pending_coalesce = true;
-                if pending.is_some() {
-                    job.pending_delivery = pending;
-                }
+                job.pending_delivery = pending;
             } else {
                 job.pending_delivery = None;
             }
@@ -1491,19 +1959,20 @@ impl SchedulerEngine {
             if !job.trigger.is_one_shot() {
                 Self::advance_or_complete_job(&mut job, fired_at_ms, false);
             } else if job.overlap_policy == OverlapPolicy::Coalesce {
-                // Keep one-shot pending until target idles.
+                // Keep one-shot pending until target idles (or reconnect/lag drain).
                 job.next_fire_at_ms = None;
             } else {
                 Self::advance_or_complete_job(&mut job, fired_at_ms, false);
             }
             job.updated_at_ms = fired_at_ms;
             let updated = self.store.update_job(job).await?;
+            drop(job_guard);
             self.emit_run_skipped(&updated, &run, "skipped_overlap")
                 .await;
             return Ok(run);
         }
 
-        // 4. Dispatch onto kernel / SignalBus.
+        // 4. Dispatch onto kernel / SignalBus (only this job's per-job lock is held).
         let dispatch_res = self
             .dispatch_target(
                 &job,
@@ -1541,8 +2010,8 @@ impl SchedulerEngine {
                 job.consecutive_failures = 0;
                 job.last_fired_at_ms = Some(fired_at_ms);
                 job.pending_delivery = None;
-                if let Some(eph_id) = spawned_ephemeral_bot {
-                    job.active_ephemeral_bot_id = Some(eph_id);
+                if let Some(ref eph_id) = spawned_ephemeral_bot {
+                    job.active_ephemeral_bot_id = Some(eph_id.clone());
                 }
 
                 // Manual triggers on recurring jobs do NOT disturb their next scheduled tick unless
@@ -1561,7 +2030,39 @@ impl SchedulerEngine {
 
                 job.updated_at_ms = fired_at_ms;
                 let completed = job.status == JobStatus::Completed;
-                let updated = self.store.update_job(job).await?;
+                let mut updated = self.store.update_job(job).await?;
+
+                // Post-persist double-check: if the newly spawned ephemeral Bot already reached
+                // `Idle | Failed | Cancelled | Closed` while we were persisting `active_ephemeral_bot_id`,
+                // close and clear it immediately so the job can never stay wedged.
+                let mut fast_closed_eph = None;
+                if let Some(ref eph_id) = spawned_ephemeral_bot
+                    && matches!(
+                        self.get_bot_status(eph_id),
+                        Some(
+                            BotStatus::Idle
+                                | BotStatus::Failed
+                                | BotStatus::Cancelled
+                                | BotStatus::Closed
+                        )
+                    )
+                {
+                    let already_closed = self.get_bot_status(eph_id) == Some(BotStatus::Closed);
+                    updated.active_ephemeral_bot_id = None;
+                    updated.updated_at_ms = now_ms();
+                    updated = self.store.update_job(updated).await?;
+                    if !already_closed {
+                        fast_closed_eph = Some(eph_id.clone());
+                    }
+                }
+                drop(job_guard);
+
+                if let Some(eph_id) = fast_closed_eph
+                    && self.omachine.bots().close(&eph_id).await.is_ok()
+                {
+                    self.set_bot_status(eph_id, BotStatus::Closed);
+                }
+
                 self.emit_run_fired(&updated, &run).await;
                 if completed {
                     self.emit_job_changed("completed", &updated, None).await;
@@ -1571,8 +2072,8 @@ impl SchedulerEngine {
             Err(err) => {
                 let err_msg = err.to_string();
                 let pending = capture_pending_delivery(
-                    &job.trigger,
                     reason,
+                    scheduled_for_ms,
                     signal_summary.as_ref(),
                     parent_signal_id,
                 );
@@ -1610,13 +2111,12 @@ impl SchedulerEngine {
                         .min(MAX_RETRY_BACKOFF_SECS);
                     let retry_at = fired_at_ms.saturating_add(secs_to_ms(backoff_secs));
                     job.next_fire_at_ms = Some(retry_at);
-                    if pending.is_some() {
-                        job.pending_delivery = pending;
-                    }
+                    job.pending_delivery = Some(pending);
                 }
 
                 job.updated_at_ms = fired_at_ms;
                 let updated = self.store.update_job(job).await?;
+                drop(job_guard);
                 self.emit_run_failed(&updated, &run, circuit_opened).await;
                 if circuit_opened {
                     self.emit_job_changed("paused", &updated, None).await;
@@ -1674,23 +2174,28 @@ impl SchedulerEngine {
                     reply_to: None,
                     meta,
                 };
-                // Mark Foreground in-flight BEFORE submitting so a fast `TurnFinished` signal
-                // serialized on `dispatch_lock` always clears it afterward rather than being
-                // overwritten into a 15-minute lockup.
-                let prev_fg_in_flight = self
-                    .fg_in_flight_since_ms
-                    .swap(fired_at_ms, Ordering::AcqRel);
+                // Record a short-lived pending submit token BEFORE HTTP dispatch; consumed by
+                // `BeforeInfer` (or cleared on dedup/error), avoiding any global lock across HTTP.
+                let submit_token = self
+                    .fg_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .begin_submit(fired_at_ms);
                 let receipt = match self.omachine.timeline().submit(&req).await {
                     Ok(receipt) => {
                         if !receipt.created {
-                            self.fg_in_flight_since_ms
-                                .store(prev_fg_in_flight, Ordering::Release);
+                            self.fg_tracker
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .cancel_submit(submit_token);
                         }
                         receipt
                     }
                     Err(err) => {
-                        self.fg_in_flight_since_ms
-                            .store(prev_fg_in_flight, Ordering::Release);
+                        self.fg_tracker
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .cancel_submit(submit_token);
                         return Err(SchedulerError::Transport(format!("timeline.submit: {err}")));
                     }
                 };
@@ -1714,20 +2219,28 @@ impl SchedulerEngine {
                     priority: job.priority,
                     idempotency_key: Some(idempotency_key.to_owned()),
                 };
-                // Mark Bot `Running` BEFORE `bot.talk` so a fast `BotStatusChanged(Idle)` signal
-                // serialized on `dispatch_lock` always overwrites it afterward rather than sticking
-                // the cache in `Running`.
-                let prev_status = self.get_bot_status(bot_id);
-                self.set_bot_status(bot_id.clone(), BotStatus::Running);
+                // Mark Bot `Running` optimistically with a monotonic epoch BEFORE `bot.talk` so a
+                // fast concurrent `BotStatusChanged(Idle)` advances the epoch and is never clobbered.
+                let (prev_status, optimistic_epoch) = self
+                    .bot_statuses
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mark_running_optimistic(bot_id.clone());
                 let receipt = match self.omachine.bots().talk(&req).await {
                     Ok(receipt) => {
                         if !receipt.created {
-                            self.restore_bot_status(bot_id, prev_status);
+                            self.bot_statuses
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .rollback_if_unchanged(bot_id, optimistic_epoch, prev_status);
                         }
                         receipt
                     }
                     Err(err) => {
-                        self.restore_bot_status(bot_id, prev_status);
+                        self.bot_statuses
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .rollback_if_unchanged(bot_id, optimistic_epoch, prev_status);
                         return Err(SchedulerError::Transport(format!("bot.talk: {err}")));
                     }
                 };
@@ -1784,12 +2297,32 @@ impl SchedulerEngine {
                     .await
                     .map_err(|err| SchedulerError::Transport(format!("bot.spawn: {err}")))?;
                 let bot_id = bot.id.clone();
-                self.set_bot_status(bot_id.clone(), bot.status);
                 let val = json!({
                     "bot_id": bot_id,
                     "name": bot.name,
                     "status": bot.status,
                 });
+                let live_status = self.get_bot_status(&bot_id);
+                let already_finished = matches!(
+                    live_status,
+                    Some(
+                        BotStatus::Idle
+                            | BotStatus::Failed
+                            | BotStatus::Cancelled
+                            | BotStatus::Closed
+                    )
+                ) || matches!(
+                    bot.status,
+                    BotStatus::Idle | BotStatus::Failed | BotStatus::Cancelled | BotStatus::Closed
+                );
+                if already_finished {
+                    if live_status != Some(BotStatus::Closed) && bot.status != BotStatus::Closed {
+                        let _ = self.omachine.bots().close(&bot_id).await;
+                    }
+                    self.set_bot_status(bot_id, BotStatus::Closed);
+                    return Ok((val, None));
+                }
+                self.set_bot_status(bot_id.clone(), bot.status);
                 Ok((val, Some(bot_id)))
             }
             TargetSpec::Signal { slug, data } => {
@@ -1837,14 +2370,13 @@ impl SchedulerEngine {
             return false;
         }
         // Check zero Running Bots.
+        if self
+            .bot_statuses
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .any_running()
         {
-            let map = self
-                .bot_statuses
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if map.values().any(|s| *s == BotStatus::Running) {
-                return false;
-            }
+            return false;
         }
         // Check zero other non-managed jobs due within 48 hours.
         if let Ok(active) = self.store.list_active_jobs().await {
@@ -1862,16 +2394,13 @@ impl SchedulerEngine {
 
     fn is_target_busy(&self, job: &JobRecord, now: i64) -> bool {
         match &job.target {
-            TargetSpec::Foreground { .. } => {
-                let since = self.fg_in_flight_since_ms.load(Ordering::Acquire);
-                since > 0 && now.saturating_sub(since) < FOREGROUND_IN_FLIGHT_TTL_MS
-            }
+            TargetSpec::Foreground { .. } => self
+                .fg_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_busy(now),
             TargetSpec::Bot { bot_id, .. } => {
-                let map = self
-                    .bot_statuses
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.get(bot_id).copied() == Some(BotStatus::Running)
+                self.get_bot_status(bot_id) == Some(BotStatus::Running)
             }
             TargetSpec::EphemeralBot { .. } => job.active_ephemeral_bot_id.is_some(),
             TargetSpec::Signal { .. } => false,
@@ -2001,15 +2530,11 @@ impl SchedulerEngine {
             let last_hb = job
                 .last_fired_at_ms
                 .map_or_else(|| "never".to_owned(), |ms| format_rfc3339_in_tz(ms, tz));
-            let active_bots = {
-                let map = self
-                    .bot_statuses
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.values()
-                    .filter(|s| matches!(s, BotStatus::Running | BotStatus::Idle))
-                    .count()
-            };
+            let active_bots = self
+                .bot_statuses
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active_count();
             let upcoming_48h = self.store.list_active_jobs().await.map_or(0, |jobs| {
                 let horizon = fired_at_ms.saturating_add(FORTY_EIGHT_HOURS_MS);
                 jobs.iter()
@@ -2090,34 +2615,13 @@ impl SchedulerEngine {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(bot_id)
-            .copied()
     }
 
     fn set_bot_status(&self, bot_id: BotId, status: BotStatus) {
-        let mut map = self
-            .bot_statuses
+        self.bot_statuses
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if status == BotStatus::Closed {
-            map.remove(&bot_id);
-        } else {
-            map.insert(bot_id, status);
-        }
-    }
-
-    fn restore_bot_status(&self, bot_id: &BotId, prev: Option<BotStatus>) {
-        let mut map = self
-            .bot_statuses
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match prev {
-            Some(status) if status != BotStatus::Closed => {
-                map.insert(bot_id.clone(), status);
-            }
-            _ => {
-                map.remove(bot_id);
-            }
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set(bot_id, status);
     }
 
     // -----------------------------------------------------------------------
@@ -2582,14 +3086,9 @@ impl SchedulerEngine {
         }
 
         let (trigger, mut next_fire_at_ms) = normalize_trigger(&req.trigger, now, &cfg)?;
-        // If creating an `idle` trigger and recent external activity already exists, arm relative to it.
-        if let TriggerSpec::Idle { idle_secs, .. } = trigger
-            && let Some(last_act) = self.last_external_fg_activity_ms()
-        {
-            let due = last_act.saturating_add(secs_to_ms(idle_secs));
-            if due > now {
-                next_fire_at_ms = Some(due);
-            }
+        // If creating an `idle` trigger and recent human activity already exists, arm relative to it.
+        if matches!(trigger, TriggerSpec::Idle { .. }) {
+            next_fire_at_ms = self.arm_idle_next_fire_ms(&trigger, None, now);
         }
 
         let expires_at_ms = match req.expires_at.as_deref() {
@@ -2655,21 +3154,40 @@ impl SchedulerEngine {
         };
 
         let mut old_ephemeral_to_close: Option<BotId> = None;
-        let guard = self.dispatch_lock.lock().await;
+        let upsert_guard = if let Some(ref key) = record.key {
+            Some(
+                self.job_locks
+                    .acquire(&format!("upsert:{}:{key}", record.owner_scope))
+                    .await,
+            )
+        } else {
+            None
+        };
+        let mut existing_job_guard = None;
         if let Some(ref key) = record.key
             && let Some(existing) = self
                 .store
                 .get_live_job_by_key(&record.owner_scope, key)
                 .await?
-            && let Some(eph_id) = existing.active_ephemeral_bot_id
         {
-            if matches!(record.target, TargetSpec::EphemeralBot { .. }) {
-                record.active_ephemeral_bot_id = Some(eph_id);
-            } else {
-                old_ephemeral_to_close = Some(eph_id);
+            existing_job_guard = Some(self.job_locks.acquire(&existing.id).await);
+            if let Some(fresh_existing) = self
+                .store
+                .get_live_job_by_key(&record.owner_scope, key)
+                .await?
+                && let Some(eph_id) = fresh_existing.active_ephemeral_bot_id
+            {
+                if matches!(record.target, TargetSpec::EphemeralBot { .. }) {
+                    record.active_ephemeral_bot_id = Some(eph_id);
+                } else {
+                    old_ephemeral_to_close = Some(eph_id);
+                }
             }
         }
         let mut outcome = self.store.upsert_job(record, quota_limit).await?;
+        drop(existing_job_guard);
+        drop(upsert_guard);
+
         if let Some(ref old_eph) = old_ephemeral_to_close {
             if let Err(err) = self.omachine.bots().close(old_eph).await {
                 debug!(
@@ -2682,7 +3200,6 @@ impl SchedulerEngine {
                 self.set_bot_status(old_eph.clone(), BotStatus::Closed);
             }
         }
-        drop(guard);
 
         self.refresh_awareness_cache().await;
         self.wake_notify.notify_one();
@@ -2707,8 +3224,7 @@ impl SchedulerEngine {
         let cfg = self.current_config();
         let (tz, _) = resolve_effective_timezone(cfg.default_timezone.as_deref())?;
 
-        let guard = self.dispatch_lock.lock().await;
-        let mut job = self
+        let resolved = self
             .resolve_job_for_actor(
                 actor,
                 req.job_id.as_deref(),
@@ -2716,6 +3232,10 @@ impl SchedulerEngine {
                 req.owner_scope.as_deref(),
                 true,
             )
+            .await?;
+        let job_guard = self.job_locks.acquire(&resolved.id).await;
+        let mut job = self
+            .resolve_job_for_actor(actor, Some(&resolved.id), None, None, true)
             .await?;
 
         if let Some(ref managed) = job.managed_by {
@@ -2745,7 +3265,10 @@ impl SchedulerEngine {
             job.title = validate_title(raw_title)?;
         }
         if let Some(ref trig_in) = req.trigger {
-            let (new_trig, new_next) = normalize_trigger(trig_in, now, &cfg)?;
+            let (new_trig, mut new_next) = normalize_trigger(trig_in, now, &cfg)?;
+            if matches!(new_trig, TriggerSpec::Idle { .. }) {
+                new_next = self.arm_idle_next_fire_ms(&new_trig, job.last_fired_at_ms, now);
+            }
             job.trigger = new_trig;
             job.next_fire_at_ms = new_next;
             job.pending_coalesce = false;
@@ -2794,6 +3317,13 @@ impl SchedulerEngine {
         }
         if let Some(op) = req.overlap_policy {
             job.overlap_policy = op;
+            if op != OverlapPolicy::Coalesce && job.pending_coalesce {
+                job.pending_coalesce = false;
+                if job.next_fire_at_ms.is_none() {
+                    job.pending_delivery = None;
+                    recompute_next = true;
+                }
+            }
         }
         if let Some(mp) = req.misfire_policy {
             job.misfire_policy = mp;
@@ -2810,6 +3340,14 @@ impl SchedulerEngine {
                 return Err(SchedulerError::InvalidArgument(
                     "max_runs must be >= 1".to_owned(),
                 ));
+            }
+            if let Some(limit) = max_opt
+                && u64::from(limit) <= job.run_count
+            {
+                return Err(SchedulerError::InvalidArgument(format!(
+                    "max_runs ({limit}) must be greater than current run_count ({}); cancel the job instead if you want to stop it",
+                    job.run_count
+                )));
             }
             job.max_runs = max_opt;
         }
@@ -2871,6 +3409,19 @@ impl SchedulerEngine {
                         format_rfc3339_in_tz(at_ms, &tz)
                     )));
                 }
+                if let TriggerSpec::Signal {
+                    one_shot: true,
+                    timeout_at_ms: Some(timeout_ms),
+                    ..
+                } = job.trigger
+                    && timeout_ms < now.saturating_sub(AT_PAST_TOLERANCE_MS)
+                {
+                    return Err(SchedulerError::InvalidArgument(format!(
+                        "cannot resume one-shot 'signal' job '{}' whose timeout ({}) is in the past; provide a new future trigger",
+                        job.id,
+                        format_rfc3339_in_tz(timeout_ms, &tz)
+                    )));
+                }
                 job.status = JobStatus::Active;
                 job.pause_reason = None;
                 job.consecutive_failures = 0;
@@ -2890,13 +3441,16 @@ impl SchedulerEngine {
                     timeout_at_ms,
                     ..
                 } => *timeout_at_ms,
+                TriggerSpec::Idle { .. } => {
+                    self.arm_idle_next_fire_ms(&job.trigger, job.last_fired_at_ms, now)
+                }
                 _ => compute_next_fire_ms(&job.trigger, now, None)?.map(|(ms, _)| ms),
             };
         }
 
         job.updated_at_ms = now;
         let mut updated = self.store.update_job(job).await?;
-        drop(guard);
+        drop(job_guard);
 
         self.refresh_awareness_cache().await;
         self.wake_notify.notify_one();
@@ -2913,8 +3467,7 @@ impl SchedulerEngine {
         req: &JobCancelRequest,
     ) -> Result<JobCancelResponse> {
         let now = now_ms();
-        let guard = self.dispatch_lock.lock().await;
-        let mut job = self
+        let resolved = self
             .resolve_job_for_actor(
                 actor,
                 req.job_id.as_deref(),
@@ -2922,6 +3475,10 @@ impl SchedulerEngine {
                 req.owner_scope.as_deref(),
                 true,
             )
+            .await?;
+        let job_guard = self.job_locks.acquire(&resolved.id).await;
+        let mut job = self
+            .resolve_job_for_actor(actor, Some(&resolved.id), None, None, true)
             .await?;
 
         if let Some(ref managed) = job.managed_by {
@@ -2945,7 +3502,7 @@ impl SchedulerEngine {
         job.pending_delivery = None;
         job.updated_at_ms = now;
         let updated = self.store.update_job(job).await?;
-        drop(guard);
+        drop(job_guard);
 
         self.refresh_awareness_cache().await;
         self.wake_notify.notify_one();
@@ -2988,9 +3545,7 @@ impl SchedulerEngine {
             owner_scope: effective_scope,
         };
         let now = now_ms();
-        let guard = self.dispatch_lock.lock().await;
         let job_ids = self.store.cancel_jobs_batch(&filter, now).await?;
-        drop(guard);
 
         if !job_ids.is_empty() {
             self.refresh_awareness_cache().await;
@@ -3083,8 +3638,7 @@ impl SchedulerEngine {
             req.owner_scope.as_deref()
         };
 
-        let guard = self.dispatch_lock.lock().await;
-        let job = self
+        let resolved = self
             .resolve_job_for_actor(
                 actor,
                 req.job_id.as_deref(),
@@ -3092,6 +3646,10 @@ impl SchedulerEngine {
                 scope_override,
                 true,
             )
+            .await?;
+        let job_guard = self.job_locks.acquire(&resolved.id).await;
+        let job = self
+            .resolve_job_for_actor(actor, Some(&resolved.id), None, scope_override, true)
             .await?;
 
         let quiet_active = if cfg.quiet_hours_enabled {
@@ -3158,9 +3716,9 @@ impl SchedulerEngine {
                 req.bypass_quiet,
                 None,
                 None,
+                job_guard,
             )
             .await?;
-        drop(guard);
         self.refresh_awareness_cache().await;
         self.wake_notify.notify_one();
 
@@ -3477,6 +4035,14 @@ fn render_bot_message(
         format_rfc3339_in_tz(scheduled_for_ms, tz)
     );
     let _ = writeln!(out, "fired_at: {}", format_rfc3339_in_tz(fired_at_ms, tz));
+    let delay_secs = (fired_at_ms - scheduled_for_ms) / 1_000;
+    if delay_secs >= 60 {
+        let _ = writeln!(
+            out,
+            "delayed_by: {}",
+            format_duration_compact(u64::try_from(delay_secs).unwrap_or(0))
+        );
+    }
     let _ = writeln!(
         out,
         "note: [source: {own_source_id}] is a stateless alarm and does NOT read or forward your final reply. Use {KERNEL_CAPABILITY_TALK}(to: \"foreground\", text: \"...\") whenever you need to report findings or completion."
@@ -3495,7 +4061,37 @@ fn render_bot_message(
     out
 }
 
-fn has_external_non_scheduler_input(parts: &[Part], own_source_id: &SourceId) -> bool {
+fn is_real_human_source(source: &Source, own_source_id: &SourceId) -> bool {
+    let id = source.id.as_str();
+    if id == own_source_id.as_str()
+        || id == "foreground"
+        || id.starts_with("bot:")
+        || id.starts_with("ext:")
+        || id.starts_with("kernel:")
+        || id.starts_with("system:")
+    {
+        return false;
+    }
+    !matches!(
+        source.kind.trim().to_ascii_lowercase().as_str(),
+        "bot"
+            | "scheduler"
+            | "extension"
+            | "ext"
+            | "kernel"
+            | "system"
+            | "cron"
+            | "internal"
+            | "foreground"
+    )
+}
+
+fn is_real_human_input(sources: &[Source], parts: &[Part], own_source_id: &SourceId) -> bool {
+    if !sources.is_empty() {
+        return sources
+            .iter()
+            .any(|src| is_real_human_source(src, own_source_id));
+    }
     if parts.is_empty() {
         return false;
     }
@@ -3504,11 +4100,15 @@ fn has_external_non_scheduler_input(parts: &[Part], own_source_id: &SourceId) ->
     parts.iter().any(|p| match p {
         Part::Text { text } => {
             let trimmed = text.trim_start();
-            let is_own_source = trimmed.starts_with(&own_prefix)
+            let is_non_human = trimmed.starts_with(&own_prefix)
                 || trimmed.starts_with(&own_exact)
+                || trimmed.starts_with("[source: ext:")
+                || trimmed.starts_with("[source: bot:")
+                || trimmed.starts_with("[source: kernel:")
+                || trimmed.starts_with("[from: bot:")
                 || trimmed.starts_with("[Scheduler Trigger Fired]")
                 || trimmed.starts_with("[Scheduler Wakeup");
-            !is_own_source
+            !is_non_human
         }
         _ => true,
     })
@@ -3693,12 +4293,13 @@ fn expand_job_occurrences(
                 out.push(eval_defer(ms));
             }
         }
-        TriggerSpec::Cron { .. } | TriggerSpec::Every { .. } => {
+        TriggerSpec::Cron { .. } => {
+            let effective_to = job.expires_at_ms.map_or(to_ms, |exp| to_ms.min(exp));
             let mut cursor = from_ms.saturating_sub(1);
             // Honor explicit persisted `next_fire_at_ms` as the earliest bound if in the future.
             if let Some(persisted) = job.next_fire_at_ms
                 && persisted >= from_ms
-                && persisted < to_ms
+                && persisted < effective_to
             {
                 let triple = eval_defer(persisted);
                 out.push(triple);
@@ -3708,7 +4309,7 @@ fn expand_job_occurrences(
                 let Some((next_ms, _)) = compute_next_fire_ms(&job.trigger, cursor, None)? else {
                     break;
                 };
-                if next_ms >= to_ms {
+                if next_ms >= effective_to {
                     break;
                 }
                 let triple = eval_defer(next_ms);
@@ -3720,6 +4321,34 @@ fn expand_job_occurrences(
                     break;
                 }
                 cursor = advanced;
+            }
+        }
+        TriggerSpec::Every { interval_secs, .. } => {
+            let period_ms = secs_to_ms(*interval_secs).max(1_000);
+            let effective_to = job.expires_at_ms.map_or(to_ms, |exp| to_ms.min(exp));
+            let mut next_ms = if let Some(anchor) = job.next_fire_at_ms {
+                if anchor >= effective_to {
+                    return Ok(out);
+                }
+                if anchor < from_ms {
+                    let delta = from_ms.saturating_sub(anchor);
+                    let steps = delta.saturating_add(period_ms.saturating_sub(1)) / period_ms;
+                    anchor.saturating_add(steps.saturating_mul(period_ms))
+                } else {
+                    anchor
+                }
+            } else {
+                from_ms
+            };
+            while next_ms < effective_to && out.len() < cap {
+                let triple = eval_defer(next_ms);
+                if next_ms >= from_ms && out.last().map(|x| x.1) != Some(triple.1) {
+                    out.push(triple);
+                }
+                let Some(stepped) = next_ms.checked_add(period_ms) else {
+                    break;
+                };
+                next_ms = stepped;
             }
         }
     }
@@ -3764,31 +4393,36 @@ fn render_export_markdown(
 }
 
 fn capture_pending_delivery(
-    trigger: &TriggerSpec,
     reason: FiredReason,
+    scheduled_for_ms: i64,
     signal_summary: Option<&Value>,
     parent_signal_id: Option<&str>,
-) -> Option<PendingDeliveryContext> {
-    if matches!(trigger, TriggerSpec::Signal { .. })
-        && (reason == FiredReason::SignalMatched
-            || signal_summary.is_some()
-            || parent_signal_id.is_some())
-    {
-        Some(PendingDeliveryContext {
-            fired_reason: reason,
-            signal_summary: signal_summary.cloned(),
-            parent_signal_id: parent_signal_id.map(str::to_owned),
-        })
-    } else {
-        None
+) -> PendingDeliveryContext {
+    PendingDeliveryContext {
+        fired_reason: reason,
+        scheduled_for_ms: Some(scheduled_for_ms),
+        signal_summary: signal_summary.cloned(),
+        parent_signal_id: parent_signal_id.map(str::to_owned),
     }
+}
+
+fn resolve_coalesced_scheduled_ms(job: &JobRecord, now: i64) -> i64 {
+    job.pending_delivery
+        .as_ref()
+        .and_then(|p| p.scheduled_for_ms)
+        .or(match job.trigger {
+            TriggerSpec::At { at_ms } => Some(at_ms),
+            _ => None,
+        })
+        .unwrap_or(now)
 }
 
 fn resolve_pending_or_timer_fire(
     job: &JobRecord,
     scheduled_ms: i64,
-) -> (FiredReason, String, Option<Value>, Option<String>) {
+) -> (i64, FiredReason, String, Option<Value>, Option<String>) {
     if let Some(ref pending) = job.pending_delivery {
+        let orig_scheduled_ms = pending.scheduled_for_ms.unwrap_or(scheduled_ms);
         let idem_key = pending
             .signal_summary
             .as_ref()
@@ -3797,10 +4431,11 @@ fn resolve_pending_or_timer_fire(
             .or(pending.parent_signal_id.as_deref())
             .filter(|_| pending.fired_reason == FiredReason::SignalMatched)
             .map_or_else(
-                || format!("sched:{}:{scheduled_ms}", job.id),
+                || format!("sched:{}:{orig_scheduled_ms}", job.id),
                 |sig_id| format!("sched:{}:sig:{sig_id}", job.id),
             );
         (
+            orig_scheduled_ms,
             pending.fired_reason,
             idem_key,
             pending.signal_summary.clone(),
@@ -3808,6 +4443,7 @@ fn resolve_pending_or_timer_fire(
         )
     } else {
         (
+            scheduled_ms,
             infer_timer_fired_reason(&job.trigger),
             format!("sched:{}:{scheduled_ms}", job.id),
             None,
@@ -3818,34 +4454,34 @@ fn resolve_pending_or_timer_fire(
 
 fn resolve_pending_or_coalesced_fire(
     job: &JobRecord,
-    now: i64,
+    scheduled_for: i64,
 ) -> (FiredReason, String, Option<Value>, Option<String>) {
-    if let Some(ref pending) = job.pending_delivery {
+    if let Some(ref pending) = job.pending_delivery
+        && pending.fired_reason == FiredReason::SignalMatched
+    {
         let idem_key = pending
             .signal_summary
             .as_ref()
             .and_then(|v| v.get("id"))
             .and_then(Value::as_str)
             .or(pending.parent_signal_id.as_deref())
-            .filter(|_| pending.fired_reason == FiredReason::SignalMatched)
             .map_or_else(
-                || format!("sched:{}:coalesce:{now}", job.id),
+                || format!("sched:{}:coalesce:{scheduled_for}", job.id),
                 |sig_id| format!("sched:{}:sig:{sig_id}", job.id),
             );
-        (
-            pending.fired_reason,
+        return (
+            FiredReason::SignalMatched,
             idem_key,
             pending.signal_summary.clone(),
             pending.parent_signal_id.clone(),
-        )
-    } else {
-        (
-            FiredReason::CoalescedReady,
-            format!("sched:{}:coalesce:{now}", job.id),
-            None,
-            None,
-        )
+        );
     }
+    (
+        FiredReason::CoalescedReady,
+        format!("sched:{}:coalesce:{scheduled_for}", job.id),
+        None,
+        None,
+    )
 }
 
 fn infer_timer_fired_reason(trigger: &TriggerSpec) -> FiredReason {

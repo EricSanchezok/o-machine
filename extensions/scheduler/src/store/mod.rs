@@ -106,6 +106,12 @@ pub trait SchedulerStore: Send + Sync {
     /// Returns all live jobs currently holding an `active_ephemeral_bot_id` (for startup reaping).
     async fn list_jobs_with_active_ephemeral_bot(&self) -> Result<Vec<JobRecord>>;
 
+    /// Returns all active jobs currently marked `pending_coalesce = true` (for idle/reconnect drain).
+    async fn list_pending_coalesce_jobs(&self) -> Result<Vec<JobRecord>>;
+
+    /// Returns all live (`active` or `paused`) jobs targeting a persistent Bot (for reconnect reaping).
+    async fn list_live_bot_target_jobs(&self) -> Result<Vec<JobRecord>>;
+
     /// Returns all live jobs targeting `bot_id` (for `BotStatus::Closed` auto-reaping).
     async fn list_live_jobs_for_bot(&self, bot_id: &BotId) -> Result<Vec<JobRecord>>;
 

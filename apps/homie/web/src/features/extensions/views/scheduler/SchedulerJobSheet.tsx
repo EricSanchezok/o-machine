@@ -246,6 +246,9 @@ export function SchedulerJobSheet({
                 {dot.label}
               </Badge>
               <Badge tone="neutral">{formatTargetLabel(job.target, botNames)}</Badge>
+              {job.status === 'active' && job.pending_coalesce ? (
+                <Badge tone="warn">空闲后补发</Badge>
+              ) : null}
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">

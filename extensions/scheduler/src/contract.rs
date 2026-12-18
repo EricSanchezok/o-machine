@@ -829,11 +829,15 @@ impl fmt::Display for FiredReason {
 }
 
 /// Persisted delivery context retained across quiet-hours deferral, overlap coalescing, or
-/// failure-retry backoff so matched `Signal` triggers never lose their payload or trigger cause.
+/// failure-retry backoff so deferred/coalesced/retrying triggers preserve their original planned
+/// schedule time, trigger cause, and optional signal payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingDeliveryContext {
-    /// Original trigger cause (for example `FiredReason::SignalMatched`).
+    /// Original trigger cause (for example `FiredReason::TimerElapsed` or `FiredReason::SignalMatched`).
     pub fired_reason: FiredReason,
+    /// Original planned UTC fire timestamp in ms before deferral, coalescing, or retry backoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_for_ms: Option<i64>,
     /// Optional truncated summary of the matching `CustomSignal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_summary: Option<Value>,
