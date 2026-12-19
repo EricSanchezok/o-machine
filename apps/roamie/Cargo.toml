@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "core",
     "ffi",
+    "scripts/bindgen",
 ]
 
 [workspace.package]
@@ -16,11 +17,14 @@ repository = "https://github.com/EricSanchezok/o-machine"
 async-trait = "0.1.92"
 axum = { version = "0.8", default-features = false }
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 getrandom = "0.4"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "backup"] }
 tempfile = "3.27"
 zeroize = "1.9"
 uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
+jni = "0.22"
+rustls-platform-verifier = "0.7"
 indexmap = "2.15"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 mime = "0.3"

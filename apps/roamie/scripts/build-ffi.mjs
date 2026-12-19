@@ -3,4 +3,57 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Deterministic cross-compilation script building `apps/roamie/ffi` into iOS `RoamieCore.xcframework` and Android `jniLibs/*.so`.
+import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import {
+  buildLibrary, capture, generateBindings, libraryName, run, withTemporaryDirectory, workspace,
+} from "./native-tools.mjs";
+
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: { "out-dir": { type: "string" } },
+});
+const [platform = "host"] = positionals;
+if (positionals.length > 1 || !["host", "ios", "android"].includes(platform)) {
+  throw new Error("Expected host, ios or android");
+}
+const destination = resolve(values["out-dir"] ?? join(workspace, "target", "native", platform));
+
+function buildApple(bindings, scratch) {
+  const headers = join(scratch, "headers");
+  mkdirSync(headers);
+  const module = libraryName + "FFI";
+  copyFileSync(join(bindings, module + ".h"), join(headers, module + ".h"));
+  copyFileSync(join(bindings, module + ".modulemap"), join(headers, "module.modulemap"));
+  const device = buildLibrary("aarch64-apple-ios");
+  const simulator = join(scratch, "lib" + libraryName + ".a");
+  const slices = ["aarch64-apple-ios-sim", "x86_64-apple-ios"].map(buildLibrary);
+  run("xcrun", ["lipo", "-create", ...slices, "-output", simulator]);
+  const framework = join(destination, "RoamieCore.xcframework");
+  if (existsSync(framework)) throw new Error("Use a fresh output directory for " + framework);
+  run("xcodebuild", ["-create-xcframework", "-library", device, "-headers", headers,
+    "-library", simulator, "-headers", headers, "-output", framework]);
+}
+
+function buildAndroid() {
+  const jni = join(destination, "jniLibs");
+  run("cargo", ["ndk", "-t", "arm64-v8a", "-t", "x86_64", "-o", jni,
+    "build", "--locked", "--release", "--lib", "-p", "o-machine-roamie-ffi"]);
+  const metadata = JSON.parse(capture("cargo", ["metadata", "--locked", "--format-version", "1",
+    "--filter-platform", "aarch64-linux-android"]));
+  const components = metadata.packages.filter((item) => item.name === "rustls-platform-verifier-android");
+  if (components.length !== 1) throw new Error("Expected one Android certificate verifier dependency");
+  console.log("Required Android component: org.rustls:rustls-platform-verifier:" + components[0].version);
+}
+
+if (platform === "ios") run("xcrun", ["--sdk", "iphoneos", "--show-sdk-path"]);
+if (platform === "android") run("cargo", ["ndk", "--version"]);
+
+const host = buildLibrary();
+const bindings = join(destination, "bindings");
+generateBindings(host, bindings);
+if (platform === "ios") withTemporaryDirectory((scratch) => buildApple(bindings, scratch));
+if (platform === "android") buildAndroid();
+if (platform === "host") console.log("Native library: " + host);
+console.log("Native output: " + destination);

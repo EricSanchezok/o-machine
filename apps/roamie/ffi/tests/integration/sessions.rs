@@ -1,0 +1,254 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use super::{
+    harness::{TestResult, with_gateway},
+    host::{Device, enroll, host},
+};
+use o_machine_roamie_ffi::{
+    FailureCode, RecoveryAction,
+    types::{
+        MessageDraft, NetworkState, Priority, RemovalStatus, RowContent, SendMessageInput,
+        VoiceAction, VoiceCaptureState, VoiceEffect, VoiceInputFormat, VoiceInteractionMode,
+    },
+};
+use std::sync::atomic::Ordering;
+
+#[tokio::test]
+async fn subscription_cancels_a_pending_read_and_shutdown_wakes_other_observers() -> TestResult {
+    let device = Device::new()?;
+    let (runtime, _) = device.open(NetworkState::Offline).await?;
+    let first = runtime.subscribe();
+    let second = runtime.subscribe();
+    first.latest().await?;
+    second.latest().await?;
+    let mut next = std::pin::pin!(first.changed());
+    std::future::poll_fn(|cx| {
+        assert!(next.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(
+        first
+            .latest()
+            .await
+            .err()
+            .ok_or("concurrent read")?
+            .failure()
+            .code,
+        FailureCode::AtCapacity
+    );
+    first.cancel();
+    // A cancelled waiter may still own the cursor until its host task is polled again.
+    first.cancel();
+    let cancelled = first
+        .latest()
+        .await
+        .err()
+        .ok_or("cancelled cursor reopened")?;
+    assert_eq!(cancelled.failure().code, FailureCode::OperationCancelled);
+    assert_eq!(
+        next.await.err().ok_or("waiter survived")?.failure().code,
+        FailureCode::OperationCancelled
+    );
+    let (a, b) = tokio::join!(runtime.shutdown(), runtime.shutdown());
+    a?;
+    b?;
+    assert_eq!(
+        second
+            .changed()
+            .await
+            .err()
+            .ok_or("subscription survived")?
+            .failure()
+            .code,
+        FailureCode::Closed
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_restart_restores_pending_delivery_and_rejects_the_old_pairing() -> TestResult {
+    with_gateway(|client, id| async move {
+        let device = Device::new()?;
+        let (runtime, _) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        runtime.update_host(host(NetworkState::Offline)).await?;
+        device.vault.locked.store(true, Ordering::Relaxed);
+        let locked = runtime
+            .activate(pairing.clone())
+            .await
+            .err()
+            .ok_or("locked selection opened")?
+            .failure();
+        assert_eq!(locked.code, FailureCode::VaultLocked);
+        assert_eq!(locked.recovery, RecoveryAction::UnlockDevice);
+        assert_eq!(runtime.status().last_error, Some(locked));
+        device.vault.locked.store(false, Ordering::Relaxed);
+        runtime.on_unlocked().await?;
+        let session = runtime.current_session().ok_or("lost selection")?;
+
+        let changes = runtime.subscribe();
+        changes.latest().await?;
+        let message_id = u128::MAX.to_string();
+        let mut input = SendMessageInput {
+            local_message_id: "01".into(),
+            priority: Priority::Urgent,
+            draft: MessageDraft {
+                text: "离线 👋".into(),
+                ..Default::default()
+            },
+            reply_to: None,
+        };
+        let invalid = session
+            .enqueue(input.clone(), vec![])
+            .await
+            .err()
+            .ok_or("accepted leading zero")?;
+        assert_eq!(invalid.failure().code, FailureCode::InvalidIdentifier);
+        input.local_message_id = message_id.clone();
+        let receipt = session.enqueue(input, vec![]).await?;
+        assert_eq!(receipt.local_message_id, message_id);
+        assert!(receipt.session_id == session.id());
+        let version = changes
+            .changed()
+            .await?
+            .version
+            .ok_or("missing session version")?;
+        assert!(version.session_id == receipt.session_id);
+        let pending = runtime
+            .remove_pairing(pairing.clone())
+            .await
+            .err()
+            .ok_or("deleted pending delivery")?;
+        assert_eq!(pending.failure().pending_deliveries, Some(1));
+        runtime.shutdown().await?;
+
+        let (reopened, _) = device.open(NetworkState::Offline).await?;
+        let stale = reopened
+            .activate(pairing)
+            .await
+            .err()
+            .ok_or("foreign pairing accepted")?;
+        assert_eq!(stale.failure().code, FailureCode::StaleOperation);
+        let restored = reopened.pairings().await?.pop().ok_or("missing device")?;
+        let active = reopened.activate(restored.clone()).await?;
+        let chat = active.snapshot().await?.chat;
+        assert!(matches!(
+            &chat.rows[0].content,
+            RowContent::Pending { local_message_id } if local_message_id == &message_id
+        ));
+        assert_eq!(chat.outbox[0].content.text, "离线 👋");
+        assert_eq!(chat.outbox[0].priority, Priority::Urgent);
+        active.discard_unsent(message_id).await?;
+        assert!(matches!(
+            reopened.remove_pairing(restored).await?,
+            RemovalStatus::Complete
+        ));
+        assert!(device.vault.unlocked()?.is_empty());
+        reopened.shutdown().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn voice_operations_cannot_cross_reactivation_of_the_same_pairing() -> TestResult {
+    with_gateway(|client, id| async move {
+        let device = Device::new()?;
+        let (runtime, mut audio) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        runtime.update_host(host(NetworkState::Offline)).await?;
+        let session = runtime.activate(pairing.clone()).await?;
+        session
+            .voice(VoiceAction::Start {
+                mode: VoiceInteractionMode::PushToTalk,
+                format: VoiceInputFormat::Dictation,
+            })
+            .await?;
+        let capture = audio.recv().await.ok_or("missing capture")?;
+        assert!(capture.session_id == session.id());
+        let VoiceEffect::StartCapture { operation_id, .. } = capture.effect else {
+            return Err("wrong audio effect".into());
+        };
+        let snapshot = session.snapshot().await?;
+        assert!(matches!(
+            snapshot.voice.capture,
+            VoiceCaptureState::Listening { .. }
+        ));
+        assert!(audio.try_recv().is_err());
+        let next = runtime.activate(pairing).await?;
+        assert!(next.id() != session.id());
+        assert!(matches!(
+            audio.recv().await.ok_or("missing interruption")?.effect,
+            VoiceEffect::StopAudio
+        ));
+        let stale = session
+            .submit_transcript(operation_id, "1".into(), "late".into())
+            .await
+            .err()
+            .ok_or("accepted stale transcript")?;
+        assert_eq!(stale.failure().code, FailureCode::StaleSession);
+        assert!(next.snapshot().await?.chat.outbox.is_empty());
+        runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unavailable_audio_queue_retires_capture_without_reentering_the_worker() -> TestResult {
+    with_gateway(|client, id| async move {
+        let device = Device::new()?;
+        let (runtime, receiver) = device.open(NetworkState::Online).await?;
+        drop(receiver);
+        let pairing = enroll(&runtime, &client, &id).await?;
+        runtime.update_host(host(NetworkState::Offline)).await?;
+        let session = runtime.activate(pairing).await?;
+        let updates = runtime.subscribe();
+        session
+            .voice(VoiceAction::Start {
+                mode: VoiceInteractionMode::PushToTalk,
+                format: VoiceInputFormat::Dictation,
+            })
+            .await?;
+        let mut view = updates.latest().await?;
+        while !view
+            .voice
+            .is_some_and(|voice| matches!(voice.capture, VoiceCaptureState::Idle))
+        {
+            view = updates.changed().await?;
+        }
+        assert!(session.snapshot().await?.chat.outbox.is_empty());
+        runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn abandoning_the_initial_shutdown_wait_does_not_abandon_the_worker() -> TestResult {
+    let device = Device::new()?;
+    let (runtime, _) = device.open(NetworkState::Offline).await?;
+    let changes = runtime.subscribe();
+    {
+        let mut close = std::pin::pin!(runtime.shutdown());
+        std::future::poll_fn(|cx| {
+            let _ = close.as_mut().poll(cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), changes.changed()).await?;
+    assert_eq!(
+        result
+            .err()
+            .ok_or("expected closed observer")?
+            .failure()
+            .code,
+        FailureCode::Closed
+    );
+    runtime.shutdown().await?;
+    Ok(())
+}

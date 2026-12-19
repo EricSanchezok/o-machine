@@ -4,7 +4,7 @@ Roamie is O-Machine’s iOS and Android companion. Its [Rust library](core/src/l
 
 ## Mobile runtime
 
-Use [`RoamieRuntime`](core/src/runtime/mod.rs) as the host entry point. [ADR 0056](../../docs/decisions/0056-roamie-session-runtime.md) defines ownership and the [runtime contract](../../docs/specs/0046-roamie-runtime.md) covers suspension and delivery. [ADR 0057](../../docs/decisions/0057-roamie-recovery-ownership.md) defines [failure isolation](../../docs/specs/0047-roamie-runtime-recovery.md).
+Swift and Kotlin enter through the [native bridge](ffi/README.md). Rust hosts use [`RoamieRuntime`](core/src/runtime/mod.rs) directly. [ADR 0056](../../docs/decisions/0056-roamie-session-runtime.md) defines ownership and the [runtime contract](../../docs/specs/0046-roamie-runtime.md) covers suspension and delivery. [ADR 0057](../../docs/decisions/0057-roamie-recovery-ownership.md) defines [failure isolation](../../docs/specs/0047-roamie-runtime-recovery.md).
 
 ### Start and select a machine
 
@@ -160,7 +160,7 @@ Execute each [voice effect](core/src/contract/voice.rs) once and return native c
 
 - [`core/src/contract`](core/src/contract/mod.rs) defines mobile values. [`core/src/domain`](core/src/domain/mod.rs) implements synchronous transitions. The host supplies [separate directories](core/src/layout.rs) and device facts.
 - [`storage`](core/src/storage/mod.rs) owns durable local state. [`runtime`](core/src/runtime/mod.rs) owns SDK connections, uploads and platform scheduling. The domain runs without those adapters.
-- [`ffi`](ffi/) provides the credential callback. The native shell owns the executor, session bindings and audio dispatch. [`mobile`](mobile/) contains the React Native and Expo host scaffold, including native audio and platform targets. [`scripts`](scripts/) holds the build and binding scaffolding.
+- [`ffi`](ffi/README.md) owns the native executor, scoped handles and Swift and Kotlin type mappings. [`mobile`](mobile/) contains the React Native and Expo host scaffold and platform adapters. The native host supplies the vault and audio queue. [`scripts`](scripts/) builds the Rust library and generates both bindings.
 - [Push delivery](../../extensions/push/README.md) is an optional service. The conversation model can run with neither notification permission nor a Signal connection.
 
 ## Local verification
@@ -175,4 +175,4 @@ cargo test --locked --workspace --all-features
 
 The [unit suite](core/tests/unit/main.rs) exercises the model without I/O. The [delivery tests](core/tests/integration/chat_and_outbox.rs) use the real SDK, an isolated loopback gateway and a temporary mobile database. The [storage suite](core/tests/integration/local_storage/mod.rs) uses isolated files and an injected vault. The [voice test](core/tests/integration/bots_and_voice.rs) runs Foreground with a scripted Oracle. The [runtime tests](core/tests/integration/runtime/mod.rs) cover the public worker API and the [pairing suite](core/tests/integration/pairing_and_session.rs) redeems single-use tickets. No mobile device or provider credential is required.
 
-For native verification, generate Swift and Kotlin bindings from the mobile dynamic library with the matching [UniFFI](https://mozilla.github.io/uniffi-rs/latest/types/callback_interfaces.html) version. Compile both adapters against those bindings and run the [unlock tests](mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/CredentialDirectoryTest.kt) and [JVM envelope tests](mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/CredentialEnvelopeTest.kt). A signed app and extension must still verify shared access, locked-device behavior, rotation and deletion using disposable credentials on both platforms.
+Run the [native binding checks](ffi/README.md#native-verification), compile the platform vaults against those bindings and run the [unlock tests](mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/CredentialDirectoryTest.kt) and [JVM envelope tests](mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/CredentialEnvelopeTest.kt). A signed app and extension must still verify shared access, locked-device behavior, rotation and deletion using disposable credentials on both platforms.

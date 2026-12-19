@@ -1,0 +1,63 @@
+# Roamie native bindings
+
+Swift and Kotlin call the [mobile runtime](../README.md#mobile-runtime) through [UniFFI](../scripts/bindgen/Cargo.toml). The native library and generated sources form one app-private build unit. [ADR 0062](../../../docs/decisions/0062-roamie-native-bindings.md) covers ownership. The names below use Rust spelling. The [Swift](tests/native/Smoke.swift) and [Kotlin](tests/native/Smoke.kt) hosts show the generated spellings.
+
+## Runtime ownership
+
+- Resolve the existing private container to its real path before appending the three separate [storage roots](../README.md#opening-local-storage). SQLite rejects symlink ancestors. Use `realpath` on Apple platforms when a Foundation URL uses the `/var` alias.
+- On Android, [initialize the verifier](#android) in each process before opening the runtime. Create a `NativeSecretVault` around the [platform vault](../README.md#credentials-and-cleanup). Call `RoamieRuntimeHandle.open` with the directories, vault, current `HostState`, `default_runtime_config()` and an `AudioSink`. The bridge drives Tokio. Retain the runtime for the worker's lifetime.
+- `preview_pairing` reads the machine ID and expiry without network access. `pair` redeems the ticket. Keep the URI native and discard it after use. Get fresh `PairingHandle` objects from `pairings` after reopening. Each pairing belongs to its issuing runtime.
+- `activate` returns one session generation. Forward host state, path changes, unlock and memory warnings to the runtime. Follow [selection recovery](../README.md#start-and-select-a-machine) after a locked activation. Route delayed results to the original `SessionHandle`. A stale result cannot select a replacement session.
+- End a session with `end`. Await `shutdown` before tearing down native dependencies. Concurrent callers share completion and cancelling one waiter leaves cleanup running. Release native objects promptly, including with Kotlin `use` or `close`. Garbage collection provides only best-effort cleanup.
+
+## Observers and commands
+
+Call `subscribe`, read `latest` and then await `changed` on that observer. Create a separate observer for each consumer. A competing read on the same cursor returns `AtCapacity`. Call `cancel` on view exit to wake a pending read with `OperationCancelled` even if the host keeps the task alive. Cancellation is terminal for that cursor. Cancelling a host task cannot undo an admitted command. Reconcile interrupted writes by their original identity.
+
+Runtime status coalesces changes. Compare revisions only within the same session. Use `snapshot` to refresh the conversation, `bot_activity` for roster changes and `upload_failures` for the full set of failed parts. Conversation rows reference messages, outbox entries and active trajectories by ID. Resolve an unloaded quote with `quoted_message`. Use `cancellable_turn_ids` to target a stop. Other channels expose [read-only pages](src/runtime_handle/control.rs).
+
+Each [Bot opening](../README.md#bot-management-and-execution) has a command handle and independent observers. Use `BotTimeline.preview` for streaming and `rows` for the committed process history. `load_older` returns a new timeline for that opening. A new opening invalidates earlier paging and command handles even for the same Bot. Keep the original `BotInstruction` for retries to the same channel and Bot. Cancel observers and release the thread on exit.
+
+## Values and callbacks
+
+Numeric IDs cross as canonical positive decimal strings, including the host's 128-bit local message and attachment IDs. Allocate a unique ID once per submission. Preserve strings verbatim through all presentation layers. Bot revisions, upload revisions and upload attempt IDs are decimal strings too. Times ending in `_ms` use milliseconds. Byte counts use unsigned integers. Handle `BridgeError.Failed` through [failure codes and recovery actions](src/error.rs). Only a pending-delivery conflict carries the delivery count.
+
+[Native callbacks](src/callbacks.rs) can run on background threads. Keep them thread-safe and avoid synchronous calls back into the worker. Avoid strong cycles from retained callbacks to the runtime. Keep vault contents, native handles, local paths and signed media URLs out of JavaScript and logs.
+
+- Dispatch each audio request once. Queue it promptly or report `AudioFailure`. Rejected requests with operation IDs trigger failure on the matching session. Send accepted completions with the original session and operation ID. Snapshots carry no replayable effects.
+- Use `prepare_photo` before staging a photo. `enqueue` accepts the complete staged parts for a durable message. For a direct Bot upload, provide a known length and a `MediaReader`. Return up to the requested limit (at most 256 KiB), with empty bytes only at EOF. A blocking read in progress can finish after cancellation. Keep the underlying file valid through that callback.
+- Give each transfer or renewal wait a fresh `MediaCancellation`. A `MediaWriter` writes provisional chunks. Publish the result only on successful return from `stream_media`, after digest verification. Discard partial output on failure.
+- Give the native renderer a scoped `MediaLink`. Serialize its calls. Read `current_url`, then await `renewed_url`. To refresh early, cancel the wait's token and await its return before calling `refresh`. Cancel the link itself when the renderer leaves. Follow the [media lifetime rules](../README.md#conversation-and-media).
+
+## Builds
+
+Run from `apps/roamie` with Node.js and the workspace Rust toolchain. The generator and library share [Cargo.lock](../Cargo.lock). Keep generated artifacts outside source control. Use `--out-dir` on either script to select a dedicated output directory.
+
+```sh
+node scripts/build-ffi.mjs host
+node scripts/sync-bindings.mjs
+node scripts/sync-bindings.mjs --check
+```
+
+The [build script](../scripts/build-ffi.mjs) prints the Cargo library path for the host and generates sources under `target/native/host/bindings`. The [sync script](../scripts/sync-bindings.mjs) writes `ffi/bindings` by default. Its check compares fresh output byte for byte and rejects missing, stale and unexpected binding sources.
+
+### Apple
+
+Run `node scripts/build-ffi.mjs ios` with full Xcode and Rust targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` and `x86_64-apple-ios`. Use a fresh destination. Link the static `RoamieCore.xcframework` from `target/native/ios` and compile the generated Swift source from its sibling `bindings` directory. The framework includes the C header and module map.
+
+### Android
+
+Run `node scripts/build-ffi.mjs android` with the Android NDK, cargo-ndk and Rust targets `aarch64-linux-android` and `x86_64-linux-android`. Include `target/native/android/jniLibs`, the generated Kotlin source, JNA for Android and Kotlin coroutines. Include the Android verifier AAR from the [upstream Maven archive](https://github.com/rustls/rustls-platform-verifier/tree/maven-archive/android-release-support/maven). The build prints its coordinates from the locked Android marker crate. The [published POM](https://raw.githubusercontent.com/rustls/rustls-platform-verifier/maven-archive/android-release-support/maven/org/rustls/rustls-platform-verifier/0.2.0/rustls-platform-verifier-0.2.0.pom) uses the group `org.rustls`.
+
+Preserve the names and members of `dev.omachine.roamie.bridge.RoamieAndroid`, `org.rustls.platformverifier.**` and the generated JNA interfaces during shrinking. Call [`RoamieAndroid.initialize(context)`](../mobile/modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/RoamieAndroid.kt) to give the [verifier](https://docs.rs/crate/rustls-platform-verifier/0.7.1/source/README.md) the application class loader. Opening a runtime without initialization returns `RuntimeUnavailable`.
+
+## Native verification
+
+The [workspace checks](../README.md#local-verification) cover the Rust boundary. Run the matching host test below to generate bindings, compile the host and exercise it against a temporary gateway. Swift needs macOS, Swift 6 and Security. Kotlin needs a JDK and a `CLASSPATH` containing the Kotlin JVM compiler and its dependencies, standard library, annotations, coroutines and JNA.
+
+```sh
+cargo test --locked -p o-machine-roamie-ffi --test integration native::swift_binding -- --ignored --nocapture
+cargo test --locked -p o-machine-roamie-ffi --test integration native::kotlin_binding -- --ignored --nocapture
+```
+
+The hosts use an in-memory vault and audio queue. Verify packaging, platform TLS, hardware-backed credentials, audio and app lifecycle in signed builds separately.

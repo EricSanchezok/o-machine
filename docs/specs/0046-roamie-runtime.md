@@ -17,7 +17,7 @@ Run the [mobile session](0043-roamie-session-reliability.md) against the client 
 
 ## Plan
 
-Use [ADR 0056](../decisions/0056-roamie-session-runtime.md). Keep the existing shared protocol and SDK. The native audio engine, mobile presentation, push broker and device notification delivery have separate owners.
+Use [ADR 0056](../decisions/0056-roamie-session-runtime.md) for the worker and [ADR 0062](../decisions/0062-roamie-native-bindings.md) for Swift and Kotlin callers. Keep the existing shared protocol and SDK. The native audio engine, mobile presentation, push broker and device notification delivery have separate owners.
 
 ## Verification
 
@@ -29,3 +29,4 @@ Exercise loopback SDK connections, durable restart and catch-up, identity and pl
 - [Recovery](../../apps/roamie/core/tests/integration/runtime/recovery.rs) and [resilience](../../apps/roamie/core/tests/integration/runtime/resilience.rs) cover schema v3, interrupted enrollment, competing writers, stale callbacks, route changes, revocation and initial unlock.
 - [Delivery](../../apps/roamie/core/tests/integration/runtime/delivery.rs) covers missing receipts, refusal, Signal readiness, Control queries and multi-batch attachments through a real gateway.
 - [Audio](../../apps/roamie/core/tests/integration/runtime/voice.rs) and [Foreground tests](../../apps/roamie/core/tests/integration/bots_and_voice.rs) exercise one-shot playback, timeout and targeted cancellation. The audio sink and vault are test doubles. Platform acceptance belongs to the [native host](../../apps/roamie/README.md#local-verification).
+- [Bridge lifecycle tests](../../apps/roamie/ffi/tests/integration/sessions.rs) cover concurrent observers, shutdown, rejected audio dispatch and offline restart. [Generated hosts](../../apps/roamie/ffi/tests/integration/native.rs) exercise pairing, unlock, offline delivery and interruption through Swift and Kotlin with test callbacks.

@@ -18,10 +18,30 @@ test = false
 name = "unit"
 path = "tests/unit/main.rs"
 
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
 [dependencies]
+proto = { workspace = true, features = ["cancel"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+tokio-util.workspace = true
+zeroize.workspace = true
 uniffi.workspace = true
 thiserror.workspace = true
 o-machine-roamie-core.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+rustls-platform-verifier.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+sdk = { workspace = true, features = ["client"] }
+async-trait.workspace = true
+gateway = { path = "../../../crates/gateway", features = ["server", "client"] }
+kernel = { path = "../../../crates/kernel" }
+storage = { path = "../../../crates/storage" }
 
 [lints]
 workspace = true

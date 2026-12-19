@@ -129,3 +129,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0059 — Focused Bot execution in Roamie](0059-roamie-bot-threads.md)
 - [0060 — Request capacity and upload ownership in Roamie](0060-roamie-runtime-capacity.md)
 - [0061 — Server time for Roamie media links](0061-roamie-server-time.md)
+- [0062 — Native handles and typed bindings for Roamie](0062-roamie-native-bindings.md)

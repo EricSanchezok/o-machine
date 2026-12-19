@@ -71,3 +71,45 @@ impl SecretVault for NativeSecretVault {
         Ok(self.bridge.delete(slot.account().to_owned())?)
     }
 }
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum AudioFailure {
+    #[error("the native audio queue is unavailable")]
+    Unavailable,
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for AudioFailure {
+    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Unavailable
+    }
+}
+
+/// Enqueue on the native audio queue and return. Never synchronously reenter Roamie.
+#[uniffi::export(callback_interface)]
+pub trait AudioSink: Send + Sync {
+    fn dispatch(&self, request: crate::types::AudioRequest) -> Result<(), AudioFailure>;
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum MediaIoFailure {
+    #[error("native media I/O failed")]
+    Unavailable,
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for MediaIoFailure {
+    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Unavailable
+    }
+}
+
+/// Supply at most `max_bytes`. An empty buffer marks EOF. Called on a blocking thread.
+#[uniffi::export(callback_interface)]
+pub trait MediaReader: Send + Sync {
+    fn read(&self, max_bytes: u32) -> Result<Vec<u8>, MediaIoFailure>;
+}
+
+/// Each chunk is provisional until the complete transfer passes the runtime's digest check.
+#[uniffi::export(callback_interface)]
+pub trait MediaWriter: Send + Sync {
+    fn write(&self, offset: u64, total_bytes: u64, bytes: Vec<u8>) -> Result<(), MediaIoFailure>;
+}

@@ -32,3 +32,4 @@ Exercise reply and activity attribution, channel isolation, photo transformation
 - [Media integration](../../apps/roamie/core/tests/integration/runtime/media.rs) exercises offline photo and file delivery across restart, same-length corruption and cancellation.
 - [Capacity tests](../../apps/roamie/core/tests/integration/runtime/capacity.rs) cover concurrent downloads, cancellation at saturation, direct and staged upload budgets, deferred reads and manual and automatic retries.
 - [Media link tests](../../apps/roamie/core/tests/integration/runtime/media_links.rs) exercise both directions of clock skew, shortened bearer lifetime, renewal, renderer access without a bearer and permission failure.
+- [Native media tests](../../apps/roamie/ffi/tests/integration/media.rs) cover staged echo replacement, callback transfer, cancelled renewal and focus loss during a blocking file read.
