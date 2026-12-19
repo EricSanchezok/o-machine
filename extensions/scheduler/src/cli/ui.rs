@@ -349,6 +349,7 @@ pub fn render_job_list(resp: &JobListResponse, mode: ColorMode, max_width: Optio
             let next_cell = match (job.next_fire_at.as_deref(), job.next_fire_in_secs) {
                 (Some(ts), Some(secs)) => format!("{ts} ({})", format_relative_secs(secs)),
                 (Some(ts), None) => ts.to_owned(),
+                (None, _) if job.pending_coalesce => "pending (when idle)".to_owned(),
                 (None, _) => format_trigger_brief(&job.trigger),
             };
             vec![
@@ -432,6 +433,7 @@ pub fn render_job_inspect(
             match (job.next_fire_at.as_deref(), job.next_fire_in_secs) {
                 (Some(ts), Some(s)) => format!("{ts} ({})", format_relative_secs(s)),
                 (Some(ts), None) => ts.to_owned(),
+                (None, _) if job.pending_coalesce => "pending (when idle)".to_owned(),
                 (None, _) => "-".to_owned(),
             },
         ),
@@ -521,10 +523,16 @@ pub fn render_job_inspect(
 #[must_use]
 pub fn render_job_mutation(action: &str, job: &JobRecord, mode: ColorMode) -> String {
     let badge = success_badge(action, mode);
-    let next = job
-        .next_fire_at
-        .as_deref()
-        .map_or_else(|| "unscheduled".to_owned(), str::to_owned);
+    let next = job.next_fire_at.as_deref().map_or_else(
+        || {
+            if job.pending_coalesce {
+                "pending (when idle)".to_owned()
+            } else {
+                "unscheduled".to_owned()
+            }
+        },
+        str::to_owned,
+    );
     let key_part = job
         .key
         .as_deref()

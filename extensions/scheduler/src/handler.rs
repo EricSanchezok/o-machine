@@ -319,7 +319,7 @@ requires: Vec::new(),
                         .to_owned(),
                 ),
                 instructions: Some(format!(
-                    "Use `{{{{tool:{TOOL_WAKE_SET}}}}}` whenever waiting on long-running work (builds, training, downloads, external events) instead of blocking or tight polling: set a one-shot wakeup (`after_secs`, `at`, and/or `until_signal` race) and end your turn to pause at zero token cost. Choose adaptive check intervals based on ETA, phase risk, and prompt-cache reuse (default `key = \"default\"` cleanly replaces your previous pending wake). IMPORTANT: automated scheduler alarms do NOT read or forward your final reply—whenever you have meaningful progress, findings, blockers, or final completion to report, explicitly call `{{{{builtin:{KERNEL_CAPABILITY_TALK}}}}}(to: \"foreground\", text: \"...\")`."
+                    "Use `{{{{tool:{TOOL_WAKE_SET}}}}}` only when you are ending your turn to pause at zero token cost while waiting on long-running work (builds, training, downloads, external events); do not schedule ultra-short polling timers when active realtime or channel inputs are already waking you. Prefer `until_signal` whenever a matching signal is listed under 'Watchable custom signals' in `<scheduler_context>`. Pick adaptive check intervals based on ETA, phase risk, and prompt-cache reuse, use a concise semantic `key` matching your current task (or default `key = \"default\"` to replace your previous wake), and cancel stale wakes via `{{{{tool:{TOOL_WAKE_CANCEL}}}}}` when switching tasks. IMPORTANT: automated scheduler alarms do NOT read or forward your final reply—whenever you have meaningful progress, findings, blockers, or final completion to report, explicitly call `{{{{builtin:{KERNEL_CAPABILITY_TALK}}}}}(to: \"foreground\", text: \"...\")`."
                 )),
                 entries: vec![
                     CapabilitySpec {
@@ -342,7 +342,7 @@ requires: Vec::new(),
                                     "additionalProperties": false
                                 },
                                 "prompt": { "type": "string", "description": "Detailed self-reminder instructions delivered on wakeup (defaults to `title`)." },
-                                "key": { "type": "string", "default": "default", "description": "Upsert key within your Bot scope (default 'default' replaces any existing default wake)." },
+                                "key": { "type": "string", "default": "default", "description": "Upsert key within your Bot scope (default 'default' replaces any existing default wake; use a concise task-specific key or cancel old keys when switching tasks)." },
                                 "priority": { "type": "string", "enum": ["low", "normal", "high"], "default": "normal", "description": "Wakeup priority when triggered ('urgent' is disallowed for self-wakeups)." }
                             },
                             "required": ["title"],
@@ -817,6 +817,14 @@ impl ExtensionHandler for SchedulerManager {
         self.engine.reconcile_on_connect(epoch).await;
     }
 
+    async fn on_disconnected(&self, will_retry: bool) {
+        debug!(
+            will_retry,
+            "scheduler extension disconnected from ExtensionPlane; pausing timer loop"
+        );
+        self.engine.on_disconnected();
+    }
+
     async fn on_config_changed(&self, snapshot: Arc<ExtensionConfigSnapshot>) {
         self.engine.apply_config_snapshot(&snapshot).await;
     }
@@ -833,6 +841,8 @@ impl ExtensionHandler for SchedulerManager {
                     .engine
                     .handle_before_infer(
                         &payload.actor,
+                        payload.turn_id,
+                        &payload.trigger_sources,
                         &payload.trigger_parts,
                         payload.now_ms,
                         payload.remaining_bytes,
@@ -908,8 +918,8 @@ impl ExtensionHandler for SchedulerManager {
 
     async fn on_signal(&self, signal: Signal, ctx: ExtensionSignalContext) {
         match signal {
-            Signal::TurnFinished { actor, .. } => {
-                self.engine.on_turn_finished(&actor).await;
+            Signal::TurnFinished { actor, turn_id, .. } => {
+                self.engine.on_turn_finished(&actor, turn_id).await;
             }
             Signal::BotStatusChanged { bot_id, status, .. } => {
                 self.engine.on_bot_status_changed(&bot_id, status).await;

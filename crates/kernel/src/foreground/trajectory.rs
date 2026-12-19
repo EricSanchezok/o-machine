@@ -375,6 +375,23 @@ impl SpeculativeTrajectory {
             .collect()
     }
 
+    /// Extracts all structured [`Source`]s attached to `EventKind::User` entries in this trajectory
+    /// for `BeforeInfer` hooks.
+    #[must_use]
+    pub fn trigger_sources(&self) -> Vec<Source> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TrajectoryEntry::Event {
+                    source: Some(source),
+                    kind: EventKind::User { .. },
+                    ..
+                } => Some(source.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Distills durable commit events and a bounded [`ForegroundCommitFootprint`]:
     /// - strips ephemeral [`TrajectoryEntry::RevocationNote`] entries,
     /// - rewrites pruned or still-buffered un-flushed `CapabilityResult` entries to

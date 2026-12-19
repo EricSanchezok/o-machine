@@ -236,7 +236,7 @@ async fn sqlite_store_runs_meta_diagnostics_and_prune() -> TestResult {
         Some("1234567")
     );
     let diag = store.diagnostics().await?;
-    assert_eq!(diag.schema_version, 2);
+    assert_eq!(diag.schema_version, 3);
     assert_eq!(diag.counts.active, 1);
     assert_eq!(diag.counts.cancelled, 2);
 
@@ -306,6 +306,7 @@ async fn sqlite_store_persists_pending_delivery_and_clears_on_cancel() -> TestRe
 
     let pending = PendingDeliveryContext {
         fired_reason: FiredReason::SignalMatched,
+        scheduled_for_ms: Some(2_000_000),
         signal_summary: Some(serde_json::json!({
             "id": "sig_42",
             "name": "ci.build.finished",
@@ -412,6 +413,291 @@ async fn sqlite_store_preserves_or_clears_ephemeral_bot_on_keyed_upsert() -> Tes
     let out_changed = store.upsert_job(replacement_fg, None).await?;
     assert_eq!(out_changed.action, "replaced");
     assert!(out_changed.job.active_ephemeral_bot_id.is_none());
+
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_store_v2_to_v3_migration_creates_backup_and_rejects_future_schema() -> TestResult {
+    let tmp = tempdir()?;
+    let db_path = tmp.path().join("scheduler.db");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE scheduler_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+             CREATE TABLE jobs (
+                id TEXT PRIMARY KEY NOT NULL,
+                owner_scope TEXT NOT NULL,
+                created_by_actor TEXT NOT NULL,
+                key TEXT,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                pause_reason TEXT,
+                managed_by TEXT,
+                trigger_json TEXT NOT NULL,
+                target_json TEXT NOT NULL,
+                target_kind TEXT NOT NULL,
+                target_bot_id TEXT,
+                priority TEXT NOT NULL,
+                quiet_policy TEXT,
+                overlap_policy TEXT NOT NULL,
+                misfire_policy TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                max_runs INTEGER,
+                expires_at_ms INTEGER,
+                next_fire_at_ms INTEGER,
+                pending_coalesce INTEGER NOT NULL DEFAULT 0,
+                active_ephemeral_bot_id TEXT,
+                run_count INTEGER NOT NULL DEFAULT 0,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                last_fired_at_ms INTEGER,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                pending_delivery_json TEXT
+             );
+             CREATE TABLE job_runs (
+                run_id TEXT PRIMARY KEY NOT NULL,
+                job_id TEXT NOT NULL,
+                scheduled_for_ms INTEGER NOT NULL,
+                fired_at_ms INTEGER NOT NULL,
+                outcome TEXT NOT NULL,
+                fired_reason TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                receipt_json TEXT,
+                signal_summary_json TEXT,
+                error_message TEXT,
+                duration_ms INTEGER NOT NULL DEFAULT 0
+             );
+             PRAGMA user_version = 2;",
+        )?;
+    }
+
+    let store = SqliteSchedulerStore::open(&db_path).await?;
+    let diag = store.diagnostics().await?;
+    assert_eq!(diag.schema_version, 3);
+    store.close().await?;
+
+    let backups: Vec<_> = std::fs::read_dir(tmp.path())?
+        .filter_map(std::result::Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("scheduler.db.pre-migrate-v2-to-v3-"))
+        })
+        .collect();
+    assert_eq!(backups.len(), 1, "expected exactly one v2->v3 backup file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(backups[0].path())?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "pre-migration backup must be owner-only 0600");
+    }
+
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.pragma_update(None, "user_version", 99)?;
+    }
+    let err = SqliteSchedulerStore::open(&db_path).await;
+    assert!(
+        matches!(err, Err(SchedulerError::Storage(ref m)) if m.contains("v99")),
+        "expected fail-fast error for future schema version, got {err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn sqlite_store_upsert_resets_caller_run_count_and_sql_pushdown_filters_accurately()
+-> TestResult {
+    let tmp = tempdir()?;
+    let db_path = tmp.path().join("scheduler.db");
+    let store = SqliteSchedulerStore::open(&db_path).await?;
+
+    let mut user_job = make_job("job_u1", OWNER_SCOPE_USER, Some("daily"), "Daily v1", None);
+    user_job.run_count = 5;
+    store.upsert_job(user_job, None).await?;
+    let mut user_replacement = make_job(
+        "job_u2",
+        OWNER_SCOPE_USER,
+        Some("daily"),
+        "Daily v2 100% check",
+        None,
+    );
+    user_replacement.max_runs = Some(2);
+    user_replacement.tags = vec!["alpha".to_owned(), "ops".to_owned()];
+    let out_user = store.upsert_job(user_replacement, None).await?;
+    assert_eq!(out_user.action, "replaced");
+    assert_eq!(out_user.job.run_count, 0);
+
+    let mut hb_job = make_job(
+        "job_hb1",
+        OWNER_SCOPE_SYSTEM,
+        Some(HEARTBEAT_JOB_KEY),
+        "Proactive Heartbeat",
+        Some(HEARTBEAT_MANAGED_BY),
+    );
+    hb_job.run_count = 7;
+    store.upsert_job(hb_job, None).await?;
+    let hb_replace = make_job(
+        "job_hb2",
+        OWNER_SCOPE_SYSTEM,
+        Some(HEARTBEAT_JOB_KEY),
+        "Proactive Heartbeat",
+        Some(HEARTBEAT_MANAGED_BY),
+    );
+    let out_hb = store.upsert_job(hb_replace, None).await?;
+    assert_eq!(out_hb.job.run_count, 7);
+
+    let bot_id = BotId::new("bot_sql_1")?;
+    let mut bot_job = make_job(
+        "job_b1",
+        "bot:bot_sql_1",
+        Some("wake-check"),
+        "Bot Wake",
+        None,
+    );
+    bot_job.target = TargetSpec::Bot {
+        bot_id: bot_id.clone(),
+        prompt: "wake".to_owned(),
+        on_bot_close: om_ext_scheduler::OnBotClose::Cancel,
+    };
+    bot_job.quiet_policy = None;
+    bot_job.pending_coalesce = true;
+    bot_job.next_fire_at_ms = None;
+    bot_job.tags = vec!["bot-wake".to_owned()];
+    store.upsert_job(bot_job, None).await?;
+
+    let mut paused_bot_job = make_job(
+        "job_b2",
+        OWNER_SCOPE_USER,
+        Some("paused-bot"),
+        "Paused Bot Signal",
+        None,
+    );
+    paused_bot_job.status = JobStatus::Paused;
+    paused_bot_job.pause_reason = Some("circuit_open".to_owned());
+    paused_bot_job.trigger = TriggerSpec::Signal {
+        pattern: "ci.done".to_owned(),
+        payload_match: None,
+        one_shot: true,
+        timeout_at_ms: None,
+        cooldown_secs: None,
+    };
+    paused_bot_job.target = TargetSpec::Bot {
+        bot_id: bot_id.clone(),
+        prompt: "paused".to_owned(),
+        on_bot_close: om_ext_scheduler::OnBotClose::Pause,
+    };
+    paused_bot_job.quiet_policy = None;
+    paused_bot_job.next_fire_at_ms = None;
+    store.upsert_job(paused_bot_job, None).await?;
+
+    assert_eq!(store.list_pending_coalesce_jobs().await?.len(), 1);
+    assert_eq!(store.list_live_bot_target_jobs().await?.len(), 2);
+
+    let pct_hits = store
+        .list_jobs(&JobListRequest {
+            search: Some("100%".to_owned()),
+            include_managed: false,
+            tag: Some("alpha".to_owned()),
+            trigger_kind: Some("at".to_owned()),
+            ..JobListRequest::default()
+        })
+        .await?;
+    assert_eq!(pct_hits.jobs.len(), 1);
+    assert_eq!(pct_hits.jobs[0].id, "job_u1");
+    assert!(!pct_hits.has_more);
+
+    let sig_hits = store
+        .list_jobs(&JobListRequest {
+            status: JobStatusFilter::Paused,
+            trigger_kind: Some("signal".to_owned()),
+            bot_id: Some(bot_id.clone()),
+            ..JobListRequest::default()
+        })
+        .await?;
+    assert_eq!(sig_hits.jobs.len(), 1);
+    assert_eq!(sig_hits.jobs[0].id, "job_b2");
+
+    let p1 = store
+        .list_jobs(&JobListRequest {
+            status: JobStatusFilter::All,
+            limit: Some(2),
+            ..JobListRequest::default()
+        })
+        .await?;
+    assert_eq!(p1.jobs.len(), 2);
+    assert!(p1.has_more);
+    let p2 = store
+        .list_jobs(&JobListRequest {
+            status: JobStatusFilter::All,
+            limit: Some(2),
+            cursor: p1.next_cursor,
+            ..JobListRequest::default()
+        })
+        .await?;
+    assert_eq!(p2.jobs.len(), 2);
+    assert!(!p2.has_more);
+
+    let diag = store.diagnostics().await?;
+    assert_eq!(diag.counts.active, 3);
+    assert_eq!(diag.counts.paused, 1);
+    assert_eq!(diag.counts.circuit_open, 1);
+    assert_eq!(diag.counts.signal_watches, 0);
+
+    for i in 0_i64..5 {
+        store
+            .record_run_and_update_job(
+                &JobRunRecord {
+                    run_id: format!("run_push_{i}"),
+                    job_id: "job_u1".to_owned(),
+                    scheduled_for_ms: 10_000 + i * 1_000,
+                    fired_at_ms: 10_000 + i * 1_000,
+                    outcome: if i % 2 == 0 {
+                        RunOutcome::Dispatched
+                    } else {
+                        RunOutcome::SkippedOverlap
+                    },
+                    fired_reason: FiredReason::TimerElapsed,
+                    idempotency_key: format!("sched:job_u1:{i}"),
+                    receipt: None,
+                    signal_summary: None,
+                    error_message: None,
+                    duration_ms: 1,
+                },
+                out_user.job.clone(),
+            )
+            .await?;
+    }
+    let rpage = store
+        .list_runs(&RunListRequest {
+            job_id: Some("job_u1".to_owned()),
+            outcome: Some(RunOutcome::Dispatched),
+            since_ms: Some(11_000),
+            until_ms: Some(15_000),
+            limit: Some(1),
+            cursor: None,
+        })
+        .await?;
+    assert_eq!(rpage.runs.len(), 1);
+    assert_eq!(rpage.runs[0].run_id, "run_push_4");
+    assert!(rpage.has_more);
+    let rpage2 = store
+        .list_runs(&RunListRequest {
+            job_id: Some("job_u1".to_owned()),
+            outcome: Some(RunOutcome::Dispatched),
+            since_ms: Some(11_000),
+            until_ms: Some(15_000),
+            limit: Some(1),
+            cursor: rpage.next_cursor,
+        })
+        .await?;
+    assert_eq!(rpage2.runs.len(), 1);
+    assert_eq!(rpage2.runs[0].run_id, "run_push_2");
+    assert!(!rpage2.has_more);
 
     store.close().await?;
     Ok(())

@@ -61,6 +61,8 @@ fn hook_identifiers_and_point_mappings_validate() -> TestResult {
                 actor: Actor::Foreground,
                 model_id: "smart".to_owned(),
                 trigger_parts: vec![Part::text("hi")],
+                turn_id: Some(42),
+                trigger_sources: vec![Source::new(SourceId::new("cli:dev")?, "cli")],
                 now_ms: 1_700_000_000_000,
                 remaining_bytes: 16_384,
             }),
@@ -97,6 +99,30 @@ fn hook_identifiers_and_point_mappings_validate() -> TestResult {
     for (input, output) in pairs {
         assert_eq!(input.point(), output.point());
     }
+
+    // Legacy v0.1.1 BeforeInferPayload JSON (without turn_id / trigger_sources) deserializes cleanly.
+    let legacy: BeforeInferPayload = serde_json::from_value(json!({
+        "actor": { "kind": "foreground" },
+        "model_id": "smart",
+        "trigger_parts": [{ "type": "text", "text": "hello" }],
+        "now_ms": 1_700_000_000_000_i64,
+        "remaining_bytes": 4096
+    }))?;
+    assert_eq!(legacy.turn_id, None);
+    assert!(legacy.trigger_sources.is_empty());
+
+    let modern = BeforeInferPayload {
+        actor: Actor::Foreground,
+        model_id: "smart".to_owned(),
+        trigger_parts: vec![Part::text("hello")],
+        turn_id: Some(99),
+        trigger_sources: vec![Source::new(SourceId::new("desktop:homie")?, "desktop")],
+        now_ms: 1_700_000_000_000,
+        remaining_bytes: 4096,
+    };
+    let encoded = serde_json::to_value(&modern)?;
+    let decoded: BeforeInferPayload = serde_json::from_value(encoded)?;
+    assert_eq!(decoded, modern);
     Ok(())
 }
 

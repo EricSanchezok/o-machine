@@ -12,7 +12,10 @@ use async_trait::async_trait;
 use deadpool_sqlite::{Config as PoolConfig, Hook, HookError, Pool, Runtime};
 use proto::event::Priority;
 use proto::{BotId, Map, Value};
-use rusqlite::{Connection, OptionalExtension as _, Row, TransactionBehavior, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{
+    Connection, OptionalExtension as _, Row, TransactionBehavior, params, params_from_iter,
+};
 use tokio_rusqlite::Connection as AsyncWriterConnection;
 
 use crate::contract::{
@@ -63,10 +66,11 @@ impl SqliteSchedulerStore {
             SchedulerError::Storage(format!("open sqlite writer '{}': {err}", db_path.display()))
         })?;
 
+        let db_path_for_migrate = db_path.clone();
         let schema_version = writer
             .call(move |conn| -> Result<u32> {
                 configure_writer_connection(conn)?;
-                apply_migrations(conn)
+                apply_migrations(conn, &db_path_for_migrate)
             })
             .await
             .map_err(map_writer_err)?;
@@ -174,7 +178,14 @@ impl SchedulerStore for SqliteSchedulerStore {
                     let mut updated = job;
                     updated.id = existing_id;
                     updated.created_at_ms = created_at_ms;
-                    updated.run_count = run_count;
+                    // Reset execution counters when replacing a caller-owned keyed job so new
+                    // `max_runs` budgets are evaluated cleanly; preserve lifetime counts only for
+                    // config-managed system jobs.
+                    updated.run_count = if updated.managed_by.is_some() {
+                        run_count
+                    } else {
+                        0
+                    };
                     if matches!(updated.target, TargetSpec::EphemeralBot { .. }) {
                         if updated.active_ephemeral_bot_id.is_none() {
                             updated.active_ephemeral_bot_id = existing_eph;
@@ -276,35 +287,83 @@ impl SchedulerStore for SqliteSchedulerStore {
                 .and_then(|c| c.parse::<usize>().ok())
                 .unwrap_or(0);
 
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {JOB_COLUMNS} FROM jobs \
-                     ORDER BY CASE WHEN next_fire_at_ms IS NULL THEN 1 ELSE 0 END ASC, \
-                              next_fire_at_ms ASC, created_at_ms DESC"
-                ))
-                .map_err(map_sql_err)?;
-            let rows = stmt.query_map([], row_to_job).map_err(map_sql_err)?;
+            let mut clauses: Vec<&'static str> = Vec::new();
+            let mut sql_params: Vec<SqlValue> = Vec::new();
 
-            let search_lc = req
+            match req.status {
+                JobStatusFilter::Active => clauses.push("status = 'active'"),
+                JobStatusFilter::Paused => clauses.push("status = 'paused'"),
+                JobStatusFilter::ActiveOrPaused => clauses.push("status IN ('active', 'paused')"),
+                JobStatusFilter::Completed => clauses.push("status = 'completed'"),
+                JobStatusFilter::Cancelled => clauses.push("status = 'cancelled'"),
+                JobStatusFilter::All => {}
+            }
+            if !req.include_managed {
+                clauses.push("managed_by IS NULL");
+            }
+            if let Some(ref tk) = req.target_kind {
+                clauses.push("target_kind = ?");
+                sql_params.push(SqlValue::Text(tk.trim().to_owned()));
+            }
+            if let Some(ref trig) = req.trigger_kind {
+                clauses.push("json_extract(trigger_json, '$.kind') = ?");
+                sql_params.push(SqlValue::Text(trig.trim().to_owned()));
+            }
+            if let Some(ref bot_id) = req.bot_id {
+                clauses.push("target_bot_id = ?");
+                sql_params.push(SqlValue::Text(bot_id.as_str().to_owned()));
+            }
+            if let Some(ref scope) = req.owner_scope {
+                clauses.push("owner_scope = ?");
+                sql_params.push(SqlValue::Text(scope.trim().to_owned()));
+            }
+            if let Some(ref tag) = req.tag {
+                clauses.push("EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value = ?)");
+                sql_params.push(SqlValue::Text(tag.trim().to_owned()));
+            }
+            if let Some(needle) = req
                 .search
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase);
-
-            let mut filtered = Vec::new();
-            for row in rows {
-                let job = row.map_err(map_sql_err)??;
-                if !matches_job_filter(&job, &req, search_lc.as_deref()) {
-                    continue;
-                }
-                filtered.push(job);
+                .map(str::to_ascii_lowercase)
+            {
+                clauses
+                    .push("(instr(lower(title), ?) > 0 OR instr(lower(coalesce(key, '')), ?) > 0)");
+                sql_params.push(SqlValue::Text(needle.clone()));
+                sql_params.push(SqlValue::Text(needle));
             }
 
-            let total = filtered.len();
-            let jobs: Vec<JobRecord> = filtered.into_iter().skip(offset).take(limit).collect();
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(101);
+            let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+            sql_params.push(SqlValue::Integer(fetch_limit));
+            sql_params.push(SqlValue::Integer(offset_i64));
+
+            let sql = format!(
+                "SELECT {JOB_COLUMNS} FROM jobs{where_sql} \
+                 ORDER BY CASE WHEN next_fire_at_ms IS NULL THEN 1 ELSE 0 END ASC, \
+                          next_fire_at_ms ASC, created_at_ms DESC, id ASC \
+                 LIMIT ? OFFSET ?"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params_from_iter(sql_params), row_to_job)
+                .map_err(map_sql_err)?;
+
+            let mut jobs = Vec::with_capacity(limit.saturating_add(1));
+            for row in rows {
+                jobs.push(row.map_err(map_sql_err)??);
+            }
+            let has_more = jobs.len() > limit;
+            if has_more {
+                jobs.truncate(limit);
+            }
             let next_offset = offset.saturating_add(jobs.len());
-            let has_more = next_offset < total;
             Ok(JobPage {
                 jobs,
                 has_more,
@@ -370,6 +429,44 @@ impl SchedulerStore for SqliteSchedulerStore {
         .await
     }
 
+    async fn list_pending_coalesce_jobs(&self) -> Result<Vec<JobRecord>> {
+        self.read(|conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {JOB_COLUMNS} FROM jobs \
+                     WHERE status = 'active' AND pending_coalesce = 1 \
+                     ORDER BY updated_at_ms ASC, id ASC"
+                ))
+                .map_err(map_sql_err)?;
+            let rows = stmt.query_map([], row_to_job).map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_sql_err)??);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn list_live_bot_target_jobs(&self) -> Result<Vec<JobRecord>> {
+        self.read(|conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {JOB_COLUMNS} FROM jobs \
+                     WHERE target_bot_id IS NOT NULL AND status IN ('active', 'paused') \
+                     ORDER BY created_at_ms ASC, id ASC"
+                ))
+                .map_err(map_sql_err)?;
+            let rows = stmt.query_map([], row_to_job).map_err(map_sql_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_sql_err)??);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     async fn list_live_jobs_for_bot(&self, bot_id: &BotId) -> Result<Vec<JobRecord>> {
         let raw_id = bot_id.as_str().to_owned();
         self.read(move |conn| {
@@ -402,52 +499,44 @@ impl SchedulerStore for SqliteSchedulerStore {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(map_sql_err)?;
-                let mut stmt = tx
-                    .prepare(&format!(
-                        "SELECT {JOB_COLUMNS} FROM jobs \
-                         WHERE status IN ('active', 'paused') AND managed_by IS NULL"
-                    ))
-                    .map_err(map_sql_err)?;
-                let candidates: Vec<JobRecord> = stmt
-                    .query_map([], row_to_job)
+
+                let mut clauses: Vec<&'static str> =
+                    vec!["status IN ('active', 'paused')", "managed_by IS NULL"];
+                let mut sql_params: Vec<SqlValue> = vec![SqlValue::Integer(now_ms)];
+
+                if let Some(ref bot_id) = filter.bot_id {
+                    clauses.push("target_bot_id = ?");
+                    sql_params.push(SqlValue::Text(bot_id.as_str().to_owned()));
+                }
+                if let Some(ref tag) = filter.tag {
+                    clauses.push("EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value = ?)");
+                    sql_params.push(SqlValue::Text(tag.clone()));
+                }
+                if let Some(ref prefix) = filter.key_prefix {
+                    clauses.push("(key IS NOT NULL AND substr(key, 1, length(?)) = ?)");
+                    sql_params.push(SqlValue::Text(prefix.clone()));
+                    sql_params.push(SqlValue::Text(prefix.clone()));
+                }
+                if let Some(ref scope) = filter.owner_scope {
+                    clauses.push("owner_scope = ?");
+                    sql_params.push(SqlValue::Text(scope.clone()));
+                }
+
+                let sql = format!(
+                    "UPDATE jobs \
+                     SET status = 'cancelled', next_fire_at_ms = NULL, \
+                         pending_coalesce = 0, pending_delivery_json = NULL, updated_at_ms = ? \
+                     WHERE {} \
+                     RETURNING id",
+                    clauses.join(" AND ")
+                );
+                let mut stmt = tx.prepare(&sql).map_err(map_sql_err)?;
+                let cancelled_ids: Vec<String> = stmt
+                    .query_map(params_from_iter(sql_params), |row| row.get::<_, String>(0))
                     .map_err(map_sql_err)?
                     .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(map_sql_err)?
-                    .into_iter()
-                    .collect::<Result<Vec<_>>>()?;
-                drop(stmt);
-
-                let mut cancelled_ids = Vec::new();
-                for job in candidates {
-                    if let Some(ref bot_id) = filter.bot_id
-                        && job.target.target_bot_id() != Some(bot_id)
-                    {
-                        continue;
-                    }
-                    if let Some(ref tag) = filter.tag
-                        && !job.tags.iter().any(|t| t == tag)
-                    {
-                        continue;
-                    }
-                    if let Some(ref prefix) = filter.key_prefix
-                        && !job.key.as_deref().is_some_and(|k| k.starts_with(prefix))
-                    {
-                        continue;
-                    }
-                    if let Some(ref scope) = filter.owner_scope
-                        && job.owner_scope != *scope
-                    {
-                        continue;
-                    }
-                    tx.execute(
-                        "UPDATE jobs SET status = 'cancelled', next_fire_at_ms = NULL, \
-                         pending_coalesce = 0, pending_delivery_json = NULL, updated_at_ms = ?2 \
-                         WHERE id = ?1",
-                        params![job.id, now_ms],
-                    )
                     .map_err(map_sql_err)?;
-                    cancelled_ids.push(job.id);
-                }
+                drop(stmt);
 
                 tx.commit().map_err(map_sql_err)?;
                 Ok(cancelled_ids)
@@ -504,42 +593,54 @@ impl SchedulerStore for SqliteSchedulerStore {
                 .and_then(|c| c.parse::<usize>().ok())
                 .unwrap_or(0);
 
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {RUN_COLUMNS} FROM job_runs ORDER BY fired_at_ms DESC, run_id DESC"
-                ))
-                .map_err(map_sql_err)?;
-            let rows = stmt.query_map([], row_to_run).map_err(map_sql_err)?;
-            let mut filtered = Vec::new();
-            for row in rows {
-                let run = row.map_err(map_sql_err)??;
-                if let Some(ref job_id) = req.job_id
-                    && run.job_id != *job_id
-                {
-                    continue;
-                }
-                if let Some(outcome) = req.outcome
-                    && run.outcome != outcome
-                {
-                    continue;
-                }
-                if let Some(since) = req.since_ms
-                    && run.fired_at_ms < since
-                {
-                    continue;
-                }
-                if let Some(until) = req.until_ms
-                    && run.fired_at_ms >= until
-                {
-                    continue;
-                }
-                filtered.push(run);
+            let mut clauses: Vec<&'static str> = Vec::new();
+            let mut sql_params: Vec<SqlValue> = Vec::new();
+
+            if let Some(ref job_id) = req.job_id {
+                clauses.push("job_id = ?");
+                sql_params.push(SqlValue::Text(job_id.clone()));
+            }
+            if let Some(outcome) = req.outcome {
+                clauses.push("outcome = ?");
+                sql_params.push(SqlValue::Text(outcome.as_str().to_owned()));
+            }
+            if let Some(since) = req.since_ms {
+                clauses.push("fired_at_ms >= ?");
+                sql_params.push(SqlValue::Integer(since));
+            }
+            if let Some(until) = req.until_ms {
+                clauses.push("fired_at_ms < ?");
+                sql_params.push(SqlValue::Integer(until));
             }
 
-            let total = filtered.len();
-            let runs: Vec<JobRunRecord> = filtered.into_iter().skip(offset).take(limit).collect();
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(101);
+            let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+            sql_params.push(SqlValue::Integer(fetch_limit));
+            sql_params.push(SqlValue::Integer(offset_i64));
+
+            let sql = format!(
+                "SELECT {RUN_COLUMNS} FROM job_runs{where_sql} \
+                 ORDER BY fired_at_ms DESC, run_id DESC \
+                 LIMIT ? OFFSET ?"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params_from_iter(sql_params), row_to_run)
+                .map_err(map_sql_err)?;
+            let mut runs = Vec::with_capacity(limit.saturating_add(1));
+            for row in rows {
+                runs.push(row.map_err(map_sql_err)??);
+            }
+            let has_more = runs.len() > limit;
+            if has_more {
+                runs.truncate(limit);
+            }
             let next_offset = offset.saturating_add(runs.len());
-            let has_more = next_offset < total;
             Ok(RunPage {
                 runs,
                 has_more,
@@ -676,39 +777,29 @@ impl SchedulerStore for SqliteSchedulerStore {
         let db_path = self.db_path.clone();
         let schema_version = self.schema_version;
         self.read(move |conn| {
-            let mut counts = JobStatusCounts::default();
-            let mut stmt = conn
-                .prepare("SELECT status, pause_reason, trigger_json FROM jobs")
+            let counts = conn
+                .query_row(
+                    "SELECT \
+                        COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0), \
+                        COALESCE(SUM(CASE WHEN status = 'active' AND json_extract(trigger_json, '$.kind') = 'signal' THEN 1 ELSE 0 END), 0), \
+                        COALESCE(SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END), 0), \
+                        COALESCE(SUM(CASE WHEN status = 'paused' AND pause_reason = 'circuit_open' THEN 1 ELSE 0 END), 0), \
+                        COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0), \
+                        COALESCE(SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), 0) \
+                     FROM jobs",
+                    [],
+                    |row| {
+                        Ok(JobStatusCounts {
+                            active: u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0),
+                            signal_watches: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                            paused: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                            circuit_open: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                            completed: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                            cancelled: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                        })
+                    },
+                )
                 .map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(map_sql_err)?;
-            for row in rows {
-                let (status_s, pause_reason, trigger_json) = row.map_err(map_sql_err)?;
-                match JobStatus::parse(&status_s) {
-                    Ok(JobStatus::Active) => {
-                        counts.active += 1;
-                        if trigger_json.contains("\"kind\":\"signal\"") {
-                            counts.signal_watches += 1;
-                        }
-                    }
-                    Ok(JobStatus::Paused) => {
-                        counts.paused += 1;
-                        if pause_reason.as_deref() == Some("circuit_open") {
-                            counts.circuit_open += 1;
-                        }
-                    }
-                    Ok(JobStatus::Completed) => counts.completed += 1,
-                    Ok(JobStatus::Cancelled) => counts.cancelled += 1,
-                    Err(_) => {}
-                }
-            }
             let db_size_bytes = fs::metadata(&db_path).map_or(0, |m| m.len());
             Ok(StoreDiagnostics {
                 schema_version,
@@ -1031,59 +1122,6 @@ fn row_to_run(row: &Row<'_>) -> rusqlite::Result<Result<JobRunRecord>> {
         })
     })();
     Ok(parsed)
-}
-
-fn matches_job_filter(job: &JobRecord, req: &JobListRequest, search_lc: Option<&str>) -> bool {
-    let status_ok = match req.status {
-        JobStatusFilter::Active => job.status == JobStatus::Active,
-        JobStatusFilter::Paused => job.status == JobStatus::Paused,
-        JobStatusFilter::ActiveOrPaused => job.status.is_live(),
-        JobStatusFilter::Completed => job.status == JobStatus::Completed,
-        JobStatusFilter::Cancelled => job.status == JobStatus::Cancelled,
-        JobStatusFilter::All => true,
-    };
-    if !status_ok {
-        return false;
-    }
-    if !req.include_managed && job.managed_by.is_some() {
-        return false;
-    }
-    if let Some(ref tk) = req.target_kind
-        && job.target.kind_str() != tk.trim()
-    {
-        return false;
-    }
-    if let Some(ref trig) = req.trigger_kind
-        && job.trigger.kind_str() != trig.trim()
-    {
-        return false;
-    }
-    if let Some(ref bot_id) = req.bot_id
-        && job.target.target_bot_id() != Some(bot_id)
-    {
-        return false;
-    }
-    if let Some(ref scope) = req.owner_scope
-        && job.owner_scope != scope.trim()
-    {
-        return false;
-    }
-    if let Some(ref tag) = req.tag
-        && !job.tags.iter().any(|t| t == tag.trim())
-    {
-        return false;
-    }
-    if let Some(needle) = search_lc {
-        let title_hit = job.title.to_ascii_lowercase().contains(needle);
-        let key_hit = job
-            .key
-            .as_deref()
-            .is_some_and(|k| k.to_ascii_lowercase().contains(needle));
-        if !title_hit && !key_hit {
-            return false;
-        }
-    }
-    true
 }
 
 const fn priority_to_str(priority: Priority) -> &'static str {
