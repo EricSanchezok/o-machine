@@ -79,8 +79,11 @@ pub(super) async fn wait_until(
     result
         .unwrap_or_else(|_| Err(format!("session did not converge: {:?}", runtime.status()).into()))
 }
+mod activation;
+mod authentication;
 mod delivery;
-
+mod faults;
 mod recovery;
 mod resilience;
+mod uploads;
 mod voice;

@@ -14,6 +14,7 @@ repository = "https://github.com/EricSanchezok/o-machine"
 
 [workspace.dependencies]
 async-trait = "0.1.92"
+axum = { version = "0.8", default-features = false }
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt", "time"] }
 getrandom = "0.4"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "backup"] }

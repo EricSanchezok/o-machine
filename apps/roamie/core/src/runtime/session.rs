@@ -4,18 +4,16 @@
 
 //! A session owns the working copy and all connection-specific scheduling state.
 
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::Instant;
 
 use super::{
     RuntimeError, RuntimeResult, RuntimeStatus,
-    blob::Uploads,
     chat::PendingRequest,
     machine,
+    selection::RecoveryState,
     transport::{Observation, Transport},
+    uploads::Uploads,
     worker::Resources,
 };
 use crate::{
@@ -50,9 +48,7 @@ pub(super) struct Session {
     pub uploads: Uploads,
     pub bot_revision: u64,
     pub signal_error: Option<RuntimeError>,
-    pub last_error: Option<RuntimeError>,
-    pub retry_count: u32,
-    pub retry_at: Option<Instant>,
+    pub recovery: RecoveryState,
     reply_wait: Option<(LocalMessageId, Instant)>,
 }
 
@@ -91,9 +87,7 @@ impl Session {
             uploads: Uploads::default(),
             bot_revision: 0,
             signal_error: None,
-            last_error: None,
-            retry_count: 0,
-            retry_at: None,
+            recovery: RecoveryState::default(),
             reply_wait: None,
         })
     }
@@ -105,10 +99,11 @@ impl Session {
             environment: Some(chat.environment()),
             history: Some(chat.history_progress()),
             voice: Some(chat.voice_snapshot()),
-            last_error: self.last_error,
+            last_error: self.recovery.last_error,
             signal_error: self.signal_error,
             bot_revision: self.bot_revision,
-            upload_error: self.uploads.failure(),
+            upload_error: self.upload_failures()?.next(),
+            upload_revision: self.uploads.revision,
             maintenance_error: None,
         })
     }
@@ -143,41 +138,26 @@ impl Session {
     ) -> RuntimeResult<()> {
         self.transport = None;
         self.pending = None;
-        self.uploads = Uploads::default();
+        self.uploads.reset();
         self.signal_error = None;
-        self.retry_at = None;
-        self.last_error = error;
         let mut environment = self.stored.chat()?.environment();
+        self.recovery.record(error, resources);
         environment.application = resources.host.application;
         environment.network = resources.host.network;
         environment.device = resources.host.device;
         environment.signal = ConnectionState::Disconnected;
         environment.data = ConnectionState::Disconnected;
-        match error {
-            Some(RuntimeError::Domain(RoamieError::AuthenticationExpired)) => {
-                environment.authentication = AuthenticationState::Expired;
-            }
-            Some(RuntimeError::Domain(RoamieError::TokenRevoked)) => {
-                environment.authentication = AuthenticationState::Revoked;
-            }
-            Some(RuntimeError::Domain(
-                RoamieError::MachineIdentityMismatch | RoamieError::ChannelMismatch,
-            )) => environment.authentication = AuthenticationState::IdentityMismatch,
-            Some(failure) if failure.transient() && resources.host.can_connect() => {
-                if let Some(delay) = resources.config.reconnect.next_delay(self.retry_count) {
-                    self.retry_count = self.retry_count.saturating_add(1);
-                    self.retry_at = Some(Instant::now() + delay.max(Duration::from_millis(10)));
-                    environment.data = ConnectionState::Reconnecting;
-                }
-            }
-            _ => {}
+        if let Some(authentication) = error.and_then(RuntimeError::authentication_failure) {
+            environment.authentication = authentication;
+        } else if self.recovery.retry_at.is_some() {
+            environment.data = ConnectionState::Reconnecting;
         }
         self.update_environment(resources, environment)
     }
 
     pub(super) fn idle(&self) -> bool {
         self.pending.is_none()
-            && self.retry_at.is_none()
+            && self.recovery.retry_at.is_none()
             && self.uploads.idle()
             && self.stored.chat().is_ok_and(|chat| {
                 chat.voice_snapshot() == VoiceSnapshot::default()
@@ -249,12 +229,11 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn deadline(&self) -> Option<Instant> {
+    pub(super) fn deadline(&self, upload_limit: usize) -> Option<Instant> {
         [
-            self.retry_at,
             self.pending.as_ref().map(|p| p.deadline),
             self.reply_wait.map(|(_, when)| when),
-            self.uploads.retry_at(),
+            self.upload_deadline(upload_limit),
         ]
         .into_iter()
         .flatten()
@@ -277,7 +256,6 @@ impl Session {
         {
             return Err(RuntimeError::TimedOut);
         }
-        self.uploads.retry_due(now);
         Ok(())
     }
 }

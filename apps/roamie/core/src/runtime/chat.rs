@@ -129,8 +129,7 @@ impl Session {
                     .outbox_entries()
                     .any(|entry| entry.delivery == MessageDeliveryState::OutcomeUnknown)
             {
-                self.retry_count = 0;
-                self.last_error = None;
+                self.recovery = super::selection::RecoveryState::default();
             }
             let window = resources.config.history_window;
             resources.store.transition(&mut self.stored, |chat| {

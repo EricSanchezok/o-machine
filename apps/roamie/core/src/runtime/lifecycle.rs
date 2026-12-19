@@ -59,23 +59,27 @@ impl RoamieRuntime {
             if previous.can_connect() && !host.can_connect() {
                 worker.resources.cancel_pairing();
             }
-            let Some(session) = worker.active.as_mut() else {
+            if host.can_connect()
+                && !previous.can_connect()
+                && worker
+                    .selection
+                    .active()
+                    .is_none_or(|session| session.transport.is_none())
+            {
+                worker.resume()?;
+            }
+            let Some(session) = worker.selection.active_mut() else {
                 return Ok(());
             };
             let mut environment = session.stored.chat()?.environment();
-            let suspended = host.application == ApplicationState::Background
-                || host.network == NetworkState::Offline;
-            let terminal = session.last_error.is_some_and(|error| !error.transient());
-            if suspended {
-                let error = session.last_error.filter(|error| !error.transient());
-                return session.disconnect(&mut worker.resources, error);
-            }
-            if host.can_connect()
-                && !previous.can_connect()
-                && session.transport.is_none()
-                && !terminal
+            if host.application == ApplicationState::Background
+                || host.network == NetworkState::Offline
             {
-                return worker.resume();
+                let error = session
+                    .recovery
+                    .last_error
+                    .filter(|error| !error.transient());
+                return session.disconnect(&mut worker.resources, error);
             }
             environment.application = host.application;
             environment.network = host.network;
@@ -95,11 +99,9 @@ impl RoamieRuntime {
         self.call(|worker| {
             let cleanup = worker.resources.cleanup();
             worker.maintenance_error = cleanup.as_ref().err().copied();
-            if let Some(session) = &mut worker.active
-                && session.last_error == Some(crate::storage::VaultError::Locked.into())
-            {
-                session.last_error = None;
-                worker.resume()?;
+            if worker.selection.last_error() == Some(crate::storage::VaultError::Locked.into()) {
+                // Local access can resume while offline. Session::open still gates network work.
+                worker.reopen_selected()?;
             }
             cleanup
         })
@@ -108,7 +110,7 @@ impl RoamieRuntime {
 
     pub async fn on_memory_warning(&self, retain_latest: usize) -> RuntimeResult<usize> {
         self.call(move |worker| {
-            let Some(session) = worker.active.as_mut() else {
+            let Some(session) = worker.selection.active_mut() else {
                 return Ok(0);
             };
             Ok(worker

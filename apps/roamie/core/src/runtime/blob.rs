@@ -5,96 +5,27 @@
 //! Load staged bytes only for available slots. Completion order cannot reorder the draft.
 
 use super::{
-    RuntimeError, RuntimeResult, SessionHandle, session::Session, transport::Observation,
-    worker::Resources,
+    RuntimeError, RuntimeResult, SessionHandle, UploadFailure, UploadId, session::Session,
+    transport::Observation, worker::Resources,
 };
 use crate::{
     RoamieError,
     contract::{
         blob::{MessageAttachment, UploadedBlob},
+        connection::SynchronizationState,
         delivery::MessageDeliveryState,
-        identifiers::{LocalAttachmentId, LocalMessageId},
     },
     storage::{StagedAttachment, StorageError},
 };
 use proto::{BlobId, event::BlobData};
-use sdk::{CancelToken, OMachineClient};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use sdk::OMachineClient;
+use std::sync::Arc;
 use tokio::time::Instant;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct UploadId {
-    pub message: LocalMessageId,
-    pub attachment: LocalAttachmentId,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UploadFailure {
-    pub id: UploadId,
-    pub error: RuntimeError,
-}
 
 pub(super) struct UploadResult {
     id: UploadId,
     attempt: u64,
     result: RuntimeResult<UploadedBlob>,
-}
-
-struct InFlight {
-    attempt: u64,
-    cancel: CancelToken,
-}
-
-#[derive(Default)]
-pub(super) struct Uploads {
-    running: BTreeMap<UploadId, InFlight>,
-    sequence: u64,
-    failure: Option<UploadFailure>,
-    retry_at: Option<Instant>,
-    retries: u32,
-}
-
-impl Uploads {
-    pub(super) fn idle(&self) -> bool {
-        self.running.is_empty() && self.retry_at.is_none()
-    }
-
-    pub(super) fn failure(&self) -> Option<UploadFailure> {
-        self.failure
-    }
-
-    pub(super) fn retry_at(&self) -> Option<Instant> {
-        self.retry_at
-    }
-
-    pub(super) fn retry_due(&mut self, now: Instant) {
-        if self.retry_at.is_some_and(|when| when <= now) {
-            self.retry_at = None;
-            self.failure = None;
-        }
-    }
-
-    pub(super) fn discard(&mut self, message: LocalMessageId) {
-        self.running.retain(|id, operation| {
-            if id.message == message {
-                operation.cancel.cancel();
-                return false;
-            }
-            true
-        });
-        if self
-            .failure
-            .is_some_and(|failed| failed.id.message == message)
-        {
-            self.resume();
-        }
-    }
-
-    fn resume(&mut self) {
-        self.failure = None;
-        self.retry_at = None;
-        self.retries = 0;
-    }
 }
 
 async fn upload(
@@ -118,15 +49,8 @@ async fn upload(
 }
 
 impl Session {
-    pub(super) fn schedule_uploads(&mut self, resources: &Resources) -> RuntimeResult<()> {
-        let slots = resources
-            .config
-            .concurrent_uploads
-            .saturating_sub(self.uploads.running.len());
-        if slots == 0 || self.uploads.failure.is_some() {
-            return Ok(());
-        }
-        let pending = self
+    fn staged_uploads(&self) -> RuntimeResult<impl Iterator<Item = UploadId> + '_> {
+        Ok(self
             .stored
             .chat()?
             .outbox_entries()
@@ -144,37 +68,56 @@ impl Session {
                         }),
                         MessageAttachment::Uploaded { .. } => None,
                     })
-            })
-            .filter(|id| !self.uploads.running.contains_key(id))
+            }))
+    }
+
+    pub(super) fn upload_failures(
+        &self,
+    ) -> RuntimeResult<impl Iterator<Item = UploadFailure> + '_> {
+        Ok(self.uploads.failures_in_order(self.staged_uploads()?))
+    }
+
+    pub(super) fn upload_deadline(&self, limit: usize) -> Option<Instant> {
+        // A completion or a Sync page wakes the scheduler when it has no free slot
+        // or cannot send yet. Polling an expired timer here would spin the worker.
+        if self.uploads.available_slots(limit) == 0
+            || self.stored.chat().ok()?.history_progress().synchronization
+                != SynchronizationState::Current
+        {
+            return None;
+        }
+        self.uploads.next_retry()
+    }
+
+    pub(super) fn schedule_uploads(&mut self, resources: &Resources) -> RuntimeResult<()> {
+        let slots = self
+            .uploads
+            .available_slots(resources.config.concurrent_uploads);
+        if slots == 0 {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let pending = self
+            .staged_uploads()?
+            .filter(|id| self.uploads.eligible(id, now))
             .take(slots)
             .collect::<Vec<_>>();
         let link = self.transport.as_mut().ok_or(RuntimeError::Interrupted)?;
         for id in pending {
             if !self.pairing.profile().planes.control {
-                self.uploads.failure = Some(UploadFailure {
+                self.uploads.record_failure(
                     id,
-                    error: RuntimeError::PermissionDenied,
-                });
-                break;
+                    RuntimeError::PermissionDenied,
+                    0,
+                    &resources.config.reconnect,
+                );
+                continue;
             }
             let staged = resources
                 .store
                 .staged_attachment(&self.pairing, id.message, id.attachment)?
                 .ok_or(StorageError::ReloadRequired)?;
-            self.uploads.sequence = self
-                .uploads
-                .sequence
-                .checked_add(1)
-                .ok_or(RoamieError::CounterExhausted)?;
-            let attempt = self.uploads.sequence;
-            let cancel = CancelToken::new();
-            self.uploads.running.insert(
-                id,
-                InFlight {
-                    attempt,
-                    cancel: cancel.clone(),
-                },
-            );
+            let (attempt, cancel) = self.uploads.start(id)?;
             let client = Arc::clone(&link.client);
             link.spawn(async move {
                 let result = tokio::select! {
@@ -197,45 +140,42 @@ impl Session {
         upload: UploadResult,
     ) -> RuntimeResult<()> {
         let id = upload.id;
-        if self
-            .uploads
-            .running
-            .get(&id)
-            .is_none_or(|op| op.attempt != upload.attempt)
-        {
+        let Some(retries) = self.uploads.finish(id, upload.attempt) else {
             return Ok(());
-        }
-        self.uploads.running.remove(&id);
+        };
         match upload.result {
             Ok(blob) => {
                 resources.store.transition(&mut self.stored, |chat| {
                     chat.attach_uploaded_blob(id.message, id.attachment, blob, &self.id)
                 })?;
-                if self.uploads.failure.is_none() {
-                    self.uploads.retries = 0;
-                }
             }
             Err(error) if error.ends_authentication() => return Err(error),
-            Err(error) if self.uploads.failure.is_none() => {
-                self.uploads.failure = Some(UploadFailure { id, error });
-                if error.transient()
-                    && let Some(delay) = resources.config.reconnect.next_delay(self.uploads.retries)
-                {
-                    self.uploads.retries = self.uploads.retries.saturating_add(1);
-                    self.uploads.retry_at =
-                        Some(Instant::now() + delay.max(Duration::from_millis(10)));
-                }
+            Err(error) => {
+                self.uploads
+                    .record_failure(id, error, retries, &resources.config.reconnect);
             }
-            Err(_) => {}
         }
         Ok(())
     }
 }
 
 impl SessionHandle {
+    /// Failed staged parts in message and draft order, including automatic retries waiting for a slot.
+    pub async fn upload_failures(&self) -> RuntimeResult<Vec<UploadFailure>> {
+        self.call(|session, _| Ok(session.upload_failures()?.collect()))
+            .await
+    }
+
+    /// Reset only this failed part's retry budget. A running or retired attempt is unaffected.
+    pub async fn retry_upload(&self, id: UploadId) -> RuntimeResult<bool> {
+        self.call(move |session, _| Ok(session.uploads.retry(id)))
+            .await
+    }
+
+    /// Reset all waiting and blocked parts without interrupting uploads in progress.
     pub async fn retry_uploads(&self) -> RuntimeResult<()> {
         self.call(|session, _| {
-            session.uploads.resume();
+            session.uploads.retry_all();
             Ok(())
         })
         .await
@@ -281,6 +221,11 @@ impl SessionHandle {
             })
             .await?;
         self.call(move |session, resources| {
+            session
+                .stored
+                .chat()?
+                .environment()
+                .require_delivery_connection()?;
             if content.len() <= resources.config.media_budget_bytes
                 && let Err(StorageError::PairingRemoved) = resources.store.cache_media(
                     &session.pairing,

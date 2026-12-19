@@ -35,6 +35,7 @@ proto = { workspace = true, features = ["verify"] }
 sdk = { workspace = true, features = ["client"] }
 
 [dev-dependencies]
+axum.workspace = true
 tempfile.workspace = true
 async-trait.workspace = true
 gateway = { path = "../../../crates/gateway", features = ["server", "client"] }

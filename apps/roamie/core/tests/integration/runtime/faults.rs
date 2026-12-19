@@ -1,0 +1,194 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Inject HTTP failures at the loopback boundary while keeping the real SDK and socket connections.
+
+use super::{enroll, host, operator, wait_until};
+use crate::{
+    harness::{DeviceVault, Loopback, TestResult},
+    local_storage::layout,
+};
+use axum::{
+    body::Body,
+    extract::Request,
+    http::StatusCode,
+    middleware::{self, Next},
+    response::Response,
+};
+use gateway::{GatewayServer, ServerConfig, protocol::HEADER_MACHINE_ID};
+use o_machine_roamie_core::runtime::{RoamieRuntime, RuntimeConfig, SessionHandle};
+use proto::{BotId, MachineId, Signal, store::BotStatus};
+use sdk::CreatePairingRequest;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::oneshot;
+
+pub(super) enum Reply {
+    Forward,
+    Reject(StatusCode),
+    WrongMachine,
+}
+
+struct PlannedReply {
+    reply: Reply,
+    barrier: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+}
+
+#[derive(Default)]
+struct Responses(Mutex<HashMap<String, VecDeque<PlannedReply>>>);
+
+impl Responses {
+    fn queue(&self, path: &str, reply: PlannedReply) -> TestResult {
+        self.0
+            .lock()
+            .map_err(|_| "response queue poisoned")?
+            .entry(path.to_owned())
+            .or_default()
+            .push_back(reply);
+        Ok(())
+    }
+
+    async fn respond(&self, id: &MachineId, request: Request, next: Next) -> Response {
+        let path = request
+            .uri()
+            .path_and_query()
+            .map_or("", |value| value.as_str());
+        let plan = self
+            .0
+            .lock()
+            .ok()
+            .and_then(|mut routes| routes.get_mut(path)?.pop_front());
+        let Some(PlannedReply { reply, barrier }) = plan else {
+            return next.run(request).await;
+        };
+        if let Some((arrived, release)) = barrier {
+            let _ = arrived.send(());
+            let _ = release.await;
+        }
+        let (status, machine) = match reply {
+            Reply::Forward => return next.run(request).await,
+            Reply::Reject(status) => (status, id.clone()),
+            Reply::WrongMachine => (
+                StatusCode::CONFLICT,
+                MachineId::from_sha256_bytes(&[33; 32]),
+            ),
+        };
+        Response::builder()
+            .status(status)
+            .header(HEADER_MACHINE_ID, machine.as_str())
+            .body(Body::empty())
+            .unwrap_or_default()
+    }
+}
+
+pub(super) struct HeldReply {
+    pub arrived: oneshot::Receiver<()>,
+    pub release: oneshot::Sender<()>,
+}
+
+pub(super) struct Connected {
+    pub runtime: RoamieRuntime,
+    pub session: SessionHandle,
+    kernel: Arc<kernel::Kernel>,
+    responses: Arc<Responses>,
+}
+
+impl Connected {
+    pub(super) fn next_reply(&self, path: &str, reply: Reply) -> TestResult {
+        self.responses.queue(
+            path,
+            PlannedReply {
+                reply,
+                barrier: None,
+            },
+        )
+    }
+
+    pub(super) fn hold_reply(&self, path: &str, reply: Reply) -> TestResult<HeldReply> {
+        let (release, wait) = oneshot::channel();
+        let (notify, arrived) = oneshot::channel();
+        self.responses.queue(
+            path,
+            PlannedReply {
+                reply,
+                barrier: Some((notify, wait)),
+            },
+        )?;
+        Ok(HeldReply { arrived, release })
+    }
+
+    pub(super) fn signal_change(&self) -> TestResult {
+        self.kernel.signals().publish(Signal::BotStatusChanged {
+            bot_id: BotId::new("bot_alpha")?,
+            name: "alpha".into(),
+            status: BotStatus::Idle,
+            status_note: None,
+        });
+        Ok(())
+    }
+}
+
+pub(super) async fn with_responses(
+    scenario: impl AsyncFnOnce(Connected) -> TestResult,
+) -> TestResult {
+    let Loopback {
+        listener,
+        kernel,
+        client,
+        session,
+    } = Loopback::new(None).await?;
+    let admin = operator(&client, &session)?;
+    let machine = session.channel.machine_id;
+    let responses = Arc::new(Responses::default());
+    let script = responses.clone();
+    let router = GatewayServer::new(kernel.clone(), ServerConfig::default())
+        .router()
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let script = script.clone();
+            let machine = machine.clone();
+            async move { script.respond(&machine, request, next).await }
+        }));
+    let run = async {
+        let root = tempfile::tempdir()?;
+        let config = RuntimeConfig {
+            reconnect: sdk::ReconnectPolicy {
+                initial_delay: Duration::from_millis(20),
+                max_delay: Duration::from_millis(20),
+                max_attempts: Some(1),
+            },
+            ..RuntimeConfig::default()
+        };
+        let runtime = RoamieRuntime::open(
+            layout(root.path())?,
+            Arc::new(DeviceVault::default()),
+            host(),
+            config,
+            |_| {},
+        )
+        .await?;
+        let pairing = enroll(&runtime, &admin, CreatePairingRequest::full(None)).await?;
+        let session = runtime.activate(&pairing).await?;
+        wait_until(&runtime, |_| true).await?;
+        runtime.subscribe().wait_for(|s| s.bot_revision > 0).await?;
+        let result = scenario(Connected {
+            runtime: runtime.clone(),
+            session,
+            kernel,
+            responses,
+        })
+        .await;
+        runtime.shutdown().await?;
+        result
+    };
+    tokio::select! {
+        result = axum::serve(listener, router) => {
+            result?;
+            Err("gateway stopped early".into())
+        }
+        result = tokio::time::timeout(Duration::from_secs(10), run) => result?,
+    }
+}

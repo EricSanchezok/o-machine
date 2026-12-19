@@ -141,16 +141,12 @@ async fn run_data(
             {
                 continue;
             }
-            // A policy close after upgrade and a turn-zero authorization failure
-            // revoke the session. A handshake 401 is handled separately.
-            Err(sdk::GatewayError::Unauthorized(_)) => {
-                return Err(crate::RoamieError::TokenRevoked.into());
-            }
+            Err(error) => return Err(RuntimeError::stream_failure(error)),
             Ok(DataServerFrame::Stream {
                 turn_id: 0,
                 frame: StreamFrame::Error { ref code, .. },
             }) if code == "unauthorized" => return Err(crate::RoamieError::TokenRevoked.into()),
-            other => other?,
+            Ok(frame) => frame,
         };
         events
             .send(Observation::Frame(frame))

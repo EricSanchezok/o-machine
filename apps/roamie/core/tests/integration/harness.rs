@@ -70,6 +70,52 @@ pub(super) fn online() -> SessionEnvironment {
     }
 }
 
+pub(super) struct Loopback {
+    pub listener: TcpListener,
+    pub kernel: Arc<Kernel>,
+    pub client: OMachineClient,
+    pub session: SessionId,
+}
+
+impl Loopback {
+    pub(super) async fn new(oracle: Option<Arc<dyn Oracle>>) -> TestResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let dependencies = StorageBundle::in_memory()
+            .into_kernel_deps(oracle.unwrap_or_else(|| Arc::new(NoInference)));
+        let kernel = Arc::new(Kernel::new(KernelConfig::default(), dependencies));
+        let source_id = SourceId::new("mobile:loopback")?;
+        let credential = "roamie-loopback-fixture";
+        kernel
+            .gateway()
+            .set_memory_token(credential, TokenPolicy::data_only(source_id.clone()))?;
+        kernel.gateway().set_memory_token(
+            "roamie-operator-fixture",
+            TokenPolicy::full(SourceId::new("test:operator")?),
+        )?;
+        let machine_id = kernel
+            .gateway()
+            .init_ephemeral_identity(None, None, vec![endpoint.clone()])
+            .await?;
+        let mut config = ClientConfig::new(endpoint, credential);
+        config.expected_machine_id = Some(machine_id.clone());
+        let client = OMachineClient::new(config)?;
+        let session = SessionId {
+            channel: ChannelIdentity {
+                machine_id,
+                source_id,
+            },
+            generation: SessionGeneration::new(1)?,
+        };
+        Ok(Self {
+            listener,
+            kernel,
+            client,
+            session,
+        })
+    }
+}
+
 pub(super) async fn run_gateway<F>(
     oracle: Option<Arc<dyn Oracle>>,
     scenario: impl FnOnce(OMachineClient, SessionId) -> F,
@@ -78,34 +124,12 @@ where
     F: Future<Output = TestResult>,
 {
     let start_foreground = oracle.is_some();
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}", listener.local_addr()?);
-    let dependencies = StorageBundle::in_memory()
-        .into_kernel_deps(oracle.unwrap_or_else(|| Arc::new(NoInference)));
-    let kernel = Arc::new(Kernel::new(KernelConfig::default(), dependencies));
-    let source_id = SourceId::new("mobile:loopback")?;
-    let credential = "roamie-loopback-fixture";
-    kernel
-        .gateway()
-        .set_memory_token(credential, TokenPolicy::data_only(source_id.clone()))?;
-    kernel.gateway().set_memory_token(
-        "roamie-operator-fixture",
-        TokenPolicy::full(SourceId::new("test:operator")?),
-    )?;
-    let machine_id = kernel
-        .gateway()
-        .init_ephemeral_identity(None, None, vec![endpoint.clone()])
-        .await?;
-    let mut config = ClientConfig::new(endpoint, credential);
-    config.expected_machine_id = Some(machine_id.clone());
-    let client = OMachineClient::new(config)?;
-    let session = SessionId {
-        channel: ChannelIdentity {
-            machine_id,
-            source_id,
-        },
-        generation: SessionGeneration::new(1)?,
-    };
+    let Loopback {
+        listener,
+        kernel,
+        client,
+        session,
+    } = Loopback::new(oracle).await?;
     let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
     // Both futures share a lifetime. Even an early assertion or timeout drops the listener.
     tokio::select! {

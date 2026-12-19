@@ -6,9 +6,11 @@
 
 use crate::{
     RoamieError,
+    contract::connection::AuthenticationState,
     storage::{StorageError, VaultError},
 };
 use sdk::GatewayError;
+use std::time::Duration;
 use thiserror::Error;
 
 pub type RuntimeResult<T> = Result<T, RuntimeError>;
@@ -82,16 +84,42 @@ impl From<GatewayError> for RuntimeError {
 }
 
 impl RuntimeError {
+    /// Both upgraded sockets use a policy close to report revocation.
+    /// A refusal during the HTTP handshake reports an expired credential.
+    pub(super) fn stream_failure(error: GatewayError) -> Self {
+        match error {
+            GatewayError::Unauthorized(_) => RoamieError::TokenRevoked.into(),
+            other => other.into(),
+        }
+    }
+
+    pub(super) fn authentication_failure(self) -> Option<AuthenticationState> {
+        match self {
+            Self::Domain(RoamieError::AuthenticationExpired) => Some(AuthenticationState::Expired),
+            Self::Domain(RoamieError::TokenRevoked) => Some(AuthenticationState::Revoked),
+            Self::Domain(RoamieError::MachineIdentityMismatch | RoamieError::ChannelMismatch) => {
+                Some(AuthenticationState::IdentityMismatch)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn ends_authentication(self) -> bool {
-        matches!(
-            self,
-            Self::Domain(
-                RoamieError::AuthenticationExpired
-                    | RoamieError::TokenRevoked
-                    | RoamieError::MachineIdentityMismatch
-                    | RoamieError::ChannelMismatch
-            )
-        )
+        self.authentication_failure().is_some()
+    }
+
+    /// Preserve SDK jitter while avoiding a tight loop on a zero-delay draw.
+    pub(super) fn retry_delay(
+        self,
+        policy: &sdk::ReconnectPolicy,
+        attempts: u32,
+    ) -> Option<Duration> {
+        if !self.transient() {
+            return None;
+        }
+        policy
+            .next_delay(attempts)
+            .map(|delay| delay.max(Duration::from_millis(10)))
     }
 
     pub(super) fn transient(self) -> bool {

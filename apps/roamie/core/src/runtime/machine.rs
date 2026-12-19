@@ -111,6 +111,20 @@ impl RoamieRuntime {
         })
     }
 
+    /// Cancel this pairing's deferred open before a session handle exists.
+    /// A newer selection or an already open session is left untouched.
+    pub async fn cancel_pending_activation(&self, pairing: &Pairing) -> RuntimeResult<bool> {
+        let pairing = pairing.clone();
+        self.call(move |worker| {
+            if worker.selection.active().is_some() || worker.selection.pairing() != Some(&pairing) {
+                return Ok(false);
+            }
+            worker.deactivate();
+            Ok(true)
+        })
+        .await
+    }
+
     pub async fn remove_pairing(&self, pairing: &Pairing) -> RuntimeResult<RemovalStatus> {
         let pairing = pairing.clone();
         self.call(move |worker| {
@@ -118,11 +132,7 @@ impl RoamieRuntime {
             let result = resources
                 .store
                 .remove_pairing(&pairing, resources.vault.as_ref())?;
-            if worker
-                .active
-                .as_ref()
-                .is_some_and(|session| session.pairing == pairing)
-            {
+            if worker.selection.pairing() == Some(&pairing) {
                 worker.deactivate();
             }
             Ok(result)

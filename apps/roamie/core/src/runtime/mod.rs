@@ -12,15 +12,17 @@ mod control;
 mod error;
 mod lifecycle;
 mod machine;
+mod selection;
 mod session;
 mod transport;
+mod uploads;
 mod voice;
 mod worker;
 
-pub use blob::{UploadFailure, UploadId};
 pub use error::{RuntimeError, RuntimeResult};
 pub use lifecycle::HostState;
 pub use machine::MobilePlatform;
+pub use uploads::{UploadFailure, UploadId};
 pub use voice::{AudioRequest, VoiceAction};
 
 use std::{sync::Arc, time::Duration};
@@ -33,7 +35,7 @@ use crate::{
         machine::SessionId,
     },
     layout::RoamieLayout,
-    storage::{SecretVault, StorageError},
+    storage::SecretVault,
 };
 use worker::{Command, Worker};
 
@@ -98,7 +100,9 @@ pub struct RuntimeStatus {
     pub last_error: Option<RuntimeError>,
     pub signal_error: Option<RuntimeError>,
     pub bot_revision: u64,
+    /// First failure in draft order. Use the revision to refresh the complete list.
     pub upload_error: Option<UploadFailure>,
+    pub upload_revision: u64,
     pub maintenance_error: Option<RuntimeError>,
 }
 
@@ -238,23 +242,7 @@ impl SessionHandle {
     ) -> RuntimeResult<T> {
         let expected = self.id.clone();
         self.runtime
-            .call(move |worker| {
-                let session = worker
-                    .active
-                    .as_mut()
-                    .filter(|current| current.id == expected)
-                    .ok_or(crate::RoamieError::StaleSession)?;
-                let result = worker
-                    .resources
-                    .store
-                    .check_pairing(&session.pairing)
-                    .map_err(RuntimeError::from)
-                    .and_then(|()| action(session, &mut worker.resources));
-                if let Err(error @ RuntimeError::Storage(StorageError::PairingRemoved)) = result {
-                    worker.fail(error);
-                }
-                result
-            })
+            .call(move |worker| worker.with_session(&expected, action))
             .await
     }
 
@@ -268,8 +256,8 @@ impl SessionHandle {
         self.runtime
             .call(move |worker| {
                 if worker
-                    .active
-                    .as_ref()
+                    .selection
+                    .active()
                     .is_none_or(|session| session.id != id)
                 {
                     return Err(crate::RoamieError::StaleSession.into());

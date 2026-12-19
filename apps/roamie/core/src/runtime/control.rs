@@ -52,15 +52,30 @@ impl SessionHandle {
             () = cancelled.cancelled() => return Err(RoamieError::StaleSession.into()),
             value = operation(client) => value,
         };
-        self.call(|session, _| {
-            session
-                .stored
-                .chat()?
-                .environment()
-                .require_delivery_connection()?;
-            Ok(())
-        })
-        .await?;
+        let expected = self.id.clone();
+        let failure = result
+            .as_ref()
+            .err()
+            .copied()
+            .filter(|error| error.ends_authentication());
+        // The generation may change after the RPC wins the cancellation race.
+        // Commit a terminal failure before releasing the result to the host.
+        self.runtime
+            .call(move |worker| {
+                worker.with_session(&expected, |session, _| {
+                    session
+                        .stored
+                        .chat()?
+                        .environment()
+                        .require_delivery_connection()
+                        .map_err(RuntimeError::from)
+                })?;
+                if let Some(error) = failure {
+                    worker.fail(error);
+                }
+                Ok(())
+            })
+            .await?;
         result
     }
 

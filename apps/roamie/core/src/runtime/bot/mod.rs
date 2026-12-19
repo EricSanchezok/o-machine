@@ -8,9 +8,11 @@
 use super::{RuntimeError, RuntimeResult, SessionHandle, transport::Observation};
 use crate::contract::{bot::BotActivity, connection::ConnectionState};
 use proto::{SignalFilter, SignalTopic, wire::SignalServerFrame};
-use sdk::{OMachineClient, ReconnectPolicy};
-use std::sync::Arc;
+use sdk::{OMachineClient, ReconnectPolicy, SignalConnection};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
+
+const REFRESH_WINDOW: Duration = Duration::from_millis(100);
 
 pub(super) async fn watch_activity(
     client: Arc<OMachineClient>,
@@ -22,11 +24,11 @@ pub(super) async fn watch_activity(
         let Err(error) = run(&client, &events, &mut attempts).await else {
             return;
         };
-        let retry = if error.transient() {
-            policy.next_delay(attempts)
-        } else {
-            None
-        };
+        if error.ends_authentication() {
+            let _ = events.send(Observation::Disconnected(error)).await;
+            return;
+        }
+        let retry = error.retry_delay(&policy, attempts);
         let state = if retry.is_some() {
             ConnectionState::Reconnecting
         } else {
@@ -43,7 +45,7 @@ pub(super) async fn watch_activity(
             return;
         };
         attempts = attempts.saturating_add(1);
-        tokio::time::sleep(delay.max(std::time::Duration::from_millis(10))).await;
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -69,22 +71,45 @@ async fn run(
             .await
             .map(|bots| bots.iter().map(BotActivity::from).collect())
             .map_err(RuntimeError::from);
+        if let Err(error) = roster
+            && error.ends_authentication()
+        {
+            return Err(error);
+        }
         events
             .send(Observation::Roster(roster))
             .await
             .map_err(|_| RuntimeError::Closed)?;
-        // A burst of changes needs one fresh roster. No partial projection is committed.
-        let mut changed = false;
-        let pause = tokio::time::sleep(std::time::Duration::from_millis(100));
-        tokio::pin!(pause);
+        // Start on the first change. Further signals cannot postpone the refresh.
+        wait_for_change(&mut socket).await?;
+        let window = tokio::time::sleep(REFRESH_WINDOW);
+        tokio::pin!(window);
         loop {
             tokio::select! {
-                () = &mut pause, if changed => break,
-                frame = socket.recv() => match frame.ok_or(RuntimeError::Interrupted)?? {
-                    SignalServerFrame::Signal { .. } | SignalServerFrame::Lagged { .. } => changed = true,
-                    SignalServerFrame::Subscribed { .. } => {},
-                    SignalServerFrame::Error { .. } => return Err(RuntimeError::Refused),
-                }
+                biased;
+                () = &mut window => break,
+                change = wait_for_change(&mut socket) => change?,
+            }
+        }
+    }
+}
+
+async fn wait_for_change(socket: &mut SignalConnection) -> RuntimeResult<()> {
+    loop {
+        let frame = socket
+            .recv()
+            .await
+            .ok_or(RuntimeError::Interrupted)?
+            .map_err(RuntimeError::stream_failure)?;
+        match frame {
+            SignalServerFrame::Signal { .. } | SignalServerFrame::Lagged { .. } => return Ok(()),
+            SignalServerFrame::Subscribed { .. } => {}
+            SignalServerFrame::Error { code, .. } => {
+                return Err(match code.as_str() {
+                    "unauthorized" => crate::RoamieError::TokenRevoked.into(),
+                    "forbidden" => RuntimeError::PermissionDenied,
+                    _ => RuntimeError::Refused,
+                });
             }
         }
     }

@@ -6,12 +6,12 @@
 
 use super::{
     AudioRequest, HostState, RuntimeConfig, RuntimeError, RuntimeResult, RuntimeStatus,
-    session::Session, transport::Observation,
+    selection::Selection, session::Session, transport::Observation,
 };
 use crate::{
     contract::{machine::SessionId, voice::VoiceEffect},
     layout::RoamieLayout,
-    storage::{LocalStore, Pairing, SecretVault, StorageError},
+    storage::{LocalStore, SecretVault, StorageError},
 };
 use std::sync::Arc;
 use tokio::{
@@ -48,12 +48,11 @@ impl Resources {
 
 pub(super) struct Worker {
     pub resources: Resources,
-    pub active: Option<Session>,
+    pub selection: Selection,
     pub stopping: bool,
     updates: watch::Sender<RuntimeStatus>,
     idle_at: Option<Instant>,
     pub maintenance_error: Option<RuntimeError>,
-    failure: Option<RuntimeError>,
 }
 
 impl Worker {
@@ -78,82 +77,43 @@ impl Worker {
         let idle_at = Some(Instant::now() + resources.config.idle_interval);
         Ok(Self {
             resources,
-            active: None,
+            selection: Selection::Idle,
             stopping: false,
             updates,
             idle_at,
             maintenance_error,
-            failure: None,
         })
     }
 
-    pub(super) fn activate(&mut self, pairing: Pairing) -> RuntimeResult<SessionId> {
-        let session = Session::open(pairing, &mut self.resources)?;
-        self.deactivate();
-        let id = session.id.clone();
-        self.active = Some(session);
-        Ok(id)
-    }
-
-    pub(super) fn resume(&mut self) -> RuntimeResult<()> {
-        let Some(active) = &self.active else {
-            return Ok(());
-        };
-        if !self.resources.host.can_connect()
-            || active.last_error.is_some_and(|error| !error.transient())
-        {
-            return Ok(());
-        }
-        let pairing = active.pairing.clone();
-        if let Err(error) = self.activate(pairing) {
+    pub(super) fn with_session<T>(
+        &mut self,
+        expected: &SessionId,
+        action: impl FnOnce(&mut Session, &mut Resources) -> RuntimeResult<T>,
+    ) -> RuntimeResult<T> {
+        let session = self
+            .selection
+            .active_mut()
+            .filter(|current| &current.id == expected)
+            .ok_or(crate::RoamieError::StaleSession)?;
+        let result = self
+            .resources
+            .store
+            .check_pairing(&session.pairing)
+            .map_err(RuntimeError::from)
+            .and_then(|()| action(session, &mut self.resources));
+        if let Err(error @ RuntimeError::Storage(StorageError::PairingRemoved)) = result {
             self.fail(error);
-            return Err(error);
         }
-        Ok(())
-    }
-
-    pub(super) fn deactivate(&mut self) {
-        if let Some(mut session) = self.active.take() {
-            session.stop(&self.resources);
-        }
-        self.failure = None;
-    }
-
-    pub(super) fn fail(&mut self, error: RuntimeError) {
-        let Some(active) = self.active.as_mut() else {
-            return;
-        };
-        if error != RuntimeError::Storage(StorageError::PairingRemoved)
-            && active.disconnect(&mut self.resources, Some(error)).is_ok()
-        {
-            return;
-        }
-        // A failed transaction can consume the working copy. Never publish its uncommitted state.
-        let pairing = active.pairing.clone();
-        self.deactivate();
-        if error.transient() {
-            if let Err(recovery) = self.activate(pairing) {
-                self.failure = Some(recovery);
-            }
-        } else {
-            self.failure = Some(error);
-        }
+        result
     }
 
     pub(super) fn settle(&mut self) {
-        if let Some(active) = self.active.as_mut()
+        if let Some(active) = self.selection.active_mut()
             && let Err(error) = active.drive(&mut self.resources)
         {
             self.fail(error);
         }
-        let mut status = self
-            .active
-            .as_ref()
-            .and_then(|session| session.status().ok())
-            .unwrap_or_else(|| RuntimeStatus {
-                last_error: self.failure,
-                ..RuntimeStatus::default()
-            });
+        let mut status = self.selection.status();
         status.maintenance_error = self.maintenance_error;
         self.updates.send_if_modified(|current| {
             if *current == status {
@@ -165,7 +125,7 @@ impl Worker {
     }
 
     fn observe(&mut self, event: Observation) {
-        if let Some(session) = self.active.as_mut()
+        if let Some(session) = self.selection.active_mut()
             && let Err(error) = session.observe(event, &mut self.resources)
         {
             self.fail(error);
@@ -174,24 +134,20 @@ impl Worker {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        if let Some(session) = self.active.as_mut() {
-            if session.retry_at.is_some_and(|when| when <= now) {
-                let attempts = session.retry_count;
-                let pairing = session.pairing.clone();
-                match self.activate(pairing) {
-                    Ok(_) => {
-                        if let Some(active) = &mut self.active {
-                            active.retry_count = attempts;
-                        }
-                    }
-                    Err(error) => self.fail(error),
-                }
-            } else if let Err(error) = session.expire(&mut self.resources, now) {
-                self.fail(error);
-            }
+        if self.retry_deadline().is_some_and(|when| when <= now) {
+            // Opening publishes the next deadline or the terminal failure itself.
+            let _ = self.resume();
+        } else if let Some(session) = self.selection.active_mut()
+            && let Err(error) = session.expire(&mut self.resources, now)
+        {
+            self.fail(error);
         }
         if self.idle_at.is_some_and(|when| when <= now) {
-            if self.active.as_ref().is_some_and(|session| !session.idle()) {
+            if self
+                .selection
+                .active()
+                .is_some_and(|session| !session.idle())
+            {
                 self.idle_at = Some(now + self.resources.config.idle_interval);
                 return;
             }
@@ -207,15 +163,16 @@ impl Worker {
     pub(super) async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         while !self.stopping {
             let deadline = self
-                .active
-                .as_ref()
-                .and_then(Session::deadline)
+                .selection
+                .active()
+                .and_then(|session| session.deadline(self.resources.config.concurrent_uploads))
                 .into_iter()
+                .chain(self.retry_deadline())
                 .chain(self.idle_at)
                 .min();
             let transport = self
-                .active
-                .as_mut()
+                .selection
+                .active_mut()
                 .and_then(|session| session.transport.as_mut());
             tokio::select! {
                 command = commands.recv() => {

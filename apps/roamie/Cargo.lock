@@ -1346,6 +1346,7 @@ name = "o-machine-roamie-core"
 version = "0.1.1"
 dependencies = [
  "async-trait",
+ "axum",
  "gateway",
  "getrandom 0.4.4",
  "indexmap",
