@@ -7,5 +7,6 @@
 mod bots_and_voice;
 mod chat_and_outbox;
 mod harness;
+mod local_storage;
 mod pairing_and_session;
 mod push_and_extensions;

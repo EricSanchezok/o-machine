@@ -19,6 +19,8 @@ name = "unit"
 path = "tests/unit/main.rs"
 
 [dependencies]
+uniffi.workspace = true
+thiserror.workspace = true
 o-machine-roamie-core.workspace = true
 
 [lints]

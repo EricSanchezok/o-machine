@@ -19,6 +19,5 @@ mod push_crypto;
 mod recovery;
 mod reply_attribution;
 mod session_projections;
-mod storage_cache;
-mod storage_outbox;
+mod storage;
 mod voice_interaction;

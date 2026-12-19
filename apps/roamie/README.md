@@ -4,11 +4,27 @@ Roamie is O-Machine’s iOS and Android companion. Its [Rust library](core/src/l
 
 ## Session integration
 
-Supply a verified machine and channel, a fresh session generation and the host environment. Route observations to one [`ChatSession`](core/src/domain/mod.rs) in order. Keep the original session ID on every asynchronous completion. The [domain contract](../../docs/specs/0042-roamie-domain-contracts.md) and [reliability contract](../../docs/specs/0043-roamie-session-reliability.md) define the observable guarantees.
+Supply a verified machine and channel, a fresh session generation and the host environment. Route observations to one [`ChatSession`](core/src/domain/mod.rs) in order through a [`StoredSession`](core/src/storage/session.rs). Keep the original session ID on every asynchronous completion. The [domain contract](../../docs/specs/0042-roamie-domain-contracts.md) and [reliability contract](../../docs/specs/0043-roamie-session-reliability.md) define the observable guarantees.
+
+### Opening local storage
+
+Use one [`LocalStore`](core/src/storage/database.rs) per worker and run blocking operations off the UI thread. Pass `RoamieLayout` private, resolved roots in the shared app container. Apply device file protection and exclude the durable directory from cloud backup. The SQLite database and migration backups contain readable conversation data and staged media. The native vault protects credentials separately.
+
+Call `register_pairing` only after verifying identity. Use `pairings` to recover handles after launch. Each handle belongs to a single incarnation of the machine and channel. Read the credential independently. Call `restore_session` with a fresh authenticated generation and a newest-window size from 1 through 1000. Interrupted sends become uncertain. The host decides when to reconnect and reconcile.
+
+Run one pure domain operation inside `transition`. Return its result to the caller and perform effects only after success. If a failed transaction invalidates the working copy, `StoredSession::chat` returns `ReloadRequired`. Restore from disk before accepting another operation. A competing writer can require the same recovery. Keep a new generation on reload so earlier callbacks expire.
 
 ### Delivering a message
 
-Allocate a unique local message ID once per submission. Preserve the ID and priority across attempts. An enqueue receipt describes the in-memory transition. The storage owner commits the intent and staged media before reporting durable acceptance. Resolve staged attachments before `prepare_delivery` and persist the attempt before transmitting the [prepared frame](core/src/contract/delivery.rs).
+Allocate a unique local message ID once per submission. Preserve the ID and priority across attempts. Use `transition_with_media` to enqueue a draft or submit recorded audio with exactly its staged bytes. The [outbox](core/src/storage/outbox_repo.rs) owns the bytes until upload resolution or a valid discard. Load one attachment with `staged_attachment` and report the uploaded blob through `transition`. Each local attachment and cached object is bounded by the protocol default upload size.
+
+```rust
+let receipt = store.transition(&mut session, |chat| chat.enqueue_message(input, &id))?;
+let delivery = store.transition(&mut session, |chat| {
+    chat.prepare_delivery(receipt.local_message_id, &id)
+})?;
+transport.send_frame(&delivery.frame).await?;
+```
 
 Route observations through `apply_data_frame`. Report local transport failures with the original attempt. A turn-zero gateway error lacks a request ID. Only an isolated non-retryable first-send validation refusal with no contrary evidence can reject the message. If `delivery_requires_reconnect()` is true, establish a new generation, reconcile channel history and retry uncertain intents with their original keys.
 
@@ -16,10 +32,17 @@ Use `discard_unsent_message` for a local discard and `interrupt_voice` for local
 
 ### Committing and restoring history
 
-1. Call `prepare_history_page` with the original catch-up request cursor and ordered response. An anonymous replay can update the view through `apply_data_frame` but cannot establish a durable cursor.
-2. Write every projected row and the next cursor in one channel-scoped transaction conditioned on the previous cursor. Drop the prepared page on rollback. Serialize this operation with session updates and pass the page to `apply_committed_page` only after success. If publication fails after commit, reload the committed state.
-3. Restore pending deliveries and the cursor with `ChatSession::recover` under a fresh generation. The storage adapter owns schema versions, backups and migrations. `ChannelRecovery` is an exchange type independent of the SQLite representation.
-4. Read the newest cached window or page backwards using an exclusive `before` event ID. Submit ascending [cached projections](core/src/contract/history.rs) to `hydrate_cached_history`. Under memory pressure, `trim_synchronized_history` releases recoverable rows while preserving outstanding work.
+Use `commit_history_page` for an ordered response to a specific catch-up request. Pass the request cursor, events, continuation flag and original session ID. The [history transaction](core/src/storage/session.rs) commits rows, outbox changes and cursor together before publication. A live echo can survive restart above the cursor. An unsolicited replay never advances the cursor.
+
+Use `history` with an exclusive `before` event ID to page backwards. Pass the ascending result to `hydrate_cached_history` through `transition`. Under memory pressure, `trim_synchronized_history` releases recoverable rows. The [storage contract](../../docs/specs/0044-roamie-local-storage.md) and [ADR 0054](../../docs/decisions/0054-roamie-local-storage.md) define recovery and persistence ownership.
+
+### Credentials and cleanup
+
+Construct the native [UniFFI callback](ffi/src/callbacks.rs) with [KeychainSecretVault](mobile/modules/roamie-core-bridge/ios/KeychainSecretVault.swift) or [AndroidSecretVault](mobile/modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/AndroidSecretVault.kt). Keep the host callback and credential bytes out of JavaScript. Supply a common Keychain access group when sharing items with entitled iOS extensions. Android uses a per-slot Keystore key and an authenticated file in the no-backup directory. The host must call the vault synchronously without reentering the storage owner.
+
+Use `read_credential` and `set_credential` with an explicit credential kind. A missing item requires authentication. A locked vault can be retried after unlock. Never create plaintext fallback credentials. Drop the session to end local interaction. Use `clear_media_cache` for disposable media and `remove_pairing` to delete the active database records after resolving pending sends. Call `retry_credential_cleanup` on launch and after unlock, including when removal reports `CredentialsPending`.
+
+Before a schema upgrade the store writes a verified snapshot in the private database directory. An incompatible or corrupt database is never automatically reset or restored. Preserve it for explicit recovery. The host owns retention of these snapshots, which can contain data from removed pairings.
 
 ### Reading and speaking
 
@@ -30,8 +53,8 @@ Execute each [voice effect](core/src/contract/voice.rs) once and return native c
 ## Boundaries
 
 - [`core/src/contract`](core/src/contract/mod.rs) defines mobile values. [`core/src/domain`](core/src/domain/mod.rs) implements synchronous transitions. The host supplies [separate directories](core/src/layout.rs) and device facts.
-- [`storage`](core/src/storage/mod.rs) and [`runtime`](core/src/runtime/mod.rs) reserve the adapter boundaries for SQLite, secure credentials, SDK connections, uploads and platform work. The domain runs without those adapters.
-- [`ffi`](ffi/) reserves the UniFFI bridge for the app and OS extensions. [`mobile`](mobile/) contains the React Native and Expo host scaffold, including native audio and platform targets. [`scripts`](scripts/) holds the build and binding scaffolding.
+- [`storage`](core/src/storage/mod.rs) owns durable local state. [`runtime`](core/src/runtime/mod.rs) reserves SDK connections, uploads and platform scheduling. The domain runs without those adapters.
+- [`ffi`](ffi/) provides the credential callback. Session bindings and the host runtime remain separate integration work. [`mobile`](mobile/) contains the React Native and Expo host scaffold, including native audio and platform targets. [`scripts`](scripts/) holds the build and binding scaffolding.
 - [Push delivery](../../extensions/push/README.md) is an optional service. The conversation model can run with neither notification permission nor a Signal connection.
 
 ## Local verification
@@ -44,4 +67,6 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
 ```
 
-The [unit suite](core/tests/unit/main.rs) exercises the model without I/O. The [delivery tests](core/tests/integration/chat_and_outbox.rs) use the real SDK, a loopback gateway and an isolated in-memory store. The [voice test](core/tests/integration/bots_and_voice.rs) runs Foreground with a scripted Oracle. No mobile device or provider credential is required.
+The [unit suite](core/tests/unit/main.rs) exercises the model without I/O. The [delivery tests](core/tests/integration/chat_and_outbox.rs) use the real SDK, an isolated loopback gateway and a temporary mobile database. The [storage suite](core/tests/integration/local_storage/mod.rs) uses isolated files and an injected vault. The [voice test](core/tests/integration/bots_and_voice.rs) runs Foreground with a scripted Oracle. No mobile device or provider credential is required.
+
+For native verification, generate Swift and Kotlin bindings from the mobile dynamic library with the matching [UniFFI](https://mozilla.github.io/uniffi-rs/latest/types/callback_interfaces.html) version. Compile both adapters against those bindings and run the [JVM envelope tests](mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/CredentialEnvelopeTest.kt). A signed app and extension must still verify shared access, locked-device behavior, rotation and deletion using disposable credentials on both platforms.

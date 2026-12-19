@@ -16,7 +16,7 @@ use crate::{
         blob::UploadedBlob,
         chat::{ChatMessage, ChatMessageRole, ChatPart},
         connection::SynchronizationState,
-        delivery::MessageDeliveryState,
+        delivery::{MessageDeliveryState, OutboxEntry},
         history::{CachedHistoryPage, PreparedHistoryPage},
         identifiers::{ChannelEventId, LocalMessageId},
         machine::SessionId,
@@ -145,6 +145,27 @@ impl ChatSession {
         Ok(removed)
     }
 
+    /// Restore our own durable echoes above the cursor without granting live playback.
+    pub(crate) fn restore_local_echoes(&mut self, messages: Vec<ChatMessage>) -> Result<()> {
+        validate_order(
+            self.history_progress().last_synchronized_event_id,
+            &messages,
+        )?;
+        for message in &messages {
+            if message.local_message_id.is_none() {
+                return Err(RoamieError::InvalidRecoveryState);
+            }
+            self.validate_row(message)?;
+        }
+        self.merge_validated_rows(messages, None);
+        Ok(())
+    }
+
+    pub(crate) fn projected_echo(&self, local_id: LocalMessageId) -> Option<&ChatMessage> {
+        self.conversation
+            .message(self.conversation.event_id(local_id)?)
+    }
+
     pub(super) fn project_page(
         &self,
         since: Option<ChannelEventId>,
@@ -260,12 +281,10 @@ impl ChatSession {
         let event_id = message.event_id;
         if let Some(local_id) = message.local_message_id {
             self.conversation.bindings.bind_loaded(local_id, event_id);
-            if let Some(entry) = self.conversation.outbox.get_mut(&local_id) {
-                if matches!(entry.delivery, MessageDeliveryState::Acknowledged { .. }) {
-                    self.conversation.outbox.shift_remove(&local_id);
-                } else {
-                    entry.observed_event_id = Some(event_id);
-                }
+            if let Some(entry) = self.conversation.outbox.get_mut(&local_id)
+                && entry.record_echo(event_id)
+            {
+                self.conversation.outbox.shift_remove(&local_id);
             }
         }
         self.conversation.record_observation(event_id);
@@ -276,6 +295,18 @@ impl ChatSession {
                 .map_or(event_id, |oldest| oldest.min(event_id)),
         );
         self.conversation.messages.insert(event_id, message);
+    }
+}
+
+impl OutboxEntry {
+    /// Both the history transaction and its in-memory publication use the same retirement rule.
+    /// Returns true once the echo completes an acknowledged delivery.
+    pub(crate) fn record_echo(&mut self, event_id: ChannelEventId) -> bool {
+        if matches!(self.delivery, MessageDeliveryState::Acknowledged { .. }) {
+            return true;
+        }
+        self.observed_event_id = Some(event_id);
+        false
     }
 }
 

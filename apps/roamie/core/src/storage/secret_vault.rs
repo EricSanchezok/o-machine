@@ -2,4 +2,181 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Platform-injected `SecretVault` trait bridging bearer tokens and push private keys to iOS Keychain / Android Keystore.
+//! SQLite holds only opaque pairing identifiers. A native vault owns secret material.
+
+use std::fmt;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use super::{LocalStore, Pairing, StorageError, StorageResult};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum VaultError {
+    #[error("unlock the device to access the credential")]
+    Locked,
+    #[error("the device credential store is unavailable")]
+    Unavailable,
+    #[error("the stored credential is invalid")]
+    InvalidCredential,
+}
+
+/// Single-owner bytes. No cloning or serialization through the general mobile contracts.
+pub struct SecretBytes(Zeroizing<Vec<u8>>);
+
+impl SecretBytes {
+    pub fn new(bytes: Vec<u8>) -> Result<Self, VaultError> {
+        let bytes = Zeroizing::new(bytes);
+        if bytes.is_empty() || bytes.len() > 64 * 1024 {
+            return Err(VaultError::InvalidCredential);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SecretBytes([redacted])")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialKind {
+    BearerToken,
+    PushPrivateKey,
+}
+
+pub struct VaultSlot(String);
+
+impl VaultSlot {
+    fn new(pairing_id: [u8; 16], kind: CredentialKind) -> Self {
+        let suffix = match kind {
+            CredentialKind::BearerToken => "bearer",
+            CredentialKind::PushPrivateKey => "push",
+        };
+        Self(format!(
+            "roamie-v1-{:032x}-{suffix}",
+            u128::from_be_bytes(pairing_id)
+        ))
+    }
+
+    pub fn account(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Synchronous, non-reentrant host calls on the storage worker. Replacement must
+/// be atomic. A missing item is a successful deletion and reads as `None`.
+pub trait SecretVault: Send + Sync {
+    fn read(&self, slot: &VaultSlot) -> Result<Option<SecretBytes>, VaultError>;
+    fn replace(&self, slot: &VaultSlot, secret: &SecretBytes) -> Result<(), VaultError>;
+    fn delete(&self, slot: &VaultSlot) -> Result<(), VaultError>;
+}
+
+/// Local removal has committed in both cases. Retry pending erasure after unlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum RemovalStatus {
+    Complete,
+    CredentialsPending(VaultError),
+}
+
+impl LocalStore {
+    pub fn read_credential(
+        &mut self,
+        pairing: &Pairing,
+        kind: CredentialKind,
+        vault: &dyn SecretVault,
+    ) -> StorageResult<Option<SecretBytes>> {
+        self.with_slot(pairing, kind, |slot| vault.read(slot))
+    }
+
+    /// Passing `None` revokes the local credential without dropping pending work.
+    pub fn set_credential(
+        &mut self,
+        pairing: &Pairing,
+        kind: CredentialKind,
+        value: Option<&SecretBytes>,
+        vault: &dyn SecretVault,
+    ) -> StorageResult<()> {
+        self.with_slot(pairing, kind, |slot| match value {
+            Some(bytes) => vault.replace(slot, bytes),
+            None => vault.delete(slot),
+        })
+    }
+
+    fn with_slot<T>(
+        &mut self,
+        pairing: &Pairing,
+        kind: CredentialKind,
+        action: impl FnOnce(&VaultSlot) -> Result<T, VaultError>,
+    ) -> StorageResult<T> {
+        // Serialize with retirement across processes. No SQL changes require a
+        // second commit after the native call, and a stale writer cannot recreate a slot.
+        let lock = self.write()?;
+        pairing.require_current(&lock)?;
+        Ok(action(&VaultSlot::new(pairing.id, kind))?)
+    }
+
+    pub fn remove_pairing(
+        &mut self,
+        pairing: &Pairing,
+        vault: &dyn SecretVault,
+    ) -> StorageResult<RemovalStatus> {
+        let transaction = self.write()?;
+        pairing.require_current(&transaction)?;
+        let count: i64 = transaction.query_row(
+            "SELECT count(*) FROM outbox WHERE pairing_id=?1",
+            [pairing.id],
+            |row| row.get(0),
+        )?;
+        let count = u64::try_from(count).map_err(|_| StorageError::Corrupt)?;
+        if count != 0 {
+            return Err(StorageError::PendingDeliveries { count });
+        }
+        transaction.execute(
+            "INSERT INTO retired_credentials(pairing_id) VALUES (?1)",
+            [pairing.id],
+        )?;
+        transaction.execute("DELETE FROM pairings WHERE pairing_id=?1", [pairing.id])?;
+        transaction.commit()?;
+        self.erase_retired(pairing.id, vault)
+    }
+
+    /// Run on startup and after unlocking. An interrupted erase can safely run again.
+    pub fn retry_credential_cleanup(
+        &mut self,
+        vault: &dyn SecretVault,
+    ) -> StorageResult<RemovalStatus> {
+        let pending = self
+            .connection
+            .prepare("SELECT pairing_id FROM retired_credentials")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<[u8; 16]>>>()?;
+        let mut result = RemovalStatus::Complete;
+        for id in pending {
+            if let status @ RemovalStatus::CredentialsPending(_) = self.erase_retired(id, vault)? {
+                result = status;
+            }
+        }
+        Ok(result)
+    }
+
+    fn erase_retired(
+        &mut self,
+        id: [u8; 16],
+        vault: &dyn SecretVault,
+    ) -> StorageResult<RemovalStatus> {
+        for kind in [CredentialKind::BearerToken, CredentialKind::PushPrivateKey] {
+            if let Err(error) = vault.delete(&VaultSlot::new(id, kind)) {
+                return Ok(RemovalStatus::CredentialsPending(error));
+            }
+        }
+        self.connection
+            .execute("DELETE FROM retired_credentials WHERE pairing_id=?1", [id])?;
+        Ok(RemovalStatus::Complete)
+    }
+}

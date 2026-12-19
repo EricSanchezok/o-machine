@@ -22,6 +22,9 @@ name = "integration"
 path = "tests/integration/main.rs"
 
 [dependencies]
+getrandom.workspace = true
+rusqlite.workspace = true
+zeroize.workspace = true
 indexmap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -30,6 +33,7 @@ proto = { workspace = true, features = ["verify"] }
 sdk = { workspace = true, features = ["client"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 gateway = { path = "../../../crates/gateway", features = ["server", "client"] }

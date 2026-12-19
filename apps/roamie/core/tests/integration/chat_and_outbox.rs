@@ -14,28 +14,40 @@ use o_machine_roamie_core::{
 };
 use proto::{StreamFrame, wire::DataServerFrame};
 
-use super::harness::{TestResult, online, with_gateway};
+use super::{
+    harness::{TestResult, online, with_gateway},
+    local_storage::{layout, register},
+};
+use o_machine_roamie_core::storage::LocalStore;
 
 #[tokio::test]
 async fn lost_ack_reconnect_replay_and_retry_leave_one_cloud_event() -> TestResult {
     with_gateway(|client, first| async move {
         let online = online();
-        let mut chat = ChatSession::new(first.clone(), online);
+        let root = tempfile::tempdir()?;
+        let directories = layout(root.path())?;
+        let mut store = LocalStore::open(&directories)?;
+        let pairing = register(&mut store, &first)?;
+        let mut session = store.restore_session(&pairing, &first, online, 10)?;
         let local_id = LocalMessageId::new(u128::MAX)?;
-        let receipt = chat.enqueue_message(
-            SendMessageInput {
-                priority: proto::Priority::High,
-                local_message_id: local_id,
-                draft: MessageDraft {
-                    text: "hello from mobile".into(),
-                    attachments: vec![],
+        let receipt = store.transition(&mut session, |chat| {
+            chat.enqueue_message(
+                SendMessageInput {
+                    priority: proto::Priority::High,
+                    local_message_id: local_id,
+                    draft: MessageDraft {
+                        text: "hello from mobile".into(),
+                        attachments: vec![],
+                    },
+                    reply_to: None,
                 },
-                reply_to: None,
-            },
-            &first,
-        )?;
+                &first,
+            )
+        })?;
         let mut original = client.connect_data("mobile").await?;
-        let initial_send = chat.prepare_delivery(receipt.local_message_id, &first)?;
+        let initial_send = store.transition(&mut session, |chat| {
+            chat.prepare_delivery(receipt.local_message_id, &first)
+        })?;
         original.send_frame(&initial_send.frame).await?;
         // Use the gateway receipt as proof of persistence, but discard it on the client side.
         let lost_ack = original.recv().await.ok_or("missing original receipt")??;
@@ -44,23 +56,39 @@ async fn lost_ack_reconnect_replay_and_retry_leave_one_cloud_event() -> TestResu
         };
         original.close().await;
         drop(original);
+        drop(session);
+        drop(store);
 
         let second = first.successor(first.channel.clone())?;
         let mut reconnected = client.connect_data("mobile").await?;
-        chat.reconnect(second.clone(), online)?;
+        let mut store = LocalStore::open(&directories)?;
+        let mut session = store.restore_session(&pairing, &second, online, 10)?;
         reconnected.sync(0, 10).await?;
         let page = reconnected.recv().await.ok_or("missing recovery page")??;
         assert!(
             matches!(&page, DataServerFrame::Sync {events, has_more: false} if events.len() == 1)
         );
-        chat.apply_data_frame(page, &second)?;
-        assert_eq!(chat.snapshot().chat.visible_pending_messages().count(), 0);
+        store.transition(&mut session, |chat| chat.apply_data_frame(page, &second))?;
+        assert_eq!(
+            session
+                .chat()?
+                .snapshot()
+                .chat
+                .visible_pending_messages()
+                .count(),
+            0
+        );
 
-        let retry = chat.prepare_delivery(local_id, &second)?;
+        let retry = store.transition(&mut session, |chat| {
+            chat.prepare_delivery(local_id, &second)
+        })?;
+        assert_eq!(retry.frame, initial_send.frame);
         reconnected.send_frame(&retry.frame).await?;
         let retry_ack = reconnected.recv().await.ok_or("missing retry receipt")??;
         assert_eq!(retry_ack, lost_ack);
-        chat.apply_data_frame(retry_ack, &second)?;
+        store.transition(&mut session, |chat| {
+            chat.apply_data_frame(retry_ack, &second)
+        })?;
         reconnected.sync(0, 10).await?;
         let DataServerFrame::Sync { events, has_more } = reconnected
             .recv()
@@ -72,9 +100,9 @@ async fn lost_ack_reconnect_replay_and_retry_leave_one_cloud_event() -> TestResu
         assert!(!has_more);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].id, event_id);
-        let committed = chat.prepare_history_page(None, events, has_more, &second)?;
-        chat.apply_committed_page(committed)?;
-        let snapshot = chat.snapshot().chat;
+        store.commit_history_page(&mut session, None, events, has_more, &second)?;
+        let restored = store.restore_session(&pairing, &second, online, 10)?;
+        let snapshot = restored.chat()?.snapshot().chat;
         assert!(snapshot.outbox.is_empty());
         assert_eq!(snapshot.messages.len(), 1);
         assert_eq!(snapshot.messages[0].local_message_id, Some(local_id));

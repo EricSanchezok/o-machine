@@ -10,7 +10,7 @@ mod domain;
 pub mod error;
 pub mod layout;
 mod runtime;
-mod storage;
+pub mod storage;
 
 pub use domain::ChatSession;
 pub use error::{RecoveryAction, Result, RoamieError};

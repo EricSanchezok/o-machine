@@ -2,4 +2,72 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `UniFFI` foreign callback interfaces (`EventSink`, `SecretVaultBridge`, `LoggerBridge`).
+//! Foreign callbacks stay on the native side of the bridge. Never surface them to JavaScript.
+
+use o_machine_roamie_core::storage::{SecretBytes, SecretVault, VaultError, VaultSlot};
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum VaultFailure {
+    #[error("device locked")]
+    Locked,
+    #[error("credential store unavailable")]
+    Unavailable,
+    #[error("invalid credential")]
+    InvalidCredential,
+}
+
+impl From<VaultFailure> for VaultError {
+    fn from(failure: VaultFailure) -> Self {
+        match failure {
+            VaultFailure::Locked => Self::Locked,
+            VaultFailure::Unavailable => Self::Unavailable,
+            VaultFailure::InvalidCredential => Self::InvalidCredential,
+        }
+    }
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for VaultFailure {
+    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Unavailable
+    }
+}
+
+#[uniffi::export(callback_interface)]
+pub trait SecretVaultBridge: Send + Sync {
+    fn read(&self, account: String) -> Result<Option<Vec<u8>>, VaultFailure>;
+    fn replace(&self, account: String, secret: Vec<u8>) -> Result<(), VaultFailure>;
+    fn delete(&self, account: String) -> Result<(), VaultFailure>;
+}
+
+/// Constructed by the native runtime owner. Only opaque slots cross this boundary.
+#[derive(uniffi::Object)]
+pub struct NativeSecretVault {
+    bridge: Box<dyn SecretVaultBridge>,
+}
+
+#[uniffi::export]
+impl NativeSecretVault {
+    #[uniffi::constructor]
+    pub fn new(bridge: Box<dyn SecretVaultBridge>) -> Self {
+        Self { bridge }
+    }
+}
+
+impl SecretVault for NativeSecretVault {
+    fn read(&self, slot: &VaultSlot) -> Result<Option<SecretBytes>, VaultError> {
+        self.bridge
+            .read(slot.account().to_owned())?
+            .map(SecretBytes::new)
+            .transpose()
+    }
+
+    fn replace(&self, slot: &VaultSlot, secret: &SecretBytes) -> Result<(), VaultError> {
+        Ok(self
+            .bridge
+            .replace(slot.account().to_owned(), secret.expose().to_vec())?)
+    }
+
+    fn delete(&self, slot: &VaultSlot) -> Result<(), VaultError> {
+        Ok(self.bridge.delete(slot.account().to_owned())?)
+    }
+}

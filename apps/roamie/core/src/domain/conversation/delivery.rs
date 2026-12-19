@@ -303,8 +303,12 @@ impl ChatSession {
         if matches!(entry.delivery, MessageDeliveryState::Acknowledged { .. }) {
             return Ok(false);
         }
+        // A recovered echo may be older than the visible window. Only a committed
+        // observation lets the receipt retire it without reloading that row.
+        let synchronized_echo = entry.observed_event_id == Some(event_id)
+            && Some(event_id) <= self.conversation.progress.last_synchronized_event_id;
         entry.delivery = MessageDeliveryState::Acknowledged { event_id };
-        if self.conversation.messages.contains_key(&event_id) {
+        if synchronized_echo || self.conversation.messages.contains_key(&event_id) {
             self.conversation.outbox.shift_remove(&message_id);
         } else {
             entry.observed_event_id = None;
