@@ -122,12 +122,22 @@ impl RuntimeError {
             .map(|delay| delay.max(Duration::from_millis(10)))
     }
 
+    pub(super) fn transient_storage(self) -> bool {
+        matches!(
+            self,
+            Self::Storage(StorageError::Busy | StorageError::ReloadRequired)
+        )
+    }
+
     pub(super) fn transient(self) -> bool {
+        self.transient_storage() || self.transient_network()
+    }
+
+    pub(super) fn transient_network(self) -> bool {
         matches!(
             self,
             Self::Interrupted
                 | Self::TimedOut
-                | Self::Storage(StorageError::Busy | StorageError::ReloadRequired)
                 | Self::Domain(
                     RoamieError::DeliveryReconciliationRequired
                         | RoamieError::UnattributedDataError

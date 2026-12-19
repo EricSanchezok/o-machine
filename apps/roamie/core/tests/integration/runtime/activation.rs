@@ -7,18 +7,22 @@
 use super::{enroll, host, open, operator, wait_until};
 use crate::{
     harness::{DeviceVault, TestResult, online, with_gateway},
-    local_storage::{input, layout},
+    local_storage::{database_path, input, layout},
 };
 use o_machine_roamie_core::{
     contract::{
+        connection::ConnectionState,
         identifiers::LocalMessageId,
         lifecycle::{ApplicationState, NetworkState},
     },
-    runtime::RuntimeError,
+    runtime::{RoamieRuntime, RuntimeConfig, RuntimeError},
     storage::{LocalStore, StorageError, VaultError},
 };
 use sdk::CreatePairingRequest;
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 #[tokio::test]
 async fn first_activation_waits_for_unlock_and_restores_offline_access() -> TestResult {
@@ -161,6 +165,104 @@ async fn retiring_a_locked_pairing_cancels_its_wakeup() -> TestResult {
         assert!(runtime.current_session().is_none());
         assert_eq!(runtime.status().last_error, None);
         assert!(runtime.pairings().await?.is_empty());
+        runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn offline_storage_retry_waits_for_foreground_and_restores_only_committed_work() -> TestResult
+{
+    with_gateway(|client, id| async move {
+        let root = tempfile::tempdir()?;
+        let config = RuntimeConfig {
+            reconnect: sdk::ReconnectPolicy {
+                initial_delay: Duration::from_millis(10),
+                max_delay: Duration::from_millis(10),
+                max_attempts: Some(1),
+            },
+            ..RuntimeConfig::default()
+        };
+        let runtime = RoamieRuntime::open(
+            layout(root.path())?,
+            Arc::new(DeviceVault::default()),
+            host(),
+            config,
+            |_| {},
+        )
+        .await?;
+        let pairing = enroll(
+            &runtime,
+            &operator(&client, &id)?,
+            CreatePairingRequest::full(None),
+        )
+        .await?;
+        let mut offline = host();
+        offline.network = NetworkState::Offline;
+        runtime.update_host(offline).await?;
+        let original = runtime.activate(&pairing).await?;
+        let committed = LocalMessageId::new(1)?;
+        original.enqueue(input(committed), vec![]).await?;
+
+        // WAL permits concurrent readers. Exercise a genuine writer conflict
+        // that consumes the working copy and forces a local reopen.
+        offline.application = ApplicationState::Background;
+        runtime.update_host(offline).await?;
+        let mut other = rusqlite::Connection::open(database_path(root.path()))?;
+        let writer = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result = original
+            .enqueue(input(LocalMessageId::new(2)?), vec![])
+            .await;
+        writer.rollback()?;
+        assert_eq!(result, Err(RuntimeError::Storage(StorageError::Busy)));
+        assert_eq!(
+            runtime.status().last_error,
+            Some(RuntimeError::Storage(StorageError::Busy))
+        );
+        assert!(runtime.current_session().is_none());
+        runtime.on_network_path_changed().await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(runtime.current_session().is_none());
+
+        offline.application = ApplicationState::Foreground;
+        runtime.update_host(offline).await?;
+        let mut changes = runtime.subscribe();
+        let status = tokio::time::timeout(
+            Duration::from_secs(2),
+            changes.wait_for(|s| s.version.is_some()),
+        )
+        .await??;
+        assert_eq!(status.last_error, None);
+        let session = runtime.current_session().ok_or("missing local recovery")?;
+        assert_ne!(original.id(), session.id());
+        let snapshot = session.snapshot().await?;
+        assert_eq!(snapshot.environment.network, NetworkState::Offline);
+        assert_eq!(snapshot.environment.data, ConnectionState::Disconnected);
+        assert_eq!(snapshot.chat.outbox.len(), 1);
+        assert_eq!(snapshot.chat.outbox[0].message.local_message_id, committed);
+        // The host still has no network. A successful local open must rearm
+        // its one-attempt budget before a second independent writer conflict.
+        let writer = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result = session
+            .enqueue(input(LocalMessageId::new(3)?), vec![])
+            .await;
+        writer.rollback()?;
+        assert_eq!(result, Err(RuntimeError::Storage(StorageError::Busy)));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            changes.wait_for(|s| {
+                s.version
+                    .as_ref()
+                    .is_some_and(|version| version.session_id != *session.id())
+            }),
+        )
+        .await??;
+        runtime.update_host(host()).await?;
+        wait_until(&runtime, |s| {
+            s.chat.messages.len() == 1 && s.chat.outbox.is_empty()
+        })
+        .await?;
         runtime.shutdown().await?;
         Ok(())
     })

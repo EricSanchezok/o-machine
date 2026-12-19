@@ -66,7 +66,7 @@ impl RoamieRuntime {
                     .active()
                     .is_none_or(|session| session.transport.is_none())
             {
-                worker.resume()?;
+                worker.resume_network()?;
             }
             let Some(session) = worker.selection.active_mut() else {
                 return Ok(());
@@ -78,7 +78,7 @@ impl RoamieRuntime {
                 let error = session
                     .recovery
                     .last_error
-                    .filter(|error| !error.transient());
+                    .filter(|error| !error.transient_network());
                 return session.disconnect(&mut worker.resources, error);
             }
             environment.application = host.application;
@@ -91,7 +91,7 @@ impl RoamieRuntime {
 
     /// Notify a change of route even if both paths report online, such as Wi-Fi to cellular.
     pub async fn on_network_path_changed(&self) -> RuntimeResult<()> {
-        self.call(super::worker::Worker::resume).await
+        self.call(super::worker::Worker::resume_network).await
     }
 
     /// Retry protected storage after first unlock without reviving a revoked identity.

@@ -31,7 +31,7 @@ pub(super) fn layout(root: &Path) -> TestResult<RoamieLayout> {
     )?)
 }
 
-fn database_path(root: &Path) -> PathBuf {
+pub(super) fn database_path(root: &Path) -> PathBuf {
     root.join("data/roamie/roamie.sqlite3")
 }
 

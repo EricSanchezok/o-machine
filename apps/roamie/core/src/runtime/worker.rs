@@ -103,7 +103,13 @@ impl Worker {
             .check_pairing(&session.pairing)
             .map_err(RuntimeError::from)
             .and_then(|()| action(session, &mut self.resources));
-        if let Err(error @ RuntimeError::Storage(StorageError::PairingRemoved)) = result {
+        // Preserve a lock timeout before drive() sees only a missing working
+        // copy. Unrelated read contention leaves a healthy session alone.
+        if let Err(error) = result
+            && (error == RuntimeError::Storage(StorageError::PairingRemoved)
+                || (error == RuntimeError::Storage(StorageError::Busy)
+                    && session.stored.chat().is_err()))
+        {
             self.fail(error);
         }
         result
@@ -142,7 +148,7 @@ impl Worker {
         let now = Instant::now();
         if self.retry_deadline().is_some_and(|when| when <= now) {
             // Opening publishes the next deadline or the terminal failure itself.
-            let _ = self.resume();
+            let _ = self.reopen_selected();
         } else if let Some(session) = self.selection.active_mut()
             && let Err(error) = session.expire(&mut self.resources, now)
         {

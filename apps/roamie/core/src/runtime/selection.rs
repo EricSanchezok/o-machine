@@ -10,27 +10,38 @@ use super::{
     worker::{Resources, Worker},
 };
 use crate::{
-    contract::machine::SessionId,
+    contract::{lifecycle::ApplicationState, machine::SessionId},
     storage::{Pairing, StorageError, VaultError},
 };
 use tokio::time::Instant;
+
+#[derive(Clone, Copy, Default)]
+struct RetryAttempts {
+    storage: u32,
+    network: u32,
+}
 
 #[derive(Default)]
 pub(super) struct RecoveryState {
     pub last_error: Option<RuntimeError>,
     pub retry_at: Option<Instant>,
-    attempts: u32,
+    attempts: RetryAttempts,
 }
 
 impl RecoveryState {
     pub(super) fn record(&mut self, error: Option<RuntimeError>, resources: &Resources) {
         self.last_error = error;
         self.retry_at = None;
-        if resources.host.can_connect()
-            && let Some(delay) = error
-                .and_then(|failure| failure.retry_delay(&resources.config.reconnect, self.attempts))
-        {
-            self.attempts = self.attempts.saturating_add(1);
+        // Arm once. A suspension masks the deadline without consuming another
+        // attempt or relying on a later network-path notification.
+        let Some(failure) = error else { return };
+        let attempts = if failure.transient_storage() {
+            &mut self.attempts.storage
+        } else {
+            &mut self.attempts.network
+        };
+        if let Some(delay) = failure.retry_delay(&resources.config.reconnect, *attempts) {
+            *attempts = attempts.saturating_add(1);
             self.retry_at = Some(Instant::now() + delay);
         }
     }
@@ -109,27 +120,27 @@ impl Worker {
         if matches!(self.selection, Selection::Pending { .. }) {
             self.deactivate();
         }
-        self.open_pairing(pairing, 0)
+        self.open_pairing(pairing, RetryAttempts::default())
     }
 
-    fn open_pairing(&mut self, pairing: Pairing, attempts: u32) -> RuntimeResult<SessionId> {
+    fn open_pairing(
+        &mut self,
+        pairing: Pairing,
+        attempts: RetryAttempts,
+    ) -> RuntimeResult<SessionId> {
         match Session::open(pairing.clone(), &mut self.resources) {
             Ok(mut session) => {
                 self.deactivate();
-                session.recovery.attempts = attempts;
+                // Opening proves local recovery. Only a successful Data sync
+                // can clear retries for an ambiguous network delivery.
+                session.recovery.attempts.network = attempts.network;
                 let id = session.id.clone();
                 self.selection = Selection::Active(Box::new(session));
                 Ok(id)
             }
             Err(error) => {
                 if error.transient() || error == VaultError::Locked.into() {
-                    self.deactivate();
-                    let mut recovery = RecoveryState {
-                        attempts,
-                        ..RecoveryState::default()
-                    };
-                    recovery.record(Some(error), &self.resources);
-                    self.selection = Selection::Pending { pairing, recovery };
+                    self.defer_open(pairing, attempts, error);
                 } else if self.selection.pairing() == Some(&pairing)
                     || self.selection.active().is_none()
                 {
@@ -141,20 +152,34 @@ impl Worker {
         }
     }
 
-    pub(super) fn retry_deadline(&self) -> Option<Instant> {
-        if self.resources.host.can_connect() {
-            self.selection.recovery()?.retry_at
-        } else {
-            None
-        }
+    fn defer_open(&mut self, pairing: Pairing, attempts: RetryAttempts, error: RuntimeError) {
+        self.deactivate();
+        let mut recovery = RecoveryState {
+            attempts,
+            ..RecoveryState::default()
+        };
+        recovery.record(Some(error), &self.resources);
+        self.selection = Selection::Pending { pairing, recovery };
     }
 
-    pub(super) fn resume(&mut self) -> RuntimeResult<()> {
+    pub(super) fn retry_deadline(&self) -> Option<Instant> {
+        let recovery = self.selection.recovery()?;
+        let host = self.resources.host;
+        let eligible = if recovery.last_error?.transient_storage() {
+            host.application == ApplicationState::Foreground
+        } else {
+            host.can_connect()
+        };
+        recovery.retry_at.filter(|_| eligible)
+    }
+
+    /// Network changes must not bypass a local backoff, exhaustion or unlock gate.
+    pub(super) fn resume_network(&mut self) -> RuntimeResult<()> {
         if !self.resources.host.can_connect()
             || self
                 .selection
                 .last_error()
-                .is_some_and(|error| !error.transient())
+                .is_some_and(|error| !error.transient_network())
         {
             return Ok(());
         }
@@ -165,7 +190,10 @@ impl Worker {
         let Some(pairing) = self.selection.pairing().cloned() else {
             return Ok(());
         };
-        let attempts = self.selection.recovery().map_or(0, |state| state.attempts);
+        let attempts = self
+            .selection
+            .recovery()
+            .map_or_else(RetryAttempts::default, |state| state.attempts);
         self.open_pairing(pairing, attempts).map(|_| ())
     }
 
@@ -178,9 +206,14 @@ impl Worker {
         {
             return;
         }
-        // A failed transaction may consume the working copy. Restore committed
-        // state immediately. A second local failure retains its own wake condition.
-        if error.transient() {
+        // A timed-out write has already waited on another writer. Keep its
+        // original error and back off before restoring the committed queue.
+        if error == RuntimeError::Storage(StorageError::Busy) {
+            let pairing = active.pairing.clone();
+            let attempts = active.recovery.attempts;
+            self.defer_open(pairing, attempts, error);
+        } else if error.transient() {
+            // A revision conflict can read the winning commit immediately.
             let _ = self.reopen_selected();
         } else {
             self.deactivate();

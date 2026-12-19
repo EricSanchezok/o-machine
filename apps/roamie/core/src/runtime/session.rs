@@ -145,7 +145,9 @@ impl Session {
         self.uploads.reset();
         self.signal_error = None;
         let mut environment = self.stored.chat()?.environment();
-        self.recovery.record(error, resources);
+        if self.recovery.last_error != error {
+            self.recovery.record(error, resources);
+        }
         environment.application = resources.host.application;
         environment.network = resources.host.network;
         environment.device = resources.host.device;
@@ -153,7 +155,7 @@ impl Session {
         environment.data = ConnectionState::Disconnected;
         if let Some(authentication) = error.and_then(RuntimeError::authentication_failure) {
             environment.authentication = authentication;
-        } else if self.recovery.retry_at.is_some() {
+        } else if self.recovery.retry_at.is_some() && resources.host.can_connect() {
             environment.data = ConnectionState::Reconnecting;
         }
         self.update_environment(resources, environment)
