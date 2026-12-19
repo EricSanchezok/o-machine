@@ -30,7 +30,9 @@ Control access enables [attachments and media](#conversation-and-media). Supply 
 
 Observe `upload_revision` within each generation. `upload_error` identifies the first failure in send order. Use `upload_failures()` to read all waiting or blocked parts in message and draft order. Each [attachment](core/src/runtime/uploads.rs) has a separate retry budget for that generation. Use `retry_upload(id)` to reset one failed part or `retry_uploads()` to reset all failures. A single retry returns `false` for an ID with no outstanding failure. Both calls leave running requests alone.
 
-A separate [Signal subscription](core/src/runtime/bot/mod.rs) refreshes Bot activity on connection. The first change or lag report starts a fixed 100 ms window. Further changes during that window share the refresh. Read `bot_activity` after `bot_revision` changes. [Control queries](core/src/runtime/control.rs) expose service discovery, model choices and context occupancy. `cancel_turn` accepts one eligible trajectory and leaves completion to the Data stream. A saturated request limit returns `AtCapacity`.
+A separate [Signal subscription](core/src/runtime/bot/mod.rs) refreshes Bot activity on connection. The first change or lag report starts a fixed 100 ms window. Further changes during that window share the refresh. Read `bot_activity` after `bot_revision` changes. [Control queries](core/src/runtime/control.rs) expose service discovery, model choices and context occupancy. `cancel_turn` accepts one eligible trajectory and leaves completion to the Data stream.
+
+The [connection limits](../../docs/decisions/0060-roamie-runtime-capacity.md) allow four concurrent interactive requests, four network downloads and two cancellation requests. `cancel_turn` and Bot `stop` share the reserved cancellation slots. Saturating one class returns `AtCapacity` for that class. Cache hits need no network slot.
 
 Dispatch [audio callbacks](core/src/runtime/voice.rs) with the original handle and operation ID. Use `submit_transcript` or `submit_recording` for the result. An audio request is a one-shot effect. Never replay it from a snapshot. A hands-free wait expires without starting another recording.
 
@@ -54,7 +56,9 @@ The live window follows `RuntimeConfig.history_window`. Hold a snapshot and use 
 
 #### Intervene
 
-Prepare a `MessageDraft` with text or uploaded attachments. Use `upload_attachment` to upload a validated part online. Keep its bytes until the verified receipt arrives. Call `prepare_instruction` once per user action and submit it with `send_instruction`. A normal follow-up waits for a step boundary. An urgent one can preempt the current step. An accepted receipt describes inbox delivery and can precede the persisted input.
+Prepare a `MessageDraft` with text or uploaded attachments. Pass a [`MediaUpload`](core/src/runtime/media_upload.rs) to `BotThread::upload_attachment` online. Use `MediaUpload::new` for an existing buffer or `MediaUpload::from_reader` for a finite file of known length. Supply a concrete MIME type and an optional name. No channel delivery IDs are needed. Keep the source available until a verified receipt arrives. An explicit retry needs a fresh reader.
+
+Call `prepare_instruction` once per user action and submit it with `send_instruction`. A normal follow-up waits for a step boundary. An urgent one can preempt the current step. An accepted receipt describes inbox delivery and can precede the persisted input.
 
 Keep the original prepared instruction in memory for an explicit retry on the same machine, source and Bot. A fresh preparation creates a distinct request even with identical content. Bot commands bypass the channel outbox and receive no automatic replay.
 
@@ -76,13 +80,17 @@ For an explicit read of another device, call `other_channels` and pass a returne
 
 #### Compose and transfer attachments
 
-Pass original files directly to `enqueue`. For a photo, first call [`prepare_photo`](core/src/runtime/image_compress.rs) and enqueue its returned attachment with the original local IDs. The runtime serializes decoding off the executor thread. JPEG, PNG and WebP stills can be reduced toward 1 MiB and a 2048 pixel long edge. A smaller result preserves orientation, retains transparency with PNG and updates the MIME type and filename. Animations, unsupported formats, uncertain decodes and unhelpful conversions keep their bytes. Inputs above 20 MiB bypass conversion. The upload limit still applies. Original bytes can contain location metadata.
+Pass original files directly to `enqueue`. For a photo, first call [`prepare_photo`](core/src/runtime/image_compress.rs) and enqueue its returned attachment with the original local IDs. The runtime serializes decoding off the executor thread. JPEG, PNG and WebP stills can be reduced toward 1 MiB and a 2048 pixel long edge. A smaller result preserves orientation, retains transparency with PNG and updates the MIME type and filename. A converted photo with an empty filename stem uses `photo` as the stem. An absent name stays absent. Animations, unsupported formats, uncertain decodes and unhelpful conversions keep their bytes. Inputs above 20 MiB bypass conversion. The upload limit still applies. Original bytes can contain location metadata.
 
-Observe `RuntimeStatus.upload_progress` for running parts. Associate each update with the session, `UploadId` and attempt. Counts measure bytes entering the SDK request body. Endpoint failover can restart the count. Only a validated receipt resolves the part. [Scheduling](core/src/runtime/blob.rs) allows up to four parallel bodies and uses `RuntimeConfig.upload_memory_budget_bytes` for their combined size. The default is one maximum-size blob. A larger permitted part runs alone on hosts with a smaller budget. Include separate headroom for image decoding, SQLite and network buffers.
+Observe `RuntimeStatus.upload_progress` for running staged parts. Associate each update with the session, `UploadId` and attempt. Counts measure bytes entering the SDK request body. Endpoint failover can restart the count. Only a validated receipt resolves the part.
+
+[Upload scheduling](core/src/runtime/blob.rs) shares `RuntimeConfig.concurrent_uploads` (1–4) and `upload_memory_budget_bytes` across channel and Bot uploads. The default byte budget fits one maximum-size blob. A larger permitted body runs alone on hosts with smaller budgets. Staged parts wait for space in draft order. An earlier part that fits can retry while a later one waits. Direct Bot uploads return `AtCapacity` before reading a deferred source. Capacity returns when the last owner finishes, including a blocking read still running after cancellation. Allow separate headroom for host buffers, decoding, SQLite and network overhead.
 
 Use [`media`](core/src/runtime/downloads.rs) for a complete, cacheable buffer with offline reads. `clear_media_cache` preserves staged uploads. For direct network consumption, `stream_media` supplies consecutive borrowed ranges with offsets and total size. Keep the callback short. Return an I/O error to stop. Commit temporary output only after the method succeeds, including its final content check. Discard partial output after cancellation, an error or a generation change.
 
-For a native player, request a [`media_link`](core/src/runtime/media_link.rs) and use `current_url` on demand. While the player is visible, await `renewed_url` in a loop to replace the URL before expiration. Drop the wait when hidden. Use `refresh` for an early refusal. Stop on an error and resolve it before retrying. Never log the URL, persist it, send it to JavaScript or attach a bearer to it. Clear the renderer on session loss.
+For a native player, request a [`media_link`](core/src/runtime/media_link.rs) and use `current_url` on demand. While the player is visible, await `renewed_url` in a loop to replace the URL before expiration. Drop the wait when hidden. Use `refresh` for an early refusal.
+
+The [verified server clock](../../docs/decisions/0061-roamie-server-time.md) drives renewal. `expires_at_ms()` reports server Unix milliseconds. Avoid comparing it with the device clock. Stop on an error and resolve it before retrying. Never log the URL, persist it, send it to JavaScript or attach a bearer to it. Clear the renderer on session loss.
 
 ### Lifecycle
 

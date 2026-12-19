@@ -78,6 +78,24 @@ async fn resized_photos_preserve_alpha_and_update_file_type_and_name() -> TestRe
 }
 
 #[tokio::test]
+async fn reencoded_photo_uses_a_safe_basename_without_inventing_an_absent_name() -> TestResult {
+    for (name, expected) in [
+        (Some(".png"), Some("photo.jpg")),
+        (Some("dir/"), Some("photo.jpg")),
+        (Some(r"C:\album\   .png"), Some("photo.jpg")),
+        (Some("dir/summer.trip.png"), Some("summer.trip.jpg")),
+        (None, None),
+    ] {
+        let mut input = photo(png(false, false)?, "image/png")?;
+        input.name = name.map(str::to_owned);
+        let encoded = prepare_photo(input).await?;
+        assert_eq!(encoded.mime, "image/jpeg");
+        assert_eq!(encoded.name.as_deref(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn jpeg_orientation_is_applied_before_dropping_the_metadata() -> TestResult {
     let mut source = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut source, 100);

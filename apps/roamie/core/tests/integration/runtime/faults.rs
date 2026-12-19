@@ -7,7 +7,7 @@
 use super::{enroll, host, operator, wait_until};
 use crate::{
     harness::{DeviceVault, Loopback, TestResult},
-    local_storage::layout,
+    local_storage::{input, layout},
 };
 use axum::{
     body::Body,
@@ -17,8 +17,15 @@ use axum::{
     response::Response,
 };
 use gateway::{GatewayServer, ServerConfig, protocol::HEADER_MACHINE_ID};
-use o_machine_roamie_core::runtime::{RoamieRuntime, RuntimeConfig, SessionHandle};
-use proto::{BotId, MachineId, Signal, store::BotStatus};
+use o_machine_roamie_core::{
+    contract::{
+        blob::MessageAttachment,
+        identifiers::{LocalAttachmentId, LocalMessageId},
+    },
+    runtime::{RoamieRuntime, RuntimeConfig, SessionHandle},
+    storage::StagedAttachment,
+};
+use proto::{BlobId, BotId, MachineId, Signal, event::BlobData, store::BotStatus};
 use sdk::CreatePairingRequest;
 use std::{
     collections::{HashMap, VecDeque},
@@ -112,6 +119,53 @@ pub(super) struct Connected {
 }
 
 impl Connected {
+    pub(super) async fn spawn_bot(&self) -> TestResult<BotId> {
+        let revision = self.runtime.status().bot_revision;
+        let bot = self.session.spawn_bot("task".into(), "test".into()).await?;
+        self.runtime
+            .subscribe()
+            .wait_for(|s| s.bot_revision > revision)
+            .await?;
+        Ok(bot.bot_id)
+    }
+
+    pub(super) async fn upload_blob(&self, bytes: Vec<u8>) -> TestResult<BlobId> {
+        Ok(self
+            .admin
+            .blobs()
+            .upload(BlobData::new("application/octet-stream", None, bytes))
+            .await?
+            .id)
+    }
+
+    pub(super) async fn enqueue_attachment(
+        &self,
+        ordinal: u128,
+        name: &str,
+        length: usize,
+    ) -> TestResult<LocalMessageId> {
+        let local = LocalMessageId::new(ordinal)?;
+        let attachment_id = LocalAttachmentId::new(ordinal)?;
+        let mut draft = input(local);
+        draft
+            .draft
+            .attachments
+            .push(MessageAttachment::Staged { attachment_id });
+        self.session
+            .enqueue(
+                draft,
+                vec![StagedAttachment {
+                    local_message_id: local,
+                    attachment_id,
+                    mime: "application/octet-stream".into(),
+                    name: Some(name.into()),
+                    content: vec![42; length],
+                }],
+            )
+            .await?;
+        Ok(local)
+    }
+
     pub(super) fn next_reply(&self, path: &str, reply: Reply) -> TestResult {
         self.responses.queue(
             path,
@@ -153,13 +207,20 @@ impl Connected {
 pub(super) async fn with_responses(
     scenario: impl AsyncFnOnce(Connected) -> TestResult,
 ) -> TestResult {
+    with_clock(kernel::SystemClock::shared(), scenario).await
+}
+
+pub(super) async fn with_clock(
+    clock: Arc<dyn kernel::Clock>,
+    scenario: impl AsyncFnOnce(Connected) -> TestResult,
+) -> TestResult {
     let Loopback {
         listener,
         kernel,
         client,
         session,
         events,
-    } = Loopback::new(None).await?;
+    } = Loopback::with_clock(None, clock).await?;
     let admin = operator(&client, &session)?;
     let machine = session.channel.machine_id;
     let responses = Arc::new(Responses::default());

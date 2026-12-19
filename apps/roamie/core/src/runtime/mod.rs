@@ -16,9 +16,12 @@ mod image_compress;
 mod lifecycle;
 mod machine;
 mod media_link;
+mod media_upload;
 mod selection;
+mod server_clock;
 mod session;
 mod transport;
+mod upload_budget;
 mod uploads;
 mod voice;
 mod worker;
@@ -33,6 +36,7 @@ pub use image_compress::prepare_photo;
 pub use lifecycle::HostState;
 pub use machine::MobilePlatform;
 pub use media_link::MediaLink;
+pub use media_upload::MediaUpload;
 pub use uploads::{UploadFailure, UploadId, UploadProgress};
 pub use voice::{AudioRequest, VoiceAction};
 
@@ -55,6 +59,7 @@ use worker::{Command, Worker};
 pub struct RuntimeConfig {
     pub history_window: usize,
     pub sync_page_size: u32,
+    /// Direct Bot and staged channel bodies share this limit across session changes.
     pub concurrent_uploads: usize,
     /// Combined body budget. A single larger attachment can still run on its own.
     pub upload_memory_budget_bytes: usize,

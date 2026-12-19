@@ -14,8 +14,12 @@ use crate::{
         chat::MessageDraft,
         machine::ChannelIdentity,
     },
-    runtime::blob::{upload_verified, validate_blob_path},
-    storage::{StagedAttachment, StorageError},
+    runtime::{
+        MediaUpload,
+        blob::{upload_verified, validate_blob_path},
+        control::RequestClass,
+    },
+    storage::StorageError,
 };
 use proto::{
     BotId, Priority,
@@ -94,14 +98,27 @@ impl SessionHandle {
 }
 
 impl BotThread {
-    /// Explicit online upload. The host retains the bytes until it receives a verified blob.
-    pub async fn upload_attachment(
-        &self,
-        attachment: StagedAttachment,
-    ) -> RuntimeResult<UploadedBlob> {
-        attachment.validate_media()?;
-        self.control(move |client| upload_verified(client, attachment, |_, _| {}))
-            .await
+    /// Upload directly to the focused Bot. Retain the source until the verified receipt arrives.
+    /// A saturated upload budget returns `AtCapacity` without reading a deferred source.
+    pub async fn upload_attachment(&self, attachment: MediaUpload) -> RuntimeResult<UploadedBlob> {
+        self.require_focus()?;
+        let bytes = attachment.validated_size()?;
+        let blob = self
+            .session
+            .control_with_admission(
+                move |_, _, resources| resources.upload_budget.reserve(bytes),
+                move |client, permit| {
+                    self.while_focused(upload_verified(
+                        client,
+                        attachment,
+                        permit.clone(),
+                        |_, _| {},
+                    ))
+                },
+            )
+            .await?;
+        self.require_focus()?;
+        Ok(blob)
     }
 
     /// Prepare once per user action. A new instruction always gets a new identity,
@@ -143,7 +160,7 @@ impl BotThread {
         {
             return Err(RoamieError::StaleOperation.into());
         }
-        self.control(|client| async move {
+        self.control(RequestClass::Interactive, |client| async move {
             let receipt = client.bots().talk(&instruction.request).await?;
             if receipt.bot_id != instruction.request.bot_id || !receipt.delivered {
                 return Err(RuntimeError::Protocol);
@@ -162,7 +179,7 @@ impl BotThread {
             name: Some(name),
             ..BotPatch::default()
         };
-        self.control(|client| async move {
+        self.control(RequestClass::Interactive, |client| async move {
             let record = client.bots().patch(&self.bot_id, &patch).await?;
             checked_activity(&self.bot_id, &record)
         })
@@ -171,13 +188,15 @@ impl BotThread {
 
     /// The server targets the Bot's active work at dispatch. A later instruction can wake it.
     pub async fn stop(&self) -> RuntimeResult<bool> {
-        self.control(|client| async move { Ok(client.bots().stop(&self.bot_id).await?) })
-            .await
+        self.control(RequestClass::Cancellation, |client| async move {
+            Ok(client.bots().stop(&self.bot_id).await?)
+        })
+        .await
     }
 
     /// Permanent archival requires a separate, explicit user action.
     pub async fn close_permanently(&self) -> RuntimeResult<BotActivity> {
-        self.control(|client| async move {
+        self.control(RequestClass::Interactive, |client| async move {
             let record = client.bots().close(&self.bot_id).await?;
             if !record.status.is_closed() {
                 return Err(RuntimeError::Protocol);

@@ -5,8 +5,11 @@
 //! Load staged bytes only for available slots. Completion order cannot reorder the draft.
 
 use super::{
-    RuntimeError, RuntimeResult, SessionHandle, UploadFailure, UploadId, session::Session,
-    transport::Observation, worker::Resources,
+    MediaUpload, RuntimeError, RuntimeResult, SessionHandle, UploadFailure, UploadId,
+    session::Session,
+    transport::Observation,
+    upload_budget::{UploadBudget, UploadPermit},
+    worker::Resources,
 };
 use crate::{
     RoamieError,
@@ -15,9 +18,9 @@ use crate::{
         connection::SynchronizationState,
         delivery::MessageDeliveryState,
     },
-    storage::{StagedAttachment, StorageError},
+    storage::StorageError,
 };
-use proto::{BlobId, event::BlobData};
+use proto::BlobId;
 use sdk::OMachineClient;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -53,23 +56,19 @@ pub(super) struct UploadResult {
 
 pub(super) async fn upload_verified(
     client: Arc<OMachineClient>,
-    staged: StagedAttachment,
+    media: MediaUpload,
+    permit: Arc<UploadPermit>,
     progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> RuntimeResult<UploadedBlob> {
-    let expected = staged.content.len();
-    let (staged, expected_id) = tokio::task::spawn_blocking(move || {
-        let expected_id = content_id(&Sha256::digest(&staged.content));
-        (staged, expected_id)
+    let (body, expected_id) = tokio::task::spawn_blocking(move || {
+        let body = media.into_blob(permit)?;
+        let expected_id = content_id(&Sha256::digest(&body.bytes));
+        Ok::<_, RuntimeError>((body, expected_id))
     })
     .await
-    .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    let receipt = client
-        .blobs()
-        .upload_with_progress(
-            BlobData::new(staged.mime, staged.name, staged.content),
-            progress,
-        )
-        .await?;
+    .map_err(|_| RuntimeError::RuntimeUnavailable)??;
+    let expected = body.bytes.len();
+    let receipt = client.blobs().upload_with_progress(body, progress).await?;
     if receipt.id.as_str() != expected_id
         || usize::try_from(receipt.size_bytes).ok() != Some(expected)
         || receipt.mime.trim().is_empty()
@@ -112,30 +111,32 @@ impl Session {
         Ok(self.uploads.failures_in_order(self.staged_uploads()?))
     }
 
-    pub(super) fn upload_deadline(&self, limit: usize) -> Option<Instant> {
+    pub(super) fn upload_deadline(&self, budget: &UploadBudget) -> Option<Instant> {
         // A completion or a Sync page wakes the scheduler when it has no free slot
         // or cannot send yet. Polling an expired timer here would spin the worker.
-        if self.uploads.available_slots(limit) == 0
+        let deadline = self.uploads.retry_deadline(self.staged_uploads().ok()?)?;
+        let capacity = budget.available();
+        if capacity.slots == 0
+            || capacity.body_bytes == 0
             || self.stored.chat().ok()?.history_progress().synchronization
                 != SynchronizationState::Current
         {
             return None;
         }
-        self.uploads.next_retry()
+        Some(deadline)
     }
 
     pub(super) fn schedule_uploads(&mut self, resources: &Resources) -> RuntimeResult<()> {
-        let slots = self
-            .uploads
-            .available_slots(resources.config.concurrent_uploads);
-        if slots == 0 {
+        let capacity = resources.upload_budget.available();
+        if capacity.slots == 0 || capacity.body_bytes == 0 {
             return Ok(());
         }
         let now = Instant::now();
         let pending = self
             .staged_uploads()?
+            .take_while(|id| self.uploads.before_deferred(id))
             .filter(|id| self.uploads.eligible(id, now))
-            .take(slots)
+            .take(capacity.slots)
             .collect::<Vec<_>>();
         let link = self.transport.as_mut().ok_or(RuntimeError::Interrupted)?;
         for id in pending {
@@ -148,9 +149,8 @@ impl Session {
                 );
                 continue;
             }
-            let budget = self
-                .uploads
-                .body_budget(resources.config.upload_memory_budget_bytes);
+            // The worker is the sole allocator. Capacity can only increase during the SQLite read.
+            let budget = resources.upload_budget.available().body_bytes;
             let staged = match resources.store.load_staged_with_budget(
                 &self.pairing,
                 id.message,
@@ -160,12 +160,15 @@ impl Session {
                 Err(StorageError::MediaTooLarge)
                     if budget < proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES =>
                 {
-                    self.uploads.defer_until_release();
+                    self.uploads.defer_until_release(id);
                     break;
                 }
                 result => result?.ok_or(StorageError::ReloadRequired)?,
             };
-            let operation = self.uploads.start(id, staged.content.len())?;
+            let bytes = staged.content.len();
+            let permit = resources.upload_budget.reserve(bytes)?;
+            let media = MediaUpload::new(staged.mime, staged.name, staged.content);
+            let operation = self.uploads.start(id, bytes, permit)?;
             let attempt = operation.attempt;
             let cancel = operation.cancel.clone();
             let wake = Arc::clone(&resources.upload_progress_changed);
@@ -173,7 +176,12 @@ impl Session {
             link.spawn(async move {
                 let result = tokio::select! {
                     () = cancel.cancelled() => Err(RoamieError::OperationCancelled.into()),
-                    response = upload_verified(client, staged, move |bytes, _| operation.report(bytes, &wake)) => response,
+                    response = upload_verified(
+                        client,
+                        media,
+                        Arc::clone(&operation.permit),
+                        move |bytes, _| operation.report(bytes, &wake),
+                    ) => response,
                 };
                 Observation::Uploaded(UploadResult {
                     id,

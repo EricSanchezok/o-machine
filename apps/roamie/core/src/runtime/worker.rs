@@ -6,7 +6,7 @@
 
 use super::{
     AudioRequest, HostState, RuntimeConfig, RuntimeError, RuntimeResult, RuntimeStatus,
-    selection::Selection, session::Session, transport::Observation,
+    selection::Selection, session::Session, transport::Observation, upload_budget::UploadBudget,
 };
 use crate::{
     contract::{machine::SessionId, voice::VoiceEffect},
@@ -27,6 +27,7 @@ pub(super) struct Resources {
     pub config: RuntimeConfig,
     pub host: HostState,
     pub pairing_cancelled: sdk::CancelToken,
+    pub upload_budget: Arc<UploadBudget>,
     pub upload_progress_changed: Arc<tokio::sync::Notify>,
     audio: Box<dyn Fn(AudioRequest) + Send>,
 }
@@ -69,6 +70,7 @@ impl Worker {
         let mut resources = Resources {
             store,
             vault,
+            upload_budget: UploadBudget::new(&config),
             config,
             host,
             audio,
@@ -177,7 +179,7 @@ impl Worker {
             let deadline = self
                 .selection
                 .active()
-                .and_then(|session| session.deadline(self.resources.config.concurrent_uploads))
+                .and_then(|session| session.deadline(&self.resources.upload_budget))
                 .into_iter()
                 .chain(self.retry_deadline())
                 .chain(self.idle_at)
@@ -192,6 +194,11 @@ impl Worker {
                 () = self.resources.upload_progress_changed.notified() => {
                     self.publish_status();
                     continue;
+                }
+                () = self.resources.upload_budget.released.notified() => {
+                    if let Some(session) = self.selection.active_mut() {
+                        session.uploads.capacity_released();
+                    }
                 }
                 command = commands.recv() => {
                     let Some(command) = command else { break; };

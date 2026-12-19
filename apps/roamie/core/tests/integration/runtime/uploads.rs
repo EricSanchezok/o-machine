@@ -22,36 +22,7 @@ const FIRST: &str = "/v1/blobs?name=first";
 const SECOND: &str = "/v1/blobs?name=second";
 
 async fn enqueue(connected: &Connected, ordinal: u128, name: &str) -> TestResult<LocalMessageId> {
-    enqueue_bytes(connected, ordinal, name, 16).await
-}
-
-async fn enqueue_bytes(
-    connected: &Connected,
-    ordinal: u128,
-    name: &str,
-    length: usize,
-) -> TestResult<LocalMessageId> {
-    let local = LocalMessageId::new(ordinal)?;
-    let attachment_id = LocalAttachmentId::new(ordinal)?;
-    let mut draft = input(local);
-    draft
-        .draft
-        .attachments
-        .push(MessageAttachment::Staged { attachment_id });
-    connected
-        .session
-        .enqueue(
-            draft,
-            vec![StagedAttachment {
-                local_message_id: local,
-                attachment_id,
-                mime: "application/octet-stream".into(),
-                name: Some(name.into()),
-                content: vec![42; length],
-            }],
-        )
-        .await?;
-    Ok(local)
+    connected.enqueue_attachment(ordinal, name, 16).await
 }
 
 async fn later_failure(first_reply: Reply) -> TestResult {
@@ -279,9 +250,9 @@ async fn memory_pressure_defers_a_body_without_spending_its_retry_budget() -> Te
         // The fixture allows 64 bytes across four slots. A larger file runs alone.
         let earlier = connected.hold_reply(FIRST, Reply::Forward)?;
         let larger = connected.hold_reply(SECOND, Reply::Forward)?;
-        let first = enqueue_bytes(&connected, 1, "first", 32).await?;
+        let first = connected.enqueue_attachment(1, "first", 32).await?;
         earlier.arrived.await?;
-        let second = enqueue_bytes(&connected, 2, "second", 65).await?;
+        let second = connected.enqueue_attachment(2, "second", 65).await?;
         let progress = connected.runtime.status().upload_progress;
         assert_eq!(progress.len(), 1);
         assert_eq!(progress[0].id.message, first);

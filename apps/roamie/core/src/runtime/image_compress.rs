@@ -28,7 +28,7 @@ const MAX_EDGE: u32 = 2048;
 pub async fn prepare_photo(mut photo: StagedAttachment) -> RuntimeResult<StagedAttachment> {
     // Keep the permit inside the blocking job even when its caller goes away.
     static DECODER: Semaphore = Semaphore::const_new(1);
-    let mime = photo.validate_media()?;
+    let mime = crate::storage::validate_media(&photo.mime, photo.content.len())?;
     if photo.content.len() > MAX_SOURCE_BYTES
         || !matches!(
             mime.essence_str(),
@@ -52,6 +52,11 @@ pub async fn prepare_photo(mut photo: StagedAttachment) -> RuntimeResult<StagedA
                 if let Some(name) = &mut photo.name {
                     let basename = name.rsplit(['/', '\\']).next().unwrap_or(name);
                     let stem = basename.rsplit_once('.').map_or(basename, |(stem, _)| stem);
+                    let stem = if stem.chars().all(|ch| ch == '.' || ch.is_whitespace()) {
+                        "photo"
+                    } else {
+                        stem
+                    };
                     let extension = if encoded.format == ImageFormat::Png {
                         "png"
                     } else {

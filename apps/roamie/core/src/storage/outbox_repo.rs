@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use super::{
     LocalStore, Pairing, StorageError, StorageResult,
     codec::{decode, encode, event_id, event_key},
+    validate_media,
 };
 use crate::{
     RoamieError,
@@ -33,31 +34,12 @@ pub struct StagedAttachment {
     pub content: Vec<u8>,
 }
 
-impl StagedAttachment {
-    pub(crate) fn validate_media(&self) -> StorageResult<mime::Mime> {
-        let media_type = self
-            .mime
-            .parse::<mime::Mime>()
-            .map_err(|_| RoamieError::InvalidAttachment)?;
-        if self.content.is_empty()
-            || media_type.type_() == mime::STAR
-            || media_type.subtype() == mime::STAR
-        {
-            return Err(RoamieError::InvalidAttachment.into());
-        }
-        if self.content.len() > proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES {
-            return Err(StorageError::MediaTooLarge);
-        }
-        Ok(media_type)
-    }
-}
-
 /// Validate supplied bytes without touching session state. Membership in the
 /// newly queued intents can only be established inside the write transaction.
 pub(super) fn validate_attachments(attachments: &[StagedAttachment]) -> StorageResult<()> {
     let mut seen = BTreeSet::new();
     for attachment in attachments {
-        attachment.validate_media()?;
+        validate_media(&attachment.mime, attachment.content.len())?;
         if !seen.insert((attachment.local_message_id, attachment.attachment_id)) {
             return Err(RoamieError::InvalidAttachment.into());
         }

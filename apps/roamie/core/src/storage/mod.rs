@@ -27,3 +27,17 @@ pub use secret_vault::{
 };
 pub use session::StoredSession;
 pub use settings_repo::{Pairing, Preferences};
+
+/// Apply the same type and size checks to files, photos and direct Bot media.
+pub(crate) fn validate_media(mime: &str, size_bytes: usize) -> StorageResult<mime::Mime> {
+    let media_type = mime
+        .parse::<mime::Mime>()
+        .map_err(|_| crate::RoamieError::InvalidAttachment)?;
+    if size_bytes == 0 || media_type.type_() == mime::STAR || media_type.subtype() == mime::STAR {
+        return Err(crate::RoamieError::InvalidAttachment.into());
+    }
+    if size_bytes > proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES {
+        return Err(StorageError::MediaTooLarge);
+    }
+    Ok(media_type)
+}

@@ -24,20 +24,6 @@ use proto::{
     event::{Event, EventKind, Part},
 };
 
-async fn spawn(connected: &Connected) -> TestResult<BotId> {
-    let revision = connected.runtime.status().bot_revision;
-    let bot = connected
-        .session
-        .spawn_bot("task".into(), "test".into())
-        .await?;
-    connected
-        .runtime
-        .subscribe()
-        .wait_for(|s| s.bot_revision > revision)
-        .await?;
-    Ok(bot.bot_id)
-}
-
 async fn persist(connected: &Connected, bot: &BotId, text: &str) -> TestResult<Event> {
     Ok(connected
         .events
@@ -77,7 +63,7 @@ fn has_rows(view: &BotThreadSnapshot, count: usize) -> bool {
 #[tokio::test]
 async fn overlap_is_deduplicated_and_dropping_focus_unsubscribes() -> TestResult {
     with_responses(async |connected| {
-        let bot = spawn(&connected).await?;
+        let bot = connected.spawn_bot().await?;
         let baseline = connected.signals().stream_subscriber_count();
         connected.next_reply(PATH_CONTROL, Reply::Forward)?;
         let held = connected.hold_reply(PATH_CONTROL, Reply::Forward)?;
@@ -128,7 +114,7 @@ async fn overlap_is_deduplicated_and_dropping_focus_unsubscribes() -> TestResult
 #[tokio::test]
 async fn ring_overflow_and_a_missing_end_anchor_restore_committed_events() -> TestResult {
     with_responses(async |connected| {
-        let bot = spawn(&connected).await?;
+        let bot = connected.spawn_bot().await?;
         let mut thread = connected.session.open_bot(bot.clone()).await?;
         ready(&mut thread).await?;
         persist(&connected, &bot, "lost fact").await?;
@@ -182,7 +168,7 @@ async fn ring_overflow_and_a_missing_end_anchor_restore_committed_events() -> Te
 #[tokio::test]
 async fn a_superseded_history_load_cannot_disconnect_the_next_thread() -> TestResult {
     with_responses(async |connected| {
-        let bot = spawn(&connected).await?;
+        let bot = connected.spawn_bot().await?;
         let held = connected.hold_reply(PATH_CONTROL, Reply::Reject(StatusCode::UNAUTHORIZED))?;
         let mut old = connected.session.open_bot(bot.clone()).await?;
         held.arrived.await?;
@@ -204,7 +190,7 @@ async fn a_superseded_history_load_cannot_disconnect_the_next_thread() -> TestRe
 async fn subscription_retries_a_transient_failure_but_permission_errors_stop_only_the_view()
 -> TestResult {
     with_responses(async |connected| {
-        let bot = spawn(&connected).await?;
+        let bot = connected.spawn_bot().await?;
         persist(&connected, &bot, "authoritative").await?;
         connected.next_reply(PATH_CONTROL, Reply::Reject(StatusCode::SERVICE_UNAVAILABLE))?;
         let mut thread = connected.session.open_bot(bot.clone()).await?;
@@ -231,7 +217,7 @@ async fn subscription_retries_a_transient_failure_but_permission_errors_stop_onl
 #[tokio::test]
 async fn a_focused_socket_authentication_failure_retires_both_planes() -> TestResult {
     with_responses(async |connected| {
-        let bot = spawn(&connected).await?;
+        let bot = connected.spawn_bot().await?;
         connected.next_reply(PATH_SIGNAL, Reply::Reject(StatusCode::UNAUTHORIZED))?;
         let mut thread = connected.session.open_bot(bot).await?;
         let status = connected
@@ -255,7 +241,7 @@ async fn a_focused_socket_authentication_failure_retires_both_planes() -> TestRe
 #[tokio::test]
 async fn a_rejected_command_keeps_the_cause_of_session_termination() -> TestResult {
     with_responses(async |connected| {
-        let bot = spawn(&connected).await?;
+        let bot = connected.spawn_bot().await?;
         let mut thread = connected.session.open_bot(bot).await?;
         ready(&mut thread).await?;
         connected.next_reply(PATH_CONTROL, Reply::Reject(StatusCode::UNAUTHORIZED))?;
@@ -277,7 +263,7 @@ async fn sustained_tokens_are_batched_without_postponing_the_first_preview() -> 
     use std::time::{Duration, Instant};
 
     with_responses(async |connected| {
-        let bot = spawn(&connected).await?;
+        let bot = connected.spawn_bot().await?;
         let mut thread = connected.session.open_bot(bot.clone()).await?;
         ready(&mut thread).await?;
         let token = stream(&bot, 1, StreamFrame::Text { text: "a".into() });

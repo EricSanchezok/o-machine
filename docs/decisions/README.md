@@ -125,3 +125,7 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0055 — Independent lifetime for downloaded Roamie media](0055-roamie-disposable-media.md)
 - [0056 — Session ownership and durable synchronization in Roamie](0056-roamie-session-runtime.md)
 - [0057 — Recovery ownership in Roamie](0057-roamie-recovery-ownership.md)
+- [0058 — Conversation views and media lifetime in Roamie](0058-roamie-conversation-and-media.md)
+- [0059 — Focused Bot execution in Roamie](0059-roamie-bot-threads.md)
+- [0060 — Request capacity and upload ownership in Roamie](0060-roamie-runtime-capacity.md)
+- [0061 — Server time for Roamie media links](0061-roamie-server-time.md)

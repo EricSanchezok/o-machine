@@ -80,13 +80,24 @@ pub(super) struct Loopback {
 
 impl Loopback {
     pub(super) async fn new(oracle: Option<Arc<dyn Oracle>>) -> TestResult<Self> {
+        Self::with_clock(oracle, kernel::SystemClock::shared()).await
+    }
+
+    pub(super) async fn with_clock(
+        oracle: Option<Arc<dyn Oracle>>,
+        clock: Arc<dyn kernel::Clock>,
+    ) -> TestResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let storage = StorageBundle::in_memory();
         let events = Arc::clone(&storage.events);
         let dependencies =
             storage.into_kernel_deps(oracle.unwrap_or_else(|| Arc::new(NoInference)));
-        let kernel = Arc::new(Kernel::new(KernelConfig::default(), dependencies));
+        let kernel = Arc::new(Kernel::with_clock(
+            KernelConfig::default(),
+            clock,
+            dependencies,
+        ));
         let source_id = SourceId::new("mobile:loopback")?;
         let credential = "roamie-loopback-fixture";
         kernel

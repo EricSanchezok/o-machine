@@ -13,7 +13,10 @@ use sdk::{CancelToken, OMachineClient};
 use std::sync::Arc;
 use tokio::{sync::mpsc, task::JoinSet};
 
-use super::{RuntimeConfig, RuntimeError, RuntimeResult, blob::UploadResult, bot, machine};
+use super::{
+    RuntimeConfig, RuntimeError, RuntimeResult, blob::UploadResult, bot, control::RequestLimits,
+    machine, server_clock::ServerClock,
+};
 use crate::contract::{bot::BotActivity, connection::ConnectionState, machine::MachineProfile};
 
 pub(super) enum Observation {
@@ -29,7 +32,8 @@ pub(super) enum Observation {
 pub(super) struct Transport {
     pub client: Arc<OMachineClient>,
     pub cancelled: CancelToken,
-    pub control_slots: Arc<tokio::sync::Semaphore>,
+    pub requests: RequestLimits,
+    pub server_clock: Arc<ServerClock>,
     commands: mpsc::Sender<DataClientFrame>,
     sender: mpsc::Sender<Observation>,
     inbox: mpsc::Receiver<Observation>,
@@ -54,8 +58,11 @@ impl Transport {
         let events = sender.clone();
         let data = Arc::clone(&client);
         let timeout = config.response_timeout;
+        let server_clock = Arc::new(ServerClock::default());
+        let handshake_clock = Arc::clone(&server_clock);
         tasks.spawn(async move {
-            let result = run_data(data, profile, requests, &events, timeout).await;
+            let result =
+                run_data(data, profile, &handshake_clock, requests, &events, timeout).await;
             if let Err(error) = result {
                 let _ = events.send(Observation::Disconnected(error)).await;
             }
@@ -67,7 +74,8 @@ impl Transport {
             inbox,
             tasks,
             cancelled: CancelToken::new(),
-            control_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            requests: RequestLimits::new(),
+            server_clock,
         }
     }
 
@@ -111,12 +119,13 @@ impl Transport {
 async fn run_data(
     client: Arc<OMachineClient>,
     profile: MachineProfile,
+    server_clock: &ServerClock,
     mut commands: mpsc::Receiver<DataClientFrame>,
     events: &mpsc::Sender<Observation>,
     timeout: std::time::Duration,
 ) -> RuntimeResult<()> {
     let mut socket = tokio::time::timeout(timeout, async {
-        machine::authenticate(&client, &profile).await?;
+        machine::authenticate(&client, &profile, server_clock).await?;
         Ok::<_, RuntimeError>(client.connect_data("mobile").await?)
     })
     .await

@@ -4,7 +4,9 @@
 
 //! Keep one network range in flight. Only the buffered reader publishes to the cache.
 
-use super::{RuntimeError, RuntimeResult, SessionHandle, blob::validate_blob_path};
+use super::{
+    RuntimeError, RuntimeResult, SessionHandle, blob::validate_blob_path, control::RequestClass,
+};
 use crate::storage::StorageError;
 use proto::BlobId;
 use sha2::{Digest, Sha256};
@@ -27,7 +29,7 @@ impl SessionHandle {
         mut consume: impl FnMut(MediaChunk<'_>) -> std::io::Result<()> + Send,
     ) -> RuntimeResult<()> {
         validate_blob_path(id)?;
-        self.control(move |client| async move {
+        self.control_for(RequestClass::Download, move |client| async move {
             let blobs = client.blobs();
             let size = blobs.head(id).await?.size_bytes;
             let total_bytes = usize::try_from(size).map_err(|_| StorageError::MediaTooLarge)?;

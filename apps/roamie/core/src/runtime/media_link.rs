@@ -4,7 +4,12 @@
 
 //! A visible renderer owns one link. No ticket table, background renewer or replay on reconnect.
 
-use super::{RuntimeError, RuntimeResult, SessionHandle, blob::validate_blob_path};
+use super::{
+    RuntimeError, RuntimeResult, SessionHandle,
+    blob::validate_blob_path,
+    control::RequestClass,
+    server_clock::{ClockSample, ServerClock},
+};
 use crate::RoamieError;
 use proto::{
     BlobId,
@@ -13,10 +18,7 @@ use proto::{
         MAX_BLOB_PRESIGN_TTL_SECS, MIN_BLOB_PRESIGN_TTL_SECS,
     },
 };
-use std::{
-    fmt,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{fmt, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -32,6 +34,7 @@ struct Ticket {
     url: Zeroizing<String>,
     expires_at_ms: i64,
     renew_at: Instant,
+    clock: ClockSample,
 }
 
 impl fmt::Debug for MediaLink {
@@ -40,13 +43,6 @@ impl fmt::Debug for MediaLink {
             .field("disposition", &self.disposition)
             .finish_non_exhaustive()
     }
-}
-
-fn unix_ms() -> RuntimeResult<i64> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    i64::try_from(now.as_millis()).map_err(|_| RuntimeError::RuntimeUnavailable)
 }
 
 impl SessionHandle {
@@ -78,33 +74,65 @@ impl SessionHandle {
         disposition: BlobDisposition,
         lifetime_secs: u64,
     ) -> RuntimeResult<Ticket> {
-        self.control(move |client| async move {
-            let started = Instant::now();
-            let receipt = client
-                .blobs()
-                .presign(blob, Some(lifetime_secs), disposition)
-                .await?;
-            let endpoint = client.active_endpoint();
-            if !sdk::is_secure_or_loopback_endpoint(&endpoint)
-                || !matches_request(&receipt, blob, disposition)
-            {
-                return Err(RuntimeError::Protocol);
-            }
-            // The server can shorten a ticket to the remaining bearer lifetime.
-            // Neither a slow response nor a device clock behind the server may extend it.
-            let remaining = receipt.expires_at_ms.saturating_sub(unix_ms()?);
-            let duration = Duration::from_millis(u64::try_from(remaining).unwrap_or_default())
-                .min(Duration::from_secs(lifetime_secs).saturating_sub(started.elapsed()));
-            if duration < Duration::from_millis(250) {
-                return Err(RuntimeError::TimedOut);
-            }
-            Ok(Ticket {
-                url: Zeroizing::new(format!("{endpoint}{}", receipt.url_path)),
-                expires_at_ms: receipt.expires_at_ms,
-                renew_at: Instant::now() + duration - duration / 5,
-            })
+        let ticket = self
+            .control_with_admission(
+                |_, link, _| {
+                    Ok((
+                        link.requests.reserve(RequestClass::Interactive)?,
+                        Arc::clone(&link.server_clock),
+                    ))
+                },
+                move |client, (_, clock)| {
+                    Ticket::request(blob, disposition, lifetime_secs, client, Arc::clone(clock))
+                },
+            )
+            .await?;
+        // The final generation check can wait behind a local transaction.
+        // Never hand a renderer a ticket that already needs replacing.
+        if ticket.needs_renewal() {
+            return Err(RuntimeError::TimedOut);
+        }
+        Ok(ticket)
+    }
+}
+
+impl Ticket {
+    async fn request(
+        blob: &BlobId,
+        disposition: BlobDisposition,
+        lifetime_secs: u64,
+        client: Arc<sdk::OMachineClient>,
+        server_clock: Arc<ServerClock>,
+    ) -> RuntimeResult<Self> {
+        let started = Instant::now();
+        let receipt = client
+            .blobs()
+            .presign(blob, Some(lifetime_secs), disposition)
+            .await?;
+        let endpoint = client.active_endpoint();
+        if !sdk::is_secure_or_loopback_endpoint(&endpoint)
+            || !matches_request(&receipt, blob, disposition)
+        {
+            return Err(RuntimeError::Protocol);
+        }
+        // A bearer can expire before the requested lifetime. Both limits apply.
+        let clock = server_clock.sample(&client).await?;
+        let duration = clock
+            .remaining(receipt.expires_at_ms)
+            .min(Duration::from_secs(lifetime_secs).saturating_sub(started.elapsed()));
+        if !clock.continuous() || duration < Duration::from_millis(250) {
+            return Err(RuntimeError::TimedOut);
+        }
+        Ok(Self {
+            url: Zeroizing::new(format!("{endpoint}{}", receipt.url_path)),
+            expires_at_ms: receipt.expires_at_ms,
+            renew_at: Instant::now() + duration - duration / 5,
+            clock,
         })
-        .await
+    }
+
+    fn needs_renewal(&self) -> bool {
+        Instant::now() >= self.renew_at || !self.clock.continuous()
     }
 }
 
@@ -124,6 +152,7 @@ fn matches_request(
 }
 
 impl MediaLink {
+    /// Server Unix milliseconds for display. Use `current_url` for freshness.
     pub const fn expires_at_ms(&self) -> i64 {
         self.ticket.expires_at_ms
     }
@@ -140,7 +169,7 @@ impl MediaLink {
                 Ok(())
             })
             .await?;
-        if Instant::now() >= self.ticket.renew_at || unix_ms()? >= self.ticket.expires_at_ms {
+        if self.ticket.needs_renewal() {
             return self.refresh().await;
         }
         Ok(&self.ticket.url)
@@ -164,6 +193,9 @@ impl MediaLink {
                     .clone())
             })
             .await?;
+        if self.ticket.needs_renewal() {
+            return self.refresh().await;
+        }
         tokio::select! {
             biased;
             () = cancelled.cancelled() => return Err(RoamieError::StaleSession.into()),

@@ -192,8 +192,9 @@ pub(super) fn client(
 pub(super) async fn authenticate(
     client: &OMachineClient,
     profile: &MachineProfile,
+    server_clock: &super::server_clock::ServerClock,
 ) -> RuntimeResult<()> {
-    client.identity().fetch(true).await?;
+    server_clock.sample(client).await?;
     if profile.planes.control {
         let identity = client.tokens().whoami().await?;
         if identity.machine_id.as_ref() != Some(&profile.channel.machine_id) {

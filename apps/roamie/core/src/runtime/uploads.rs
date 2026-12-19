@@ -4,7 +4,7 @@
 
 //! One attempt counter and retry deadline per staged part. Bytes remain in local storage.
 
-use super::{RuntimeError, RuntimeResult};
+use super::{RuntimeError, RuntimeResult, upload_budget::UploadPermit};
 use crate::{
     RoamieError,
     contract::identifiers::{LocalAttachmentId, LocalMessageId},
@@ -47,6 +47,7 @@ pub(super) struct InFlight {
     retries: u32,
     total_bytes: usize,
     bytes_streamed: Arc<AtomicU64>,
+    pub permit: Arc<UploadPermit>,
 }
 
 impl InFlight {
@@ -72,7 +73,7 @@ pub(super) struct Uploads {
     running: BTreeMap<UploadId, InFlight>,
     failures: BTreeMap<UploadId, FailedUpload>,
     sequence: u64,
-    waiting_for_memory: bool,
+    deferred: Option<UploadId>,
     pub revision: u64,
 }
 
@@ -81,7 +82,7 @@ impl Uploads {
         self.running.is_empty() && self.next_retry().is_none()
     }
 
-    pub(super) fn next_retry(&self) -> Option<Instant> {
+    fn next_retry(&self) -> Option<Instant> {
         self.failures
             .values()
             .filter_map(|failure| failure.retry_at)
@@ -123,28 +124,28 @@ impl Uploads {
         self.revision = self.revision.saturating_add(1);
     }
 
-    pub(super) fn available_slots(&self, limit: usize) -> usize {
-        if self.waiting_for_memory {
-            return 0;
-        }
-        limit.saturating_sub(self.running.len())
+    /// Preserve the first deferred part's place. Earlier retries may still fit.
+    /// Do not keep rereading the same SQLite row on unrelated worker wakeups.
+    pub(super) fn before_deferred(&self, id: &UploadId) -> bool {
+        self.deferred.as_ref() != Some(id)
     }
 
-    pub(super) fn body_budget(&self, limit: usize) -> usize {
-        if self.running.is_empty() {
-            return proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES;
+    pub(super) fn retry_deadline(&self, parts: impl Iterator<Item = UploadId>) -> Option<Instant> {
+        if self.deferred.is_none() || self.failures.is_empty() {
+            return self.next_retry();
         }
-        self.running
-            .values()
-            .fold(limit, |remaining, upload| {
-                remaining.saturating_sub(upload.total_bytes)
-            })
-            .min(proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+        parts
+            .take_while(|id| self.before_deferred(id))
+            .filter_map(|id| self.failures.get(&id)?.retry_at)
+            .min()
     }
 
-    /// Wait for a release instead of retrying the same SQLite read on each wakeup.
-    pub(super) fn defer_until_release(&mut self) {
-        self.waiting_for_memory = true;
+    pub(super) fn defer_until_release(&mut self, id: UploadId) {
+        self.deferred = Some(id);
+    }
+
+    pub(super) fn capacity_released(&mut self) {
+        self.deferred = None;
     }
 
     /// Preserve the order of staged parts, regardless of HTTP completion order.
@@ -175,7 +176,12 @@ impl Uploads {
             .collect()
     }
 
-    pub(super) fn start(&mut self, id: UploadId, total_bytes: usize) -> RuntimeResult<InFlight> {
+    pub(super) fn start(
+        &mut self,
+        id: UploadId,
+        total_bytes: usize,
+        permit: Arc<UploadPermit>,
+    ) -> RuntimeResult<InFlight> {
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -188,6 +194,7 @@ impl Uploads {
             cancel: CancelToken::new(),
             retries,
             total_bytes,
+            permit,
             bytes_streamed: Arc::default(),
         };
         self.running.insert(id, operation.clone());
@@ -202,7 +209,6 @@ impl Uploads {
         if entry.get().attempt != attempt {
             return None;
         }
-        self.waiting_for_memory = false;
         Some(entry.remove().retries)
     }
 
@@ -220,14 +226,14 @@ impl Uploads {
     /// Transport teardown already cancels network tasks. Retain the revision
     /// until the host switches to a different session generation.
     pub(super) fn reset(&mut self) {
-        self.waiting_for_memory = false;
+        self.deferred = None;
         self.running.clear();
         self.retry_all();
     }
 
     pub(super) fn discard(&mut self, message: LocalMessageId) {
         // The discarded message may contain the waiting part or free a running slot.
-        self.waiting_for_memory = false;
+        self.deferred = None;
         self.running.retain(|id, operation| {
             if id.message == message {
                 operation.cancel.cancel();

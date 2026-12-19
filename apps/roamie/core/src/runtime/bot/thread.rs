@@ -9,6 +9,7 @@ use super::{Observation, RuntimeError, RuntimeResult, SessionHandle, stream};
 use crate::{
     BotTimeline, RoamieError,
     contract::{bot::BotActivity, connection::ConnectionState},
+    runtime::control::RequestClass,
     storage::StorageError,
 };
 use proto::BotId;
@@ -170,20 +171,26 @@ impl BotThread {
         self.snapshot().await
     }
 
+    pub(super) async fn while_focused<T>(
+        &self,
+        operation: impl Future<Output = RuntimeResult<T>> + Send,
+    ) -> RuntimeResult<T> {
+        tokio::select! {
+            biased;
+            () = self.cancelled.cancelled() => Err(RoamieError::StaleOperation.into()),
+            result = operation => result,
+        }
+    }
+
     pub(super) async fn control<T: Send, F: Future<Output = RuntimeResult<T>> + Send>(
         &self,
+        class: RequestClass,
         operation: impl FnOnce(Arc<OMachineClient>) -> F + Send,
     ) -> RuntimeResult<T> {
         self.require_focus()?;
         let result = self
             .session
-            .control(|client| async move {
-                tokio::select! {
-                    biased;
-                    () = self.cancelled.cancelled() => Err(RoamieError::StaleOperation.into()),
-                    result = operation(client) => result,
-                }
-            })
+            .control_for(class, |client| self.while_focused(operation(client)))
             .await?;
         self.require_focus()?;
         Ok(result)
@@ -207,7 +214,7 @@ impl BotThread {
         };
         let stream = format!("bot:{}", self.bot_id);
         let page = self
-            .control(move |client| async move {
+            .control(RequestClass::Interactive, move |client| async move {
                 Ok(client
                     .timeline()
                     .events_before(&stream, Some(before.get()), Some(limit))

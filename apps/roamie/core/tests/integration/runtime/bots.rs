@@ -23,10 +23,8 @@ use o_machine_roamie_core::{
         bot::{BotMessageOrigin, BotRow},
         chat::{ChatPart, MessageDraft},
         connection::ConnectionState,
-        identifiers::{LocalAttachmentId, LocalMessageId},
     },
-    runtime::{BotInstructionReceipt, BotThread, BotThreadSnapshot, RuntimeError},
-    storage::StagedAttachment,
+    runtime::{BotInstructionReceipt, BotThread, BotThreadSnapshot, MediaUpload, RuntimeError},
 };
 use proto::{
     BotId, Priority,
@@ -203,13 +201,11 @@ impl Oracle for PausedBot {
 
 async fn start_work(thread: &mut BotThread) -> TestResult {
     let blob = thread
-        .upload_attachment(StagedAttachment {
-            local_message_id: LocalMessageId::new(1)?,
-            attachment_id: LocalAttachmentId::new(1)?,
-            name: Some("work.txt".into()),
-            mime: "text/plain".into(),
-            content: b"task data".to_vec(),
-        })
+        .upload_attachment(MediaUpload::new(
+            "text/plain".into(),
+            Some("work.txt".into()),
+            b"task data".to_vec(),
+        ))
         .await?;
     let draft = MessageDraft {
         text: "  start".into(),

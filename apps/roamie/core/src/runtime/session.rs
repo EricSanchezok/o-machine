@@ -13,6 +13,7 @@ use super::{
     machine,
     selection::RecoveryState,
     transport::{Observation, Transport},
+    upload_budget::UploadBudget,
     uploads::Uploads,
     worker::Resources,
 };
@@ -239,11 +240,11 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn deadline(&self, upload_limit: usize) -> Option<Instant> {
+    pub(super) fn deadline(&self, upload_budget: &UploadBudget) -> Option<Instant> {
         [
             self.pending.as_ref().map(|p| p.deadline),
             self.reply_wait.map(|(_, when)| when),
-            self.upload_deadline(upload_limit),
+            self.upload_deadline(upload_budget),
         ]
         .into_iter()
         .flatten()

@@ -4,7 +4,7 @@
 
 //! Expose typed mobile projections only. Keep SDK handles and raw control responses private.
 
-use super::{RuntimeError, RuntimeResult, SessionHandle};
+use super::{RuntimeError, RuntimeResult, SessionHandle, transport::Transport, worker::Resources};
 use crate::{
     RoamieError,
     contract::{
@@ -14,22 +14,79 @@ use crate::{
 };
 use sdk::OMachineClient;
 use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+#[derive(Clone, Copy)]
+pub(super) enum RequestClass {
+    Interactive,
+    Cancellation,
+    Download,
+}
+
+/// Per connection. A slow range consumer or a burst of history reads must
+/// leave a route for stopping a Bot and cancelling a Foreground turn.
+pub(super) struct RequestLimits {
+    interactive: Arc<Semaphore>,
+    cancellation: Arc<Semaphore>,
+    downloads: Arc<Semaphore>,
+}
+
+impl RequestLimits {
+    pub(super) fn new() -> Self {
+        Self {
+            interactive: Arc::new(Semaphore::new(4)),
+            cancellation: Arc::new(Semaphore::new(2)),
+            downloads: Arc::new(Semaphore::new(4)),
+        }
+    }
+
+    pub(super) fn reserve(&self, class: RequestClass) -> RuntimeResult<OwnedSemaphorePermit> {
+        let pool = match class {
+            RequestClass::Interactive => &self.interactive,
+            RequestClass::Cancellation => &self.cancellation,
+            RequestClass::Download => &self.downloads,
+        };
+        Arc::clone(pool)
+            .try_acquire_owned()
+            .map_err(|_| RuntimeError::AtCapacity)
+    }
+}
 
 impl SessionHandle {
     pub(super) async fn control<T: Send, F: Future<Output = RuntimeResult<T>> + Send>(
         &self,
         operation: impl FnOnce(Arc<OMachineClient>) -> F,
     ) -> RuntimeResult<T> {
-        self.control_after(|_| Ok(()), operation).await
+        self.control_for(RequestClass::Interactive, operation).await
     }
 
-    async fn control_after<T: Send, F: Future<Output = RuntimeResult<T>> + Send>(
+    pub(super) async fn control_for<T: Send, F: Future<Output = RuntimeResult<T>> + Send>(
         &self,
-        validate: impl FnOnce(&crate::ChatSession) -> RuntimeResult<()> + Send + 'static,
+        class: RequestClass,
         operation: impl FnOnce(Arc<OMachineClient>) -> F,
     ) -> RuntimeResult<T> {
-        let (client, cancelled, _slot) = self
-            .call(move |session, _| {
+        self.control_with_admission(
+            move |_, link, _| link.requests.reserve(class),
+            |client, _| operation(client),
+        )
+        .await
+    }
+
+    /// Admission is serialized with the session check and staged upload scheduler.
+    /// Hold the reservation across cancellation, I/O and the generation check.
+    pub(super) async fn control_with_admission<
+        Permit: Send + 'static,
+        T: Send,
+        F: Future<Output = RuntimeResult<T>> + Send,
+    >(
+        &self,
+        reserve: impl FnOnce(&crate::ChatSession, &Transport, &Resources) -> RuntimeResult<Permit>
+        + Send
+        + 'static,
+        operation: impl FnOnce(Arc<OMachineClient>, &Permit) -> F,
+    ) -> RuntimeResult<T> {
+        let (client, cancelled, permit) = self
+            .call(move |session, resources| {
                 let chat = session.stored.chat()?;
                 let environment = chat.environment();
                 environment.require_delivery_connection()?;
@@ -40,17 +97,14 @@ impl SessionHandle {
                     .transport
                     .as_ref()
                     .ok_or(RuntimeError::Interrupted)?;
-                let permit = Arc::clone(&link.control_slots)
-                    .try_acquire_owned()
-                    .map_err(|_| RuntimeError::AtCapacity)?;
-                validate(chat)?;
+                let permit = reserve(chat, link, resources)?;
                 Ok((Arc::clone(&link.client), link.cancelled.clone(), permit))
             })
             .await?;
         let result = tokio::select! {
             biased;
             () = cancelled.cancelled() => return Err(RoamieError::StaleSession.into()),
-            value = operation(client) => value,
+            value = operation(client, &permit) => value,
         };
         let expected = self.id.clone();
         let failure = result
@@ -107,8 +161,8 @@ impl SessionHandle {
     /// A successful RPC acknowledges the targeted request. The Data stream owns turn completion.
     pub async fn cancel_turn(&self, turn_id: TurnId) -> RuntimeResult<()> {
         let channel = self.id.channel.clone();
-        self.control_after(
-            move |chat| {
+        self.control_with_admission(
+            move |chat, link, _| {
                 let plan = chat.prepare_cancellation(
                     CancellationScope::Trajectory { turn_id },
                     &chat.version().session_id,
@@ -116,9 +170,9 @@ impl SessionHandle {
                 if plan.turn_ids != [turn_id] {
                     return Err(RoamieError::CancellationUnavailable.into());
                 }
-                Ok(())
+                link.requests.reserve(RequestClass::Cancellation)
             },
-            move |client| async move {
+            move |client, _| async move {
                 let source = client.timeline().cancel(None, Some(turn_id.get())).await?;
                 if source != channel.source_id {
                     return Err(RoamieError::ChannelMismatch.into());
