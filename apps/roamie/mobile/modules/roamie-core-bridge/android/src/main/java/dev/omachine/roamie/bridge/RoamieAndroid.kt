@@ -4,18 +4,23 @@
 
 package dev.omachine.roamie.bridge
 
+import android.app.Application
 import android.content.Context
+
+// The verifier holds a global reference for the lifetime of the process.
+internal fun verifierApplication(context: Context): Application =
+    context as? Application
+        ?: context.applicationContext as? Application
+        ?: error("Roamie needs the process Application. Retry initialization once it is available.")
 
 /** Initialize in every app or extension process before opening the native runtime. */
 object RoamieAndroid {
-    init {
-        System.loadLibrary("o_machine_roamie_ffi")
-    }
-
     fun initialize(context: Context) {
-        initializeTls(context.applicationContext)
+        val application = verifierApplication(context)
+        System.loadLibrary("o_machine_roamie_ffi")
+        initializeTls(application)
     }
 
     @JvmStatic
-    private external fun initializeTls(application: Context)
+    private external fun initializeTls(application: Application)
 }

@@ -16,7 +16,9 @@ Call `subscribe`, read `latest` and then await `changed` on that observer. Creat
 
 Runtime status coalesces changes. Compare revisions only within the same session. Use `snapshot` to refresh the conversation, `bot_activity` for roster changes and `upload_failures` for the full set of failed parts. Conversation rows reference messages, outbox entries and active trajectories by ID. Resolve an unloaded quote with `quoted_message`. Use `cancellable_turn_ids` to target a stop. Other channels expose [read-only pages](src/runtime_handle/control.rs).
 
-Each [Bot opening](../README.md#bot-management-and-execution) has a command handle and independent observers. Use `BotTimeline.preview` for streaming and `rows` for the committed process history. `load_older` returns a new timeline for that opening. A new opening invalidates earlier paging and command handles even for the same Bot. Keep the original `BotInstruction` for retries to the same channel and Bot. Cancel observers and release the thread on exit.
+Each [Bot opening](../README.md#bot-management-and-execution) has a command handle and independent observers. Use `BotTimeline.preview` for streaming and `rows` for the committed process history. `load_older` returns a new timeline for that opening. A new opening invalidates earlier paging and command handles even for the same Bot. Keep the original `BotInstruction` for retries to the same channel and Bot. Call `BotSubscription.cancel` to detach a single consumer.
+
+On view exit call `BotThread.leave` before releasing native handles. Repeated calls are safe. This ends local observation for that opening, including pending reads and retained observers. Late subscriptions return a closed cursor. Reads on those cursors report `OperationCancelled`, and further commands and paging report `StaleOperation`. Held timelines remain readable. A late exit cannot affect another opening. Remote work continues until completion or an explicit `stop` or `close_permanently` command. See [ADR 0063](../../../docs/decisions/0063-roamie-native-lifetimes.md).
 
 ## Values and callbacks
 
@@ -26,8 +28,19 @@ Numeric IDs cross as canonical positive decimal strings, including the host's 12
 
 - Dispatch each audio request once. Queue it promptly or report `AudioFailure`. Rejected requests with operation IDs trigger failure on the matching session. Send accepted completions with the original session and operation ID. Snapshots carry no replayable effects.
 - Use `prepare_photo` before staging a photo. `enqueue` accepts the complete staged parts for a durable message. For a direct Bot upload, provide a known length and a `MediaReader`. Return up to the requested limit (at most 256 KiB), with empty bytes only at EOF. A blocking read in progress can finish after cancellation. Keep the underlying file valid through that callback.
-- Give each transfer or renewal wait a fresh `MediaCancellation`. A `MediaWriter` writes provisional chunks. Publish the result only on successful return from `stream_media`, after digest verification. Discard partial output on failure.
-- Give the native renderer a scoped `MediaLink`. Serialize its calls. Read `current_url`, then await `renewed_url`. To refresh early, cancel the wait's token and await its return before calling `refresh`. Cancel the link itself when the renderer leaves. Follow the [media lifetime rules](../README.md#conversation-and-media).
+- Give each transfer or renewal wait a fresh `MediaCancellation`. Keep file callbacks independent of the UI thread and any locks needed for cancellation.
+
+### Streamed files
+
+Use a separate provisional destination per transfer. `stream_media` delivers one range at a time to `MediaWriter.write` in offset order. The bridge copies each borrowed range into a native buffer of at most 512 KiB. Finish the write before returning. Report `MediaIoFailure` to stop on an I/O error. Publish the file only on successful return from `stream_media`, after digest verification.
+
+Cancelling the token ends the wait even when a write is blocked. An admitted callback may finish later. Keep the file valid until that callback returns and discard partial output on failure or cancellation. The bridge admits up to four streaming writers per process across session changes. A stalled callback retains its slot until it returns. Further transfers can report `AtCapacity`.
+
+### Renderer links
+
+Give each visible renderer a scoped `MediaLink`. Serialize URL requests. Read `current_url`, then await `renewed_url`. To refresh early, cancel the wait's token and await its return before calling `refresh`. A competing URL request reports `AtCapacity`.
+
+Read synchronous `metadata()` or await `expires_at_ms()` even during renewal. Metadata contains the last published server expiration and a decimal revision local to this link. Revision starts at `"0"` on issue and advances with each successful URL resolution, including reuse. Use it to order display updates. Use `current_url` to check freshness. Cancelling a wait preserves the current metadata. Cancelling the link on view exit ends pending requests and makes subsequent metadata and URL reads report `OperationCancelled`. Follow the [media lifetime rules](../README.md#conversation-and-media).
 
 ## Builds
 
@@ -49,7 +62,7 @@ Run `node scripts/build-ffi.mjs ios` with full Xcode and Rust targets `aarch64-a
 
 Run `node scripts/build-ffi.mjs android` with the Android NDK, cargo-ndk and Rust targets `aarch64-linux-android` and `x86_64-linux-android`. Include `target/native/android/jniLibs`, the generated Kotlin source, JNA for Android and Kotlin coroutines. Include the Android verifier AAR from the [upstream Maven archive](https://github.com/rustls/rustls-platform-verifier/tree/maven-archive/android-release-support/maven). The build prints its coordinates from the locked Android marker crate. The [published POM](https://raw.githubusercontent.com/rustls/rustls-platform-verifier/maven-archive/android-release-support/maven/org/rustls/rustls-platform-verifier/0.2.0/rustls-platform-verifier-0.2.0.pom) uses the group `org.rustls`.
 
-Preserve the names and members of `dev.omachine.roamie.bridge.RoamieAndroid`, `org.rustls.platformverifier.**` and the generated JNA interfaces during shrinking. Call [`RoamieAndroid.initialize(context)`](../mobile/modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/RoamieAndroid.kt) to give the [verifier](https://docs.rs/crate/rustls-platform-verifier/0.7.1/source/README.md) the application class loader. Opening a runtime without initialization returns `RuntimeUnavailable`.
+Preserve the names and members of `dev.omachine.roamie.bridge.RoamieAndroid`, `org.rustls.platformverifier.**` and the generated JNA interfaces during shrinking. Call [`RoamieAndroid.initialize(context)`](../mobile/modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/RoamieAndroid.kt) to give the [verifier](https://docs.rs/crate/rustls-platform-verifier/0.7.1/source/README.md) the application class loader. Supply the process `Application` or a context that resolves to it. A missing or unsuitable application context raises `IllegalStateException` before JNI initialization. Retry with the `Application` when ready. Opening a runtime without initialization returns `RuntimeUnavailable`.
 
 ## Native verification
 
@@ -60,4 +73,6 @@ cargo test --locked -p o-machine-roamie-ffi --test integration native::swift_bin
 cargo test --locked -p o-machine-roamie-ffi --test integration native::kotlin_binding -- --ignored --nocapture
 ```
 
-The hosts use an in-memory vault and audio queue. Verify packaging, platform TLS, hardware-backed credentials, audio and app lifecycle in signed builds separately.
+Each host has independent deadlines for library build, binding generation, native compilation and execution. The [test driver](tests/integration/native.rs) creates the gateway and ticket after compilation and sends the ticket only through the host's input pipe. A timeout terminates the stage's process tree and waits for its driver to exit.
+
+The hosts use an in-memory vault and audio queue. The Kotlin [context checks](tests/native/android/Initialization.kt) use JVM stand-ins for Android classes. Verify packaging, platform TLS, hardware-backed credentials, audio and app lifecycle in signed builds separately.

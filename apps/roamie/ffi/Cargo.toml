@@ -36,12 +36,16 @@ jni.workspace = true
 rustls-platform-verifier.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "process"] }
 tempfile.workspace = true
 sdk = { workspace = true, features = ["client"] }
 async-trait.workspace = true
 gateway = { path = "../../../crates/gateway", features = ["server", "client"] }
 kernel = { path = "../../../crates/kernel" }
 storage = { path = "../../../crates/storage" }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [lints]
 workspace = true

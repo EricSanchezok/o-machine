@@ -4,17 +4,22 @@
 
 use super::{
     harness::{TestResult, with_gateway},
-    host::{Device, connected, enroll},
+    host::{Device, assert_failure, connected, enroll, pending_read},
 };
 use o_machine_roamie_ffi::{
-    FailureCode, MediaCancellation,
+    FailureCode, MediaCancellation, MediaLink,
     callbacks::{MediaIoFailure, MediaReader, MediaWriter},
     types::{
         BlobDisposition, ChatPart, MessageAttachment, MessageDraft, NetworkState, Priority,
         RowContent, SendMessageInput, StagedAttachment,
     },
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+mod cancellation;
 
 struct Reader(Mutex<Vec<u8>>);
 impl MediaReader for Reader {
@@ -93,35 +98,58 @@ async fn readers_writers_and_renderer_lifetimes_span_only_one_visible_transfer()
             data
         );
         let link = session
-            .media_link(blob.blob_id, BlobDisposition::Inline, None)
+            .media_link(blob.blob_id.clone(), BlobDisposition::Inline, None)
             .await?;
-        assert!(link.current_url().await?.contains("?ticket="));
-        assert!(link.expires_at_ms().await? > 0);
-        let token = MediaCancellation::new();
-        let cancel = token.clone();
-        let (renewal, ()) = tokio::join!(link.renewed_url(token), async {
-            tokio::task::yield_now().await;
-            cancel.cancel();
-        });
-        assert_eq!(
-            renewal.err().ok_or("renewal survived")?.failure().code,
-            FailureCode::OperationCancelled
+        check_link_lifetime(&link).await?;
+        let short = session
+            .media_link(blob.blob_id, BlobDisposition::Inline, Some(1))
+            .await?;
+        let issued = short.metadata()?;
+        assert!(
+            short
+                .renewed_url(MediaCancellation::new())
+                .await?
+                .contains("?ticket=")
         );
-        assert!(link.refresh().await?.contains("?ticket="));
-        link.cancel();
-        assert_eq!(
-            link.current_url()
-                .await
-                .err()
-                .ok_or("link remained active")?
-                .failure()
-                .code,
-            FailureCode::OperationCancelled
-        );
+        let renewed = short.metadata()?;
+        assert!(renewed.expires_at_ms > issued.expires_at_ms);
+        assert_eq!(renewed.revision, "1");
+        short.cancel();
         runtime.shutdown().await?;
         Ok(())
     })
     .await
+}
+
+async fn check_link_lifetime(link: &MediaLink) -> TestResult {
+    assert_eq!(link.metadata()?.revision, "0");
+    assert!(link.current_url().await?.contains("?ticket="));
+    let original = link.metadata()?;
+    assert_eq!(original.revision, "1");
+    let expiry = link.expires_at_ms().await?;
+    assert!(expiry > 0);
+    assert_eq!(original.expires_at_ms, expiry);
+    let token = MediaCancellation::new();
+    let renewal = pending_read(|| link.renewed_url(token.clone())).await;
+    assert_eq!(link.metadata()?, original);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), link.expires_at_ms()).await??,
+        expiry
+    );
+    token.cancel();
+    assert_failure(renewal.await, FailureCode::OperationCancelled);
+    assert_eq!(link.expires_at_ms().await?, expiry);
+    assert_eq!(link.metadata()?, original);
+    assert!(link.refresh().await?.contains("?ticket="));
+    assert_eq!(link.metadata()?.revision, "2");
+    assert!(link.expires_at_ms().await? >= expiry);
+    let next = pending_read(|| link.renewed_url(MediaCancellation::new())).await;
+    link.cancel();
+    assert_failure(next.await, FailureCode::OperationCancelled);
+    assert_failure(link.metadata(), FailureCode::OperationCancelled);
+    assert_failure(link.expires_at_ms().await, FailureCode::OperationCancelled);
+    assert_failure(link.current_url().await, FailureCode::OperationCancelled);
+    Ok(())
 }
 
 #[tokio::test]
@@ -172,85 +200,6 @@ async fn one_committed_channel_row_replaces_its_staged_echo_after_upload() -> Te
             }
             changes.changed().await?;
         }
-        runtime.shutdown().await?;
-        Ok(())
-    })
-    .await
-}
-
-struct PausedReader {
-    entered: Arc<tokio::sync::Notify>,
-    resume: Mutex<std::sync::mpsc::Receiver<()>>,
-    reads: std::sync::atomic::AtomicUsize,
-    finished: std::sync::mpsc::Sender<usize>,
-}
-
-impl MediaReader for PausedReader {
-    fn read(&self, _: u32) -> Result<Vec<u8>, MediaIoFailure> {
-        if self
-            .reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            == 0
-        {
-            self.entered.notify_one();
-            self.resume
-                .lock()
-                .map_err(|_| MediaIoFailure::Unavailable)?
-                .recv_timeout(std::time::Duration::from_secs(3))
-                .map_err(|_| MediaIoFailure::Unavailable)?;
-        }
-        Ok(vec![1])
-    }
-}
-
-impl Drop for PausedReader {
-    fn drop(&mut self) {
-        let _ = self.finished.send(*self.reads.get_mut());
-    }
-}
-
-#[tokio::test]
-async fn changing_focus_during_a_blocking_read_never_requests_another_native_chunk() -> TestResult {
-    with_gateway(|client, id| async move {
-        let device = Device::new()?;
-        let (runtime, _) = device.open(NetworkState::Online).await?;
-        let pairing = enroll(&runtime, &client, &id).await?;
-        let session = connected(&runtime, pairing).await?;
-        let bot = session.spawn_bot("files".into(), "review".into()).await?;
-        let first = session.open_bot(bot.bot_id.clone()).await?;
-        let (resume, paused) = std::sync::mpsc::channel();
-        let (finished, count) = std::sync::mpsc::channel();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let reader = PausedReader {
-            entered: entered.clone(),
-            resume: Mutex::new(paused),
-            reads: 0.into(),
-            finished,
-        };
-        let uploading = tokio::spawn(async move {
-            first
-                .upload_attachment(
-                    "text/plain".into(),
-                    None,
-                    4,
-                    Box::new(reader),
-                    MediaCancellation::new(),
-                )
-                .await
-        });
-        entered.notified().await;
-        let _next = session.open_bot(bot.bot_id).await?;
-        let result = uploading.await?;
-        resume.send(())?;
-        assert_eq!(
-            result.err().ok_or("stale upload")?.failure().code,
-            FailureCode::StaleOperation
-        );
-        let calls = tokio::task::spawn_blocking(move || {
-            count.recv_timeout(std::time::Duration::from_secs(3))
-        })
-        .await??;
-        assert_eq!(calls, 1);
         runtime.shutdown().await?;
         Ok(())
     })

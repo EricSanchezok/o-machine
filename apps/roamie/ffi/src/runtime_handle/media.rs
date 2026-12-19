@@ -9,14 +9,18 @@ use super::SessionHandle;
 use crate::{
     BridgeError,
     callbacks::{MediaReader, MediaWriter},
-    executor::{Cursor, execute},
+    executor::execute,
     types::BlobDisposition,
 };
 use o_machine_roamie_core::{
     RoamieError,
-    runtime::{self, RuntimeResult},
+    runtime::{MediaChunk, RuntimeError, RuntimeResult},
 };
 use std::{io, sync::Arc};
+use tokio::sync::Semaphore;
+
+mod link;
+pub use link::*;
 
 #[derive(uniffi::Object)]
 pub struct MediaCancellation {
@@ -54,16 +58,25 @@ impl MediaCancellation {
 pub(super) struct NativeReader {
     reader: Box<dyn MediaReader>,
     cancelled: proto::CancelToken,
+    scope_ended: Arc<proto::CancelToken>,
 }
 
 impl NativeReader {
     pub(super) fn scoped(
         reader: Box<dyn MediaReader>,
         cancellation: &MediaCancellation,
+        scope_ended: Arc<proto::CancelToken>,
     ) -> (Self, proto::CancelGuard) {
         let cancelled = cancellation.token.child();
         let stop_reading = cancelled.drop_guard();
-        (Self { reader, cancelled }, stop_reading)
+        (
+            Self {
+                reader,
+                cancelled,
+                scope_ended,
+            },
+            stop_reading,
+        )
     }
 }
 
@@ -73,7 +86,7 @@ impl io::Read for NativeReader {
         if destination.is_empty() {
             return Ok(0);
         }
-        if self.cancelled.is_cancelled() {
+        if self.cancelled.is_cancelled() || self.scope_ended.is_cancelled() {
             return Err(io::Error::other("media read cancelled"));
         }
         let limit = u32::try_from(destination.len())
@@ -88,6 +101,24 @@ impl io::Read for NativeReader {
         destination[..data.len()].copy_from_slice(&data);
         Ok(data.len())
     }
+}
+
+// The runtime lends each range until this callback returns. UniFFI transfers
+// ownership of one bounded buffer. No subsequent range can overtake a write.
+fn write_range(
+    writer: &dyn MediaWriter,
+    chunk: &MediaChunk<'_>,
+    stopped: &proto::CancelToken,
+) -> io::Result<()> {
+    tokio::task::block_in_place(|| {
+        let bytes = chunk.bytes.to_vec();
+        if stopped.is_cancelled() {
+            return Err(io::Error::other("media write cancelled"));
+        }
+        writer
+            .write(chunk.offset as u64, chunk.total_bytes as u64, bytes)
+            .map_err(io::Error::other)
+    })
 }
 
 #[uniffi::export]
@@ -110,22 +141,29 @@ impl SessionHandle {
     ) -> Result<(), BridgeError> {
         let session = self.session.clone();
         let id = blob_id.try_into()?;
-        execute(async move {
-            cancellation
-                .run(session.stream_media(&id, |chunk| {
-                    tokio::task::block_in_place(|| {
-                        writer
-                            .write(
-                                chunk.offset as u64,
-                                chunk.total_bytes as u64,
-                                chunk.bytes.to_vec(),
-                            )
-                            .map_err(io::Error::other)
-                    })
-                }))
+        // Poll cancellation outside the download task. A synchronous foreign
+        // write cannot yield, even when Tokio makes its worker available.
+        let stopped = cancellation.token.child();
+        let _stop_on_drop = stopped.drop_guard();
+        let download = execute(async move {
+            // Keep the slot until the last callback exits, even across session
+            // changes. Never queue another range behind a blocked native write.
+            static NATIVE_WRITER_SLOTS: Semaphore = Semaphore::const_new(4);
+            let _slot = NATIVE_WRITER_SLOTS
+                .try_acquire()
+                .map_err(|_| RuntimeError::AtCapacity)?;
+            let transfer =
+                session.stream_media(&id, |chunk| write_range(writer.as_ref(), &chunk, &stopped));
+            stopped
+                .run_until_cancelled(transfer)
                 .await
-        })
-        .await
+                .ok_or(RoamieError::OperationCancelled)?
+        });
+        tokio::select! {
+            biased;
+            () = cancellation.token.cancelled() => Err(RoamieError::OperationCancelled.into()),
+            result = download => result,
+        }
     }
 
     pub async fn clear_media_cache(&self) -> Result<u64, BridgeError> {
@@ -146,60 +184,6 @@ impl SessionHandle {
                 .await
         })
         .await?;
-        Ok(Arc::new(MediaLink {
-            cursor: Cursor::new(link),
-        }))
-    }
-}
-
-#[derive(uniffi::Object)]
-pub struct MediaLink {
-    cursor: Arc<Cursor<runtime::MediaLink>>,
-}
-
-#[uniffi::export]
-impl MediaLink {
-    pub async fn expires_at_ms(&self) -> Result<i64, BridgeError> {
-        Ok(self
-            .cursor
-            .read(async |link| Ok(link.expires_at_ms()))
-            .await?)
-    }
-
-    pub async fn current_url(&self) -> Result<String, BridgeError> {
-        let cursor = self.cursor.clone();
-        execute(async move {
-            cursor
-                .read(async |link| Ok(link.current_url().await?.to_owned()))
-                .await
-        })
-        .await
-    }
-
-    pub async fn renewed_url(
-        &self,
-        cancellation: Arc<MediaCancellation>,
-    ) -> Result<String, BridgeError> {
-        let cursor = self.cursor.clone();
-        execute(async move {
-            cancellation
-                .run(cursor.read(async |link| Ok(link.renewed_url().await?.to_owned())))
-                .await
-        })
-        .await
-    }
-
-    pub async fn refresh(&self) -> Result<String, BridgeError> {
-        let cursor = self.cursor.clone();
-        execute(async move {
-            cursor
-                .read(async |link| Ok(link.refresh().await?.to_owned()))
-                .await
-        })
-        .await
-    }
-
-    pub fn cancel(&self) {
-        self.cursor.cancel();
+        Ok(MediaLink::new(link))
     }
 }

@@ -5,7 +5,7 @@
 use super::harness::{DeviceVault, TestResult, online};
 use o_machine_roamie_core::{contract::machine::SessionId, storage::VaultError};
 use o_machine_roamie_ffi::{
-    PairingHandle, RoamieRuntimeHandle, SessionHandle,
+    BridgeError, FailureCode, PairingHandle, RoamieRuntimeHandle, SessionHandle,
     callbacks::{AudioFailure, AudioSink, NativeSecretVault, SecretVaultBridge, VaultFailure},
     extension_entry::preview_pairing,
     types::{
@@ -15,8 +15,33 @@ use o_machine_roamie_ffi::{
     },
 };
 use sdk::{ClientConfig, CreatePairingRequest, OMachineClient};
-use std::sync::Arc;
+use std::{pin::Pin, sync::Arc};
 use tokio::sync::mpsc;
+
+// An unexpected success can hold a signed URL. Only print the failure code.
+#[track_caller]
+pub(super) fn assert_failure<T>(result: Result<T, BridgeError>, expected: FailureCode) {
+    assert_eq!(
+        result.err().map(|error| error.failure().code),
+        Some(expected)
+    );
+}
+
+/// Either waiter can win. A rejected competitor proves the other owns the
+/// cursor without sleeping or assuming an executor scheduling order.
+pub(super) async fn pending_read<T, F>(read: impl Fn() -> F) -> Pin<Box<F>>
+where
+    F: Future<Output = Result<T, BridgeError>>,
+{
+    let mut first = Box::pin(read());
+    let mut second = Box::pin(read());
+    let (rejected, pending) = tokio::select! {
+        result = &mut first => (result, second),
+        result = &mut second => (result, first),
+    };
+    assert_failure(rejected, FailureCode::AtCapacity);
+    pending
+}
 
 struct Vault(Arc<DeviceVault>);
 

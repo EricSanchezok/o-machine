@@ -18,19 +18,22 @@ use crate::{
 use o_machine_roamie_core::{RoamieError, runtime, storage::StorageError};
 use std::sync::Arc;
 
+mod focus;
+use focus::BotFocus;
+
 #[derive(uniffi::Object)]
 pub struct BotThread {
     session_id: SessionId,
-    thread: runtime::BotThread,
-    focus: Arc<()>,
+    bot_id: String,
+    focus: BotFocus,
 }
 
 #[derive(uniffi::Object)]
 pub struct BotSubscription {
     session_id: SessionId,
     bot_id: String,
-    cursor: Arc<Cursor<runtime::BotThread>>,
-    focus: Arc<()>,
+    cursor: Option<Arc<Cursor<runtime::BotThread>>>,
+    focus: Arc<proto::CancelToken>,
 }
 
 #[derive(uniffi::Object)]
@@ -41,7 +44,7 @@ pub struct BotInstruction {
 #[derive(uniffi::Object)]
 pub struct BotTimeline {
     timeline: o_machine_roamie_core::BotTimeline,
-    focus: Arc<()>,
+    focus: Arc<proto::CancelToken>,
 }
 
 #[derive(uniffi::Record)]
@@ -80,8 +83,8 @@ impl SessionHandle {
     pub async fn open_bot(&self, bot_id: String) -> Result<Arc<BotThread>, BridgeError> {
         let thread = self.session.open_bot(bot_id.try_into()?).await?;
         Ok(Arc::new(BotThread {
-            thread,
-            focus: Arc::new(()),
+            bot_id: thread.bot_id().to_string(),
+            focus: BotFocus::new(thread),
             session_id: self.id(),
         }))
     }
@@ -90,13 +93,18 @@ impl SessionHandle {
 #[uniffi::export]
 impl BotThread {
     pub fn bot_id(&self) -> String {
-        self.thread.bot_id().to_string()
+        self.bot_id.clone()
+    }
+
+    /// Release this opening and all its observers. Remote Bot work continues.
+    pub fn leave(&self) {
+        self.focus.leave();
     }
 
     pub fn subscribe(&self) -> Arc<BotSubscription> {
         Arc::new(BotSubscription {
-            cursor: Cursor::new(self.thread.clone()),
-            focus: self.focus.clone(),
+            cursor: self.focus.subscribe(),
+            focus: self.focus.identity().clone(),
             session_id: self.session_id.clone(),
             bot_id: self.bot_id(),
         })
@@ -107,19 +115,19 @@ impl BotThread {
         snapshot: Arc<BotTimeline>,
         limit: u32,
     ) -> Result<Arc<BotTimeline>, BridgeError> {
-        if !Arc::ptr_eq(&snapshot.focus, &self.focus) {
+        if !Arc::ptr_eq(&snapshot.focus, self.focus.identity()) {
             return Err(RoamieError::StaleOperation.into());
         }
-        let thread = self.thread.clone();
-        execute(async move {
-            let mut timeline = snapshot.timeline.clone();
-            thread.load_older(&mut timeline, limit as usize).await?;
-            Ok(Arc::new(BotTimeline {
-                timeline,
-                focus: snapshot.focus.clone(),
-            }))
-        })
-        .await
+        self.focus
+            .run_while_open(move |thread| async move {
+                let mut timeline = snapshot.timeline.clone();
+                thread.load_older(&mut timeline, limit as usize).await?;
+                Ok(Arc::new(BotTimeline {
+                    timeline,
+                    focus: snapshot.focus.clone(),
+                }))
+            })
+            .await
     }
 
     pub async fn upload_attachment(
@@ -130,18 +138,19 @@ impl BotThread {
         reader: Box<dyn MediaReader>,
         cancellation: Arc<MediaCancellation>,
     ) -> Result<UploadedBlob, BridgeError> {
-        let thread = self.thread.clone();
-        execute(async move {
-            let size = usize::try_from(size_bytes).map_err(|_| StorageError::MediaTooLarge)?;
-            // Dropping this call on focus loss also stops a still-running blocking reader.
-            let (source, _stop_reading) = NativeReader::scoped(reader, &cancellation);
-            let upload = runtime::MediaUpload::from_reader(mime, name, size, source);
-            Ok(cancellation
-                .run(Box::pin(thread.upload_attachment(upload)))
-                .await?
-                .into())
-        })
-        .await
+        let focus_ended = self.focus.identity().clone();
+        self.focus
+            .run_while_open(move |thread| async move {
+                let size = usize::try_from(size_bytes).map_err(|_| StorageError::MediaTooLarge)?;
+                let (source, _stop_reading) =
+                    NativeReader::scoped(reader, &cancellation, focus_ended);
+                let upload = runtime::MediaUpload::from_reader(mime, name, size, source);
+                Ok(cancellation
+                    .run(Box::pin(thread.upload_attachment(upload)))
+                    .await?
+                    .into())
+            })
+            .await
     }
 
     pub fn prepare_instruction(
@@ -150,7 +159,8 @@ impl BotThread {
         priority: Priority,
     ) -> Result<Arc<BotInstruction>, BridgeError> {
         let instruction = self
-            .thread
+            .focus
+            .open_thread()?
             .prepare_instruction(&draft.try_into()?, priority.into())?;
         Ok(Arc::new(BotInstruction { instruction }))
     }
@@ -159,28 +169,39 @@ impl BotThread {
         &self,
         prepared: Arc<BotInstruction>,
     ) -> Result<BotInstructionReceipt, BridgeError> {
-        let thread = self.thread.clone();
-        execute(async move { Ok(thread.send_instruction(&prepared.instruction).await?.into()) })
+        self.focus
+            .run_while_open(move |thread| async move {
+                Ok(thread.send_instruction(&prepared.instruction).await?.into())
+            })
             .await
     }
 
     pub async fn rename(&self, name: String) -> Result<BotActivity, BridgeError> {
-        let thread = self.thread.clone();
-        execute(async move { Ok(thread.rename(name).await?.into()) }).await
+        self.focus
+            .run_while_open(move |thread| async move { Ok(thread.rename(name).await?.into()) })
+            .await
     }
 
     pub async fn stop(&self) -> Result<bool, BridgeError> {
-        let thread = self.thread.clone();
-        execute(async move { thread.stop().await }).await
+        self.focus
+            .run_while_open(|thread| async move { thread.stop().await })
+            .await
     }
 
     pub async fn close_permanently(&self) -> Result<BotActivity, BridgeError> {
-        let thread = self.thread.clone();
-        execute(async move { Ok(thread.close_permanently().await?.into()) }).await
+        self.focus
+            .run_while_open(|thread| async move { Ok(thread.close_permanently().await?.into()) })
+            .await
     }
 }
 
 impl BotSubscription {
+    fn active_cursor(&self) -> Result<Arc<Cursor<runtime::BotThread>>, BridgeError> {
+        self.cursor
+            .clone()
+            .ok_or_else(|| RoamieError::OperationCancelled.into())
+    }
+
     fn project(&self, state: runtime::BotThreadSnapshot) -> BotThreadSnapshot {
         BotThreadSnapshot {
             session_id: self.session_id.clone(),
@@ -201,23 +222,25 @@ impl BotSubscription {
 #[uniffi::export]
 impl BotSubscription {
     pub async fn latest(&self) -> Result<BotThreadSnapshot, BridgeError> {
-        let state = self
-            .cursor
-            .read(async |thread| thread.snapshot().await)
-            .await?;
+        let cursor = self.active_cursor()?;
+        let state =
+            execute(async move { cursor.read(async |thread| thread.snapshot().await).await })
+                .await?;
         Ok(self.project(state))
     }
 
     pub async fn changed(&self) -> Result<BotThreadSnapshot, BridgeError> {
-        let state = self
-            .cursor
-            .read(async |thread| thread.changed().await)
-            .await?;
+        let cursor = self.active_cursor()?;
+        let state =
+            execute(async move { cursor.read(async |thread| thread.changed().await).await })
+                .await?;
         Ok(self.project(state))
     }
 
     pub fn cancel(&self) {
-        self.cursor.cancel();
+        if let Some(cursor) = &self.cursor {
+            cursor.cancel();
+        }
     }
 }
 

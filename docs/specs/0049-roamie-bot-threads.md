@@ -28,4 +28,4 @@ Exercise pagination, incomplete process blocks, live and committed overlap, reda
 - [Bot management](../../apps/roamie/core/tests/integration/runtime/bots.rs) exercises directory paging, focus changes, permissions, archival, real Bot execution with a scripted Oracle, multimodal input, urgent follow-up, stop, wake and retry.
 - [Transfer limits](../../apps/roamie/core/tests/integration/runtime/capacity.rs) exercise Bot stop during saturation, direct upload admission and cancellation across focus changes.
 - [Subscription recovery](../../apps/roamie/core/tests/integration/runtime/bot_recovery.rs) covers the initial read race, coalescing, ring overflow, lost final events, cache reuse, cleanup and authentication failures.
-- [Native Bot handles](../../apps/roamie/ffi/tests/integration/bots.rs) exercise independent observers, immutable paging and stale commands across focus changes.
+- [Native Bot handles](../../apps/roamie/ffi/tests/integration/bots.rs) exercise independent observers, immutable paging and stale commands across focus changes. They measure Signal subscriptions after explicit view exit with retained native handles and a suspended read.

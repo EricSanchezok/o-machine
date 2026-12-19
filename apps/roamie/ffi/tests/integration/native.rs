@@ -2,22 +2,50 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Feed a disposable, in-memory machine's ticket to the generated host over a pipe.
-//! This suite needs native compilers and runs explicitly on a suitable build host.
+//! Generate and compile the host before minting a single-use pairing ticket.
+//! Only the final, short-lived stage can read the ticket from its input pipe.
+
+mod process;
 
 use super::{
     harness::{Loopback, TestResult},
     host::ticket_uri,
 };
 use gateway::{GatewayServer, ServerConfig};
-use std::{
-    io::Write,
-    process::{Command, Stdio},
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
+use tokio::process::Command;
 use zeroize::Zeroizing;
 
-async fn run_host(language: &'static str) -> TestResult {
+struct NativeHost<'a> {
+    language: &'a str,
+    directory: &'a Path,
+}
+
+impl NativeHost<'_> {
+    async fn stage(&self, name: &str, seconds: u64, input: Option<&str>) -> TestResult {
+        let mut command = Command::new("node");
+        command
+            .args(["../scripts/test-ffi.mjs", self.language, name])
+            .arg(self.directory);
+        let label = format!("{} {name}", self.language);
+        eprintln!("Running {label}");
+        process::run(command, Duration::from_secs(seconds), input)
+            .await
+            .map_err(|error| format!("{label} failed ({error})").into())
+    }
+}
+
+async fn run_host(language: &str) -> TestResult {
+    let scratch = tempfile::tempdir()?;
+    let directory = scratch.path().canonicalize()?;
+    let host = NativeHost {
+        language,
+        directory: &directory,
+    };
+    host.stage("build", 600, None).await?;
+    host.stage("generate", 300, None).await?;
+    host.stage("compile", 180, None).await?;
+
     let Loopback {
         listener,
         kernel,
@@ -27,31 +55,14 @@ async fn run_host(language: &'static str) -> TestResult {
     } = Loopback::new(None).await?;
     let gateway = GatewayServer::new(kernel, ServerConfig::default());
     let scenario = async {
-        let uri = Zeroizing::new(ticket_uri(&client, &session).await?);
-        let success = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
-            let mut child = Command::new("node")
-                .args(["../scripts/test-ffi.mjs", language])
-                .stdin(Stdio::piped())
-                .spawn()?;
-            let mut pipe = child
-                .stdin
-                .take()
-                .ok_or_else(|| std::io::Error::other("missing host input"))?;
-            let written = pipe.write_all(uri.as_bytes());
-            drop(pipe);
-            let status = child.wait()?;
-            written?;
-            Ok(status.success())
-        })
-        .await??;
-        if !success {
-            return Err("native host failed".into());
-        }
-        TestResult::Ok(())
+        let ticket =
+            tokio::time::timeout(Duration::from_secs(10), ticket_uri(&client, &session)).await??;
+        let uri = Zeroizing::new(ticket);
+        host.stage("run", 30, Some(&uri)).await
     };
     tokio::select! {
         result = gateway.serve_listener(listener) => {result?; Err("gateway stopped".into())}
-        result = tokio::time::timeout(Duration::from_secs(180),scenario) => result?,
+        result = scenario => result,
     }
 }
 

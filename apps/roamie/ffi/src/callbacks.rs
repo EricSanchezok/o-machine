@@ -109,6 +109,8 @@ pub trait MediaReader: Send + Sync {
 }
 
 /// Each chunk is provisional until the complete transfer passes the runtime's digest check.
+/// Writes are sequential. A call in progress can outlive a cancelled transfer.
+/// Keep its destination alive and avoid locks shared with the cancellation path.
 #[uniffi::export(callback_interface)]
 pub trait MediaWriter: Send + Sync {
     fn write(&self, offset: u64, total_bytes: u64, bytes: Vec<u8>) -> Result<(), MediaIoFailure>;

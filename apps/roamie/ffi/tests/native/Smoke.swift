@@ -102,11 +102,36 @@ struct Smoke {
         try await session.voice(action: .interrupt)
         audio.verify()
         try await verifyOfflineMessage(runtime: runtime, pairing: pairing, session: session)
+        host.network = .online
+        try await runtime.updateHost(host: host)
+        try await verifyBotExit(runtime: runtime)
         let removal = try await runtime.removePairing(pairing: pairing)
         precondition(removal == .complete && vault.isEmpty)
         try await runtime.shutdown()
         try await runtime.shutdown()
         print("Swift native bridge passed")
+    }
+
+    private static func verifyBotExit(runtime: RoamieRuntimeHandle) async throws {
+        let updates = runtime.subscribe()
+        defer { updates.cancel() }
+        var status = try await updates.latest()
+        while status.history?.synchronization != .current {
+            precondition(status.lastError == nil)
+            status = try await updates.changed()
+        }
+        guard let session = runtime.currentSession() else { preconditionFailure("missing session") }
+        let bot = try await session.spawnBot(name: "files", role: "review")
+        let thread = try await session.openBot(botId: bot.botId)
+        let observer = thread.subscribe()
+        thread.leave()
+        thread.leave()
+        do {
+            _ = try await observer.latest()
+            preconditionFailure("observer survived view exit")
+        } catch BridgeError.Failed(let failure) {
+            precondition(failure.code == .operationCancelled)
+        }
     }
 
     private static func verifyOfflineMessage(

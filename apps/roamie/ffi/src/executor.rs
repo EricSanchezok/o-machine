@@ -55,6 +55,10 @@ impl<T> Cursor<T> {
         })
     }
 
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.is_cancelled()
+    }
+
     pub(crate) fn cancel(self: &Arc<Self>)
     where
         T: Send + 'static,

@@ -4,7 +4,7 @@
 
 use super::{
     harness::{Loopback, TestResult},
-    host::{Device, connected, enroll},
+    host::{Device, assert_failure, connected, enroll, pending_read},
 };
 use gateway::{GatewayServer, ServerConfig};
 use kernel::store::NewEvent;
@@ -141,4 +141,76 @@ async fn check_directory_pages(session: &SessionHandle) -> TestResult {
         .await?;
     assert_ne!(next.items[0].bot_id, page.items[0].bot_id);
     Ok(())
+}
+
+#[tokio::test]
+async fn leaving_releases_the_signal_stream_even_when_native_handles_survive() -> TestResult {
+    let Loopback {
+        listener,
+        kernel,
+        client,
+        session: id,
+        ..
+    } = Loopback::new(None).await?;
+    let signals = kernel.signals().clone();
+    let gateway = GatewayServer::new(kernel, ServerConfig::default());
+    let scenario = async {
+        let device = Device::new()?;
+        let (runtime, _) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        let session = connected(&runtime, pairing).await?;
+        let bot = session.spawn_bot("reader".into(), "read".into()).await?;
+        let baseline = signals.stream_subscriber_count();
+        let thread = session.open_bot(bot.bot_id.clone()).await?;
+        let retained = thread.clone();
+        let observer = thread.subscribe();
+        let snapshot = ready(&observer).await?;
+        let sibling = thread.subscribe();
+        ready(&sibling).await?;
+        sibling.cancel();
+        let idle = thread.subscribe();
+        ready(&idle).await?;
+        assert_eq!(signals.stream_subscriber_count(), baseline + 1);
+
+        // Simulate a native host that suspends polling a live read on view exit.
+        let pending = pending_read(|| observer.changed()).await;
+        thread.leave();
+        retained.leave();
+        while signals.stream_subscriber_count() != baseline {
+            tokio::task::yield_now().await;
+        }
+        assert_failure(pending.await, FailureCode::OperationCancelled);
+        for closed in [idle, retained.subscribe()] {
+            assert_failure(closed.latest().await, FailureCode::OperationCancelled);
+        }
+        assert_eq!(retained.bot_id(), bot.bot_id);
+        assert_failure(retained.stop().await, FailureCode::StaleOperation);
+        assert_failure(
+            retained.load_older(snapshot.clone(), 1).await,
+            FailureCode::StaleOperation,
+        );
+        assert_failure(
+            retained.prepare_instruction(MessageDraft::default(), Priority::High),
+            FailureCode::StaleOperation,
+        );
+        snapshot.rows().await?;
+
+        let reopened = session.open_bot(bot.bot_id).await?;
+        let live = reopened.subscribe();
+        ready(&live).await?;
+        retained.leave();
+        assert_eq!(
+            reopened.rename("still here".into()).await?.name,
+            "still here"
+        );
+        live.latest().await?;
+        assert_eq!(signals.stream_subscriber_count(), baseline + 1);
+        reopened.leave();
+        runtime.shutdown().await?;
+        TestResult::Ok(())
+    };
+    tokio::select! {
+        result = gateway.serve_listener(listener) => {result?; Err("gateway stopped".into())}
+        result = tokio::time::timeout(Duration::from_secs(10),scenario) => result?,
+    }
 }

@@ -5,8 +5,13 @@
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import uniffi.o_machine_roamie_ffi.*
 
 private object Vault : SecretVaultBridge {
@@ -27,6 +32,94 @@ private object Audio : AudioSink {
     override fun dispatch(request: AudioRequest) { effects.add(request.effect) }
 }
 
+private suspend fun awaitCurrentHistory(runtime: RoamieRuntimeHandle) {
+    runtime.subscribe().use { updates ->
+        var status = updates.latest()
+        while (status.history?.synchronization != SynchronizationState.CURRENT) {
+            check(status.lastError == null)
+            status = updates.changed()
+        }
+    }
+}
+
+private suspend fun verifyMedia(runtime: RoamieRuntimeHandle, pairing: PairingHandle) {
+    awaitCurrentHistory(runtime)
+    checkNotNull(runtime.currentSession()).use { session ->
+        val bot = session.spawnBot("files", "review")
+        val blob = session.openBot(bot.botId).use { thread ->
+            val reader = object : MediaReader {
+                private var remaining = byteArrayOf(1, 2, 3)
+                override fun read(maxBytes: UInt): ByteArray {
+                    val count = minOf(remaining.size, maxBytes.toInt())
+                    return remaining.copyOf(count).also { remaining = remaining.copyOfRange(count, remaining.size) }
+                }
+            }
+            try {
+                MediaCancellation().use { thread.uploadAttachment("audio/test", null, 3uL, reader, it) }
+            } finally {
+                thread.leave()
+            }
+        }
+        session.mediaLink(blob.blobId, BlobDisposition.INLINE, null).use { link ->
+            check(link.currentUrl().isNotEmpty())
+            check(link.metadata().expiresAtMs == link.expiresAtMs())
+            link.cancel()
+            val error = runCatching { link.metadata() }.exceptionOrNull() as BridgeException.Failed
+            check(error.failure.code == FailureCode.OPERATION_CANCELLED)
+        }
+        verifyWriterCapacity(runtime, pairing, session, blob.blobId)
+    }
+}
+
+// The JVM keeps executing a write after its async waiter has been cancelled.
+// Replacing the session must not grant another set of blocked native callbacks.
+private suspend fun verifyWriterCapacity(
+    runtime: RoamieRuntimeHandle, pairing: PairingHandle, session: SessionHandle, blobId: String
+) {
+    val release = CountDownLatch(1)
+    val finished = try {
+        val writes = List(4) { cancelDuringWrite(session, blobId, release) }
+        session.end()
+        runtime.activate(pairing).use { next ->
+            awaitCurrentHistory(runtime)
+            check(next.id() != session.id())
+            val writer = object : MediaWriter {
+                override fun write(offset: ULong, totalBytes: ULong, bytes: ByteArray) = Unit
+            }
+            MediaCancellation().use { token ->
+                val error = runCatching { next.streamMedia(blobId, writer, token) }.exceptionOrNull()
+                check((error as BridgeException.Failed).failure.code == FailureCode.AT_CAPACITY)
+            }
+        }
+        writes
+    } finally {
+        release.countDown()
+    }
+    finished.forEach { it.await() }
+}
+
+private suspend fun cancelDuringWrite(
+    session: SessionHandle, blobId: String, release: CountDownLatch
+) = coroutineScope {
+    val entered = CompletableDeferred<Unit>()
+    val finished = CompletableDeferred<Unit>()
+    val writer = object : MediaWriter {
+        override fun write(offset: ULong, totalBytes: ULong, bytes: ByteArray) {
+            entered.complete(Unit)
+            release.await(10, TimeUnit.SECONDS)
+            finished.complete(Unit)
+        }
+    }
+    MediaCancellation().use { token ->
+        val download = async { runCatching { session.streamMedia(blobId, writer, token) }.exceptionOrNull() }
+        withTimeout(5000) { entered.await() }
+        token.cancel()
+        val error = withTimeout(5000) { download.await() } as BridgeException.Failed
+        check(error.failure.code == FailureCode.OPERATION_CANCELLED && !finished.isCompleted)
+    }
+    finished
+}
+
 private suspend fun verifyOfflineMessage(
     runtime: RoamieRuntimeHandle, pairing: PairingHandle, session: SessionHandle
 ) {
@@ -44,6 +137,7 @@ private suspend fun verifyOfflineMessage(
 }
 
 fun main() = runBlocking {
+    verifyApplicationLifetime()
     val root = Files.createTempDirectory("roamie-bridge").toRealPath()
     try {
         val paths = StorageDirectories(root.resolve("data").toString(), root.resolve("cache").toString(),
@@ -83,6 +177,8 @@ fun main() = runBlocking {
                         check(Audio.effects.poll() == VoiceEffect.StopAudio && Audio.effects.isEmpty())
                         verifyOfflineMessage(runtime, pairing, session)
                     }
+                    runtime.updateHost(host)
+                    verifyMedia(runtime, pairing)
                     check(runtime.removePairing(pairing) == RemovalStatus.Complete && Vault.isEmpty)
                 }
                 runtime.shutdown()
