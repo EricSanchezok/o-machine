@@ -489,6 +489,12 @@ async fn sqlite_store_v2_to_v3_migration_creates_backup_and_rejects_future_schem
         })
         .collect();
     assert_eq!(backups.len(), 1, "expected exactly one v2->v3 backup file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(backups[0].path())?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "pre-migration backup must be owner-only 0600");
+    }
 
     {
         let conn = rusqlite::Connection::open(&db_path)?;

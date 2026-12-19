@@ -356,6 +356,7 @@ struct ConnectionGate {
 struct ActiveFgTurn {
     started_at_ms: i64,
     has_human_input: bool,
+    consumed_own_submits: usize,
 }
 
 /// Tracks concurrent ADR 0030 Foreground trajectories by `turn_id` plus short-lived optimistic
@@ -375,21 +376,35 @@ impl ForegroundTurnTracker {
             .retain(|(_, ts)| now.saturating_sub(*ts) < PENDING_SUBMIT_TTL_MS);
     }
 
-    fn register_before_infer(&mut self, turn_id: Option<u64>, now: i64, is_human: bool) {
+    fn register_before_infer(
+        &mut self,
+        turn_id: Option<u64>,
+        now: i64,
+        is_human: bool,
+        own_scheduler_count: usize,
+    ) {
         self.prune_expired(now);
-        if !is_human && !self.pending_submits.is_empty() {
-            self.pending_submits.remove(0);
-        }
         let key = turn_id.unwrap_or(0);
+        let prev_consumed = self
+            .active
+            .get(&key)
+            .map_or(0, |turn| turn.consumed_own_submits);
+        let newly_seen = own_scheduler_count.saturating_sub(prev_consumed);
+        let to_pop = newly_seen.min(self.pending_submits.len());
+        if to_pop > 0 {
+            self.pending_submits.drain(..to_pop);
+        }
         self.active
             .entry(key)
             .and_modify(|turn| {
                 turn.started_at_ms = now;
                 turn.has_human_input |= is_human;
+                turn.consumed_own_submits = turn.consumed_own_submits.max(own_scheduler_count);
             })
             .or_insert(ActiveFgTurn {
                 started_at_ms: now,
                 has_human_input: is_human,
+                consumed_own_submits: own_scheduler_count,
             });
     }
 
@@ -716,10 +731,12 @@ impl SchedulerEngine {
     ) -> Option<String> {
         if matches!(actor, Actor::Foreground) {
             let is_human = is_real_human_input(trigger_sources, trigger_parts, &self.own_source_id);
+            let own_scheduler_count =
+                count_own_scheduler_inputs(trigger_sources, trigger_parts, &self.own_source_id);
             self.fg_tracker
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .register_before_infer(turn_id, now, is_human);
+                .register_before_infer(turn_id, now, is_human, own_scheduler_count);
         }
         let guard = self
             .awareness
@@ -1748,6 +1765,7 @@ impl SchedulerEngine {
                     )),
                     duration_ms: 0,
                 };
+                fresh.pending_coalesce = false;
                 fresh.pending_delivery = None;
                 Self::advance_or_complete_job(&mut fresh, now, false);
                 fresh.updated_at_ms = now;
@@ -1878,6 +1896,8 @@ impl SchedulerEngine {
                 )),
                 duration_ms: elapsed_ms(started),
             };
+            job.pending_coalesce = false;
+            job.pending_delivery = None;
             Self::advance_or_complete_job(&mut job, fired_at_ms, false);
             job.updated_at_ms = fired_at_ms;
             let updated = self.store.record_run_and_update_job(&run, job).await?;
@@ -1925,6 +1945,7 @@ impl SchedulerEngine {
                     duration_ms: elapsed_ms(started),
                 };
                 job.next_fire_at_ms = Some(deferred_ms);
+                job.pending_coalesce = false;
                 job.pending_delivery = Some(pending);
                 if matches!(
                     job.trigger,
@@ -2040,6 +2061,7 @@ impl SchedulerEngine {
                 job.run_count = job.run_count.saturating_add(1);
                 job.consecutive_failures = 0;
                 job.last_fired_at_ms = Some(fired_at_ms);
+                job.pending_coalesce = false;
                 job.pending_delivery = None;
                 if let Some(ref eph_id) = spawned_ephemeral_bot {
                     job.active_ephemeral_bot_id = Some(eph_id.clone());
@@ -2053,8 +2075,6 @@ impl SchedulerEngine {
                 if hit_max_runs {
                     job.status = JobStatus::Completed;
                     job.next_fire_at_ms = None;
-                    job.pending_coalesce = false;
-                    job.pending_delivery = None;
                 } else if reason != FiredReason::ManualTrigger || job.trigger.is_one_shot() {
                     Self::advance_or_complete_job(&mut job, fired_at_ms, true);
                 }
@@ -2139,6 +2159,7 @@ impl SchedulerEngine {
                         .min(MAX_RETRY_BACKOFF_SECS);
                     let retry_at = fired_at_ms.saturating_add(secs_to_ms(backoff_secs));
                     job.next_fire_at_ms = Some(retry_at);
+                    job.pending_coalesce = false;
                     job.pending_delivery = Some(pending);
                 }
 
@@ -3428,28 +3449,7 @@ impl SchedulerEngine {
                         }
                     }
                 }
-                if let TriggerSpec::At { at_ms } = job.trigger
-                    && at_ms < now.saturating_sub(AT_PAST_TOLERANCE_MS)
-                {
-                    return Err(SchedulerError::InvalidArgument(format!(
-                        "cannot resume one-shot 'at' job '{}' whose timestamp ({}) is in the past; provide a new future trigger",
-                        job.id,
-                        format_rfc3339_in_tz(at_ms, &tz)
-                    )));
-                }
-                if let TriggerSpec::Signal {
-                    one_shot: true,
-                    timeout_at_ms: Some(timeout_ms),
-                    ..
-                } = job.trigger
-                    && timeout_ms < now.saturating_sub(AT_PAST_TOLERANCE_MS)
-                {
-                    return Err(SchedulerError::InvalidArgument(format!(
-                        "cannot resume one-shot 'signal' job '{}' whose timeout ({}) is in the past; provide a new future trigger",
-                        job.id,
-                        format_rfc3339_in_tz(timeout_ms, &tz)
-                    )));
-                }
+                validate_rearmable_one_shot(&job, now, &tz, "resume")?;
                 job.status = JobStatus::Active;
                 job.pause_reason = None;
                 job.consecutive_failures = 0;
@@ -3462,6 +3462,7 @@ impl SchedulerEngine {
         if job.status == JobStatus::Paused {
             job.next_fire_at_ms = None;
         } else if recompute_next && job.next_fire_at_ms.is_none() {
+            validate_rearmable_one_shot(&job, now, &tz, "re-arm")?;
             job.next_fire_at_ms = match &job.trigger {
                 TriggerSpec::At { at_ms } => Some(*at_ms),
                 TriggerSpec::Signal {
@@ -4087,6 +4088,63 @@ fn render_bot_message(
     out.push_str(prompt);
     out.push_str("\n</scheduled_task>");
     out
+}
+
+fn validate_rearmable_one_shot(job: &JobRecord, now: i64, tz: &TimeZone, verb: &str) -> Result<()> {
+    if let TriggerSpec::At { at_ms } = job.trigger
+        && at_ms < now.saturating_sub(AT_PAST_TOLERANCE_MS)
+    {
+        return Err(SchedulerError::InvalidArgument(format!(
+            "cannot {verb} one-shot 'at' job '{}' whose timestamp ({}) is in the past; provide a new future trigger",
+            job.id,
+            format_rfc3339_in_tz(at_ms, tz)
+        )));
+    }
+    if let TriggerSpec::Signal {
+        one_shot: true,
+        timeout_at_ms: Some(timeout_ms),
+        ..
+    } = job.trigger
+        && timeout_ms < now.saturating_sub(AT_PAST_TOLERANCE_MS)
+    {
+        return Err(SchedulerError::InvalidArgument(format!(
+            "cannot {verb} one-shot 'signal' job '{}' whose timeout ({}) is in the past; provide a new future trigger",
+            job.id,
+            format_rfc3339_in_tz(timeout_ms, tz)
+        )));
+    }
+    Ok(())
+}
+
+fn count_own_scheduler_inputs(
+    sources: &[Source],
+    parts: &[Part],
+    own_source_id: &SourceId,
+) -> usize {
+    if !sources.is_empty() {
+        return sources
+            .iter()
+            .filter(|src| src.id == *own_source_id)
+            .count();
+    }
+    if parts.is_empty() {
+        return 0;
+    }
+    let own_prefix = format!("[source: {own_source_id} ");
+    let own_exact = format!("[source: {own_source_id}]");
+    parts
+        .iter()
+        .filter(|p| match p {
+            Part::Text { text } => {
+                let trimmed = text.trim_start();
+                trimmed.starts_with(&own_prefix)
+                    || trimmed.starts_with(&own_exact)
+                    || trimmed.starts_with("[Scheduler Trigger Fired]")
+                    || trimmed.starts_with("[Scheduler Wakeup")
+            }
+            _ => false,
+        })
+        .count()
 }
 
 fn is_real_human_source(source: &Source, own_source_id: &SourceId) -> bool {

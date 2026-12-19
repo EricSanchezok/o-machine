@@ -42,7 +42,7 @@ use proto::control::{BotSpawnRequest, TimelineSubmitRequest};
 use proto::event::{AssistantTurn, Event, EventKind, Part, Priority, Source};
 use proto::hook::{HookInput, HookOutput};
 use proto::permissions::ExtensionPermissions;
-use proto::signal::{Signal, SignalChannel};
+use proto::signal::{Signal, SignalChannel, SignalFilter, SignalTopic};
 use proto::{
     BotId, CapabilityOutput, ExtensionConfigSnapshot, ExtensionId, ExtensionManifest, Map, SourceId,
 };
@@ -3824,6 +3824,10 @@ async fn scenario_16_human_activity_isolation_concurrent_fg_turns_and_error_reco
 
     // 3. Real Foreground `finish_error` through Kernel emits `Signal::TurnFinished`, clearing
     //    `ForegroundTurnTracker` immediately (NOT stuck busy for 15 minutes)!
+    let mut turn_sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Turns]));
     h.oracle.fail_next_infer();
     let _ = h
         .admin
@@ -3838,8 +3842,25 @@ async fn scenario_16_human_activity_isolation_concurrent_fg_turns_and_error_reco
             meta: Map::new(),
         })
         .await?;
-    // Allow failing turn to complete and deliver Signal::TurnFinished.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Deterministically await the failed Foreground turn's Signal::TurnFinished.
+    let err_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = err_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for failed TurnFinished");
+        if let kernel::signal::SignalRecv::Signal(sig) =
+            tokio::time::timeout(rem, turn_sub.recv()).await?
+            && matches!(
+                sig.as_ref(),
+                Signal::TurnFinished {
+                    actor: proto::Actor::Foreground,
+                    aborted: true,
+                    ..
+                }
+            )
+        {
+            break;
+        }
+    }
 
     h.oracle.push_turn(Vec::new());
     let after_err = h
@@ -4198,6 +4219,400 @@ async fn scenario_17_disconnect_gate_update_edges_calendar_phase_and_paused_bot_
         reaped.job.status,
         JobStatus::Cancelled,
         "reconnect reconciliation must reap Paused jobs targeting a Closed Bot"
+    );
+
+    h.shutdown().await;
+    Ok(())
+}
+
+/// Scenario 18 (PR #28 review regressions):
+/// 1. Recurring `Coalesce` jobs with both `pending_coalesce = true` and overdue `next_fire_at_ms`
+///    clear `pending_coalesce` on `SkipStale` and `RunOnce` misfire recovery without double-firing.
+/// 2. Coalesced/barge-in human + scheduler Foreground turns drain `pending_submits` cleanly via
+///    exact `own_source_id` matching without leaving a 15-second ghost busy window.
+/// 3. Switching `overlap_policy` away from `Coalesce` on an expired coalesced one-shot `At` or
+///    `Signal` job rejects cleanly unless a new future trigger is supplied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn scenario_18_review_regressions_coalesce_leak_source_matching_and_expired_update()
+-> TestResult {
+    let tmp = tempdir()?;
+    let cfg = SchedulerRuntimeConfig {
+        default_timezone: Some("UTC".to_owned()),
+        quiet_hours_enabled: false,
+        heartbeat_enabled: false,
+        default_misfire_grace_secs: 60,
+        ..SchedulerRuntimeConfig::default()
+    };
+    let h = SchedulerHarness::start(tmp.path(), cfg, vec![], vec![]).await?;
+
+    // 1. Recurring `Coalesce` jobs with both `pending_coalesce = true` and overdue
+    //    `next_fire_at_ms` across reconnect must never bypass `SkipStale` or double-fire `RunOnce`.
+    h.manager.on_disconnected(true).await;
+
+    let stale_ms = now_ms() - 600_000;
+    let mut recur_skip = seed_custom_source_job(
+        "job_recur_coal_skip",
+        "Recurring coalesce skip stale",
+        stale_ms,
+        TargetSpec::Signal {
+            slug: "recur_coal_skip".to_owned(),
+            data: json!({}),
+        },
+    );
+    recur_skip.trigger = TriggerSpec::Every {
+        interval_secs: 3600,
+        jitter_secs: None,
+    };
+    recur_skip.quiet_policy = None;
+    recur_skip.overlap_policy = OverlapPolicy::Coalesce;
+    recur_skip.misfire_policy = MisfirePolicy::SkipStale;
+    recur_skip.pending_coalesce = true;
+    recur_skip.pending_delivery = Some(om_ext_scheduler::PendingDeliveryContext {
+        fired_reason: FiredReason::TimerElapsed,
+        scheduled_for_ms: Some(stale_ms),
+        signal_summary: None,
+        parent_signal_id: None,
+    });
+    h.store.upsert_job(recur_skip, None).await?;
+
+    let mut recur_run = seed_custom_source_job(
+        "job_recur_coal_run",
+        "Recurring coalesce run once",
+        stale_ms,
+        TargetSpec::Signal {
+            slug: "recur_coal_run".to_owned(),
+            data: json!({}),
+        },
+    );
+    recur_run.trigger = TriggerSpec::Every {
+        interval_secs: 3600,
+        jitter_secs: None,
+    };
+    recur_run.quiet_policy = None;
+    recur_run.overlap_policy = OverlapPolicy::Coalesce;
+    recur_run.misfire_policy = MisfirePolicy::RunOnce;
+    recur_run.pending_coalesce = true;
+    recur_run.pending_delivery = Some(om_ext_scheduler::PendingDeliveryContext {
+        fired_reason: FiredReason::TimerElapsed,
+        scheduled_for_ms: Some(stale_ms),
+        signal_summary: None,
+        parent_signal_id: None,
+    });
+    h.store.upsert_job(recur_run, None).await?;
+
+    h.manager.on_registered(101, true).await;
+
+    let (skip_after, run_after) = wait_until(
+        Duration::from_secs(10),
+        "reconnect recovery to clear pending_coalesce on recurring SkipStale and RunOnce jobs",
+        || async {
+            let s = h
+                .admin
+                .scheduler_job_get(&JobGetRequest {
+                    job_id: Some("job_recur_coal_skip".to_owned()),
+                    ..JobGetRequest::default()
+                })
+                .await?;
+            let r = h
+                .admin
+                .scheduler_job_get(&JobGetRequest {
+                    job_id: Some("job_recur_coal_run".to_owned()),
+                    ..JobGetRequest::default()
+                })
+                .await?;
+            let now = now_ms();
+            let ready = !s.job.pending_coalesce
+                && s.job.next_fire_at_ms.is_some_and(|ms| ms > now)
+                && !s.recent_runs.is_empty()
+                && !r.job.pending_coalesce
+                && r.job.next_fire_at_ms.is_some_and(|ms| ms > now)
+                && r.job.run_count == 1
+                && !r.recent_runs.is_empty();
+            Ok(ready.then_some((s, r)))
+        },
+    )
+    .await?;
+
+    assert_eq!(skip_after.job.run_count, 0);
+    assert_eq!(skip_after.recent_runs.len(), 1);
+    assert_eq!(
+        skip_after.recent_runs[0].outcome,
+        RunOutcome::SkippedMisfire
+    );
+    assert_eq!(run_after.job.run_count, 1);
+    assert_eq!(run_after.recent_runs.len(), 1);
+    assert_eq!(run_after.recent_runs[0].outcome, RunOutcome::Dispatched);
+    assert!(
+        h.store.list_pending_coalesce_jobs().await?.is_empty(),
+        "neither recurring job may retain pending_coalesce after misfire recovery"
+    );
+
+    // A second reconnect pass must NOT trigger a duplicate run for either job.
+    h.manager.on_registered(102, true).await;
+    let skip_recheck = h
+        .admin
+        .scheduler_job_get(&JobGetRequest {
+            job_id: Some("job_recur_coal_skip".to_owned()),
+            ..JobGetRequest::default()
+        })
+        .await?;
+    let run_recheck = h
+        .admin
+        .scheduler_job_get(&JobGetRequest {
+            job_id: Some("job_recur_coal_run".to_owned()),
+            ..JobGetRequest::default()
+        })
+        .await?;
+    assert_eq!(skip_recheck.recent_runs.len(), 1);
+    assert_eq!(run_recheck.job.run_count, 1);
+    assert_eq!(run_recheck.recent_runs.len(), 1);
+
+    // 2. Coalesced/barge-in human + scheduler Foreground turn must consume `pending_submits`
+    //    via exact `own_source_id` matching (so Foreground returns idle immediately when the
+    //    human turn finishes, instead of staying falsely busy for PENDING_SUBMIT_TTL_MS = 15s).
+    let fg_started = Arc::new(Notify::new());
+    let fg_release = Arc::new(Notify::new());
+    h.kernel.capabilities().register_group(
+        CapabilityGroupMeta {
+            name: "fg_barge_hold".to_owned(),
+            exposure: AgentExposure::Foreground,
+            interface: None,
+            claim: None,
+            instructions: None,
+            requires: Vec::new(),
+        },
+        vec![Arc::new(BlockingTool::new(
+            "hold",
+            Arc::clone(&fg_started),
+            Arc::clone(&fg_release),
+        ))],
+    )?;
+
+    let mut turn_sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Turns]));
+
+    h.oracle.push_turn(vec![CapabilityCall::new(
+        "barge_hold_1",
+        "fg_barge_hold__hold",
+        json!({}),
+    )]);
+    let _ = h
+        .admin
+        .timeline()
+        .submit(&TimelineSubmitRequest {
+            parts: vec![Part::text("human message holding tool")],
+            priority: Priority::Normal,
+            source_kind: Some("desktop".to_owned()),
+            source_id: None,
+            idempotency_key: None,
+            reply_to: None,
+            meta: Map::new(),
+        })
+        .await?;
+    fg_started.notified().await;
+
+    // Trigger an `Urgent` Foreground scheduler job while the human turn holds the atomic tool:
+    // the kernel delivers this scheduler message into the active human trajectory (`BargeInLeased`),
+    // so step 2 `BeforeInfer` carries BOTH the desktop human source AND the scheduler source!
+    let urgent_job = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "Urgent scheduler barge-in".to_owned(),
+            trigger: TriggerInput::At {
+                at: None,
+                after_secs: Some(3600),
+            },
+            target: TargetSpec::Foreground {
+                prompt: "Urgent check coalesced with active human turn".to_owned(),
+            },
+            key: Some("urgent-barge-in".to_owned()),
+            priority: Some(Priority::Urgent),
+            quiet_policy: Some(QuietPolicy::Bypass),
+            overlap_policy: Some(OverlapPolicy::Queue),
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+    let _ = h
+        .admin
+        .scheduler_job_trigger(&JobTriggerRequest {
+            job_id: Some(urgent_job.job.id.clone()),
+            key: None,
+            owner_scope: None,
+            bypass_quiet: true,
+            dry_run: false,
+        })
+        .await?;
+
+    // Release the atomic tool so the coalesced human+scheduler trajectory runs step 2 and finishes.
+    h.oracle.push_turn(Vec::new());
+    fg_release.notify_one();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for coalesced FG turn");
+        if let kernel::signal::SignalRecv::Signal(sig) =
+            tokio::time::timeout(rem, turn_sub.recv()).await?
+            && matches!(
+                sig.as_ref(),
+                Signal::TurnFinished {
+                    actor: proto::Actor::Foreground,
+                    aborted: false,
+                    ..
+                }
+            )
+        {
+            break;
+        }
+    }
+
+    // Immediately fire a `Skip` Foreground job (well inside the 15s `PENDING_SUBMIT_TTL_MS`):
+    // if `pending_submits` had leaked on the coalesced human+scheduler turn, this would record
+    // `SkippedOverlap` instead of `Dispatched`!
+    h.oracle.push_turn(Vec::new());
+    let post_barge = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "Immediate post-barge skip check".to_owned(),
+            trigger: TriggerInput::At {
+                at: None,
+                after_secs: Some(1),
+            },
+            target: TargetSpec::Foreground {
+                prompt: "Must dispatch cleanly without 15s ghost busy lockup".to_owned(),
+            },
+            key: Some("post-barge-skip".to_owned()),
+            priority: None,
+            quiet_policy: Some(QuietPolicy::Bypass),
+            overlap_policy: Some(OverlapPolicy::Skip),
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+    let post_barge_got = wait_until(
+        Duration::from_secs(6),
+        "post-barge Skip job to dispatch cleanly (no 15s pending_submits leak)",
+        || async {
+            let got = h
+                .admin
+                .scheduler_job_get(&JobGetRequest {
+                    job_id: Some(post_barge.job.id.clone()),
+                    ..JobGetRequest::default()
+                })
+                .await?;
+            Ok((!got.recent_runs.is_empty()).then_some(got))
+        },
+    )
+    .await?;
+    assert_eq!(
+        post_barge_got.recent_runs[0].outcome,
+        RunOutcome::Dispatched,
+        "coalesced human+scheduler turn must drain pending_submits instead of causing SkippedOverlap"
+    );
+
+    // 3. Switching `overlap_policy` away from `Coalesce` on an expired coalesced one-shot `At`
+    //    or `Signal` job without supplying a new future trigger MUST fail cleanly instead of
+    //    re-arming a stale past timestamp into `next_fire_at_ms`.
+    let mut expired_coal_at = seed_custom_source_job(
+        "job_exp_coal_at",
+        "Expired coalesced one-shot at",
+        now_ms() - 60_000,
+        TargetSpec::Signal {
+            slug: "exp_coal_at".to_owned(),
+            data: json!({}),
+        },
+    );
+    expired_coal_at.quiet_policy = None;
+    expired_coal_at.overlap_policy = OverlapPolicy::Coalesce;
+    expired_coal_at.pending_coalesce = true;
+    expired_coal_at.next_fire_at_ms = None;
+    h.store.upsert_job(expired_coal_at, None).await?;
+
+    assert!(
+        h.admin
+            .scheduler_job_update(&JobUpdateRequest {
+                job_id: Some("job_exp_coal_at".to_owned()),
+                overlap_policy: Some(OverlapPolicy::Skip),
+                ..JobUpdateRequest::default()
+            })
+            .await
+            .is_err(),
+        "switching overlap_policy away from Coalesce on an expired one-shot At job without a new trigger must fail"
+    );
+    let unchanged_at = h
+        .admin
+        .scheduler_job_get(&JobGetRequest {
+            job_id: Some("job_exp_coal_at".to_owned()),
+            ..JobGetRequest::default()
+        })
+        .await?;
+    assert!(unchanged_at.job.pending_coalesce);
+    assert_eq!(unchanged_at.job.next_fire_at_ms, None);
+
+    // Supplying a new future trigger alongside the overlap_policy change MUST succeed cleanly.
+    let updated_at = h
+        .admin
+        .scheduler_job_update(&JobUpdateRequest {
+            job_id: Some("job_exp_coal_at".to_owned()),
+            trigger: Some(TriggerInput::At {
+                at: None,
+                after_secs: Some(3600),
+            }),
+            overlap_policy: Some(OverlapPolicy::Skip),
+            ..JobUpdateRequest::default()
+        })
+        .await?;
+    assert!(!updated_at.job.pending_coalesce);
+    assert!(
+        updated_at
+            .job
+            .next_fire_at_ms
+            .is_some_and(|ms| ms > now_ms())
+    );
+
+    // Same guard for an expired coalesced one-shot `Signal` job with past `timeout_at_ms`.
+    let mut expired_coal_sig = seed_custom_source_job(
+        "job_exp_coal_sig",
+        "Expired coalesced one-shot signal",
+        now_ms() - 60_000,
+        TargetSpec::Signal {
+            slug: "exp_coal_sig".to_owned(),
+            data: json!({}),
+        },
+    );
+    expired_coal_sig.quiet_policy = None;
+    expired_coal_sig.overlap_policy = OverlapPolicy::Coalesce;
+    expired_coal_sig.pending_coalesce = true;
+    expired_coal_sig.next_fire_at_ms = None;
+    expired_coal_sig.trigger = TriggerSpec::Signal {
+        pattern: "ci.done".to_owned(),
+        payload_match: None,
+        one_shot: true,
+        timeout_at_ms: Some(now_ms() - 60_000),
+        cooldown_secs: None,
+    };
+    h.store.upsert_job(expired_coal_sig, None).await?;
+
+    assert!(
+        h.admin
+            .scheduler_job_update(&JobUpdateRequest {
+                job_id: Some("job_exp_coal_sig".to_owned()),
+                overlap_policy: Some(OverlapPolicy::Skip),
+                ..JobUpdateRequest::default()
+            })
+            .await
+            .is_err(),
+        "switching overlap_policy away from Coalesce on an expired one-shot Signal job without a new trigger must fail"
     );
 
     h.shutdown().await;

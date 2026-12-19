@@ -163,6 +163,21 @@ fn create_pre_migration_backup(
     ));
 
     let result = (|| -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&staging)
+                .map_err(|err| {
+                    SchedulerError::Storage(format!(
+                        "create pre-migration backup '{}': {err}",
+                        staging.display()
+                    ))
+                })?;
+        }
         let mut backup_conn = Connection::open(&staging).map_err(|err| {
             SchedulerError::Storage(format!(
                 "open pre-migration backup '{}': {err}",
@@ -179,11 +194,6 @@ fn create_pre_migration_backup(
             })?;
         drop(backup);
         drop(backup_conn);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o600));
-        }
         fs::rename(&staging, &dest).map_err(|err| {
             SchedulerError::Storage(format!(
                 "commit pre-migration backup '{}' -> '{}': {err}",
