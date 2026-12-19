@@ -34,6 +34,7 @@ pub(crate) struct ActiveSession {
     pub(crate) generation: u64,
     pub(crate) machine_name: String,
     pub(crate) source_id: String,
+    pub(crate) planes: proto::PlaneAccess,
     pub(crate) allow_insecure_http: bool,
     pub(crate) client: OMachineClient,
     pub(crate) data_tx: mpsc::Sender<DataClientFrame>,
@@ -46,6 +47,7 @@ impl std::fmt::Debug for ActiveSession {
             .field("generation", &self.generation)
             .field("machine_name", &self.machine_name)
             .field("source_id", &self.source_id)
+            .field("planes", &self.planes)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .finish_non_exhaustive()
     }
@@ -120,6 +122,7 @@ pub(crate) fn prepare_session(
             generation,
             machine_name: loaded.name.clone(),
             source_id: loaded.profile.source_id.as_str().to_owned(),
+            planes: loaded.profile.planes,
             allow_insecure_http: loaded.profile.allow_insecure_http,
             client,
             data_tx,

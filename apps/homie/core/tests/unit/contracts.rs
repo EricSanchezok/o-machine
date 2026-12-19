@@ -4,13 +4,16 @@
 
 use std::collections::BTreeSet;
 
+use o_machine_homie_core::HomieError;
 use o_machine_homie_core::contract::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarInteraction, BlobPresignOutput, BlobUploadItem,
     BlobUploadStage, BotMountedScope, BotProcessItem, ChatDeliveryState, DirectConnectInput,
-    ExtensionConfigPatchInput, OAuthLoopbackCallback, OracleEffortOverridePatch,
-    OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput, OracleReasoningEffort,
-    OracleWireProtocol, PairMachineInput,
+    ExtensionConfigPatchInput, IssuedPairingTicket, MachinePlaneAccess, OAuthLoopbackCallback,
+    OracleEffortOverridePatch, OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput,
+    OracleReasoningEffort, OracleWireProtocol, PairMachineInput, PairingAccessPreset,
 };
+use o_machine_homie_core::runtime::encode_qr_svg_path;
+use proto::PlaneAccess;
 use serde_json::json;
 
 use crate::TestResult;
@@ -144,6 +147,32 @@ fn secret_bearing_inputs_redact_credentials_in_debug() {
 }
 
 #[test]
+fn issued_pairing_ticket_redacts_uri_and_qr_path_in_debug() {
+    let issued_ticket = IssuedPairingTicket {
+        ticket_id: "pt_123".to_owned(),
+        pairing_uri: "om://p/secret_single_use_payload_999".to_owned(),
+        qr_module_count: 33,
+        qr_svg_path: "M0 0h7v1h-7zM10 0h3v1h-3z".to_owned(),
+        machine_id: "om1_public_machine_id".to_owned(),
+        endpoints: vec!["https://machine.example.com".to_owned()],
+        planes: MachinePlaneAccess {
+            data: true,
+            control: true,
+            extension: true,
+        },
+        label: Some("iPhone 16".to_owned()),
+        created_at_ms: 1_700_000_000_000,
+        expires_at_ms: 1_700_000_300_000,
+    };
+    let issued_dbg = format!("{issued_ticket:?}");
+    assert!(!issued_dbg.contains("secret_single_use_payload_999"));
+    assert!(!issued_dbg.contains("M0 0h7v1h-7z"));
+    assert!(issued_dbg.contains("[REDACTED]"));
+    assert!(issued_dbg.contains("pt_123"));
+    assert!(issued_dbg.contains("om1_public_machine_id"));
+}
+
+#[test]
 fn tagged_enum_contracts_preserve_wire_tags() -> TestResult {
     assert_eq!(
         serde_json::to_value(AvatarInteraction::Typing { active: true })?,
@@ -176,6 +205,51 @@ fn tagged_enum_contracts_preserve_wire_tags() -> TestResult {
             OracleReasoningEffort::Medium
         ))?,
         json!({ "action": "set", "value": "medium" })
+    );
+    assert_eq!(
+        serde_json::to_value(PairingAccessPreset::Full)?,
+        json!("full")
+    );
+    assert_eq!(
+        serde_json::to_value(PairingAccessPreset::DataOnly)?,
+        json!("data_only")
+    );
+    assert_eq!(
+        serde_json::to_value(PairingAccessPreset::ControlOnly)?,
+        json!("control_only")
+    );
+    assert_eq!(
+        PairingAccessPreset::Full.to_plane_access(),
+        PlaneAccess::FULL
+    );
+    assert_eq!(
+        PairingAccessPreset::DataOnly.to_plane_access(),
+        PlaneAccess::DATA_ONLY
+    );
+    assert_eq!(
+        PairingAccessPreset::ControlOnly.to_plane_access(),
+        PlaneAccess::CONTROL_ONLY
+    );
+    Ok(())
+}
+
+#[test]
+fn qr_vector_encoder_produces_deterministic_svg_path_and_rejects_empty_payload() -> TestResult {
+    let empty_err = encode_qr_svg_path("   ");
+    assert!(matches!(empty_err, Err(HomieError::InvalidArgument(_))));
+
+    let payload = "om://p/AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8";
+    let first = encode_qr_svg_path(payload)?;
+    let second = encode_qr_svg_path(payload)?;
+    assert_eq!(first, second);
+    assert!(first.module_count >= 21);
+    assert!(first.svg_path.starts_with('M'));
+    assert!(
+        first
+            .svg_path
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, 'M' | 'h' | 'v' | 'z' | '-' | ' ')),
+        "unexpected character in generated QR SVG path"
     );
     Ok(())
 }

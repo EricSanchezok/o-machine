@@ -18,7 +18,8 @@ fn redact_log_line_scrubs_bearer_tickets_oauth_params_and_om_tokens() {
         "url=https://oms.local/v1/blobs/sha256:abc?ticket=tkt_999&keep=yes ",
         "cb=http://127.0.0.1:41234/cb?code=pkce_secret&state=st_777 ",
         "alt=https://x.test/?access_token=at_111&token=tok_222 ",
-        "raw=omt_live_token_abc omp_pair_ticket_xyz safe=/Users/demo/notes.md"
+        "raw=omt_live_token_abc omp_pair_ticket_xyz uri=om://p/AQIDsecretPayload99 code=om_pair_secretCode88 ",
+        "machine=om1_z3ui6zrygh5nkjflwzsdejvbkdcx5rjrfo36ojx3iztumf5okmda safe=/Users/demo/notes.md"
     );
     let scrubbed = redact_log_line(input);
 
@@ -31,6 +32,8 @@ fn redact_log_line_scrubs_bearer_tickets_oauth_params_and_om_tokens() {
         "tok_222",
         "omt_live_token_abc",
         "omp_pair_ticket_xyz",
+        "AQIDsecretPayload99",
+        "secretCode88",
     ] {
         assert!(
             !scrubbed.contains(secret),
@@ -42,6 +45,7 @@ fn redact_log_line_scrubs_bearer_tickets_oauth_params_and_om_tokens() {
     assert!(scrubbed.contains("?ticket=[REDACTED]&keep=yes"));
     assert!(scrubbed.contains("?code=[REDACTED]&state=[REDACTED]"));
     assert!(scrubbed.contains("access_token=[REDACTED]&token=[REDACTED]"));
+    assert!(scrubbed.contains("machine=om1_z3ui6zrygh5nkjflwzsdejvbkdcx5rjrfo36ojx3iztumf5okmda"));
     assert!(scrubbed.contains("safe=/Users/demo/notes.md"));
 }
 

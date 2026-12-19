@@ -545,44 +545,24 @@ impl SchedulerStore for SqliteSchedulerStore {
             .map_err(map_writer_err)
     }
 
-    async fn insert_run(&self, run: &JobRunRecord) -> Result<()> {
+    async fn record_run_and_update_job(
+        &self,
+        run: &JobRunRecord,
+        job: JobRecord,
+    ) -> Result<JobRecord> {
         let run = run.clone();
         self.writer
-            .call(move |conn| -> Result<()> {
-                let receipt_json = run
-                    .receipt
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()
-                    .map_err(|err| SchedulerError::Storage(err.to_string()))?;
-                let signal_json = run
-                    .signal_summary
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()
-                    .map_err(|err| SchedulerError::Storage(err.to_string()))?;
-                let duration_i64 = i64::try_from(run.duration_ms).unwrap_or(i64::MAX);
-                conn.execute(
-                    "INSERT INTO job_runs (\
-                        run_id, job_id, scheduled_for_ms, fired_at_ms, outcome, fired_reason, \
-                        idempotency_key, receipt_json, signal_summary_json, error_message, duration_ms\
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![
-                        run.run_id,
-                        run.job_id,
-                        run.scheduled_for_ms,
-                        run.fired_at_ms,
-                        run.outcome.as_str(),
-                        run.fired_reason.as_str(),
-                        run.idempotency_key,
-                        receipt_json,
-                        signal_json,
-                        run.error_message,
-                        duration_i64,
-                    ],
-                )
-                .map_err(map_sql_err)?;
-                Ok(())
+            .call(move |conn| -> Result<JobRecord> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sql_err)?;
+                let changed = update_job_row(&tx, &job)?;
+                if changed == 0 {
+                    return Err(SchedulerError::NotFound(format!("job '{}'", job.id)));
+                }
+                insert_run_row(&tx, &run)?;
+                tx.commit().map_err(map_sql_err)?;
+                Ok(job)
             })
             .await
             .map_err(map_writer_err)
@@ -951,6 +931,43 @@ fn update_job_row(conn: &Connection, job: &JobRecord) -> Result<usize> {
         ],
     )
     .map_err(map_sql_err)
+}
+
+fn insert_run_row(conn: &Connection, run: &JobRunRecord) -> Result<()> {
+    let receipt_json = run
+        .receipt
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|err| SchedulerError::Storage(err.to_string()))?;
+    let signal_json = run
+        .signal_summary
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|err| SchedulerError::Storage(err.to_string()))?;
+    let duration_i64 = i64::try_from(run.duration_ms).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO job_runs (\
+            run_id, job_id, scheduled_for_ms, fired_at_ms, outcome, fired_reason, \
+            idempotency_key, receipt_json, signal_summary_json, error_message, duration_ms\
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            run.run_id,
+            run.job_id,
+            run.scheduled_for_ms,
+            run.fired_at_ms,
+            run.outcome.as_str(),
+            run.fired_reason.as_str(),
+            run.idempotency_key,
+            receipt_json,
+            signal_json,
+            run.error_message,
+            duration_i64,
+        ],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
 }
 
 fn serialize_job_json(job: &JobRecord) -> Result<SerializedJobJson> {

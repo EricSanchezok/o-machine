@@ -122,8 +122,14 @@ pub trait SchedulerStore: Send + Sync {
         now_ms: i64,
     ) -> Result<Vec<String>>;
 
-    /// Persists one immutable execution audit row in `job_runs`.
-    async fn insert_run(&self, run: &JobRunRecord) -> Result<()>;
+    /// Atomically persists one execution audit row in `job_runs` alongside the resulting `jobs`
+    /// state transition inside a single SQLite `IMMEDIATE` transaction, so concurrent readers and
+    /// crash recovery never observe a recorded run paired with stale job status or schedule state.
+    async fn record_run_and_update_job(
+        &self,
+        run: &JobRunRecord,
+        job: JobRecord,
+    ) -> Result<JobRecord>;
 
     /// Fetches one run row by `run_id`.
     async fn get_run(&self, run_id: &str) -> Result<Option<JobRunRecord>>;

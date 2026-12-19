@@ -42,7 +42,7 @@ const SECRET_KV_KEYS: &[&str] = &[
     "token",
 ];
 const SECRET_QUERY_ONLY_KEYS: &[&str] = &["code", "state"];
-const SECRET_TOKEN_PREFIXES: &[&str] = &["omt_", "omp_"];
+const SECRET_TOKEN_PREFIXES: &[&str] = &["omt_", "omp_", "om://p/", "om_pair_"];
 
 /// RAII flush guard keeping the background non-blocking log writer alive until process shutdown.
 #[derive(Debug)]

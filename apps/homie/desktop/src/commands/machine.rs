@@ -5,7 +5,8 @@
 //! IPC commands for Domain 1 (`machine`): pairing, direct connect, and multi-machine switching.
 
 use o_machine_homie_core::contract::{
-    DirectConnectInput, MachineSnapshot, PairMachineInput, RenameMachineInput,
+    CreatePairingTicketInput, DirectConnectInput, IssuedPairingTicket, MachineSnapshot,
+    PairMachineInput, PendingPairingTicket, RenameMachineInput,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
@@ -94,5 +95,43 @@ pub(crate) fn homie_machine_reconnect(
     state
         .runtime()
         .reconnect_machine()
+        .map_err(|err| map_err(&err))
+}
+
+/// Mints a short-lived, single-use KERI pairing ticket (`pair.create`) with SVG QR vector geometry.
+#[tauri::command]
+pub(crate) async fn homie_machine_create_pairing_ticket(
+    state: State<'_, HomieAppState>,
+    input: CreatePairingTicketInput,
+) -> Result<IssuedPairingTicket, HomieErrorPayload> {
+    state
+        .runtime()
+        .create_pairing_ticket(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Lists currently active unredeemed pairing tickets on the active server (`pair.list`).
+#[tauri::command]
+pub(crate) async fn homie_machine_list_pairing_tickets(
+    state: State<'_, HomieAppState>,
+) -> Result<Vec<PendingPairingTicket>, HomieErrorPayload> {
+    state
+        .runtime()
+        .list_pairing_tickets()
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Revokes an active unredeemed pairing ticket on the active server (`pair.revoke`).
+#[tauri::command]
+pub(crate) async fn homie_machine_revoke_pairing_ticket(
+    state: State<'_, HomieAppState>,
+    ticket_id: String,
+) -> Result<bool, HomieErrorPayload> {
+    state
+        .runtime()
+        .revoke_pairing_ticket(&ticket_id)
+        .await
         .map_err(|err| map_err(&err))
 }

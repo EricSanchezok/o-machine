@@ -188,6 +188,12 @@ async fn sqlite_store_runs_meta_diagnostics_and_prune() -> TestResult {
         )
         .await?;
 
+    let mut job_for_run = store
+        .get_job("job_000000000001")
+        .await?
+        .ok_or("expected job_000000000001")?;
+    job_for_run.run_count = 1;
+    job_for_run.last_fired_at_ms = Some(2_000_100);
     let run = JobRunRecord {
         run_id: "run_000000000001".to_owned(),
         job_id: "job_000000000001".to_owned(),
@@ -201,7 +207,8 @@ async fn sqlite_store_runs_meta_diagnostics_and_prune() -> TestResult {
         error_message: None,
         duration_ms: 12,
     };
-    store.insert_run(&run).await?;
+    let persisted = store.record_run_and_update_job(&run, job_for_run).await?;
+    assert_eq!(persisted.run_count, 1);
     let loaded = store
         .get_run("run_000000000001")
         .await?
@@ -244,6 +251,48 @@ async fn sqlite_store_runs_meta_diagnostics_and_prune() -> TestResult {
         })
         .await?;
     assert_eq!(all_left.jobs.len(), 1);
+
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_store_record_run_and_update_job_rolls_back_on_missing_job() -> TestResult {
+    let tmp = tempdir()?;
+    let store = SqliteSchedulerStore::open(&tmp.path().join("scheduler.db")).await?;
+
+    let mut missing_job = make_job(
+        "job_missing_0001",
+        "owner:missing",
+        Some("missing"),
+        "Missing Job",
+        None,
+    );
+    missing_job.updated_at_ms = 2_000_100;
+    let orphan_run = JobRunRecord {
+        run_id: "run_orphan_0001".to_owned(),
+        job_id: missing_job.id.clone(),
+        scheduled_for_ms: 2_000_000,
+        fired_at_ms: 2_000_100,
+        outcome: RunOutcome::Dispatched,
+        fired_reason: FiredReason::TimerElapsed,
+        idempotency_key: "sched:job_missing_0001:2000000".to_owned(),
+        receipt: None,
+        signal_summary: None,
+        error_message: None,
+        duration_ms: 5,
+    };
+    assert!(
+        store
+            .record_run_and_update_job(&orphan_run, missing_job)
+            .await
+            .is_err(),
+        "atomic run+job commit must reject unknown job_id"
+    );
+    assert!(
+        store.get_run("run_orphan_0001").await?.is_none(),
+        "rejected atomic commit must not leave an orphan job_runs row"
+    );
 
     store.close().await?;
     Ok(())
@@ -595,23 +644,26 @@ async fn sqlite_store_upsert_resets_caller_run_count_and_sql_pushdown_filters_ac
 
     for i in 0_i64..5 {
         store
-            .insert_run(&JobRunRecord {
-                run_id: format!("run_push_{i}"),
-                job_id: "job_u1".to_owned(),
-                scheduled_for_ms: 10_000 + i * 1_000,
-                fired_at_ms: 10_000 + i * 1_000,
-                outcome: if i % 2 == 0 {
-                    RunOutcome::Dispatched
-                } else {
-                    RunOutcome::SkippedOverlap
+            .record_run_and_update_job(
+                &JobRunRecord {
+                    run_id: format!("run_push_{i}"),
+                    job_id: "job_u1".to_owned(),
+                    scheduled_for_ms: 10_000 + i * 1_000,
+                    fired_at_ms: 10_000 + i * 1_000,
+                    outcome: if i % 2 == 0 {
+                        RunOutcome::Dispatched
+                    } else {
+                        RunOutcome::SkippedOverlap
+                    },
+                    fired_reason: FiredReason::TimerElapsed,
+                    idempotency_key: format!("sched:job_u1:{i}"),
+                    receipt: None,
+                    signal_summary: None,
+                    error_message: None,
+                    duration_ms: 1,
                 },
-                fired_reason: FiredReason::TimerElapsed,
-                idempotency_key: format!("sched:job_u1:{i}"),
-                receipt: None,
-                signal_summary: None,
-                error_message: None,
-                duration_ms: 1,
-            })
+                out_user.job.clone(),
+            )
             .await?;
     }
     let rpage = store

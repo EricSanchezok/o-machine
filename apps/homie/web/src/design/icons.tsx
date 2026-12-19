@@ -190,6 +190,7 @@ export {
   PlugsConnected as McpIcon,
   Power as AutostartIcon,
   PushPin as PinIcon,
+  QrCode as QrCodeIcon,
   ShieldCheck as AclShieldIcon,
   SidebarSimple as SidebarToggleIcon,
   SlidersHorizontal as ConfigIcon,

@@ -24,6 +24,10 @@
   /* Built-in skin preview swatches (kept strictly in tokens.css) */
   --swatch-ivory: #c96c3a;
   --swatch-glass: #5258e8;
+
+  /* ISO high-contrast QR surfaces (always dark modules on bright quiet zone in every theme) */
+  --surface-qr: #ffffff;
+  --ink-qr: #111111;
 }
 
 /* ----------------------------------------------------------------------------
@@ -387,6 +391,8 @@
 
   --color-swatch-ivory: var(--swatch-ivory);
   --color-swatch-glass: var(--swatch-glass);
+  --color-qr-bg: var(--surface-qr);
+  --color-qr-fg: var(--ink-qr);
 
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);

@@ -14,6 +14,20 @@ message: string, };
 
 export type ConnectionState = "unpaired" | "connected" | "reconnecting" | "offline";
 
+export type MachinePlaneAccess = {
+/**
+ * Permits Data Plane conversation and event streaming (`WS /v1/data`).
+ */
+data: boolean,
+/**
+ * Permits Control Plane management operations (`POST /v1/control`, including pairing).
+ */
+control: boolean,
+/**
+ * Permits Extension Plane attachment (`WS /v1/ext`).
+ */
+extension: boolean, };
+
 export type MachineSummary = {
 /**
  * Local profile alias (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`).
@@ -39,6 +53,10 @@ sourceId: string,
  * Optional human-readable server display name from the verified identity profile.
  */
 displayName: string | null,
+/**
+ * Three-plane permissions granted to Homie on this server.
+ */
+planes: MachinePlaneAccess,
 /**
  * Whether this server is the active connection target.
  */
@@ -115,6 +133,94 @@ name: string,
  * New UTF-8 nickname (`None` or empty string clears the nickname and falls back to IP/name).
  */
 label: string | null, };
+
+export type PairingAccessPreset = "full" | "data_only" | "control_only";
+
+export type CreatePairingTicketInput = {
+/**
+ * Permission preset granted to the joining device (`full` by default).
+ */
+accessPreset: PairingAccessPreset,
+/**
+ * Optional ticket lifetime in seconds (`10..=86400`; defaults to `300`).
+ */
+ttlSecs: number | null,
+/**
+ * Optional human-readable note identifying the intended joining device (e.g. `"iPhone"`).
+ */
+label: string | null, };
+
+export type IssuedPairingTicket = {
+/**
+ * Server-assigned ticket identifier usable for revocation prior to redemption.
+ */
+ticketId: string,
+/**
+ * Compact single-use `om://p/<base64url>` pairing URI ready to copy or share.
+ */
+pairingUri: string,
+/**
+ * Square QR matrix side length in modules (excluding outer quiet zone).
+ */
+qrModuleCount: number,
+/**
+ * Deterministic SVG `<path d="...">` drawing every dark QR module on `[0..qr_module_count]`.
+ */
+qrSvgPath: string,
+/**
+ * Pinned cryptographic `MachineId` encoded in the ticket.
+ */
+machineId: string,
+/**
+ * Candidate server endpoints embedded in the ticket.
+ */
+endpoints: Array<string>,
+/**
+ * Granted three-plane authorization summary.
+ */
+planes: MachinePlaneAccess,
+/**
+ * Optional human-readable device note attached to the ticket.
+ */
+label: string | null,
+/**
+ * Creation timestamp in Unix epoch milliseconds.
+ */
+createdAtMs: number,
+/**
+ * Expiration timestamp in Unix epoch milliseconds.
+ */
+expiresAtMs: number, };
+
+export type PendingPairingTicket = {
+/**
+ * Unique identifier used to revoke this ticket before redemption.
+ */
+ticketId: string,
+/**
+ * Optional human-readable device note recorded when the ticket was created.
+ */
+label: string | null,
+/**
+ * Optional pinned `SourceId` (`None` means open peer ticket).
+ */
+sourceId: string | null,
+/**
+ * Granted three-plane authorization summary.
+ */
+planes: MachinePlaneAccess,
+/**
+ * Optional scoped extension ID when this ticket was issued for a least-privilege extension.
+ */
+extensionId: string | null,
+/**
+ * Creation timestamp in Unix epoch milliseconds.
+ */
+createdAtMs: number,
+/**
+ * Expiration timestamp in Unix epoch milliseconds.
+ */
+expiresAtMs: number, };
 
 export type ChatMessageRole = "user" | "assistant" | "system";
 
