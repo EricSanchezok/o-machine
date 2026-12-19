@@ -1260,12 +1260,22 @@ impl SchedulerEngine {
                     )),
                     duration_ms: 0,
                 };
-                let _ = self.store.insert_run(&run).await;
                 fresh.pending_delivery = None;
                 Self::advance_or_complete_job(&mut fresh, now, false);
                 fresh.updated_at_ms = now;
-                let _ = self.store.update_job(fresh.clone()).await;
-                self.emit_run_skipped(&fresh, &run, "skipped_misfire").await;
+                let updated = match self.store.record_run_and_update_job(&run, fresh).await {
+                    Ok(updated) => updated,
+                    Err(err) => {
+                        tracing::warn!(
+                            job_id = %run.job_id,
+                            error = %err,
+                            "failed to persist misfire skip run and job transition"
+                        );
+                        continue;
+                    }
+                };
+                self.emit_run_skipped(&updated, &run, "skipped_misfire")
+                    .await;
             } else {
                 let _ = self
                     .execute_job_locked(
@@ -1370,10 +1380,9 @@ impl SchedulerEngine {
                 )),
                 duration_ms: elapsed_ms(started),
             };
-            self.store.insert_run(&run).await?;
             Self::advance_or_complete_job(&mut job, fired_at_ms, false);
             job.updated_at_ms = fired_at_ms;
-            let updated = self.store.update_job(job).await?;
+            let updated = self.store.record_run_and_update_job(&run, job).await?;
             self.emit_run_skipped(&updated, &run, "skipped_idle_inactive")
                 .await;
             return Ok(run);
@@ -1416,7 +1425,6 @@ impl SchedulerEngine {
                     )),
                     duration_ms: elapsed_ms(started),
                 };
-                self.store.insert_run(&run).await?;
                 job.next_fire_at_ms = Some(deferred_ms);
                 if pending.is_some() {
                     job.pending_delivery = pending;
@@ -1431,7 +1439,7 @@ impl SchedulerEngine {
                     job.last_fired_at_ms = Some(fired_at_ms);
                 }
                 job.updated_at_ms = fired_at_ms;
-                let updated = self.store.update_job(job).await?;
+                let updated = self.store.record_run_and_update_job(&run, job).await?;
                 self.emit_run_skipped(&updated, &run, "deferred_quiet")
                     .await;
                 return Ok(run);
@@ -1469,7 +1477,6 @@ impl SchedulerEngine {
                 )),
                 duration_ms: elapsed_ms(started),
             };
-            self.store.insert_run(&run).await?;
             if job.overlap_policy == OverlapPolicy::Coalesce {
                 job.pending_coalesce = true;
                 if pending.is_some() {
@@ -1497,7 +1504,7 @@ impl SchedulerEngine {
                 Self::advance_or_complete_job(&mut job, fired_at_ms, false);
             }
             job.updated_at_ms = fired_at_ms;
-            let updated = self.store.update_job(job).await?;
+            let updated = self.store.record_run_and_update_job(&run, job).await?;
             self.emit_run_skipped(&updated, &run, "skipped_overlap")
                 .await;
             return Ok(run);
@@ -1535,8 +1542,6 @@ impl SchedulerEngine {
                     error_message: None,
                     duration_ms: elapsed_ms(started),
                 };
-                self.store.insert_run(&run).await?;
-
                 job.run_count = job.run_count.saturating_add(1);
                 job.consecutive_failures = 0;
                 job.last_fired_at_ms = Some(fired_at_ms);
@@ -1561,7 +1566,7 @@ impl SchedulerEngine {
 
                 job.updated_at_ms = fired_at_ms;
                 let completed = job.status == JobStatus::Completed;
-                let updated = self.store.update_job(job).await?;
+                let updated = self.store.record_run_and_update_job(&run, job).await?;
                 self.emit_run_fired(&updated, &run).await;
                 if completed {
                     self.emit_job_changed("completed", &updated, None).await;
@@ -1589,8 +1594,6 @@ impl SchedulerEngine {
                     error_message: Some(err_msg.clone()),
                     duration_ms: elapsed_ms(started),
                 };
-                let _ = self.store.insert_run(&run).await;
-
                 job.consecutive_failures = job.consecutive_failures.saturating_add(1);
                 job.last_fired_at_ms = Some(fired_at_ms);
 
@@ -1616,7 +1619,7 @@ impl SchedulerEngine {
                 }
 
                 job.updated_at_ms = fired_at_ms;
-                let updated = self.store.update_job(job).await?;
+                let updated = self.store.record_run_and_update_job(&run, job).await?;
                 self.emit_run_failed(&updated, &run, circuit_opened).await;
                 if circuit_opened {
                     self.emit_job_changed("paused", &updated, None).await;
