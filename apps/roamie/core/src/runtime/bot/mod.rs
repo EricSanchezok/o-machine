@@ -4,5 +4,5 @@
 
 //! Specialist Bot orchestration: list sync, project grouping, spawn/talk/stop/cancel interventions.
 
-pub mod stream;
-pub mod thread;
+mod stream;
+mod thread;

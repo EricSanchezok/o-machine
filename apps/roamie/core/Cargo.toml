@@ -22,10 +22,16 @@ name = "integration"
 path = "tests/integration/main.rs"
 
 [dependencies]
+indexmap.workspace = true
+serde.workspace = true
+thiserror.workspace = true
 proto = { workspace = true, features = ["verify"] }
 sdk = { workspace = true, features = ["client"] }
 
 [dev-dependencies]
+async-trait.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
 gateway = { path = "../../../crates/gateway", features = ["server", "client"] }
 kernel = { path = "../../../crates/kernel" }
 storage = { path = "../../../crates/storage" }

@@ -2,4 +2,4 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Concurrent Foreground trajectory reducer (`TrajectoryBound`/`Coalesced`/`Rebased`), `reply_to`, and cross-device channel peek.
+//! Reserved for the SDK adapter that delivers scoped observations to `ChatSession`.

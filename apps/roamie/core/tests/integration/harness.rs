@@ -2,4 +2,83 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Shared in-process `GatewayServer`, temporary SQLite cache, and mock `SecretVault` harness.
+//! A real loopback data plane with an isolated channel store. The Foreground worker stays stopped
+//! so the test can lose an acknowledgment without any model activity racing the reconnect.
+
+use std::{future::Future, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use gateway::{GatewayServer, ServerConfig};
+use kernel::{
+    CancelToken, Kernel, KernelConfig,
+    oracle::{InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle},
+    store::BlobStore,
+};
+use o_machine_roamie_core::contract::{
+    identifiers::SessionGeneration,
+    machine::{ChannelIdentity, SessionId},
+};
+use proto::{SourceId, TokenPolicy};
+use sdk::{ClientConfig, OMachineClient};
+use storage::StorageBundle;
+use tokio::net::TcpListener;
+
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+struct NoInference;
+
+#[async_trait]
+impl Oracle for NoInference {
+    fn model(&self, _: &str) -> Option<ModelSpec> {
+        None
+    }
+    fn models(&self) -> Vec<ModelSpec> {
+        Vec::new()
+    }
+    async fn infer(
+        &self,
+        _: InferRequest<'_>,
+        _: &dyn BlobStore,
+        _: &CancelToken,
+        _: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+    ) -> kernel::Result<InferOutcome> {
+        panic!("the data-plane fixture must never run inference")
+    }
+}
+
+pub(super) async fn with_gateway<F>(
+    scenario: impl FnOnce(OMachineClient, SessionId) -> F,
+) -> TestResult
+where
+    F: Future<Output = TestResult>,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let dependencies = StorageBundle::in_memory().into_kernel_deps(Arc::new(NoInference));
+    let kernel = Arc::new(Kernel::new(KernelConfig::default(), dependencies));
+    let source_id = SourceId::new("mobile:loopback")?;
+    let credential = "roamie-loopback-fixture";
+    kernel
+        .gateway()
+        .set_memory_token(credential, TokenPolicy::data_only(source_id.clone()))?;
+    let machine_id = kernel
+        .gateway()
+        .init_ephemeral_identity(None, None, vec![endpoint.clone()])
+        .await?;
+    let mut config = ClientConfig::new(endpoint, credential);
+    config.expected_machine_id = Some(machine_id.clone());
+    let client = OMachineClient::new(config)?;
+    let session = SessionId {
+        channel: ChannelIdentity {
+            machine_id,
+            source_id,
+        },
+        generation: SessionGeneration::new(1)?,
+    };
+    let server = GatewayServer::new(kernel, ServerConfig::default());
+    // Both futures share a lifetime. Even an early assertion or timeout drops the listener.
+    tokio::select! {
+        result = server.serve_listener(listener) => { result?; Err("gateway stopped early".into()) },
+        result = tokio::time::timeout(Duration::from_secs(10), scenario(client, session)) => result?,
+    }
+}

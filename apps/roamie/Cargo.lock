@@ -1279,11 +1279,17 @@ dependencies = [
 name = "o-machine-roamie-core"
 version = "0.1.1"
 dependencies = [
+ "async-trait",
  "gateway",
+ "indexmap",
  "kernel",
  "proto",
  "sdk",
+ "serde",
+ "serde_json",
  "storage",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

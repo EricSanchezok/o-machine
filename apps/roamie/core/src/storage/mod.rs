@@ -5,9 +5,9 @@
 //! Mobile offline-first persistence layer: local SQLite cache, offline Outbox queue, preferences,
 //! and OS-backed `SecretVault` abstraction (iOS Keychain / Android Keystore).
 
-pub mod cache_repo;
-pub mod database;
-pub mod migrations;
-pub mod outbox_repo;
-pub mod secret_vault;
-pub mod settings_repo;
+mod cache_repo;
+mod database;
+mod migrations;
+mod outbox_repo;
+mod secret_vault;
+mod settings_repo;

@@ -2,4 +2,4 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `realtime@1.0` voice session lifecycle, post-sleep `refresh_token`, floor control, and audio state coordination.
+//! Host adapter for capture, recognition and playback effects from the chat session.

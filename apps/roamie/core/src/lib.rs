@@ -2,13 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Pure-Rust, zero-GUI, offline-first mobile domain core for Roamie (`o-machine-roamie-core`).
-//!
-//! Built directly atop `crates/proto` and `crates/sdk` with zero coupling to `apps/homie` or
-//! `crates/kernel`, and zero direct `std::env` reads.
+//! Roamie's host-independent mobile model. Inputs are observations, outputs are data.
+//! No socket, clock, task, database or audio device is owned by this crate's domain layer.
 
 pub mod contract;
+mod domain;
 pub mod error;
 pub mod layout;
-pub mod runtime;
-pub mod storage;
+mod runtime;
+mod storage;
+
+pub use domain::ChatSession;
+pub use error::{RecoveryAction, Result, RoamieError};

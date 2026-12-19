@@ -2,18 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Stateful async `RoamieRuntime` orchestrating all 11 mobile domains atop `crates/sdk`.
+//! Adapter boundaries for SDK connections, platform work and session orchestration.
 
-pub mod blob;
-pub mod bot;
-pub mod chat;
-pub mod extension;
-pub mod image_compress;
-pub mod lifecycle;
-pub mod machine;
-pub mod oracle;
-pub mod push;
-pub mod reducer;
-pub mod session;
-pub mod telemetry;
-pub mod voice;
+mod blob;
+mod bot;
+mod chat;
+mod extension;
+mod image_compress;
+mod lifecycle;
+mod machine;
+mod oracle;
+mod push;
+mod session;
+mod telemetry;
+mod voice;
