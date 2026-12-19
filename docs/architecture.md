@@ -58,7 +58,7 @@ o-machine/
 └── CHANGELOG.md            # Keep-a-Changelog release history maintained by `scripts/release-version.mjs`
 ```
 
-[Roamie](../apps/roamie/README.md) owns mobile conversation state and consumes the protocol and client SDK. [ADR 0052](decisions/0052-roamie-domain-boundary.md) defines its boundary with the host and shared crates.
+[Roamie](../apps/roamie/README.md) owns mobile conversation state and consumes the protocol and client SDK. [ADR 0052](decisions/0052-roamie-domain-boundary.md) defines its boundary with the host and shared crates. [ADR 0053](decisions/0053-roamie-reply-attribution.md) defines how channel events and Foreground activity inform hands-free playback.
 
 Within `crates/proto` and `crates/kernel`, dependencies form a strict one-way DAG built bottom-up without cyclic references:
 

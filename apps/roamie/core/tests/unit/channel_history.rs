@@ -21,7 +21,7 @@ use super::fixtures::{TestResult, ack, echo, live, replay, reply, send, session}
 fn ack_and_live_high_water_do_not_skip_uncommitted_pages() -> TestResult {
     let (mut chat, id) = session()?;
     let first = ChannelEventId::new(100)?;
-    chat.apply_committed_page(None, vec![reply(&id, 100, None)], true, &id)?;
+    super::fixtures::commit_page(&mut chat, None, vec![reply(&id, 100, None)], true, &id)?;
     let local_id = LocalMessageId::new(1)?;
     chat.enqueue_message(send(local_id, "hi"), &id)?;
     chat.prepare_delivery(local_id, &id)?;
@@ -36,7 +36,8 @@ fn ack_and_live_high_water_do_not_skip_uncommitted_pages() -> TestResult {
     );
     assert_eq!(progress.last_synchronized_event_id, Some(first));
     assert_eq!(progress.synchronization, SynchronizationState::CatchingUp);
-    chat.apply_committed_page(
+    super::fixtures::commit_page(
+        &mut chat,
         Some(first),
         vec![
             reply(&id, 103, None),
@@ -65,7 +66,7 @@ fn ack_and_live_high_water_do_not_skip_uncommitted_pages() -> TestResult {
     );
     assert!(result.outbox.is_empty());
     assert_eq!(
-        chat.apply_committed_page(Some(first), vec![], false, &id),
+        super::fixtures::commit_page(&mut chat, Some(first), vec![], false, &id),
         Err(RoamieError::InvalidHistoryPage)
     );
     Ok(())
@@ -83,7 +84,13 @@ fn foreign_timeline_anywhere_rejects_the_complete_page() -> TestResult {
         let mut foreign = reply(&id, 2, None);
         foreign.stream = stream;
         assert_eq!(
-            chat.apply_committed_page(None, vec![reply(&id, 1, None), foreign], false, &id),
+            super::fixtures::commit_page(
+                &mut chat,
+                None,
+                vec![reply(&id, 1, None), foreign],
+                false,
+                &id
+            ),
             Err(RoamieError::ChannelMismatch)
         );
         assert_eq!(chat.snapshot(), before);
@@ -102,7 +109,7 @@ fn malformed_pages_and_rewritten_events_never_partially_apply() -> TestResult {
         vec![echo(&id, 2, local_id), echo(&id, 4, local_id)],
     ] {
         assert_eq!(
-            chat.apply_committed_page(None, events, true, &id),
+            super::fixtures::commit_page(&mut chat, None, events, true, &id),
             Err(RoamieError::InvalidHistoryPage)
         );
         assert_eq!(chat.snapshot(), before);
@@ -144,7 +151,8 @@ fn memory_pressure_keeps_pending_playing_and_uncommitted_rows() -> TestResult {
     let local = LocalMessageId::new(42)?;
     chat.enqueue_message(send(local, "pending"), &id)?;
     chat.prepare_delivery(local, &id)?;
-    chat.apply_committed_page(
+    super::fixtures::commit_page(
+        &mut chat,
         None,
         vec![
             reply(&id, 1, None),
@@ -172,7 +180,7 @@ fn memory_pressure_keeps_pending_playing_and_uncommitted_rows() -> TestResult {
             .collect::<Vec<_>>(),
         [2, 3, 6]
     );
-    assert_eq!(snapshot.pending_messages().count(), 0);
+    assert_eq!(snapshot.visible_pending_messages().count(), 0);
     assert_eq!(
         snapshot.history.oldest_loaded_event_id,
         Some(ChannelEventId::new(2)?)
@@ -182,7 +190,7 @@ fn memory_pressure_keeps_pending_playing_and_uncommitted_rows() -> TestResult {
     assert_eq!(chat.change_since(&version), None);
 
     chat.apply_data_frame(ack(local, 2), &id)?;
-    chat.playback_finished(operation_id, &id)?;
+    chat.on_playback_finished(operation_id, &id)?;
     assert_eq!(chat.trim_synchronized_history(0, &id)?, 2);
     let progress = chat.snapshot().chat.history;
     assert_eq!(
@@ -194,7 +202,8 @@ fn memory_pressure_keeps_pending_playing_and_uncommitted_rows() -> TestResult {
         Some(ChannelEventId::new(4)?)
     );
     assert_eq!(progress.last_seen_event_id, Some(ChannelEventId::new(6)?));
-    chat.apply_committed_page(
+    super::fixtures::commit_page(
+        &mut chat,
         progress.last_synchronized_event_id,
         vec![reply(&id, 6, None)],
         false,

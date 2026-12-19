@@ -3,13 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use o_machine_roamie_core::{
-    ChatSession, RoamieError,
+    RoamieError,
     contract::{
         avatar::AvatarIntent,
         connection::AuthenticationState,
-        identifiers::{ChannelEventId, LocalAttachmentId, LocalMessageId, VoiceOperationId},
+        identifiers::{ChannelEventId, LocalAttachmentId, LocalMessageId},
         lifecycle::{ApplicationState, NetworkState},
-        machine::SessionId,
         voice::{
             SpeechAvailability, VoiceEffect, VoiceInputFormat, VoiceInteractionMode, VoiceSnapshot,
         },
@@ -21,43 +20,9 @@ use proto::{
     wire::DataServerFrame,
 };
 
-use super::fixtures::{TestResult, ack, echo, live, online, replay, reply, session};
-
-fn start(
-    chat: &mut ChatSession,
-    id: &SessionId,
-    mode: VoiceInteractionMode,
-    format: VoiceInputFormat,
-) -> TestResult<VoiceOperationId> {
-    match chat.start_voice_capture(mode, format, id)? {
-        VoiceEffect::StartCapture { operation_id, .. } => Ok(operation_id),
-        _ => Err("expected microphone activation".into()),
-    }
-}
-
-fn awaiting_reply() -> TestResult<(ChatSession, SessionId)> {
-    let (mut chat, id) = session()?;
-    let operation_id = start(
-        &mut chat,
-        &id,
-        VoiceInteractionMode::HandsFree,
-        VoiceInputFormat::Dictation,
-    )?;
-    assert_eq!(chat.speech_ended(operation_id, &id)?, None);
-    chat.speech_detected(operation_id, &id)?;
-    assert_eq!(
-        chat.speech_ended(operation_id, &id)?,
-        Some(VoiceEffect::FinishCapture {
-            operation_id,
-            input_format: VoiceInputFormat::Dictation
-        })
-    );
-    let local_id = LocalMessageId::new(700)?;
-    chat.submit_transcript(operation_id, local_id, "dictated input".into(), &id)?;
-    chat.prepare_delivery(local_id, &id)?;
-    chat.apply_data_frame(ack(local_id, 8), &id)?;
-    Ok((chat, id))
-}
+use super::fixtures::{
+    TestResult, awaiting_reply, echo, live, online, replay, reply, session, start,
+};
 
 #[test]
 fn hands_free_speaks_only_a_new_attributable_reply_and_reopens_once() -> TestResult {
@@ -107,13 +72,13 @@ fn hands_free_speaks_only_a_new_attributable_reply_and_reopens_once() -> TestRes
     );
     let Some(VoiceEffect::StartCapture {
         operation_id: next, ..
-    }) = chat.playback_finished(operation_id, &id)?
+    }) = chat.on_playback_finished(operation_id, &id)?
     else {
         return Err("capture did not resume".into());
     };
     assert_ne!(operation_id, next);
     assert_eq!(
-        chat.playback_finished(operation_id, &id),
+        chat.on_playback_finished(operation_id, &id),
         Err(RoamieError::StaleOperation)
     );
     assert_eq!(chat.apply_data_frame(valid, &id)?, None);
@@ -134,8 +99,8 @@ fn pressing_and_releasing_can_queue_audio_without_recognition_or_network() -> Te
         VoiceInteractionMode::PushToTalk,
         VoiceInputFormat::AudioMessage,
     )?;
-    chat.speech_detected(operation_id, &id)?;
-    assert_eq!(chat.speech_ended(operation_id, &id)?, None);
+    chat.on_speech_detected(operation_id, &id)?;
+    assert_eq!(chat.on_speech_ended(operation_id, &id)?, None);
     chat.finish_voice_capture(operation_id, &id)?;
     let local_id = LocalMessageId::new(44)?;
     let attachment = LocalAttachmentId::new(12)?;
@@ -220,7 +185,7 @@ fn background_revocation_and_offline_interrupt_without_automatic_resume() -> Tes
             chat.update_environment(environment, &id)?,
             Some(VoiceEffect::StopAudio)
         );
-        assert!(chat.playback_finished(operation_id, &id).is_err());
+        assert!(chat.on_playback_finished(operation_id, &id).is_err());
         assert_eq!(chat.snapshot().voice, VoiceSnapshot::default());
     }
     Ok(())
@@ -246,7 +211,7 @@ fn manual_history_playback_does_not_need_microphone_permission() -> TestResult {
     else {
         return Err("missing manual playback".into());
     };
-    assert_eq!(chat.playback_finished(operation_id, &id)?, None);
+    assert_eq!(chat.on_playback_finished(operation_id, &id)?, None);
     assert_eq!(chat.snapshot().voice, VoiceSnapshot::default());
     Ok(())
 }
@@ -281,7 +246,8 @@ fn device_speech_does_not_assume_an_offline_recognizer() -> TestResult {
 fn trimming_history_keeps_voice_correlation_without_replaying_evicted_replies() -> TestResult {
     let (mut chat, id) = awaiting_reply()?;
     let historical = reply(&id, 9, Some(8));
-    chat.apply_committed_page(
+    super::fixtures::commit_page(
+        &mut chat,
         None,
         vec![echo(&id, 8, LocalMessageId::new(700)?), historical.clone()],
         false,

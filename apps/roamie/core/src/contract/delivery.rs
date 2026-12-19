@@ -15,6 +15,8 @@ use super::{
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutgoingMessage {
+    #[serde(default = "proto::Priority::high")]
+    pub priority: proto::Priority,
     pub local_message_id: LocalMessageId,
     pub content: MessageDraft,
     pub reply_to: Option<ChannelEventId>,

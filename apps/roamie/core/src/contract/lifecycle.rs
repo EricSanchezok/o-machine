@@ -23,7 +23,7 @@ pub enum NetworkState {
     Online,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCapabilities {
     pub voice: VoiceCapabilities,
     pub notifications_permitted: bool,

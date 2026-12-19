@@ -13,16 +13,17 @@ use crate::contract::{
 };
 
 impl ChatSession {
-    pub(super) fn avatar_intent(&self) -> AvatarIntent {
-        if self.voice.playback != SpeechPlaybackState::Idle {
+    pub fn avatar_intent(&self) -> AvatarIntent {
+        let voice = self.voice_snapshot();
+        if voice.playback != SpeechPlaybackState::Idle {
             AvatarIntent::Speaking
-        } else if matches!(self.voice.capture, VoiceCaptureState::Listening { .. }) {
+        } else if matches!(voice.capture, VoiceCaptureState::Listening { .. }) {
             AvatarIntent::Listening
-        } else if self.voice.recognition != SpeechRecognitionState::Idle {
+        } else if voice.recognition != SpeechRecognitionState::Idle {
             AvatarIntent::Transcribing
-        } else if matches!(self.voice.capture, VoiceCaptureState::StagingAudio { .. })
-            || self.voice.conversation != VoiceConversationState::Idle
-            || !self.active_trajectories.is_empty()
+        } else if matches!(voice.capture, VoiceCaptureState::StagingAudio { .. })
+            || voice.conversation != VoiceConversationState::Idle
+            || self.active_trajectories().next().is_some()
         {
             AvatarIntent::Waiting
         } else {

@@ -5,7 +5,7 @@
 //! Rebuild from durable facts only. The caller supplies a fresh authenticated session and
 //! independently hydrates the visible history window from its committed cache.
 
-use super::ChatSession;
+use super::super::ChatSession;
 use crate::{
     Result, RoamieError,
     contract::{
@@ -21,8 +21,8 @@ impl ChatSession {
     pub fn recovery_state(&self) -> ChannelRecovery {
         ChannelRecovery {
             channel: self.version.session_id.channel.clone(),
-            last_synchronized_event_id: self.progress.last_synchronized_event_id,
-            outbox: self.outbox.values().cloned().collect(),
+            last_synchronized_event_id: self.conversation.progress.last_synchronized_event_id,
+            outbox: self.conversation.outbox.values().cloned().collect(),
         }
     }
 
@@ -37,23 +37,28 @@ impl ChatSession {
         }
         environment.require_authenticated()?;
         let mut session = Self::new(session_id, environment);
-        session.progress.last_seen_event_id = state.last_synchronized_event_id;
-        session.progress.last_synchronized_event_id = state.last_synchronized_event_id;
+        session.conversation.progress.last_seen_event_id = state.last_synchronized_event_id;
+        session.conversation.progress.last_synchronized_event_id = state.last_synchronized_event_id;
         for mut entry in state.outbox {
             let local_id = entry.message.local_message_id;
             if let Some(event_id) = entry.recover_delivery()? {
-                if session
-                    .pending_event_owners
-                    .insert(event_id, local_id)
-                    .is_some()
-                {
-                    return Err(RoamieError::InvalidRecoveryState);
-                }
-                session.local_events.insert(local_id, event_id);
-                session.progress.last_seen_event_id =
-                    session.progress.last_seen_event_id.max(Some(event_id));
+                session
+                    .conversation
+                    .bindings
+                    .validate(event_id, Some(local_id))
+                    .map_err(|_| RoamieError::InvalidRecoveryState)?;
+                session
+                    .conversation
+                    .bindings
+                    .bind_unloaded(local_id, event_id);
+                session.conversation.record_observation(event_id);
             }
-            if session.outbox.insert(local_id, entry).is_some() {
+            if session
+                .conversation
+                .outbox
+                .insert(local_id, entry)
+                .is_some()
+            {
                 return Err(RoamieError::InvalidRecoveryState);
             }
         }

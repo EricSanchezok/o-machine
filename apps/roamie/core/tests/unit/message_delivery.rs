@@ -138,7 +138,7 @@ fn queued_items_stay_in_creation_order_and_can_be_cancelled_before_send() -> Tes
     let pending: Vec<_> = chat
         .snapshot()
         .chat
-        .pending_messages()
+        .visible_pending_messages()
         .map(|entry| entry.message.local_message_id.get())
         .collect();
     assert_eq!(pending, [9, 4]);
@@ -161,7 +161,7 @@ fn replayed_input_without_ack_is_visible_once_and_can_be_reconciled() -> TestRes
     chat.apply_data_frame(replay(vec![event.clone()]), &next)?;
     let snapshot = chat.snapshot().chat;
     assert_eq!(snapshot.messages.len(), 1);
-    assert_eq!(snapshot.pending_messages().count(), 0);
+    assert_eq!(snapshot.visible_pending_messages().count(), 0);
     assert_eq!(
         snapshot.outbox[0].delivery,
         MessageDeliveryState::OutcomeUnknown
@@ -201,7 +201,7 @@ fn all_ack_live_and_replay_permutations_converge_without_duplicates() -> TestRes
             chat.apply_data_frame(frame.clone(), &id)?;
             let current = chat.snapshot();
             assert_eq!(
-                current.chat.pending_messages().count() + current.chat.messages.len(),
+                current.chat.visible_pending_messages().count() + current.chat.messages.len(),
                 1
             );
             chat.apply_data_frame(frame.clone(), &id)?;

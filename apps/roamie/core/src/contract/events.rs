@@ -10,10 +10,21 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Last global revision affecting each projection. Compare only within one session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionRevisions {
+    pub conversation: u32,
+    pub trajectories: u32,
+    pub voice: u32,
+    pub environment: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotVersion {
     pub session_id: SessionId,
     pub revision: u32,
+    #[serde(default)]
+    pub projections: ProjectionRevisions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

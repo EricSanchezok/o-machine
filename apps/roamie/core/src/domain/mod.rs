@@ -5,41 +5,40 @@
 //! Synchronous channel state. A host serializes observations for one session at a time.
 
 mod avatar_intent;
-mod channel_history;
-mod message_delivery;
-mod recovery;
+mod conversation;
 mod trajectory;
-mod voice_interaction;
+mod voice;
 
-use std::collections::BTreeMap;
-
-use indexmap::IndexMap;
+use conversation::ConversationState;
+use trajectory::TrajectoryTracker;
+use voice::VoiceInteraction;
 
 use crate::{
     Result, RoamieError,
     contract::{
-        chat::{ChatMessage, ChatSnapshot, HistoryProgress, TrajectoryState},
-        connection::{AuthenticationState, SessionEnvironment, SynchronizationState},
-        delivery::{MessageDeliveryState, OutboxEntry},
-        events::{RoamieEvent, SessionSnapshot, SnapshotVersion},
-        identifiers::{ChannelEventId, LocalMessageId, TurnId},
+        chat::ChatSnapshot,
+        connection::{AuthenticationState, SessionEnvironment},
+        events::{ProjectionRevisions, RoamieEvent, SessionSnapshot, SnapshotVersion},
         machine::SessionId,
-        voice::{VoiceEffect, VoiceSnapshot},
+        voice::VoiceEffect,
     },
 };
+
+#[derive(Clone, Copy)]
+enum Projection {
+    Conversation,
+    Trajectories,
+    Voice,
+    Environment,
+}
 
 /// The local projection for one paired channel. All callbacks carry the session that started the work.
 pub struct ChatSession {
     version: SnapshotVersion,
     environment: SessionEnvironment,
-    progress: HistoryProgress,
-    messages: BTreeMap<ChannelEventId, ChatMessage>,
-    local_events: BTreeMap<LocalMessageId, ChannelEventId>,
-    pending_event_owners: BTreeMap<ChannelEventId, LocalMessageId>,
-    outbox: IndexMap<LocalMessageId, OutboxEntry>,
-    active_trajectories: BTreeMap<TurnId, TrajectoryState>,
-    voice: VoiceSnapshot,
-    last_voice_operation: u64,
+    conversation: ConversationState,
+    trajectories: TrajectoryTracker,
+    voice: VoiceInteraction,
 }
 
 impl ChatSession {
@@ -48,22 +47,17 @@ impl ChatSession {
             version: SnapshotVersion {
                 session_id,
                 revision: 0,
+                projections: ProjectionRevisions::default(),
             },
             environment,
-            progress: HistoryProgress {
-                last_seen_event_id: None,
-                last_synchronized_event_id: None,
-                oldest_loaded_event_id: None,
-                synchronization: SynchronizationState::Pending,
-            },
-            messages: BTreeMap::new(),
-            local_events: BTreeMap::new(),
-            pending_event_owners: BTreeMap::new(),
-            outbox: IndexMap::new(),
-            active_trajectories: BTreeMap::new(),
-            voice: VoiceSnapshot::default(),
-            last_voice_operation: 0,
+            conversation: ConversationState::default(),
+            trajectories: TrajectoryTracker::default(),
+            voice: VoiceInteraction::default(),
         }
+    }
+
+    pub const fn environment(&self) -> SessionEnvironment {
+        self.environment
     }
 
     pub const fn version(&self) -> &SnapshotVersion {
@@ -82,12 +76,13 @@ impl ChatSession {
             version: self.version.clone(),
             environment: self.environment,
             chat: ChatSnapshot {
-                history: self.progress,
-                messages: self.messages.values().cloned().collect(),
-                outbox: self.outbox.values().cloned().collect(),
-                active_trajectories: self.active_trajectories.values().cloned().collect(),
+                history: self.history_progress(),
+                delivery_requires_reconnect: self.delivery_requires_reconnect(),
+                messages: self.messages().cloned().collect(),
+                outbox: self.outbox_entries().cloned().collect(),
+                active_trajectories: self.active_trajectories().cloned().collect(),
             },
-            voice: self.voice,
+            voice: self.voice_snapshot(),
             avatar: self.avatar_intent(),
         }
     }
@@ -107,8 +102,22 @@ impl ChatSession {
         self.environment.require_authenticated()
     }
 
-    fn changed(&mut self) {
+    /// Every published transition advances the global revision once, even if several
+    /// projections change together. Entry points check for exhaustion before mutation.
+    fn advance_revision(&mut self, projection: Projection) {
         self.version.revision += 1;
+        self.mark_updated(projection);
+    }
+
+    fn mark_updated(&mut self, projection: Projection) {
+        let versions = &mut self.version.projections;
+        let revision = match projection {
+            Projection::Conversation => &mut versions.conversation,
+            Projection::Trajectories => &mut versions.trajectories,
+            Projection::Voice => &mut versions.voice,
+            Projection::Environment => &mut versions.environment,
+        };
+        *revision = self.version.revision;
     }
 
     /// Replace the callback scope after a transport restart. A different pairing owns a separate session.
@@ -125,13 +134,15 @@ impl ChatSession {
             return Err(RoamieError::StaleSession);
         }
         self.require_recoverable_identity()?;
-        self.invalidate_connection();
+        self.conversation.start_connection();
+        self.trajectories.clear();
         self.version = SnapshotVersion {
             session_id: next,
             revision: 0,
+            projections: ProjectionRevisions::default(),
         };
         self.environment = environment;
-        Ok(self.interrupt_audio())
+        Ok(self.reset_voice_state())
     }
 
     /// Revocation and identity mismatch require a new verified pairing.
@@ -159,25 +170,20 @@ impl ChatSession {
             return Err(RoamieError::AuthenticationExpired);
         }
         self.environment = next;
+        self.advance_revision(Projection::Environment);
         if next.require_delivery_connection().is_err() {
-            self.invalidate_connection();
-        }
-        let effect = if self.voice_is_supported() {
-            None
-        } else {
-            self.interrupt_audio()
-        };
-        self.changed();
-        Ok(effect)
-    }
-
-    fn invalidate_connection(&mut self) {
-        self.active_trajectories.clear();
-        self.progress.synchronization = SynchronizationState::Pending;
-        for entry in self.outbox.values_mut() {
-            if entry.delivery == MessageDeliveryState::Sending {
-                entry.delivery = MessageDeliveryState::OutcomeUnknown;
+            if self.conversation.connection_lost() {
+                self.mark_updated(Projection::Conversation);
+            }
+            if self.trajectories.clear() {
+                self.mark_updated(Projection::Trajectories);
             }
         }
+        let before = self.voice_snapshot();
+        let effect = self.reconcile_voice_environment();
+        if before != self.voice_snapshot() {
+            self.mark_updated(Projection::Voice);
+        }
+        Ok(effect)
     }
 }

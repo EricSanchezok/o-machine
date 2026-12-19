@@ -18,7 +18,7 @@ use super::fixtures::{TestResult, ack, echo, online, replay, reply, send, sessio
 #[test]
 fn process_restart_restores_only_durable_progress_and_stable_send_intents() -> TestResult {
     let (mut chat, id) = session()?;
-    chat.apply_committed_page(None, vec![reply(&id, 90, None)], false, &id)?;
+    super::fixtures::commit_page(&mut chat, None, vec![reply(&id, 90, None)], false, &id)?;
     let sending = LocalMessageId::new(1)?;
     let confirmed = LocalMessageId::new(2)?;
     let queued = LocalMessageId::new(3)?;
@@ -80,9 +80,9 @@ fn observing_persistence_before_restart_does_not_suppress_a_missing_cached_row()
     chat.apply_data_frame(replay(vec![echo(&id, 71, message_id)]), &id)?;
     let next = id.successor(id.channel.clone())?;
     let mut fresh = ChatSession::recover(chat.recovery_state(), next.clone(), online())?;
-    assert_eq!(fresh.snapshot().chat.pending_messages().count(), 1);
+    assert_eq!(fresh.snapshot().chat.visible_pending_messages().count(), 1);
     fresh.apply_data_frame(ack(message_id, 71), &next)?;
-    assert_eq!(fresh.snapshot().chat.pending_messages().count(), 1);
+    assert_eq!(fresh.snapshot().chat.visible_pending_messages().count(), 1);
     fresh.apply_data_frame(replay(vec![echo(&next, 71, message_id)]), &next)?;
     assert!(fresh.snapshot().chat.outbox.is_empty());
     assert_eq!(fresh.snapshot().chat.messages.len(), 1);
@@ -148,10 +148,10 @@ fn lost_or_unattributed_voice_reply_can_time_out_without_cancelling_the_send() -
         return Err("expected new capture".into());
     };
     assert_eq!(
-        chat.voice_operation_failed(operation_id, &id),
+        chat.on_voice_operation_failed(operation_id, &id),
         Err(RoamieError::StaleOperation)
     );
-    chat.voice_operation_failed(new_capture, &id)?;
+    chat.on_voice_operation_failed(new_capture, &id)?;
     assert_eq!(chat.snapshot().voice, VoiceSnapshot::default());
     Ok(())
 }

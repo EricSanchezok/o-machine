@@ -7,10 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{
-    delivery::MessageEnqueueReceipt,
-    identifiers::{ChannelEventId, LocalMessageId, VoiceOperationId},
-};
+use super::identifiers::{ChannelEventId, LocalMessageId, VoiceOperationId};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +21,9 @@ pub enum SpeechAvailability {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceCapabilities {
     pub microphone_permitted: bool,
+    /// Host policy for continuing playback already in progress. Never starts a microphone.
+    #[serde(default)]
+    pub allow_background_playback: bool,
     pub recognition: SpeechAvailability,
     pub playback: SpeechAvailability,
 }
@@ -110,9 +110,6 @@ pub enum VoiceEffect {
         input_format: VoiceInputFormat,
     },
     StopAudio,
-    MessageQueued {
-        receipt: MessageEnqueueReceipt,
-    },
     PlayReply {
         operation_id: VoiceOperationId,
         event_id: ChannelEventId,

@@ -7,36 +7,24 @@
 use o_machine_roamie_core::{
     ChatSession,
     contract::{
-        chat::{MessageDraft, SendMessageInput},
-        connection::{AuthenticationState, ConnectionState, SessionEnvironment},
+        chat::{MessageDraft, MessageReference, SendMessageInput},
+        delivery::MessageDeliveryState,
         identifiers::{ChannelEventId, LocalMessageId},
-        lifecycle::{ApplicationState, DeviceCapabilities, NetworkState},
-        voice::VoiceCapabilities,
     },
 };
-use proto::{PlaneAccess, wire::DataServerFrame};
+use proto::{StreamFrame, wire::DataServerFrame};
 
-use super::harness::{TestResult, with_gateway};
+use super::harness::{TestResult, online, with_gateway};
 
 #[tokio::test]
 async fn lost_ack_reconnect_replay_and_retry_leave_one_cloud_event() -> TestResult {
     with_gateway(|client, first| async move {
-        let online = SessionEnvironment {
-            application: ApplicationState::Foreground,
-            network: NetworkState::Online,
-            authentication: AuthenticationState::Authenticated,
-            planes: PlaneAccess::DATA_ONLY,
-            data: ConnectionState::Connected,
-            signal: ConnectionState::Disconnected,
-            device: DeviceCapabilities {
-                voice: VoiceCapabilities::default(),
-                notifications_permitted: false,
-            },
-        };
+        let online = online();
         let mut chat = ChatSession::new(first.clone(), online);
         let local_id = LocalMessageId::new(u128::MAX)?;
         let receipt = chat.enqueue_message(
             SendMessageInput {
+                priority: proto::Priority::High,
                 local_message_id: local_id,
                 draft: MessageDraft {
                     text: "hello from mobile".into(),
@@ -66,7 +54,7 @@ async fn lost_ack_reconnect_replay_and_retry_leave_one_cloud_event() -> TestResu
             matches!(&page, DataServerFrame::Sync {events, has_more: false} if events.len() == 1)
         );
         chat.apply_data_frame(page, &second)?;
-        assert_eq!(chat.snapshot().chat.pending_messages().count(), 0);
+        assert_eq!(chat.snapshot().chat.visible_pending_messages().count(), 0);
 
         let retry = chat.prepare_delivery(local_id, &second)?;
         reconnected.send_frame(&retry.frame).await?;
@@ -84,7 +72,8 @@ async fn lost_ack_reconnect_replay_and_retry_leave_one_cloud_event() -> TestResu
         assert!(!has_more);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].id, event_id);
-        chat.apply_committed_page(None, events, has_more, &second)?;
+        let committed = chat.prepare_history_page(None, events, has_more, &second)?;
+        chat.apply_committed_page(committed)?;
         let snapshot = chat.snapshot().chat;
         assert!(snapshot.outbox.is_empty());
         assert_eq!(snapshot.messages.len(), 1);
@@ -94,6 +83,45 @@ async fn lost_ack_reconnect_replay_and_retry_leave_one_cloud_event() -> TestResu
             Some(ChannelEventId::new(event_id)?)
         );
         reconnected.close().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn invalid_reply_target_does_not_leave_a_send_in_flight() -> TestResult {
+    with_gateway(|client, id| async move {
+        let mut chat = ChatSession::new(id.clone(), online());
+        let mut connection = client.connect_data("mobile").await?;
+        let local_id = LocalMessageId::new(4)?;
+        chat.enqueue_message(
+            SendMessageInput {
+                priority: proto::Priority::High,
+                local_message_id: local_id,
+                draft: MessageDraft {
+                    text: "reply".to_owned(),
+                    attachments: vec![],
+                },
+                reply_to: Some(MessageReference {
+                    channel: id.channel.clone(),
+                    event_id: ChannelEventId::new(9999)?,
+                }),
+            },
+            &id,
+        )?;
+        let prepared = chat.prepare_delivery(local_id, &id)?;
+        connection.send_frame(&prepared.frame).await?;
+        let frame = connection.recv().await.ok_or("no frame")??;
+        assert!(matches!(&frame,DataServerFrame::Stream{
+                turn_id: 0,
+                frame: StreamFrame::Error { code, retryable: false, .. }
+            } if code == "invalid_argument"));
+        chat.apply_data_frame(frame, &id)?;
+        assert_eq!(
+            chat.snapshot().chat.outbox[0].delivery,
+            MessageDeliveryState::Rejected
+        );
+        connection.close().await;
         Ok(())
     })
     .await

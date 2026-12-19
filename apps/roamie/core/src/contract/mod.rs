@@ -7,11 +7,13 @@
 pub mod avatar;
 pub mod blob;
 pub mod bot;
+pub mod cancellation;
 pub mod chat;
 pub mod connection;
 pub mod delivery;
 pub mod events;
 pub mod extension;
+pub mod history;
 pub mod identifiers;
 pub mod lifecycle;
 pub mod machine;

@@ -2,9 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! A real loopback data plane with an isolated channel store. The Foreground worker stays stopped
-//! so the test can lose an acknowledgment without any model activity racing the reconnect.
+//! A loopback gateway with isolated storage. Only scripted voice scenarios start Foreground.
 
+use o_machine_roamie_core::contract::{
+    connection::{AuthenticationState, ConnectionState, SessionEnvironment},
+    lifecycle::{ApplicationState, DeviceCapabilities, NetworkState},
+};
 use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -52,9 +55,33 @@ pub(super) async fn with_gateway<F>(
 where
     F: Future<Output = TestResult>,
 {
+    run_gateway(None, scenario).await
+}
+
+pub(super) fn online() -> SessionEnvironment {
+    SessionEnvironment {
+        application: ApplicationState::Foreground,
+        network: NetworkState::Online,
+        authentication: AuthenticationState::Authenticated,
+        planes: proto::PlaneAccess::DATA_ONLY,
+        data: ConnectionState::Connected,
+        signal: ConnectionState::Disconnected,
+        device: DeviceCapabilities::default(),
+    }
+}
+
+pub(super) async fn run_gateway<F>(
+    oracle: Option<Arc<dyn Oracle>>,
+    scenario: impl FnOnce(OMachineClient, SessionId) -> F,
+) -> TestResult
+where
+    F: Future<Output = TestResult>,
+{
+    let start_foreground = oracle.is_some();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
-    let dependencies = StorageBundle::in_memory().into_kernel_deps(Arc::new(NoInference));
+    let dependencies = StorageBundle::in_memory()
+        .into_kernel_deps(oracle.unwrap_or_else(|| Arc::new(NoInference)));
     let kernel = Arc::new(Kernel::new(KernelConfig::default(), dependencies));
     let source_id = SourceId::new("mobile:loopback")?;
     let credential = "roamie-loopback-fixture";
@@ -75,9 +102,13 @@ where
         },
         generation: SessionGeneration::new(1)?,
     };
-    let server = GatewayServer::new(kernel, ServerConfig::default());
+    let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
     // Both futures share a lifetime. Even an early assertion or timeout drops the listener.
     tokio::select! {
+        result = Box::pin(kernel.run()), if start_foreground => {
+            result?;
+            Err("foreground stopped early".into())
+        },
         result = server.serve_listener(listener) => { result?; Err("gateway stopped early".into()) },
         result = tokio::time::timeout(Duration::from_secs(10), scenario(client, session)) => result?,
     }

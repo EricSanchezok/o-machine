@@ -7,10 +7,13 @@ use o_machine_roamie_core::{
     contract::{
         chat::{MessageDraft, SendMessageInput},
         connection::{AuthenticationState, ConnectionState, SessionEnvironment},
-        identifiers::{LocalMessageId, SessionGeneration},
+        identifiers::{LocalMessageId, SessionGeneration, VoiceOperationId},
         lifecycle::{ApplicationState, DeviceCapabilities, NetworkState},
         machine::{ChannelIdentity, SessionId},
-        voice::{SpeechAvailability, VoiceCapabilities},
+        voice::{
+            SpeechAvailability, VoiceCapabilities, VoiceEffect, VoiceInputFormat,
+            VoiceInteractionMode,
+        },
     },
 };
 use proto::{
@@ -47,6 +50,7 @@ pub(super) fn online() -> SessionEnvironment {
         device: DeviceCapabilities {
             voice: VoiceCapabilities {
                 microphone_permitted: true,
+                allow_background_playback: false,
                 recognition: SpeechAvailability::OnDevice,
                 playback: SpeechAvailability::OnDevice,
             },
@@ -57,6 +61,7 @@ pub(super) fn online() -> SessionEnvironment {
 
 pub(super) fn send(local_message_id: LocalMessageId, text: &str) -> SendMessageInput {
     SendMessageInput {
+        priority: proto::Priority::High,
         local_message_id,
         draft: MessageDraft {
             text: text.to_owned(),
@@ -108,4 +113,57 @@ pub(super) fn replay(events: Vec<Event>) -> DataServerFrame {
         events,
         has_more: false,
     }
+}
+
+/// Emulates a successful atomic storage commit. Failure and race tests keep the prepared page.
+pub(super) fn commit_page(
+    chat: &mut ChatSession,
+    since: Option<o_machine_roamie_core::contract::identifiers::ChannelEventId>,
+    events: Vec<Event>,
+    has_more: bool,
+    id: &SessionId,
+) -> o_machine_roamie_core::Result<()> {
+    let page = chat.prepare_history_page(since, events, has_more, id)?;
+    chat.apply_committed_page(page)
+}
+
+pub(super) fn start(
+    chat: &mut ChatSession,
+    id: &SessionId,
+    mode: VoiceInteractionMode,
+    format: VoiceInputFormat,
+) -> TestResult<VoiceOperationId> {
+    match chat.start_voice_capture(mode, format, id)? {
+        VoiceEffect::StartCapture { operation_id, .. } => Ok(operation_id),
+        _ => Err("expected microphone activation".into()),
+    }
+}
+
+pub(super) fn awaiting_reply() -> TestResult<(ChatSession, SessionId)> {
+    let (mut chat, id) = awaiting_ack()?;
+    chat.apply_data_frame(ack(LocalMessageId::new(700)?, 8), &id)?;
+    Ok((chat, id))
+}
+
+pub(super) fn awaiting_ack() -> TestResult<(ChatSession, SessionId)> {
+    let (mut chat, id) = session()?;
+    let operation_id = start(
+        &mut chat,
+        &id,
+        VoiceInteractionMode::HandsFree,
+        VoiceInputFormat::Dictation,
+    )?;
+    assert_eq!(chat.on_speech_ended(operation_id, &id)?, None);
+    chat.on_speech_detected(operation_id, &id)?;
+    assert_eq!(
+        chat.on_speech_ended(operation_id, &id)?,
+        Some(VoiceEffect::FinishCapture {
+            operation_id,
+            input_format: VoiceInputFormat::Dictation
+        })
+    );
+    let local_id = LocalMessageId::new(700)?;
+    chat.submit_transcript(operation_id, local_id, "dictated input".into(), &id)?;
+    chat.prepare_delivery(local_id, &id)?;
+    Ok((chat, id))
 }

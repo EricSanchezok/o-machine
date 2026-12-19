@@ -15,6 +15,7 @@ pub enum RecoveryAction {
     CorrectInput,
     AwaitNetwork,
     AwaitConnection,
+    Reconnect,
     ReconcileDelivery,
     RefreshSnapshot,
     Reauthenticate,
@@ -72,6 +73,14 @@ pub enum RoamieError {
     AuthenticationExpired,
     #[error("the paired credential was revoked")]
     TokenRevoked,
+    #[error("the active trajectory set exceeds the protocol limit")]
+    TrajectoryLimitExceeded,
+    #[error("the gateway reported a failure without an active delivery")]
+    UnattributedDataError,
+    #[error("the data connection must be renewed before another attempt")]
+    DeliveryReconciliationRequired,
+    #[error("the trajectory cannot be cancelled in this channel")]
+    CancellationUnavailable,
     #[error("the channel is read-only")]
     ReadOnlyChannel,
     #[error("storage capacity was exceeded")]
@@ -95,12 +104,16 @@ impl RoamieError {
             | Self::InvalidAttachment
             | Self::InvalidPairingTicket
             | Self::InvalidTransition => Action::CorrectInput,
-            Self::InvalidHistoryPage | Self::MessageNotFound | Self::DuplicateMessage => {
-                Action::RefreshSnapshot
-            }
+            Self::InvalidHistoryPage
+            | Self::MessageNotFound
+            | Self::DuplicateMessage
+            | Self::CancellationUnavailable => Action::RefreshSnapshot,
             Self::NetworkUnavailable => Action::AwaitNetwork,
             Self::ConnectionUnavailable => Action::AwaitConnection,
-            Self::DeliveryOutcomeUnknown => Action::ReconcileDelivery,
+            Self::UnattributedDataError | Self::TrajectoryLimitExceeded => Action::Reconnect,
+            Self::DeliveryOutcomeUnknown | Self::DeliveryReconciliationRequired => {
+                Action::ReconcileDelivery
+            }
             Self::AuthenticationExpired => Action::Reauthenticate,
             Self::TokenRevoked | Self::PairingTicketExpired => Action::PairAgain,
             Self::MachineIdentityMismatch => Action::VerifyMachineIdentity,

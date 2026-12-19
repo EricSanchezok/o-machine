@@ -6,9 +6,9 @@
 
 use std::{collections::BTreeSet, num::NonZeroU32};
 
-use proto::{Priority, event::Part, wire::DataClientFrame};
+use proto::{event::Part, wire::DataClientFrame};
 
-use super::ChatSession;
+use super::super::{ChatSession, Projection};
 use crate::{
     Result, RoamieError,
     contract::{
@@ -54,12 +54,13 @@ impl ChatSession {
         self.require_current(session_id)?;
         self.environment.require_writable_channel()?;
         let SendMessageInput {
+            priority,
             local_message_id,
             draft,
             reply_to,
         } = input;
-        if self.outbox.contains_key(&local_message_id)
-            || self.local_events.contains_key(&local_message_id)
+        if self.conversation.outbox.contains_key(&local_message_id)
+            || self.conversation.event_id(local_message_id).is_some()
         {
             return Err(RoamieError::DuplicateMessage);
         }
@@ -70,10 +71,11 @@ impl ChatSession {
             return Err(RoamieError::ChannelMismatch);
         }
         draft.validate_submission()?;
-        self.outbox.insert(
+        self.conversation.outbox.insert(
             local_message_id,
             OutboxEntry {
                 message: OutgoingMessage {
+                    priority,
                     local_message_id,
                     content: draft,
                     reply_to: reply_to.map(|target| target.event_id),
@@ -83,7 +85,7 @@ impl ChatSession {
                 observed_event_id: None,
             },
         );
-        self.changed();
+        self.advance_revision(Projection::Conversation);
         Ok(MessageEnqueueReceipt {
             session_id: session_id.clone(),
             local_message_id,
@@ -103,6 +105,7 @@ impl ChatSession {
             return Err(RoamieError::InvalidAttachment);
         }
         let entry = self
+            .conversation
             .outbox
             .get_mut(&message_id)
             .ok_or(RoamieError::MessageNotFound)?;
@@ -118,7 +121,7 @@ impl ChatSession {
             })
             .ok_or(RoamieError::InvalidAttachment)?;
         *slot = MessageAttachment::Uploaded { blob };
-        self.changed();
+        self.advance_revision(Projection::Conversation);
         Ok(())
     }
 
@@ -131,6 +134,7 @@ impl ChatSession {
     ) -> Result<()> {
         self.require_active(session_id)?;
         let entry = self
+            .conversation
             .outbox
             .get(&message_id)
             .ok_or(RoamieError::MessageNotFound)?;
@@ -141,9 +145,9 @@ impl ChatSession {
         {
             return Err(RoamieError::InvalidTransition);
         }
-        self.outbox.shift_remove(&message_id);
+        self.conversation.outbox.shift_remove(&message_id);
+        self.advance_revision(Projection::Conversation);
         self.stop_waiting_for(message_id);
-        self.changed();
         Ok(())
     }
 
@@ -155,7 +159,11 @@ impl ChatSession {
     ) -> Result<PreparedDelivery> {
         self.require_current(session_id)?;
         self.environment.require_delivery_connection()?;
+        if self.conversation.reconnect_required {
+            return Err(RoamieError::DeliveryReconciliationRequired);
+        }
         let entry = self
+            .conversation
             .outbox
             .get_mut(&message_id)
             .ok_or(RoamieError::MessageNotFound)?;
@@ -188,13 +196,13 @@ impl ChatSession {
         let frame = DataClientFrame::Send {
             idempotency_key: message_id.idempotency_key(),
             parts,
-            priority: Priority::High,
+            priority: entry.message.priority,
             reply_to: entry.message.reply_to.map(ChannelEventId::get),
             meta: proto::Map::new(),
         };
         entry.delivery = MessageDeliveryState::Sending;
         entry.attempts = attempt_number.get();
-        self.changed();
+        self.advance_revision(Projection::Conversation);
         Ok(PreparedDelivery {
             attempt: DeliveryAttempt {
                 session_id: session_id.clone(),
@@ -212,6 +220,7 @@ impl ChatSession {
     ) -> Result<()> {
         self.require_active(&attempt.session_id)?;
         let entry = self
+            .conversation
             .outbox
             .get_mut(&attempt.local_message_id)
             .ok_or(RoamieError::StaleOperation)?;
@@ -220,14 +229,50 @@ impl ChatSession {
         {
             return Err(RoamieError::StaleOperation);
         }
-        entry.delivery = match failure {
-            DeliveryFailure::OutcomeUnknown => MessageDeliveryState::OutcomeUnknown,
-            DeliveryFailure::Rejected => MessageDeliveryState::Rejected,
+        let refused = failure == DeliveryFailure::Rejected
+            && entry.attempts == 1
+            && entry.observed_event_id.is_none();
+        entry.delivery = if refused {
+            MessageDeliveryState::Rejected
+        } else {
+            self.conversation.has_unresolved_attempt = true;
+            MessageDeliveryState::OutcomeUnknown
         };
-        if failure == DeliveryFailure::Rejected {
+        self.advance_revision(Projection::Conversation);
+        if refused {
             self.stop_waiting_for(attempt.local_message_id);
         }
-        self.changed();
+        Ok(())
+    }
+
+    /// A turn-zero error carries no idempotency key. Only an isolated, first-send
+    /// validation failure can establish refusal. Fence the connection after ambiguity.
+    pub(super) fn handle_data_error(&mut self, code: &str, retryable: bool) -> Result<()> {
+        let mut in_flight = self
+            .conversation
+            .outbox
+            .values_mut()
+            .filter(|entry| entry.delivery == MessageDeliveryState::Sending);
+        let Some(first) = in_flight.next() else {
+            return Err(RoamieError::UnattributedDataError);
+        };
+        let local_id = first.message.local_message_id;
+        let refused = !retryable
+            && code == "invalid_argument"
+            && !self.conversation.has_unresolved_attempt
+            && first.attempts == 1
+            && first.observed_event_id.is_none()
+            && in_flight.next().is_none();
+        if refused {
+            first.delivery = MessageDeliveryState::Rejected;
+        } else {
+            self.conversation.mark_in_flight_unknown();
+            self.conversation.reconnect_required = true;
+        }
+        self.advance_revision(Projection::Conversation);
+        if refused {
+            self.stop_waiting_for(local_id);
+        }
         Ok(())
     }
 
@@ -235,54 +280,40 @@ impl ChatSession {
         &mut self,
         key: &str,
         event_id: ChannelEventId,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(message_id) = LocalMessageId::from_key(key) else {
-            return Ok(());
+            return Ok(false);
         };
-        self.check_event_binding(message_id, event_id)?;
-        let Some(entry) = self.outbox.get_mut(&message_id) else {
-            return Ok(());
+        self.conversation
+            .bindings
+            .validate(event_id, Some(message_id))?;
+        if self
+            .conversation
+            .message(event_id)
+            .is_some_and(|row| row.local_message_id != Some(message_id))
+        {
+            return Err(RoamieError::ConflictingEvent);
+        }
+        let Some(entry) = self.conversation.outbox.get_mut(&message_id) else {
+            return Ok(false);
         };
         if entry.attempts == 0 {
             return Err(RoamieError::ConflictingEvent);
         }
         if matches!(entry.delivery, MessageDeliveryState::Acknowledged { .. }) {
-            return Ok(());
+            return Ok(false);
         }
         entry.delivery = MessageDeliveryState::Acknowledged { event_id };
-        if self.messages.contains_key(&event_id) {
-            self.pending_event_owners.remove(&event_id);
-            self.outbox.shift_remove(&message_id);
+        if self.conversation.messages.contains_key(&event_id) {
+            self.conversation.outbox.shift_remove(&message_id);
         } else {
             entry.observed_event_id = None;
-            self.pending_event_owners.insert(event_id, message_id);
+            self.conversation
+                .bindings
+                .bind_unloaded(message_id, event_id);
         }
-        self.local_events.insert(message_id, event_id);
-        self.progress.last_seen_event_id = self.progress.last_seen_event_id.max(Some(event_id));
-        self.changed();
-        Ok(())
-    }
-
-    pub(super) fn check_event_binding(
-        &self,
-        message_id: LocalMessageId,
-        event_id: ChannelEventId,
-    ) -> Result<()> {
-        if self
-            .local_events
-            .get(&message_id)
-            .is_some_and(|known| *known != event_id)
-            || self
-                .messages
-                .get(&event_id)
-                .is_some_and(|event| event.local_message_id != Some(message_id))
-            || self
-                .pending_event_owners
-                .get(&event_id)
-                .is_some_and(|id| *id != message_id)
-        {
-            return Err(RoamieError::ConflictingEvent);
-        }
-        Ok(())
+        self.conversation.record_observation(event_id);
+        self.advance_revision(Projection::Conversation);
+        Ok(true)
     }
 }

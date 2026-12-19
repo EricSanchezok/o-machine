@@ -9,11 +9,11 @@ use o_machine_roamie_core::{
 };
 use proto::{SourceId, StreamFrame, TrajectoryTrigger, event::Source, wire::DataServerFrame};
 
-fn stream(turn_id: u64, frame: StreamFrame) -> DataServerFrame {
+pub(super) fn stream(turn_id: u64, frame: StreamFrame) -> DataServerFrame {
     DataServerFrame::Stream { turn_id, frame }
 }
 
-fn bound(id: &SessionId, turn_id: u64, event_id: u64) -> DataServerFrame {
+pub(super) fn bound(id: &SessionId, turn_id: u64, event_id: u64) -> DataServerFrame {
     let source = Source::new(id.channel.source_id.clone(), "mobile");
     stream(
         turn_id,
@@ -142,5 +142,26 @@ fn delayed_coalescence_cannot_restart_a_finished_target() -> TestResult {
     )?;
     assert!(chat.snapshot().chat.active_trajectories.is_empty());
     assert_eq!(chat.snapshot().avatar, AvatarIntent::Idle);
+    Ok(())
+}
+
+#[test]
+fn missing_end_markers_cannot_grow_the_active_set_past_the_protocol_limit() -> TestResult {
+    let (mut chat, id) = session()?;
+    let limit = u64::try_from(proto::runtime::MAX_FOREGROUND_CONCURRENT_TRAJECTORIES)?;
+    for turn in 1..=limit {
+        chat.apply_data_frame(bound(&id, turn, turn), &id)?;
+    }
+    let version = chat.version().clone();
+    let overflow = bound(&id, limit + 1, limit + 1);
+    assert_eq!(
+        chat.apply_data_frame(overflow.clone(), &id),
+        Err(RoamieError::TrajectoryLimitExceeded)
+    );
+    assert_eq!(chat.version(), &version);
+    let next = id.successor(id.channel.clone())?;
+    chat.reconnect(next.clone(), chat.environment())?;
+    chat.apply_data_frame(overflow, &next)?;
+    assert_eq!(chat.active_trajectories().count(), 1);
     Ok(())
 }

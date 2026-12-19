@@ -35,10 +35,19 @@ pub struct MachineProfile {
 }
 
 /// A preview is untrusted until SDK redemption verifies the machine's live proof.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct PairingPreview {
     pub machine_id: MachineId,
     pub expires_at_ms: i64,
+}
+
+impl fmt::Debug for PairingPreview {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PairingPreview")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PairingPreview {
@@ -73,5 +82,14 @@ impl SessionId {
             channel,
             generation: SessionGeneration::new(next)?,
         })
+    }
+}
+
+impl fmt::Debug for MachineProfile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MachineProfile")
+            .field("planes", &self.planes)
+            .finish_non_exhaustive()
     }
 }

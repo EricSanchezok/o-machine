@@ -42,6 +42,8 @@ pub struct MessageReference {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendMessageInput {
+    #[serde(default = "proto::Priority::high")]
+    pub priority: proto::Priority,
     pub local_message_id: LocalMessageId,
     pub draft: MessageDraft,
     pub reply_to: Option<MessageReference>,
@@ -92,6 +94,9 @@ impl fmt::Debug for ChatMessage {
 pub struct TrajectoryState {
     pub turn_id: TurnId,
     pub trigger_event_ids: Vec<ChannelEventId>,
+    /// The turn also includes an input outside the visible channel.
+    #[serde(default)]
+    pub has_other_triggers: bool,
     pub rebase_count: u32,
     pub failed: bool,
 }
@@ -107,6 +112,8 @@ pub struct HistoryProgress {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSnapshot {
     pub history: HistoryProgress,
+    #[serde(default)]
+    pub delivery_requires_reconnect: bool,
     /// Ascending cloud event order. A local echo replaces its optimistic row.
     pub messages: Vec<ChatMessage>,
     /// Delivery bookkeeping can outlive the optimistic row until acknowledgment.
@@ -115,7 +122,8 @@ pub struct ChatSnapshot {
 }
 
 impl ChatSnapshot {
-    pub fn pending_messages(&self) -> impl Iterator<Item = &OutboxEntry> {
+    /// Optimistic rows whose corresponding cloud events are absent from this window.
+    pub fn visible_pending_messages(&self) -> impl Iterator<Item = &OutboxEntry> {
         self.outbox.iter().filter(|entry| {
             entry.observed_event_id.is_none_or(|id| {
                 self.messages

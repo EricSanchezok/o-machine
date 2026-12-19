@@ -23,3 +23,12 @@ pub enum MessageAttachment {
     Staged { attachment_id: LocalAttachmentId },
     Uploaded { blob: UploadedBlob },
 }
+
+impl std::fmt::Debug for UploadedBlob {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UploadedBlob")
+            .field("has_name", &self.name.is_some())
+            .finish_non_exhaustive()
+    }
+}

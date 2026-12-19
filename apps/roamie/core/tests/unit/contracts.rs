@@ -206,3 +206,30 @@ fn errors_retain_actions_across_serialization() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn profile_media_and_activity_diagnostics_omit_private_identifiers_and_labels() -> TestResult {
+    use o_machine_roamie_core::contract::{bot::BotActivity, machine::MachineProfile};
+    let (_, id) = session()?;
+    let profile = MachineProfile {
+        channel: id.channel,
+        display_name: "private label".into(),
+        planes: proto::PlaneAccess::DATA_ONLY,
+    };
+    let bot = BotActivity {
+        bot_id: proto::BotId::new("bot:private")?,
+        name: "private name".into(),
+        status: proto::store::BotStatus::Running,
+        status_note: Some("private note".into()),
+        updated_at_ms: 1,
+    };
+    let media = UploadedBlob {
+        blob_id: BlobId::new("private")?,
+        mime: "private mime".into(),
+        name: Some("private name".into()),
+    };
+    let diagnostic = format!("{profile:?} {bot:?} {media:?}");
+    assert!(!diagnostic.contains("private"));
+    assert!(diagnostic.contains("Running"));
+    Ok(())
+}
