@@ -5,11 +5,13 @@
 //! Blocking, device-local storage. Keep each connection on a host worker.
 //! The domain never opens a database or accesses platform credentials.
 
-mod cache_repo;
+mod bot_repo;
 mod codec;
 mod database;
 mod error;
 mod history_repo;
+mod media_cache;
+mod media_database;
 mod migrations;
 mod outbox_repo;
 mod secret_vault;

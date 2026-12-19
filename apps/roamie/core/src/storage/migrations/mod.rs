@@ -20,11 +20,16 @@ const APPLICATION_ID: i32 = i32::from_be_bytes(*b"ROAM");
 const MIGRATIONS: &[&str] = &[
     include_str!("sql/0001_initial.sql"),
     include_str!("sql/0002_preferences_and_cache.sql"),
+    include_str!("sql/0003_disposable_media.sql"),
 ];
 
 pub(super) fn initialize(connection: &mut Connection, path: &Path) -> StorageResult<()> {
-    if version(connection)? == MIGRATIONS.len() {
-        return validate_schema(connection, MIGRATIONS.len());
+    let observed = version(connection)?;
+    if observed == MIGRATIONS.len() {
+        return validate_schema(connection, observed);
+    }
+    if observed == 0 {
+        connection.execute_batch("PRAGMA auto_vacuum = INCREMENTAL")?;
     }
     // Recheck under the writer lock. A competing process may already have upgraded.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -80,7 +85,12 @@ fn validate_schema(connection: &Connection, version: usize) -> StorageResult<()>
         "retired_credentials",
     ];
     if version >= 2 {
-        required.extend(["preferences", "media_cache", "bot_activity"]);
+        required.extend(["preferences", "bot_activity"]);
+        required.push(if version == 2 {
+            "media_cache"
+        } else {
+            "retired_media"
+        });
     }
     let mut query = connection
         .prepare("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)")?;

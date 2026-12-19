@@ -68,7 +68,7 @@ impl VaultSlot {
     }
 }
 
-/// Synchronous, non-reentrant host calls on the storage worker. Replacement must
+/// Synchronous host calls on the storage worker. Never reenter that worker. Replacement must
 /// be atomic. A missing item is a successful deletion and reads as `None`.
 pub trait SecretVault: Send + Sync {
     fn read(&self, slot: &VaultSlot) -> Result<Option<SecretBytes>, VaultError>;
@@ -85,13 +85,18 @@ pub enum RemovalStatus {
 }
 
 impl LocalStore {
+    /// Native reads can block. Check the incarnation on both sides of the call,
+    /// including failures, without holding a SQLite transaction across the bridge.
     pub fn read_credential(
-        &mut self,
+        &self,
         pairing: &Pairing,
         kind: CredentialKind,
         vault: &dyn SecretVault,
     ) -> StorageResult<Option<SecretBytes>> {
-        self.with_slot(pairing, kind, |slot| vault.read(slot))
+        pairing.require_current(&self.connection)?;
+        let result = vault.read(&VaultSlot::new(pairing.id, kind));
+        pairing.require_current(&self.connection)?;
+        Ok(result?)
     }
 
     /// Passing `None` revokes the local credential without dropping pending work.
@@ -102,23 +107,16 @@ impl LocalStore {
         value: Option<&SecretBytes>,
         vault: &dyn SecretVault,
     ) -> StorageResult<()> {
-        self.with_slot(pairing, kind, |slot| match value {
-            Some(bytes) => vault.replace(slot, bytes),
-            None => vault.delete(slot),
-        })
-    }
-
-    fn with_slot<T>(
-        &mut self,
-        pairing: &Pairing,
-        kind: CredentialKind,
-        action: impl FnOnce(&VaultSlot) -> Result<T, VaultError>,
-    ) -> StorageResult<T> {
-        // Serialize with retirement across processes. No SQL changes require a
-        // second commit after the native call, and a stale writer cannot recreate a slot.
+        // A writer must finish before retirement can journal deletion. Otherwise
+        // a suspended replacement could recreate an already retired native item.
         let lock = self.write()?;
         pairing.require_current(&lock)?;
-        Ok(action(&VaultSlot::new(pairing.id, kind))?)
+        let slot = VaultSlot::new(pairing.id, kind);
+        match value {
+            Some(bytes) => vault.replace(&slot, bytes)?,
+            None => vault.delete(&slot)?,
+        }
+        Ok(())
     }
 
     pub fn remove_pairing(
@@ -141,9 +139,17 @@ impl LocalStore {
             "INSERT INTO retired_credentials(pairing_id) VALUES (?1)",
             [pairing.id],
         )?;
+        transaction.execute(
+            "INSERT INTO retired_media(pairing_id) VALUES (?1)",
+            [pairing.id],
+        )?;
         transaction.execute("DELETE FROM pairings WHERE pairing_id=?1", [pairing.id])?;
         transaction.commit()?;
-        self.erase_retired(pairing.id, vault)
+        let credentials = self.erase_retired(pairing.id, vault);
+        // A busy cache must never delay vault erasure. The durable record keeps
+        // the cleanup retryable if the cache is currently unavailable.
+        let _ = self.retry_media_cleanup();
+        credentials
     }
 
     /// Run on startup and after unlocking. An interrupted erase can safely run again.

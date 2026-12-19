@@ -122,3 +122,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0052 — Independent mobile contracts and pure state transitions for Roamie](0052-roamie-domain-boundary.md)
 - [0053 — Evidence for hands-free replies on a shared channel](0053-roamie-reply-attribution.md)
 - [0054 — Local durability and credential ownership in Roamie](0054-roamie-local-storage.md)
+- [0055 — Independent lifetime for downloaded Roamie media](0055-roamie-disposable-media.md)

@@ -132,6 +132,7 @@ impl LocalStore {
         media: &[StagedAttachment],
         apply: impl FnOnce(&mut ChatSession) -> crate::Result<T>,
     ) -> StorageResult<T> {
+        outbox_repo::validate_attachments(media)?;
         let mut chat = session.chat.take().ok_or(StorageError::ReloadRequired)?;
         let previous = chat.version().clone();
         let cursor = chat.history_progress().last_synchronized_event_id;

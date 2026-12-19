@@ -1,0 +1,114 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Only the cache database may be rebuilt. Every operation opens the current
+//! file so a process resuming after OS eviction cannot keep an unlinked copy.
+
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use std::{
+    fs::{self, File, TryLockError},
+    path::Path,
+};
+
+use super::{
+    LocalStore, StorageError, StorageResult,
+    database::{ensure_private_file, open_connection, private_directory},
+    migrations::verify_integrity,
+};
+
+const APPLICATION_ID: i32 = i32::from_be_bytes(*b"RMED");
+const SCHEMA_VERSION: i32 = 1;
+const SCHEMA: &str = include_str!("media_schema.sql");
+
+impl LocalStore {
+    /// SQLite coordinates ordinary readers and writers. Only replacement of a
+    /// corrupt file needs exclusive access to the file and its sidecars.
+    pub(super) fn with_media_database<T>(
+        &self,
+        action: impl Fn(&mut Connection) -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        private_directory(&self.media_directory)?;
+        let path = self.media_directory.join("media.sqlite3");
+        ensure_private_file(&self.media_lock_path)?;
+        let guard = File::options()
+            .read(true)
+            .write(true)
+            .open(&self.media_lock_path)?;
+        guard.try_lock_shared().map_err(lock_error)?;
+        let run = || action(&mut open_media_database(&path)?);
+        match run() {
+            Err(StorageError::Corrupt) => {}
+            result => return result,
+        }
+
+        guard.unlock()?;
+        guard.try_lock().map_err(lock_error)?;
+        // A primary pairing check can also report corruption. Confirm that the
+        // cache itself is broken under the exclusive guard before removing files.
+        match open_media_database(&path).and_then(|database| verify_integrity(&database)) {
+            Err(StorageError::Corrupt) => discard_broken_cache(&path)?,
+            result => result?,
+        }
+        run()
+    }
+}
+
+fn lock_error(error: TryLockError) -> StorageError {
+    match error {
+        TryLockError::WouldBlock => StorageError::Busy,
+        TryLockError::Error(error) => error.into(),
+    }
+}
+
+fn open_media_database(path: &Path) -> StorageResult<Connection> {
+    ensure_private_file(path)?;
+    let mut database = open_connection(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    if !initialized(&database)? {
+        // Shrink the disposable file at commit. Only complete, replaceable blobs live here.
+        database.execute_batch("PRAGMA auto_vacuum = FULL")?;
+        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !initialized(&transaction)? {
+            transaction.execute_batch(SCHEMA)?;
+            transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        transaction.commit()?;
+    }
+    Ok(database)
+}
+
+fn initialized(database: &Connection) -> StorageResult<bool> {
+    let (application, version, populated, has_media): (i32, i32, bool, bool) = database.query_row(
+        "SELECT application_id, user_version, EXISTS(SELECT 1 FROM sqlite_schema),
+            EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='media_cache')
+         FROM pragma_application_id, pragma_user_version",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    if (application, version, populated) == (0, 0, false) {
+        return Ok(false);
+    }
+    if application != APPLICATION_ID {
+        return Err(StorageError::ForeignDatabase);
+    }
+    if version > SCHEMA_VERSION {
+        return Err(StorageError::UpgradeRequired);
+    }
+    if version != SCHEMA_VERSION || !has_media {
+        return Err(StorageError::Corrupt);
+    }
+    Ok(true)
+}
+
+fn discard_broken_cache(path: &Path) -> StorageResult<()> {
+    for suffix in ["-journal", "-shm", "-wal", ""] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        match fs::remove_file(file) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            result => result?,
+        }
+    }
+    Ok(())
+}

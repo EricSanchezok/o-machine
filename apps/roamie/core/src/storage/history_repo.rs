@@ -114,7 +114,8 @@ impl LocalStore {
         before: Option<ChannelEventId>,
         limit: usize,
     ) -> StorageResult<CachedHistoryPage> {
-        history_window(&self.connection, pairing, before, limit)
+        let snapshot = self.pairing_snapshot(pairing)?;
+        history_window(&snapshot, pairing, before, limit)
     }
 }
 

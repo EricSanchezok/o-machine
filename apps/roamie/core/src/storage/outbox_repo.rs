@@ -33,6 +33,29 @@ pub struct StagedAttachment {
     pub content: Vec<u8>,
 }
 
+/// Validate supplied bytes without touching session state. Membership in the
+/// newly queued intents can only be established inside the write transaction.
+pub(super) fn validate_attachments(attachments: &[StagedAttachment]) -> StorageResult<()> {
+    let mut seen = BTreeSet::new();
+    for attachment in attachments {
+        let media_type = attachment
+            .mime
+            .parse::<mime::Mime>()
+            .map_err(|_| RoamieError::InvalidAttachment)?;
+        if attachment.content.is_empty()
+            || media_type.type_() == mime::STAR
+            || media_type.subtype() == mime::STAR
+            || !seen.insert((attachment.local_message_id, attachment.attachment_id))
+        {
+            return Err(RoamieError::InvalidAttachment.into());
+        }
+        if attachment.content.len() > proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES {
+            return Err(StorageError::MediaTooLarge);
+        }
+    }
+    Ok(())
+}
+
 impl LocalStore {
     /// Load one upload on demand. Recovery reads metadata only.
     pub fn staged_attachment(
@@ -42,7 +65,7 @@ impl LocalStore {
         attachment_id: LocalAttachmentId,
     ) -> StorageResult<Option<StagedAttachment>> {
         Ok(self
-            .connection
+            .pairing_snapshot(pairing)?
             .query_row(
                 "SELECT mime, name, content FROM staged_attachments
              WHERE pairing_id=?1 AND local_id=?2 AND attachment_id=?3",
@@ -169,14 +192,8 @@ pub(super) fn save_changes(
         )?;
     }
     for attachment in attachments {
-        if !required.remove(&(attachment.local_message_id, attachment.attachment_id))
-            || attachment.mime.trim().is_empty()
-            || attachment.content.is_empty()
-        {
+        if !required.remove(&(attachment.local_message_id, attachment.attachment_id)) {
             return Err(RoamieError::InvalidAttachment.into());
-        }
-        if attachment.content.len() > proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES {
-            return Err(StorageError::MediaTooLarge);
         }
         connection.execute(
             "INSERT INTO staged_attachments(pairing_id, local_id, attachment_id, mime, name, content)

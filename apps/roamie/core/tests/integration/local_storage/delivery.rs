@@ -184,3 +184,80 @@ fn staged_content_survives_eviction_and_is_released_only_with_the_intent() -> Te
     store.transition(&mut restored, |chat| chat.prepare_delivery(local, &next))?;
     Ok(())
 }
+
+#[test]
+fn malformed_media_never_enters_the_transition_or_interrupts_capture() -> TestResult {
+    use o_machine_roamie_core::contract::voice::{VoiceInputFormat, VoiceInteractionMode};
+
+    let root = tempfile::tempdir()?;
+    let mut store = LocalStore::open(&layout(root.path())?)?;
+    let id = identity(1)?;
+    let pairing = register(&mut store, &id)?;
+    let mut environment = online();
+    environment.device.voice.microphone_permitted = true;
+    environment.planes.control = true;
+    let mut session = store.restore_session(&pairing, &id, environment, 10)?;
+    store.transition(&mut session, |chat| {
+        chat.start_voice_capture(
+            VoiceInteractionMode::PushToTalk,
+            VoiceInputFormat::AudioMessage,
+            &id,
+        )
+    })?;
+    let before = session.chat()?.snapshot();
+    let local = LocalMessageId::new(91)?;
+    let attachment_id = LocalAttachmentId::new(2)?;
+    let bytes = |mime: &str, content: Vec<u8>| StagedAttachment {
+        local_message_id: local,
+        attachment_id,
+        mime: mime.into(),
+        name: None,
+        content,
+    };
+    for (media, error) in [
+        (
+            vec![bytes("audio/aac", vec![])],
+            StorageError::Domain(RoamieError::InvalidAttachment),
+        ),
+        (
+            vec![bytes("  ", vec![1])],
+            StorageError::Domain(RoamieError::InvalidAttachment),
+        ),
+        (
+            vec![bytes("audio", vec![1])],
+            StorageError::Domain(RoamieError::InvalidAttachment),
+        ),
+        (
+            vec![bytes("audio/*", vec![1])],
+            StorageError::Domain(RoamieError::InvalidAttachment),
+        ),
+        (
+            vec![bytes("audio/aac", vec![1]), bytes("audio/aac", vec![2])],
+            StorageError::Domain(RoamieError::InvalidAttachment),
+        ),
+        (
+            vec![bytes(
+                "audio/aac",
+                vec![0; proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES + 1],
+            )],
+            StorageError::MediaTooLarge,
+        ),
+    ] {
+        let mut invoked = false;
+        let mut draft = input(local);
+        draft
+            .draft
+            .attachments
+            .push(MessageAttachment::Staged { attachment_id });
+        let result = store.transition_with_media(&mut session, &media, |chat| {
+            invoked = true;
+            chat.enqueue_message(draft, &id)
+        });
+        assert_eq!(result, Err(error));
+        assert!(!invoked);
+        assert_eq!(session.chat()?.snapshot(), before);
+    }
+    store.transition(&mut session, |chat| chat.enqueue_message(input(local), &id))?;
+    assert_eq!(session.chat()?.outbox_entries().len(), 1);
+    Ok(())
+}

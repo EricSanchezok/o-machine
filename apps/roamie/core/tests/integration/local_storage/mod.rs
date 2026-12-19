@@ -6,6 +6,7 @@
 mod credentials;
 mod delivery;
 mod history;
+mod media;
 mod migrations;
 
 use super::harness::{TestResult, online};
