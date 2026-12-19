@@ -8,6 +8,7 @@
 mod bot_repo;
 mod codec;
 mod database;
+mod enrollment;
 mod error;
 mod history_repo;
 mod media_cache;

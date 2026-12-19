@@ -88,6 +88,10 @@ where
     kernel
         .gateway()
         .set_memory_token(credential, TokenPolicy::data_only(source_id.clone()))?;
+    kernel.gateway().set_memory_token(
+        "roamie-operator-fixture",
+        TokenPolicy::full(SourceId::new("test:operator")?),
+    )?;
     let machine_id = kernel
         .gateway()
         .init_ephemeral_identity(None, None, vec![endpoint.clone()])
@@ -111,5 +115,51 @@ where
         },
         result = server.serve_listener(listener) => { result?; Err("gateway stopped early".into()) },
         result = tokio::time::timeout(Duration::from_secs(10), scenario(client, session)) => result?,
+    }
+}
+
+use o_machine_roamie_core::storage::{SecretBytes, SecretVault, VaultError, VaultSlot};
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+#[derive(Default)]
+pub(crate) struct DeviceVault {
+    pub(crate) locked: AtomicBool,
+    items: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl DeviceVault {
+    pub(crate) fn unlocked(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, Vec<u8>>>, VaultError> {
+        if self.locked.load(Ordering::Relaxed) {
+            return Err(VaultError::Locked);
+        }
+        self.items.lock().map_err(|_| VaultError::Unavailable)
+    }
+}
+
+impl SecretVault for DeviceVault {
+    fn read(&self, slot: &VaultSlot) -> Result<Option<SecretBytes>, VaultError> {
+        self.unlocked()?
+            .get(slot.account())
+            .cloned()
+            .map(SecretBytes::new)
+            .transpose()
+    }
+    fn replace(&self, slot: &VaultSlot, secret: &SecretBytes) -> Result<(), VaultError> {
+        self.unlocked()?
+            .insert(slot.account().into(), secret.expose().to_vec());
+        Ok(())
+    }
+    fn delete(&self, slot: &VaultSlot) -> Result<(), VaultError> {
+        self.unlocked()?.remove(slot.account());
+        Ok(())
     }
 }

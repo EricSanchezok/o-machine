@@ -57,8 +57,15 @@ pub struct Preferences {
 impl LocalStore {
     /// Register metadata after the host verifies a pairing. Credentials have a separate lifetime.
     pub fn register_pairing(&mut self, profile: MachineProfile) -> StorageResult<Pairing> {
-        let id = random_id()?;
-        let inserted = self.connection.execute(
+        Self::insert_pairing(&self.connection, random_id()?, profile)
+    }
+
+    pub(super) fn insert_pairing(
+        connection: &Connection,
+        id: [u8; 16],
+        profile: MachineProfile,
+    ) -> StorageResult<Pairing> {
+        let inserted = connection.execute(
             "INSERT INTO pairings(pairing_id, machine_id, source_id, display_name, planes)
              VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(machine_id, source_id) DO NOTHING",
             params![

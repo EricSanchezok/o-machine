@@ -163,7 +163,15 @@ impl ChatSession {
         if self.environment == next {
             return Ok(None);
         }
-        self.require_recoverable_identity()?;
+        // OS facts can change while a credential remains blocked. No host
+        // observation can revive or extend the authority of a retired session.
+        if next.authentication != self.environment.authentication
+            || next.planes != self.environment.planes
+            || next.signal != self.environment.signal
+            || next.data != self.environment.data
+        {
+            self.require_recoverable_identity()?;
+        }
         if self.environment.authentication == AuthenticationState::Expired
             && next.authentication == AuthenticationState::Authenticated
         {

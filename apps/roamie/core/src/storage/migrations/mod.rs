@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0001_initial.sql"),
     include_str!("sql/0002_preferences_and_cache.sql"),
     include_str!("sql/0003_disposable_media.sql"),
+    include_str!("sql/0004_pairing_routes.sql"),
 ];
 
 pub(super) fn initialize(connection: &mut Connection, path: &Path) -> StorageResult<()> {
@@ -91,6 +92,9 @@ fn validate_schema(connection: &Connection, version: usize) -> StorageResult<()>
         } else {
             "retired_media"
         });
+    }
+    if version >= 4 {
+        required.extend(["pairing_routes", "pending_enrollments"]);
     }
     let mut query = connection
         .prepare("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)")?;

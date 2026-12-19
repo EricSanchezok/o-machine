@@ -2,4 +2,132 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Mobile OS lifecycle coordinator: `on_foreground`, `on_background`, `on_network_change`, and `on_memory_warning`.
+//! Only the host supplies OS facts. Authentication and connection state are owned here.
+
+use super::{RoamieRuntime, RuntimeResult, worker::Resources};
+use crate::{
+    RoamieError,
+    contract::lifecycle::{ApplicationState, DeviceCapabilities, NetworkState},
+    storage::RemovalStatus,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostState {
+    pub application: ApplicationState,
+    pub network: NetworkState,
+    pub device: DeviceCapabilities,
+}
+
+impl HostState {
+    pub(super) fn can_connect(self) -> bool {
+        self.application == ApplicationState::Foreground && self.network != NetworkState::Offline
+    }
+
+    pub(super) fn require_online(self) -> RuntimeResult<()> {
+        if !self.can_connect() {
+            return Err(RoamieError::NetworkUnavailable.into());
+        }
+        Ok(())
+    }
+}
+
+impl Resources {
+    pub(super) fn cleanup(&mut self) -> RuntimeResult<()> {
+        self.store.retire_incomplete_enrollments()?;
+        let credentials = self.store.retry_credential_cleanup(self.vault.as_ref())?;
+        self.store.retry_media_cleanup()?;
+        if let RemovalStatus::CredentialsPending(error) = credentials {
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn maintain(&mut self) -> RuntimeResult<u32> {
+        let cleanup = self.cleanup();
+        let remaining_free_pages = self.store.reclaim_unused_space()?;
+        cleanup?;
+        Ok(remaining_free_pages)
+    }
+}
+
+impl RoamieRuntime {
+    /// Inactive can be a transient OS interruption. Background closes network work.
+    pub async fn update_host(&self, host: HostState) -> RuntimeResult<()> {
+        self.call(move |worker| {
+            let previous = worker.resources.host;
+            worker.resources.host = host;
+            if previous.can_connect() && !host.can_connect() {
+                worker.resources.cancel_pairing();
+            }
+            let Some(session) = worker.active.as_mut() else {
+                return Ok(());
+            };
+            let mut environment = session.stored.chat()?.environment();
+            let suspended = host.application == ApplicationState::Background
+                || host.network == NetworkState::Offline;
+            let terminal = session.last_error.is_some_and(|error| !error.transient());
+            if suspended {
+                let error = session.last_error.filter(|error| !error.transient());
+                return session.disconnect(&mut worker.resources, error);
+            }
+            if host.can_connect()
+                && !previous.can_connect()
+                && session.transport.is_none()
+                && !terminal
+            {
+                return worker.resume();
+            }
+            environment.application = host.application;
+            environment.network = host.network;
+            environment.device = host.device;
+            session.update_environment(&mut worker.resources, environment)
+        })
+        .await
+    }
+
+    /// Notify a change of route even if both paths report online, such as Wi-Fi to cellular.
+    pub async fn on_network_path_changed(&self) -> RuntimeResult<()> {
+        self.call(super::worker::Worker::resume).await
+    }
+
+    /// Retry protected storage after first unlock without reviving a revoked identity.
+    pub async fn on_unlocked(&self) -> RuntimeResult<()> {
+        self.call(|worker| {
+            let cleanup = worker.resources.cleanup();
+            worker.maintenance_error = cleanup.as_ref().err().copied();
+            if let Some(session) = &mut worker.active
+                && session.last_error == Some(crate::storage::VaultError::Locked.into())
+            {
+                session.last_error = None;
+                worker.resume()?;
+            }
+            cleanup
+        })
+        .await
+    }
+
+    pub async fn on_memory_warning(&self, retain_latest: usize) -> RuntimeResult<usize> {
+        self.call(move |worker| {
+            let Some(session) = worker.active.as_mut() else {
+                return Ok(0);
+            };
+            Ok(worker
+                .resources
+                .store
+                .transition(&mut session.stored, |chat| {
+                    chat.trim_synchronized_history(retain_latest, &session.id)
+                })?)
+        })
+        .await
+    }
+
+    /// Run cleanup and a compaction pass. Return the remaining number of free pages.
+    pub async fn maintain_storage(&self) -> RuntimeResult<u32> {
+        self.call(|worker| {
+            let result = worker.resources.maintain();
+            worker.maintenance_error = result.as_ref().err().copied();
+            result
+        })
+        .await
+    }
+}

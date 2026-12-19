@@ -123,3 +123,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0053 — Evidence for hands-free replies on a shared channel](0053-roamie-reply-attribution.md)
 - [0054 — Local durability and credential ownership in Roamie](0054-roamie-local-storage.md)
 - [0055 — Independent lifetime for downloaded Roamie media](0055-roamie-disposable-media.md)
+- [0056 — Session ownership and durable synchronization in Roamie](0056-roamie-session-runtime.md)

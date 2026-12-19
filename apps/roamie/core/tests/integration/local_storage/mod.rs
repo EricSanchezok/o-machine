@@ -53,7 +53,7 @@ pub(super) fn register(store: &mut LocalStore, id: &SessionId) -> TestResult<Pai
     })?)
 }
 
-fn input(local_message_id: LocalMessageId) -> SendMessageInput {
+pub(super) fn input(local_message_id: LocalMessageId) -> SendMessageInput {
     SendMessageInput {
         priority: proto::Priority::High,
         local_message_id,

@@ -10,3 +10,4 @@ mod harness;
 mod local_storage;
 mod pairing_and_session;
 mod push_and_extensions;
+mod runtime;

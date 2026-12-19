@@ -9,7 +9,7 @@ pub mod contract;
 mod domain;
 pub mod error;
 pub mod layout;
-mod runtime;
+pub mod runtime;
 pub mod storage;
 
 pub use domain::ChatSession;

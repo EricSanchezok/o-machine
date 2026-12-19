@@ -31,7 +31,7 @@ use proto::{
     wire::DataServerFrame,
 };
 
-struct OrdinaryReply;
+pub(super) struct OrdinaryReply;
 
 #[async_trait]
 impl Oracle for OrdinaryReply {
@@ -53,8 +53,13 @@ impl Oracle for OrdinaryReply {
         request: InferRequest<'_>,
         _: &dyn BlobStore,
         _: &CancelToken,
-        _: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+        emit: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     ) -> kernel::Result<InferOutcome> {
+        // Exercise a burst larger than the runtime inbox before the send receipt.
+        for _ in 0..32 {
+            emit(InferDelta::Reasoning("internal reasoning"));
+            emit(InferDelta::Text("uncommitted text"));
+        }
         let mut turn = AssistantTurn::default();
         let sent = request.context.items.iter().any(
             |item| matches!(item, EventKind::CapabilityResult { call_id, .. } if call_id == "emit"),
@@ -73,18 +78,7 @@ impl Oracle for OrdinaryReply {
         Ok(InferOutcome {
             turn,
             finish_reason,
-            usage: Usage {
-                model: request.model.into(),
-                vendor: "test".into(),
-                input_tokens: 80,
-                output_tokens: 20,
-                cached_read_tokens: 0,
-                cached_write_tokens: 0,
-                reasoning_tokens: 0,
-                cost_usd: None,
-                ttft_ms: Some(2),
-                latency_ms: 8,
-            },
+            usage: test_usage(request.model),
         })
     }
 }
@@ -159,5 +153,90 @@ async fn ordinary_unquoted_answer_plays_once_from_its_confirmed_channel_event() 
         connection.close().await;
         Ok(())
     })
+    .await
+}
+
+fn test_usage(model: &str) -> Usage {
+    Usage {
+        model: model.into(),
+        vendor: "test".into(),
+        input_tokens: 80,
+        output_tokens: 20,
+        cached_read_tokens: 0,
+        cached_write_tokens: 0,
+        reasoning_tokens: 0,
+        cost_usd: None,
+        ttft_ms: Some(2),
+        latency_ms: 8,
+    }
+}
+
+struct WaitingForCancellation;
+
+#[async_trait]
+impl Oracle for WaitingForCancellation {
+    fn model(&self, name: &str) -> Option<ModelSpec> {
+        OrdinaryReply.model(name)
+    }
+    fn models(&self) -> Vec<ModelSpec> {
+        OrdinaryReply.models()
+    }
+
+    async fn infer(
+        &self,
+        request: InferRequest<'_>,
+        _: &dyn BlobStore,
+        cancel: &CancelToken,
+        _: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
+    ) -> kernel::Result<InferOutcome> {
+        cancel.cancelled().await;
+        Ok(InferOutcome {
+            turn: AssistantTurn::default(),
+            usage: test_usage(request.model),
+            finish_reason: FinishReason::Cancelled,
+        })
+    }
+}
+
+#[tokio::test]
+async fn runtime_only_cancels_a_bound_turn_and_waits_for_remote_completion() -> TestResult {
+    use crate::{
+        local_storage::{input, layout},
+        runtime::{enroll, host, open, operator, wait_until},
+    };
+    use o_machine_roamie_core::{RoamieError, contract::identifiers::TurnId};
+    run_gateway(
+        Some(Arc::new(WaitingForCancellation)),
+        |client, id| async move {
+            let root = tempfile::tempdir()?;
+            let runtime = open(&layout(root.path())?, Arc::default(), host()).await?;
+            let pairing = enroll(
+                &runtime,
+                &operator(&client, &id)?,
+                sdk::CreatePairingRequest::full(None),
+            )
+            .await?;
+            let session = runtime.activate(&pairing).await?;
+            wait_until(&runtime, |_| true).await?;
+            assert_eq!(
+                session.cancel_turn(TurnId::new(99)?).await,
+                Err(RoamieError::CancellationUnavailable.into())
+            );
+            session
+                .enqueue(input(LocalMessageId::new(7)?), vec![])
+                .await?;
+            let active = wait_until(&runtime, |s| !s.chat.active_trajectories.is_empty()).await?;
+            let turn = active.chat.active_trajectories[0].turn_id;
+            session.cancel_turn(turn).await?;
+            let finished = wait_until(&runtime, |s| s.chat.active_trajectories.is_empty()).await?;
+            assert_eq!(active.version.session_id, finished.version.session_id);
+            assert_eq!(
+                session.cancel_turn(turn).await,
+                Err(RoamieError::CancellationUnavailable.into())
+            );
+            runtime.shutdown().await?;
+            Ok(())
+        },
+    )
     .await
 }

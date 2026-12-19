@@ -2,7 +2,37 @@
 
 Roamie is O-Machine’s iOS and Android companion. Its [Rust library](core/src/lib.rs) owns the mobile conversation model. Production code uses the shared protocol and client SDK boundary. The [architecture decision](../../docs/decisions/0052-roamie-domain-boundary.md) explains the separation from the desktop host.
 
-## Session integration
+## Mobile runtime
+
+Use [`RoamieRuntime`](core/src/runtime/mod.rs) as the host entry point. [ADR 0056](../../docs/decisions/0056-roamie-session-runtime.md) defines ownership and the [runtime contract](../../docs/specs/0046-roamie-runtime.md) covers suspension and delivery.
+
+### Start and select a machine
+
+1. Call `RoamieRuntime::open` inside a Tokio runtime with I/O and timers enabled. Keep that executor running through `shutdown`. Supply the resolved [storage roots](#opening-local-storage), a [native vault](#credentials-and-cleanup), current [host facts](core/src/runtime/lifecycle.rs), `RuntimeConfig` and a nonblocking audio sink. The sink runs on the storage worker. Post its request to the native audio queue and return immediately.
+2. Call `pairings` to list known devices. For a new device call [`pair`](core/src/runtime/machine.rs) with the scanned URI, mobile platform and optional device label. A preview never authorizes a connection. Pairing redeems a single-use ticket, requires Data access and rejects extension identities. A ticket may already be consumed if native storage fails or the request is interrupted. Obtain a fresh ticket when redemption is uncertain.
+3. Call `activate` for the selected pairing. The returned `SessionHandle` owns one generation. Activation verifies local credential availability and restores disk state. Online authentication and catch-up run asynchronously. A profile migrated from schema v3 needs `set_endpoints` once before activation. Endpoint changes take effect on the next connection.
+4. Observe `subscribe().latest()` and subsequent `changed()` calls on the same subscription. Compare the version's session ID before comparing projection revisions. Use `current_session()` after a generation change. A `StaleSession` error invalidates the old handle and all its callbacks. Use `snapshot` for a full refresh after a gap.
+5. Use `SessionHandle::end` to close the active session or `remove_pairing` to retire the device. The latter refuses pending sends. Call `shutdown` before stopping the host executor.
+
+The SDK verifies a live machine challenge and pins the endpoint identity. For Control-capable tokens the runtime also compares the source and machine returned by `token.whoami`. Data-only tokens rely on the source assigned at redemption and the pairing's private vault slot. Never substitute a token from another source. A rejected handshake, revocation or identity mismatch stops automatic reconnection.
+
+### Deliver and observe
+
+Pass a stable local message ID to [`enqueue`](core/src/runtime/chat.rs). Its receipt confirms the local commit. The worker requests history from the durable cursor, uploads staged content and sends queued messages in insertion order. A retry preserves the original key. Isolated refusals remain visible for `discard_unsent`. On an interrupted write, refresh the session and check that ID before resubmission.
+
+Control access enables [attachments and media](core/src/runtime/blob.rs). Supply exactly the staged parts of each new message. The worker loads only the current upload slots, up to four. A failed upload preserves the staged bytes. Inspect `upload_error` for the affected part and call `retry_uploads` after resolving a persistent error. The ordered queue waits for earlier unresolved parts. `media` checks the local cache before fetching. `clear_media_cache` preserves staged uploads.
+
+A separate [Signal subscription](core/src/runtime/bot/mod.rs) refreshes Bot activity after connection, changes and missed signals. Read `bot_activity` after `bot_revision` changes. [Control queries](core/src/runtime/control.rs) expose service discovery, model choices and context occupancy. `cancel_turn` accepts one eligible trajectory and leaves completion to the Data stream. A saturated request limit returns `AtCapacity`.
+
+Dispatch [audio callbacks](core/src/runtime/voice.rs) with the original handle and operation ID. Use `submit_transcript` or `submit_recording` for the result. An audio request is a one-shot effect. Never replay it from a snapshot. A hands-free wait expires without starting another recording.
+
+### Lifecycle
+
+Call `update_host` whenever application, network or device facts change. Inactive can preserve a transient interruption. Background or offline stops network tasks. The next foreground connection rereads the vault and durable queue under a fresh generation. Use `on_network_path_changed` when a route changes without an offline interval. Use `on_unlocked` to retry deferred credential cleanup and resume a selected session blocked on a locked vault.
+
+Use `load_earlier` with the exclusive oldest loaded event ID. Use `on_memory_warning` to trim recoverable rows. The worker attempts cleanup at startup and schedules [space reclamation](#cache-and-maintenance) during idle periods. `maintain_storage` runs an explicit pass and returns the remaining free pages. Inspect `maintenance_error` independently of delivery.
+
+## Lower-level session integration
 
 Supply a verified machine and channel, a fresh session generation and the host environment. Route observations to one [`ChatSession`](core/src/domain/mod.rs) in order through a [`StoredSession`](core/src/storage/session.rs). Keep the original session ID on every asynchronous completion. The [domain contract](../../docs/specs/0042-roamie-domain-contracts.md) and [reliability contract](../../docs/specs/0043-roamie-session-reliability.md) define the observable guarantees.
 
@@ -63,8 +93,8 @@ Execute each [voice effect](core/src/contract/voice.rs) once and return native c
 ## Boundaries
 
 - [`core/src/contract`](core/src/contract/mod.rs) defines mobile values. [`core/src/domain`](core/src/domain/mod.rs) implements synchronous transitions. The host supplies [separate directories](core/src/layout.rs) and device facts.
-- [`storage`](core/src/storage/mod.rs) owns durable local state. [`runtime`](core/src/runtime/mod.rs) reserves SDK connections, uploads and platform scheduling. The domain runs without those adapters.
-- [`ffi`](ffi/) provides the credential callback. Session bindings and the host runtime remain separate integration work. [`mobile`](mobile/) contains the React Native and Expo host scaffold, including native audio and platform targets. [`scripts`](scripts/) holds the build and binding scaffolding.
+- [`storage`](core/src/storage/mod.rs) owns durable local state. [`runtime`](core/src/runtime/mod.rs) owns SDK connections, uploads and platform scheduling. The domain runs without those adapters.
+- [`ffi`](ffi/) provides the credential callback. The native shell owns the executor, session bindings and audio dispatch. [`mobile`](mobile/) contains the React Native and Expo host scaffold, including native audio and platform targets. [`scripts`](scripts/) holds the build and binding scaffolding.
 - [Push delivery](../../extensions/push/README.md) is an optional service. The conversation model can run with neither notification permission nor a Signal connection.
 
 ## Local verification
@@ -77,6 +107,6 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
 ```
 
-The [unit suite](core/tests/unit/main.rs) exercises the model without I/O. The [delivery tests](core/tests/integration/chat_and_outbox.rs) use the real SDK, an isolated loopback gateway and a temporary mobile database. The [storage suite](core/tests/integration/local_storage/mod.rs) uses isolated files and an injected vault. The [voice test](core/tests/integration/bots_and_voice.rs) runs Foreground with a scripted Oracle. No mobile device or provider credential is required.
+The [unit suite](core/tests/unit/main.rs) exercises the model without I/O. The [delivery tests](core/tests/integration/chat_and_outbox.rs) use the real SDK, an isolated loopback gateway and a temporary mobile database. The [storage suite](core/tests/integration/local_storage/mod.rs) uses isolated files and an injected vault. The [voice test](core/tests/integration/bots_and_voice.rs) runs Foreground with a scripted Oracle. The [runtime tests](core/tests/integration/runtime/mod.rs) cover the public worker API and the [pairing suite](core/tests/integration/pairing_and_session.rs) redeems single-use tickets. No mobile device or provider credential is required.
 
 For native verification, generate Swift and Kotlin bindings from the mobile dynamic library with the matching [UniFFI](https://mozilla.github.io/uniffi-rs/latest/types/callback_interfaces.html) version. Compile both adapters against those bindings and run the [unlock tests](mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/CredentialDirectoryTest.kt) and [JVM envelope tests](mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/CredentialEnvelopeTest.kt). A signed app and extension must still verify shared access, locked-device behavior, rotation and deletion using disposable credentials on both platforms.

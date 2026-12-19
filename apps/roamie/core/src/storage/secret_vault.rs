@@ -52,7 +52,7 @@ pub enum CredentialKind {
 pub struct VaultSlot(String);
 
 impl VaultSlot {
-    fn new(pairing_id: [u8; 16], kind: CredentialKind) -> Self {
+    pub(super) fn new(pairing_id: [u8; 16], kind: CredentialKind) -> Self {
         let suffix = match kind {
             CredentialKind::BearerToken => "bearer",
             CredentialKind::PushPrivateKey => "push",

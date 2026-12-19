@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::{LocalStore, TestResult, database_path, identity, input, layout, online, register};
+use crate::harness::DeviceVault;
 use o_machine_roamie_core::{
     contract::identifiers::LocalMessageId,
     storage::{
@@ -11,47 +12,9 @@ use o_machine_roamie_core::{
     },
 };
 use std::{
-    collections::BTreeMap,
     fs,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Mutex, atomic::Ordering},
 };
-
-#[derive(Default)]
-struct DeviceVault {
-    locked: AtomicBool,
-    items: Mutex<BTreeMap<String, Vec<u8>>>,
-}
-
-impl DeviceVault {
-    fn unlocked(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, Vec<u8>>>, VaultError> {
-        if self.locked.load(Ordering::Relaxed) {
-            return Err(VaultError::Locked);
-        }
-        self.items.lock().map_err(|_| VaultError::Unavailable)
-    }
-}
-
-impl SecretVault for DeviceVault {
-    fn read(&self, slot: &VaultSlot) -> Result<Option<SecretBytes>, VaultError> {
-        self.unlocked()?
-            .get(slot.account())
-            .cloned()
-            .map(SecretBytes::new)
-            .transpose()
-    }
-    fn replace(&self, slot: &VaultSlot, secret: &SecretBytes) -> Result<(), VaultError> {
-        self.unlocked()?
-            .insert(slot.account().into(), secret.expose().to_vec());
-        Ok(())
-    }
-    fn delete(&self, slot: &VaultSlot) -> Result<(), VaultError> {
-        self.unlocked()?.remove(slot.account());
-        Ok(())
-    }
-}
 
 #[test]
 fn locked_cleanup_survives_restart_and_never_targets_a_replacement() -> TestResult {

@@ -97,6 +97,10 @@ fn authentication_recovery_requires_new_evidence() -> TestResult {
             chat.enqueue_message(send(LocalMessageId::new(1)?, "hello"), &current),
             Err(error)
         );
+        let mut offline = environment;
+        offline.network = NetworkState::Offline;
+        chat.update_environment(offline, &current)?;
+        assert_eq!(chat.environment().authentication, authentication);
         assert_eq!(chat.update_environment(online(), &current), Err(error));
         assert_eq!(error.recovery_action(), recovery);
         let result = chat.reconnect(current.successor(current.channel.clone())?, online());
