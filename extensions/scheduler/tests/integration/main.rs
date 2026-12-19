@@ -960,18 +960,24 @@ async fn scenario_3_signal_or_timeout_race_watch_and_payload_filter() -> TestRes
         "matching custom signal must wake Bot with <trigger_signal_payload>"
     );
 
-    let active = h
-        .admin
-        .scheduler_job_list(&JobListRequest {
-            status: JobStatusFilter::Active,
-            bot_id: Some(bot.id.clone()),
-            ..JobListRequest::default()
-        })
-        .await?;
-    assert!(
-        active.jobs.is_empty(),
-        "one-shot signal watch must complete on match"
-    );
+    // Wait for `execute_job_locked` to finish committing the post-dispatch `Completed` state
+    // (the fast MockOracle Bot turn can complete before `record_run_and_update_job` commits).
+    wait_until(
+        Duration::from_secs(10),
+        "one-shot signal watch to complete on match",
+        || async {
+            let active = h
+                .admin
+                .scheduler_job_list(&JobListRequest {
+                    status: JobStatusFilter::Active,
+                    bot_id: Some(bot.id.clone()),
+                    ..JobListRequest::default()
+                })
+                .await?;
+            Ok(active.jobs.is_empty().then_some(()))
+        },
+    )
+    .await?;
 
     h.shutdown().await;
     Ok(())
