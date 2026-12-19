@@ -90,6 +90,16 @@ impl fmt::Debug for ChatMessage {
     }
 }
 
+/// A speculative result can still be discarded before it takes effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionStep {
+    Running,
+    Staged,
+    Succeeded,
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrajectoryState {
     pub turn_id: TurnId,
@@ -97,6 +107,11 @@ pub struct TrajectoryState {
     /// The turn also includes an input outside the visible channel.
     #[serde(default)]
     pub has_other_triggers: bool,
+    /// Capability phases in first observation order for this attempt only.
+    #[serde(default)]
+    pub steps: Vec<ExecutionStep>,
+    #[serde(default)]
+    pub steps_truncated: bool,
     pub rebase_count: u32,
     pub failed: bool,
 }
@@ -121,15 +136,103 @@ pub struct ChatSnapshot {
     pub active_trajectories: Vec<TrajectoryState>,
 }
 
+/// One visible row borrows the snapshot. No extra transcript or media copies.
+#[derive(Debug)]
+pub enum RowContent<'a> {
+    Channel(&'a ChatMessage),
+    Pending(&'a OutboxEntry),
+}
+
+#[derive(Debug)]
+pub struct QuotedMessage<'a> {
+    pub target: MessageReference,
+    /// The referenced event may be outside the current window.
+    pub loaded: Option<&'a ChatMessage>,
+}
+
+#[derive(Debug)]
+pub struct ConversationRow<'a> {
+    pub content: RowContent<'a>,
+    pub quote: Option<QuotedMessage<'a>>,
+    /// Several inputs can point to the same turn. Use its ID for targeted actions.
+    pub trajectories: Vec<&'a TrajectoryState>,
+}
+
+impl TrajectoryState {
+    pub(crate) fn allows_targeted_cancel(&self) -> bool {
+        !self.has_other_triggers && !self.failed && !self.trigger_event_ids.is_empty()
+    }
+}
+
+impl super::events::SessionSnapshot {
+    /// Presentation hint only. The runtime checks the current turn again at dispatch.
+    pub fn can_cancel_turn(&self, turn_id: TurnId) -> bool {
+        self.environment.planes.control
+            && self.environment.require_delivery_connection().is_ok()
+            && self
+                .chat
+                .active_trajectories
+                .iter()
+                .any(|turn| turn.turn_id == turn_id && turn.allows_targeted_cancel())
+    }
+
+    /// Join visible messages with their reply targets and active turns in one pass.
+    /// Turns whose triggers are outside the window remain in `active_trajectories`.
+    pub fn conversation_rows(&self) -> impl Iterator<Item = ConversationRow<'_>> {
+        let mut by_trigger = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for turn in &self.chat.active_trajectories {
+            for event_id in &turn.trigger_event_ids {
+                by_trigger.entry(*event_id).or_default().push(turn);
+            }
+        }
+        self.chat
+            .messages
+            .iter()
+            .map(RowContent::Channel)
+            .chain(
+                self.chat
+                    .visible_pending_messages()
+                    .map(RowContent::Pending),
+            )
+            .map(move |content| {
+                let (reply_to, trajectories) = match content {
+                    RowContent::Channel(message) => (
+                        message.reply_to,
+                        by_trigger.remove(&message.event_id).unwrap_or_default(),
+                    ),
+                    RowContent::Pending(entry) => (entry.message.reply_to, Vec::new()),
+                };
+                let quote = reply_to.map(|event_id| QuotedMessage {
+                    target: MessageReference {
+                        channel: self.version.session_id.channel.clone(),
+                        event_id,
+                    },
+                    loaded: self.chat.message(event_id),
+                });
+                ConversationRow {
+                    content,
+                    quote,
+                    trajectories,
+                }
+            })
+    }
+}
+
 impl ChatSnapshot {
+    fn message(&self, event_id: ChannelEventId) -> Option<&ChatMessage> {
+        let index = self
+            .messages
+            .binary_search_by_key(&event_id, |message| message.event_id)
+            .ok()?;
+        self.messages.get(index)
+    }
+
     /// Optimistic rows whose corresponding cloud events are absent from this window.
     pub fn visible_pending_messages(&self) -> impl Iterator<Item = &OutboxEntry> {
         self.outbox.iter().filter(|entry| {
-            entry.observed_event_id.is_none_or(|id| {
-                self.messages
-                    .binary_search_by_key(&id, |message| message.event_id)
-                    .is_err()
-            })
+            entry
+                .observed_event_id
+                .is_none_or(|id| self.message(id).is_none())
         })
     }
 }

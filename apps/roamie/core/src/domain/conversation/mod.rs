@@ -101,6 +101,10 @@ impl ChatSession {
         self.conversation.messages.values()
     }
 
+    pub(crate) fn loaded_message(&self, id: ChannelEventId) -> Option<&ChatMessage> {
+        self.conversation.message(id)
+    }
+
     pub fn outbox_entries(
         &self,
     ) -> impl DoubleEndedIterator<Item = &OutboxEntry> + ExactSizeIterator {

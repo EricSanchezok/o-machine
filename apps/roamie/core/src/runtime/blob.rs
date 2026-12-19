@@ -19,8 +19,31 @@ use crate::{
 };
 use proto::{BlobId, event::BlobData};
 use sdk::OMachineClient;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::time::Instant;
+
+/// The SDK places the ID directly into the request path.
+pub(super) fn validate_blob_path(id: &BlobId) -> RuntimeResult<()> {
+    if matches!(id.as_str(), "." | "..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+    {
+        return Err(RoamieError::InvalidAttachment.into());
+    }
+    Ok(())
+}
+
+pub(super) fn content_id(digest: &sha2::digest::Output<Sha256>) -> String {
+    use std::fmt::Write;
+    let mut value = String::with_capacity(71);
+    value.push_str("sha256:");
+    for byte in digest {
+        let _ = write!(value, "{byte:02x}");
+    }
+    value
+}
 
 pub(super) struct UploadResult {
     id: UploadId,
@@ -31,13 +54,26 @@ pub(super) struct UploadResult {
 async fn upload(
     client: Arc<OMachineClient>,
     staged: StagedAttachment,
+    operation: super::uploads::InFlight,
+    wake: Arc<tokio::sync::Notify>,
 ) -> RuntimeResult<UploadedBlob> {
     let expected = staged.content.len();
+    let (staged, expected_id) = tokio::task::spawn_blocking(move || {
+        let expected_id = content_id(&Sha256::digest(&staged.content));
+        (staged, expected_id)
+    })
+    .await
+    .map_err(|_| RuntimeError::RuntimeUnavailable)?;
     let receipt = client
         .blobs()
-        .upload(BlobData::new(staged.mime, staged.name, staged.content))
+        .upload_with_progress(
+            BlobData::new(staged.mime, staged.name, staged.content),
+            move |bytes, _| operation.report(bytes, &wake),
+        )
         .await?;
-    if usize::try_from(receipt.size_bytes).ok() != Some(expected) || receipt.mime.trim().is_empty()
+    if receipt.id.as_str() != expected_id
+        || usize::try_from(receipt.size_bytes).ok() != Some(expected)
+        || receipt.mime.trim().is_empty()
     {
         return Err(RuntimeError::Protocol);
     }
@@ -113,16 +149,32 @@ impl Session {
                 );
                 continue;
             }
-            let staged = resources
-                .store
-                .staged_attachment(&self.pairing, id.message, id.attachment)?
-                .ok_or(StorageError::ReloadRequired)?;
-            let (attempt, cancel) = self.uploads.start(id)?;
+            let budget = self
+                .uploads
+                .body_budget(resources.config.upload_memory_budget_bytes);
+            let staged = match resources.store.load_staged_with_budget(
+                &self.pairing,
+                id.message,
+                id.attachment,
+                budget,
+            ) {
+                Err(StorageError::MediaTooLarge)
+                    if budget < proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES =>
+                {
+                    self.uploads.defer_until_release();
+                    break;
+                }
+                result => result?.ok_or(StorageError::ReloadRequired)?,
+            };
+            let operation = self.uploads.start(id, staged.content.len())?;
+            let attempt = operation.attempt;
+            let cancel = operation.cancel.clone();
+            let wake = Arc::clone(&resources.upload_progress_changed);
             let client = Arc::clone(&link.client);
             link.spawn(async move {
                 let result = tokio::select! {
                     () = cancel.cancelled() => Err(RoamieError::OperationCancelled.into()),
-                    response = upload(client, staged) => response,
+                    response = upload(client, staged, operation, wake) => response,
                 };
                 Observation::Uploaded(UploadResult {
                     id,
@@ -177,66 +229,6 @@ impl SessionHandle {
         self.call(|session, _| {
             session.uploads.retry_all();
             Ok(())
-        })
-        .await
-    }
-
-    pub async fn clear_media_cache(&self) -> RuntimeResult<usize> {
-        self.call(|session, resources| Ok(resources.store.clear_media_cache(&session.pairing)?))
-            .await
-    }
-
-    /// Read a downloaded blob offline when present. A cache write failure cannot lose a successful fetch.
-    pub async fn media(&self, id: BlobId) -> RuntimeResult<Vec<u8>> {
-        let lookup = id.clone();
-        let cached = self
-            .call(move |session, resources| {
-                session
-                    .stored
-                    .chat()?
-                    .environment()
-                    .require_authenticated()?;
-                match resources.store.cached_media(&session.pairing, &lookup) {
-                    Ok(hit) => Ok(hit),
-                    Err(StorageError::PairingRemoved) => Err(StorageError::PairingRemoved.into()),
-                    Err(_) => Ok(None),
-                }
-            })
-            .await?;
-        if let Some(bytes) = cached {
-            return Ok(bytes);
-        }
-        let source = id.clone();
-        let content = self
-            .control(move |client| async move {
-                let size = client.blobs().head(&source).await?.size_bytes;
-                if size == 0 || size > proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES as u64 {
-                    return Err(StorageError::MediaTooLarge.into());
-                }
-                let (bytes, total) = client.blobs().download_range(&source, 0, size - 1).await?;
-                if size != total || bytes.len() as u64 != size {
-                    return Err(RuntimeError::Protocol);
-                }
-                Ok(bytes.to_vec())
-            })
-            .await?;
-        self.call(move |session, resources| {
-            session
-                .stored
-                .chat()?
-                .environment()
-                .require_delivery_connection()?;
-            if content.len() <= resources.config.media_budget_bytes
-                && let Err(StorageError::PairingRemoved) = resources.store.cache_media(
-                    &session.pairing,
-                    &id,
-                    &content,
-                    resources.config.media_budget_bytes,
-                )
-            {
-                return Err(StorageError::PairingRemoved.into());
-            }
-            Ok(content)
         })
         .await
     }

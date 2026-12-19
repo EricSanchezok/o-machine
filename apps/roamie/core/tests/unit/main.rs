@@ -11,6 +11,7 @@ mod cached_history;
 mod channel_history;
 mod chat_reducer;
 mod contracts;
+mod conversation_rows;
 mod delivery_errors;
 mod fixtures;
 mod machine_identity;

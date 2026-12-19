@@ -22,7 +22,11 @@ tempfile = "3.27"
 zeroize = "1.9"
 uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
 indexmap = "2.15"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 mime = "0.3"
+png = "0.18"
+reqwest = { version = "0.13", default-features = false }
+sha2 = "0.11"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"

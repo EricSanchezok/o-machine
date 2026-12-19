@@ -27,6 +27,7 @@ pub(super) struct Resources {
     pub config: RuntimeConfig,
     pub host: HostState,
     pub pairing_cancelled: sdk::CancelToken,
+    pub upload_progress_changed: Arc<tokio::sync::Notify>,
     audio: Box<dyn Fn(AudioRequest) + Send>,
 }
 
@@ -72,6 +73,7 @@ impl Worker {
             host,
             audio,
             pairing_cancelled: sdk::CancelToken::new(),
+            upload_progress_changed: Arc::default(),
         };
         let maintenance_error = resources.cleanup().err();
         let idle_at = Some(Instant::now() + resources.config.idle_interval);
@@ -113,6 +115,10 @@ impl Worker {
         {
             self.fail(error);
         }
+        self.publish_status();
+    }
+
+    fn publish_status(&self) {
         let mut status = self.selection.status();
         status.maintenance_error = self.maintenance_error;
         self.updates.send_if_modified(|current| {
@@ -175,6 +181,12 @@ impl Worker {
                 .active_mut()
                 .and_then(|session| session.transport.as_mut());
             tokio::select! {
+                // The notification carries no bytes or IDs. Read only the current attempts,
+                // without touching SQLite or rescheduling a delivery for every body chunk.
+                () = self.resources.upload_progress_changed.notified() => {
+                    self.publish_status();
+                    continue;
+                }
                 command = commands.recv() => {
                     let Some(command) = command else { break; };
                     self.idle_at = Some(Instant::now() + self.resources.config.idle_interval);

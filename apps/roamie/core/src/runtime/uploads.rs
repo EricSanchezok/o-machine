@@ -10,7 +10,13 @@ use crate::{
     contract::identifiers::{LocalAttachmentId, LocalMessageId},
 };
 use sdk::CancelToken;
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,10 +31,34 @@ pub struct UploadFailure {
     pub error: RuntimeError,
 }
 
-struct InFlight {
-    attempt: u64,
-    cancel: CancelToken,
+/// Stream progress can restart on endpoint failover. A full body still awaits the server receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadProgress {
+    pub id: UploadId,
+    pub attempt: u64,
+    pub bytes_streamed: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct InFlight {
+    pub attempt: u64,
+    pub cancel: CancelToken,
     retries: u32,
+    total_bytes: usize,
+    bytes_streamed: Arc<AtomicU64>,
+}
+
+impl InFlight {
+    /// Coalesce SDK callbacks into at most 32 progress intervals per HTTP body.
+    pub(super) fn report(&self, bytes: u64, wake: &tokio::sync::Notify) {
+        let previous = self.bytes_streamed.swap(bytes, Ordering::Relaxed);
+        let total = self.total_bytes as u64;
+        let interval = total.div_ceil(32).max(1);
+        if previous / interval != bytes / interval || bytes == total || bytes < previous {
+            wake.notify_one();
+        }
+    }
 }
 
 struct FailedUpload {
@@ -42,6 +72,7 @@ pub(super) struct Uploads {
     running: BTreeMap<UploadId, InFlight>,
     failures: BTreeMap<UploadId, FailedUpload>,
     sequence: u64,
+    waiting_for_memory: bool,
     pub revision: u64,
 }
 
@@ -93,7 +124,27 @@ impl Uploads {
     }
 
     pub(super) fn available_slots(&self, limit: usize) -> usize {
+        if self.waiting_for_memory {
+            return 0;
+        }
         limit.saturating_sub(self.running.len())
+    }
+
+    pub(super) fn body_budget(&self, limit: usize) -> usize {
+        if self.running.is_empty() {
+            return proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES;
+        }
+        self.running
+            .values()
+            .fold(limit, |remaining, upload| {
+                remaining.saturating_sub(upload.total_bytes)
+            })
+            .min(proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+    }
+
+    /// Wait for a release instead of retrying the same SQLite read on each wakeup.
+    pub(super) fn defer_until_release(&mut self) {
+        self.waiting_for_memory = true;
     }
 
     /// Preserve the order of staged parts, regardless of HTTP completion order.
@@ -112,7 +163,19 @@ impl Uploads {
             .take(self.failures.len())
     }
 
-    pub(super) fn start(&mut self, id: UploadId) -> RuntimeResult<(u64, CancelToken)> {
+    pub(super) fn progress(&self) -> Vec<UploadProgress> {
+        self.running
+            .iter()
+            .map(|(id, operation)| UploadProgress {
+                id: *id,
+                attempt: operation.attempt,
+                bytes_streamed: operation.bytes_streamed.load(Ordering::Relaxed),
+                total_bytes: operation.total_bytes as u64,
+            })
+            .collect()
+    }
+
+    pub(super) fn start(&mut self, id: UploadId, total_bytes: usize) -> RuntimeResult<InFlight> {
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -120,16 +183,15 @@ impl Uploads {
         let retries = self
             .take_failure(id)
             .map_or(0, |failure| failure.retries.saturating_add(1));
-        let cancel = CancelToken::new();
-        self.running.insert(
-            id,
-            InFlight {
-                attempt: self.sequence,
-                cancel: cancel.clone(),
-                retries,
-            },
-        );
-        Ok((self.sequence, cancel))
+        let operation = InFlight {
+            attempt: self.sequence,
+            cancel: CancelToken::new(),
+            retries,
+            total_bytes,
+            bytes_streamed: Arc::default(),
+        };
+        self.running.insert(id, operation.clone());
+        Ok(operation)
     }
 
     /// A discarded ID may already have another attempt in flight.
@@ -140,6 +202,7 @@ impl Uploads {
         if entry.get().attempt != attempt {
             return None;
         }
+        self.waiting_for_memory = false;
         Some(entry.remove().retries)
     }
 
@@ -157,11 +220,14 @@ impl Uploads {
     /// Transport teardown already cancels network tasks. Retain the revision
     /// until the host switches to a different session generation.
     pub(super) fn reset(&mut self) {
+        self.waiting_for_memory = false;
         self.running.clear();
         self.retry_all();
     }
 
     pub(super) fn discard(&mut self, message: LocalMessageId) {
+        // The discarded message may contain the waiting part or free a running slot.
+        self.waiting_for_memory = false;
         self.running.retain(|id, operation| {
             if id.message == message {
                 operation.cancel.cancel();

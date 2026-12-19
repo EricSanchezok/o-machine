@@ -27,6 +27,8 @@ getrandom.workspace = true
 rusqlite.workspace = true
 zeroize.workspace = true
 indexmap.workspace = true
+image.workspace = true
+sha2.workspace = true
 mime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,6 +37,8 @@ proto = { workspace = true, features = ["verify"] }
 sdk = { workspace = true, features = ["client"] }
 
 [dev-dependencies]
+png.workspace = true
+reqwest.workspace = true
 axum.workspace = true
 tempfile.workspace = true
 async-trait.workspace = true

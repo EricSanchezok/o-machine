@@ -22,13 +22,37 @@ The SDK verifies a live machine challenge and pins the endpoint identity. For Co
 
 Pass a stable local message ID to [`enqueue`](core/src/runtime/chat.rs). Its receipt confirms the local commit. The worker requests history from the durable cursor, uploads staged content and sends queued messages in insertion order. A retry preserves the original key. Isolated refusals remain visible for `discard_unsent`. On an interrupted write, refresh the session and check that ID before resubmission.
 
-Control access enables [attachments and media](core/src/runtime/blob.rs). Supply exactly the staged parts of each new message. The worker loads only the current upload slots, up to four. A failed upload preserves its staged bytes. Other parts can upload and retry independently. The ordered queue waits for earlier unresolved parts. `media` checks the local cache before fetching. `clear_media_cache` preserves staged uploads.
+Control access enables [attachments and media](#conversation-and-media). Supply exactly the staged parts of each new message. A failed upload preserves its staged bytes. Other parts can upload and retry independently. The ordered queue waits for earlier unresolved parts.
 
 Observe `upload_revision` within each generation. `upload_error` identifies the first failure in send order. Use `upload_failures()` to read all waiting or blocked parts in message and draft order. Each [attachment](core/src/runtime/uploads.rs) has a separate retry budget for that generation. Use `retry_upload(id)` to reset one failed part or `retry_uploads()` to reset all failures. A single retry returns `false` for an ID with no outstanding failure. Both calls leave running requests alone.
 
 A separate [Signal subscription](core/src/runtime/bot/mod.rs) refreshes Bot activity on connection. The first change or lag report starts a fixed 100 ms window. Further changes during that window share the refresh. Read `bot_activity` after `bot_revision` changes. [Control queries](core/src/runtime/control.rs) expose service discovery, model choices and context occupancy. `cancel_turn` accepts one eligible trajectory and leaves completion to the Data stream. A saturated request limit returns `AtCapacity`.
 
 Dispatch [audio callbacks](core/src/runtime/voice.rs) with the original handle and operation ID. Use `submit_transcript` or `submit_recording` for the result. An audio request is a one-shot effect. Never replay it from a snapshot. A hands-free wait expires without starting another recording.
+
+### Conversation and media
+
+[ADR 0058](../../docs/decisions/0058-roamie-conversation-and-media.md) describes the ownership of [views and media](../../docs/specs/0048-roamie-conversation-media.md).
+
+#### Render the paired channel
+
+Use [`SessionSnapshot::conversation_rows`](core/src/contract/chat.rs) for one ordered view of channel events followed by pending sends. A local echo replaces the pending row even before its acknowledgment arrives. Each row borrows its content and matching trajectories. Key turns by `turn_id` since several triggers can refer to the same turn. Keep `active_trajectories` available for inputs outside the window. Use `can_cancel_turn` for button availability and `cancel_turn` for dispatch.
+
+The [trajectory tracker](core/src/domain/trajectory.rs) shows the first 64 distinct capability steps for each current attempt in first-observed order. A staged result can still be discarded. `steps_truncated` flags omitted evidence. Rebasing clears those steps. Shared turns hide step detail. Completion retires the turn. These phases carry no arguments, call IDs or output text.
+
+Pass the original `MessageReference` in `SendMessageInput.reply_to`. Use a row's loaded quote when available. For a missing target, [`quoted_message`](core/src/runtime/channels.rs) checks the current window and local history. A gap ahead of the durable cursor can require an online Control lookup. Missing synchronized targets return `None`. A lookup leaves the window and cursor intact.
+
+For an explicit read of another device, call `other_channels` and pass a returned entry to `read_only_page`. Start with `None` and a limit of 1 through 1000. Continue with `next_before` until it is absent. Keep the returned channel identity with its messages and discard the view on a session change. Other channels require Control access. They have no local delivery keys and never feed the paired conversation, speech or cancellation.
+
+#### Compose and transfer attachments
+
+Pass original files directly to `enqueue`. For a photo, first call [`prepare_photo`](core/src/runtime/image_compress.rs) and enqueue its returned attachment with the original local IDs. The runtime serializes decoding off the executor thread. JPEG, PNG and WebP stills can be reduced toward 1 MiB and a 2048 pixel long edge. A smaller result preserves orientation, retains transparency with PNG and updates the MIME type and filename. Animations, unsupported formats, uncertain decodes and unhelpful conversions keep their bytes. Inputs above 20 MiB bypass conversion. The upload limit still applies. Original bytes can contain location metadata.
+
+Observe `RuntimeStatus.upload_progress` for running parts. Associate each update with the session, `UploadId` and attempt. Counts measure bytes entering the SDK request body. Endpoint failover can restart the count. Only a validated receipt resolves the part. [Scheduling](core/src/runtime/blob.rs) allows up to four parallel bodies and uses `RuntimeConfig.upload_memory_budget_bytes` for their combined size. The default is one maximum-size blob. A larger permitted part runs alone on hosts with a smaller budget. Include separate headroom for image decoding, SQLite and network buffers.
+
+Use [`media`](core/src/runtime/downloads.rs) for a complete, cacheable buffer with offline reads. `clear_media_cache` preserves staged uploads. For direct network consumption, `stream_media` supplies consecutive borrowed ranges with offsets and total size. Keep the callback short. Return an I/O error to stop. Commit temporary output only after the method succeeds, including its final content check. Discard partial output after cancellation, an error or a generation change.
+
+For a native player, request a [`media_link`](core/src/runtime/media_link.rs) and use `current_url` on demand. While the player is visible, await `renewed_url` in a loop to replace the URL before expiration. Drop the wait when hidden. Use `refresh` for an early refusal. Stop on an error and resolve it before retrying. Never log the URL, persist it, send it to JavaScript or attach a bearer to it. Clear the renderer on session loss.
 
 ### Lifecycle
 
@@ -90,7 +114,7 @@ Drop the session to end local interaction. Use `remove_pairing` to delete the ac
 
 ### Reading and speaking
 
-Compare `version().projections` only within a session. Read `environment()`, `voice_snapshot()`, `avatar_intent()`, `history_progress()` and `active_trajectories()` independently. Borrow a window from `messages()` or `outbox_entries()` without cloning all rows. After a notification gap, `snapshot()` returns the full view. Pair its channel messages with `visible_pending_messages()` to avoid rendering a local echo twice.
+Compare `version().projections` only within a session. Read `environment()`, `voice_snapshot()`, `avatar_intent()`, `history_progress()` and `active_trajectories()` independently. Borrow a window from `messages()` or `outbox_entries()` without cloning all rows. After a notification gap, `snapshot()` returns the full view. Use the [conversation view](#render-the-paired-channel) to reconcile pending messages with live echoes.
 
 Execute each [voice effect](core/src/contract/voice.rs) once and return native completions with the original operation ID. Transcripts and recordings return enqueue receipts. A hands-free turn may use [confirmed send evidence](../../docs/decisions/0053-roamie-reply-attribution.md) for an unquoted reply. Expire an unanswered wait using its local message ID. Only an explicit host policy can continue playback outside the foreground, and that playback cannot reopen the microphone.
 

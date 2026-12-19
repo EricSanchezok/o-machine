@@ -31,6 +31,7 @@ pub(super) enum Reply {
     Forward,
     Reject(StatusCode),
     WrongMachine,
+    CorruptBody,
 }
 
 struct PlannedReply {
@@ -71,6 +72,17 @@ impl Responses {
         }
         let (status, machine) = match reply {
             Reply::Forward => return next.run(request).await,
+            Reply::CorruptBody => {
+                let (parts, body) = next.run(request).await.into_parts();
+                let mut bytes = axum::body::to_bytes(body, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+                    .await
+                    .unwrap_or_default()
+                    .to_vec();
+                if let Some(first) = bytes.first_mut() {
+                    *first ^= 1;
+                }
+                return Response::from_parts(parts, Body::from(bytes));
+            }
             Reply::Reject(status) => (status, id.clone()),
             Reply::WrongMachine => (
                 StatusCode::CONFLICT,
@@ -93,6 +105,7 @@ pub(super) struct HeldReply {
 pub(super) struct Connected {
     pub runtime: RoamieRuntime,
     pub session: SessionHandle,
+    pub admin: sdk::OMachineClient,
     kernel: Arc<kernel::Kernel>,
     responses: Arc<Responses>,
 }
@@ -155,6 +168,7 @@ pub(super) async fn with_responses(
     let run = async {
         let root = tempfile::tempdir()?;
         let config = RuntimeConfig {
+            upload_memory_budget_bytes: 64,
             reconnect: sdk::ReconnectPolicy {
                 initial_delay: Duration::from_millis(20),
                 max_delay: Duration::from_millis(20),
@@ -176,6 +190,7 @@ pub(super) async fn with_responses(
         runtime.subscribe().wait_for(|s| s.bot_revision > 0).await?;
         let result = scenario(Connected {
             runtime: runtime.clone(),
+            admin,
             session,
             kernel,
             responses,

@@ -17,7 +17,7 @@ use crate::{
     Result, RoamieError,
     contract::{
         cancellation::{CancellationPlan, CancellationScope},
-        chat::TrajectoryState,
+        chat::{ExecutionStep, TrajectoryState},
         identifiers::{ChannelEventId, TurnId},
         machine::SessionId,
         voice::VoiceEffect,
@@ -32,6 +32,8 @@ pub(super) struct TrajectoryTracker {
 struct TrackedTurn {
     state: TrajectoryState,
     answer: AnswerEvidence,
+    // Correlation stays private. Snapshots only expose phases, never call IDs or payloads.
+    step_indices: BTreeMap<String, usize>,
 }
 
 #[derive(Default)]
@@ -51,6 +53,41 @@ struct SendReceipt {
 }
 
 impl TrackedTurn {
+    fn clear_steps(&mut self) {
+        self.step_indices.clear();
+        self.state.steps.clear();
+        self.state.steps_truncated = false;
+    }
+
+    fn observe_step(&mut self, call_id: String, phase: ExecutionStep) -> bool {
+        // Bound both the public projection and its private correlation table per attempt.
+        const MAX_STEPS: usize = 64;
+        const MAX_CALL_ID_BYTES: usize = 256;
+        if !self.is_visible() || self.state.has_other_triggers || self.state.failed {
+            return false;
+        }
+        if let Some(index) = self.step_indices.get(&call_id) {
+            let current = &mut self.state.steps[*index];
+            if *current == phase
+                || phase == ExecutionStep::Running
+                || matches!(current, ExecutionStep::Succeeded | ExecutionStep::Failed)
+            {
+                return false;
+            }
+            *current = phase;
+            return true;
+        }
+        if self.state.steps.len() >= MAX_STEPS
+            || call_id.is_empty()
+            || call_id.len() > MAX_CALL_ID_BYTES
+        {
+            return !std::mem::replace(&mut self.state.steps_truncated, true);
+        }
+        self.step_indices.insert(call_id, self.state.steps.len());
+        self.state.steps.push(phase);
+        true
+    }
+
     fn is_visible(&self) -> bool {
         !self.state.trigger_event_ids.is_empty()
     }
@@ -59,6 +96,9 @@ impl TrackedTurn {
         let count = self.state.trigger_event_ids.len();
         let shared = self.state.has_other_triggers;
         self.state.has_other_triggers |= has_other_triggers;
+        if has_other_triggers {
+            self.clear_steps();
+        }
         self.state.trigger_event_ids.extend(ids);
         self.state.trigger_event_ids.sort_unstable();
         self.state.trigger_event_ids.dedup();
@@ -147,10 +187,13 @@ impl TrajectoryTracker {
                 turn_id,
                 trigger_event_ids: Vec::new(),
                 has_other_triggers: false,
+                steps: Vec::new(),
+                steps_truncated: false,
                 rebase_count: 0,
                 failed: false,
             },
             answer: AnswerEvidence::Missing,
+            step_indices: BTreeMap::new(),
         });
         Ok(turn.bind(ids, shared))
     }
@@ -198,7 +241,7 @@ impl ChatSession {
         self.environment.require_delivery_connection()?;
         let turn_ids: Vec<_> = self
             .active_trajectories()
-            .filter(|turn| !turn.has_other_triggers && !turn.failed)
+            .filter(|turn| turn.allows_targeted_cancel())
             .filter(|turn| match scope {
                 CancellationScope::Trajectory { turn_id } => turn.turn_id == turn_id,
                 CancellationScope::ActiveChannelTrajectories => true,
@@ -241,6 +284,7 @@ impl ChatSession {
                 }
                 turn.state.rebase_count = retry;
                 turn.state.failed = false;
+                turn.clear_steps();
                 turn.answer = AnswerEvidence::Missing;
                 turn.is_visible()
             }
@@ -250,17 +294,31 @@ impl ChatSession {
                 };
                 turn.is_visible() && !std::mem::replace(&mut turn.state.failed, true)
             }
+            StreamFrame::CapabilityCall { call_id, .. } => tracker
+                .turns
+                .get_mut(&turn_id)
+                .is_some_and(|turn| turn.observe_step(call_id, ExecutionStep::Running)),
             StreamFrame::CapabilityResult {
+                call_id,
                 name,
                 parts,
-                is_error: false,
-                staged: false,
-                ..
-            } if name == KERNEL_CAPABILITY_SEND => {
-                if let Some(turn) = tracker.turns.get_mut(&turn_id) {
-                    turn.record_send(&parts, channel);
-                }
-                false
+                is_error,
+                staged,
+            } => {
+                let Some(turn) = tracker.turns.get_mut(&turn_id) else {
+                    return Ok(None);
+                };
+                let phase = if is_error {
+                    ExecutionStep::Failed
+                } else if staged {
+                    ExecutionStep::Staged
+                } else {
+                    if name == KERNEL_CAPABILITY_SEND {
+                        turn.record_send(&parts, channel);
+                    }
+                    ExecutionStep::Succeeded
+                };
+                turn.observe_step(call_id, phase)
             }
             StreamFrame::End { event_id } => {
                 let Some(turn) = tracker.turns.remove(&turn_id) else {
@@ -278,10 +336,7 @@ impl ChatSession {
                 }
                 return Ok(None);
             }
-            StreamFrame::Text { .. }
-            | StreamFrame::Reasoning { .. }
-            | StreamFrame::CapabilityCall { .. }
-            | StreamFrame::CapabilityResult { .. } => false,
+            StreamFrame::Text { .. } | StreamFrame::Reasoning { .. } => false,
         };
         if changed {
             self.advance_revision(Projection::Trajectories);

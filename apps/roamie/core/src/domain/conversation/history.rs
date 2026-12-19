@@ -204,50 +204,21 @@ impl ChatSession {
         }
     }
 
-    pub(super) fn project_channel_event(&self, event: Event) -> Result<ChatMessage> {
-        let source_id = &self.version.session_id.channel.source_id;
-        if !matches!(&event.stream, EventStream::Channel(id) if id == source_id) {
-            return Err(RoamieError::ChannelMismatch);
+    pub(super) fn project_channel_event(&self, mut event: Event) -> Result<ChatMessage> {
+        let key = event.idempotency_key.take();
+        let mut message =
+            ChatMessage::from_channel_event(&self.version.session_id.channel.source_id, event)?;
+        if message.role == ChatMessageRole::User {
+            let event_id = message.event_id;
+            message.local_message_id = match key {
+                Some(key) => LocalMessageId::from_key(&key),
+                None => self
+                    .conversation
+                    .bindings
+                    .unloaded_owner(event_id)
+                    .or_else(|| self.conversation.message(event_id)?.local_message_id),
+            };
         }
-        let event_id = ChannelEventId::new(event.id)?;
-        let reply_to = event.reply_to.map(ChannelEventId::new).transpose()?;
-        let (role, parts) = match event.kind {
-            EventKind::User { parts } => (ChatMessageRole::User, parts),
-            EventKind::Assistant(turn) => (ChatMessageRole::Assistant, turn.parts),
-            EventKind::CapabilityResult { .. } => return Err(RoamieError::ConflictingEvent),
-        };
-        let acknowledged = self.conversation.bindings.unloaded_owner(event_id);
-        let local_message_id = if role == ChatMessageRole::User {
-            match event.idempotency_key.as_deref() {
-                Some(key) => LocalMessageId::from_key(key),
-                None => acknowledged
-                    .or_else(|| self.conversation.messages.get(&event_id)?.local_message_id),
-            }
-        } else {
-            None
-        };
-        let message = ChatMessage {
-            event_id,
-            local_message_id,
-            reply_to,
-            role,
-            interrupted: event.interrupted,
-            created_at_ms: event.created_at,
-            parts: parts
-                .into_iter()
-                .map(|part| match part {
-                    Part::Text { text } => ChatPart::Text { text },
-                    Part::Blob { id, mime, name } => ChatPart::Blob {
-                        blob: UploadedBlob {
-                            blob_id: id,
-                            mime,
-                            name,
-                        },
-                    },
-                    Part::Data { .. } => ChatPart::Unsupported,
-                })
-                .collect(),
-        };
         self.validate_row(&message)?;
         Ok(message)
     }
@@ -323,4 +294,45 @@ fn validate_order(mut previous: Option<ChannelEventId>, messages: &[ChatMessage]
         previous = Some(message.event_id);
     }
     Ok(())
+}
+
+impl ChatMessage {
+    /// Only the paired conversation can interpret an event's local delivery key.
+    pub(crate) fn from_channel_event(source_id: &proto::SourceId, event: Event) -> Result<Self> {
+        if !matches!(&event.stream, EventStream::Channel(id) if id == source_id) {
+            return Err(RoamieError::ChannelMismatch);
+        }
+        let event_id = ChannelEventId::new(event.id)?;
+        let reply_to = event.reply_to.map(ChannelEventId::new).transpose()?;
+        let (role, parts) = match event.kind {
+            EventKind::User { parts } => (ChatMessageRole::User, parts),
+            EventKind::Assistant(turn) => (ChatMessageRole::Assistant, turn.parts),
+            EventKind::CapabilityResult { .. } => return Err(RoamieError::ConflictingEvent),
+        };
+        if reply_to.is_some_and(|target| target >= event_id) {
+            return Err(RoamieError::ConflictingEvent);
+        }
+        Ok(Self {
+            event_id,
+            local_message_id: None,
+            reply_to,
+            role,
+            interrupted: event.interrupted,
+            created_at_ms: event.created_at,
+            parts: parts
+                .into_iter()
+                .map(|part| match part {
+                    Part::Text { text } => ChatPart::Text { text },
+                    Part::Blob { id, mime, name } => ChatPart::Blob {
+                        blob: UploadedBlob {
+                            blob_id: id,
+                            mime,
+                            name,
+                        },
+                    },
+                    Part::Data { .. } => ChatPart::Unsupported,
+                })
+                .collect(),
+        })
+    }
 }

@@ -133,21 +133,31 @@ async fn run_data(
             }
             frame = socket.recv() => frame.ok_or(RuntimeError::Interrupted)?,
         };
-        let frame = match incoming {
-            // The host presents committed channel events. Keep token bursts and
-            // private call arguments out of the worker queue, but retain receipts.
-            Ok(DataServerFrame::Stream { ref frame, .. })
-                if frame.is_transient() || matches!(frame, StreamFrame::CapabilityCall { .. }) =>
-            {
-                continue;
+        let mut frame = incoming.map_err(RuntimeError::stream_failure)?;
+        if let DataServerFrame::Stream { turn_id, frame } = &mut frame {
+            match frame {
+                StreamFrame::Text { .. } | StreamFrame::Reasoning { .. } => continue,
+                StreamFrame::Error { code, .. } if *turn_id == 0 && code == "unauthorized" => {
+                    return Err(crate::RoamieError::TokenRevoked.into());
+                }
+                // Keep the step identity and only the released send receipt needed for speech.
+                StreamFrame::CapabilityCall { name, args, .. } => {
+                    *name = String::new();
+                    *args = proto::Value::Null;
+                }
+                StreamFrame::CapabilityResult {
+                    name,
+                    parts,
+                    is_error,
+                    staged,
+                    ..
+                } if *is_error || *staged || name != proto::capability::KERNEL_CAPABILITY_SEND => {
+                    *name = String::new();
+                    *parts = Vec::new();
+                }
+                _ => {}
             }
-            Err(error) => return Err(RuntimeError::stream_failure(error)),
-            Ok(DataServerFrame::Stream {
-                turn_id: 0,
-                frame: StreamFrame::Error { ref code, .. },
-            }) if code == "unauthorized" => return Err(crate::RoamieError::TokenRevoked.into()),
-            Ok(frame) => frame,
-        };
+        }
         events
             .send(Observation::Frame(frame))
             .await

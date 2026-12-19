@@ -104,6 +104,7 @@ impl Session {
             bot_revision: self.bot_revision,
             upload_error: self.upload_failures()?.next(),
             upload_revision: self.uploads.revision,
+            upload_progress: self.uploads.progress(),
             maintenance_error: None,
         })
     }

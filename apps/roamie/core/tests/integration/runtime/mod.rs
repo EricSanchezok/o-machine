@@ -81,8 +81,10 @@ pub(super) async fn wait_until(
 }
 mod activation;
 mod authentication;
+mod channels;
 mod delivery;
 mod faults;
+mod media;
 mod recovery;
 mod resilience;
 mod uploads;

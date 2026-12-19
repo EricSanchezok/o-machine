@@ -6,7 +6,7 @@
 //! bytes on retries, session changes or a history refresh.
 
 use indexmap::IndexMap;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use std::collections::BTreeSet;
 
 use super::{
@@ -33,24 +33,33 @@ pub struct StagedAttachment {
     pub content: Vec<u8>,
 }
 
+impl StagedAttachment {
+    pub(crate) fn validate_media(&self) -> StorageResult<mime::Mime> {
+        let media_type = self
+            .mime
+            .parse::<mime::Mime>()
+            .map_err(|_| RoamieError::InvalidAttachment)?;
+        if self.content.is_empty()
+            || media_type.type_() == mime::STAR
+            || media_type.subtype() == mime::STAR
+        {
+            return Err(RoamieError::InvalidAttachment.into());
+        }
+        if self.content.len() > proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES {
+            return Err(StorageError::MediaTooLarge);
+        }
+        Ok(media_type)
+    }
+}
+
 /// Validate supplied bytes without touching session state. Membership in the
 /// newly queued intents can only be established inside the write transaction.
 pub(super) fn validate_attachments(attachments: &[StagedAttachment]) -> StorageResult<()> {
     let mut seen = BTreeSet::new();
     for attachment in attachments {
-        let media_type = attachment
-            .mime
-            .parse::<mime::Mime>()
-            .map_err(|_| RoamieError::InvalidAttachment)?;
-        if attachment.content.is_empty()
-            || media_type.type_() == mime::STAR
-            || media_type.subtype() == mime::STAR
-            || !seen.insert((attachment.local_message_id, attachment.attachment_id))
-        {
+        attachment.validate_media()?;
+        if !seen.insert((attachment.local_message_id, attachment.attachment_id)) {
             return Err(RoamieError::InvalidAttachment.into());
-        }
-        if attachment.content.len() > proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES {
-            return Err(StorageError::MediaTooLarge);
         }
     }
     Ok(())
@@ -64,27 +73,45 @@ impl LocalStore {
         local_message_id: LocalMessageId,
         attachment_id: LocalAttachmentId,
     ) -> StorageResult<Option<StagedAttachment>> {
-        Ok(self
-            .pairing_snapshot(pairing)?
-            .query_row(
-                "SELECT mime, name, content FROM staged_attachments
-             WHERE pairing_id=?1 AND local_id=?2 AND attachment_id=?3",
-                params![
-                    pairing.id,
-                    local_message_id.get().to_be_bytes(),
-                    attachment_id.get().to_be_bytes()
-                ],
-                |row| {
-                    Ok(StagedAttachment {
-                        local_message_id,
-                        attachment_id,
-                        mime: row.get(0)?,
-                        name: row.get(1)?,
-                        content: row.get(2)?,
-                    })
-                },
-            )
-            .optional()?)
+        self.load_staged_with_budget(
+            pairing,
+            local_message_id,
+            attachment_id,
+            proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES,
+        )
+    }
+
+    /// SQLite can inspect the BLOB length without materializing a deferred body.
+    pub(crate) fn load_staged_with_budget(
+        &self,
+        pairing: &Pairing,
+        local_message_id: LocalMessageId,
+        attachment_id: LocalAttachmentId,
+        budget: usize,
+    ) -> StorageResult<Option<StagedAttachment>> {
+        let snapshot = self.pairing_snapshot(pairing)?;
+        let mut query = snapshot.prepare(
+            "SELECT mime, name, CASE WHEN length(content) <= ?4 THEN content END
+             FROM staged_attachments WHERE pairing_id=?1 AND local_id=?2 AND attachment_id=?3",
+        )?;
+        let mut rows = query.query(params![
+            pairing.id,
+            local_message_id.get().to_be_bytes(),
+            attachment_id.get().to_be_bytes(),
+            i64::try_from(budget).map_err(|_| StorageError::MediaTooLarge)?
+        ])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(StagedAttachment {
+            local_message_id,
+            attachment_id,
+            mime: row.get(0)?,
+            name: row.get(1)?,
+            content: row
+                .get::<_, Option<Vec<u8>>>(2)?
+                .ok_or(StorageError::MediaTooLarge)?,
+        }))
     }
 }
 

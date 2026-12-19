@@ -7,11 +7,15 @@
 
 mod blob;
 mod bot;
+mod channels;
 mod chat;
 mod control;
+mod downloads;
 mod error;
+mod image_compress;
 mod lifecycle;
 mod machine;
+mod media_link;
 mod selection;
 mod session;
 mod transport;
@@ -19,10 +23,14 @@ mod uploads;
 mod voice;
 mod worker;
 
+pub use channels::{ReadOnlyChannel, ReadOnlyPage};
+pub use downloads::MediaChunk;
 pub use error::{RuntimeError, RuntimeResult};
+pub use image_compress::prepare_photo;
 pub use lifecycle::HostState;
 pub use machine::MobilePlatform;
-pub use uploads::{UploadFailure, UploadId};
+pub use media_link::MediaLink;
+pub use uploads::{UploadFailure, UploadId, UploadProgress};
 pub use voice::{AudioRequest, VoiceAction};
 
 use std::{sync::Arc, time::Duration};
@@ -45,6 +53,8 @@ pub struct RuntimeConfig {
     pub history_window: usize,
     pub sync_page_size: u32,
     pub concurrent_uploads: usize,
+    /// Combined body budget. A single larger attachment can still run on its own.
+    pub upload_memory_budget_bytes: usize,
     pub media_budget_bytes: usize,
     pub response_timeout: Duration,
     pub reply_wait_timeout: Duration,
@@ -58,6 +68,7 @@ impl Default for RuntimeConfig {
             history_window: 200,
             sync_page_size: 100,
             concurrent_uploads: 4,
+            upload_memory_budget_bytes: proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES,
             media_budget_bytes: 64 * 1024 * 1024,
             response_timeout: Duration::from_secs(30),
             reply_wait_timeout: Duration::from_secs(120),
@@ -79,6 +90,7 @@ impl RuntimeConfig {
         if !(1..=1000).contains(&self.history_window)
             || !(1..=1000).contains(&self.sync_page_size)
             || !(1..=4).contains(&self.concurrent_uploads)
+            || self.upload_memory_budget_bytes == 0
             || self.reconnect.initial_delay > self.reconnect.max_delay
             || durations
                 .iter()
@@ -103,6 +115,8 @@ pub struct RuntimeStatus {
     /// First failure in draft order. Use the revision to refresh the complete list.
     pub upload_error: Option<UploadFailure>,
     pub upload_revision: u64,
+    /// Current attempts only. Match progress by ID within this generation.
+    pub upload_progress: Vec<UploadProgress>,
     pub maintenance_error: Option<RuntimeError>,
 }
 

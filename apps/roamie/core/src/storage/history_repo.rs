@@ -107,6 +107,19 @@ pub(super) fn local_echoes(
 }
 
 impl LocalStore {
+    pub(crate) fn stored_message(
+        &self,
+        pairing: &Pairing,
+        id: ChannelEventId,
+    ) -> StorageResult<Option<ChatMessage>> {
+        let snapshot = self.pairing_snapshot(pairing)?;
+        let mut query = snapshot.prepare(
+            "SELECT event_id, local_id, projection FROM history WHERE pairing_id=?1 AND event_id=?2",
+        )?;
+        let mut rows = query.query(params![pairing.id, event_key(id)])?;
+        rows.next()?.map(decode_message).transpose()
+    }
+
     /// Ascending committed rows. The upper boundary is exclusive.
     pub fn history(
         &self,
