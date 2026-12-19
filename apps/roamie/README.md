@@ -30,6 +30,32 @@ A separate [Signal subscription](core/src/runtime/bot/mod.rs) refreshes Bot acti
 
 Dispatch [audio callbacks](core/src/runtime/voice.rs) with the original handle and operation ID. Use `submit_transcript` or `submit_recording` for the result. An audio request is a one-shot effect. Never replay it from a snapshot. A hands-free wait expires without starting another recording.
 
+### Bot management and execution
+
+Follow the [Bot contract](../../docs/specs/0049-roamie-bot-threads.md) and [ADR 0059](../../docs/decisions/0059-roamie-bot-threads.md). Bot operations require Control access. The roster snapshot remains available offline to an authenticated session. Opening a thread and issuing commands require a connection.
+
+#### Find and follow a Bot
+
+Use [`query_bots`](core/src/runtime/bot/commands.rs) for search, label filters or archived entries. Set a limit of 1–200 and reuse the returned cursor with the same filters. Use `spawn_bot` for an idle specialist with the gateway defaults. After a lost creation response, consult the directory before attempting another creation.
+
+Call [`open_bot`](core/src/runtime/bot/thread.rs) with the canonical roster or directory ID. Read `snapshot()` and await `changed()` for subsequent views. Clones share one subscription and have independent notification cursors. Opening another thread invalidates every prior handle, even when reopening the same Bot. Dropping the last handle releases the subscription. After a session change, reopen the intended Bot through the new session.
+
+The [focused subscription](core/src/runtime/bot/stream.rs) filters events, turns, lifecycle changes and stream frames. Text and thinking updates share a fixed 33 ms window. Milestones flush pending changes. A connecting or reconnecting view can show a cached window. The session keeps up to three recently retired windows in memory, without previews. Its SQLite roster contains no thread history. After a Signal gap the client reloads the latest committed window. A terminal view error requires an explicit reopen.
+
+#### Present execution
+
+Use [`BotTimeline::rows()`](core/src/domain/bot/rows.rs) for chronological messages and collapsible process blocks. Keep `preview()` separate. Its text is capped at 16 KiB on a UTF-8 boundary, and it retains at most 64 live capability entries. Check `truncated` before presenting a preview as complete. A capability can have an unknown outcome or lack its call at the edge of a window. A result event ID confirms a committed result. Thinking markers contain no reasoning text.
+
+The live window follows `RuntimeConfig.history_window`. Hold a snapshot and use `load_older` to extend its timeline by 1–1000 events per request. Render the joined rows again to associate results with calls from earlier pages. Release that browsing copy to return to the live window. Use the existing [media operations](#conversation-and-media) for visible blobs, which can expire on the server.
+
+#### Intervene
+
+Prepare a `MessageDraft` with text or uploaded attachments. Use `upload_attachment` to upload a validated part online. Keep its bytes until the verified receipt arrives. Call `prepare_instruction` once per user action and submit it with `send_instruction`. A normal follow-up waits for a step boundary. An urgent one can preempt the current step. An accepted receipt describes inbox delivery and can precede the persisted input.
+
+Keep the original prepared instruction in memory for an explicit retry on the same machine, source and Bot. A fresh preparation creates a distinct request even with identical content. Bot commands bypass the channel outbox and receive no automatic replay.
+
+Use `rename` for the handle, `stop` to request cancellation of work active at server dispatch and a new instruction to wake a stopped Bot. Reserve `close_permanently` for explicit archival. Closing the screen only releases the local handle.
+
 ### Conversation and media
 
 [ADR 0058](../../docs/decisions/0058-roamie-conversation-and-media.md) describes the ownership of [views and media](../../docs/specs/0048-roamie-conversation-media.md).

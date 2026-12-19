@@ -24,7 +24,25 @@ use crate::{
 };
 
 impl MessageDraft {
-    pub(super) fn validate_submission(&self) -> Result<()> {
+    pub(crate) fn resolved_parts(&self) -> Result<Vec<Part>> {
+        let mut parts = Vec::with_capacity(1 + self.attachments.len());
+        if !self.text.trim().is_empty() {
+            parts.push(Part::text(self.text.clone()));
+        }
+        for attachment in &self.attachments {
+            let MessageAttachment::Uploaded { blob } = attachment else {
+                return Err(RoamieError::InvalidAttachment);
+            };
+            parts.push(Part::blob(
+                blob.blob_id.clone(),
+                blob.mime.clone(),
+                blob.name.clone(),
+            ));
+        }
+        Ok(parts)
+    }
+
+    pub(crate) fn validate_submission(&self) -> Result<()> {
         if self.text.trim().is_empty() && self.attachments.is_empty() {
             return Err(RoamieError::EmptyMessage);
         }
@@ -174,20 +192,7 @@ impl ChatSession {
             return Err(RoamieError::InvalidTransition);
         }
         let draft = &entry.message.content;
-        let mut parts = Vec::with_capacity(1 + draft.attachments.len());
-        if !draft.text.trim().is_empty() {
-            parts.push(Part::text(draft.text.clone()));
-        }
-        for attachment in &draft.attachments {
-            let MessageAttachment::Uploaded { blob } = attachment else {
-                return Err(RoamieError::InvalidAttachment);
-            };
-            parts.push(Part::blob(
-                blob.blob_id.clone(),
-                blob.mime.clone(),
-                blob.name.clone(),
-            ));
-        }
+        let parts = draft.resolved_parts()?;
         let attempt_number = entry
             .attempts
             .checked_add(1)

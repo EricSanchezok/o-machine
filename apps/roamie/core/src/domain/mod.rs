@@ -5,6 +5,9 @@
 //! Synchronous channel state. A host serializes observations for one session at a time.
 
 mod avatar_intent;
+mod bot;
+
+pub use bot::BotTimeline;
 mod conversation;
 mod trajectory;
 mod voice;

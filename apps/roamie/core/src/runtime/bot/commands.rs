@@ -1,0 +1,189 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Control receipts acknowledge the request. Signal and history describe what ran.
+//! Only a prepared instruction has a replay key. Never automatically replay mutations.
+
+use super::{BotThread, RuntimeError, RuntimeResult, SessionHandle};
+use crate::{
+    RoamieError,
+    contract::{
+        blob::{MessageAttachment, UploadedBlob},
+        bot::BotActivity,
+        chat::MessageDraft,
+        machine::ChannelIdentity,
+    },
+    runtime::blob::{upload_verified, validate_blob_path},
+    storage::{StagedAttachment, StorageError},
+};
+use proto::{
+    BotId, Priority,
+    control::{BotSpawnRequest, BotTalkRequest},
+    store::{BotCursor, BotPatch, BotQuery, BotRecord, BotSummary},
+};
+
+pub struct BotDirectoryPage {
+    pub items: Vec<BotActivity>,
+    pub next_cursor: Option<BotCursor>,
+}
+
+/// Own the exact request across ambiguous responses, including attachment order and priority.
+pub struct BotInstruction {
+    channel: ChannelIdentity,
+    request: BotTalkRequest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotInstructionReceipt {
+    Enqueued,
+    AlreadyAccepted,
+}
+
+pub(super) fn checked_activity(expected: &BotId, record: &BotRecord) -> RuntimeResult<BotActivity> {
+    if &record.id != expected {
+        return Err(RuntimeError::Protocol);
+    }
+    Ok(BotActivity::from(&BotSummary::from(record)))
+}
+
+impl SessionHandle {
+    /// The directory can include archived Bots and specialists outside the live roster.
+    pub async fn query_bots(&self, query: BotQuery) -> RuntimeResult<BotDirectoryPage> {
+        if !(1..=200).contains(&query.limit) {
+            return Err(StorageError::InvalidWindow.into());
+        }
+        self.control(move |client| async move {
+            let page = client.bots().query(&query).await?;
+            let mut previous = query
+                .cursor
+                .as_ref()
+                .map(|cursor| (cursor.updated_at, &cursor.id));
+            if page.items.len() > query.limit {
+                return Err(RuntimeError::Protocol);
+            }
+            for item in &page.items {
+                let key = (item.updated_at, &item.id);
+                if previous.is_some_and(|before| key >= before) {
+                    return Err(RuntimeError::Protocol);
+                }
+                previous = Some(key);
+            }
+            if let Some(cursor) = &page.next_cursor
+                && (page.items.is_empty() || previous != Some((cursor.updated_at, &cursor.id)))
+            {
+                return Err(RuntimeError::Protocol);
+            }
+            Ok(BotDirectoryPage {
+                items: page.items.iter().map(BotActivity::from).collect(),
+                next_cursor: page.next_cursor,
+            })
+        })
+        .await
+    }
+
+    /// Create an idle specialist with the gateway defaults. Send initial work separately.
+    pub async fn spawn_bot(&self, name: String, role: String) -> RuntimeResult<BotActivity> {
+        let request = BotSpawnRequest::new(name, role);
+        self.control(move |client| async move {
+            let record = client.bots().spawn(&request).await?;
+            Ok(BotActivity::from(&BotSummary::from(&record)))
+        })
+        .await
+    }
+}
+
+impl BotThread {
+    /// Explicit online upload. The host retains the bytes until it receives a verified blob.
+    pub async fn upload_attachment(
+        &self,
+        attachment: StagedAttachment,
+    ) -> RuntimeResult<UploadedBlob> {
+        attachment.validate_media()?;
+        self.control(move |client| upload_verified(client, attachment, |_, _| {}))
+            .await
+    }
+
+    /// Prepare once per user action. A new instruction always gets a new identity,
+    /// even when two consecutive messages contain exactly the same text.
+    pub fn prepare_instruction(
+        &self,
+        draft: &MessageDraft,
+        priority: Priority,
+    ) -> RuntimeResult<BotInstruction> {
+        self.require_focus()?;
+        draft.validate_submission()?;
+        for attachment in &draft.attachments {
+            if let MessageAttachment::Uploaded { blob } = attachment {
+                validate_blob_path(&blob.blob_id)?;
+            }
+        }
+        let parts = draft.resolved_parts()?;
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        let nonce = u128::from_be_bytes(bytes);
+        Ok(BotInstruction {
+            channel: self.session.id().channel.clone(),
+            request: BotTalkRequest {
+                bot_id: self.bot_id.clone(),
+                parts,
+                priority,
+                idempotency_key: Some(format!("roamie-bot-{nonce:032x}")),
+            },
+        })
+    }
+
+    /// Reuse an instruction only on its original machine, source and Bot.
+    pub async fn send_instruction(
+        &self,
+        instruction: &BotInstruction,
+    ) -> RuntimeResult<BotInstructionReceipt> {
+        if instruction.channel != self.session.id().channel
+            || instruction.request.bot_id != self.bot_id
+        {
+            return Err(RoamieError::StaleOperation.into());
+        }
+        self.control(|client| async move {
+            let receipt = client.bots().talk(&instruction.request).await?;
+            if receipt.bot_id != instruction.request.bot_id || !receipt.delivered {
+                return Err(RuntimeError::Protocol);
+            }
+            Ok(if receipt.created {
+                BotInstructionReceipt::Enqueued
+            } else {
+                BotInstructionReceipt::AlreadyAccepted
+            })
+        })
+        .await
+    }
+
+    pub async fn rename(&self, name: String) -> RuntimeResult<BotActivity> {
+        let patch = BotPatch {
+            name: Some(name),
+            ..BotPatch::default()
+        };
+        self.control(|client| async move {
+            let record = client.bots().patch(&self.bot_id, &patch).await?;
+            checked_activity(&self.bot_id, &record)
+        })
+        .await
+    }
+
+    /// The server targets the Bot's active work at dispatch. A later instruction can wake it.
+    pub async fn stop(&self) -> RuntimeResult<bool> {
+        self.control(|client| async move { Ok(client.bots().stop(&self.bot_id).await?) })
+            .await
+    }
+
+    /// Permanent archival requires a separate, explicit user action.
+    pub async fn close_permanently(&self) -> RuntimeResult<BotActivity> {
+        self.control(|client| async move {
+            let record = client.bots().close(&self.bot_id).await?;
+            if !record.status.is_closed() {
+                return Err(RuntimeError::Protocol);
+            }
+            checked_activity(&self.bot_id, &record)
+        })
+        .await
+    }
+}

@@ -23,6 +23,9 @@ mod uploads;
 mod voice;
 mod worker;
 
+pub use bot::{
+    BotDirectoryPage, BotInstruction, BotInstructionReceipt, BotThread, BotThreadSnapshot,
+};
 pub use channels::{ReadOnlyChannel, ReadOnlyPage};
 pub use downloads::MediaChunk;
 pub use error::{RuntimeError, RuntimeResult};

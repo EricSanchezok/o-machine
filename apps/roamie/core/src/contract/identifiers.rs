@@ -52,6 +52,7 @@ macro_rules! identifier {
     };
 }
 
+identifier!(BotEventId, u64, NonZeroU64);
 identifier!(ChannelEventId, u64, NonZeroU64);
 identifier!(TurnId, u64, NonZeroU64);
 identifier!(SessionGeneration, u64, NonZeroU64);

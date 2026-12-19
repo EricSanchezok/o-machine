@@ -47,6 +47,7 @@ pub(super) struct Session {
     pub pending: Option<PendingRequest>,
     pub uploads: Uploads,
     pub bot_revision: u64,
+    pub bot_threads: super::bot::BotThreads,
     pub signal_error: Option<RuntimeError>,
     pub recovery: RecoveryState,
     reply_wait: Option<(LocalMessageId, Instant)>,
@@ -86,6 +87,7 @@ impl Session {
             pending: None,
             uploads: Uploads::default(),
             bot_revision: 0,
+            bot_threads: super::bot::BotThreads::default(),
             signal_error: None,
             recovery: RecoveryState::default(),
             reply_wait: None,
@@ -138,6 +140,7 @@ impl Session {
         error: Option<RuntimeError>,
     ) -> RuntimeResult<()> {
         self.transport = None;
+        self.bot_threads = super::bot::BotThreads::default();
         self.pending = None;
         self.uploads.reset();
         self.signal_error = None;
@@ -196,6 +199,10 @@ impl Session {
                 let mut environment = self.stored.chat()?.environment();
                 environment.signal = state;
                 self.update_environment(resources, environment)
+            }
+            Observation::BotThreadEnded => {
+                self.bot_threads.release_cancelled();
+                Ok(())
             }
             Observation::Roster(result) => {
                 match result.and_then(|bots| {

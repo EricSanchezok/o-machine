@@ -7,13 +7,12 @@
 
 use std::collections::BTreeSet;
 
-use proto::event::{Event, EventKind, EventStream, Part};
+use proto::event::{Event, EventKind, EventStream};
 
 use super::super::{ChatSession, Projection};
 use crate::{
     Result, RoamieError,
     contract::{
-        blob::UploadedBlob,
         chat::{ChatMessage, ChatMessageRole, ChatPart},
         connection::SynchronizationState,
         delivery::{MessageDeliveryState, OutboxEntry},
@@ -319,20 +318,7 @@ impl ChatMessage {
             role,
             interrupted: event.interrupted,
             created_at_ms: event.created_at,
-            parts: parts
-                .into_iter()
-                .map(|part| match part {
-                    Part::Text { text } => ChatPart::Text { text },
-                    Part::Blob { id, mime, name } => ChatPart::Blob {
-                        blob: UploadedBlob {
-                            blob_id: id,
-                            mime,
-                            name,
-                        },
-                    },
-                    Part::Data { .. } => ChatPart::Unsupported,
-                })
-                .collect(),
+            parts: parts.into_iter().map(ChatPart::from).collect(),
         })
     }
 }

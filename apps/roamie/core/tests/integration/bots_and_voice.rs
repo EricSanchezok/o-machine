@@ -156,7 +156,7 @@ async fn ordinary_unquoted_answer_plays_once_from_its_confirmed_channel_event() 
     .await
 }
 
-fn test_usage(model: &str) -> Usage {
+pub(super) fn test_usage(model: &str) -> Usage {
     Usage {
         model: model.into(),
         vendor: "test".into(),

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! A loopback gateway with isolated storage. Only scripted voice scenarios start Foreground.
+//! A loopback gateway with isolated storage. Only scenarios with a scripted Oracle start Foreground.
 
 use o_machine_roamie_core::contract::{
     connection::{AuthenticationState, ConnectionState, SessionEnvironment},
@@ -72,6 +72,7 @@ pub(super) fn online() -> SessionEnvironment {
 
 pub(super) struct Loopback {
     pub listener: TcpListener,
+    pub events: Arc<dyn kernel::store::EventStore>,
     pub kernel: Arc<Kernel>,
     pub client: OMachineClient,
     pub session: SessionId,
@@ -81,8 +82,10 @@ impl Loopback {
     pub(super) async fn new(oracle: Option<Arc<dyn Oracle>>) -> TestResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
-        let dependencies = StorageBundle::in_memory()
-            .into_kernel_deps(oracle.unwrap_or_else(|| Arc::new(NoInference)));
+        let storage = StorageBundle::in_memory();
+        let events = Arc::clone(&storage.events);
+        let dependencies =
+            storage.into_kernel_deps(oracle.unwrap_or_else(|| Arc::new(NoInference)));
         let kernel = Arc::new(Kernel::new(KernelConfig::default(), dependencies));
         let source_id = SourceId::new("mobile:loopback")?;
         let credential = "roamie-loopback-fixture";
@@ -109,6 +112,7 @@ impl Loopback {
         };
         Ok(Self {
             listener,
+            events,
             kernel,
             client,
             session,
@@ -129,6 +133,7 @@ where
         kernel,
         client,
         session,
+        ..
     } = Loopback::new(oracle).await?;
     let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
     // Both futures share a lifetime. Even an early assertion or timeout drops the listener.

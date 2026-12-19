@@ -51,11 +51,10 @@ pub(super) struct UploadResult {
     result: RuntimeResult<UploadedBlob>,
 }
 
-async fn upload(
+pub(super) async fn upload_verified(
     client: Arc<OMachineClient>,
     staged: StagedAttachment,
-    operation: super::uploads::InFlight,
-    wake: Arc<tokio::sync::Notify>,
+    progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> RuntimeResult<UploadedBlob> {
     let expected = staged.content.len();
     let (staged, expected_id) = tokio::task::spawn_blocking(move || {
@@ -68,7 +67,7 @@ async fn upload(
         .blobs()
         .upload_with_progress(
             BlobData::new(staged.mime, staged.name, staged.content),
-            move |bytes, _| operation.report(bytes, &wake),
+            progress,
         )
         .await?;
     if receipt.id.as_str() != expected_id
@@ -174,7 +173,7 @@ impl Session {
             link.spawn(async move {
                 let result = tokio::select! {
                     () = cancel.cancelled() => Err(RoamieError::OperationCancelled.into()),
-                    response = upload(client, staged, operation, wake) => response,
+                    response = upload_verified(client, staged, move |bytes, _| operation.report(bytes, &wake)) => response,
                 };
                 Observation::Uploaded(UploadResult {
                     id,

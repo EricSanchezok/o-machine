@@ -2,8 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Only Bot changes are subscribed. Refresh the complete projection on subscribe,
-//! a matching fact or a lag report. Never put a raw Signal in a host notification.
+//! One lightweight session roster and an optional focused execution subscription.
+
+mod commands;
+mod stream;
+mod thread;
+
+pub use commands::{BotDirectoryPage, BotInstruction, BotInstructionReceipt};
+pub(super) use thread::BotThreads;
+pub use thread::{BotThread, BotThreadSnapshot};
 
 use super::{RuntimeError, RuntimeResult, SessionHandle, transport::Observation};
 use crate::contract::{bot::BotActivity, connection::ConnectionState};
@@ -96,28 +103,42 @@ async fn run(
 
 async fn wait_for_change(socket: &mut SignalConnection) -> RuntimeResult<()> {
     loop {
-        let frame = socket
-            .recv()
-            .await
-            .ok_or(RuntimeError::Interrupted)?
-            .map_err(RuntimeError::stream_failure)?;
-        match frame {
-            SignalServerFrame::Signal { .. } | SignalServerFrame::Lagged { .. } => return Ok(()),
-            SignalServerFrame::Subscribed { .. } => {}
-            SignalServerFrame::Error { code, .. } => {
-                return Err(match code.as_str() {
-                    "unauthorized" => crate::RoamieError::TokenRevoked.into(),
-                    "forbidden" => RuntimeError::PermissionDenied,
-                    _ => RuntimeError::Refused,
-                });
-            }
+        let frame = receive(socket).await?;
+        if matches!(
+            frame,
+            SignalServerFrame::Signal { .. } | SignalServerFrame::Lagged { .. }
+        ) {
+            return Ok(());
         }
     }
 }
 
+async fn receive(socket: &mut SignalConnection) -> RuntimeResult<SignalServerFrame> {
+    let frame = socket
+        .recv()
+        .await
+        .ok_or(RuntimeError::Interrupted)?
+        .map_err(RuntimeError::stream_failure)?;
+    if let SignalServerFrame::Error { code, .. } = &frame {
+        return Err(match code.as_str() {
+            "unauthorized" => crate::RoamieError::TokenRevoked.into(),
+            "forbidden" => RuntimeError::PermissionDenied,
+            _ => RuntimeError::Refused,
+        });
+    }
+    Ok(frame)
+}
+
 impl SessionHandle {
     pub async fn bot_activity(&self) -> RuntimeResult<Vec<BotActivity>> {
-        self.call(|session, resources| Ok(resources.store.bot_activity(&session.pairing)?))
-            .await
+        self.call(|session, resources| {
+            let environment = session.stored.chat()?.environment();
+            environment.require_authenticated()?;
+            if !environment.planes.control {
+                return Err(RuntimeError::PermissionDenied);
+            }
+            Ok(resources.store.bot_activity(&session.pairing)?)
+        })
+        .await
     }
 }

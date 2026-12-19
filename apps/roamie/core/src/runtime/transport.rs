@@ -22,6 +22,7 @@ pub(super) enum Observation {
     Disconnected(RuntimeError),
     Signal(ConnectionState, Option<RuntimeError>),
     Roster(RuntimeResult<Vec<BotActivity>>),
+    BotThreadEnded,
     Uploaded(UploadResult),
 }
 

@@ -107,6 +107,7 @@ pub(super) struct Connected {
     pub session: SessionHandle,
     pub admin: sdk::OMachineClient,
     kernel: Arc<kernel::Kernel>,
+    pub events: Arc<dyn kernel::store::EventStore>,
     responses: Arc<Responses>,
 }
 
@@ -134,6 +135,10 @@ impl Connected {
         Ok(HeldReply { arrived, release })
     }
 
+    pub(super) fn signals(&self) -> &kernel::signal::SignalBus {
+        self.kernel.signals()
+    }
+
     pub(super) fn signal_change(&self) -> TestResult {
         self.kernel.signals().publish(Signal::BotStatusChanged {
             bot_id: BotId::new("bot_alpha")?,
@@ -153,6 +158,7 @@ pub(super) async fn with_responses(
         kernel,
         client,
         session,
+        events,
     } = Loopback::new(None).await?;
     let admin = operator(&client, &session)?;
     let machine = session.channel.machine_id;
@@ -192,6 +198,7 @@ pub(super) async fn with_responses(
             runtime: runtime.clone(),
             admin,
             session,
+            events,
             kernel,
             responses,
         })

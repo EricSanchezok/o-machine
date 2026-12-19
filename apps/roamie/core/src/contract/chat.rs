@@ -69,6 +69,23 @@ pub enum ChatPart {
     Unsupported,
 }
 
+impl From<proto::event::Part> for ChatPart {
+    fn from(part: proto::event::Part) -> Self {
+        use proto::event::Part;
+        match part {
+            Part::Text { text } => Self::Text { text },
+            Part::Blob { id, mime, name } => Self::Blob {
+                blob: UploadedBlob {
+                    blob_id: id,
+                    mime,
+                    name,
+                },
+            },
+            Part::Data { .. } => Self::Unsupported,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub event_id: ChannelEventId,

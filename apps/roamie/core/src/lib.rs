@@ -12,5 +12,5 @@ pub mod layout;
 pub mod runtime;
 pub mod storage;
 
-pub use domain::ChatSession;
+pub use domain::{BotTimeline, ChatSession};
 pub use error::{RecoveryAction, Result, RoamieError};
