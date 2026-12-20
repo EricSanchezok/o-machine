@@ -4,7 +4,7 @@ The optional `push@1.0` service runs as a supervised extension. Its only clients
 
 ## Operator setup
 
-Build the two binaries with `cargo build -p om-ext-push --bins` and package the extension with the [bundle tool](../../scripts/build-extension-bundle.mjs). Install the bundle with `om ext install`. Configure the origin of a relay that serves the matching signed app. Replace the example origin with the distributor's endpoint or the deployment you operate.
+Build the two binaries with `cargo build -p om-ext-push --bins` and package the extension with the [bundle tool](../../scripts/build-extension-bundle.mjs). Install the bundle with `om ext install`. Configure the origin of a [relay](../../apps/push-relay/README.md) that serves the matching signed app. Replace the example origin with the distributor's endpoint or the deployment you operate.
 
 ```sh
 om ext config push set relay_origin=https://relay.example

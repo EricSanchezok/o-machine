@@ -21,6 +21,7 @@ members = [
     "extensions/speech",
     "apps/server",
     "apps/cli",
+    "apps/push-relay",
 ]
 
 [workspace.package]

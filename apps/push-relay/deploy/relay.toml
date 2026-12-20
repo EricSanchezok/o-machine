@@ -1,0 +1,9 @@
+# Place this file under /etc/roamie-push for the supplied systemd unit.
+listen = "127.0.0.1:9080"
+application = "dev.omachine.roamie"
+database = "/var/lib/roamie-push/relay.sqlite"
+storage_key_file = "storage.key"
+
+[[routes]]
+provider = "unified_push"
+credentials_file = "distributors.json"

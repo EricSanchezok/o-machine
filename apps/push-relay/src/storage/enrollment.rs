@@ -1,0 +1,148 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Proof of possession requires both the pending administrator secret and the
+//! unpredictable challenge delivered to the platform address.
+
+use super::{DbResult, Store, active_until, charge, verifies};
+use om_ext_push::{
+    crypto::{Fingerprint, OpaqueId, Secret},
+    relay::{
+        CHALLENGE_LIFETIME_MS, ChallengeRequest, ConfirmRequest, Grant, Language, Outcome,
+        ROUTE_LIFETIME_MS, Response, RevokeRequest,
+    },
+};
+use rusqlite::{OptionalExtension as _, params};
+
+impl Store {
+    pub(crate) async fn begin(
+        &self,
+        request: &ChallengeRequest,
+        challenge: &Secret,
+        now: i64,
+    ) -> DbResult<Outcome> {
+        let address = self.sealer.seal(request.registration, &request.address)?;
+        let recipient = self.sealer.rate_key(&request.address.token)?;
+        let administrator = request.administrator.encoded();
+        let sender = request.sender.encoded();
+        let challenge = challenge.fingerprint().encoded();
+        let registration = request.registration.encoded();
+        let language = match request.language {
+            Language::En => "en",
+            Language::ZhHans => "zh",
+        };
+        let expires_at = now.saturating_add(CHALLENGE_LIFETIME_MS);
+        self.transaction(move |db, _| {
+            if !charge(db, "enrollment", now, 60_000, 180)?
+                || !charge(db, &format!("address.{recipient}"), now, 900_000, 4)?
+            {
+                return Ok(Outcome::Retryable);
+            }
+            let inserted = db.execute(
+                "INSERT INTO routes(registration, administrator, sender, challenge,
+                    address, language, expires_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(registration) DO NOTHING",
+                params![
+                    registration,
+                    administrator,
+                    sender,
+                    challenge,
+                    address,
+                    language,
+                    expires_at
+                ],
+            )?;
+            Ok(if inserted == 1 {
+                Outcome::Accepted
+            } else {
+                Outcome::Denied
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn discard_pending(
+        &self,
+        registration: OpaqueId,
+        proof: Fingerprint,
+    ) -> DbResult<()> {
+        self.transaction(move |db, _| {
+            db.execute(
+                "DELETE FROM routes WHERE registration=?1 AND challenge=?2 AND confirmed_at_ms IS NULL",
+                [registration.encoded(), proof.encoded()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn confirm(&self, request: ConfirmRequest, now: i64) -> DbResult<Response> {
+        let registration = request.registration.encoded();
+        self.transaction(move |db, _| {
+            let row = db
+                .query_row(
+                    "SELECT administrator,challenge,confirmed_at_ms,expires_at_ms FROM routes
+                 WHERE registration=?1 AND expires_at_ms>?2",
+                    params![registration, now],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((admin, proof, confirmed, expires_at)) = row else {
+                return Ok(Response::new(Outcome::Denied));
+            };
+            if !verifies(&request.administrator, &admin) || !verifies(&request.challenge, &proof) {
+                return Ok(Response::new(Outcome::Denied));
+            }
+            if confirmed.is_some() {
+                return Ok(Response::active(expires_at));
+            }
+            let expiry = now.saturating_add(ROUTE_LIFETIME_MS);
+            db.execute(
+                "UPDATE routes SET confirmed_at_ms=?2, expires_at_ms=?3 WHERE registration=?1",
+                params![registration, now, expiry],
+            )?;
+            Ok(Response::active(expiry))
+        })
+        .await
+    }
+
+    pub(crate) async fn verify(&self, grant: Grant, now: i64) -> DbResult<Response> {
+        self.transaction(move |db, _| {
+            Ok(
+                active_until(db, &grant.registration.encoded(), &grant.sender, now)?
+                    .map_or_else(|| Response::new(Outcome::Denied), Response::active),
+            )
+        })
+        .await
+    }
+
+    pub(crate) async fn revoke(&self, request: RevokeRequest) -> DbResult<Response> {
+        self.transaction(move |db, _| {
+            let id = request.registration.encoded();
+            let stored = db
+                .query_row(
+                    "SELECT administrator FROM routes WHERE registration=?1",
+                    [&id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            // Revocation is idempotent. The response cannot be used to list registered devices.
+            if stored
+                .as_deref()
+                .is_some_and(|value| verifies(&request.administrator, value))
+            {
+                db.execute("DELETE FROM routes WHERE registration=?1", [id])?;
+            }
+            Ok(Response::new(Outcome::Accepted))
+        })
+        .await
+    }
+}
