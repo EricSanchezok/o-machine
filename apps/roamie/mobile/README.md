@@ -41,7 +41,7 @@ The directory resolves extensions and remote services from live Control metadata
 
 ## Presentation
 
-A centered [Luce](licenses/luce-bot-avatar.txt) sphere with two contrasting eyes identifies the conversation. Invert the black sphere in dark mode. Enlarge it only during hands-free interaction. Keep the reading column quiet, with high contrast for text and the primary composition action. Reserve color for actionable state. A failed or pending state also has text. Screen readers announce the purpose of every icon-only action.
+A centered [Luce](licenses/luce-bot-avatar.txt) sphere with two contrasting eyes identifies the conversation. Invert the black sphere in dark mode. The sphere settles on an open-eyed frame after eight idle seconds. Listening and speaking stay responsive to live audio. Hide animation when the surface is covered or the system requests reduced motion. Keep the reading column quiet, with high contrast for text and the primary composition action. Reserve color for actionable state. A failed or pending state also has text. Screen readers announce the purpose of every icon-only action.
 
 The shared canvas, sphere, eyes and accent live in [identity.json](src/design/identity.json). The Expo configuration, Luce and the theme read this palette. After changing it, run `node ../scripts/render-icons.mjs` with librsvg installed and check in the PNGs. Normal builds read the images directly. The Android widget uses the same surface and text colors. It measures each instance with the current font scale, retaining the action and time when space is tight.
 

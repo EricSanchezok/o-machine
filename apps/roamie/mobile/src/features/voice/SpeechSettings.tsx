@@ -6,7 +6,7 @@ import { Check, Play, RefreshCw, Square } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
 import { native, request } from '../../bridge/client';
-import { failureTitle } from '../../bridge/failure';
+import { failureCode, failureTitle } from '../../bridge/failure';
 import { useCommand, useResource } from '../../bridge/operations';
 import type { ActiveHome, SpeechProfile } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
@@ -36,11 +36,18 @@ export function SpeechSettings({
       return request(generation, 'speech_directory', { preferred });
     }, [generation, requested]),
   );
-  const [candidate, choose] = useState<string>();
+  const [candidate, choose] = useState<{ namespace: string; voice: string }>();
+  const [notice, setNotice] = useState<'changed' | 'unknownOutcome'>();
   const [playing, setPlaying] = useState(false);
   const service = directory.value?.selected;
-  const voice = candidate ?? service?.saved_voice ?? service?.voice;
-  const pending = service?.saved_revision && service.saved_revision !== service.revision;
+  const voice =
+    candidate &&
+    service?.namespace === candidate.namespace &&
+    service.voices.includes(candidate.voice)
+      ? candidate.voice
+      : (service?.saved_voice ?? service?.voice);
+  const pendingRevision =
+    service?.saved_revision !== service?.revision ? service?.saved_revision : null;
   const stop = useCallback(() => native.voice(generation, 'stop', ''), [generation]);
 
   useEffect(() => {
@@ -55,10 +62,12 @@ export function SpeechSettings({
     };
   }, [stop]);
   useEffect(() => {
-    if (!pending || directory.loading || directory.error) return;
+    // Give a newly saved revision one automatic recheck. If the service stays
+    // behind, show both values until the user explicitly refreshes.
+    if (!pendingRevision) return;
     const timer = setTimeout(directory.refresh, 2200);
     return () => clearTimeout(timer);
-  }, [pending, directory.loading, directory.error, directory.refresh]);
+  }, [pendingRevision, directory.refresh]);
 
   function confirm(selected: SpeechProfile, next: string) {
     const revision = selected.saved_revision;
@@ -78,6 +87,7 @@ export function SpeechSettings({
           onPress: () =>
             void run(async () => {
               if (playing) await stop();
+              setNotice(undefined);
               try {
                 await request(generation, 'change_shared_voice', {
                   namespace: selected.namespace,
@@ -85,6 +95,12 @@ export function SpeechSettings({
                   revision,
                 });
                 choose(undefined);
+              } catch (error) {
+                const failure = failureTitle(error);
+                if (failureCode(error) === 'stale_operation') setNotice('changed');
+                else if (failure === 'networkRequired' || failure === 'unknownOutcome') {
+                  setNotice('unknownOutcome');
+                } else throw error;
               } finally {
                 directory.refresh();
               }
@@ -98,7 +114,15 @@ export function SpeechSettings({
     <Page
       title={t('voice')}
       back={back}
-      action={<Action iconOnly icon={RefreshCw} label={t('refresh')} onPress={directory.refresh} />}
+      action={
+        <Action
+          iconOnly
+          icon={RefreshCw}
+          label={t('refresh')}
+          disabled={busy}
+          onPress={directory.refresh}
+        />
+      }
       footer={
         service &&
         voice && (
@@ -107,7 +131,10 @@ export function SpeechSettings({
               label={playing ? t('stopPlayback') : t('testCandidate', { voice })}
               tone="surface"
               icon={playing ? Square : Play}
-              disabled={!service.configured || busy || !!directory.error}
+              disabled={
+                busy ||
+                (!playing && (!service.configured || directory.loading || !!directory.error))
+              }
               onPress={() =>
                 void run(() =>
                   playing
@@ -138,6 +165,11 @@ export function SpeechSettings({
         <ActivityIndicator accessibilityLabel={t('loading')} />
       )}
       {!!directory.error && <Text tone="danger">{t(failureTitle(directory.error))}</Text>}
+      {notice && (
+        <Text accessibilityLiveRegion="polite" tone="danger">
+          {t(notice)}
+        </Text>
+      )}
       {!directory.loading && directory.value?.instances.length === 0 && (
         <Text tone="secondary">{t('noSpeech')}</Text>
       )}
@@ -157,6 +189,7 @@ export function SpeechSettings({
                     await native.selectSpeech(generation, name);
                     setRequested(undefined);
                     choose(undefined);
+                    setNotice(undefined);
                     directory.refresh();
                   })
                 }
@@ -167,18 +200,22 @@ export function SpeechSettings({
       {service && (
         <>
           <Group title={t('speechProvider')}>
-            <Text variant="title">{service.provider}</Text>
-            <Text tone="secondary" variant="detail">
-              {[service.recognition_model, service.synthesis_model].join(' · ')}
-            </Text>
-            <Text tone={service.configured ? 'live' : 'secondary'}>
-              {service.configured ? t('activeVoice', { voice: service.voice }) : t('notConfigured')}
-            </Text>
-            {!!pending && !!service.saved_voice && (
-              <Text tone="secondary">
-                {t('savedVoice', { voice: service.saved_voice })} {t('applying')}
+            <View style={{ padding: space.regular, gap: space.tiny }}>
+              <Text variant="title">{service.provider}</Text>
+              <Text tone="secondary" variant="detail">
+                {[service.recognition_model, service.synthesis_model].join(' · ')}
               </Text>
-            )}
+              <Text tone={service.configured ? 'live' : 'secondary'}>
+                {service.configured
+                  ? t('activeVoice', { voice: service.voice })
+                  : t('notConfigured')}
+              </Text>
+              {!!pendingRevision && !!service.saved_voice && (
+                <Text tone="secondary">
+                  {t('savedVoice', { voice: service.saved_voice })} {t('applying')}
+                </Text>
+              )}
+            </View>
           </Group>
           <Group title={t('voice')}>
             {service.voices.map((option) => (
@@ -188,10 +225,12 @@ export function SpeechSettings({
                 icon={voice === option ? Check : undefined}
                 accessibilityRole="radio"
                 accessibilityState={{ checked: voice === option }}
+                disabled={busy}
                 onPress={() =>
                   void run(async () => {
                     if (playing) await stop();
-                    choose(option);
+                    choose({ namespace: service.namespace, voice: option });
+                    setNotice(undefined);
                   })
                 }
               />

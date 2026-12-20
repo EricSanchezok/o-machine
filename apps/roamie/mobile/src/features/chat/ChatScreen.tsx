@@ -172,7 +172,7 @@ export function ChatScreen({
             testID="menu"
           />
           <Action
-            label={machine.label}
+            label={status === 'connected' ? machine.label : [machine.label, t(status)].join(', ')}
             onPress={details}
             style={{ flexShrink: 1, gap: space.hair, paddingHorizontal: space.small }}
           >
