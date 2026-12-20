@@ -23,6 +23,7 @@ async fn screens_cannot_select_an_rpc_or_cross_session_boundaries() -> TestResul
             Some(generation.as_str())
         );
         assert_eq!(home["machines"][0]["instance_id"], home["active"]);
+        assert_eq!(home["session"]["cancellable_turn_ids"], json!([]));
         for forbidden in ["endpoint", "token", "secret", "data_dir", "cache_dir"] {
             assert!(!home.to_string().contains(forbidden));
         }

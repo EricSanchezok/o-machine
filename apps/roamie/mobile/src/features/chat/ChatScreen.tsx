@@ -5,7 +5,6 @@
 import {
   Activity,
   ArrowDown,
-  CircleStop,
   Copy,
   Menu,
   Mic,
@@ -23,7 +22,7 @@ import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useMuted } from '../../bridge/audio';
 import { native, request } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
-import type { ActiveHome, DevicePreferences, Message, Turn } from '../../bridge/types';
+import type { ActiveHome, DevicePreferences, Message } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Page, Sheet, useKeyboardLayout } from '../../design/primitives/Page';
@@ -32,8 +31,9 @@ import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { Composer } from './Composer';
 import { type DisplayPart, MessageBody, textOf } from './MessageBody';
-import { TimelineDetails } from './TimelineDetails';
-import { type AnchorDetails, useConversationList } from './useConversationList';
+import { TurnDetails } from './TurnDetails';
+import { placeTurns } from './turns';
+import { useConversationList } from './useConversationList';
 import { useEditor } from './useEditor';
 
 type ChatProps = {
@@ -73,6 +73,7 @@ export function ChatScreen({
   const calling = session.voice.mode === 'hands_free' || muted;
   const activeBots = bots.filter((bot) => bot.status === 'running');
   const progressCount = turns.length + activeBots.length;
+  const turnPlacements = placeTurns(session);
   const status =
     environment.network === 'offline'
       ? 'offline'
@@ -246,15 +247,14 @@ export function ChatScreen({
                 quote={quote(item.reply_to)}
                 open={() => select(item)}
               />
-              {turns
-                .filter((turn) => turn.trigger_event_ids.includes(item.event_id))
-                .map((turn) => (
-                  <TurnProgress
-                    onToggle={anchorDetails}
-                    key={turn.turn_id}
-                    turn={turn}
-                    canStop={machine.control}
+              {turnPlacements
+                .filter(({ anchor }) => anchor === item.event_id)
+                .map((placement) => (
+                  <TurnDetails
+                    key={placement.turn.turn_id}
+                    placement={placement}
                     generation={generation}
+                    onToggle={anchorDetails}
                   />
                 ))}
             </View>
@@ -497,58 +497,5 @@ export function ChatScreen({
         </Sheet>
       )}
     </Page>
-  );
-}
-
-function TurnProgress({
-  turn,
-  canStop,
-  generation,
-  onToggle,
-}: {
-  turn: Turn;
-  canStop: boolean;
-  generation: string;
-  onToggle: AnchorDetails;
-}) {
-  const showDialog = useDialog();
-  const { t } = useLanguage();
-  const { run, busy } = useCommand();
-  return (
-    <TimelineDetails
-      icon={Activity}
-      title={t('turn', { id: turn.turn_id })}
-      detail={t('stepCount', { count: turn.steps.length })}
-      onToggle={onToggle}
-    >
-      {turn.steps.map((step, i) => (
-        <Text
-          // biome-ignore lint/suspicious/noArrayIndexKey: repeated steps have no ID and are append-only.
-          key={`${step}-${i}`}
-          variant="detail"
-        >
-          {t(step)}
-        </Text>
-      ))}
-      {canStop && (
-        <Action
-          icon={CircleStop}
-          tone="danger"
-          busy={busy}
-          label={t('stop')}
-          onPress={() =>
-            showDialog(t('stopTurn'), t('stopWarning'), [
-              { text: t('cancel'), style: 'cancel' },
-              {
-                text: t('stop'),
-                style: 'destructive',
-                onPress: () =>
-                  run(() => request(generation, 'cancel_turn', { turn_id: turn.turn_id })),
-              },
-            ])
-          }
-        />
-      )}
-    </TimelineDetails>
   );
 }

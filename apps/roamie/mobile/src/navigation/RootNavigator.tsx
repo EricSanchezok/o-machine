@@ -19,8 +19,8 @@ import type {
   Service,
 } from '../bridge/types';
 import { useDialog } from '../design/primitives/Dialog';
-import { ActivityScreen } from '../features/bots/ActivityScreen';
 import { BotsScreen } from '../features/bots/BotsScreen';
+import { ActivityScreen } from '../features/chat/ActivityScreen';
 import { BotThreadScreen } from '../features/chat/BotThreadScreen';
 import { ChannelsScreen } from '../features/chat/ChannelsScreen';
 import { ChatScreen } from '../features/chat/ChatScreen';
@@ -162,8 +162,8 @@ function ConversationNavigator({
   const { report, run } = useCommand();
   const [stack, setStack] = useState<Route[]>([]);
   const [menu, setMenu] = useState(false);
-  const [replyTarget, setReplyTarget] = useState<string>();
-  const clearTarget = useCallback(() => setReplyTarget(undefined), []);
+  const [messageTarget, setMessageTarget] = useState<string>();
+  const clearTarget = useCallback(() => setMessageTarget(undefined), []);
   const { generation } = home.session;
   const route = stack.at(-1);
   const sharing = entry?.kind === 'share';
@@ -201,7 +201,7 @@ function ConversationNavigator({
     if (home.session.history.synchronization !== 'current') return;
     setMenu(false);
     setStack(destination.kind === 'bot' ? [{ bot: destination }] : []);
-    setReplyTarget(destination.kind === 'reply' ? destination.event_id : undefined);
+    setMessageTarget(destination.kind === 'reply' ? destination.event_id : undefined);
     consumeEntry();
   }, [
     entry,
@@ -247,7 +247,10 @@ function ConversationNavigator({
             back={back}
             manage={() => open('bots')}
             open={thread}
-            conversation={main}
+            showMessage={(eventId) => {
+              setMessageTarget(eventId);
+              main();
+            }}
           />
         );
       case 'channels':
@@ -311,7 +314,7 @@ function ConversationNavigator({
         <ChatScreen
           home={home}
           visible={visible && !route && !menu && !sharing}
-          target={replyTarget}
+          target={messageTarget}
           targetHandled={clearTarget}
           preferences={preferences}
           menu={() => setMenu(true)}

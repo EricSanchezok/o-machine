@@ -46,6 +46,7 @@ export type Phase = 'running' | 'staged' | 'succeeded' | 'failed';
 export type Turn = {
   turn_id: string;
   trigger_event_ids: string[];
+  has_other_triggers: boolean;
   steps: Phase[];
   steps_truncated: boolean;
   failed: boolean;
@@ -75,6 +76,7 @@ export type Session = {
     synchronization: 'pending' | 'catching_up' | 'current';
   };
   turns: Turn[];
+  cancellable_turn_ids: string[];
   pending: Pending[];
   voice: {
     mode: 'hands_free' | 'push_to_talk' | null;

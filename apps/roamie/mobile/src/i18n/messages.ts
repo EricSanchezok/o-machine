@@ -170,7 +170,7 @@ export const messages = {
   unknownStep: ['No result yet', '暂无结果'],
   preview: ['Live preview', '实时预览'],
   stop: ['Stop', '停止'],
-  stopTurn: ['Stop this turn?', '停止本轮执行？'],
+  stopTurn: ['Stop turn {id}?', '停止第 {id} 轮执行？'],
   stopBot: [
     'Stop the work {name} is doing when the request arrives? You can send another instruction later.',
     '停止「{name}」收到请求时正在执行的工作？稍后仍可发送新指令。',
@@ -212,6 +212,20 @@ export const messages = {
   deleteRetry: [
     'Remove this retry from this device? This won’t recall anything that has already arrived.',
     '从这部手机移除重试记录？已送达的指令不会被撤回。',
+  ],
+  sharedTurn: ['Shared across channels', '涉及其他频道'],
+  sharedTurnNotice: [
+    'This turn also has input from another source. You can’t inspect or stop it from this chat.',
+    '这一轮还包含其他来源的输入，无法在此对话查看执行细节或停止。',
+  ],
+  visibleStepCount: ['Visible steps · {count}', '已显示步骤 · {count}'],
+  stepPhase: ['{number}. {phase}', '{number}. {phase}'],
+  partialSteps: ['Some steps are unavailable.', '部分步骤暂不可用。'],
+  noReportedSteps: ['No steps to show yet.', '暂时没有可显示的步骤。'],
+  viewInput: ['View message', '查看原消息'],
+  turnUnavailable: [
+    'This turn ended or can no longer be stopped here. Check Activity for current work.',
+    '这一轮已结束，或已无法在此停止。请到「动态」查看最新进度。',
   ],
 
   // Speech

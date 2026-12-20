@@ -21,7 +21,7 @@ export function TimelineDetails({
   icon: LucideIcon;
   title: string;
   detail?: string;
-  onToggle: AnchorDetails;
+  onToggle?: AnchorDetails;
   children: ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -45,7 +45,7 @@ export function TimelineDetails({
         trailing={<Indicator size={size.smallIcon} color={colors.secondary} />}
         accessibilityState={{ expanded }}
         onPress={() => {
-          restorePosition.current = row.current && onToggle(row.current);
+          restorePosition.current = row.current && onToggle ? onToggle(row.current) : null;
           setExpanded(!expanded);
         }}
       />

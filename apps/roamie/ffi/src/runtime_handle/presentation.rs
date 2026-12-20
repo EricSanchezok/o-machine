@@ -9,7 +9,7 @@
 mod actions;
 
 use super::{BotTimeline, RoamieRuntimeHandle};
-use crate::{BridgeError, Failure, FailureCode, executor::execute};
+use crate::{BridgeError, Failure, FailureCode, executor::execute, types::cancellable_turn_ids};
 use o_machine_roamie_core::{
     RoamieError,
     contract::{
@@ -127,6 +127,7 @@ struct Conversation<'a> {
     messages: &'a [ChatMessage],
     history: &'a HistoryProgress,
     turns: &'a [TrajectoryState],
+    cancellable_turn_ids: Vec<String>,
     pending: Vec<PendingMessage<'a>>,
     voice: &'a VoiceSnapshot,
     avatar: AvatarIntent,
@@ -159,6 +160,7 @@ impl<'a> Conversation<'a> {
             messages: &view.chat.messages,
             history: &view.chat.history,
             turns: &view.chat.active_trajectories,
+            cancellable_turn_ids: cancellable_turn_ids(view),
             pending,
             voice: &view.voice,
             avatar: view.avatar,

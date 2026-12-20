@@ -39,6 +39,8 @@ export function failureTitle(error: unknown) {
     case 'stale_session':
     case 'pairing_removed':
       return 'stale';
+    case 'cancellation_unavailable':
+      return 'turnUnavailable';
     case 'stale_operation':
       return 'stale';
     case 'pending_deliveries':

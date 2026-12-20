@@ -375,16 +375,21 @@ pub struct SessionSnapshot {
     pub avatar: AvatarIntent,
 }
 
+// The UniFFI snapshot and the mobile home projection must offer the same targets.
+pub(crate) fn cancellable_turn_ids(snapshot: &events::SessionSnapshot) -> Vec<String> {
+    snapshot
+        .chat
+        .active_trajectories
+        .iter()
+        .filter(|turn| snapshot.can_cancel_turn(turn.turn_id))
+        .map(|turn| turn.turn_id.into())
+        .collect()
+}
+
 impl From<events::SessionSnapshot> for SessionSnapshot {
     fn from(snapshot: events::SessionSnapshot) -> Self {
         let rows = snapshot.conversation_rows().map(Into::into).collect();
-        let cancellable_turn_ids = snapshot
-            .chat
-            .active_trajectories
-            .iter()
-            .filter(|turn| snapshot.can_cancel_turn(turn.turn_id))
-            .map(|turn| turn.turn_id.into())
-            .collect();
+        let cancellable_turn_ids = cancellable_turn_ids(&snapshot);
         let active_trajectories = snapshot
             .chat
             .active_trajectories
