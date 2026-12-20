@@ -49,9 +49,12 @@ async fn assert_stopped(
 #[tokio::test]
 async fn control_rejection_ends_authentication_before_returning() -> TestResult {
     with_responses(async |connected| {
+        connected.session.pin_progress(None, None).await?;
+        assert!(connected.runtime.status().progress.is_some());
         connected.next_reply(PATH_CONTROL, Reply::Reject(StatusCode::UNAUTHORIZED))?;
         let error = RoamieError::AuthenticationExpired;
         assert!(matches!(connected.session.model_choices().await, Err(e) if e == error.into()));
+        assert!(connected.runtime.status().progress.is_none());
         assert_stopped(&connected, error, AuthenticationState::Expired).await
     })
     .await

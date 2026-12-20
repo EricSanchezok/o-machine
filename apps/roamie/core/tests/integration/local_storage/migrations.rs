@@ -35,7 +35,7 @@ fn upgrade_captures_uncheckpointed_writes_once() -> TestResult {
     LocalStore::open(&directories)?.verify_integrity()?;
     assert_eq!(
         writer.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
-        5
+        6
     );
     let backups: Vec<_> = fs::read_dir(path.parent().ok_or("parent")?)?
         .collect::<Result<Vec<_>, _>>()?
@@ -275,5 +275,67 @@ fn idle_maintenance_reclaims_a_bounded_batch_on_new_databases() -> TestResult {
     let remaining = store.reclaim_unused_space()?;
     assert_eq!(before - remaining, 256);
     store.verify_integrity()?;
+    Ok(())
+}
+
+#[test]
+fn version_five_preserves_the_selected_machine_and_each_private_draft() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let db = version_one(root.path())?;
+    for migration in [
+        include_str!("../../../src/storage/migrations/sql/0002_preferences_and_cache.sql"),
+        include_str!("../../../src/storage/migrations/sql/0003_disposable_media.sql"),
+        include_str!("../../../src/storage/migrations/sql/0004_pairing_routes.sql"),
+        include_str!("../../../src/storage/migrations/sql/0005_mobile_state.sql"),
+    ] {
+        db.execute_batch(migration)?;
+    }
+    let id = super::identity(3)?;
+    db.execute(
+        r#"INSERT INTO pairings(pairing_id,machine_id,source_id,display_name,planes)
+           VALUES(X'01010101010101010101010101010101',?1,?2,'Atelier',
+                  '{"data":true,"control":true,"extension":false}')"#,
+        [
+            id.channel.machine_id.as_str(),
+            id.channel.source_id.as_str(),
+        ],
+    )?;
+    db.execute_batch(
+        r#"
+        INSERT INTO launch_selection SELECT 1,pairing_id FROM pairings;
+        INSERT INTO compositions SELECT pairing_id,'',X'00000000000000000000000000000001',
+          '{"text":"Friday","attachments":[]}',NULL,0 FROM pairings;
+        INSERT INTO compositions SELECT pairing_id,'bot_editor',X'00000000000000000000000000000002',
+          '{"text":"横图单独放一页","attachments":[]}',NULL,1 FROM pairings;
+        PRAGMA user_version=5;"#,
+    )?;
+    let mut store = LocalStore::open(&layout(root.path())?)?;
+    let pairing = store.launch_pairing()?.ok_or("lost activation")?;
+    assert_eq!(pairing.channel(), &id.channel);
+    let chat = store.open_composition(&pairing, None)?;
+    let bot = store.open_composition(&pairing, Some(&proto::BotId::new("bot_editor")?))?;
+    assert_eq!(chat.content.text, "Friday");
+    assert_eq!(bot.content.text, "横图单独放一页");
+    assert!(bot.awaiting_receipt);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM progress_pin", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    let backup = fs::read_dir(database_path(root.path()).parent().ok_or("parent")?)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .find(|item| item.path().extension().is_some_and(|ext| ext == "backup"))
+        .ok_or("no backup")?;
+    let previous = Connection::open(backup.path())?;
+    assert_eq!(
+        previous.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+        5
+    );
+    assert_eq!(
+        previous.query_row("SELECT count(*) FROM compositions", [], |row| row
+            .get::<_, i64>(0))?,
+        2
+    );
     Ok(())
 }

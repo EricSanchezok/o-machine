@@ -47,3 +47,31 @@ async fn screens_cannot_select_an_rpc_or_cross_session_boundaries() -> TestResul
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn local_progress_opens_its_verified_conversation_without_notification_consent() -> TestResult
+{
+    with_gateway(|client, id| async move {
+        let device = Device::new()?;
+        let (runtime, _) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        let session = connected(&runtime, pairing).await?;
+        session.pin_progress(None, None).await?;
+        let card = runtime.status().progress.ok_or("no progress projection")?;
+        assert_eq!(card.reference.len(), 32);
+        assert!(card.expires_at_ms > card.observed_at_ms);
+        let home: Value = serde_json::from_str(&runtime.home_view().await?)?;
+        assert_eq!(home["progress"]["reference"], card.reference);
+        assert_eq!(home["progress"]["pairing"], home["active"]);
+        let entry: Value =
+            serde_json::from_str(&runtime.open_progress(card.reference.clone()).await?)?;
+        assert_eq!(entry["kind"], "main");
+        assert_eq!(entry["generation"], session.id().generation);
+        runtime.unpin_progress(card.reference.clone()).await?;
+        assert!(runtime.status().progress.is_none());
+        assert!(runtime.open_progress(card.reference).await.is_err());
+        runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
+}

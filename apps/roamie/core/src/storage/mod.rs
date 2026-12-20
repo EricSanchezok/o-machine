@@ -16,6 +16,7 @@ mod media_cache;
 mod media_database;
 mod migrations;
 mod outbox_repo;
+mod progress;
 mod secret_vault;
 mod session;
 mod settings_repo;
@@ -24,6 +25,7 @@ pub use composition::Composition;
 pub use database::LocalStore;
 pub use error::{StorageError, StorageResult};
 pub use outbox_repo::StagedAttachment;
+pub(crate) use progress::ProgressPin;
 pub use secret_vault::{
     CredentialKind, RemovalStatus, SecretBytes, SecretVault, VaultError, VaultSlot,
 };

@@ -11,10 +11,7 @@ use crate::{
     storage::{CredentialKind, Pairing, RemovalStatus, SecretBytes, VaultError},
 };
 use sdk::{ClientConfig, OMachineClient, PairOptions};
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobilePlatform {
@@ -29,13 +26,7 @@ impl RoamieRuntime {
         platform: MobilePlatform,
         device_label: Option<String>,
     ) -> RuntimeResult<Pairing> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-        PairingPreview::from_uri(
-            uri,
-            i64::try_from(now.as_millis()).map_err(|_| RuntimeError::RuntimeUnavailable)?,
-        )?;
+        PairingPreview::from_uri(uri, super::now_ms()?)?;
         let cancelled = self
             .call(|worker| {
                 worker.resources.host.require_online()?;
@@ -144,6 +135,7 @@ impl RoamieRuntime {
                 let result = resources
                     .store
                     .remove_pairing(&pairing, resources.vault.as_ref())?;
+                resources.clear_progress_owner(&pairing);
                 if worker.selection.pairing() == Some(&pairing) {
                     worker.deactivate();
                 }

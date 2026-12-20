@@ -30,6 +30,12 @@ Open a [composition](core/src/storage/composition.rs) with the selected Bot ID o
 
 Use `enqueue_composition` to retire a main draft and stage its exact attachments in the same transaction. Independent voice messages keep the editor intact. Use the focused Bot's `send_composition` to persist its instruction before dispatch. If the receipt is missing, reopen the locked composition and retry with no additional uploads. An explicit `release_composition` discards the local retry, with no effect on remote work.
 
+### Follow one conversation on the device
+
+The [progress runtime](core/src/runtime/progress.rs) binds one explicit choice to a pairing and optional Bot. The same installation can switch between machines without changing that choice. A new choice replaces the old random reference. The host shows the last confirmed time, treats an absent Bot as unknown, and never derives success from the end of a turn. The choice expires after eight hours. Stopping presentation works offline.
+
+[Migration 6](core/src/storage/migrations/sql/0006_progress.sql) adds a private row with a cascading foreign key. Replacing a pin requires the expected previous reference. A tap verifies it around live authentication, checks original permissions and an exact Bot ID if applicable, then uses the same guarded selection as a verified push. The system entry cannot send, stop, register a push address or supply a machine URL. Foreground-only speech remains independent.
+
 ### Deliver and observe
 
 Pass a stable local message ID to [`enqueue`](core/src/runtime/chat.rs). Its receipt confirms the local commit. The worker requests history from the durable cursor, uploads staged content and sends queued messages in insertion order. A retry preserves the original key. Isolated refusals remain visible for `discard_unsent`. On an interrupted write, refresh the session and check that ID before resubmission.

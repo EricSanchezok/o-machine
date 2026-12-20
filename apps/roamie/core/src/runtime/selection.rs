@@ -15,6 +15,48 @@ use crate::{
 };
 use tokio::time::Instant;
 
+/// A tap may require several network calls. A newer explicit selection must
+/// win while those checks are running, including a restart on the same machine.
+pub(super) struct EntrySelection {
+    active: Option<SessionId>,
+    pairing: Option<Pairing>,
+}
+
+impl Worker {
+    pub(super) fn entry_selection(&self) -> EntrySelection {
+        EntrySelection {
+            active: self.selection.active().map(|session| session.id.clone()),
+            pairing: self.selection.pairing().cloned(),
+        }
+    }
+
+    pub(super) fn open_verified(
+        &mut self,
+        expected: &EntrySelection,
+        pairing: Pairing,
+    ) -> RuntimeResult<SessionId> {
+        self.resources.host.require_online()?;
+        let current = self.selection.active();
+        if current.map(|session| &session.id) != expected.active.as_ref()
+            || self.selection.pairing() != expected.pairing.as_ref()
+        {
+            return Err(crate::RoamieError::StaleSession.into());
+        }
+        self.resources.store.check_pairing(&pairing)?;
+        if let Some(session) = current
+            && session.pairing == pairing
+        {
+            session
+                .stored
+                .chat()?
+                .environment()
+                .require_authenticated()?;
+            return Ok(session.id.clone());
+        }
+        self.activate(pairing)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct RetryAttempts {
     storage: u32,

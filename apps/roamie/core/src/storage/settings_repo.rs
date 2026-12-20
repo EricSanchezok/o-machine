@@ -92,10 +92,13 @@ impl LocalStore {
     }
 
     pub fn forget_activation(&mut self, pairing: &Pairing) -> StorageResult<()> {
-        self.connection.execute(
+        let transaction = self.write()?;
+        transaction.execute(
             "DELETE FROM launch_selection WHERE pairing_id=?1",
             [pairing.id],
         )?;
+        transaction.execute("DELETE FROM progress_pin WHERE pairing_id=?1", [pairing.id])?;
+        transaction.commit()?;
         Ok(())
     }
 

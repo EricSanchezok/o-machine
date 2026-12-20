@@ -12,6 +12,7 @@ mod control;
 mod media;
 mod notifications;
 mod presentation;
+mod progress;
 mod speech;
 
 use audio::dispatch_audio;

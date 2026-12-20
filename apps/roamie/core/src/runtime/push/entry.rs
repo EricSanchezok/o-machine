@@ -7,9 +7,8 @@
 
 use super::{Installation, RoamieRuntime, RuntimeError, RuntimeResult, broker::trusted};
 use crate::{
-    RoamieError,
-    contract::{bot::BotActivity, machine::SessionId, push::NotificationEntry},
-    runtime::{machine, server_clock::ServerClock},
+    contract::{bot::BotActivity, push::NotificationEntry},
+    runtime::{bot, machine, selection::EntrySelection, server_clock::ServerClock},
     storage::{Pairing, SecretVault, VaultSlot},
 };
 use om_ext_push::{
@@ -19,7 +18,6 @@ use om_ext_push::{
 use proto::{
     control::EventGetRequest,
     event::{EventKind, EventStream},
-    store::BotSummary,
 };
 use sdk::OMachineClient;
 use std::sync::Arc;
@@ -70,8 +68,7 @@ struct Recipient {
     device: Installation,
     pairing: Pairing,
     client: Arc<OMachineClient>,
-    selected: Option<SessionId>,
-    selected_pairing: Option<Pairing>,
+    selected: EntrySelection,
 }
 
 impl RoamieRuntime {
@@ -105,26 +102,7 @@ impl RoamieRuntime {
 
         let destination = recipient.resolve(&hint).await?;
         let session_id = self
-            .call(move |worker| {
-                worker.resources.host.require_online()?;
-                let current = worker.selection.active();
-                if current.map(|session| &session.id) != recipient.selected.as_ref()
-                    || worker.selection.pairing() != recipient.selected_pairing.as_ref()
-                {
-                    return Err(RoamieError::StaleSession.into());
-                }
-                if let Some(session) = current
-                    && session.pairing == recipient.pairing
-                {
-                    session
-                        .stored
-                        .chat()?
-                        .environment()
-                        .require_authenticated()?;
-                    return Ok(session.id.clone());
-                }
-                worker.activate(recipient.pairing)
-            })
+            .call(move |worker| worker.open_verified(&recipient.selected, recipient.pairing))
             .await?;
         let generation = session_id.generation.into();
         Ok(match destination {
@@ -162,8 +140,7 @@ impl RoamieRuntime {
                         device,
                         client: machine::client(resources, &pairing)?,
                         pairing,
-                        selected: worker.selection.active().map(|session| session.id.clone()),
-                        selected_pairing: worker.selection.pairing().cloned(),
+                        selected: worker.entry_selection(),
                     });
                 }
             }
@@ -200,18 +177,8 @@ impl Recipient {
                 if !self.device.preferences.followed_bots.contains(&bot_id) {
                     return Err(RuntimeError::Refused);
                 }
-                // The Bot may be archived or outside the live roster. Keep the
-                // verified summary instead of looking it up a second time in UI.
-                let record = self
-                    .client
-                    .bots()
-                    .get(&bot_id)
-                    .await?
-                    .filter(|record| record.id == bot_id)
-                    .ok_or(RuntimeError::Refused)?;
-                Ok(VerifiedDestination::Bot(BotActivity::from(
-                    &BotSummary::from(&record),
-                )))
+                let activity = bot::verified_activity(&self.client, &bot_id).await?;
+                Ok(VerifiedDestination::Bot(activity))
             }
         }
     }

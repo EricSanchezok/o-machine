@@ -21,7 +21,7 @@ use o_machine_roamie_core::{
         events::SessionSnapshot,
         voice::VoiceSnapshot,
     },
-    runtime::{RuntimeError, RuntimeResult, UploadProgress},
+    runtime::{ProgressStatus, RuntimeError, RuntimeResult, UploadProgress},
     storage::Pairing,
 };
 use serde::Serialize;
@@ -109,6 +109,7 @@ struct Home<'a> {
     session: Option<Conversation<'a>>,
     bots: Vec<BotActivity>,
     uploads: Vec<Upload>,
+    progress: Option<ProgressStatus>,
     failure: Option<FailureCode>,
 }
 
@@ -125,6 +126,7 @@ impl RoamieRuntimeHandle {
                 session: None,
                 bots: Vec::new(),
                 uploads: Vec::new(),
+                progress: status.progress,
                 failure: status.last_error.map(|error| Failure::from(error).code),
             };
             let Some(session) = runtime.current_session() else {

@@ -20,6 +20,7 @@ mod machine;
 mod media_link;
 mod media_upload;
 mod oracle;
+mod progress;
 mod push;
 mod selection;
 mod server_clock;
@@ -44,6 +45,7 @@ pub use machine::MobilePlatform;
 pub use media_link::MediaLink;
 pub use media_upload::MediaUpload;
 pub use oracle::{ModelChange, ModelSettings, ModelSlot};
+pub use progress::{ProgressDestination, ProgressStatus};
 pub use push::{PushEnrollment, recognizes_notification};
 pub use services::{ServiceOperation, ServiceView};
 pub use speech::{SpeechDirectory, SpeechProfile, SpeechReading, split_for_reading};
@@ -120,6 +122,14 @@ impl RuntimeConfig {
     }
 }
 
+fn now_ms() -> RuntimeResult<i64> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| RuntimeError::RuntimeUnavailable)
+}
+
 /// Coalescing notifications never contain message bodies, native work or credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeStatus {
@@ -130,6 +140,7 @@ pub struct RuntimeStatus {
     pub last_error: Option<RuntimeError>,
     pub signal_error: Option<RuntimeError>,
     pub bot_revision: u64,
+    pub progress: Option<ProgressStatus>,
     /// First failure in draft order. Use the revision to refresh the complete list.
     pub upload_error: Option<UploadFailure>,
     pub upload_revision: u64,

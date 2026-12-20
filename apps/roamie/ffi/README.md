@@ -83,6 +83,10 @@ Each host has independent deadlines for library build, binding generation, nativ
 
 The hosts use an in-memory vault and audio queue. The Kotlin [context checks](tests/native/android/Initialization.kt) use JVM stand-ins for Android classes. Verify packaging, platform TLS, hardware-backed credentials, audio and app lifecycle in signed builds separately.
 
+## Local progress
+
+Use `SessionHandle.pin_progress(bot_id, expected)` with the previous reference or null. A null Bot identifies the paired conversation. Use `RoamieRuntimeHandle.unpin_progress(reference)` to withdraw. A [progress card](src/types/status.rs) contains only the opaque reference, last observation, expiration and running flag. Only this projection can be published to system views. Keep the app's `home_view` pairing and Bot fields private. A tap calls `open_progress(reference)` after foreground restoration. Only its verified generation may change navigation.
+
 ## Notification boundary
 
 Use the [native-only enrollment functions](src/runtime_handle/notifications.rs) with an OS address and the signed distribution's relay origins. Never forward platform tokens, encrypted hints or callback bundles to JavaScript. The UI receives [settings and validated entries](../core/src/contract/push.rs) only. Register on explicit consent and device address changes. Store only non-secret consent and local pairing identifiers in the platform's preferences.

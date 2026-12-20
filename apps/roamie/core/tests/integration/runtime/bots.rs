@@ -275,6 +275,12 @@ async fn stop_wake_and_replay_share_no_history_with_the_channel() -> TestResult 
         let mut thread = session.open_bot(bot.bot_id.clone()).await?;
         ready(&mut thread).await?;
         start_work(&mut thread).await?;
+        session.pin_progress(Some(bot.bot_id.clone()), None).await?;
+        let pin = runtime.status().progress.ok_or("no local pin")?;
+        assert!(pin.running);
+        runtime.unpin_progress(pin.reference).await?;
+        assert!(runtime.status().progress.is_none());
+        // Local unpin did not cancel the remote turn. Only this command should.
         assert!(thread.stop().await?);
         until(&mut thread, |view| {
             view.activity

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     contract::{machine::SessionId, voice::VoiceEffect},
     layout::RoamieLayout,
-    storage::{LocalStore, SecretVault, StorageError},
+    storage::{LocalStore, ProgressPin, SecretVault, StorageError},
 };
 use std::sync::Arc;
 use tokio::{
@@ -23,6 +23,7 @@ pub(super) type Command = Box<dyn FnOnce(&mut Worker) + Send>;
 
 pub(super) struct Resources {
     pub store: LocalStore,
+    pub progress: Option<ProgressPin>,
     pub vault: Arc<dyn SecretVault>,
     pub config: RuntimeConfig,
     pub host: HostState,
@@ -68,6 +69,7 @@ impl Worker {
     ) -> RuntimeResult<Self> {
         let store = LocalStore::open(layout)?;
         let mut resources = Resources {
+            progress: store.progress_pin()?,
             store,
             vault,
             upload_budget: UploadBudget::new(&config),
@@ -123,11 +125,15 @@ impl Worker {
         {
             self.fail(error);
         }
+        if let Err(error) = self.refresh_progress() {
+            self.maintenance_error = Some(error);
+        }
         self.publish_status();
     }
 
     fn publish_status(&self) {
         let mut status = self.selection.status();
+        status.progress = self.resources.progress.as_ref().map(Into::into);
         status.maintenance_error = self.maintenance_error;
         self.updates.send_if_modified(|current| {
             if *current == status {
@@ -139,6 +145,14 @@ impl Worker {
     }
 
     fn observe(&mut self, event: Observation) {
+        if let Observation::Roster(Ok(activity)) = &event
+            && let Some(session) = self.selection.active()
+            && let Err(error) = self
+                .resources
+                .observe_bot_progress(&session.pairing, activity)
+        {
+            self.maintenance_error = Some(error);
+        }
         if let Some(session) = self.selection.active_mut()
             && let Err(error) = session.observe(event, &mut self.resources)
         {
@@ -182,6 +196,7 @@ impl Worker {
                 .and_then(|session| session.deadline(&self.resources.upload_budget))
                 .into_iter()
                 .chain(self.retry_deadline())
+                .chain(self.progress_deadline())
                 .chain(self.idle_at)
                 .min();
             let transport = self

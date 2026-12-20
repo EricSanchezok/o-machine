@@ -106,6 +106,7 @@ impl Session {
             last_error: self.recovery.last_error,
             signal_error: self.signal_error,
             bot_revision: self.bot_revision,
+            progress: None,
             upload_error: self.upload_failures()?.next(),
             upload_revision: self.uploads.revision,
             upload_progress: self.uploads.progress(),
@@ -157,6 +158,7 @@ impl Session {
         environment.data = ConnectionState::Disconnected;
         if let Some(authentication) = error.and_then(RuntimeError::authentication_failure) {
             environment.authentication = authentication;
+            resources.clear_progress_owner(&self.pairing);
             resources.store.forget_activation(&self.pairing)?;
         } else if self.recovery.retry_at.is_some() && resources.host.can_connect() {
             environment.data = ConnectionState::Reconnecting;

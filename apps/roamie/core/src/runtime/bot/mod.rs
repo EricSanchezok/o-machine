@@ -142,3 +142,17 @@ impl SessionHandle {
         .await
     }
 }
+
+pub(super) async fn verified_activity(
+    client: &OMachineClient,
+    id: &proto::BotId,
+) -> RuntimeResult<BotActivity> {
+    // The roster is bounded, so a missing summary cannot disprove access.
+    let record = client
+        .bots()
+        .get(id)
+        .await?
+        .filter(|record| record.id == *id)
+        .ok_or(RuntimeError::Refused)?;
+    Ok(BotActivity::from(&proto::store::BotSummary::from(&record)))
+}

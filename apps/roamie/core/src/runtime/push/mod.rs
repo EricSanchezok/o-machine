@@ -11,6 +11,7 @@ mod entry;
 mod installation;
 mod visibility;
 
+use super::now_ms;
 use super::{RoamieRuntime, RuntimeError, RuntimeResult, SessionHandle};
 use crate::{
     contract::push::{PushDirectory, PushSnapshot},
@@ -19,7 +20,6 @@ use crate::{
 use broker::Broker;
 use installation::{Installation, snapshot};
 use om_ext_push::contract::{Preferences, RegistrationState, Update};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Notify};
 
 pub use enrollment::PushEnrollment;
@@ -33,13 +33,6 @@ pub(super) use visibility::observe_visibility;
 pub(super) struct Coordination {
     pub(super) changes: Mutex<visibility::Visibility>,
     refresh: Notify,
-}
-
-fn now_ms() -> RuntimeResult<i64> {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    i64::try_from(elapsed.as_millis()).map_err(|_| RuntimeError::RuntimeUnavailable)
 }
 
 impl RoamieRuntime {

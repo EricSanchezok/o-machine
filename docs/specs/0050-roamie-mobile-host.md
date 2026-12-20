@@ -18,6 +18,8 @@ Give a phone user a dependable conversation with a paired machine, clear control
 - Discover services by interface, action and instance. Expose authorized daily operations and a limited set of machine settings. Show the target and shared impact before changing the default or Bot model or the [shared voice](0051-shared-speech.md). Submit only the changed field to its original machine. Recheck the current value before saving and read back after an uncertain outcome. The service does not guarantee compare-and-set for concurrent edits.
 - Keep OS-specific lifecycle and media handling in native modules. Navigation composes features. Features depend on presentation primitives and a typed bridge. Neither the bridge nor shared presentation depends on a feature. Reject circular imports, bypassed bridge boundaries, untranslated UI text and theme drift.
 
+- A local progress entry follows an explicitly selected conversation and expires independently of server work. Store the original pairing and recipient in the private Roamie database. Expose only a disposable reference, neutral state and observation time to system surfaces. Check the binding both before and after authentication. The widget and lock screen can function without enrolling with a provider. See [device-local progress](../decisions/0068-roamie-progress.md).
+
 ## Plan
 
 Define journeys and state ownership, build a reusable visual system and interactive prototype, then connect the Swift and Kotlin hosts to the same features. Exercise user entry points in installed mobile builds.
@@ -27,6 +29,8 @@ Define journeys and state ownership, build a reusable visual system and interact
 Check old stores, restart, revocation, stale callbacks, weak networks, two simultaneous machines and two views of the same Bot. Verify both languages, appearances, font scaling, keyboard and permission denial on compact screens. Check negative fixtures for UI boundaries. Run the nested Rust workspace, bindings, mobile tests and repository gates. Keep Android emulator evidence separate from hardware and Apple platform results.
 
 ## Evidence
+
+- [Local progress tests](../../apps/roamie/core/tests/integration/runtime/progress.rs) exercise the private reference around restart, expiry, explicit replacement, authentication in flight, withdrawal and selection changes against isolated gateways. [Version 5 upgrade](../../apps/roamie/core/tests/integration/local_storage/migrations.rs) preserves the launch pairing, both drafts, pending receipt and an independently readable backup. The native bridge returns only the verified destination. A running Bot could still be stopped after local withdrawal.
 
 - AOSP reproduced an invalid pairing link blocking the next link. Retested invalid, valid and queued links with separate one-shot preview identities. The macOS media probe rejected incomplete, repeated, expired, oversized and symlinked transfers, and exercised actual item providers. The iOS extension API check is separate from device acceptance.
 

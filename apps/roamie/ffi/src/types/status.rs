@@ -121,6 +121,27 @@ impl From<runtime::UploadProgress> for UploadProgress {
     }
 }
 
+/// The only data needed by a system surface. It carries no destination
+/// or credential, and the reference alone does not authorize a switch.
+#[derive(uniffi::Record)]
+pub struct ProgressCard {
+    pub reference: String,
+    pub observed_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub running: bool,
+}
+
+impl From<runtime::ProgressStatus> for ProgressCard {
+    fn from(value: runtime::ProgressStatus) -> Self {
+        Self {
+            reference: value.reference,
+            observed_at_ms: value.observed_at_ms,
+            expires_at_ms: value.expires_at_ms,
+            running: value.running,
+        }
+    }
+}
+
 #[derive(uniffi::Record)]
 pub struct RuntimeStatus {
     pub version: Option<SnapshotVersion>,
@@ -130,6 +151,7 @@ pub struct RuntimeStatus {
     pub last_error: Option<Failure>,
     pub signal_error: Option<Failure>,
     pub bot_revision: String,
+    pub progress: Option<ProgressCard>,
     pub upload_error: Option<UploadFailure>,
     pub upload_revision: String,
     pub upload_progress: Vec<UploadProgress>,
@@ -146,6 +168,7 @@ impl From<runtime::RuntimeStatus> for RuntimeStatus {
             last_error: value.last_error.map(Into::into),
             signal_error: value.signal_error.map(Into::into),
             bot_revision: value.bot_revision.to_string(),
+            progress: value.progress.map(Into::into),
             upload_error: value.upload_error.map(Into::into),
             upload_revision: value.upload_revision.to_string(),
             upload_progress: value.upload_progress.into_iter().map(Into::into).collect(),
