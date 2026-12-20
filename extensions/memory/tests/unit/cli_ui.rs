@@ -78,7 +78,7 @@ fn cli_ui_status_and_models_render_cards_and_quota_meter() {
         backend: "sqlite".to_owned(),
         db_path: "/var/lib/omachine/memory.db".to_owned(),
         db_bytes: 24_576,
-        schema_version: 1,
+        schema_version: 2,
         active_memories: 10,
         historical_memories: 2,
         entities: 7,

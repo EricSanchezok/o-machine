@@ -4,13 +4,13 @@
 
 use om_ext_memory::backend::tokenize::build_fts_match_query;
 use om_ext_memory::{
-    BankAclGrantInput, BankPermission, CandidateQueryOpts, EdgeKind, EmbeddingBackfillItem,
-    EmbeddingCalibration, EpisodeRecord, ForgetMemoryInput, MemoryAclSetRequest,
-    MemoryBackend as _, MemoryEntityListRequest, MemoryEpisodeListRequest, MemoryError,
-    MemoryGraphRequest, MemoryKind, MemoryListRequest, MemoryOrigin, SqliteBackend, StreamCursor,
-    WriteMemoryInput,
+    BankAclGrantInput, BankPermission, CandidateQueryOpts, ContactMemoryGrantInput,
+    ContactMemoryGrantsSetRequest, EdgeKind, EmbeddingBackfillItem, EmbeddingCalibration,
+    EpisodeRecord, ForgetMemoryInput, MemoryAclSetRequest, MemoryBackend as _,
+    MemoryEntityListRequest, MemoryEpisodeListRequest, MemoryError, MemoryGraphRequest, MemoryKind,
+    MemoryListRequest, MemoryOrigin, SqliteBackend, StreamCursor, WriteMemoryInput,
 };
-use proto::BotId;
+use proto::{BotId, ContactRelationship, MachineId};
 use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -44,7 +44,7 @@ async fn sqlite_backend_migrations_cjk_fts5_dedup_edges_and_forget_lifecycle() -
 
     let health = backend.health_check().await?;
     assert_eq!(health.backend, "sqlite");
-    assert_eq!(health.schema_version, 1);
+    assert_eq!(health.schema_version, 2);
     assert_eq!(health.active_memories, 0);
 
     // 1. Insert bilingual CJK + English memory with explicit entity & dense vector.
@@ -158,6 +158,144 @@ async fn sqlite_backend_migrations_cjk_fts5_dedup_edges_and_forget_lifecycle() -
     assert_eq!(listed.total, 2);
 
     reopened.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn contact_memory_grants_are_exact_owner_managed_bank_paths() -> TestResult {
+    let directory = tempdir()?;
+    let backend = SqliteBackend::open(directory.path().join("memory.db")).await?;
+    let peer_machine_id = MachineId::from_sha256_bytes(&[0x5a; 32]);
+
+    let saved = backend
+        .set_contact_memory_grants(
+            &ContactMemoryGrantsSetRequest {
+                peer_machine_id: peer_machine_id.clone(),
+                grant: vec![
+                    ContactMemoryGrantInput {
+                        bank: format!("peer/{}", peer_machine_id.as_str()),
+                        available_from_relationship: ContactRelationship::Friend,
+                    },
+                    ContactMemoryGrantInput {
+                        bank: "share/family".to_owned(),
+                        available_from_relationship: ContactRelationship::Family,
+                    },
+                ],
+                revoke: Vec::new(),
+                replace_all: true,
+            },
+            1_700_000_000_000,
+        )
+        .await?;
+    assert_eq!(saved.len(), 2);
+    assert_eq!(
+        saved[0].available_from_relationship,
+        ContactRelationship::Friend
+    );
+    assert_eq!(
+        saved[1].available_from_relationship,
+        ContactRelationship::Family
+    );
+    assert_eq!(
+        backend.get_contact_memory_grants(&peer_machine_id).await?,
+        saved
+    );
+
+    let wildcard = backend
+        .set_contact_memory_grants(
+            &ContactMemoryGrantsSetRequest {
+                peer_machine_id: peer_machine_id.clone(),
+                grant: vec![ContactMemoryGrantInput {
+                    bank: "share/*".to_owned(),
+                    available_from_relationship: ContactRelationship::Friend,
+                }],
+                revoke: Vec::new(),
+                replace_all: false,
+            },
+            1_700_000_000_001,
+        )
+        .await;
+    assert!(matches!(wildcard, Err(MemoryError::InvalidArgument(_))));
+
+    let another_peer_bank = backend
+        .set_contact_memory_grants(
+            &ContactMemoryGrantsSetRequest {
+                peer_machine_id: peer_machine_id.clone(),
+                grant: vec![ContactMemoryGrantInput {
+                    bank: "peer/another-machine".to_owned(),
+                    available_from_relationship: ContactRelationship::Friend,
+                }],
+                revoke: Vec::new(),
+                replace_all: false,
+            },
+            1_700_000_000_001,
+        )
+        .await;
+    assert!(matches!(
+        another_peer_bank,
+        Err(MemoryError::InvalidArgument(_))
+    ));
+
+    let stranger = backend
+        .set_contact_memory_grants(
+            &ContactMemoryGrantsSetRequest {
+                peer_machine_id: peer_machine_id.clone(),
+                grant: vec![ContactMemoryGrantInput {
+                    bank: "share/family".to_owned(),
+                    available_from_relationship: ContactRelationship::Stranger,
+                }],
+                revoke: Vec::new(),
+                replace_all: false,
+            },
+            1_700_000_000_002,
+        )
+        .await;
+    assert!(matches!(stranger, Err(MemoryError::InvalidArgument(_))));
+
+    let revoked = backend
+        .set_contact_memory_grants(
+            &ContactMemoryGrantsSetRequest {
+                peer_machine_id: peer_machine_id.clone(),
+                grant: Vec::new(),
+                revoke: vec!["share/family".to_owned()],
+                replace_all: false,
+            },
+            1_700_000_000_003,
+        )
+        .await?;
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(
+        revoked[0].bank,
+        format!("peer/{}", peer_machine_id.as_str())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn contact_memory_grants_migration_upgrades_existing_v1_database() -> TestResult {
+    let directory = tempdir()?;
+    let db_path = directory.path().join("memory.db");
+    let backend = SqliteBackend::open(&db_path).await?;
+    backend.close().await?;
+
+    // Model an existing V1 database: all original tables are present, while the new V2 table
+    // and version marker have not been applied yet.
+    let connection = rusqlite::Connection::open(&db_path)?;
+    connection.execute_batch(
+        "DROP TABLE contact_memory_grants;
+         PRAGMA user_version = 1;",
+    )?;
+    drop(connection);
+
+    let migrated = SqliteBackend::open(&db_path).await?;
+    assert_eq!(migrated.health_check().await?.schema_version, 2);
+    assert_eq!(
+        migrated
+            .get_contact_memory_grants(&MachineId::from_sha256_bytes(&[0x5a; 32]))
+            .await?,
+        Vec::new()
+    );
+    migrated.close().await?;
     Ok(())
 }
 

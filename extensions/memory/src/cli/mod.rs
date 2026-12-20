@@ -10,13 +10,14 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use host::theme::{ColorMode, print_json, terminal_width};
-use proto::BotId;
+use proto::{BotId, ContactRelationship, MachineId};
 use sdk::cli::ExtensionCliTarget;
 use sdk::{GatewayError, OMachineClient};
 
 use crate::client::MemoryControlClient as _;
 use crate::contract::{
-    BankAclGrantInput, BankPermission, EdgeKind, MemoryAclGetRequest, MemoryAclSetRequest,
+    BankAclGrantInput, BankPermission, ContactMemoryGrantInput, ContactMemoryGrantsGetRequest,
+    ContactMemoryGrantsSetRequest, EdgeKind, MemoryAclGetRequest, MemoryAclSetRequest,
     MemoryDreamRequest, MemoryEntityListRequest, MemoryEpisodeListRequest, MemoryError,
     MemoryExportRequest, MemoryForgetRequest, MemoryGraphRequest, MemoryInspectRequest, MemoryKind,
     MemoryListRequest, MemoryRememberRequest, MemorySearchRequest, Result,
@@ -61,6 +62,12 @@ pub enum MemoryCommand {
         /// ACL operation to run.
         #[command(subcommand)]
         action: AclCommand,
+    },
+    /// Manage owner-approved exact Memory banks exposed to Contact Bots.
+    Contact {
+        /// Contact grant operation.
+        #[command(subcommand)]
+        action: ContactMemoryCommand,
     },
     /// List all distinct hierarchical memory banks and active/historical counts.
     Banks,
@@ -311,6 +318,52 @@ pub enum AclCommand {
     },
 }
 
+/// Subcommands under `om memory contact`.
+#[derive(Debug, Subcommand)]
+pub enum ContactMemoryCommand {
+    /// List this peer's exact local Memory grants.
+    List {
+        /// Verified peer `MachineId` from `om contact list`.
+        peer_machine_id: String,
+    },
+    /// Grant one exact local bank to this peer.
+    Grant {
+        /// Verified peer `MachineId` from `om contact list`.
+        peer_machine_id: String,
+        /// Exact local Memory bank path, without wildcards.
+        bank: String,
+        /// Lowest receiver-assigned relationship level allowed to use the bank.
+        #[arg(long, value_enum, default_value = "friend")]
+        available_from_relationship: ContactMemoryGrantLevel,
+    },
+    /// Revoke one exact local bank grant from this peer.
+    Revoke {
+        /// Verified peer `MachineId` from `om contact list`.
+        peer_machine_id: String,
+        /// Exact local Memory bank path to revoke.
+        bank: String,
+    },
+}
+
+/// Contact relationship ceiling for an owner-managed Memory bank grant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ContactMemoryGrantLevel {
+    /// Available to friend and family contacts after Contact consent is enabled.
+    #[default]
+    Friend,
+    /// Available only to family contacts after Contact consent is enabled.
+    Family,
+}
+
+impl From<ContactMemoryGrantLevel> for ContactRelationship {
+    fn from(value: ContactMemoryGrantLevel) -> Self {
+        match value {
+            ContactMemoryGrantLevel::Friend => Self::Friend,
+            ContactMemoryGrantLevel::Family => Self::Family,
+        }
+    }
+}
+
 /// Executes a parsed [`MemoryCli`] command against the connected O-Machine server.
 pub async fn dispatch(cli: MemoryCli) -> Result<()> {
     let json_mode = cli.target.is_json(is_json_env_set());
@@ -326,6 +379,9 @@ pub async fn dispatch(cli: MemoryCli) -> Result<()> {
         MemoryCommand::Add(args) => run_add(&client, &args, json_mode, color).await,
         MemoryCommand::Forget(args) => run_forget(&client, &args, json_mode, color).await,
         MemoryCommand::Acl { action } => run_acl(&client, action, json_mode, color).await,
+        MemoryCommand::Contact { action } => {
+            run_contact_memory(&client, action, json_mode, color).await
+        }
         MemoryCommand::Banks => run_banks(&client, json_mode, color).await,
         MemoryCommand::Dream(args) => run_dream(&client, &args, json_mode, color).await,
         MemoryCommand::Models => run_models(&client, json_mode, color).await,
@@ -592,6 +648,78 @@ async fn run_banks(client: &OMachineClient, json_mode: bool, color: ColorMode) -
     Ok(())
 }
 
+async fn run_contact_memory(
+    client: &OMachineClient,
+    action: ContactMemoryCommand,
+    json_mode: bool,
+    _color: ColorMode,
+) -> Result<()> {
+    let response = match action {
+        ContactMemoryCommand::List { peer_machine_id } => {
+            let peer_machine_id = parse_machine_id(&peer_machine_id)?;
+            client
+                .memory_contact_grants_get(&ContactMemoryGrantsGetRequest { peer_machine_id })
+                .await
+                .map_err(map_gateway_err)?
+        }
+        ContactMemoryCommand::Grant {
+            peer_machine_id,
+            bank,
+            available_from_relationship,
+        } => {
+            let peer_machine_id = parse_machine_id(&peer_machine_id)?;
+            client
+                .memory_contact_grants_set(&ContactMemoryGrantsSetRequest {
+                    peer_machine_id,
+                    grant: vec![ContactMemoryGrantInput {
+                        bank,
+                        available_from_relationship: available_from_relationship.into(),
+                    }],
+                    revoke: Vec::new(),
+                    replace_all: false,
+                })
+                .await
+                .map_err(map_gateway_err)?
+        }
+        ContactMemoryCommand::Revoke {
+            peer_machine_id,
+            bank,
+        } => {
+            let peer_machine_id = parse_machine_id(&peer_machine_id)?;
+            client
+                .memory_contact_grants_set(&ContactMemoryGrantsSetRequest {
+                    peer_machine_id,
+                    grant: Vec::new(),
+                    revoke: vec![bank],
+                    replace_all: false,
+                })
+                .await
+                .map_err(map_gateway_err)?
+        }
+    };
+
+    if json_mode {
+        return emit_json(&response);
+    }
+    println!(
+        "Owner-managed local Memory grants for {}:",
+        response.peer_machine_id
+    );
+    if response.grants.is_empty() {
+        println!("(none)");
+    } else {
+        for grant in response.grants {
+            let level = match grant.available_from_relationship {
+                ContactRelationship::Friend => "friend",
+                ContactRelationship::Family => "family",
+                ContactRelationship::Stranger => "stranger (invalid)",
+            };
+            println!("- {} (available from {level})", grant.bank);
+        }
+    }
+    Ok(())
+}
+
 async fn run_dream(
     client: &OMachineClient,
     args: &DreamArgs,
@@ -767,6 +895,10 @@ fn emit_json<T: serde::Serialize>(val: &T) -> Result<()> {
 
 fn parse_bot_id(raw: String) -> Result<BotId> {
     BotId::new(raw).map_err(|err| MemoryError::InvalidArgument(err.to_string()))
+}
+
+fn parse_machine_id(raw: &str) -> Result<MachineId> {
+    MachineId::new(raw.trim()).map_err(|err| MemoryError::InvalidArgument(err.to_string()))
 }
 
 fn map_gateway_err(err: GatewayError) -> MemoryError {

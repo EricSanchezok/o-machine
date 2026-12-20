@@ -573,6 +573,8 @@ impl ObserverWorker {
                     name: rec.name.clone(),
                     role: rec.role.clone(),
                     instructions: rec.instructions,
+                    labels: rec.labels.clone(),
+                    status: rec.status,
                 };
                 (rec.name, rec.role, anchor, note, Some(meta))
             }

@@ -10,20 +10,26 @@ use thiserror::Error;
 
 pub use proto::ContactClientRequest;
 pub use rpc::{
-    ContactRevokeRequest, ContactSummary, GatewayInvitationRedemptionRequest,
-    GatewayInvitationRedemptionResponse, GatewayReceiveRequest, GatewayReceiveResponse,
-    InboxListRequest, InboxMessageSummary, InvitationAcceptRequest, InvitationCreateRequest,
-    InvitationCreateResponse, MessageDeliveryStatus, MessageSendRequest, MessageSendResponse,
-    MessageStatusRequest, MessageStatusResponse, PeerPolicySetRequest, ProfileInitRequest,
-    ProfileInitResponse, ProfileRevokeRequest,
+    ContactRevokeRequest, ContactSummary, ConversationAttachmentSummary,
+    ConversationMessageDirection, ConversationMessageSummary, ConversationReadRequest,
+    GatewayInvitationRedemptionRequest, GatewayInvitationRedemptionResponse, GatewayReceiveRequest,
+    GatewayReceiveResponse, InboxListRequest, InboxMessageSummary, InvitationAcceptRequest,
+    InvitationCreateRequest, InvitationCreateResponse, MessageDeliveryStatus, MessageSendRequest,
+    MessageSendResponse, MessageStatusRequest, MessageStatusResponse, PeerNicknameSetRequest,
+    PeerPolicySetRequest, ProfileInitRequest, ProfileInitResponse, ProfileOperationsSetRequest,
+    ProfileRevokeRequest,
 };
 
 /// Canonical extension identifier.
 pub const CONTACT_EXTENSION_ID: &str = "contact";
 /// Bot-only capability group.
 pub const CONTACT_GROUP: &str = "contact";
+/// Separate Bot capability group granted only when local Memory consent is enabled.
+pub const CONTACT_MEMORY_GROUP: &str = "contact_memory";
 /// Bot tool for sending an explicit reply to its bound peer and thread.
 pub const TOOL_REPLY: &str = "reply";
+/// Bot tool for bounded recall from this O-Machine's curated Memory banks.
+pub const TOOL_MEMORY_RECALL: &str = "memory_recall";
 /// Contact Control Plane namespace.
 pub const CONTACT_CONTROL_NAMESPACE: &str = "contact";
 /// Signal topic for bounded contact delivery state.
@@ -31,12 +37,14 @@ pub const SIGNAL_MESSAGE_RECEIVED: &str = "contact.message.received";
 
 pub const CONTROL_PROFILE_INIT: &str = "profile.init";
 pub const CONTROL_PROFILE_REVOKE: &str = "profile.revoke";
+pub const CONTROL_PROFILE_OPERATIONS_SET: &str = "profile.operations.set";
 pub const CONTROL_INVITE_CREATE: &str = "invite.create";
 pub const CONTROL_INVITE_ACCEPT: &str = "invite.accept";
 pub const CONTROL_CONTACTS_LIST: &str = "contacts.list";
 pub const CONTROL_POLICY_SET: &str = "policy.set";
 pub const CONTROL_CONTACT_REVOKE: &str = "contact.revoke";
 pub const CONTROL_INBOX_LIST: &str = "inbox.list";
+pub const CONTROL_NICKNAME_SET: &str = "nickname.set";
 pub const CONTROL_CLIENT_DISPATCH: &str = "client.dispatch";
 pub const CONTROL_GATEWAY_RECEIVE: &str = "gateway.receive";
 pub const CONTROL_GATEWAY_REDEEM_INVITATION: &str = "gateway.redeem_invitation";
@@ -49,6 +57,7 @@ pub const CLIENT_OPERATIONS: &[&str] = &[
     "message.send",
     "message.status",
     "inbox.list",
+    "conversation.read",
 ];
 
 /// Default inbox page size.

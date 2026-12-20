@@ -5,14 +5,18 @@
 //! Contact wire validation tests for profile IDs, message freshness, recipients, and attachments.
 
 use base64::Engine as _;
-use proto::contact::{valid_profile_id, validate_contact_envelope};
+use proto::contact::{
+    ContactMemoryRecallRequest, ContactMemoryRecallResponse, valid_profile_id,
+    validate_contact_envelope, validate_contact_memory_recall_request,
+    validate_contact_memory_recall_response,
+};
 use proto::identity::{
     IdentityLog, IdentityProfile, IdentitySignature, IdentitySnapshot, SignedIdentityProfile,
 };
 use proto::{
-    ContactAttachment, ContactEnvelope, ContactInvitation, ContactMessagePart,
-    ContactUnsignedEnvelope, ContactUnsignedInvitation, ContactUnsignedInvitationRedemption,
-    MachineId, SourceId,
+    ContactAttachment, ContactEnvelope, ContactInvitation, ContactInvitationLink,
+    ContactMessagePart, ContactUnsignedEnvelope, ContactUnsignedInvitation,
+    ContactUnsignedInvitationRedemption, MachineId, SourceId,
 };
 
 use crate::TestResult;
@@ -87,6 +91,36 @@ fn profile_ids_accept_only_bounded_ascii_identifiers() {
 }
 
 #[test]
+fn contact_memory_contract_bounds_queries_and_curated_results() -> TestResult {
+    let request = ContactMemoryRecallRequest {
+        bot_id: proto::BotId::new("bot_contact")?,
+        peer_machine_id: MachineId::from_sha256_bytes(&[0x35; 32]),
+        query: "fact needed to answer".to_owned(),
+    };
+    validate_contact_memory_recall_request(&request).map_err(std::io::Error::other)?;
+
+    let mut oversized_query = request;
+    oversized_query.query = "x".repeat(proto::CONTACT_MEMORY_QUERY_MAX_BYTES + 1);
+    assert!(validate_contact_memory_recall_request(&oversized_query).is_err());
+
+    let response = ContactMemoryRecallResponse {
+        snippets: vec!["brief owner-approved note".to_owned()],
+    };
+    validate_contact_memory_recall_response(&response).map_err(std::io::Error::other)?;
+
+    let too_many = ContactMemoryRecallResponse {
+        snippets: vec!["note".to_owned(); proto::CONTACT_MEMORY_MAX_SNIPPETS + 1],
+    };
+    assert!(validate_contact_memory_recall_response(&too_many).is_err());
+
+    let too_large = ContactMemoryRecallResponse {
+        snippets: vec!["x".repeat(proto::CONTACT_MEMORY_RESPONSE_MAX_BYTES + 1)],
+    };
+    assert!(validate_contact_memory_recall_response(&too_large).is_err());
+    Ok(())
+}
+
+#[test]
 fn message_envelope_checks_recipient_expiry_and_attachment_mime() -> TestResult {
     let sender = MachineId::from_sha256_bytes(&[0x11; 32]);
     let recipient = MachineId::from_sha256_bytes(&[0x22; 32]);
@@ -152,6 +186,16 @@ fn debug_output_redacts_message_bodies_attachments_and_invitation_secrets() -> T
         invitation_signature: message.signature.clone(),
     };
     assert!(!format!("{invitation:?}").contains("invitation-secret"));
+    let invitation_link = ContactInvitationLink {
+        link_version: 1,
+        inviter_endpoint: "https://remote.example".to_owned(),
+        invitation: invitation.invitation.clone(),
+        invitation_signature: invitation.invitation_signature.clone(),
+    };
+    let uri = invitation_link.to_uri()?;
+    assert!(uri.starts_with("om://c/"));
+    assert_eq!(ContactInvitationLink::from_uri(&uri)?, invitation_link);
+    assert!(!format!("{invitation_link:?}").contains("invitation-secret"));
 
     let redemption = ContactUnsignedInvitationRedemption {
         invitation_id: "ci_0123456789abcdef".to_owned(),

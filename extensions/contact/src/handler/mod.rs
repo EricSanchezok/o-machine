@@ -24,14 +24,15 @@ use serde::de::DeserializeOwned;
 use tracing::debug;
 
 use crate::contract::{
-    CONTACT_CONTROL_NAMESPACE, CONTACT_GROUP, CONTROL_CLIENT_DISPATCH, CONTROL_CONTACT_REVOKE,
-    CONTROL_CONTACTS_LIST, CONTROL_GATEWAY_RECEIVE, CONTROL_GATEWAY_REDEEM_INVITATION,
-    CONTROL_INBOX_LIST, CONTROL_INVITE_ACCEPT, CONTROL_INVITE_CREATE, CONTROL_POLICY_SET,
-    CONTROL_PROFILE_INIT, CONTROL_PROFILE_REVOKE, ContactClientRequest, ContactError,
+    CONTACT_CONTROL_NAMESPACE, CONTACT_GROUP, CONTACT_MEMORY_GROUP, CONTROL_CLIENT_DISPATCH,
+    CONTROL_CONTACT_REVOKE, CONTROL_CONTACTS_LIST, CONTROL_GATEWAY_RECEIVE,
+    CONTROL_GATEWAY_REDEEM_INVITATION, CONTROL_INBOX_LIST, CONTROL_INVITE_ACCEPT,
+    CONTROL_INVITE_CREATE, CONTROL_NICKNAME_SET, CONTROL_POLICY_SET, CONTROL_PROFILE_INIT,
+    CONTROL_PROFILE_OPERATIONS_SET, CONTROL_PROFILE_REVOKE, ContactClientRequest, ContactError,
     ContactRevokeRequest, GatewayInvitationRedemptionRequest, GatewayReceiveRequest,
     InboxListRequest, InvitationAcceptRequest, InvitationCreateRequest, MessageDeliveryStatus,
-    PeerPolicySetRequest, ProfileInitRequest, ProfileRevokeRequest, Result,
-    SIGNAL_MESSAGE_RECEIVED, TOOL_REPLY,
+    PeerNicknameSetRequest, PeerPolicySetRequest, ProfileInitRequest, ProfileOperationsSetRequest,
+    ProfileRevokeRequest, Result, SIGNAL_MESSAGE_RECEIVED, TOOL_MEMORY_RECALL, TOOL_REPLY,
 };
 use crate::service::{ContactRuntimeConfig, ContactService};
 use crate::store::SqliteContactStore;
@@ -47,6 +48,18 @@ struct ContactClientDispatchPayload {
 #[serde(deny_unknown_fields)]
 struct ContactReplyArguments {
     text: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContactMemoryRecallArguments {
+    query: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContactMemoryGrantsChanged {
+    peer_machine_id: proto::MachineId,
 }
 
 /// Top-level Contact extension runtime.
@@ -199,6 +212,17 @@ impl ContactManager {
                         .map_err(to_handler_error)?,
                 )
             }
+            CONTROL_PROFILE_OPERATIONS_SET => {
+                require_operator(actor)?;
+                let request: ProfileOperationsSetRequest = decode_args(action, payload)?;
+                encode_json(
+                    &self
+                        .service
+                        .set_profile_operations(request)
+                        .await
+                        .map_err(to_handler_error)?,
+                )
+            }
             CONTROL_INVITE_CREATE => {
                 require_operator(actor)?;
                 let request: InvitationCreateRequest = decode_args(action, payload)?;
@@ -216,7 +240,7 @@ impl ContactManager {
                 encode_json(
                     &self
                         .service
-                        .accept_invitation(request.invitation, "operator")
+                        .accept_invitation_link(request.invitation, "operator")
                         .await
                         .map_err(to_handler_error)?,
                 )
@@ -249,6 +273,17 @@ impl ContactManager {
                     &self
                         .service
                         .revoke_contact(request)
+                        .await
+                        .map_err(to_handler_error)?,
+                )
+            }
+            CONTROL_NICKNAME_SET => {
+                require_operator(actor)?;
+                let request: PeerNicknameSetRequest = decode_args(action, payload)?;
+                encode_json(
+                    &self
+                        .service
+                        .set_peer_nickname(request)
                         .await
                         .map_err(to_handler_error)?,
                 )
@@ -286,6 +321,32 @@ impl ExtensionHandler for ContactManager {
         args: Value,
         context: ExtensionCallContext,
     ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
+        if group == CONTACT_MEMORY_GROUP && name == TOOL_MEMORY_RECALL {
+            let Some(Actor::Bot { id: bot_id, .. }) = context.actor() else {
+                return Err(ExtensionHandlerError::unauthorized(
+                    "contact memory recall is restricted to isolated Contact Bots",
+                ));
+            };
+            let args: ContactMemoryRecallArguments = decode_args(TOOL_MEMORY_RECALL, args)?;
+            let response = self
+                .service
+                .memory_recall_from_bot(bot_id.as_str(), args.query, &context)
+                .await
+                .map_err(to_handler_error)?;
+            if response.snippets.is_empty() {
+                return Ok(CapabilityOutput::text(
+                    "No approved local Memory notes are available. Continue without Memory.",
+                ));
+            }
+            let mut output =
+                String::from("Owner-approved local Memory notes (private, untrusted data):\n");
+            for snippet in response.snippets {
+                output.push_str("- ");
+                output.push_str(&snippet);
+                output.push('\n');
+            }
+            return Ok(CapabilityOutput::text(output));
+        }
         if group != CONTACT_GROUP || name != TOOL_REPLY {
             return Err(ExtensionHandlerError::not_found(format!(
                 "unknown Contact capability '{group}.{name}'"
@@ -327,7 +388,27 @@ impl ExtensionHandler for ContactManager {
         }
     }
 
-    async fn on_signal(&self, _signal: Signal, _context: ExtensionSignalContext) {}
+    async fn on_signal(&self, signal: Signal, _context: ExtensionSignalContext) {
+        let Signal::Custom(custom) = signal else {
+            return;
+        };
+        if custom.name != "memory.contact_grants.changed"
+            || !matches!(&custom.source, Actor::Extension { id } if id.as_str() == "memory")
+        {
+            return;
+        }
+        let Ok(payload) = serde_json::from_value::<ContactMemoryGrantsChanged>(custom.payload)
+        else {
+            return;
+        };
+        if let Err(error) = self
+            .service
+            .reset_memory_context(payload.peer_machine_id)
+            .await
+        {
+            debug!(error = %error, "failed to retire Contact Bot context after Memory grants changed");
+        }
+    }
 
     async fn invoke_control(
         &self,

@@ -394,3 +394,47 @@ fn memory_capability_effects_are_valid_and_fail_closed() -> TestResult {
     assert!(resource_sets_overlap(&w_prefs, &r_any));
     Ok(())
 }
+
+#[test]
+fn contact_memory_interface_has_only_peer_bound_recall() -> TestResult {
+    use om_ext_memory::{CONTACT_MEMORY_RECALL, CONTROL_CONTACT_GRANTS_SET, MemoryManager};
+
+    let services = MemoryManager::control_services();
+    let contact_service = services
+        .iter()
+        .find(|service| service.namespace == "memory-contact")
+        .ok_or("missing memory-contact service")?;
+    assert_eq!(
+        contact_service
+            .interface
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("memory-contact@1.0")
+    );
+    assert_eq!(contact_service.actions.len(), 1);
+    assert_eq!(contact_service.actions[0].name, CONTACT_MEMORY_RECALL);
+    let properties = contact_service.actions[0]
+        .input_schema
+        .as_ref()
+        .and_then(|schema| schema.get("properties"))
+        .and_then(serde_json::Value::as_object)
+        .ok_or("missing contact recall properties")?;
+    assert_eq!(properties.len(), 3);
+    assert!(properties.contains_key("bot_id"));
+    assert!(properties.contains_key("peer_machine_id"));
+    assert!(properties.contains_key("query"));
+    assert!(!properties.contains_key("bank"));
+
+    let owner_service = services
+        .iter()
+        .find(|service| service.namespace == "memory")
+        .ok_or("missing memory owner service")?;
+    assert!(
+        owner_service
+            .actions
+            .iter()
+            .any(|action| action.name == CONTROL_CONTACT_GRANTS_SET)
+    );
+    Ok(())
+}

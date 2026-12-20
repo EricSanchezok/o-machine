@@ -14,14 +14,15 @@ mod sqlite_viz;
 pub mod tokenize;
 
 use async_trait::async_trait;
-use proto::BotId;
+use proto::{BotId, MachineId};
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    BankAclRule, BankSummary, EdgeKind, EntitySummary, EpisodeRecord, MemoryAclSetRequest,
-    MemoryDetail, MemoryEntityListRequest, MemoryEntityListResponse, MemoryEpisodeListRequest,
-    MemoryEpisodeListResponse, MemoryGraphRequest, MemoryGraphResponse, MemoryKind,
-    MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord, MentalModelRecord, Result,
+    BankAclRule, BankSummary, ContactMemoryGrant, ContactMemoryGrantsSetRequest, EdgeKind,
+    EntitySummary, EpisodeRecord, MemoryAclSetRequest, MemoryDetail, MemoryEntityListRequest,
+    MemoryEntityListResponse, MemoryEpisodeListRequest, MemoryEpisodeListResponse,
+    MemoryGraphRequest, MemoryGraphResponse, MemoryKind, MemoryListRequest, MemoryListResponse,
+    MemoryOrigin, MemoryRecord, MentalModelRecord, Result,
 };
 use crate::embed::EmbeddingCalibration;
 
@@ -337,6 +338,19 @@ pub trait MemoryBackend: Send + Sync {
         default_source: &str,
         now_ms: i64,
     ) -> Result<Vec<BankAclRule>>;
+
+    /// Reads owner-managed exact bank grants for a verified Contact peer.
+    async fn get_contact_memory_grants(
+        &self,
+        peer_machine_id: &MachineId,
+    ) -> Result<Vec<ContactMemoryGrant>>;
+
+    /// Atomically changes owner-managed exact bank grants for one Contact peer.
+    async fn set_contact_memory_grants(
+        &self,
+        request: &ContactMemoryGrantsSetRequest,
+        now_ms: i64,
+    ) -> Result<Vec<ContactMemoryGrant>>;
 
     /// Persists an idempotent L2 episode pointer anchored to kernel `EventStore`, returning the
     /// authoritative canonical [`EpisodeRecord`] (preserving the original row ID on conflict).

@@ -12,12 +12,14 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::contract::{
-    CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_DREAM, CONTROL_ENTITY_LIST,
-    CONTROL_EPISODE_LIST, CONTROL_EXPORT, CONTROL_FORGET, CONTROL_GRAPH, CONTROL_INSPECT,
-    CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS,
-    CONTROL_TEST_CONFIG, MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest, MemoryAclGetResponse,
-    MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport,
-    MemoryDreamReport, MemoryDreamRequest, MemoryEntityListRequest, MemoryEntityListResponse,
+    CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_CONTACT_GRANTS_GET,
+    CONTROL_CONTACT_GRANTS_SET, CONTROL_DREAM, CONTROL_ENTITY_LIST, CONTROL_EPISODE_LIST,
+    CONTROL_EXPORT, CONTROL_FORGET, CONTROL_GRAPH, CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODELS,
+    CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG,
+    ContactMemoryGrantsGetRequest, ContactMemoryGrantsResponse, ContactMemoryGrantsSetRequest,
+    MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest,
+    MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport, MemoryDreamReport,
+    MemoryDreamRequest, MemoryEntityListRequest, MemoryEntityListResponse,
     MemoryEpisodeListRequest, MemoryEpisodeListResponse, MemoryExportRequest, MemoryExportResponse,
     MemoryForgetRequest, MemoryForgetResponse, MemoryGraphRequest, MemoryGraphResponse,
     MemoryInspectRequest, MemoryInspectResponse, MemoryListRequest, MemoryListResponse,
@@ -60,6 +62,18 @@ pub trait MemoryControlClient {
 
     /// Atomically updates bank ACL grants/revocations for a specialist Bot (`"memory.acl.set"`).
     async fn memory_acl_set(&self, req: &MemoryAclSetRequest) -> sdk::Result<MemoryAclSetResponse>;
+
+    /// Reads owner-managed exact bank grants for one Contact peer.
+    async fn memory_contact_grants_get(
+        &self,
+        req: &ContactMemoryGrantsGetRequest,
+    ) -> sdk::Result<ContactMemoryGrantsResponse>;
+
+    /// Atomically changes owner-managed exact bank grants for one Contact peer.
+    async fn memory_contact_grants_set(
+        &self,
+        req: &ContactMemoryGrantsSetRequest,
+    ) -> sdk::Result<ContactMemoryGrantsResponse>;
 
     /// Lists all distinct memory banks with active and historical counts (`"memory.bank.list"`).
     async fn memory_bank_list(&self) -> sdk::Result<MemoryBankListResponse>;
@@ -130,6 +144,20 @@ impl MemoryControlClient for OMachineClient {
 
     async fn memory_acl_set(&self, req: &MemoryAclSetRequest) -> sdk::Result<MemoryAclSetResponse> {
         call_typed(self, CONTROL_ACL_SET, req).await
+    }
+
+    async fn memory_contact_grants_get(
+        &self,
+        req: &ContactMemoryGrantsGetRequest,
+    ) -> sdk::Result<ContactMemoryGrantsResponse> {
+        call_typed(self, CONTROL_CONTACT_GRANTS_GET, req).await
+    }
+
+    async fn memory_contact_grants_set(
+        &self,
+        req: &ContactMemoryGrantsSetRequest,
+    ) -> sdk::Result<ContactMemoryGrantsResponse> {
+        call_typed(self, CONTROL_CONTACT_GRANTS_SET, req).await
     }
 
     async fn memory_bank_list(&self) -> sdk::Result<MemoryBankListResponse> {

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,6 +12,7 @@ use om_ext_memory::{
     MemoryAclSetRequest, MemoryBackend as _, MemoryKind, MemoryOrigin, Result as MemoryResult,
     SqliteBackend, WriteMemoryInput,
 };
+use proto::store::BotStatus;
 use proto::{Actor, BotId, SourceId};
 use tempfile::tempdir;
 
@@ -65,6 +66,8 @@ async fn acl_enforces_foreground_internal_bot_and_default_deny_extension_bot() -
             name: "o-machine-dev".to_owned(),
             role: "Maintains o-machine memory extension".to_owned(),
             instructions: None,
+            labels: BTreeMap::new(),
+            status: BotStatus::Idle,
         },
     );
     bots.insert(
@@ -74,6 +77,8 @@ async fn acl_enforces_foreground_internal_bot_and_default_deny_extension_bot() -
             name: "alice-receptionist".to_owned(),
             role: "Chats with peer Alice about o-machine #bank:work/o-machine".to_owned(),
             instructions: None,
+            labels: BTreeMap::new(),
+            status: BotStatus::Idle,
         },
     );
 

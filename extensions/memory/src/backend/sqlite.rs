@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use deadpool_sqlite::{Config as PoolConfig, Hook, HookError, Pool, Runtime};
-use proto::{BotId, SourceId};
+use proto::{BotId, ContactRelationship, MachineId, SourceId};
 use rand::RngExt as _;
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use tokio_rusqlite::Connection as AsyncWriterConnection;
@@ -40,7 +40,8 @@ use crate::backend::{
 };
 use crate::bank::{bank_pattern_matches, validate_bank_path, validate_bank_pattern};
 use crate::contract::{
-    BankAclRule, BankPermission, BankSummary, EdgeKind, EntitySummary, EpisodeRecord,
+    BankAclRule, BankPermission, BankSummary, ContactMemoryGrant, ContactMemoryGrantsSetRequest,
+    EdgeKind, EntitySummary, EpisodeRecord, MAX_CONTACT_MEMORY_BANK_GRANTS,
     MAX_MEMORY_CONTENT_BYTES, MemoryAclSetRequest, MemoryDetail, MemoryEdgeRecord,
     MemoryEntityListRequest, MemoryEntityListResponse, MemoryEpisodeListRequest,
     MemoryEpisodeListResponse, MemoryError, MemoryGraphRequest, MemoryGraphResponse, MemoryKind,
@@ -81,7 +82,7 @@ impl std::fmt::Debug for SqliteBackend {
 }
 
 impl SqliteBackend {
-    /// Opens or creates the SQLite database at `db_path`, applies V1 schema migrations, enforces
+    /// Opens or creates the SQLite database at `db_path`, applies schema migrations, enforces
     /// `0700`/`0600` Unix permissions, builds the concurrent reader pool, and hydrates active
     /// in-memory vector and graph caches.
     pub async fn open(db_path: impl Into<PathBuf>) -> Result<Self> {
@@ -695,6 +696,97 @@ impl MemoryBackend for SqliteBackend {
                     .map_err(|err| MemoryError::Storage(format!("commit set_bot_acl tx: {err}")))?;
 
                 load_bot_acl_sync(conn, &req_owned.bot_id)
+            })
+            .await
+            .map_err(map_writer_err)
+    }
+
+    async fn get_contact_memory_grants(
+        &self,
+        peer_machine_id: &MachineId,
+    ) -> Result<Vec<ContactMemoryGrant>> {
+        let peer_machine_id = peer_machine_id.clone();
+        self.read_with(move |connection| {
+            load_contact_memory_grants_sync(connection, &peer_machine_id)
+        })
+        .await
+    }
+
+    async fn set_contact_memory_grants(
+        &self,
+        request: &ContactMemoryGrantsSetRequest,
+        now_ms: i64,
+    ) -> Result<Vec<ContactMemoryGrant>> {
+        validate_contact_memory_grants_request(request)?;
+        let request = request.clone();
+        self.writer
+            .call(move |connection| -> Result<Vec<ContactMemoryGrant>> {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|error| {
+                        MemoryError::Storage(format!("begin Contact grant transaction: {error}"))
+                    })?;
+                if request.replace_all {
+                    transaction
+                        .execute(
+                            "DELETE FROM contact_memory_grants WHERE peer_machine_id = ?1",
+                            params![request.peer_machine_id.as_str()],
+                        )
+                        .map_err(|error| {
+                            MemoryError::Storage(format!("replace Contact grants: {error}"))
+                        })?;
+                }
+                for bank in &request.revoke {
+                    transaction
+                        .execute(
+                            "DELETE FROM contact_memory_grants
+                             WHERE peer_machine_id = ?1 AND bank = ?2",
+                            params![request.peer_machine_id.as_str(), bank],
+                        )
+                        .map_err(|error| {
+                            MemoryError::Storage(format!("revoke Contact grant: {error}"))
+                        })?;
+                }
+                for grant in &request.grant {
+                    transaction
+                        .execute(
+                            "INSERT INTO contact_memory_grants
+                             (peer_machine_id, bank, available_from_relationship, updated_at_ms)
+                             VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(peer_machine_id, bank) DO UPDATE SET
+                               available_from_relationship = excluded.available_from_relationship,
+                               updated_at_ms = excluded.updated_at_ms",
+                            params![
+                                request.peer_machine_id.as_str(),
+                                grant.bank,
+                                contact_relationship_to_string(grant.available_from_relationship),
+                                now_ms,
+                            ],
+                        )
+                        .map_err(|error| {
+                            MemoryError::Storage(format!("save Contact grant: {error}"))
+                        })?;
+                }
+                let grant_count: i64 = transaction
+                    .query_row(
+                        "SELECT COUNT(*) FROM contact_memory_grants WHERE peer_machine_id = ?1",
+                        params![request.peer_machine_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| {
+                        MemoryError::Storage(format!("count Contact grants: {error}"))
+                    })?;
+                if usize::try_from(grant_count).unwrap_or(usize::MAX)
+                    > MAX_CONTACT_MEMORY_BANK_GRANTS
+                {
+                    return Err(MemoryError::InvalidArgument(format!(
+                        "Contact peer may have at most {MAX_CONTACT_MEMORY_BANK_GRANTS} Memory bank grants"
+                    )));
+                }
+                transaction.commit().map_err(|error| {
+                    MemoryError::Storage(format!("commit Contact grants: {error}"))
+                })?;
+                load_contact_memory_grants_sync(connection, &request.peer_machine_id)
             })
             .await
             .map_err(map_writer_err)
@@ -2560,6 +2652,112 @@ fn load_bot_acl_sync(conn: &Connection, bot_id: &BotId) -> Result<Vec<BankAclRul
         }
     }
     Ok(rules)
+}
+
+fn validate_contact_memory_grants_request(request: &ContactMemoryGrantsSetRequest) -> Result<()> {
+    if request.grant.len() > MAX_CONTACT_MEMORY_BANK_GRANTS
+        || request.revoke.len() > MAX_CONTACT_MEMORY_BANK_GRANTS
+    {
+        return Err(MemoryError::InvalidArgument(format!(
+            "Contact grant updates are limited to {MAX_CONTACT_MEMORY_BANK_GRANTS} banks"
+        )));
+    }
+    let mut granted_banks = BTreeSet::new();
+    for grant in &request.grant {
+        validate_bank_path(&grant.bank)?;
+        if grant.bank.starts_with("peer/") {
+            let expected_peer_prefix = format!("peer/{}/", request.peer_machine_id.as_str());
+            let belongs_to_peer = grant.bank
+                == format!("peer/{}", request.peer_machine_id.as_str())
+                || grant.bank.starts_with(&expected_peer_prefix);
+            if !belongs_to_peer {
+                return Err(MemoryError::InvalidArgument(
+                    "a Contact peer can receive only its own peer/<MachineId> bank".to_owned(),
+                ));
+            }
+        }
+        if grant.available_from_relationship == ContactRelationship::Stranger {
+            return Err(MemoryError::InvalidArgument(
+                "Contact Memory grants must start at friend or family".to_owned(),
+            ));
+        }
+        if !granted_banks.insert(grant.bank.as_str()) {
+            return Err(MemoryError::InvalidArgument(
+                "Contact grant request repeats a bank".to_owned(),
+            ));
+        }
+    }
+    let mut revoked_banks = BTreeSet::new();
+    for bank in &request.revoke {
+        validate_bank_path(bank)?;
+        if !revoked_banks.insert(bank.as_str()) {
+            return Err(MemoryError::InvalidArgument(
+                "Contact grant request repeats a revoked bank".to_owned(),
+            ));
+        }
+    }
+    if granted_banks
+        .iter()
+        .any(|bank| revoked_banks.contains(bank))
+    {
+        return Err(MemoryError::InvalidArgument(
+            "the same Contact Memory bank cannot be granted and revoked in one update".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn load_contact_memory_grants_sync(
+    connection: &Connection,
+    peer_machine_id: &MachineId,
+) -> Result<Vec<ContactMemoryGrant>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT bank, available_from_relationship, updated_at_ms
+             FROM contact_memory_grants
+             WHERE peer_machine_id = ?1
+             ORDER BY bank ASC",
+        )
+        .map_err(|error| MemoryError::Storage(format!("prepare Contact grant lookup: {error}")))?;
+    let rows = statement
+        .query_map(params![peer_machine_id.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|error| MemoryError::Storage(format!("query Contact grants: {error}")))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| MemoryError::Storage(format!("collect Contact grants: {error}")))?;
+
+    rows.into_iter()
+        .map(|(bank, relationship, updated_at_ms)| {
+            let available_from_relationship = match relationship.as_str() {
+                "friend" => ContactRelationship::Friend,
+                "family" => ContactRelationship::Family,
+                _ => {
+                    return Err(MemoryError::Storage(
+                        "invalid stored Contact Memory grant level".to_owned(),
+                    ));
+                }
+            };
+            Ok(ContactMemoryGrant {
+                peer_machine_id: peer_machine_id.clone(),
+                bank,
+                available_from_relationship,
+                updated_at_ms,
+            })
+        })
+        .collect()
+}
+
+fn contact_relationship_to_string(value: ContactRelationship) -> &'static str {
+    match value {
+        ContactRelationship::Stranger => "stranger",
+        ContactRelationship::Friend => "friend",
+        ContactRelationship::Family => "family",
+    }
 }
 
 fn record_matches_meta_filters(rec: &MemoryRecord, opts: &CandidateQueryOpts) -> bool {

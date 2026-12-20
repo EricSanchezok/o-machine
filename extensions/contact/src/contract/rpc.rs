@@ -6,8 +6,8 @@
 
 use proto::{
     ContactAttachment, ContactGatewayIngress, ContactGatewayReceipt, ContactInvitation,
-    ContactInvitationRedemption, ContactInvitationRedemptionReceipt, ContactRelationship,
-    MachineId,
+    ContactInvitationLink, ContactInvitationRedemption, ContactInvitationRedemptionReceipt,
+    ContactRelationship, MachineId,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -56,6 +56,16 @@ pub struct ProfileRevokeRequest {
     pub profile_id: String,
 }
 
+/// Input to the operator-authorized `profile.operations.set` action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileOperationsSetRequest {
+    /// Active local client profile to update.
+    pub profile_id: String,
+    /// Complete replacement set of operations granted to that profile.
+    pub allowed_operations: Vec<String>,
+}
+
 /// Input to `invite.create`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,8 +81,50 @@ pub type InvitationCreateResponse = ContactInvitation;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InvitationAcceptRequest {
-    /// Full invitation JSON copied from the other O-Machine.
-    pub invitation: ContactInvitation,
+    /// Compact invitation link copied from the other O-Machine.
+    pub invitation: ContactInvitationLink,
+}
+
+/// Input to the bounded, explicit local conversation reader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationReadRequest {
+    /// Accepted contact whose conversation is being opened.
+    pub peer_machine_id: MachineId,
+    /// Optional conversation to show; otherwise the newest contact conversation is returned.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// Maximum messages returned (`1..=20`).
+    #[serde(default = "default_inbox_limit")]
+    pub limit: usize,
+}
+
+/// Direction of a locally viewed conversation message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationMessageDirection {
+    Incoming,
+    Outgoing,
+}
+
+/// Bounded attachment metadata shown by the explicit local conversation CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationAttachmentSummary {
+    pub mime_type: String,
+    pub byte_length: usize,
+    pub name: Option<String>,
+}
+
+/// One message in an explicitly opened local CLI conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationMessageSummary {
+    pub message_id: String,
+    pub thread_id: String,
+    pub direction: ConversationMessageDirection,
+    pub created_at_utc: String,
+    pub text: String,
+    pub attachments: Vec<ConversationAttachmentSummary>,
+    pub delivery_status: Option<MessageDeliveryStatus>,
 }
 
 /// Input to `policy.set`.
@@ -87,6 +139,8 @@ pub struct PeerPolicySetRequest {
     pub allow_messages: bool,
     /// Whether bounded attachments are allowed.
     pub allow_attachments: bool,
+    /// Whether this accepted peer may use the local Memory bridge when it is available.
+    pub memory_enabled: bool,
     /// Additional capability groups granted to Bots for this accepted contact.
     #[serde(default)]
     pub allowed_capability_groups: Vec<String>,
@@ -98,6 +152,16 @@ pub struct PeerPolicySetRequest {
 pub struct ContactRevokeRequest {
     /// Contact machine identity to block and revoke.
     pub machine_id: MachineId,
+}
+
+/// Input to `nickname.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerNicknameSetRequest {
+    /// Verified contact identity whose local nickname changes.
+    pub machine_id: MachineId,
+    /// New receiver-local nickname, or `None` to remove it.
+    pub nickname: Option<String>,
 }
 
 /// Input to `message.send`.
@@ -210,18 +274,23 @@ pub type GatewayInvitationRedemptionRequest = ContactInvitationRedemption;
 pub type GatewayInvitationRedemptionResponse = ContactInvitationRedemptionReceipt;
 
 /// Output from `contacts.list`.
+#[allow(clippy::struct_excessive_bools)] // These booleans are independent receiver policy switches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactSummary {
     /// Verified O-Machine identity.
     pub machine_id: MachineId,
     /// Display name from the verified signed identity profile.
     pub display_name: Option<String>,
+    /// Receiver-local nickname, never shared with the peer.
+    pub local_nickname: Option<String>,
     /// Receiver-assigned relationship level.
     pub relationship: ContactRelationship,
     /// Whether inbound delivery is enabled.
     pub allow_messages: bool,
     /// Whether attachments are permitted.
     pub allow_attachments: bool,
+    /// Whether the local owner enabled Memory recall for this accepted contact.
+    pub memory_enabled: bool,
     /// Whether the relationship is pending acceptance.
     pub pending: bool,
     /// Owner-selected additional Bot capability groups for this relationship.

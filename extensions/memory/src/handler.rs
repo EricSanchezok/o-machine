@@ -7,7 +7,7 @@
 //! - Upcall #3 (`Hook`): `BeforeInfer` named hooks `recall_self`, `recall_shared`, `recall_bot`
 //! - Upcall #4 (`Signal`): `Events` (coreference + debounce extension), `Turns` (Foreground Warm
 //!   Path debounce), & `Bots` (`BotMetaCache` invalidation + milestone ingestion)
-//! - Upcall #5 (`Control`): 16 live `memory.*` RPCs including `test_config`, `search(explain)`, `acl.*`, `dream`, `models`, `export`, `graph`, `entity.list`, and `episode.list`
+//! - Upcall #5 (`Control`): 18 live `memory.*` RPCs including `test_config`, `search(explain)`, `acl.*`, `dream`, `models`, `export`, `graph`, `entity.list`, and `episode.list`
 //! - Live hot configuration reconciliation via `on_config_changed`.
 
 use std::fmt::Write as _;
@@ -31,8 +31,10 @@ use proto::store::BotStatus;
 use proto::time::{format_utc_date, format_utc_rfc3339, parse_utc_date_or_rfc3339_ms};
 use proto::wire::ExtensionRegistration;
 use proto::{
-    Actor, CapabilityOutput, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot,
-    SourceId, Value,
+    Actor, CapabilityOutput, ContactMemoryRecallRequest, ContactMemoryRecallResponse,
+    ContactRelationship, ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, MachineId,
+    SourceId, Value, validate_contact_memory_recall_request,
+    validate_contact_memory_recall_response,
 };
 use sdk::{ExtensionCallContext, ExtensionHandler, ExtensionHandlerError, ExtensionSignalContext};
 use serde::Deserialize;
@@ -40,24 +42,27 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tracing::{debug, info, warn};
 
-use crate::acl::{BankAclResolver, GatewayBotMetaProvider};
+use crate::acl::{BankAclResolver, BotMeta, GatewayBotMetaProvider};
 use crate::backend::{CandidateQueryOpts, ForgetMemoryInput, MemoryBackend, WriteMemoryInput};
 use crate::bank::{bot_private_bank, validate_bank_pattern};
 use crate::config::MemoryRuntimeConfig;
 use crate::contract::{
-    BANK_SELF_PRIVATE, CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_DREAM,
-    CONTROL_ENTITY_LIST, CONTROL_EPISODE_LIST, CONTROL_EXPORT, CONTROL_FORGET, CONTROL_GRAPH,
-    CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER, CONTROL_SEARCH,
-    CONTROL_STATUS, CONTROL_TEST_CONFIG, EmbedderMode, HOOK_RECALL_BOT, HOOK_RECALL_SELF,
-    HOOK_RECALL_SHARED, MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest,
+    BANK_SELF_PRIVATE, CONTACT_MEMORY_RECALL, CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST,
+    CONTROL_CONTACT_GRANTS_GET, CONTROL_CONTACT_GRANTS_SET, CONTROL_DREAM, CONTROL_ENTITY_LIST,
+    CONTROL_EPISODE_LIST, CONTROL_EXPORT, CONTROL_FORGET, CONTROL_GRAPH, CONTROL_INSPECT,
+    CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS,
+    CONTROL_TEST_CONFIG, ContactMemoryGrant, ContactMemoryGrantsGetRequest,
+    ContactMemoryGrantsResponse, ContactMemoryGrantsSetRequest, EmbedderMode, HOOK_RECALL_BOT,
+    HOOK_RECALL_SELF, HOOK_RECALL_SHARED, MEMORY_CAPABILITY_GROUP,
+    MEMORY_CONTACT_CONTROL_NAMESPACE, MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest,
     MemoryAclGetResponse, MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse,
     MemoryConfigTestReport, MemoryDreamRequest, MemoryEntityListRequest, MemoryEpisodeListRequest,
     MemoryError, MemoryExportRequest, MemoryForgetRequest, MemoryForgetResponse,
     MemoryGraphRequest, MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest,
     MemoryModelsResponse, MemoryOrigin, MemoryRememberRequest, MemoryRememberResponse,
     MemorySearchRequest, MemoryStatusReport, ProviderStatus, RerankerMode, Result,
-    SIGNAL_DREAM_COMPLETED, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, TOOL_DRILL_DOWN,
-    TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
+    SIGNAL_CONTACT_GRANTS_CHANGED, SIGNAL_DREAM_COMPLETED, SIGNAL_FORGOTTEN, SIGNAL_INGESTED,
+    SIGNAL_UPDATED, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
 };
 use crate::dream::{Dreamer, DreamerInit, GatewaySlotPublisher, SlotPublisher};
 use crate::embed::{Embedder, Reranker};
@@ -433,88 +438,106 @@ requires: Vec::new(),
             attach(SignalSpec::new(SIGNAL_DREAM_COMPLETED).with_description(
                 "Emitted when Cold Path Dreamer finishes conflict resolution, consolidation, and StaticSlot compilation",
             )),
+            SignalSpec {
+                name: SIGNAL_CONTACT_GRANTS_CHANGED.to_owned(),
+                contract: proto::SignalContract::parse("signal:memory@1.0").ok(),
+                description: "Owner-managed Contact Memory grants changed; Contact should retire any Bot context for this peer.".to_owned(),
+                payload_schema: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "peer_machine_id": {"type":"string","description":"Peer identity whose local Memory grant set changed."}
+                    },
+                    "required": ["peer_machine_id"],
+                    "additionalProperties": false
+                })),
+            },
         ]
     }
 
-    /// Declares the self-described `memory.*` Control Plane service (`16` live actions).
+    /// Declares the self-described Memory Control Plane services (`18` live actions).
     #[must_use]
     pub fn control_services() -> Vec<ControlServiceSpec> {
+        let mut actions = vec![
+            ControlActionSpec::new(
+                CONTROL_STATUS,
+                "Return live SQLite counts, cache readiness, provider status, and active config",
+            ),
+            ControlActionSpec::new(
+                CONTROL_TEST_CONFIG,
+                "Health probe backing ext.config.test (SQLite integrity + provider readiness)",
+            ),
+            ControlActionSpec::new(
+                CONTROL_SEARCH,
+                "Run hybrid cognitive recall with optional per-channel explain diagnostics",
+            ),
+            ControlActionSpec::new(
+                CONTROL_LIST,
+                "List stored memories filtered by bank, kind, tag, and active/historical status",
+            ),
+            ControlActionSpec::new(
+                CONTROL_INSPECT,
+                "Inspect one memory record with linked entities, graph edges, and episode evidence",
+            ),
+            ControlActionSpec::new(
+                CONTROL_REMEMBER,
+                "Write an explicit operator memory with write-time deduplication",
+            ),
+            ControlActionSpec::new(
+                CONTROL_FORGET,
+                "Bi-temporally soft-invalidate a memory by ID or query",
+            ),
+            ControlActionSpec::new(
+                CONTROL_ACL_GET,
+                "Read explicit bot_bank_acl rules and resolved effective read/write banks for a Bot",
+            ),
+            ControlActionSpec::new(
+                CONTROL_ACL_SET,
+                "Atomically grant, revoke, or replace bank ACL patterns for a specialist Bot",
+            ),
+            ControlActionSpec::new(
+                CONTROL_BANK_LIST,
+                "List all distinct hierarchical memory banks with active and historical counts",
+            ),
+            ControlActionSpec::new(
+                CONTROL_DREAM,
+                "Run immediate Cold Path sleep-time consolidation and diff-gated StaticSlot compilation",
+            ),
+            ControlActionSpec::new(
+                CONTROL_MODELS,
+                "List standing compiled mental models, dirty flags, and StaticSlot byte utilization",
+            ),
+            ControlActionSpec::new(
+                CONTROL_EXPORT,
+                "Export standing mental models and memories into deterministic Markdown",
+            ),
+            ControlActionSpec::new(
+                CONTROL_GRAPH,
+                "Query a self-contained associative memory graph snapshot with nodes, edges, and linked entities",
+            ),
+            ControlActionSpec::new(
+                CONTROL_ENTITY_LIST,
+                "List canonical entities with aliases filtered by bank, kind, query, and active status",
+            ),
+            ControlActionSpec::new(
+                CONTROL_EPISODE_LIST,
+                "List tape-anchored L2 episodes filtered by stream, Bot, status, and time window",
+            ),
+        ];
+        actions.extend(contact_grant_control_actions());
         let mut spec = ControlServiceSpec::new(MEMORY_CONTROL_NAMESPACE)
             .with_description(
                 "Cognitive long-term memory inspection, graph/entity/episode visualization, search/explain diagnostics, explicit writes, and semantic-free Bot bank ACL management",
             )
-            .with_actions(vec![
-                    ControlActionSpec::new(
-                        CONTROL_STATUS,
-                        "Return live SQLite counts, cache readiness, provider status, and active config",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_TEST_CONFIG,
-                        "Health probe backing ext.config.test (SQLite integrity + provider readiness)",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_SEARCH,
-                        "Run hybrid cognitive recall with optional per-channel explain diagnostics",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_LIST,
-                        "List stored memories filtered by bank, kind, tag, and active/historical status",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_INSPECT,
-                        "Inspect one memory record with linked entities, graph edges, and episode evidence",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_REMEMBER,
-                        "Write an explicit operator memory with write-time deduplication",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_FORGET,
-                        "Bi-temporally soft-invalidate a memory by ID or query",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_ACL_GET,
-                        "Read explicit bot_bank_acl rules and resolved effective read/write banks for a Bot",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_ACL_SET,
-                        "Atomically grant, revoke, or replace bank ACL patterns for a specialist Bot",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_BANK_LIST,
-                        "List all distinct hierarchical memory banks with active and historical counts",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_DREAM,
-                        "Run immediate Cold Path sleep-time consolidation and diff-gated StaticSlot compilation",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_MODELS,
-                        "List standing compiled mental models, dirty flags, and StaticSlot byte utilization",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_EXPORT,
-                        "Export standing mental models and memories into deterministic Markdown",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_GRAPH,
-                        "Query a self-contained associative memory graph snapshot with nodes, edges, and linked entities",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_ENTITY_LIST,
-                        "List canonical entities with aliases filtered by bank, kind, query, and active status",
-                    ),
-                    ControlActionSpec::new(
-                        CONTROL_EPISODE_LIST,
-                        "List tape-anchored L2 episodes filtered by stream, Bot, status, and time window",
-                    ),
-                ]);
+            .with_actions(actions);
         spec.interface = proto::InterfaceContract::new(
             MEMORY_CONTROL_NAMESPACE,
             proto::ContractVersion::new(1, 0),
         )
         .ok();
-        vec![spec]
+        let Some(contact_service) = contact_memory_control_service() else {
+            return vec![spec];
+        };
+        vec![spec, contact_service]
     }
 
     async fn handle_before_infer(
@@ -1090,6 +1113,155 @@ requires: Vec::new(),
         encode_json(&report)
     }
 
+    async fn handle_control_contact_grants_get(
+        &self,
+        payload: Value,
+        context: &ExtensionCallContext,
+    ) -> Result<Value> {
+        if !matches!(context.actor(), Some(Actor::Control { .. })) {
+            return Err(MemoryError::Unauthorized(
+                "Contact Memory grants require a local operator".to_owned(),
+            ));
+        }
+        let request: ContactMemoryGrantsGetRequest =
+            decode_args(CONTROL_CONTACT_GRANTS_GET, payload)?;
+        let grants = self
+            .backend
+            .get_contact_memory_grants(&request.peer_machine_id)
+            .await?;
+        encode_json(&ContactMemoryGrantsResponse {
+            peer_machine_id: request.peer_machine_id,
+            grants,
+        })
+    }
+
+    async fn handle_control_contact_grants_set(
+        &self,
+        payload: Value,
+        context: &ExtensionCallContext,
+    ) -> Result<Value> {
+        if !matches!(context.actor(), Some(Actor::Control { .. })) {
+            return Err(MemoryError::Unauthorized(
+                "Contact Memory grants require a local operator".to_owned(),
+            ));
+        }
+        let request: ContactMemoryGrantsSetRequest =
+            decode_args(CONTROL_CONTACT_GRANTS_SET, payload)?;
+        let grants = self
+            .backend
+            .set_contact_memory_grants(&request, current_unix_ms())
+            .await?;
+        context
+            .emit_signal(
+                SIGNAL_CONTACT_GRANTS_CHANGED,
+                json!({"peer_machine_id": request.peer_machine_id}),
+            )
+            .await
+            .map_err(|error| {
+                MemoryError::Transport(format!(
+                    "Contact grants changed but Contact context notification failed: {error}"
+                ))
+            })?;
+        encode_json(&ContactMemoryGrantsResponse {
+            peer_machine_id: request.peer_machine_id,
+            grants,
+        })
+    }
+
+    async fn handle_contact_memory_recall(
+        &self,
+        payload: Value,
+        actor: Option<&Actor>,
+    ) -> std::result::Result<Value, ExtensionHandlerError> {
+        if !matches!(actor, Some(Actor::Extension { id }) if id.as_str() == "contact") {
+            return Err(ExtensionHandlerError::unauthorized(
+                "this Memory interface is restricted to the Contact extension",
+            ));
+        }
+        let request: ContactMemoryRecallRequest =
+            decode_args(CONTACT_MEMORY_RECALL, payload).map_err(ExtensionHandlerError::from)?;
+        validate_contact_memory_recall_request(&request)
+            .map_err(ExtensionHandlerError::invalid_argument)?;
+
+        let bot_meta = self
+            .acl
+            .fetch_bot_meta(&request.bot_id)
+            .await
+            .map_err(|_| ExtensionHandlerError::internal("Contact Memory recall is unavailable"))?
+            .ok_or_else(|| {
+                ExtensionHandlerError::unauthorized("Contact Bot binding could not be verified")
+            })?;
+        let relationship = contact_bot_relationship(&bot_meta, &request.peer_machine_id)?;
+
+        let grants = self
+            .backend
+            .get_contact_memory_grants(&request.peer_machine_id)
+            .await
+            .map_err(|_| ExtensionHandlerError::internal("Contact Memory recall is unavailable"))?;
+        let allowed_banks = grants
+            .into_iter()
+            .filter(|grant| contact_grant_allows_relationship(grant, relationship))
+            .map(|grant| grant.bank)
+            .collect::<Vec<_>>();
+        if allowed_banks.is_empty() {
+            return encode_json(&ContactMemoryRecallResponse::default()).map_err(|_| {
+                ExtensionHandlerError::internal("Contact Memory recall is unavailable")
+            });
+        }
+
+        let config = self.current_config();
+        let response = self
+            .recall
+            .search(&RecallQuery {
+                query: request.query,
+                actor_key: Some(format!("bot:{}", request.bot_id)),
+                opts: CandidateQueryOpts {
+                    allowed_bank_patterns: allowed_banks,
+                    requested_bank_pattern: None,
+                    kind: None,
+                    tags: Vec::new(),
+                    since_ms: None,
+                    until_ms: None,
+                    include_historical: false,
+                    limit: proto::CONTACT_MEMORY_MAX_SNIPPETS,
+                },
+                now_ms: current_unix_ms(),
+                recency_alpha: config.recency_alpha,
+                allow_fast_skip: false,
+                use_coreference: false,
+                explain: false,
+                limit: proto::CONTACT_MEMORY_MAX_SNIPPETS,
+            })
+            .await
+            .map_err(|_| ExtensionHandlerError::internal("Contact Memory recall is unavailable"))?;
+
+        let mut bytes_remaining = proto::CONTACT_MEMORY_RESPONSE_MAX_BYTES;
+        let mut snippets = Vec::new();
+        for hit in response.hits {
+            if bytes_remaining == 0 {
+                break;
+            }
+            let content = hit.memory.content.trim();
+            let snippet = truncate_utf8(content, bytes_remaining)
+                .trim_end()
+                .to_owned();
+            if snippet.is_empty() {
+                continue;
+            }
+            bytes_remaining = bytes_remaining.saturating_sub(snippet.len());
+            snippets.push(snippet);
+            if snippets.len() >= proto::CONTACT_MEMORY_MAX_SNIPPETS {
+                break;
+            }
+        }
+        let response = ContactMemoryRecallResponse { snippets };
+        validate_contact_memory_recall_response(&response).map_err(|_| {
+            ExtensionHandlerError::internal("Contact Memory recall exceeded its response bounds")
+        })?;
+        serde_json::to_value(response)
+            .map_err(|_| ExtensionHandlerError::internal("Contact Memory recall is unavailable"))
+    }
+
     async fn handle_control_search(&self, payload: Value) -> Result<Value> {
         let req: MemorySearchRequest = decode_args(CONTROL_SEARCH, payload)?;
         if let Some(ref bank_pat) = req.bank {
@@ -1183,6 +1355,100 @@ requires: Vec::new(),
         let resp = export_memory_markdown(self.backend.as_ref(), &req).await?;
         encode_json(&resp)
     }
+}
+
+fn contact_grant_control_actions() -> Vec<ControlActionSpec> {
+    vec![
+        ControlActionSpec::new(
+            CONTROL_CONTACT_GRANTS_GET,
+            "Read exact owner-managed Memory bank grants for one Contact peer",
+        )
+        .with_input_schema(json!({
+            "type":"object",
+            "properties": {
+                "peer_machine_id": {"type":"string","description":"Verified Contact peer MachineId whose local Memory bank grants should be listed."}
+            },
+            "required":["peer_machine_id"],
+            "additionalProperties":false
+        })),
+        ControlActionSpec::new(
+            CONTROL_CONTACT_GRANTS_SET,
+            "Atomically grant or revoke exact local Memory banks for one Contact peer",
+        )
+        .with_input_schema(json!({
+            "type":"object",
+            "properties": {
+                "peer_machine_id": {"type":"string","description":"Verified Contact peer MachineId whose grants should change."},
+                "grant": {"type":"array","maxItems":32,"description":"Exact bank grants. These are owner-managed and do not enable Contact access by themselves.","items":{"type":"object","description":"One exact bank path and its minimum relationship level.","properties":{"bank":{"type":"string","description":"Exact local Memory bank path; wildcard patterns are not accepted."},"available_from_relationship":{"type":"string","enum":["friend","family"],"description":"Lowest receiver-assigned relationship level allowed to use this bank."}},"required":["bank","available_from_relationship"],"additionalProperties":false}},
+                "revoke": {"type":"array","maxItems":32,"description":"Exact bank paths whose grants should be removed.","items":{"type":"string","description":"Exact local Memory bank path to revoke."}},
+                "replace_all": {"type":"boolean","description":"Clear all existing grants for this peer before applying the new grants."}
+            },
+            "required":["peer_machine_id"],
+            "additionalProperties":false
+        })),
+    ]
+}
+
+fn contact_memory_control_service() -> Option<ControlServiceSpec> {
+    let interface = proto::InterfaceContract::parse("memory-contact@1.0").ok()?;
+    Some(
+        ControlServiceSpec::new(MEMORY_CONTACT_CONTROL_NAMESPACE)
+            .with_interface(interface)
+            .with_description("Narrow local Memory recall for an authenticated Contact extension")
+            .with_actions(vec![
+                ControlActionSpec::new(
+                    CONTACT_MEMORY_RECALL,
+                    "Return up to five short active memory snippets from exact owner-approved banks for a verified Contact Bot peer",
+                )
+                .with_input_schema(json!({
+                    "type":"object",
+                    "properties": {
+                        "bot_id": {"type":"string","description":"Persistent Contact Bot making this request; Memory verifies its owner and current peer binding."},
+                        "peer_machine_id": {"type":"string","description":"Verified peer MachineId fixed by the Contact conversation binding."},
+                        "query": {"type":"string","maxLength":2048,"description":"Short natural-language recall query, limited to 2048 UTF-8 bytes."}
+                    },
+                    "required":["bot_id","peer_machine_id","query"],
+                    "additionalProperties":false
+                })),
+            ]),
+    )
+}
+
+fn contact_bot_relationship(
+    bot_meta: &BotMeta,
+    peer_machine_id: &MachineId,
+) -> std::result::Result<ContactRelationship, ExtensionHandlerError> {
+    let expected_owner = SourceId::new("ext:contact")
+        .map_err(|_| ExtensionHandlerError::internal("Contact Memory owner identity is invalid"))?;
+    let relationship = match bot_meta
+        .labels
+        .get("ext:contact:relationship")
+        .map(String::as_str)
+    {
+        Some("friend") => ContactRelationship::Friend,
+        Some("family") => ContactRelationship::Family,
+        _ => ContactRelationship::Stranger,
+    };
+    if bot_meta.owner.as_ref() != Some(&expected_owner)
+        || bot_meta.status != BotStatus::Running
+        || bot_meta.labels.get("ext:contact:peer").map(String::as_str)
+            != Some(peer_machine_id.as_str())
+        || relationship == ContactRelationship::Stranger
+    {
+        return Err(ExtensionHandlerError::unauthorized(
+            "Contact Bot binding or relationship is not authorized for Memory",
+        ));
+    }
+    Ok(relationship)
+}
+
+fn contact_grant_allows_relationship(
+    grant: &ContactMemoryGrant,
+    relationship: ContactRelationship,
+) -> bool {
+    grant.available_from_relationship == ContactRelationship::Friend
+        || relationship == ContactRelationship::Family
+            && grant.available_from_relationship == ContactRelationship::Family
 }
 
 #[async_trait]
@@ -1359,6 +1625,16 @@ impl ExtensionHandler for MemoryManager {
         payload: Value,
         ctx: ExtensionCallContext,
     ) -> std::result::Result<Value, ExtensionHandlerError> {
+        if namespace == MEMORY_CONTACT_CONTROL_NAMESPACE {
+            if action != CONTACT_MEMORY_RECALL {
+                return Err(ExtensionHandlerError::not_found(format!(
+                    "unknown Memory Contact action '{action}'"
+                )));
+            }
+            return self
+                .handle_contact_memory_recall(payload, ctx.actor())
+                .await;
+        }
         if namespace != MEMORY_CONTROL_NAMESPACE {
             return Err(ExtensionHandlerError::not_found(format!(
                 "unknown control namespace '{namespace}'"
@@ -1405,6 +1681,12 @@ impl ExtensionHandler for MemoryManager {
             }
             CONTROL_ACL_GET => self.handle_control_acl_get(payload).await,
             CONTROL_ACL_SET => self.handle_control_acl_set(payload, &ctx).await,
+            CONTROL_CONTACT_GRANTS_GET => {
+                self.handle_control_contact_grants_get(payload, &ctx).await
+            }
+            CONTROL_CONTACT_GRANTS_SET => {
+                self.handle_control_contact_grants_set(payload, &ctx).await
+            }
             CONTROL_BANK_LIST => {
                 let banks = self.backend.list_banks().await?;
                 encode_json(&MemoryBankListResponse { banks })
@@ -1653,4 +1935,12 @@ fn extract_parts_text(parts: &[Part]) -> String {
         }
     }
     out
+}
+
+fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
+    let mut end = value.len().min(max_bytes);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
 }

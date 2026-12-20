@@ -4,7 +4,7 @@
 
 //! Identity, relationship, delivery, and isolated Bot orchestration for Contact.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use proto::contact::{
-    CONTACT_ENVELOPE_VERSION, CONTACT_MESSAGE_TTL_SECS, valid_profile_id, validate_contact_envelope,
+    CONTACT_ENVELOPE_VERSION, CONTACT_MESSAGE_TTL_SECS, ContactMemoryRecallRequest,
+    ContactMemoryRecallResponse, valid_profile_id, validate_contact_envelope,
+    validate_contact_memory_recall_request, validate_contact_memory_recall_response,
 };
 use proto::control::{BotSpawnRequest, BotTalkRequest};
 use proto::event::Part;
@@ -22,12 +24,13 @@ use proto::policy::{
     SlotSelector,
 };
 use proto::{
-    ContactAttachment, ContactEnvelope, ContactInvitation, ContactInvitationRedemption,
-    ContactInvitationRedemptionReceipt, ContactMessagePart, ContactRelationship,
-    ContactUnsignedEnvelope, ContactUnsignedInvitation, ContactUnsignedInvitationRedemption,
-    Priority, SourceId,
+    BotId, ContactAttachment, ContactEnvelope, ContactInvitation, ContactInvitationLink,
+    ContactInvitationRedemption, ContactInvitationRedemptionReceipt, ContactMessagePart,
+    ContactRelationship, ContactUnsignedEnvelope, ContactUnsignedInvitation,
+    ContactUnsignedInvitationRedemption, ControlServiceSummary, MachineId, Priority, SourceId,
 };
 use rand::Rng as _;
+use sdk::ExtensionCallContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -36,14 +39,17 @@ use tokio::time::sleep;
 use tracing::{debug, warn};
 
 use crate::contract::rpc::{
-    ContactRevokeRequest, ContactSummary, GatewayReceiveRequest, GatewayReceiveResponse,
-    InboxListRequest, InboxMessageSummary, InvitationAcceptRequest, InvitationCreateResponse,
-    MessageDeliveryStatus, MessageSendRequest, MessageSendResponse, MessageStatusRequest,
-    MessageStatusResponse, PeerPolicySetRequest, ProfileInitRequest, ProfileInitResponse,
+    ContactRevokeRequest, ContactSummary, ConversationAttachmentSummary,
+    ConversationMessageSummary, ConversationReadRequest, GatewayReceiveRequest,
+    GatewayReceiveResponse, InboxListRequest, InboxMessageSummary, InvitationAcceptRequest,
+    InvitationCreateResponse, MessageDeliveryStatus, MessageSendRequest, MessageSendResponse,
+    MessageStatusRequest, MessageStatusResponse, PeerNicknameSetRequest, PeerPolicySetRequest,
+    ProfileInitRequest, ProfileInitResponse,
 };
 use crate::contract::{
-    CLIENT_OPERATIONS, CONTACT_EXTENSION_ID, CONTACT_GROUP, ContactClientRequest, ContactError,
-    MAX_MESSAGE_TEXT_BYTES, MAX_PROFILE_NAME_BYTES, Result, SIGNAL_MESSAGE_RECEIVED,
+    CLIENT_OPERATIONS, CONTACT_EXTENSION_ID, CONTACT_GROUP, CONTACT_MEMORY_GROUP,
+    ContactClientRequest, ContactError, MAX_MESSAGE_TEXT_BYTES, MAX_PROFILE_NAME_BYTES, Result,
+    SIGNAL_MESSAGE_RECEIVED,
 };
 use crate::store::{
     AuthorizedProfile, InboundInsertOutcome, OutboundDeliveryStatus, OutboundQueueOutcome,
@@ -53,6 +59,7 @@ use crate::store::{
 const MAX_RETRY_ATTEMPTS: usize = 3;
 const MAX_ALLOWED_CONTACTS: usize = 256;
 const MAX_ALLOWED_OPERATIONS: usize = 16;
+const MAX_NICKNAME_BYTES: usize = 64;
 const MAX_PENDING_OUTBOUND_MESSAGES: usize = 10_000;
 const OUTBOUND_RETENTION_DAYS: i64 = 90;
 const MAX_OUTBOUND_RESPONSE_BYTES: usize = 16 * 1024;
@@ -93,6 +100,12 @@ pub(crate) struct ContactService {
     stopping: AtomicBool,
     bot_creation_lock: Mutex<()>,
     http: reqwest::Client,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlServicesResponse {
+    services: Vec<ControlServiceSummary>,
 }
 
 impl std::fmt::Debug for ContactService {
@@ -215,18 +228,7 @@ impl ContactService {
                 "allowed_contacts exceeds {MAX_ALLOWED_CONTACTS} entries"
             )));
         }
-        if request.allowed_operations.is_empty()
-            || request.allowed_operations.len() > MAX_ALLOWED_OPERATIONS
-            || request
-                .allowed_operations
-                .iter()
-                .any(|op| !CLIENT_OPERATIONS.contains(&op.as_str()))
-        {
-            return Err(ContactError::InvalidArgument(
-                "allowed_operations must be a non-empty subset of the Contact client operations"
-                    .to_owned(),
-            ));
-        }
+        validate_profile_operations(&request.allowed_operations)?;
         let mut secret = [0_u8; 32];
         rand::rng().fill_bytes(&mut secret);
         let credential = format!("ctc_{}", URL_SAFE_NO_PAD.encode(secret));
@@ -263,14 +265,36 @@ impl ContactService {
         if !changed {
             return Ok(false);
         }
-        let safe_policy = contact_bot_policy(ContactRelationship::Stranger, &[])?;
-        self.stop_or_restrict_bots(
-            bots,
-            &safe_policy,
-            "contact profile revocation could not stop or restrict one bound Bot",
-        )
-        .await;
+        let safe_policy = contact_bot_policy(ContactRelationship::Stranger, &[], false)?;
+        self.close_bots_or_restrict(bots, &safe_policy).await;
         Ok(true)
+    }
+
+    /// Replaces a profile's explicit client operation grants without revoking its credential.
+    pub(crate) async fn set_profile_operations(
+        &self,
+        request: crate::contract::ProfileOperationsSetRequest,
+    ) -> Result<Vec<String>> {
+        if !valid_profile_id(&request.profile_id) {
+            return Err(ContactError::InvalidArgument(
+                "invalid profile_id".to_owned(),
+            ));
+        }
+        validate_profile_operations(&request.allowed_operations)?;
+        if !self
+            .store
+            .set_profile_operations(
+                request.profile_id.clone(),
+                request.allowed_operations.clone(),
+            )
+            .await?
+        {
+            return Err(ContactError::NotFound(format!(
+                "active Contact profile '{}' not found",
+                request.profile_id
+            )));
+        }
+        Ok(request.allowed_operations)
     }
 
     /// Creates a single-use, expiring signed invitation for a local client profile.
@@ -456,6 +480,7 @@ impl ContactService {
         let peer = PeerRecord {
             machine_id: invitation.invitation.inviter_machine_id.clone(),
             display_name: live_inviter.profile.profile.display_name.clone(),
+            local_nickname: None,
             identity_json: serde_json::to_string(&live_inviter).map_err(|error| {
                 ContactError::Internal(format!("encode peer identity: {error}"))
             })?,
@@ -466,6 +491,7 @@ impl ContactService {
             relationship: ContactRelationship::Friend,
             allow_messages: true,
             allow_attachments: false,
+            memory_enabled: false,
             pending: false,
         };
         let first_acceptance = self
@@ -489,6 +515,49 @@ impl ContactService {
                 })?;
             Ok(peer_summary(accepted_peer))
         }
+    }
+
+    /// Fetches the inviter's signed identity and accepts the compact invitation-link payload.
+    pub(crate) async fn accept_invitation_link(
+        &self,
+        link: ContactInvitationLink,
+        acceptor_profile_id: &str,
+    ) -> Result<ContactSummary> {
+        if link.link_version != 1 || link.inviter_endpoint.len() > 2_048 {
+            return Err(ContactError::InvalidArgument(
+                "contact invitation link is malformed or unsupported".to_owned(),
+            ));
+        }
+        let live_identity =
+            fetch_live_identity(&link.inviter_endpoint, &link.invitation.inviter_machine_id)
+                .await?;
+        proto::identity::verify::verify_identity_snapshot(
+            &live_identity,
+            Some(&link.invitation.inviter_machine_id),
+            None,
+        )
+        .map_err(|error| ContactError::Identity(error.to_string()))?;
+        let expected_endpoint = link.inviter_endpoint.trim_end_matches('/');
+        if !live_identity
+            .profile
+            .profile
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.trim_end_matches('/') == expected_endpoint)
+        {
+            return Err(ContactError::Identity(
+                "invitation endpoint is not advertised by the verified inviter identity".to_owned(),
+            ));
+        }
+        self.accept_invitation(
+            ContactInvitation {
+                invitation: link.invitation,
+                inviter_identity: live_identity,
+                invitation_signature: link.invitation_signature,
+            },
+            acceptor_profile_id,
+        )
+        .await
     }
 
     /// Validates and atomically redeems an invitation issued by this O-Machine.
@@ -534,6 +603,7 @@ impl ContactService {
                 .profile
                 .display_name
                 .clone(),
+            local_nickname: None,
             identity_json: serde_json::to_string(&request.acceptor_identity).map_err(|error| {
                 ContactError::Internal(format!("encode accepter identity: {error}"))
             })?,
@@ -544,6 +614,7 @@ impl ContactService {
             relationship: ContactRelationship::Friend,
             allow_messages: true,
             allow_attachments: false,
+            memory_enabled: false,
             pending: false,
         };
         let outcome = self
@@ -579,7 +650,11 @@ impl ContactService {
         Ok(peers
             .into_iter()
             .filter(|peer| {
-                allowed.is_none_or(|ids| ids.is_empty() || ids.contains(&peer.machine_id))
+                profile.is_none_or(|profile| {
+                    peer.local_profile_id.as_deref() == Some(&profile.profile_id)
+                        && (allowed
+                            .is_none_or(|ids| ids.is_empty() || ids.contains(&peer.machine_id)))
+                })
             })
             .map(peer_summary)
             .collect())
@@ -596,6 +671,11 @@ impl ContactService {
                     .to_owned(),
             ));
         }
+        if request.memory_enabled && request.relationship == ContactRelationship::Stranger {
+            return Err(ContactError::PolicyDenied(
+                "Memory recall is available only to accepted friend or family contacts".to_owned(),
+            ));
+        }
         let bots = self
             .store
             .conversation_bots_for_peer(request.machine_id.clone())
@@ -607,22 +687,33 @@ impl ContactService {
             .ok_or_else(|| {
                 ContactError::NotFound(format!("contact '{}' not found", request.machine_id))
             })?;
+        let memory_scope_changed = peer.memory_enabled != request.memory_enabled
+            || peer.relationship != request.relationship;
         peer.relationship = request.relationship;
         peer.allow_messages = request.allow_messages;
         peer.allow_attachments = request.allow_attachments;
+        peer.memory_enabled = request.memory_enabled;
         peer.allowed_capability_groups = request.allowed_capability_groups;
         peer.pending = false;
-        let updated_bot_policy =
-            contact_bot_policy(peer.relationship, &peer.allowed_capability_groups)?;
+        let updated_bot_policy = contact_bot_policy(
+            peer.relationship,
+            &peer.allowed_capability_groups,
+            peer.memory_enabled,
+        )?;
         self.store
             .update_peer_policy(peer.clone(), now_ms())
             .await?;
-        self.stop_or_restrict_bots(
-            bots,
-            &updated_bot_policy,
-            "Contact policy update could not stop or restrict one bound Bot",
-        )
-        .await;
+        if memory_scope_changed {
+            let safe_policy = contact_bot_policy(ContactRelationship::Stranger, &[], false)?;
+            self.close_bots_or_restrict(bots, &safe_policy).await;
+        } else {
+            self.stop_or_restrict_bots(
+                bots,
+                &updated_bot_policy,
+                "Contact policy update could not stop or restrict one bound Bot",
+            )
+            .await;
+        }
         if !peer.allow_messages {
             self.wake_outbound.notify_one();
         }
@@ -637,16 +728,63 @@ impl ContactService {
             .conversation_bots_for_peer(request.machine_id.clone())
             .await?;
         let changed = self.store.revoke_peer(request.machine_id, now_ms()).await?;
-        let safe_policy = contact_bot_policy(ContactRelationship::Stranger, &[])?;
-        self.stop_or_restrict_bots(
-            bots,
-            &safe_policy,
-            "contact revocation could not stop or restrict one bound Bot",
-        )
-        .await;
+        let safe_policy = contact_bot_policy(ContactRelationship::Stranger, &[], false)?;
+        self.close_bots_or_restrict(bots, &safe_policy).await;
         self.wake_worker.notify_one();
         self.wake_outbound.notify_one();
         Ok(changed)
+    }
+
+    /// Sets or clears a unique receiver-local nickname for an accepted contact.
+    pub(crate) async fn set_peer_nickname(
+        &self,
+        request: PeerNicknameSetRequest,
+    ) -> Result<ContactSummary> {
+        let nickname = request.nickname.map(|nickname| nickname.trim().to_owned());
+        if let Some(value) = &nickname
+            && (value.is_empty()
+                || value.len() > MAX_NICKNAME_BYTES
+                || value.chars().any(char::is_control)
+                || MachineId::new(value).is_ok())
+        {
+            return Err(ContactError::InvalidArgument(
+                "nickname must be 1 to 64 UTF-8 bytes, contain no control characters, and not look like a MachineId".to_owned(),
+            ));
+        }
+        if let Some(value) = &nickname {
+            let folded = value.to_lowercase();
+            if self.store.list_peers().await?.iter().any(|peer| {
+                peer.machine_id != request.machine_id
+                    && peer
+                        .local_nickname
+                        .as_ref()
+                        .is_some_and(|existing| existing.to_lowercase() == folded)
+            }) {
+                return Err(ContactError::InvalidArgument(
+                    "nickname is already used by another contact".to_owned(),
+                ));
+            }
+        }
+        self.store
+            .set_peer_nickname(request.machine_id.clone(), nickname, now_ms())
+            .await?
+            .map(peer_summary)
+            .ok_or_else(|| {
+                ContactError::NotFound(format!("contact '{}' not found", request.machine_id))
+            })
+    }
+
+    /// Retires Bot contexts after the owner changes Memory grants for a peer.
+    pub(crate) async fn reset_memory_context(&self, peer_machine_id: MachineId) -> Result<()> {
+        let bots = self
+            .store
+            .conversation_bots_for_peer(peer_machine_id.clone())
+            .await?;
+        let safe_policy = contact_bot_policy(ContactRelationship::Stranger, &[], false)?;
+        self.close_bots_or_restrict(bots, &safe_policy).await;
+        self.store
+            .clear_conversations_for_peer(peer_machine_id)
+            .await
     }
 
     /// Authenticates a scoped profile credential, checks its operation/contact scope, and dispatches.
@@ -685,7 +823,7 @@ impl ContactService {
                     decode_payload(&request.payload, "invite.accept")?;
                 encode_value(
                     &self
-                        .accept_invitation(request.invitation, &profile.profile_id)
+                        .accept_invitation_link(request.invitation, &profile.profile_id)
                         .await?,
                 )
             }
@@ -752,6 +890,90 @@ impl ContactService {
                     })
                     .collect::<Vec<_>>();
                 encode_value(&rows)
+            }
+            "conversation.read" => {
+                let request: ConversationReadRequest =
+                    decode_payload(&request.payload, "conversation.read")?;
+                if !(1..=20).contains(&request.limit) {
+                    return Err(ContactError::InvalidArgument(
+                        "conversation history limit must be in 1..=20".to_owned(),
+                    ));
+                }
+                if !profile.allowed_contacts.is_empty()
+                    && !profile.allowed_contacts.contains(&request.peer_machine_id)
+                {
+                    return Err(ContactError::PolicyDenied(
+                        "profile cannot inspect this contact".to_owned(),
+                    ));
+                }
+                let peer = self
+                    .store
+                    .get_peer(request.peer_machine_id.clone())
+                    .await?
+                    .filter(|peer| {
+                        !peer.pending
+                            && peer.local_profile_id.as_deref() == Some(&profile.profile_id)
+                    })
+                    .ok_or_else(|| {
+                        ContactError::PolicyDenied(
+                            "conversation history is available only for this profile's accepted contacts"
+                                .to_owned(),
+                        )
+                    })?;
+                let _ = peer;
+                let messages = self
+                    .store
+                    .conversation_messages(
+                        request.peer_machine_id,
+                        profile.profile_id.clone(),
+                        request.thread_id,
+                        request.limit,
+                    )
+                    .await?;
+                let mut summaries = Vec::with_capacity(messages.len());
+                for stored in messages {
+                    let envelope: ContactEnvelope = serde_json::from_str(&stored.envelope_json)
+                        .map_err(|error| {
+                            ContactError::Storage(format!(
+                                "decode stored conversation message: {error}"
+                            ))
+                        })?;
+                    let text = envelope
+                        .message
+                        .parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContactMessagePart::Text { text } => Some(text.as_str()),
+                            ContactMessagePart::Attachment { .. } => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let attachments = envelope
+                        .message
+                        .parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            ContactMessagePart::Attachment { attachment } => {
+                                Some(ConversationAttachmentSummary {
+                                    mime_type: attachment.mime_type.clone(),
+                                    byte_length: attachment.byte_length,
+                                    name: attachment.name.clone(),
+                                })
+                            }
+                            ContactMessagePart::Text { .. } => None,
+                        })
+                        .collect();
+                    summaries.push(ConversationMessageSummary {
+                        message_id: envelope.message.message_id,
+                        thread_id: envelope.message.thread_id,
+                        direction: stored.direction,
+                        created_at_utc: proto::time::format_utc_rfc3339(stored.created_at_ms),
+                        text,
+                        attachments,
+                        delivery_status: stored.delivery_status.map(outbound_delivery_status),
+                    });
+                }
+                encode_value(&summaries)
             }
             _ => Err(ContactError::InvalidArgument(
                 "unsupported Contact client operation".to_owned(),
@@ -881,6 +1103,7 @@ impl ContactService {
             let peer = PeerRecord {
                 machine_id: peer_id.clone(),
                 display_name: identity.profile.profile.display_name.clone(),
+                local_nickname: None,
                 identity_json: serde_json::to_string(&identity).map_err(|error| {
                     ContactError::Internal(format!("encode peer identity: {error}"))
                 })?,
@@ -891,6 +1114,7 @@ impl ContactService {
                 relationship: ContactRelationship::Stranger,
                 allow_messages: true,
                 allow_attachments: false,
+                memory_enabled: false,
                 pending: true,
             };
             self.store.put_peer(peer.clone(), now_ms()).await?;
@@ -1000,6 +1224,13 @@ impl ContactService {
         if peer.pending || !peer.allow_messages {
             return Err(ContactError::PolicyDenied(
                 "recipient is pending or blocked by local policy".to_owned(),
+            ));
+        }
+        if profile
+            .is_some_and(|profile| peer.local_profile_id.as_deref() != Some(&profile.profile_id))
+        {
+            return Err(ContactError::PolicyDenied(
+                "recipient is not bound to this local Contact profile".to_owned(),
             ));
         }
         let message_id = request.message_id.unwrap_or_else(|| random_id("cm_", 16));
@@ -1217,9 +1448,90 @@ impl ContactService {
         .await
     }
 
+    /// Retrieves bounded local Memory snippets for the peer fixed by this Contact Bot binding.
+    pub(crate) async fn memory_recall_from_bot(
+        &self,
+        bot_id: &str,
+        query: String,
+        context: &ExtensionCallContext,
+    ) -> Result<ContactMemoryRecallResponse> {
+        let unavailable = ContactMemoryRecallResponse::default();
+        let bot_id = bot_id.to_owned();
+        let Some(binding) = self.store.get_conversation_for_bot(bot_id.clone()).await? else {
+            return Ok(unavailable);
+        };
+        let Some(peer) = self.store.get_peer(binding.peer_machine_id.clone()).await? else {
+            return Ok(unavailable);
+        };
+        if peer.pending
+            || !peer.allow_messages
+            || !peer.memory_enabled
+            || !matches!(
+                peer.relationship,
+                ContactRelationship::Friend | ContactRelationship::Family
+            )
+        {
+            return Ok(unavailable);
+        }
+        if binding.local_profile_id != "contact_bot"
+            && !self.store.profile_exists(binding.local_profile_id).await?
+        {
+            return Ok(unavailable);
+        }
+        let request = ContactMemoryRecallRequest {
+            bot_id: BotId::new(bot_id).map_err(|error| {
+                ContactError::Internal(format!("invalid bound Contact Bot ID: {error}"))
+            })?,
+            peer_machine_id: binding.peer_machine_id,
+            query,
+        };
+        validate_contact_memory_recall_request(&request)
+            .map_err(|error| ContactError::InvalidArgument(error.to_owned()))?;
+        let Ok(payload) = serde_json::to_value(&request) else {
+            return Ok(unavailable);
+        };
+        let Ok(value) = context.call_control("memory-contact.recall", payload).await else {
+            return Ok(unavailable);
+        };
+        let Ok(response) = serde_json::from_value::<ContactMemoryRecallResponse>(value) else {
+            return Ok(unavailable);
+        };
+        if validate_contact_memory_recall_response(&response).is_err() {
+            return Ok(unavailable);
+        }
+        Ok(response)
+    }
+
     async fn local_identity(&self) -> Result<IdentitySnapshot> {
         self.client.identity().fetch(false).await.map_err(|error| {
             ContactError::Identity(format!("read local O-Machine identity: {error}"))
+        })
+    }
+
+    async fn memory_contact_provider_available(&self) -> bool {
+        let Ok(required_interface) = proto::InterfaceContract::parse("memory-contact@1.0") else {
+            return false;
+        };
+        let Ok(value) = self
+            .client
+            .control_ok(
+                "control.list",
+                json!({"scope":"extensions","namespace":"memory-contact"}),
+            )
+            .await
+        else {
+            return false;
+        };
+        let Ok(response) = serde_json::from_value::<ControlServicesResponse>(value) else {
+            return false;
+        };
+        response.services.iter().any(|service| {
+            service.namespace == "memory-contact"
+                && service
+                    .interface
+                    .as_ref()
+                    .is_some_and(|interface| interface.satisfies(&required_interface))
+                && service.actions.iter().any(|action| action.name == "recall")
         })
     }
 
@@ -1269,6 +1581,34 @@ impl ContactService {
                     failure_context = %failure_context,
                     "contact Bot stop and fallback policy update failed"
                 );
+            }
+        }
+    }
+
+    async fn close_bots_or_restrict(&self, bot_ids: Vec<String>, fallback_policy: &BotPolicy) {
+        for bot_id in bot_ids {
+            if let Err(close_error) = self
+                .client
+                .control_ok("bot.close", json!({"bot_id": &bot_id}))
+                .await
+            {
+                let stop_error = self
+                    .client
+                    .control_ok("bot.stop", json!({"bot_id": &bot_id}))
+                    .await
+                    .err();
+                let restrict_error = self
+                    .patch_contact_bot_policy(&bot_id, fallback_policy)
+                    .await
+                    .err();
+                if let Some(restrict_error) = restrict_error {
+                    warn!(
+                        error = %close_error,
+                        stop_error = ?stop_error,
+                        restrict_error = %restrict_error,
+                        "could not retire Contact Bot context after Memory access changed"
+                    );
+                }
             }
         }
     }
@@ -1548,6 +1888,15 @@ impl ContactService {
             .local_profile_id
             .clone()
             .unwrap_or_else(|| "contact_bot".to_owned());
+        let memory_tool_enabled = peer.memory_enabled
+            && peer.relationship != ContactRelationship::Stranger
+            && self.memory_contact_provider_available().await;
+        let current_bot_policy = contact_bot_policy(
+            peer.relationship,
+            &peer.allowed_capability_groups,
+            memory_tool_enabled,
+        )?;
+        let mut refresh_existing_bot_policy = false;
         let bot_id = if let Some(bot_id) = self
             .store
             .get_conversation_bot(
@@ -1557,6 +1906,7 @@ impl ContactService {
             )
             .await?
         {
+            refresh_existing_bot_policy = true;
             bot_id
         } else {
             let _guard = self.bot_creation_lock.lock().await;
@@ -1569,10 +1919,9 @@ impl ContactService {
                 )
                 .await?
             {
+                refresh_existing_bot_policy = true;
                 bot_id
             } else {
-                let policy =
-                    contact_bot_policy(peer.relationship, &peer.allowed_capability_groups)?;
                 let request = BotSpawnRequest::new(
                     format!(
                         "contact-{}",
@@ -1582,13 +1931,22 @@ impl ContactService {
                     "Private conversation with one O-Machine contact",
                 )
                 .with_instructions(BOT_INSTRUCTIONS)
-                .with_policy(policy)
+                .with_policy(current_bot_policy.clone())
                 .with_labels(BTreeMap::from([
                     (
-                        "contact_peer".to_owned(),
+                        "ext:contact:peer".to_owned(),
                         stored.sender_machine_id.to_string(),
                     ),
-                    ("contact_thread".to_owned(), thread_id.clone()),
+                    ("ext:contact:thread".to_owned(), thread_id.clone()),
+                    (
+                        "ext:contact:relationship".to_owned(),
+                        match peer.relationship {
+                            ContactRelationship::Stranger => "stranger",
+                            ContactRelationship::Friend => "friend",
+                            ContactRelationship::Family => "family",
+                        }
+                        .to_owned(),
+                    ),
                 ]));
                 let value = self
                     .client
@@ -1622,6 +1980,13 @@ impl ContactService {
                     .await?
             }
         };
+        if refresh_existing_bot_policy
+            && let Err(error) = self
+                .patch_contact_bot_policy(&bot_id, &current_bot_policy)
+                .await
+        {
+            debug!(%error, "could not refresh optional Contact Bot Memory capability policy");
+        }
         let parts = message_parts_for_bot(&envelope);
         let talk = BotTalkRequest {
             bot_id: proto::BotId::new(bot_id.clone()).map_err(|error| {
@@ -1683,6 +2048,7 @@ impl ContactRuntimeConfig {
 fn contact_bot_policy(
     relationship: ContactRelationship,
     allowed_capability_groups: &[String],
+    memory_enabled: bool,
 ) -> Result<BotPolicy> {
     if !valid_contact_capability_groups(allowed_capability_groups) {
         return Err(ContactError::Storage(
@@ -1693,6 +2059,11 @@ fn contact_bot_policy(
         .map_err(|error| ContactError::Internal(format!("invalid Contact source id: {error}")))?;
     let group = proto::capability::namespace_remote_group(&source_id, CONTACT_GROUP);
     let mut allowed_groups = vec![CapabilitySelector::Group(group)];
+    if memory_enabled && relationship != ContactRelationship::Stranger {
+        allowed_groups.push(CapabilitySelector::Group(
+            proto::capability::namespace_remote_group(&source_id, CONTACT_MEMORY_GROUP),
+        ));
+    }
     allowed_groups.extend(
         allowed_capability_groups
             .iter()
@@ -1729,6 +2100,8 @@ fn valid_contact_capability_groups(groups: &[String]) -> bool {
                 && lowercase_group != "memory"
                 && lowercase_group != "ext_memory"
                 && !lowercase_group.starts_with("ext_memory_")
+                && lowercase_group != CONTACT_MEMORY_GROUP
+                && lowercase_group != "ext_contact_memory"
         })
 }
 
@@ -1763,12 +2136,31 @@ fn peer_summary(peer: PeerRecord) -> ContactSummary {
     ContactSummary {
         machine_id: peer.machine_id,
         display_name: peer.display_name,
+        local_nickname: peer.local_nickname,
         relationship: peer.relationship,
         allow_messages: peer.allow_messages,
         allow_attachments: peer.allow_attachments,
+        memory_enabled: peer.memory_enabled,
         pending: peer.pending,
         allowed_capability_groups: peer.allowed_capability_groups,
     }
+}
+
+fn validate_profile_operations(operations: &[String]) -> Result<()> {
+    let unique = operations.iter().collect::<BTreeSet<_>>();
+    if operations.is_empty()
+        || operations.len() > MAX_ALLOWED_OPERATIONS
+        || unique.len() != operations.len()
+        || operations
+            .iter()
+            .any(|operation| !CLIENT_OPERATIONS.contains(&operation.as_str()))
+    {
+        return Err(ContactError::InvalidArgument(
+            "allowed_operations must be a non-empty, duplicate-free subset of the Contact client operations"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn outbound_delivery_status(status: OutboundDeliveryStatus) -> MessageDeliveryStatus {

@@ -38,6 +38,7 @@ default = ["host", "client"]
 client = [
     "dep:base64",
     "dep:clap",
+    "dep:qrcode",
     "dep:reqwest",
     "dep:url",
     "dep:zeroize",
@@ -72,6 +73,7 @@ thiserror.workspace = true
 async-trait = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
+qrcode = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }

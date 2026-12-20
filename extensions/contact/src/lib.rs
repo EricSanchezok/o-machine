@@ -21,7 +21,8 @@ pub mod client;
 
 pub use contract::{
     CLIENT_OPERATIONS, CONTACT_CONTROL_NAMESPACE, CONTACT_EXTENSION_ID, CONTACT_GROUP,
-    ContactError, Result, SIGNAL_MESSAGE_RECEIVED, TOOL_REPLY,
+    CONTACT_MEMORY_GROUP, ContactError, Result, SIGNAL_MESSAGE_RECEIVED, TOOL_MEMORY_RECALL,
+    TOOL_REPLY,
 };
 #[cfg(feature = "host")]
 pub use handler::ContactManager;

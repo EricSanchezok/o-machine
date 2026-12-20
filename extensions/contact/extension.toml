@@ -10,6 +10,7 @@ api_level = 1
 
 [contracts]
 provides = ["contact@1.0", "signal:contact@1.0"]
+optional = ["memory-contact@1.0"]
 
 [runtime]
 command = "bin/oms-ext-contact"
@@ -19,6 +20,7 @@ pass_env = []
 
 [permissions]
 upcalls = ["capability", "control", "signal"]
+control_call_interfaces = ["memory-contact@1.recall"]
 control_provide = ["$self"]
 signal_emit = ["$self"]
 syscalls = ["identity_sign", "bot_control"]

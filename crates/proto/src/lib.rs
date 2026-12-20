@@ -46,12 +46,17 @@ pub use capability::{
 };
 pub use compat::{Upcast, WIRE_SCHEMA_VERSION};
 pub use contact::{
-    CONTACT_ENVELOPE_VERSION, CONTACT_MAX_ATTACHMENT_BYTES, CONTACT_MAX_ENVELOPE_BYTES,
-    CONTACT_MAX_MESSAGE_PARTS, CONTACT_MAX_TEXT_BYTES, CONTACT_MESSAGE_TTL_SECS, ContactAttachment,
+    CONTACT_ENVELOPE_VERSION, CONTACT_INVITATION_URI_MAX_BYTES, CONTACT_INVITATION_URI_PREFIX,
+    CONTACT_MAX_ATTACHMENT_BYTES, CONTACT_MAX_ENVELOPE_BYTES, CONTACT_MAX_MESSAGE_PARTS,
+    CONTACT_MAX_TEXT_BYTES, CONTACT_MEMORY_MAX_SNIPPETS, CONTACT_MEMORY_QUERY_MAX_BYTES,
+    CONTACT_MEMORY_RESPONSE_MAX_BYTES, CONTACT_MESSAGE_TTL_SECS, ContactAttachment,
     ContactClientRequest, ContactEnvelope, ContactGatewayIngress, ContactGatewayReceipt,
-    ContactInvitation, ContactInvitationRedemption, ContactInvitationRedemptionReceipt,
-    ContactMessagePart, ContactRelationship, ContactUnsignedEnvelope, ContactUnsignedInvitation,
-    ContactUnsignedInvitationRedemption, valid_profile_id, validate_contact_envelope,
+    ContactInvitation, ContactInvitationLink, ContactInvitationRedemption,
+    ContactInvitationRedemptionReceipt, ContactInvitationUriError, ContactMemoryRecallRequest,
+    ContactMemoryRecallResponse, ContactMessagePart, ContactRelationship, ContactUnsignedEnvelope,
+    ContactUnsignedInvitation, ContactUnsignedInvitationRedemption, valid_profile_id,
+    validate_contact_envelope, validate_contact_memory_recall_request,
+    validate_contact_memory_recall_response,
 };
 pub use contract::{
     ContractId, ContractVersion, ExtensionFeature, InterfaceContract, InterfaceFilter,

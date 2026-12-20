@@ -705,7 +705,7 @@ async fn extension_plane_e2e_remember_before_infer_memoization_drill_down_and_fo
     let probe = h.admin.memory_test_config().await?;
     assert!(probe.ok);
     assert_eq!(probe.backend, "sqlite");
-    assert_eq!(probe.schema_version, 1);
+    assert_eq!(probe.schema_version, 2);
     assert_eq!(h.admin.memory_status().await?.active_memories, 0);
 
     let mem_id = seed_foreground_memory_and_verify_control_rpcs(&h).await?;

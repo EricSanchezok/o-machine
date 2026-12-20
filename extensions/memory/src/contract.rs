@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use proto::{AgentExposure, BotId, SourceId};
+use proto::{AgentExposure, BotId, ContactRelationship, MachineId, SourceId};
 #[cfg(feature = "host")]
 use sdk::ExtensionHandlerError;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,12 @@ pub const MEMORY_EXTENSION_ID: &str = "memory";
 pub const MEMORY_CAPABILITY_GROUP: &str = "memory";
 /// Control Plane namespace registered by this extension (`memory.*`).
 pub const MEMORY_CONTROL_NAMESPACE: &str = "memory";
+/// Narrow versioned Control Plane namespace used only by the Contact extension.
+pub const MEMORY_CONTACT_CONTROL_NAMESPACE: &str = "memory-contact";
+/// Contact-only action for bounded local Memory recall.
+pub const CONTACT_MEMORY_RECALL: &str = "recall";
+/// Maximum exact banks that may be granted to one Contact peer.
+pub const MAX_CONTACT_MEMORY_BANK_GRANTS: usize = 32;
 
 /// Capability name for deep ACL-scoped hybrid recall (`memory__recall`).
 pub const TOOL_RECALL: &str = "recall";
@@ -67,6 +73,12 @@ pub const CONTROL_GRAPH: &str = "graph";
 pub const CONTROL_ENTITY_LIST: &str = "entity.list";
 /// Control Plane action listing tape-anchored L2 episodes (`memory.episode.list`).
 pub const CONTROL_EPISODE_LIST: &str = "episode.list";
+/// Control Plane action reading exact Memory bank grants for one Contact peer.
+pub const CONTROL_CONTACT_GRANTS_GET: &str = "contact.grants.get";
+/// Control Plane action updating exact Memory bank grants for one Contact peer.
+pub const CONTROL_CONTACT_GRANTS_SET: &str = "contact.grants.set";
+/// Custom signal emitted when one peer's Contact Memory grants change.
+pub const SIGNAL_CONTACT_GRANTS_CHANGED: &str = "memory.contact_grants.changed";
 
 /// Custom signal emitted when background Warm Path extraction ingests a tape chunk.
 pub const SIGNAL_INGESTED: &str = "memory.ingested";
@@ -739,6 +751,63 @@ pub struct BankAclRule {
     pub source: String,
     /// Last update timestamp in Unix epoch ms.
     pub updated_at_ms: i64,
+}
+
+/// One owner-selected exact bank grant for a verified Contact peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactMemoryGrant {
+    /// Verified peer identity allowed to use the selected local bank.
+    pub peer_machine_id: MachineId,
+    /// Exact hierarchical bank path, never a wildcard pattern.
+    pub bank: String,
+    /// Lowest Contact relationship level that may use this bank.
+    pub available_from_relationship: ContactRelationship,
+    /// Last owner update timestamp in Unix epoch ms.
+    pub updated_at_ms: i64,
+}
+
+/// One exact bank grant in a `memory.contact.grants.set` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactMemoryGrantInput {
+    /// Exact hierarchical bank path, never a wildcard pattern.
+    pub bank: String,
+    /// Lowest Contact relationship level that may use this bank (`friend` or `family`).
+    pub available_from_relationship: ContactRelationship,
+}
+
+/// Atomic owner update to one peer's Contact Memory grant set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactMemoryGrantsSetRequest {
+    /// Verified peer identity whose access should change.
+    pub peer_machine_id: MachineId,
+    /// Exact bank grants to insert or replace.
+    #[serde(default)]
+    pub grant: Vec<ContactMemoryGrantInput>,
+    /// Exact bank paths to revoke.
+    #[serde(default)]
+    pub revoke: Vec<String>,
+    /// Clear all existing grants for this peer before applying `grant`.
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+/// One peer's current owner-managed Contact Memory grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactMemoryGrantsResponse {
+    /// Verified peer identity whose grants are listed.
+    pub peer_machine_id: MachineId,
+    /// Exact bank paths and their relationship ceilings.
+    pub grants: Vec<ContactMemoryGrant>,
+}
+
+/// Input to `memory.contact.grants.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactMemoryGrantsGetRequest {
+    /// Verified peer identity whose grants should be read.
+    pub peer_machine_id: MachineId,
 }
 
 /// Summary row for one active bank returned by `memory.bank.list`.

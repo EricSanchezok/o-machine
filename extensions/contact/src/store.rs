@@ -14,7 +14,7 @@ use tokio_rusqlite::Connection as AsyncConnection;
 
 use crate::contract::{ContactError, Result};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Authenticated CLI profile data returned after validating a profile credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,10 +25,12 @@ pub struct AuthorizedProfile {
 }
 
 /// Stored peer and receiver-managed policy.
+#[allow(clippy::struct_excessive_bools)] // Each flag controls a separate local policy boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRecord {
     pub machine_id: MachineId,
     pub display_name: Option<String>,
+    pub local_nickname: Option<String>,
     pub identity_json: String,
     pub endpoint: String,
     /// Remote CLI profiles authorized by local invitation acceptance.
@@ -40,6 +42,8 @@ pub struct PeerRecord {
     pub relationship: ContactRelationship,
     pub allow_messages: bool,
     pub allow_attachments: bool,
+    /// Receiver consent for this accepted contact to use the optional local Memory bridge.
+    pub memory_enabled: bool,
     pub pending: bool,
 }
 
@@ -102,6 +106,15 @@ pub struct ConversationBinding {
     pub thread_id: String,
     /// Local profile authorized by the contact relationship for replies.
     pub local_profile_id: String,
+}
+
+/// Stored message envelope returned only by the explicit local conversation reader.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredConversationMessage {
+    pub envelope_json: String,
+    pub created_at_ms: i64,
+    pub direction: crate::contract::ConversationMessageDirection,
+    pub delivery_status: Option<OutboundDeliveryStatus>,
 }
 
 /// Durable inbound write result.
@@ -176,6 +189,7 @@ impl SqliteContactStore {
                          CREATE TABLE IF NOT EXISTS peers (
                              machine_id TEXT PRIMARY KEY,
                              display_name TEXT,
+                             local_nickname TEXT,
                              identity_json TEXT NOT NULL,
                              endpoint TEXT NOT NULL,
                              remote_profile_ids_json TEXT NOT NULL,
@@ -184,6 +198,7 @@ impl SqliteContactStore {
                              relationship TEXT NOT NULL,
                              allow_messages INTEGER NOT NULL,
                              allow_attachments INTEGER NOT NULL,
+                             memory_enabled INTEGER NOT NULL DEFAULT 0,
                              pending INTEGER NOT NULL,
                              updated_at_ms INTEGER NOT NULL
                          );
@@ -257,15 +272,41 @@ impl SqliteContactStore {
                              created_at_ms INTEGER NOT NULL,
                              PRIMARY KEY(sender_machine_id, sender_profile_id, thread_id)
                          );
-                         PRAGMA user_version = 1;",
+                         ",
                     )
                     .map_err(map_sql_error)?;
                 let schema_version: i64 = connection
                     .pragma_query_value(None, "user_version", |row| row.get(0))
                     .map_err(map_sql_error)?;
-                if schema_version != SCHEMA_VERSION {
+                if schema_version > SCHEMA_VERSION {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
+                let columns = {
+                    let mut statement = connection
+                        .prepare("PRAGMA table_info(peers)")
+                        .map_err(map_sql_error)?;
+                    statement
+                        .query_map([], |row| row.get::<_, String>(1))
+                        .map_err(map_sql_error)?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(map_sql_error)?
+                };
+                if !columns.iter().any(|column| column == "memory_enabled") {
+                    connection
+                        .execute(
+                            "ALTER TABLE peers ADD COLUMN memory_enabled INTEGER NOT NULL DEFAULT 0",
+                            [],
+                        )
+                        .map_err(map_sql_error)?;
+                }
+                if !columns.iter().any(|column| column == "local_nickname") {
+                    connection
+                        .execute("ALTER TABLE peers ADD COLUMN local_nickname TEXT", [])
+                        .map_err(map_sql_error)?;
+                }
+                connection
+                    .pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(map_sql_error)?;
                 Ok(())
             })
             .await
@@ -391,6 +432,28 @@ impl SqliteContactStore {
                     )
                     .map_err(map_sql_error)?;
                 transaction.commit().map_err(map_sql_error)?;
+                Ok(changed > 0)
+            })
+            .await
+            .map_err(map_writer_error)
+    }
+
+    /// Replaces the operation grants for an active CLI profile without rotating its credential.
+    pub async fn set_profile_operations(
+        &self,
+        profile_id: String,
+        allowed_operations: Vec<String>,
+    ) -> Result<bool> {
+        let operations_json = encode_json(&allowed_operations, "allowed operations")?;
+        self.connection
+            .call(move |connection| {
+                let changed = connection
+                    .execute(
+                        "UPDATE cli_profiles SET allowed_operations_json = ?2
+                         WHERE profile_id = ?1 AND revoked_at_ms IS NULL",
+                        params![profile_id, operations_json],
+                    )
+                    .map_err(map_sql_error)?;
                 Ok(changed > 0)
             })
             .await
@@ -790,6 +853,7 @@ impl SqliteContactStore {
         )?;
         let recipient_machine_id = peer.machine_id.as_str().to_owned();
         let allow_messages = peer.allow_messages;
+        let memory_enabled = peer.memory_enabled;
         self.connection
             .call(move |connection| {
                 let transaction = connection
@@ -798,8 +862,8 @@ impl SqliteContactStore {
                 transaction
                     .execute(
                         "INSERT INTO peers
-                         (machine_id, display_name, identity_json, endpoint, remote_profile_ids_json, local_profile_id, capability_groups_json, relationship, allow_messages, allow_attachments, pending, updated_at_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                         (machine_id, display_name, identity_json, endpoint, remote_profile_ids_json, local_profile_id, capability_groups_json, relationship, allow_messages, allow_attachments, memory_enabled, pending, updated_at_ms, local_nickname)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                          ON CONFLICT(machine_id) DO UPDATE SET
                            display_name = excluded.display_name,
                            identity_json = excluded.identity_json,
@@ -810,6 +874,8 @@ impl SqliteContactStore {
                            relationship = excluded.relationship,
                            allow_messages = excluded.allow_messages,
                            allow_attachments = excluded.allow_attachments,
+                           memory_enabled = excluded.memory_enabled,
+                           local_nickname = COALESCE(excluded.local_nickname, peers.local_nickname),
                            pending = excluded.pending,
                            updated_at_ms = excluded.updated_at_ms",
                         params![
@@ -817,7 +883,7 @@ impl SqliteContactStore {
                             peer.endpoint, remote_profile_ids_json,
                             peer.local_profile_id, capability_groups_json,
                             relationship_to_string(peer.relationship),
-                            peer.allow_messages, peer.allow_attachments, peer.pending, now_ms
+                            peer.allow_messages, peer.allow_attachments, memory_enabled, peer.pending, now_ms, peer.local_nickname
                         ],
                     )
                     .map_err(map_sql_error)?;
@@ -875,7 +941,7 @@ impl SqliteContactStore {
             .call(move |connection| {
                 connection
                     .query_row(
-                        "SELECT machine_id, display_name, identity_json, endpoint, relationship, allow_messages, allow_attachments, pending, remote_profile_ids_json, local_profile_id, capability_groups_json
+                        "SELECT machine_id, display_name, identity_json, endpoint, relationship, allow_messages, allow_attachments, pending, remote_profile_ids_json, local_profile_id, capability_groups_json, memory_enabled, local_nickname
                          FROM peers WHERE machine_id = ?1",
                         [machine_id.as_str()],
                         row_to_peer,
@@ -887,13 +953,53 @@ impl SqliteContactStore {
             .map_err(map_writer_error)
     }
 
+    /// Sets or clears a peer's receiver-local nickname.
+    pub async fn set_peer_nickname(
+        &self,
+        machine_id: MachineId,
+        nickname: Option<String>,
+        now_ms: i64,
+    ) -> Result<Option<PeerRecord>> {
+        self.connection
+            .call(move |connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sql_error)?;
+                let changed = transaction
+                    .execute(
+                        "UPDATE peers SET local_nickname = ?2, updated_at_ms = ?3
+                         WHERE machine_id = ?1",
+                        params![machine_id.as_str(), nickname, now_ms],
+                    )
+                    .map_err(map_sql_error)?;
+                let peer = if changed == 0 {
+                    None
+                } else {
+                    Some(
+                        transaction
+                            .query_row(
+                                "SELECT machine_id, display_name, identity_json, endpoint, relationship, allow_messages, allow_attachments, pending, remote_profile_ids_json, local_profile_id, capability_groups_json, memory_enabled, local_nickname
+                                 FROM peers WHERE machine_id = ?1",
+                                [machine_id.as_str()],
+                                row_to_peer,
+                            )
+                            .map_err(map_sql_error)?,
+                    )
+                };
+                transaction.commit().map_err(map_sql_error)?;
+                Ok(peer)
+            })
+            .await
+            .map_err(map_writer_error)
+    }
+
     /// Lists peers ordered by display name and identity.
     pub async fn list_peers(&self) -> Result<Vec<PeerRecord>> {
         self.connection
             .call(|connection| {
                 let mut statement = connection
                     .prepare(
-                        "SELECT machine_id, display_name, identity_json, endpoint, relationship, allow_messages, allow_attachments, pending, remote_profile_ids_json, local_profile_id, capability_groups_json
+                        "SELECT machine_id, display_name, identity_json, endpoint, relationship, allow_messages, allow_attachments, pending, remote_profile_ids_json, local_profile_id, capability_groups_json, memory_enabled, local_nickname
                          FROM peers ORDER BY COALESCE(display_name, machine_id), machine_id",
                     )
                     .map_err(map_sql_error)?;
@@ -975,6 +1081,22 @@ impl SqliteContactStore {
                     .map_err(map_sql_error)?
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(map_sql_error)
+            })
+            .await
+            .map_err(map_writer_error)
+    }
+
+    /// Removes every durable peer-to-Bot binding after local Memory consent changes.
+    pub async fn clear_conversations_for_peer(&self, machine_id: MachineId) -> Result<()> {
+        self.connection
+            .call(move |connection| {
+                connection
+                    .execute(
+                        "DELETE FROM conversations WHERE sender_machine_id = ?1",
+                        [machine_id.as_str()],
+                    )
+                    .map_err(map_sql_error)?;
+                Ok(())
             })
             .await
             .map_err(map_writer_error)
@@ -1433,6 +1555,81 @@ impl SqliteContactStore {
             .await
             .map_err(map_writer_error)
     }
+
+    /// Reads a bounded page of message bodies for an explicitly authorized local profile.
+    pub async fn conversation_messages(
+        &self,
+        peer_machine_id: MachineId,
+        profile_id: String,
+        thread_id: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<StoredConversationMessage>> {
+        let bounded_limit = i64::try_from(limit.clamp(1, 20)).unwrap_or(20);
+        self.connection
+            .call(move |connection| {
+                let mut statement = connection
+                    .prepare(
+                        "SELECT envelope_json, created_at_ms, direction, delivery_status FROM (
+                             SELECT envelope_json, received_at_ms AS created_at_ms,
+                                    'incoming' AS direction, NULL AS delivery_status,
+                                    thread_id
+                             FROM inbox
+                             WHERE sender_machine_id = ?1 AND status != 'rejected'
+                               AND (?4 IS NULL OR thread_id = ?4)
+                               AND EXISTS (
+                                   SELECT 1 FROM peers
+                                   WHERE peers.machine_id = inbox.sender_machine_id
+                                     AND peers.local_profile_id = ?2 AND peers.pending = 0
+                               )
+                             UNION ALL
+                             SELECT envelope_json, created_at_ms AS created_at_ms,
+                                    'outgoing' AS direction, status AS delivery_status,
+                                    json_extract(envelope_json, '$.thread_id') AS thread_id
+                             FROM outbox
+                             WHERE recipient_machine_id = ?1 AND sender_profile_id = ?2
+                               AND (?4 IS NULL OR json_extract(envelope_json, '$.thread_id') = ?4)
+                         ) ORDER BY created_at_ms DESC LIMIT ?3",
+                    )
+                    .map_err(map_sql_error)?;
+                let mut messages = statement
+                    .query_map(
+                        params![
+                            peer_machine_id.as_str(),
+                            profile_id,
+                            bounded_limit,
+                            thread_id
+                        ],
+                        |row| {
+                            let direction = match row.get::<_, String>(2)?.as_str() {
+                                "incoming" => {
+                                    crate::contract::ConversationMessageDirection::Incoming
+                                }
+                                "outgoing" => {
+                                    crate::contract::ConversationMessageDirection::Outgoing
+                                }
+                                _ => return Err(rusqlite::Error::InvalidQuery),
+                            };
+                            let delivery_status = row
+                                .get::<_, Option<String>>(3)?
+                                .map(|status| parse_outbound_status(&status))
+                                .transpose()?;
+                            Ok(StoredConversationMessage {
+                                envelope_json: row.get(0)?,
+                                created_at_ms: row.get(1)?,
+                                direction,
+                                delivery_status,
+                            })
+                        },
+                    )
+                    .map_err(map_sql_error)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(map_sql_error)?;
+                messages.reverse();
+                Ok(messages)
+            })
+            .await
+            .map_err(map_writer_error)
+    }
 }
 
 fn same_outbound_message(left: &ContactUnsignedEnvelope, right: &ContactUnsignedEnvelope) -> bool {
@@ -1460,6 +1657,7 @@ fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRecord> {
     Ok(PeerRecord {
         machine_id,
         display_name: row.get(1)?,
+        local_nickname: row.get(12)?,
         identity_json: row.get(2)?,
         endpoint: row.get(3)?,
         remote_profile_ids: decode_json(&row.get::<_, String>(8)?, "authorized peer profiles")?,
@@ -1471,6 +1669,7 @@ fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRecord> {
         relationship,
         allow_messages: row.get(5)?,
         allow_attachments: row.get(6)?,
+        memory_enabled: row.get(11)?,
         pending: row.get(7)?,
     })
 }
@@ -1520,8 +1719,8 @@ fn upsert_peer(
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     transaction.execute(
         "INSERT INTO peers
-         (machine_id, display_name, identity_json, endpoint, remote_profile_ids_json, local_profile_id, capability_groups_json, relationship, allow_messages, allow_attachments, pending, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         (machine_id, display_name, identity_json, endpoint, remote_profile_ids_json, local_profile_id, capability_groups_json, relationship, allow_messages, allow_attachments, memory_enabled, pending, updated_at_ms, local_nickname)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(machine_id) DO UPDATE SET
            display_name = excluded.display_name,
            identity_json = excluded.identity_json,
@@ -1532,13 +1731,15 @@ fn upsert_peer(
            relationship = excluded.relationship,
            allow_messages = excluded.allow_messages,
            allow_attachments = excluded.allow_attachments,
+           memory_enabled = excluded.memory_enabled,
+           local_nickname = COALESCE(excluded.local_nickname, peers.local_nickname),
            pending = excluded.pending,
            updated_at_ms = excluded.updated_at_ms",
         params![
             peer.machine_id.as_str(), peer.display_name, peer.identity_json,
             peer.endpoint, remote_profile_ids_json, peer.local_profile_id, capability_groups_json,
             relationship_to_string(peer.relationship), peer.allow_messages,
-            peer.allow_attachments, peer.pending, now_ms
+            peer.allow_attachments, peer.memory_enabled, peer.pending, now_ms, peer.local_nickname
         ],
     )?;
     Ok(())

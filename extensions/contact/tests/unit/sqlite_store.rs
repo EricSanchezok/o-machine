@@ -80,6 +80,7 @@ fn peer(machine_id: MachineId) -> om_ext_contact::store::PeerRecord {
     om_ext_contact::store::PeerRecord {
         machine_id,
         display_name: Some("Remote machine".to_owned()),
+        local_nickname: None,
         identity_json: "{}".to_owned(),
         endpoint: "https://remote.example".to_owned(),
         remote_profile_ids: vec!["remote".to_owned()],
@@ -88,8 +89,72 @@ fn peer(machine_id: MachineId) -> om_ext_contact::store::PeerRecord {
         relationship: ContactRelationship::Friend,
         allow_messages: true,
         allow_attachments: false,
+        memory_enabled: false,
         pending: false,
     }
+}
+
+#[tokio::test]
+async fn peer_memory_consent_persists_and_old_schema_defaults_to_disabled() -> TestResult {
+    let directory = tempdir()?;
+    let database_path = directory.path().join("contact-v1.db");
+    let peer_id = MachineId::from_sha256_bytes(&[0x41; 32]);
+    {
+        let connection = rusqlite::Connection::open(&database_path)?;
+        connection.execute_batch(
+            "CREATE TABLE peers (
+                machine_id TEXT PRIMARY KEY,
+                display_name TEXT,
+                identity_json TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                remote_profile_ids_json TEXT NOT NULL,
+                local_profile_id TEXT,
+                capability_groups_json TEXT NOT NULL,
+                relationship TEXT NOT NULL,
+                allow_messages INTEGER NOT NULL,
+                allow_attachments INTEGER NOT NULL,
+                pending INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            PRAGMA user_version = 1;",
+        )?;
+        connection.execute(
+            "INSERT INTO peers
+             (machine_id, display_name, identity_json, endpoint, remote_profile_ids_json,
+              local_profile_id, capability_groups_json, relationship, allow_messages,
+              allow_attachments, pending, updated_at_ms)
+             VALUES (?1, 'Remote machine', '{}', 'https://remote.example', '[]', NULL,
+                     '[]', 'friend', 1, 0, 0, 1)",
+            [peer_id.as_str()],
+        )?;
+    }
+
+    let store = SqliteContactStore::open(&database_path).await?;
+    let migrated_peer = store
+        .get_peer(peer_id.clone())
+        .await?
+        .ok_or("migrated peer is missing")?;
+    assert!(!migrated_peer.memory_enabled);
+    assert_eq!(migrated_peer.local_nickname, None);
+    let named_peer = store
+        .set_peer_nickname(peer_id.clone(), Some("Mika".to_owned()), 2)
+        .await?
+        .ok_or("migrated peer is missing after nickname update")?;
+    assert_eq!(named_peer.local_nickname.as_deref(), Some("Mika"));
+    let mut granted_peer = peer(peer_id.clone());
+    granted_peer.memory_enabled = true;
+    granted_peer.local_nickname = Some("Mika".to_owned());
+    store.update_peer_policy(granted_peer, 3).await?;
+    assert!(
+        store
+            .get_peer(peer_id)
+            .await?
+            .ok_or("updated peer is missing")?
+            .memory_enabled
+    );
+    store.close().await?;
+
+    Ok(())
 }
 
 #[tokio::test]
@@ -176,6 +241,45 @@ async fn inbox_is_idempotent_ordered_and_bounded() -> TestResult {
         .mark_routed("cm_0000000000000001".to_owned(), "bot-contact-1".to_owned())
         .await?;
     assert!(store.next_pending().await?.is_none());
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_conversation_reader_returns_only_profile_bound_peer_history() -> TestResult {
+    let directory = tempdir()?;
+    let store = SqliteContactStore::open(directory.path().join("contact.db")).await?;
+    let sender = MachineId::from_sha256_bytes(&[0x51; 32]);
+    let recipient = MachineId::from_sha256_bytes(&[0x52; 32]);
+    store.put_peer(peer(sender.clone()), 9_999).await?;
+    let first = envelope("cm_0000000000000051", &sender, &recipient)?;
+    let thread_id = first.message.thread_id.clone();
+    store.accept_inbound(first, 10_000, "routed", 20, 0).await?;
+    store
+        .accept_inbound(
+            envelope("cm_0000000000000052", &sender, &recipient)?,
+            10_001,
+            "routed",
+            20,
+            0,
+        )
+        .await?;
+
+    let messages = store
+        .conversation_messages(sender.clone(), "local".to_owned(), Some(thread_id), 20)
+        .await?;
+    assert_eq!(messages.len(), 2);
+    let first_envelope: ContactEnvelope = serde_json::from_str(&messages[0].envelope_json)?;
+    let second_envelope: ContactEnvelope = serde_json::from_str(&messages[1].envelope_json)?;
+    assert_eq!(first_envelope.message.message_id, "cm_0000000000000051");
+    assert_eq!(second_envelope.message.message_id, "cm_0000000000000052");
+    assert_eq!(
+        store
+            .conversation_messages(sender, "other".to_owned(), None, 20)
+            .await?
+            .len(),
+        0
+    );
     store.close().await?;
     Ok(())
 }
@@ -523,6 +627,22 @@ async fn profile_credentials_revoke_and_can_be_reissued_without_reusing_old_secr
             .authorize_profile("old-digest".to_owned())
             .await?
             .is_some()
+    );
+    assert!(
+        store
+            .set_profile_operations(
+                "codex".to_owned(),
+                vec!["contacts.list".to_owned(), "conversation.read".to_owned()],
+            )
+            .await?
+    );
+    let updated = store
+        .authorize_profile("old-digest".to_owned())
+        .await?
+        .ok_or("profile disappeared after operation grant update")?;
+    assert_eq!(
+        updated.allowed_operations,
+        vec!["contacts.list".to_owned(), "conversation.read".to_owned()]
     );
     assert!(store.revoke_profile("codex".to_owned(), 2_000).await?);
     assert!(

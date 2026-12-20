@@ -4,11 +4,13 @@
 
 //! Portable, bounded message contracts shared by the Contact extension and Gateway.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 use crate::identity::{IdentitySignature, IdentitySnapshot};
-use crate::{MachineId, SourceId, Value};
+use crate::{BotId, MachineId, SourceId, Value};
 
 /// Current contact message envelope version.
 pub const CONTACT_ENVELOPE_VERSION: u16 = 1;
@@ -22,6 +24,67 @@ pub const CONTACT_MAX_ATTACHMENT_BYTES: usize = 1024 * 1024;
 pub const CONTACT_MAX_MESSAGE_PARTS: usize = 16;
 /// Default maximum message lifetime (`7 days`).
 pub const CONTACT_MESSAGE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+/// Canonical prefix for QR-shareable Contact invitations (`om://c/<base64url>`).
+pub const CONTACT_INVITATION_URI_PREFIX: &str = "om://c/";
+/// Maximum encoded Contact invitation URI size.
+pub const CONTACT_INVITATION_URI_MAX_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 bytes accepted for a local Contact-to-Memory recall query.
+pub const CONTACT_MEMORY_QUERY_MAX_BYTES: usize = 2 * 1024;
+/// Maximum curated memory snippets returned to one Contact Bot.
+pub const CONTACT_MEMORY_MAX_SNIPPETS: usize = 5;
+/// Maximum combined UTF-8 bytes returned from one Contact-to-Memory recall.
+pub const CONTACT_MEMORY_RESPONSE_MAX_BYTES: usize = 2 * 1024;
+
+/// Narrow request for the optional local Contact-to-Memory recall interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactMemoryRecallRequest {
+    /// Persistent Contact Bot making the request.
+    pub bot_id: BotId,
+    /// Verified peer identity already bound to this Contact Bot by the Contact extension.
+    pub peer_machine_id: MachineId,
+    /// Short natural-language query, without caller-selectable bank or history options.
+    pub query: String,
+}
+
+/// Small curated snippets returned to one Contact Bot from its local Memory extension.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactMemoryRecallResponse {
+    /// Curated active memory summaries, already bounded by the Memory provider.
+    pub snippets: Vec<String>,
+}
+
+/// Validates the portable Contact-to-Memory recall request bounds.
+pub fn validate_contact_memory_recall_request(
+    request: &ContactMemoryRecallRequest,
+) -> Result<(), &'static str> {
+    if request.query.trim().is_empty() {
+        return Err("contact memory query must not be empty");
+    }
+    if request.query.len() > CONTACT_MEMORY_QUERY_MAX_BYTES {
+        return Err("contact memory query exceeds its byte limit");
+    }
+    Ok(())
+}
+
+/// Validates the portable Contact-to-Memory recall response bounds.
+pub fn validate_contact_memory_recall_response(
+    response: &ContactMemoryRecallResponse,
+) -> Result<(), &'static str> {
+    if response.snippets.len() > CONTACT_MEMORY_MAX_SNIPPETS {
+        return Err("contact memory response exceeds its snippet limit");
+    }
+    let response_bytes = response
+        .snippets
+        .iter()
+        .try_fold(0_usize, |total, snippet| total.checked_add(snippet.len()))
+        .unwrap_or(usize::MAX);
+    if response_bytes > CONTACT_MEMORY_RESPONSE_MAX_BYTES {
+        return Err("contact memory response exceeds its byte limit");
+    }
+    Ok(())
+}
 
 /// Receiver-assigned relationship level. A sender cannot set this value.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +264,112 @@ pub struct ContactInvitation {
     pub inviter_identity: IdentitySnapshot,
     /// Inviter's signed identity profile supplies the advertised Gateway endpoint.
     pub invitation_signature: IdentitySignature,
+}
+
+/// Compact one-time invitation data carried by an `omachine://` contact link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactInvitationLink {
+    /// Contact invitation-link encoding version.
+    pub link_version: u16,
+    /// Endpoint to fetch the inviter's live signed identity from; acceptance verifies it matches.
+    pub inviter_endpoint: String,
+    /// Authenticated invitation fields.
+    pub invitation: ContactUnsignedInvitation,
+    /// Inviter's signature over `invitation`.
+    pub invitation_signature: IdentitySignature,
+}
+
+/// Failure returned when encoding or parsing a Contact invitation URI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContactInvitationUriError {
+    InvalidPrefix,
+    InvalidEncoding(String),
+    InvalidPayload(String),
+    UnsupportedVersion(u16),
+    TooLarge,
+}
+
+impl fmt::Display for ContactInvitationUriError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPrefix => write!(
+                formatter,
+                "Contact invitation URI must start with '{CONTACT_INVITATION_URI_PREFIX}'"
+            ),
+            Self::InvalidEncoding(error) => {
+                write!(
+                    formatter,
+                    "invalid Contact invitation URI encoding: {error}"
+                )
+            }
+            Self::InvalidPayload(error) => {
+                write!(formatter, "invalid Contact invitation payload: {error}")
+            }
+            Self::UnsupportedVersion(version) => {
+                write!(
+                    formatter,
+                    "unsupported Contact invitation link version {version}"
+                )
+            }
+            Self::TooLarge => formatter.write_str("Contact invitation URI exceeds its size limit"),
+        }
+    }
+}
+
+impl std::error::Error for ContactInvitationUriError {}
+
+impl ContactInvitationLink {
+    /// Encodes this one-time invitation as a compact QR-friendly `om://c/<base64url>` URI.
+    pub fn to_uri(&self) -> Result<String, ContactInvitationUriError> {
+        if self.link_version != 1 {
+            return Err(ContactInvitationUriError::UnsupportedVersion(
+                self.link_version,
+            ));
+        }
+        if self.inviter_endpoint.is_empty() || self.inviter_endpoint.len() > 2_048 {
+            return Err(ContactInvitationUriError::InvalidPayload(
+                "inviter endpoint must be 1 to 2048 bytes".to_owned(),
+            ));
+        }
+        let payload = serde_json::to_vec(self)
+            .map_err(|error| ContactInvitationUriError::InvalidPayload(error.to_string()))?;
+        let uri = format!(
+            "{CONTACT_INVITATION_URI_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(payload)
+        );
+        if uri.len() > CONTACT_INVITATION_URI_MAX_BYTES {
+            return Err(ContactInvitationUriError::TooLarge);
+        }
+        Ok(uri)
+    }
+
+    /// Decodes and validates a compact `om://c/<base64url>` invitation URI.
+    pub fn from_uri(uri: &str) -> Result<Self, ContactInvitationUriError> {
+        let trimmed = uri.trim();
+        if trimmed.len() > CONTACT_INVITATION_URI_MAX_BYTES {
+            return Err(ContactInvitationUriError::TooLarge);
+        }
+        let Some(encoded) = trimmed.strip_prefix(CONTACT_INVITATION_URI_PREFIX) else {
+            return Err(ContactInvitationUriError::InvalidPrefix);
+        };
+        let payload = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|error| ContactInvitationUriError::InvalidEncoding(error.to_string()))?;
+        let link: Self = serde_json::from_slice(&payload)
+            .map_err(|error| ContactInvitationUriError::InvalidPayload(error.to_string()))?;
+        if link.link_version != 1 {
+            return Err(ContactInvitationUriError::UnsupportedVersion(
+                link.link_version,
+            ));
+        }
+        if link.inviter_endpoint.is_empty() || link.inviter_endpoint.len() > 2_048 {
+            return Err(ContactInvitationUriError::InvalidPayload(
+                "inviter endpoint must be 1 to 2048 bytes".to_owned(),
+            ));
+        }
+        Ok(link)
+    }
 }
 
 /// Signed fields used by the invitee to redeem one invitation at its inviter's Contact Gateway.

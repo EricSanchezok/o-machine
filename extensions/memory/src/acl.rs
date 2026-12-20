@@ -5,10 +5,11 @@
 //! Semantic-free hierarchical bank ACL resolution (`bot_bank_acl`) with cached `BotRecord.owner`
 //! lookup and strict **Default-Deny** enforcement for extension-owned Bots (`owner.is_some()`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use proto::store::BotStatus;
 use proto::{Actor, BotId, SourceId};
 use sdk::OMachineClient;
 
@@ -35,6 +36,10 @@ pub struct BotMeta {
     pub role: String,
     /// Optional detailed domain instructions (checked for `#bank:<path>` hints).
     pub instructions: Option<String>,
+    /// Authoritative semantic-free labels used to bind Contact Bots to a verified peer.
+    pub labels: BTreeMap<String, String>,
+    /// Current persisted Bot lifecycle state.
+    pub status: BotStatus,
 }
 
 /// Async source fetching [`BotMeta`] on first sighting of a [`BotId`].
@@ -79,6 +84,8 @@ impl BotMetaProvider for GatewayBotMetaProvider {
             name: bot.name,
             role: bot.role,
             instructions: bot.instructions,
+            labels: bot.labels,
+            status: bot.status,
         }))
     }
 }
@@ -220,6 +227,11 @@ impl BankAclResolver {
                 write_patterns: Vec::new(),
             }),
         }
+    }
+
+    /// Fetches current persisted Bot metadata without consulting the ACL cache.
+    pub async fn fetch_bot_meta(&self, bot_id: &BotId) -> Result<Option<BotMeta>> {
+        self.meta_provider.fetch_bot_meta(bot_id).await
     }
 
     /// Resolves effective read/write bank access for specialist `bot_id`.

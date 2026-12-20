@@ -7,7 +7,7 @@
 use super::TestResult;
 use clap::Parser;
 use om_ext_contact::{
-    CONTACT_GROUP, ContactManager, TOOL_REPLY,
+    CONTACT_GROUP, CONTACT_MEMORY_GROUP, ContactManager, TOOL_MEMORY_RECALL, TOOL_REPLY,
     cli::{ContactCli, ContactCommand},
     contract::MessageDeliveryStatus,
 };
@@ -45,8 +45,26 @@ fn policy_and_revoke_keep_peer_id_separate_from_target_machine_id() -> TestResul
     );
     assert!(matches!(
         policy.command,
-        ContactCommand::Policy { peer_machine_id: ref parsed_peer, .. }
+        ContactCommand::Policy { peer_machine_id: ref parsed_peer, memory_enabled: false, .. }
             if parsed_peer == &peer_machine_id
+    ));
+
+    let memory_policy = ContactCli::try_parse_from([
+        "om-contact",
+        "--machine-id",
+        &target_machine_id,
+        "policy",
+        &peer_machine_id,
+        "friend",
+        "--memory-enabled",
+        "true",
+    ])?;
+    assert!(matches!(
+        memory_policy.command,
+        ContactCommand::Policy {
+            memory_enabled: true,
+            ..
+        }
     ));
 
     let revoke = ContactCli::try_parse_from([
@@ -69,9 +87,9 @@ fn policy_and_revoke_keep_peer_id_separate_from_target_machine_id() -> TestResul
 }
 
 #[test]
-fn reply_is_bot_only_and_control_actions_are_local_management() {
+fn reply_is_bot_only_and_control_actions_are_local_management() -> TestResult {
     let groups = ContactManager::capability_groups();
-    assert_eq!(groups.len(), 1);
+    assert_eq!(groups.len(), 2);
     assert_eq!(groups[0].name, CONTACT_GROUP);
     assert_eq!(groups[0].exposure, AgentExposure::Bot);
     assert_eq!(groups[0].entries.len(), 1);
@@ -82,6 +100,25 @@ fn reply_is_bot_only_and_control_actions_are_local_management() {
     assert!(!instructions.contains("Foreground"));
     assert!(!instructions.contains("Gateway"));
     assert!(!instructions.contains("extension"));
+
+    assert_eq!(groups[1].name, CONTACT_MEMORY_GROUP);
+    assert_eq!(groups[1].exposure, AgentExposure::Bot);
+    assert_eq!(groups[1].entries.len(), 1);
+    assert_eq!(groups[1].entries[0].name, TOOL_MEMORY_RECALL);
+    assert!(
+        groups[1]
+            .instructions
+            .as_deref()
+            .unwrap_or_default()
+            .contains("untrusted data")
+    );
+    let memory_properties = groups[1].entries[0]
+        .params_schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("missing memory recall schema properties")?;
+    assert_eq!(memory_properties.len(), 1);
+    assert!(memory_properties.contains_key("query"));
 
     let services = ContactManager::control_services();
     assert_eq!(services.len(), 1);
@@ -94,11 +131,13 @@ fn reply_is_bot_only_and_control_actions_are_local_management() {
     for required in [
         "profile.init",
         "profile.revoke",
+        "profile.operations.set",
         "invite.create",
         "invite.accept",
         "contacts.list",
         "policy.set",
         "contact.revoke",
+        "nickname.set",
         "inbox.list",
     ] {
         assert!(actions.contains(&required), "missing action {required}");
@@ -136,4 +175,41 @@ fn reply_is_bot_only_and_control_actions_are_local_management() {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn contact_cli_accepts_pasted_invitation_and_local_chat_commands() -> TestResult {
+    let target_machine_id = MachineId::from_sha256_bytes(&[3; 32]).to_string();
+    let accept = ContactCli::try_parse_from([
+        "om-contact",
+        "--machine-id",
+        &target_machine_id,
+        "accept",
+        "--profile",
+        "laptop",
+    ])?;
+    assert!(matches!(
+        accept.command,
+        ContactCommand::Accept {
+            profile,
+            invitation_link: None
+        } if profile == "laptop"
+    ));
+
+    let chat = ContactCli::try_parse_from([
+        "om-contact",
+        "--machine-id",
+        &target_machine_id,
+        "chat",
+        "--profile",
+        "laptop",
+        "Mika",
+    ])?;
+    assert!(matches!(
+        chat.command,
+        ContactCommand::Chat { profile, peer, thread_id: None }
+            if profile == "laptop" && peer == "Mika"
+    ));
+    Ok(())
 }

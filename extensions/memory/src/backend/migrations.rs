@@ -2,13 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Transactional SQLite V1 schema migrations (`PRAGMA user_version`) powered by
+//! Transactional SQLite schema migrations (`PRAGMA user_version`) powered by
 //! `rusqlite_migration`.
 //!
-//! Declares all 11 durable tables (`memory_meta`, `stream_cursors`, `episodes`, `entities`,
+//! Declares the durable tables (`memory_meta`, `stream_cursors`, `episodes`, `entities`,
 //! `entity_aliases`, `memories`, `memories_fts`, `memory_evidence`, `memory_edges`,
-//! `bot_bank_acl`, `mental_models`) once up front so Phases 1B, 2, and 3 attach directly without
-//! rewriting existing tables.
+//! `bot_bank_acl`, `mental_models`, and `contact_memory_grants`) through ordered migrations.
 
 use rusqlite::Connection;
 use rusqlite_migration::{M, Migrations};
@@ -159,10 +158,26 @@ CREATE TABLE mental_models (
 );
 ";
 
-const MIGRATION_LIST: &[M<'static>] = &[M::up(MIGRATION_0001_INITIAL)];
+const MIGRATION_0002_CONTACT_MEMORY_GRANTS: &str = r"
+CREATE TABLE contact_memory_grants (
+    peer_machine_id TEXT NOT NULL,
+    bank TEXT NOT NULL,
+    available_from_relationship TEXT NOT NULL CHECK (available_from_relationship IN ('friend', 'family')),
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (peer_machine_id, bank)
+);
+
+CREATE INDEX idx_contact_memory_grants_peer
+    ON contact_memory_grants(peer_machine_id, bank);
+";
+
+const MIGRATION_LIST: &[M<'static>] = &[
+    M::up(MIGRATION_0001_INITIAL),
+    M::up(MIGRATION_0002_CONTACT_MEMORY_GRANTS),
+];
 
 /// Target SQLite `PRAGMA user_version` supported by this binary.
-pub const TARGET_SCHEMA_VERSION: u32 = 1;
+pub const TARGET_SCHEMA_VERSION: u32 = 2;
 
 /// Returns the ordered schema migration catalog.
 #[must_use]
