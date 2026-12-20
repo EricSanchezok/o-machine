@@ -21,5 +21,6 @@
     "src/**/*.tsx",
     "modules/**/*.ts",
     "tests/**/*.ts"
-  ]
+  ],
+  "extends": "expo/tsconfig.base"
 }

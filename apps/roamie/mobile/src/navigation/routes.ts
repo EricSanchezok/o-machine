@@ -2,7 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-/**
- * Typed navigation route map and `om://` / `roamie://` / notification deep-link parser.
- */
-export {};
+export type Destination =
+  | 'machines'
+  | 'settings'
+  | 'diagnostics'
+  | 'voice'
+  | 'speech'
+  | 'services'
+  | 'activity'
+  | 'bots'
+  | 'channels'
+  | 'pair';

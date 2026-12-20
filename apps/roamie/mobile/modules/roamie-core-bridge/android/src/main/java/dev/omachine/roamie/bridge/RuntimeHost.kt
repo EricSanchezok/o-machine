@@ -1,0 +1,168 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package dev.omachine.roamie.bridge
+
+import android.Manifest
+import android.app.Application
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.UserManager
+import androidx.core.app.NotificationManagerCompat
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import uniffi.o_machine_roamie_ffi.*
+import java.io.File
+
+/** Own the process worker and its single status subscription across screen changes. */
+internal class RuntimeHost(
+    private val context: Application,
+    private val audio: AudioSink,
+    private val changed: () -> Unit,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lifecycle = Mutex()
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = pathChanged()
+        override fun onLost(network: Network) = pathChanged()
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = pathChanged()
+    }
+    @Volatile private var runtime: RoamieRuntimeHandle? = null
+    @Volatile private var applicationState = ApplicationState.FOREGROUND
+    @Volatile var speechAvailable = false
+    private var status: StatusSubscription? = null
+    private var observedPath: Network? = null
+    private var destroyed = false
+
+    private fun facts(): HostState {
+        val voice = if (speechAvailable) SpeechAvailability.ONLINE_ONLY else SpeechAvailability.UNAVAILABLE
+        val microphone = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        return HostState(
+            applicationState,
+            if (connectivity?.activeNetwork == null) NetworkState.OFFLINE else NetworkState.ONLINE,
+            DeviceCapabilities(VoiceCapabilities(microphone, false, voice, voice),
+                NotificationManagerCompat.from(context).areNotificationsEnabled()),
+        )
+    }
+
+    suspend fun initialize() = lifecycle.withLock {
+        if (runtime != null) return@withLock
+        if (destroyed) throw HostFailure("closed")
+        RoamieAndroid.initialize(context)
+        val root = context.noBackupFilesDir.canonicalFile
+        val directories = StorageDirectories(File(root, "data").path,
+            File(context.cacheDir.canonicalFile, "media").path, File(root, "logs").path)
+        val worker = NativeSecretVault(AndroidSecretVault(context)).use { vault ->
+            RoamieRuntimeHandle.open(directories, vault, facts(), defaultRuntimeConfig(), audio)
+        }
+        runtime = worker
+        observedPath = connectivity?.activeNetwork
+        connectivity?.registerDefaultNetworkCallback(networkCallback)
+        val subscription = worker.subscribe()
+        status = subscription
+        scope.launch {
+            try {
+                subscription.latest()
+                while (isActive) {
+                    subscription.changed()
+                    changed()
+                }
+            } catch (_: BridgeException.Failed) {
+                if (isActive) changed()
+            }
+        }
+        worker.launchPairing()?.use { pairing ->
+            try { worker.activate(pairing).close() }
+            catch (_: BridgeException.Failed) { changed() }
+        }
+    }
+
+    fun current(): RoamieRuntimeHandle = runtime ?: throw HostFailure("unavailable")
+    fun isForeground(): Boolean = applicationState == ApplicationState.FOREGROUND
+
+    suspend fun <T> withSession(generation: String, action: suspend (SessionHandle) -> T): T {
+        val worker = current()
+        val session = worker.currentSession() ?: throw HostFailure("stale_session")
+        return session.use {
+            if (it.id().generation != generation) throw HostFailure("stale_session")
+            val value = action(it)
+            if (worker.status().version?.sessionId?.generation != generation) throw HostFailure("stale_session")
+            value
+        }
+    }
+
+    suspend fun choose(instance: String, remove: Boolean) = lifecycle.withLock {
+        val worker = current()
+        val pairings = worker.pairings()
+        try {
+            val pairing = pairings.firstOrNull { it.instanceId() == instance } ?: throw HostFailure("pairing_removed")
+            if (remove) worker.removePairing(pairing) else worker.activate(pairing).close()
+            changed()
+        } finally { pairings.forEach { it.close() } }
+    }
+
+    suspend fun redeem(uri: String) = lifecycle.withLock {
+        val worker = current()
+        worker.pair(uri, MobilePlatform.ANDROID, null).use { worker.activate(it).close() }
+        changed()
+    }
+
+    private fun pathChanged() {
+        scope.launch {
+            lifecycle.withLock {
+                val worker = runtime ?: return@withLock
+                val network = connectivity?.activeNetwork
+                val pathChanged = network != observedPath
+                observedPath = network
+                try {
+                    worker.updateHost(facts())
+                    if (pathChanged && network != null) worker.onNetworkPathChanged()
+                } catch (_: BridgeException) { changed() }
+            }
+        }
+    }
+
+    fun transition(next: ApplicationState) {
+        if (applicationState == next) return
+        applicationState = next
+        scope.launch {
+            lifecycle.withLock {
+                val worker = runtime ?: return@withLock
+                try {
+                    worker.updateHost(facts())
+                    if (isForeground() && context.getSystemService(UserManager::class.java)?.isUserUnlocked == true) {
+                        worker.onUnlocked()
+                    }
+                } catch (_: BridgeException) { changed() }
+            }
+        }
+    }
+
+    suspend fun refreshPermissions() {
+        current().updateHost(facts())
+    }
+
+    fun shutdown() {
+        scope.launch {
+            lifecycle.withLock {
+                destroyed = true
+                val worker = runtime
+                runtime = null
+                if (worker != null) {
+                    runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
+                    status?.cancel()
+                    status?.close()
+                    runCatching { worker.shutdown() }
+                    worker.close()
+                }
+            }
+            scope.cancel()
+        }
+    }
+}

@@ -2,13 +2,44 @@
   "name": "@o-machine/roamie-mobile",
   "private": true,
   "version": "0.1.1",
+  "main": "src/app/index.ts",
   "description": "First-party native mobile companion app (iOS & Android) for O-Machine built on React Native New Architecture, Expo CNG, and UniFFI Rust Core",
   "scripts": {
+    "start": "expo start",
+    "android": "expo run:android",
+    "ios": "expo run:ios",
+    "test": "tsx --test tests/unit/*.test.ts tests/unit/*.test.mjs",
     "lint": "biome check .",
     "format": "biome check --write .",
     "lint:design": "node ../scripts/verify-ui.mjs",
     "typecheck": "tsc --noEmit",
     "ffi:build": "node ../scripts/build-ffi.mjs",
     "ffi:sync": "node ../scripts/sync-bindings.mjs"
+  },
+  "dependencies": {
+    "@luce-ui/bot-avatar": "0.10.2",
+    "@shopify/react-native-skia": "2.6.2",
+    "expo": "~56.0.24",
+    "expo-build-properties": "~56.0.27",
+    "expo-haptics": "~56.0.3",
+    "expo-localization": "~56.0.6",
+    "expo-navigation-bar": "56.0.3",
+    "expo-status-bar": "~56.0.4",
+    "expo-system-ui": "~56.0.5",
+    "lucide-react-native": "^0.577.0",
+    "marked": "^17.0.1",
+    "react": "19.2.3",
+    "react-native": "0.85.3",
+    "react-native-reanimated": "4.3.1",
+    "react-native-safe-area-context": "~5.7.0",
+    "react-native-svg": "15.15.4",
+    "react-native-worklets": "0.8.3"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.3.15",
+    "@types/node": "^22.19.0",
+    "@types/react": "~19.2.2",
+    "tsx": "^4.21.0",
+    "typescript": "~5.9.3"
   }
 }

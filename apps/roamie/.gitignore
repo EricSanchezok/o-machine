@@ -5,6 +5,9 @@
 /mobile/android
 /mobile/dist
 /mobile/build
+/mobile/modules/*/android/build
+/mobile/modules/*/android/.gradle
+/mobile/modules/*/android/.cxx
 /mobile/coverage
 /ffi/bindings
 *.xcframework

@@ -4,13 +4,9 @@
     "android"
   ],
   "apple": {
-    "modules": [
-      "RoamieNativeAudioModule"
-    ]
+    "modules": []
   },
   "android": {
-    "modules": [
-      "dev.omachine.roamie.audio.RoamieNativeAudioModule"
-    ]
+    "modules": []
   }
 }

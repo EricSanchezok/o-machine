@@ -2,7 +2,174 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-/**
- * Glanceable remote specialist Bot list grouped by project with live status pills and quick-spawn action.
- */
-export {};
+import { Archive, ChevronRight, Plus, RefreshCw } from 'lucide-react-native';
+import { useCallback, useEffect, useState } from 'react';
+import { useWindowDimensions, View } from 'react-native';
+import { request } from '../../bridge/client';
+import { failureTitle } from '../../bridge/failure';
+import { useCommand, useResource } from '../../bridge/operations';
+import type { Bot, BotCursor } from '../../bridge/types';
+import { Action, Row } from '../../design/primitives/Action';
+import { Field } from '../../design/primitives/Field';
+import { Group, Page, Sheet } from '../../design/primitives/Page';
+import { Text } from '../../design/primitives/Text';
+import { useTheme } from '../../design/Theme';
+import { size, space } from '../../design/tokens';
+import { useLanguage } from '../../i18n/Language';
+import { formatMoment } from '../../i18n/locale';
+
+export function BotsScreen({
+  generation,
+  back,
+  open,
+}: {
+  generation: string;
+  back: () => void;
+  open: (bot: Bot) => void;
+}) {
+  const { t, language } = useLanguage();
+  const { colors } = useTheme();
+  const { width, fontScale } = useWindowDimensions();
+  const [creating, create] = useState(false);
+  const [name, setName] = useState('');
+  const [role, setRole] = useState('');
+  const [search, setSearch] = useState('');
+  const [query, setQuery] = useState('');
+  const [closed, setClosed] = useState(false);
+  const [more, setMore] = useState<{ items: Bot[]; cursor: BotCursor | null }>();
+  const { busy, run } = useCommand();
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setQuery(search.trim());
+      setMore(undefined);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const directory = useResource(
+    useCallback(
+      () =>
+        request(generation, 'bots', {
+          closed,
+          cursor: null,
+          search: query || null,
+        }),
+      [generation, query, closed],
+    ),
+  );
+  const cursor = more ? more.cursor : directory.value?.cursor;
+  const bots = (directory.value?.items ?? []).concat(more?.items ?? []);
+  return (
+    <Page
+      title={t('bots')}
+      back={back}
+      action={
+        <Action
+          label={t('newBot')}
+          iconOnly
+          icon={Plus}
+          tone="primary"
+          onPress={() => create(true)}
+        />
+      }
+    >
+      <Field label={t('search')} value={search} onChangeText={setSearch} returnKeyType="search" />
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+        }}
+      >
+        <Action
+          label={t(closed ? 'viewActive' : 'viewClosed')}
+          icon={Archive}
+          onPress={() => {
+            setMore(undefined);
+            setClosed(!closed);
+          }}
+        />
+        <Action
+          label={t('refresh')}
+          iconOnly={width / fontScale < 440}
+          icon={RefreshCw}
+          onPress={() => {
+            setMore(undefined);
+            directory.refresh();
+          }}
+          busy={directory.loading}
+        />
+      </View>
+      {directory.error ? (
+        <Text tone="danger">{t(failureTitle(directory.error))}</Text>
+      ) : (
+        <Group>
+          {!directory.loading && !bots.length && (
+            <Text tone="secondary" style={{ padding: space.regular }}>
+              {t('noBots')}
+            </Text>
+          )}
+          {bots.map((bot) => (
+            <Row
+              key={bot.bot_id}
+              title={bot.name}
+              onPress={() => open(bot)}
+              detail={[t(bot.status), bot.status_note, formatMoment(bot.updated_at_ms, language)]
+                .filter(Boolean)
+                .join(' · ')}
+              trailing={<ChevronRight size={size.smallIcon} color={colors.secondary} />}
+            />
+          ))}
+        </Group>
+      )}
+      {cursor && (
+        <Action
+          label={t('more')}
+          busy={busy}
+          onPress={() =>
+            run(async () => {
+              const page = await request(generation, 'bots', {
+                closed,
+                cursor,
+                search: query || null,
+              });
+              setMore({ items: (more?.items ?? []).concat(page.items), cursor: page.cursor });
+            })
+          }
+        />
+      )}
+      {creating && (
+        <Sheet title={t('newBot')} dismiss={() => create(false)}>
+          <Field label={t('botName')} value={name} maxLength={80} onChangeText={setName} />
+          <Field
+            label={t('botRole')}
+            value={role}
+            multiline
+            maxLength={4096}
+            onChangeText={setRole}
+            style={{ minHeight: size.field * 2, textAlignVertical: 'top' }}
+          />
+          <Action
+            label={t('create')}
+            tone="primary"
+            busy={busy}
+            disabled={!name.trim() || !role.trim()}
+            onPress={() =>
+              run(async () => {
+                const bot = await request(generation, 'create_bot', {
+                  name: name.trim(),
+                  role: role.trim(),
+                });
+                create(false);
+                setName('');
+                setRole('');
+                open(bot);
+              })
+            }
+          />
+        </Sheet>
+      )}
+    </Page>
+  );
+}

@@ -23,11 +23,31 @@ Roamie opens on a conversation. A person can keep reading while a task runs, sen
 
 ## Presentation
 
-The centered black Luce sphere and two white eyes identify the conversation. Enlarge it only during hands-free interaction. Keep the reading column quiet, with high contrast for text and the primary composition action. Reserve color for actionable state. A failed or pending state also has text. Screen readers announce the purpose of every icon-only action.
+A centered Luce sphere with two contrasting eyes identifies the conversation. Invert the black sphere in dark mode. Enlarge it only during hands-free interaction. Keep the reading column quiet, with high contrast for text and the primary composition action. Reserve color for actionable state. A failed or pending state also has text. Screen readers announce the purpose of every icon-only action.
 
 Use the system text scale and keep 48 logical units available for each adjacent action. Let controls wrap or stack before shortening a label. Insets and the keyboard determine the lower edge of the composer. Keyboard focus changes the surface tint without a border or glow. Reduced motion, backgrounding and hidden routes suspend decorative movement.
 
 Device preferences control English or Simplified Chinese and light or dark presentation. Follow the system by default. Localize dates, durations, amounts and all user-facing system entries. Keep received messages, server names and identifiers intact.
+
+## Android reference
+
+Use Java 17, SDK 36 and NDK 27.1.12297006. The native script resolves Android tooling from the user environment. From this directory:
+
+```sh
+npm ci
+npm run ffi:build -- android
+npx expo prebuild --no-install --platform android
+npm run typecheck
+npm run lint
+npm run lint:design
+npm test
+cd android
+./gradlew :roamie-core-bridge:testDebugUnitTest :roamie-native-audio:testDebugUnitTest :app:assembleDebug
+```
+
+Use `adb reverse tcp:8081 tcp:8081` for a localhost Metro session. Only the debug build adds localhost and the emulator host alias to Android's cleartext network policy. To run without a JS server, assemble a release variant with an embedded bundle. The local development signature is unsuitable for distribution.
+
+`:roamie-core-bridge:assembleDebugAndroidTest` builds a separate test application for the live speech conversation. It skips without a disposable test invitation. Use an isolated test OMS with Speech and a working model. Reverse its loopback port for the emulator, install the test APK, and pipe a short-lived full-plane invitation to `adb exec-in run-as dev.omachine.roamie.bridge.test tee cache/speech-test-invitation` with stdout discarded. Run `adb shell am instrument -w dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner`. The two fixed voice previews and a synthetic turn use provider quota. No production credentials, invitations or microphone recordings belong in test assets.
 
 ## Where changes belong
 

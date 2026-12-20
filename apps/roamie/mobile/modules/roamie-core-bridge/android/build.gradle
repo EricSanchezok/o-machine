@@ -1,0 +1,78 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'dev.omachine.roamie'
+version = '0.1.1'
+
+def artifacts = file('../../../../target/native/android')
+def verifier = 'org.rustls:rustls-platform-verifier:0.2.0'
+
+// Preserve the verifier's own revocation-list policy. Only debug variants need the
+// Metro port on localhost or the Android emulator's alias for the host loopback.
+abstract class DebugNetworkConfig extends DefaultTask {
+  @InputFiles @PathSensitive(PathSensitivity.NONE)
+  abstract ConfigurableFileCollection getVerifierArchive()
+  @OutputDirectory abstract DirectoryProperty getResources()
+
+  @TaskAction
+  void generate() {
+    def output = resources.file('xml/network_security_config.xml').get().asFile
+    output.parentFile.mkdirs()
+    new java.util.zip.ZipFile(verifierArchive.singleFile).withCloseable { archive ->
+      def entry = archive.getEntry('res/xml/network_security_config.xml')
+      def xml = archive.getInputStream(entry).getText('UTF-8')
+      def end = '</network-security-config>'
+      if (!xml.contains(end)) throw new GradleException('Unexpected verifier network policy')
+      output.setText(xml.replace(end, '''  <domain-config cleartextTrafficPermitted="true">
+    <domain>localhost</domain>
+    <domain>127.0.0.1</domain>
+    <domain>10.0.2.2</domain>
+  </domain-config>
+</network-security-config>'''), 'UTF-8')
+    }
+  }
+}
+
+configurations { verifierPolicy { canBeConsumed = false } }
+androidComponents.onVariants(androidComponents.selector().withBuildType('debug')) { variant ->
+  def resources = tasks.register('generateDebugNetworkConfig', DebugNetworkConfig) {
+    verifierArchive.from(configurations.verifierPolicy)
+  }
+  variant.sources.res.addGeneratedSourceDirectory(resources, { it.resources })
+}
+
+android {
+  namespace 'dev.omachine.roamie.bridge'
+  sourceSets.androidTest.java.srcDirs += [file('tests/instrumentation')]
+  defaultConfig {
+    testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    versionCode 1
+    versionName project.version.toString()
+    consumerProguardFiles 'consumer-rules.pro'
+  }
+  sourceSets.main {
+    java.srcDirs += [new File(artifacts, 'bindings'), file('../../../targets/android')]
+    jniLibs.srcDirs += [new File(artifacts, 'jniLibs')]
+  }
+}
+
+dependencies {
+  implementation project(':roamie-native-audio')
+  implementation 'net.java.dev.jna:jna:5.17.0@aar'
+  implementation verifier
+  verifierPolicy verifier + '@aar'
+  implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+  implementation 'androidx.activity:activity-ktx:1.11.0'
+  implementation 'androidx.core:core-ktx:1.17.0'
+  implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+  androidTestImplementation 'androidx.test:runner:1.7.0'
+  androidTestImplementation 'androidx.test.ext:junit:1.3.0'
+  testImplementation 'junit:junit:4.13.2'
+  testImplementation 'org.jetbrains.kotlin:kotlin-test'
+}

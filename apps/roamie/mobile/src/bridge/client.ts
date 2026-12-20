@@ -2,7 +2,98 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-/**
- * Typed async command facade invoking `RoamieCoreBridgeModule` and normalizing `RoamieError`.
- */
-export {};
+import { type NativeModule, requireNativeModule } from 'expo';
+import type { Request } from './actions';
+import type {
+  AudioState,
+  BotCommand,
+  DevicePreferences,
+  ExternalEntry,
+  Home,
+  InputSource,
+  LocalFile,
+  PairingPreview,
+  Timeline,
+  VoiceCommand,
+} from './types';
+
+type Events = {
+  changed: () => void;
+  entry: () => void;
+  process: (event: { generation: string; bot: string; opening: string; timeline: string }) => void;
+  audio: (event: AudioState) => void;
+};
+
+declare class CoreBridge extends NativeModule<Events> {
+  initialize(): Promise<DevicePreferences>;
+  readHome(): Promise<string>;
+  nextEntry(): Promise<ExternalEntry | null>;
+  resolveShare(
+    id: string,
+    generation: string | null,
+    bot: string | null,
+    original: boolean,
+  ): Promise<void>;
+  preference(key: keyof DevicePreferences, value: string): Promise<void>;
+  previewPairing(source: 'scan' | 'paste' | 'link'): Promise<PairingPreview | null>;
+  resolvePairing(accept: boolean): Promise<void>;
+  activate(instance: string): Promise<void>;
+  removePairing(instance: string): Promise<void>;
+  screenAction(generation: string, request: string): Promise<string>;
+  bot(
+    generation: string,
+    bot: string,
+    command: BotCommand,
+    argument: string,
+  ): Promise<string | null>;
+  submit(
+    generation: string,
+    bot: string | null,
+    revision: string,
+    files: string[],
+    original: boolean,
+  ): Promise<void>;
+  pick(source: InputSource): Promise<LocalFile[]>;
+  releaseFile(id: string): void;
+  openFile(
+    generation: string,
+    kind: 'blob' | 'local',
+    id: string,
+    mime: string,
+    name: string,
+  ): Promise<void>;
+  setHeld(token: string | null): void;
+  voice(generation: string, command: VoiceCommand, argument: string): Promise<void>;
+  speechTarget(generation: string): Promise<string | null>;
+  selectSpeech(generation: string, namespace: string | null): Promise<void>;
+  previewVoice(
+    generation: string,
+    namespace: string,
+    voice: string,
+    chinese: boolean,
+  ): Promise<void>;
+  copyText(text: string): Promise<void>;
+  shareDiagnostics(generation: string): Promise<void>;
+  openSettings(): void;
+}
+
+export const native = requireNativeModule<CoreBridge>('RoamieCoreBridge');
+export const request: Request = async (generation, action, ...args) =>
+  JSON.parse(await native.screenAction(generation, JSON.stringify({ action, ...args[0] })));
+
+export async function readHome(): Promise<Home> {
+  return JSON.parse(await native.readHome());
+}
+
+export function observeBot(
+  generation: string,
+  bot: string,
+  opening: string,
+  update: (timeline: Timeline) => void,
+) {
+  return native.addListener('process', (event) => {
+    if (event.generation !== generation || event.bot !== bot || event.opening !== opening) return;
+    const timeline: Timeline = JSON.parse(event.timeline);
+    if (timeline.generation === generation && timeline.bot_id === bot) update(timeline);
+  });
+}

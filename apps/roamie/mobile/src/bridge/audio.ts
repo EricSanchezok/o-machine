@@ -1,0 +1,30 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { useSyncExternalStore } from 'react';
+import type { AudioState } from './types';
+
+// The navigation host owns the native listener. Screens can mount mid-call.
+const observers = new Set<() => void>();
+let latest: AudioState = { muted: false, preview: false, level: 0, route: '', routes: [] };
+
+function observe(changed: () => void) {
+  observers.add(changed);
+  return () => {
+    observers.delete(changed);
+  };
+}
+
+export function publishAudio(next: AudioState) {
+  latest = next;
+  for (const changed of observers) changed();
+}
+
+export function useAudio() {
+  return useSyncExternalStore(observe, () => latest);
+}
+
+export function useMuted() {
+  return useSyncExternalStore(observe, () => latest.muted);
+}

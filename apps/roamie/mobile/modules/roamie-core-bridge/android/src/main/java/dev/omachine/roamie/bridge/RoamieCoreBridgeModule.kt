@@ -2,4 +2,246 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Thin Kotlin Expo Module calling `libo_machine_roamie_ffi.so` UniFFI bindings and Android Keystore.
+package dev.omachine.roamie.bridge
+
+import android.Manifest
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.withResumed
+import uniffi.o_machine_roamie_ffi.ApplicationState
+import expo.modules.kotlin.functions.Coroutine
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+
+class RoamieCoreBridgeModule : Module() {
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var closed = false
+    private fun emit(event: String, data: Map<String, Any>) {
+        if (!closed) sendEvent(event, data)
+    }
+
+    private val application get() = appContext.reactContext?.applicationContext as? Application
+        ?: throw HostFailure("unavailable")
+    private val preferences get() = application.getSharedPreferences("roamie.preferences", 0)
+    private val files get() = Incoming.files(application)
+    private val input by lazy { DeviceInput(files) { appContext.currentActivity ?: throw HostFailure("unavailable") } }
+    private val bots = BotFocus { generation, bot, opening, timeline ->
+        emit("process", mapOf("generation" to generation, "bot" to bot, "opening" to opening, "timeline" to timeline))
+    }
+    private lateinit var host: RuntimeHost
+    private lateinit var speech: VoiceCoordinator
+
+    // Expo maps Activity.onPause (including system permission dialogs) to background.
+    // Only a stopped window relinquishes its transport. All pauses release the microphone.
+    private var window: LifecycleOwner? = null
+    private var stops = 0
+    private val activityEvents = object : DefaultLifecycleObserver {
+        override fun onResume(owner: LifecycleOwner) = host.transition(ApplicationState.FOREGROUND)
+        override fun onPause(owner: LifecycleOwner) {
+            speech.suspendAudio()
+            host.transition(ApplicationState.INACTIVE)
+        }
+        override fun onStop(owner: LifecycleOwner) {
+            stops++
+            host.transition(ApplicationState.BACKGROUND)
+        }
+        override fun onDestroy(owner: LifecycleOwner) {
+            if (owner === window) window = null
+        }
+    }
+
+    private fun observeWindow() {
+        val next = appContext.currentActivity as? LifecycleOwner ?: return
+        if (next === window) return
+        window?.lifecycle?.removeObserver(activityEvents)
+        window = next
+        next.lifecycle.addObserver(activityEvents)
+    }
+
+    private suspend fun permission(name: String) = withContext(Dispatchers.Main) {
+        if (application.checkSelfPermission(name) != PackageManager.PERMISSION_GRANTED) {
+            val owner = window ?: throw HostFailure("operation_cancelled")
+            val previousStops = stops
+            val manager = appContext.permissions ?: throw HostFailure("permission_required")
+            suspendCancellableCoroutine { continuation ->
+                manager.askForPermissions({ if (continuation.isActive) continuation.resume(Unit) }, name)
+            }
+            if (!manager.hasGrantedPermissions(name)) throw HostFailure("permission_required")
+            owner.lifecycle.withResumed {
+                if (owner !== window || stops != previousStops) throw HostFailure("operation_cancelled")
+                host.transition(ApplicationState.FOREGROUND)
+            }
+        }
+    }
+
+    override fun definition() = ModuleDefinition {
+        Name("RoamieCoreBridge")
+        Events("changed", "entry", "process", "audio")
+
+        OnCreate {
+            speech = VoiceCoordinator(application, { host }) { emit("audio", it) }
+            host = RuntimeHost(application, speech) { emit("changed", emptyMap<String, Any>()) }
+            Incoming.notify = { emit("entry", emptyMap<String, Any>()) }
+        }
+        OnDestroy {
+            closed = true
+            main.post {
+                window?.lifecycle?.removeObserver(activityEvents)
+                window = null
+            }
+            Incoming.notify = null
+            input.close()
+            speech.shutdown()
+            bots.shutdown()
+            host.shutdown()
+        }
+        OnActivityEntersForeground { main.post { if (!closed) observeWindow() } }
+        OnActivityResult { _, payload -> input.onResult(payload) }
+
+        AsyncFunction("initialize") Coroutine { ->
+            deviceOperation {
+                withContext(Dispatchers.Main.immediate) { observeWindow() }
+                host.initialize()
+                mapOf("appearance" to preferences.getString("appearance", "system"),
+                    "language" to preferences.getString("language", "system"),
+                    "voiceInput" to preferences.getString("voiceInput", "dictation"))
+            }
+        }
+        AsyncFunction("readHome") Coroutine { -> deviceOperation { host.current().homeView() } }
+        AsyncFunction("nextEntry") { Incoming.next() }
+        AsyncFunction("resolveShare") Coroutine { id: String, generation: String?, bot: String?, original: Boolean ->
+            deviceOperation {
+                val share = Incoming.claimShare(id)
+                try {
+                    if (generation != null) host.withSession(generation) { session ->
+                        files.sendShare(session, share, bot, original)
+                    }
+                } finally {
+                    share.fileIds.forEach(files::release)
+                }
+                Unit
+            }
+        }
+        AsyncFunction("preference") { name: String, value: String ->
+            val valid = when (name) {
+                "appearance" -> value in listOf("light", "dark", "system")
+                "language" -> value in listOf("en", "zh-Hans", "system")
+                "voiceInput" -> value in listOf("audio_message", "dictation")
+                else -> false
+            }
+            if (!valid) throw HostFailure("unavailable")
+            preferences.edit().putString(name, value).apply()
+        }
+        AsyncFunction("previewPairing") Coroutine { source: String ->
+            deviceOperation {
+                if (source == "scan") permission(Manifest.permission.CAMERA)
+                input.preview(source)
+            }
+        }
+        AsyncFunction("resolvePairing") Coroutine { accept: Boolean ->
+            deviceOperation {
+                if (accept) {
+                    speech.suspendAudio()
+                    bots.clear()
+                }
+                input.resolve(accept, host)
+            }
+        }
+        AsyncFunction("activate") Coroutine { id: String ->
+            deviceOperation {
+                speech.suspendAudio()
+                bots.clear()
+                host.choose(id, false)
+            }
+        }
+        AsyncFunction("removePairing") Coroutine { id: String ->
+            deviceOperation {
+                speech.suspendAudio()
+                bots.clear()
+                host.choose(id, true)
+            }
+        }
+        AsyncFunction("screenAction") Coroutine { generation: String, action: String ->
+            deviceOperation { host.withSession(generation) { it.screenAction(action) } }
+        }
+        AsyncFunction("bot") Coroutine { generation: String, id: String, command: String, argument: String ->
+            deviceOperation { host.withSession(generation) { bots.command(it, id, command, argument) } }
+        }
+        AsyncFunction("pick") Coroutine { source: String ->
+            deviceOperation {
+                if (source == "camera") permission(Manifest.permission.CAMERA)
+                input.pick(source)
+            }
+        }
+        Function("releaseFile") { id: String -> files.release(id) }
+        AsyncFunction("openFile") Coroutine { generation: String, kind: String, id: String, mime: String, name: String ->
+            deviceOperation { host.withSession(generation) { files.open(it, kind, id, mime, name) } }
+        }
+        AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, ids: List<String>, original: Boolean ->
+            deviceOperation {
+                host.withSession(generation) { session ->
+                    val media = files.stage(ids, revision, original)
+                    if (bot == null) {
+                        session.enqueueComposition(revision, media)
+                    } else {
+                        val thread = bots.thread(generation, bot)
+                        thread.sendComposition(revision, files.upload(thread, media))
+                    }
+                    Unit
+                }
+            }
+        }
+        Function("setHeld") { token: String? -> speech.heldToken = token }
+        AsyncFunction("voice") Coroutine { generation: String, command: String, argument: String ->
+            deviceOperation {
+                if (command in setOf("hands_free", "dictation", "audio_message", "unmute"))
+                    permission(Manifest.permission.RECORD_AUDIO)
+                speech.command(generation, command, argument)
+            }
+        }
+        AsyncFunction("speechTarget") Coroutine { generation: String ->
+            deviceOperation { host.withSession(generation) { speech.preferred(it) } }
+        }
+        AsyncFunction("selectSpeech") Coroutine { generation: String, namespace: String? ->
+            deviceOperation { host.withSession(generation) { speech.select(it, namespace) } }
+        }
+        AsyncFunction("previewVoice") Coroutine { generation: String, namespace: String, voice: String, chinese: Boolean ->
+            deviceOperation { speech.preview(generation, namespace, voice, chinese) }
+        }
+        AsyncFunction("copyText") Coroutine { text: String ->
+            withContext(Dispatchers.Main) {
+                application.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("Roamie", text))
+                Unit
+            }
+        }
+        AsyncFunction("shareDiagnostics") Coroutine { generation: String ->
+            deviceOperation {
+                host.withSession(generation) { session ->
+                    val view = session.snapshot()
+                    val report = "Roamie\nAndroid " + android.os.Build.VERSION.SDK_INT +
+                        "\nData " + view.environment.data.name + "\nSignal " + view.environment.signal.name +
+                        "\nOutbox " + view.chat.outbox.size
+                    val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report)
+                    application.startActivity(Intent.createChooser(share, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+            }
+        }
+        Function("openSettings") {
+            application.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + application.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+}

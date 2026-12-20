@@ -3,4 +3,152 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Deterministic anti-drift mobile UI gate (semantic tokens only, strict `src/bridge/` native boundary, single icon library, zero raw color literals outside `design/` and `avatar/`).
+// Run with the mobile package's own TypeScript, including in a clean CI checkout.
+import { readFileSync, readdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join, posix, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = fileURLToPath(import.meta.url);
+const root = resolve(dirname(here), '../mobile');
+const require = createRequire(join(root, 'package.json'));
+const ts = require('typescript');
+const allowed = {
+  app: ['app', 'navigation', 'bridge', 'design', 'i18n'],
+  navigation: ['navigation', 'features', 'bridge', 'design', 'i18n', 'avatar'],
+  features: ['features', 'bridge', 'design', 'i18n', 'avatar'],
+  bridge: ['bridge'],
+  avatar: ['avatar', 'design', 'i18n'],
+  design: ['design', 'i18n'],
+  i18n: ['i18n'],
+};
+
+function translationProblems(file, report) {
+  const seen = new Set();
+  const parameters = (s) => [...s.matchAll(/\{(\w+)\}/g)].map(([_, name]) => name).sort().join(',');
+  function visit(node) {
+    if (ts.isPropertyAssignment(node)) {
+      const key = node.name.getText(file);
+      if (seen.has(key)) report(node, 'duplicate translation');
+      seen.add(key);
+      const value = node.initializer;
+      if (!ts.isArrayLiteralExpression(value) || value.elements.length !== 2 ||
+          !value.elements.every((entry) => ts.isStringLiteral(entry) && entry.text.trim())) {
+        report(node, 'missing translation');
+      } else if (parameters(value.elements[0].text) !== parameters(value.elements[1].text)) {
+        report(node, 'translation parameters differ');
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(file);
+  if (!seen.size) report(file, 'empty translation catalog');
+}
+
+function resolveInternal(source, target, paths) {
+  const path = (target.startsWith('@/') ? target.slice(2) :
+    posix.join(posix.dirname(source), target)).replace(/\.(?:js|tsx?)$/, '');
+  return [path + '.ts', path + '.tsx', path + '/index.ts', path + '/index.tsx'].find((candidate) => paths.has(candidate));
+}
+
+function inspectFile(path, files, imports, errors) {
+  const file = ts.createSourceFile(path, files.get(path), ts.ScriptTarget.Latest, true);
+  const [area, feature] = path.split('/');
+  const report = (node, message) => errors.push(path + ':' + (1 + file.getLineAndCharacterOfPosition(node.getStart(file)).line) + ' ' + message);
+  if (!allowed[area]) report(file, 'unknown directory');
+  if (path === 'i18n/messages.ts') translationProblems(file, report);
+
+  function dependency(node, target) {
+    if (target.startsWith('.') || target.startsWith('@/')) {
+      const resolved = resolveInternal(path, target, files);
+      if (!resolved) return report(node, 'import outside source or missing file ' + target);
+      imports.add(resolved);
+      const [next, other] = resolved.split('/');
+      if (!allowed[area]?.includes(next) || (area === 'features' && next === area && feature !== other)) {
+        report(node, 'illegal dependency ' + resolved);
+      }
+      return;
+    }
+    if (target === '@luce-ui/bot-avatar' && area !== 'avatar') report(node, 'Luce belongs in avatar');
+    if (/icon/i.test(target) && target !== 'lucide-react-native') report(node, 'use the shared icon family');
+    if (area !== 'bridge' && /^(?:expo-modules-core|roamie-|react-native\/Libraries|@react-native-async-storage)/.test(target)) {
+      report(node, 'native bridge bypass');
+    }
+    if (/\.(?:css|scss|less)$/.test(target)) report(node, 'use design tokens');
+  }
+
+  function visit(node) {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+      dependency(node, node.moduleSpecifier.text);
+    }
+    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || node.expression.getText(file) === 'require')) {
+      const value = node.arguments[0];
+      if (value && ts.isStringLiteral(value)) dependency(node, value.text);
+      else report(node, 'unresolved dynamic import');
+    }
+    if (area !== 'bridge' && ts.isIdentifier(node) && /^(?:NativeModules|TurboModuleRegistry|requireNativeModule|requireOptionalNativeModule|requireNativeView|fetch|WebSocket)$/.test(node.text)) {
+      report(node, 'native bridge bypass');
+    }
+    if (!['design', 'avatar'].includes(area) && ts.isStringLiteralLike(node) &&
+        /^(?:#[\da-f]{3,8}$|(?:rgba?|hsla?)\(|white$|black$|transparent$)/i.test(node.text)) report(node, 'raw color');
+    if (area !== 'design' && ts.isPropertyAssignment(node)) {
+      const prop = node.name.getText(file).replace(/['"]/g, '');
+      if (['fontSize', 'fontFamily', 'fontWeight', 'lineHeight', 'letterSpacing'].includes(prop)) report(node, 'raw typography');
+      if (/^(?:padding|margin|gap|rowGap|columnGap|borderRadius)/.test(prop) && ts.isNumericLiteral(node.initializer) &&
+          node.initializer.text !== '0') report(node, 'raw spacing');
+    }
+    if (area !== 'design' && ts.isImportDeclaration(node) && node.moduleSpecifier.text === 'react-native') {
+      const specifiers = node.importClause?.namedBindings;
+      if (specifiers && ts.isNamedImports(specifiers)) for (const binding of specifiers.elements) {
+        if (/^(?:Text|TextInput|Pressable|Touchable.*|Button)$/.test((binding.propertyName ?? binding.name).text)) report(binding, 'use a shared primitive');
+      }
+    }
+    if (ts.isJsxText(node) && node.getText(file).trim()) report(node, 'untranslated text');
+    if (ts.isJsxAttribute(node) && /^(?:accessibilityLabel|accessibilityHint|placeholder|title|label|detail|message)$/.test(node.name.getText(file))) {
+      const value = node.initializer;
+      if (value && (ts.isStringLiteral(value) || (ts.isJsxExpression(value) && value.expression && ts.isStringLiteralLike(value.expression)))) report(node, 'untranslated attribute');
+    }
+    if (ts.isJsxExpression(node) && !ts.isJsxAttribute(node.parent) && node.expression &&
+        ts.isStringLiteralLike(node.expression) && /[\p{L}]/u.test(node.expression.text)) report(node, 'untranslated expression');
+    ts.forEachChild(node, visit);
+  }
+  visit(file);
+}
+
+export function verifySources(files) {
+  const errors = [];
+  const edges = new Map();
+  for (const path of files.keys()) {
+    edges.set(path, new Set());
+    inspectFile(path, files, edges.get(path), errors);
+  }
+  const finished = new Set();
+  const stack = [];
+  function visit(path) {
+    if (finished.has(path)) return;
+    if (stack.includes(path)) {
+      errors.push('import cycle ' + stack.slice(stack.indexOf(path)).concat(path).join(' -> '));
+      return;
+    }
+    stack.push(path);
+    for (const target of edges.get(path)) visit(target);
+    stack.pop();
+    finished.add(path);
+  }
+  for (const path of files.keys()) visit(path);
+  return errors;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === here) {
+  const directory = join(root, 'src');
+  const paths = readdirSync(directory, { recursive: true }).filter((path) => /\.tsx?$/.test(path)).sort();
+  const files = new Map(paths.map((path) => [relative(directory, join(directory, path)).replaceAll('\\', '/'), readFileSync(join(directory, path), 'utf8')]));
+  const errors = verifySources(files);
+  if (!files.has('i18n/messages.ts')) errors.push('missing translation catalog');
+  if (errors.length) {
+    console.error(errors.join('\n'));
+    process.exitCode = 1;
+  } else {
+    console.log('Roamie UI boundaries verified in ' + files.size + ' files.');
+  }
+}

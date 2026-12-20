@@ -1,0 +1,60 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Only public categories reach the screen. Never show thrown text or server bodies.
+export function failureCode(error: unknown) {
+  const code =
+    typeof error === 'string'
+      ? error
+      : error && typeof error === 'object' && 'code' in error
+        ? String(error.code)
+        : '';
+  return code.toLowerCase().replace(/^err_/, '');
+}
+
+export function failureTitle(error: unknown) {
+  switch (failureCode(error)) {
+    case 'invalid_pairing_ticket':
+    case 'pairing_ticket_expired':
+    case 'already_paired':
+      return 'badTicket';
+    case 'token_revoked':
+    case 'authentication_expired':
+    case 'machine_identity_mismatch':
+      return 'expired';
+    case 'network_unavailable':
+    case 'timed_out':
+    case 'interrupted':
+      return 'networkRequired';
+    case 'vault_locked':
+      return 'locked';
+    case 'permission_denied':
+      return 'noControl';
+    case 'permission_required':
+      return 'permissionRequired';
+    case 'stale_session':
+    case 'pairing_removed':
+      return 'stale';
+    case 'stale_operation':
+      return 'conflict';
+    case 'pending_deliveries':
+      return 'resolvePending';
+    case 'speech_unavailable':
+      return 'noSpeech';
+    case 'audio_failure':
+      return 'voiceError';
+    case 'audio_interrupted':
+      return 'audioInterrupted';
+    case 'audio_timeout':
+      return 'audioTimeout';
+    case 'audio_limit':
+      return 'audioLimit';
+    case 'outcome_unknown':
+      return 'unknownOutcome';
+    case 'unavailable':
+      return 'unavailable';
+    default:
+      return 'actionFailed';
+  }
+}
