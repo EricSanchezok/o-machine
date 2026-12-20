@@ -25,6 +25,7 @@ function deferred<T>() {
 function home(generation: string, revision: number): Home {
   return {
     active: 'enrollment-1',
+    progress: null,
     machines: [
       {
         instance_id: 'enrollment-1',

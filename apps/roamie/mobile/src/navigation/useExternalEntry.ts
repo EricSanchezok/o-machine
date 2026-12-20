@@ -5,17 +5,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { native } from '../bridge/client';
 import { failureTitle } from '../bridge/failure';
-import type { NotificationResult } from '../bridge/notifications';
-import type { ExternalEntry } from '../bridge/types';
+import type { ExternalEntry, VerifiedDestination } from '../bridge/types';
 
 export type NavigationEntry =
   | ExternalEntry
   | { kind: 'checking' }
-  | { kind: 'verified'; destination: NotificationResult }
-  | { kind: 'failed'; message: 'notificationCheck' | 'notificationUnavailable' };
+  | { kind: 'verified'; destination: VerifiedDestination }
+  | { kind: 'failed'; message: 'destinationCheck' | 'destinationUnavailable' };
 
 // Resolution can switch machines and remount the conversation. Keep its owner
-// above the keyed dialog scope so no second consumer can redeem the same hint.
+// above the keyed dialog scope so no second consumer can redeem the same entry.
 export function useExternalEntry(ready: boolean) {
   const [entry, setEntry] = useState<NavigationEntry | null>(null);
   const checking = useRef<string | null>(null);
@@ -23,7 +22,7 @@ export function useExternalEntry(ready: boolean) {
     () => setEntry((current) => (current === entry ? null : current)),
     [entry],
   );
-  const resolveNotification = useCallback(async (id: string, open: boolean, stopVoice?: string) => {
+  const resolveDestination = useCallback(async (id: string, open: boolean, stopVoice?: string) => {
     if (checking.current !== null) return;
     checking.current = id;
     setEntry({ kind: 'checking' });
@@ -32,19 +31,17 @@ export function useExternalEntry(ready: boolean) {
         try {
           await native.voice(stopVoice, 'stop', '');
         } catch (error) {
-          await native.resolveNotification(id, false);
+          await native.resolveDestination(id, false);
           throw error;
         }
       }
-      const result = await native.resolveNotification(id, open);
+      const result = await native.resolveDestination(id, open);
       setEntry(result ? { kind: 'verified', destination: JSON.parse(result) } : null);
     } catch (error) {
       setEntry({
         kind: 'failed',
         message:
-          failureTitle(error) === 'networkRequired'
-            ? 'notificationCheck'
-            : 'notificationUnavailable',
+          failureTitle(error) === 'networkRequired' ? 'destinationCheck' : 'destinationUnavailable',
       });
     } finally {
       checking.current = null;
@@ -84,5 +81,5 @@ export function useExternalEntry(ready: boolean) {
     };
   }, [canReceive]);
 
-  return { entry, consumeEntry, resolveNotification };
+  return { entry, consumeEntry, resolveDestination };
 }

@@ -62,7 +62,7 @@ class NotificationReceiver : BroadcastReceiver() {
             }?.instance
         } ?: return
         if (tapped) {
-            Incoming.post(mapOf("kind" to "notification", "id" to localId()), hint = hint)
+            Incoming.post(ConversationEntry.Notification(hint))
             return
         }
         if (hint.startsWith("c1.") && coordinator?.confirmIfVisible(instance, hint) == true) return

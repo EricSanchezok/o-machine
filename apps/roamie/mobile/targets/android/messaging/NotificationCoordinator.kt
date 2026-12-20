@@ -114,7 +114,7 @@ internal class NotificationCoordinator(
             val active = host.current().currentSession() ?: return "refresh"
             active.use { session ->
                 if (session.pairingInstanceId() != choice.instance) return "refresh"
-                session.enrollNotifications(choice.namespace, origins, address, consent.chinese())
+                session.enrollNotifications(choice.namespace, origins, address, context.useSimplifiedChinese())
             }
             "ready"
         } catch (cancelled: CancellationException) {

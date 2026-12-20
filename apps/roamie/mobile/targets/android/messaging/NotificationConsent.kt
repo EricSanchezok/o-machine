@@ -7,12 +7,10 @@ package dev.omachine.roamie.bridge
 import android.content.Context
 import dev.omachine.roamie.notifications.NotificationTransports
 import org.json.JSONObject
-import java.util.Locale
 
 /** Private index for headless delivery. Never stores a token, grant, hint or endpoint. */
 internal class NotificationConsent(context: Context) {
     private val index = context.getSharedPreferences("roamie.notifications", Context.MODE_PRIVATE)
-    private val preferences = context.getSharedPreferences("roamie.preferences", Context.MODE_PRIVATE)
 
     data class Choice(
         val instance: String,
@@ -23,12 +21,6 @@ internal class NotificationConsent(context: Context) {
         val changedAt: Long = System.currentTimeMillis(),
     ) {
         fun expired() = phase == "requesting" && System.currentTimeMillis() - changedAt !in 0..30_000
-    }
-
-    fun chinese() = when (preferences.getString("language", "system")) {
-        "zh-Hans" -> true
-        "en" -> false
-        else -> Locale.getDefault().language == "zh" && Locale.getDefault().script != "Hant"
     }
 
     fun get(instance: String): Choice? {

@@ -57,7 +57,7 @@ internal class DeviceInput(private val files: PrivateMedia, private val activity
                 val result = launch(intent) ?: return null
                 ScanIntentResult.parseActivityResult(result.resultCode, result.data).contents
             }
-            "link" -> Incoming.takeTicket(entry)
+            "link" -> Incoming.claimTicket(entry)
             else -> null
         }?.trim()?.takeIf { it.length <= 16_384 } ?: throw HostFailure("invalid_pairing_ticket")
         val preview = previewPairing(value, System.currentTimeMillis())

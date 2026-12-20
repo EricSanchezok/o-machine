@@ -2,8 +2,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import type { Bot } from './types';
-
 export type QuietHours = {
   start_minute: number;
   end_minute: number;
@@ -41,12 +39,6 @@ export type NotificationDirectory = {
   selectedDistributor?: string;
   selectedNamespace?: string;
 };
-
-// Only native has the ciphertext. A verified route belongs to one session generation.
-export type NotificationResult =
-  | { kind: 'confirmed'; pairing: string }
-  | { kind: 'reply'; pairing: string; generation: string; event_id: string }
-  | ({ kind: 'bot'; pairing: string; generation: string } & Bot);
 
 function registrationMessage(directory: NotificationDirectory) {
   if (!directory.permitted) return 'notificationPermission';

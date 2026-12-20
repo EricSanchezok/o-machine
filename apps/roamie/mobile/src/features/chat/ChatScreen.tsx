@@ -105,10 +105,10 @@ export function ChatScreen({
       .then((value) => {
         if (!current) return;
         if (value) setReferenced(value);
-        else showDialog(t('notificationUnavailable'));
+        else showDialog(t('destinationUnavailable'));
       })
       .catch(() => {
-        if (current) showDialog(t('notificationCheck'));
+        if (current) showDialog(t('destinationCheck'));
       })
       .finally(() => {
         if (current) targetHandled();

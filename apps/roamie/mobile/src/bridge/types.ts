@@ -113,7 +113,17 @@ export type Timeline = {
   rows: BotRow[];
   preview: { turn_id: string; text: string; truncated: boolean; failed: boolean } | null;
 };
+// Native owns the system link. References only compare and replace the local selection.
+export type ProgressStatus = {
+  reference: string;
+  pairing: string;
+  bot_id: string | null;
+  observed_at_ms: number;
+  expires_at_ms: number;
+  running: boolean;
+};
 export type Home = {
+  progress: ProgressStatus | null;
   machines: Machine[];
   active: string | null;
   session: Session | null;
@@ -128,8 +138,14 @@ export type Channel = { source_id: string; online: boolean; last_event_at_ms: nu
 export type ExternalEntry =
   | { kind: 'pair'; id: string }
   | { kind: 'share'; id: string; files: LocalFile[]; text: string }
-  | { kind: 'notification'; id: string }
+  | { kind: 'notification' | 'progress'; id: string }
   | { kind: 'unavailable' };
+export type VerifiedDestination =
+  | { kind: 'confirmed'; pairing: string }
+  | { kind: 'main'; pairing: string; generation: string }
+  | { kind: 'reply'; pairing: string; generation: string; event_id: string }
+  | ({ kind: 'bot'; pairing: string; generation: string } & Bot);
+
 export type DevicePreferences = {
   language: 'system' | 'en' | 'zh-Hans';
   appearance: 'system' | 'light' | 'dark';

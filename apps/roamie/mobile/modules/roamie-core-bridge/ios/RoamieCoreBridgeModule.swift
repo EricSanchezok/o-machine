@@ -168,11 +168,30 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 return nil
             }
         }
-        AsyncFunction("resolveNotification") { (id: String, open: Bool, promise: Promise) in
+        AsyncFunction("pinProgress") { (generation: String, bot: String?, expected: String?, promise: Promise) in
             self.perform(promise) { device in
-                let hint = try device.entries.takeNotification(id)
+                try await device.runtime.withSession(generation) {
+                    try await $0.pinProgress(botId: bot, expected: expected)
+                }
+                return device.progress.activitiesEnabled
+            }
+        }
+        AsyncFunction("unpinProgress") { (reference: String, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.runtime.current().unpinProgress(reference: reference)
+                return nil
+            }
+        }
+        AsyncFunction("resolveDestination") { (id: String, open: Bool, promise: Promise) in
+            self.perform(promise) { device in
+                let entry = try device.entries.takeConversation(id)
                 guard open else { return nil }
-                return try await device.notifications.resolve(hint)
+                guard device.runtime.state.application == .foreground,
+                      UIApplication.shared.isProtectedDataAvailable else { throw HostFailure.unavailable }
+                switch entry {
+                case .notification(let hint): return try await device.notifications.resolve(hint)
+                case .progress(let reference): return try await device.runtime.current().openProgress(reference: reference)
+                }
             }
         }
 

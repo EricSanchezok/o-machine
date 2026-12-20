@@ -17,6 +17,7 @@ final class DeviceHost {
     let notifications: NotificationCoordinator
     let voice: VoiceCoordinator
     let lifecycle: DeviceLifecycle
+    let progress = ProgressCoordinator()
     let bots = BotFocus()
     let picker = MediaPicker()
     let media: PrivateMedia
@@ -37,6 +38,7 @@ final class DeviceHost {
         entries.onChange = { emit("entry", [:]) }
         runtime.onChange = { emit("changed", [:]) }
         runtime.onConnected = { [weak notifications] in Task { await notifications?.refresh() } }
+        runtime.onStatus = { [weak progress] in progress?.update($0) }
         notifications.changed = { emit("notifications", [:]) }
         voice.publish = { emit("audio", $0) }
         bots.publish = { generation, bot, opening, timeline in
@@ -50,19 +52,21 @@ final class DeviceHost {
         try await runtime.initialize(directories: directories, vault: vault, audio: voice.inbox)
         let language = preferences.string(forKey: "language") ?? "system"
         RoamieGroup.preferences?.set(language, forKey: "language")
+        RoamieGroup.preferences?.set(preferences.string(forKey: "appearance") ?? "system", forKey: "appearance")
         return ["appearance": preferences.string(forKey: "appearance") ?? "system",
                 "language": language, "voiceInput": preferences.string(forKey: "voiceInput") ?? "dictation"]
     }
 
     func setPreference(_ key: String, value: String) async throws {
         switch (key, value) {
-        case ("appearance", "light"), ("appearance", "dark"), ("appearance", "system"),
-             ("voiceInput", "audio_message"), ("voiceInput", "dictation"):
+        case ("voiceInput", "audio_message"), ("voiceInput", "dictation"):
             preferences.set(value, forKey: key)
-        case ("language", "zh-Hans"), ("language", "en"), ("language", "system"):
+        case ("appearance", "light"), ("appearance", "dark"), ("appearance", "system"),
+             ("language", "zh-Hans"), ("language", "en"), ("language", "system"):
             preferences.set(value, forKey: key)
             RoamieGroup.preferences?.set(value, forKey: key)
-            await notifications.refresh()
+            progress.reloadWidgets()
+            if key == "language" { await notifications.refresh() }
         default: throw HostFailure.unavailable
         }
     }

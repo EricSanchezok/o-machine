@@ -15,8 +15,9 @@ import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import { ProgressChoice } from './ProgressChoice';
 
-export function DiagnosticsScreen({ home, back }: { home: ActiveHome; back: () => void }) {
+export function ConversationDetailsScreen({ home, back }: { home: ActiveHome; back: () => void }) {
   const { t, language } = useLanguage();
   const showDialog = useDialog();
   const { run, busy } = useCommand();
@@ -45,10 +46,13 @@ export function DiagnosticsScreen({ home, back }: { home: ActiveHome; back: () =
   }
   return (
     <Page
-      title={t('diagnostics')}
+      title={t('conversationDetails')}
       back={back}
       action={<Action iconOnly label={t('refresh')} icon={RefreshCw} onPress={usage.refresh} />}
     >
+      <Group title={t('main')}>
+        <ProgressChoice home={home} bot={null} />
+      </Group>
       <Group title={home.machine.display_name}>
         <Row title={t('dataChannel')} detail={t(environment.data)} />
         <Row title={t('signals')} detail={t(environment.signal)} />

@@ -35,7 +35,7 @@ class RoamieCoreBridgeModule : Module() {
 
     private val application get() = appContext.reactContext?.applicationContext as? Application
         ?: throw HostFailure("unavailable")
-    private val preferences get() = application.getSharedPreferences("roamie.preferences", 0)
+    private val preferences get() = application.devicePreferences
     private val media get() = Incoming.files(application)
     private val input by lazy { DeviceInput(media) { appContext.currentActivity ?: throw HostFailure("unavailable") } }
     private val bots = BotFocus { generation, bot, opening, timeline ->
@@ -152,6 +152,7 @@ class RoamieCoreBridgeModule : Module() {
             if (!valid) throw HostFailure("unavailable")
             preferences.edit().putString(key, value).apply()
             if (key == "language") notifications.refresh(languageChanged = true)
+            if (key != "voiceInput") ProgressSurfaces.refresh(application)
         }
         AsyncFunction("previewPairing") Coroutine { source: String, entry: String? ->
             deviceOperation {
@@ -199,10 +200,31 @@ class RoamieCoreBridgeModule : Module() {
         AsyncFunction("updateNotificationPreferences") Coroutine { generation: String, preferences: String ->
             deviceOperation { host.withSession(generation) { it.updateNotificationPreferences(preferences) } }
         }
-        AsyncFunction("resolveNotification") Coroutine { id: String, open: Boolean ->
+        AsyncFunction("pinProgress") Coroutine { generation: String, bot: String?, expected: String? ->
             deviceOperation {
-                val hint = Incoming.takeNotification(id)
-                if (open) notifications.resolve(hint) else null
+                if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    try { permission(Manifest.permission.POST_NOTIFICATIONS) }
+                    catch (failure: HostFailure) {
+                        if (failure.code != "permission_required") throw failure
+                        // A denied notification permission still allows the launcher widget.
+                    }
+                }
+                host.withSession(generation) { it.pinProgress(bot, expected) }
+                ProgressSurfaces.notificationsEnabled(application)
+            }
+        }
+        AsyncFunction("unpinProgress") Coroutine { reference: String ->
+            deviceOperation { host.current().unpinProgress(reference) }
+        }
+        AsyncFunction("resolveDestination") Coroutine { id: String, open: Boolean ->
+            deviceOperation {
+                val entry = Incoming.claimConversation(id)
+                if (!open) return@deviceOperation null
+                if (!host.isForeground()) throw HostFailure("operation_cancelled")
+                when (entry) {
+                    is ConversationEntry.Notification -> notifications.resolve(entry.hint)
+                    is ConversationEntry.Progress -> host.current().openProgress(entry.reference)
+                }
             }
         }
         AsyncFunction("screenAction") Coroutine { generation: String, request: String ->

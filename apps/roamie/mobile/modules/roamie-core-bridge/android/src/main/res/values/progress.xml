@@ -1,0 +1,9 @@
+<resources>
+    <string name="roamie_widget_title">Roamie</string>
+    <string name="roamie_widget_open">Open chat</string>
+    <string name="roamie_progress_channel">Conversation progress</string>
+    <string name="roamie_progress_description">Open Roamie or check the last update for a conversation you track.</string>
+    <string name="roamie_progress_running">In progress</string>
+    <string name="roamie_progress_idle">Open chat</string>
+    <string name="roamie_progress_observed">Checked %1$s</string>
+</resources>

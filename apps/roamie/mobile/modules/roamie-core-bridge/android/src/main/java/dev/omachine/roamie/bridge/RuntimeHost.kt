@@ -70,8 +70,15 @@ internal class RuntimeHost(
         scope.launch {
             try {
                 var observed: String? = null
+                var first = true
+                var progress: ProgressCard? = null
                 var snapshot = subscription.latest()
                 while (isActive) {
+                    if (first || progress != snapshot.progress) {
+                        ProgressSurfaces.publish(context, snapshot.progress)
+                        progress = snapshot.progress
+                        first = false
+                    }
                     val environment = snapshot.environment
                     val connected = if (environment?.application == ApplicationState.FOREGROUND &&
                         environment.data == ConnectionState.CONNECTED &&
@@ -148,6 +155,7 @@ internal class RuntimeHost(
                     worker.updateHost(facts())
                     if (isForeground() && context.getSystemService(UserManager::class.java)?.isUserUnlocked == true) {
                         worker.onUnlocked()
+                        ProgressSurfaces.refresh(context)
                     }
                 } catch (_: BridgeException) { changed() }
             }

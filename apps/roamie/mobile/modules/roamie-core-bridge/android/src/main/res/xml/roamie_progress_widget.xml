@@ -1,0 +1,8 @@
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/roamie_progress_description"
+    android:initialLayout="@layout/roamie_progress"
+    android:previewLayout="@layout/roamie_progress"
+    android:minWidth="180dp" android:minHeight="56dp"
+    android:targetCellWidth="3" android:targetCellHeight="1"
+    android:resizeMode="horizontal|vertical"
+    android:updatePeriodMillis="0" android:widgetCategory="home_screen"/>

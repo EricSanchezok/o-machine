@@ -15,7 +15,7 @@ import { FlatList, View } from 'react-native';
 import { native, observeBot } from '../../bridge/client';
 import { notificationOptions, toggleBot } from '../../bridge/notifications';
 import { useCommand } from '../../bridge/operations';
-import type { Bot, BotRow, Timeline } from '../../bridge/types';
+import type { ActiveHome, Bot, BotRow, Timeline } from '../../bridge/types';
 import { useNotifications } from '../../bridge/useNotifications';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
@@ -28,21 +28,23 @@ import { radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { Composer } from './Composer';
 import { MessageBody } from './MessageBody';
+import { ProgressChoice } from './ProgressChoice';
 import { useEditor } from './useEditor';
 
 let nextOpening = 0;
 
 export function BotThreadScreen({
-  generation,
+  home,
   bot,
   back,
 }: {
-  generation: string;
+  home: ActiveHome;
   bot: Bot;
   back: () => void;
 }) {
   const { t } = useLanguage();
   const showDialog = useDialog();
+  const { generation } = home.session;
   const id = bot.bot_id;
   const editor = useEditor(generation, id);
   const [mode, setMode] = useState<'menu' | 'rename'>();
@@ -215,6 +217,7 @@ export function BotThreadScreen({
             </>
           ) : (
             <>
+              <ProgressChoice home={home} bot={id} />
               <BotNotificationChoice generation={generation} id={id} />
               <Row title={t('rename')} icon={Pencil} onPress={() => setMode('rename')} />
               <Row title={t('stop')} icon={CircleStop} onPress={() => confirm(false)} />

@@ -10,9 +10,21 @@ import o_machine_roamie_ffi
 @MainActor
 final class AppEntries {
     static let shared = AppEntries()
+    enum Conversation {
+        case notification(String)
+        case progress(String)
+
+        var kind: String {
+            switch self {
+            case .notification: "notification"
+            case .progress: "progress"
+            }
+        }
+    }
+
     private enum Entry {
         case pair(String)
-        case notification(String)
+        case conversation(Conversation)
         case unavailable
     }
 
@@ -20,13 +32,21 @@ final class AppEntries {
     private var link: (id: String, value: String)?
     private var invitation: (id: String, value: String)?
     private var previewing = false
-    private var notification: (id: String, hint: String)?
+    private var conversation: (id: String, entry: Conversation)?
     private var share: PendingShare?
     private var claiming = false
     private var checkShares = true
     var onChange: (() -> Void)?
 
     func open(_ url: URL) -> Bool {
+        if url.scheme?.lowercased() == "roamie" {
+            if let reference = ConversationProgress.reference(in: url) {
+                append(.conversation(.progress(reference)))
+            } else {
+                append(.unavailable)
+            }
+            return true
+        }
         guard url.scheme?.lowercased() == "om" else { return false }
         let ticket = url.absoluteString
         guard ticket.hasPrefix("om://p/"), ticket.utf8.count <= 16_384 else {
@@ -37,7 +57,7 @@ final class AppEntries {
         return true
     }
 
-    func openNotification(_ hint: String) { append(.notification(hint)) }
+    func openNotification(_ hint: String) { append(.conversation(.notification(hint))) }
 
     func foreground() {
         checkShares = true
@@ -52,7 +72,7 @@ final class AppEntries {
 
     func next(media: PrivateMedia) async throws -> [String: Any]? {
         if let share { return share.display }
-        if let notification { return ["kind": "notification", "id": notification.id] }
+        if let conversation { return ["kind": conversation.entry.kind, "id": conversation.id] }
         if let link { return ["kind": "pair", "id": link.id] }
         guard !claiming else { return nil }
         if !queue.isEmpty {
@@ -61,10 +81,10 @@ final class AppEntries {
                 let id = localIdentifier()
                 link = (id, ticket)
                 return ["kind": "pair", "id": id]
-            case .notification(let hint):
+            case .conversation(let entry):
                 let id = localIdentifier()
-                notification = (id, hint)
-                return ["kind": "notification", "id": id]
+                conversation = (id, entry)
+                return ["kind": entry.kind, "id": id]
             case .unavailable: return ["kind": "unavailable"]
             }
         }
@@ -83,10 +103,10 @@ final class AppEntries {
         return current
     }
 
-    func takeNotification(_ id: String) throws -> String {
-        guard let item = notification, item.id == id else { throw HostFailure.staleOperation }
-        notification = nil
-        return item.hint
+    func takeConversation(_ id: String) throws -> Conversation {
+        guard let item = conversation, item.id == id else { throw HostFailure.staleOperation }
+        conversation = nil
+        return item.entry
     }
 
     func preview(source: String, entry: String?, presenter: UIViewController) async throws -> [String: Any]? {

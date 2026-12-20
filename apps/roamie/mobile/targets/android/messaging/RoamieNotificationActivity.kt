@@ -22,7 +22,7 @@ class RoamieNotificationActivity : Activity() {
         }.getOrNull() else null
         intent = Intent()
         if (hint != null && PlatformEvents.validHint(hint)) {
-            Incoming.post(mapOf("kind" to "notification", "id" to localId()), hint = hint)
+            Incoming.post(ConversationEntry.Notification(hint))
             packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
                 startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
             }

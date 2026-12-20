@@ -1,0 +1,9 @@
+<resources>
+    <string name="roamie_widget_title">Roamie</string>
+    <string name="roamie_widget_open">打开对话</string>
+    <string name="roamie_progress_channel">对话进度</string>
+    <string name="roamie_progress_description">打开 Roamie，或查看跟进中的对话上次确认的状态。</string>
+    <string name="roamie_progress_running">处理中</string>
+    <string name="roamie_progress_idle">打开对话</string>
+    <string name="roamie_progress_observed">上次更新 %1$s</string>
+</resources>

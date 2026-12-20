@@ -38,7 +38,9 @@ declare class CoreBridge extends NativeModule<Events> {
   ): Promise<void>;
   disableNotifications(generation: string): Promise<boolean>;
   updateNotificationPreferences(generation: string, preferences: string): Promise<void>;
-  resolveNotification(id: string, open: boolean): Promise<string | null>;
+  pinProgress(generation: string, bot: string | null, expected: string | null): Promise<boolean>;
+  unpinProgress(reference: string): Promise<void>;
+  resolveDestination(id: string, open: boolean): Promise<string | null>;
   resolveShare(
     id: string,
     generation: string | null,

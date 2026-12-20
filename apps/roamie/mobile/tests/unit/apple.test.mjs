@@ -104,7 +104,19 @@ test('Apple extension targets have isolated sources, private entitlements and on
     }
     const read = (file) => plist.parse(readFileSync(join(root, name, file), 'utf8'));
     assert.deepEqual({ ...read(`${name}.entitlements`) }, config.ios.entitlements);
-    assert.ok(read('Info.plist').NSExtension.NSExtensionPointIdentifier);
+    const entry = read('Info.plist').NSExtension;
+    assert.ok(entry.NSExtensionPointIdentifier);
+    if (name === 'RoamieWidget') {
+      assert.equal(entry.NSExtensionPointIdentifier, 'com.apple.widgetkit-extension');
+      assert.equal(entry.NSExtensionPrincipalClass, undefined);
+      assert.ok(paths.some((source) => source.endsWith('/RoamieLiveActivity.swift')));
+      for (const source of paths) {
+        assert.doesNotMatch(
+          readFileSync(join(mobile, 'ios', source), 'utf8'),
+          /import (?:o_machine|Expo|Security|Network)/,
+        );
+      }
+    }
     assert.equal(read('PrivacyInfo.xcprivacy').NSPrivacyTracking, false);
   }
   for (const locale of ['en', 'zh-Hans']) {

@@ -1,0 +1,21 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/progress_root"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="horizontal" android:gravity="center_vertical"
+    android:paddingHorizontal="16dp"
+    android:background="@drawable/roamie_widget_light">
+    <ImageView android:layout_width="40dp" android:layout_height="40dp"
+        android:importantForAccessibility="no"
+        android:src="@drawable/roamie_widget_face"/>
+    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content"
+        android:layout_weight="1" android:layout_marginStart="12dp" android:orientation="vertical">
+        <TextView android:id="@+id/progress_title" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/roamie_widget_title"
+            android:textColor="@color/roamie_ink_light" android:textSize="16sp"
+            android:fontFamily="sans-serif-medium" android:maxLines="1" android:ellipsize="end"/>
+        <TextView android:id="@+id/progress_detail" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:text="@string/roamie_widget_open"
+            android:textColor="@color/roamie_secondary_light" android:textSize="13sp"
+            android:maxLines="1" android:ellipsize="end"/>
+    </LinearLayout>
+</LinearLayout>

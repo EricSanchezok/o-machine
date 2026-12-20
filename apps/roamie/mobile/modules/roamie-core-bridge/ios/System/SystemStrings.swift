@@ -46,7 +46,13 @@ enum SystemText {
         local("Try text, a web link or up to 8 files totaling 50 MB.", "请分享文字、网页链接或最多 8 个文件，合计不超过 50 MB。")
     }
     static var notification: String { local("Open Roamie to see the update.", "打开 Roamie 查看更新。") }
-    static var progress: String { local("Work in progress", "正在执行") }
+    static var progress: String { local("In progress", "处理中") }
+    static var openChat: String { local("Open chat", "打开对话") }
+    static var trackTitle: String { local("Conversation progress", "对话进度") }
+    static var trackDetail: String {
+        local("Open Roamie or check the last update for a conversation you track.",
+              "打开 Roamie，或查看跟进中的对话上次确认的状态。")
+    }
     static var open: String { local("Open Roamie", "打开 Roamie") }
     static var updated: String { local("Last updated", "上次更新") }
 }

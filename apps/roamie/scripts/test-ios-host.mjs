@@ -36,6 +36,7 @@ const sharing = [...swift(join(core, "Sharing")), strings];
 const media = [...swift(join(core, "Media")), ...sharing];
 const presentation = swift(join(core, "Presentation"));
 const hint = join(core, "System", "NotificationHint.swift");
+const progress = join(core, "System", "ConversationProgress.swift");
 const notifications = swift(join(core, "Notifications"));
 
 withTemporaryDirectory((scratch) => {
@@ -77,6 +78,7 @@ withTemporaryDirectory((scratch) => {
   probe("Media", [...runtime, ...media]);
   probe("Notification", [join(core, "Runtime", "HostFailure.swift"),
     join(core, "Notifications", "NotificationConsent.swift"), hint]);
+  probe("Progress", [progress]);
   probe("Runtime", [...runtime, join(tests, "TestSupport.swift")]);
   probe("Voice", [...runtime, ...voice, join(tests, "TestSupport.swift")]);
 
@@ -92,12 +94,15 @@ withTemporaryDirectory((scratch) => {
   module(libraryName, [generated]);
   module("RoamieNativeAudio", swift(audio));
   run("swiftc", [...ios, "-typecheck", "-warnings-as-errors", "-module-name", "RoamieCoreBridge",
-    ...runtime, ...voice, ...media, ...presentation, ...notifications,
+    ...runtime, ...voice, ...media, ...presentation, ...notifications, progress,
+    join(core, "System", "ProgressCoordinator.swift"),
     hint, join(core, "System", "RoamieSystemEntry.swift"), join(core, "System", "DeviceLifecycle.swift"),
     join(core, "DeviceHost.swift"), join(core, "KeychainSecretVault.swift")]);
   run("swiftc", [...ios, "-typecheck", "-application-extension", "-warnings-as-errors",
     "-module-name", "RoamieNotification", strings, hint, ...swift("mobile/targets/ios/notification-service")]);
   run("swiftc", [...ios, "-typecheck", "-application-extension", "-warnings-as-errors",
     "-module-name", "RoamieShare", ...sharing, ...swift("mobile/targets/ios/share-extension")]);
+  run("swiftc", [...ios, "-typecheck", "-application-extension", "-warnings-as-errors",
+    "-module-name", "RoamieWidget", strings, progress, ...swift("mobile/targets/ios/live-activity-widget")]);
   console.log("Swift host and Mac Catalyst API checks passed");
 });

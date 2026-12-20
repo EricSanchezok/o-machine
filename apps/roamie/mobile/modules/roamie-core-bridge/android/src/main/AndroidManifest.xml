@@ -2,6 +2,15 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <application>
+        <receiver android:name=".RoamieWidget" android:exported="false"
+                  android:label="@string/roamie_progress_channel">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/roamie_progress_widget"/>
+        </receiver>
+        <activity android:name=".ProgressEntryActivity" android:exported="false"
+                  android:excludeFromRecents="true" android:theme="@android:style/Theme.NoDisplay"/>
         <provider android:name="androidx.startup.InitializationProvider"
                   android:authorities="${applicationId}.androidx-startup" android:exported="false">
             <meta-data android:name="dev.omachine.roamie.bridge.NotificationStartup" android:value="androidx.startup"/>

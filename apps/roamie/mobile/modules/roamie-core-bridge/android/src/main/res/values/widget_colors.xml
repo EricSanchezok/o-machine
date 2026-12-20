@@ -1,0 +1,8 @@
+<resources>
+    <color name="roamie_surface_light">#FFFFFF</color>
+    <color name="roamie_surface_dark">#1E2122</color>
+    <color name="roamie_ink_light">#151616</color>
+    <color name="roamie_ink_dark">#F5F6F6</color>
+    <color name="roamie_secondary_light">#5D6463</color>
+    <color name="roamie_secondary_dark">#B3BABC</color>
+</resources>

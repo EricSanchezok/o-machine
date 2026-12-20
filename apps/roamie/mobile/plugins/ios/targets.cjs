@@ -37,6 +37,17 @@ const extensions = [
     },
   },
   {
+    name: 'RoamieWidget',
+    suffix: 'widget',
+    sources: [
+      '../targets/ios/live-activity-widget/RoamieWidgetBundle.swift',
+      '../targets/ios/live-activity-widget/RoamieLiveActivity.swift',
+      `${core}/System/ConversationProgress.swift`,
+      systemText,
+    ],
+    extension: { NSExtensionPointIdentifier: 'com.apple.widgetkit-extension' },
+  },
+  {
     name: 'RoamieNotification',
     suffix: 'notification',
     sources: [

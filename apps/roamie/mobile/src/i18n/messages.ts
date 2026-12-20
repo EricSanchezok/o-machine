@@ -509,15 +509,6 @@ export const messages = {
   ],
   notificationReady: ['Notifications are on', '通知已开启'],
   notificationVerified: ['This device is verified', '此设备已通过验证'],
-  notificationUnavailable: [
-    'This notification is no longer available. The conversation has not been changed.',
-    '这条通知已失效，当前对话保持不变。',
-  ],
-  notificationCheck: [
-    'Connect to the machine to verify this notification.',
-    '请连接到机器后再验证这条通知。',
-  ],
-  notificationInterrupt: ['End voice input and open the notification?', '结束当前语音并打开通知？'],
   notificationReplies: ['Replies in the main chat', '主对话回复'],
   notificationRepliesDetail: [
     'Only while this machine is in the background.',
@@ -553,4 +544,38 @@ export const messages = {
     '没有录到声音。请按住麦克风说话。',
   ],
   invalidMedia: ['Check the file size and format, then try again.', '请检查文件大小和格式后重试。'],
+
+  // Conversation progress
+  conversationDetails: ['Conversation details', '对话详情'],
+  destinationCheck: [
+    'Connect to the machine to verify this conversation.',
+    '请联网后再验证这条对话。',
+  ],
+  destinationUnavailable: [
+    'This link has expired or the conversation is unavailable.',
+    '入口已失效或对话暂时不可用。',
+  ],
+  destinationInterrupt: [
+    'End voice input and open this conversation?',
+    '结束语音输入并打开这条对话？',
+  ],
+  trackProgress: ['Track progress', '跟进进度'],
+  trackMain: ['Track main chat', '跟进主对话'],
+  trackInstead: ['Track this chat instead', '改为跟进这条对话'],
+  trackStop: ['Stop tracking', '取消跟进'],
+  trackStopOther: ['Stop tracking the other chat', '取消跟进另一条对话'],
+  trackDuration: ['Widget and lock screen · 8 hours', '桌面组件与锁屏 · 8 小时'],
+  trackSummary: ['Until {time} · Last checked {observed}', '跟进至 {time} · 上次更新 {observed}'],
+  trackExplanation: [
+    'Show the last known activity and update time on this device for 8 hours. The conversation stays private. Add the Roamie widget from your Home Screen.',
+    '在此设备展示最近确认的处理状态和更新时间，持续 8 小时。对话内容不会显示。可从系统桌面添加 Roamie 组件。',
+  ],
+  trackOther: [
+    'You’re tracking another chat on this device. You can switch without stopping its work.',
+    '本机正在跟进另一条对话。切换跟进不会停止它的任务。',
+  ],
+  trackWidgetOnly: [
+    'Lock screen updates are off. The Home Screen widget is still available.',
+    '锁屏进度未开启。仍可使用桌面组件。',
+  ],
 } as const satisfies Record<string, readonly [string, string]>;

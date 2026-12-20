@@ -24,11 +24,11 @@ import { BotsScreen } from '../features/bots/BotsScreen';
 import { BotThreadScreen } from '../features/chat/BotThreadScreen';
 import { ChannelsScreen } from '../features/chat/ChannelsScreen';
 import { ChatScreen } from '../features/chat/ChatScreen';
+import { ConversationDetailsScreen } from '../features/chat/ConversationDetailsScreen';
 import { ShareScreen } from '../features/chat/ShareScreen';
 import { MachinesScreen } from '../features/machines/MachinesScreen';
 import { OnboardingScreen } from '../features/onboarding/OnboardingScreen';
 import { ServiceScreen, ServicesScreen } from '../features/services/ServicesScreen';
-import { DiagnosticsScreen } from '../features/settings/DiagnosticsScreen';
 import { MachineSettings } from '../features/settings/MachineSettings';
 import { NotificationSettings } from '../features/settings/NotificationSettings';
 import { PreferencesScreen } from '../features/settings/PreferencesScreen';
@@ -48,7 +48,7 @@ interface NavigatorProps extends ReturnType<typeof useExternalEntry> {
 }
 
 export function RootNavigator(props: NavigatorProps) {
-  const { home, visible, entry, consumeEntry, resolveNotification } = props;
+  const { home, visible, entry, consumeEntry, resolveDestination } = props;
   const offered = useRef<string | null>(null);
   const { t } = useLanguage();
   const showDialog = useDialog();
@@ -83,22 +83,25 @@ export function RootNavigator(props: NavigatorProps) {
     if (entry.kind === 'unavailable' || entry.kind === 'failed') {
       consumeEntry();
       showDialog(t(entry.kind === 'failed' ? entry.message : 'entryUnavailable'));
-    } else if (entry.kind === 'notification' && offered.current !== entry.id) {
+    } else if (
+      (entry.kind === 'notification' || entry.kind === 'progress') &&
+      offered.current !== entry.id
+    ) {
       offered.current = entry.id;
       const generation = home.session?.generation;
       if (generation && home.session?.voice.mode) {
-        showDialog(t('notificationInterrupt'), undefined, [
+        showDialog(t('destinationInterrupt'), undefined, [
           {
             text: t('cancel'),
             style: 'cancel',
-            onPress: () => void resolveNotification(entry.id, false),
+            onPress: () => void resolveDestination(entry.id, false),
           },
           {
             text: t('confirm'),
-            onPress: () => void resolveNotification(entry.id, true, generation),
+            onPress: () => void resolveDestination(entry.id, true, generation),
           },
         ]);
-      } else void resolveNotification(entry.id, true);
+      } else void resolveDestination(entry.id, true);
     } else if (entry.kind === 'verified') {
       if (entry.destination.kind === 'confirmed') {
         consumeEntry();
@@ -109,7 +112,7 @@ export function RootNavigator(props: NavigatorProps) {
       // a late result to the next machine or block later entry requests forever.
       const timer = setTimeout(() => {
         consumeEntry();
-        showDialog(t('notificationUnavailable'));
+        showDialog(t('destinationUnavailable'));
       }, 10000);
       return () => clearTimeout(timer);
     }
@@ -118,7 +121,7 @@ export function RootNavigator(props: NavigatorProps) {
     visible,
     home.session?.voice.mode,
     home.session?.generation,
-    resolveNotification,
+    resolveDestination,
     consumeEntry,
     t,
     showDialog,
@@ -251,7 +254,7 @@ function ConversationNavigator({
       case 'channels':
         return <ChannelsScreen generation={generation} back={back} />;
       case 'diagnostics':
-        return <DiagnosticsScreen home={home} back={back} />;
+        return <ConversationDetailsScreen home={home} back={back} />;
       case 'machineSettings':
         return <MachineSettings home={home} back={back} speech={() => open('speech')} />;
       case 'notifications':
@@ -299,7 +302,7 @@ function ConversationNavigator({
             />
           );
         }
-        return <BotThreadScreen generation={generation} bot={route.bot} back={back} />;
+        return <BotThreadScreen home={home} bot={route.bot} back={back} />;
     }
   }
 

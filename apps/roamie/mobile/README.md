@@ -44,6 +44,15 @@ Device preferences control English or Simplified Chinese and light or dark prese
 
 See [distribution and verification](modules/roamie-native-notifications/README.md) for registered channels, relay policy, opt-in, and the separate Android test distributor.
 
+## Tracking one conversation
+
+Open Conversation details from the main header or the Bot's menu. Choose Track progress, then confirm. Add the Roamie widget through the system launcher. One installation can follow one conversation for up to eight hours. Switching replaces the old entry. Stop tracking also works offline and leaves remote work running. For a different recipient, the switch confirmation also offers to stop the previous selection.
+
+- The [Android widget](targets/android/widgets) and [WidgetKit extension](targets/ios/live-activity-widget) show the last observation time. Only the private app binds that record to a pairing and recipient. Without a selection the widget launches Roamie normally.
+- A confirmed active run can also appear as a silent notification or a Live Activity. The [Android notification permission](https://developer.android.com/develop/ui/views/notifications/notification-permission) and [Live Activity authorization](https://developer.apple.com/documentation/activitykit/activityauthorizationinfo) are independent of remote enrollment. The widget remains available when either is denied.
+- A two-minute freshness window bounds the active label. Android schedules one [inexact, non-waking alarm](https://developer.android.com/develop/background-work/services/alarms/schedule) for the next widget state change. iOS queues a [timeline entry](https://developer.apple.com/documentation/widgetkit/timelineprovider) and uses a [stale date](https://developer.apple.com/documentation/activitykit/activitycontent/staledate) for the Live Activity. The system can delay a visual update. The app always validates a tap against current storage and server access.
+- To check the distinction, follow a Bot, background Roamie, terminate its process and tap the widget. Verify that the same Bot opens. Repeat with the launcher icon and verify main chat. Replace or remove the selection and try a retained link. A failed verification must not redirect the user to an unrelated conversation.
+
 ## Android reference
 
 Use Java 17, SDK 36 and NDK 27.1.12297006. The native script resolves Android tooling from the user environment. From this directory:
@@ -94,7 +103,7 @@ Run `npm test` to compare the Expo declarations with [the TypeScript bridge](src
 
 ### Swift host checks
 
-Run `node scripts/test-ios-host.mjs` from `apps/roamie` on a Mac with Swift 6 and the Mac Catalyst SDK. This builds the current bindings, converts synthetic audio at five rates with AVFAudio, exercises the Swift runtime, one-shot sharing and streamed media with temporary storage, then checks platform APIs against the installed SDK. It never opens the computer's microphone.
+Run `node scripts/test-ios-host.mjs` from `apps/roamie` on a Mac with Swift 6 and the Mac Catalyst SDK. This builds the current bindings, converts synthetic audio at five rates with AVFAudio, exercises the Swift runtime, one-shot sharing, progress expiry and streamed media with temporary storage, then checks platform APIs against the installed SDK. It never opens the computer's microphone.
 
 For live tests, pipe short-lived invitations from an isolated OMS directly to the same command. Never pass invitations in argv or write them to the repository. The test process consumes one URL per line.
 

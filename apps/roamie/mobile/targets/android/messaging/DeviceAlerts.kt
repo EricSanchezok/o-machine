@@ -11,8 +11,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.Configuration
-import java.util.Locale
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import dev.omachine.roamie.notifications.R
@@ -20,11 +18,7 @@ import dev.omachine.roamie.notifications.R
 /** Neutral OS presentation only. No decrypted route, source ID or visible message content. */
 internal class DeviceAlerts(private val context: Context) {
     private val manager = context.getSystemService(NotificationManager::class.java)
-    private val localized = context.createConfigurationContext(
-        Configuration(context.resources.configuration).apply {
-            setLocale(if (NotificationConsent(context).chinese()) Locale.forLanguageTag("zh-Hans") else Locale.ENGLISH)
-        },
-    )
+    private val localized get() = context.localized()
 
     fun ensureChannel() {
         val title = localized.getString(R.string.roamie_activity_channel)
