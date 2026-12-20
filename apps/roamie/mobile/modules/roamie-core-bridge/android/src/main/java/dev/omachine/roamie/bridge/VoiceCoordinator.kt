@@ -151,10 +151,9 @@ internal class VoiceCoordinator(
             is VoiceEffect.StartCapture -> {
                 val previous = active
                 if (previous != null && previous.interrupted) {
-                    previous.operation = effect.operationId
-                    previous.interrupted = false
                     previous.output?.close()
                     previous.output = null
+                    previous.adoptCapture(effect.operationId)?.let { sessionAction(previous, it) }
                 } else {
                     stopLocal()
                     val turn = AudioTurn(id, effect.operationId)
@@ -267,7 +266,7 @@ internal class VoiceCoordinator(
         val operation = turn.operation ?: return
         when (signal) {
             SpeechSignal.START -> sessionAction(turn, VoiceAction.SpeechDetected(operation))
-            SpeechSignal.END -> sessionAction(turn, VoiceAction.SpeechEnded(operation))
+            SpeechSignal.END -> turn.endCapture()?.let { sessionAction(turn, it) }
             SpeechSignal.TIMEOUT -> fail(turn, "audio_timeout")
             SpeechSignal.TOO_LONG -> fail(turn, "audio_limit")
             SpeechSignal.NONE -> Unit

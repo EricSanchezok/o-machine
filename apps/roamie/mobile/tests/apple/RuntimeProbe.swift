@@ -1,0 +1,104 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import Foundation
+import o_machine_roamie_ffi
+
+private final class SilentAudio: AudioSink {
+    func dispatch(request: AudioRequest) throws {
+        guard request.effect == .stopAudio else { throw AudioFailure.Unavailable }
+    }
+}
+
+@main
+@MainActor
+struct RuntimeProbe {
+    static func main() async {
+        do { try await run() }
+        catch {
+            print("Swift host failure", HostFailure.code(for: error))
+            exit(1)
+        }
+    }
+
+    static func run() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = try StorageLocation.runtime(support: root, caches: root)
+        let voice = VoiceCapabilities(microphonePermitted: false, allowBackgroundPlayback: false,
+                                      recognition: .unavailable, playback: .unavailable)
+        let state = HostState(application: .foreground, network: .online,
+                              device: DeviceCapabilities(voice: voice, notificationsPermitted: false))
+        let vault = TestVault()
+        let audio = SilentAudio()
+        let host = RuntimeHost(state: state)
+        try await host.initialize(directories: paths, vault: vault, audio: audio)
+        try await host.initialize(directories: paths, vault: vault, audio: audio)
+        let runtime = try host.current()
+        precondition(runtime.currentSession() == nil)
+        try await host.update { $0.application = .background }
+        try await host.update { $0.application = .foreground }
+        print("Host initialized and resumed")
+
+        guard CommandLine.arguments.contains("--pairing-stdin") else {
+            await host.shutdown()
+            return
+        }
+        guard let full = readLine(), let data = readLine() else { throw HostFailure.invalidPairingTicket }
+        try await host.redeem(full)
+        let first = try await connectedSession(host)
+        let selected = try await first.pairingInstanceId()
+        let query = BotQuery(status: nil, owner: nil, inRoster: nil, keyword: nil, labels: [:], cursor: nil, limit: 10)
+        if let bot = try await first.queryBots(query: query).items.first {
+            let focus = BotFocus()
+            var seen = false
+            focus.publish = { generation, id, opening, value in
+                if generation == first.id().generation && id == bot.botId && opening == "second" && !value.isEmpty {
+                    seen = true
+                }
+            }
+            for opening in ["first", "second"] {
+                _ = try await focus.command(session: first, id: bot.botId, action: "open", argument: opening)
+            }
+            _ = try await focus.command(session: first, id: bot.botId, action: "leave", argument: "first")
+            _ = try focus.active(generation: first.id().generation, id: bot.botId)
+            for _ in 0..<120 where !seen { try await Task.sleep(for: .milliseconds(100)) }
+            guard seen else { throw HostFailure.staleOperation }
+            focus.clear()
+            print("A delayed leave did not close the replacement Bot")
+        }
+        let draft = try await first.openComposition(botId: nil)
+        _ = try await first.saveComposition(botId: nil, revision: draft.revision, text: "Local only", replyTo: nil)
+        try await host.redeem(data)
+        let second = try await connectedSession(host)
+        let secondId = try await second.pairingInstanceId()
+        precondition(selected != secondId)
+        do {
+            _ = try host.session(first.id().generation)
+            preconditionFailure("Accepted stale generation")
+        } catch HostFailure.staleSession {}
+        let privateDraft = try await second.openComposition(botId: nil)
+        precondition(privateDraft.content.text.isEmpty)
+        let limited = try await second.snapshot()
+        precondition(!limited.environment.planes.control)
+        try await host.select(instance: selected, remove: false)
+        _ = try await connectedSession(host)
+        await host.shutdown()
+        print("Pairing replacement preserved per-recipient draft isolation")
+
+        let reopened = RuntimeHost(state: state)
+        try await reopened.initialize(directories: paths, vault: vault, audio: audio)
+        let restored = try await connectedSession(reopened)
+        let restoredId = try await restored.pairingInstanceId()
+        precondition(restoredId == selected)
+        let preserved = try await restored.openComposition(botId: nil)
+        precondition(preserved.content.text == "Local only")
+        try await reopened.select(instance: secondId, remove: true)
+        try await reopened.select(instance: restoredId, remove: true)
+        let remaining = try await reopened.current().pairings()
+        precondition(remaining.isEmpty)
+        await reopened.shutdown()
+        print("Launch restoration and unpairing passed")
+    }
+}

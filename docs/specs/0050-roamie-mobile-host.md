@@ -28,6 +28,8 @@ Check old stores, restart, revocation, stale callbacks, weak networks, two simul
 
 ## Evidence
 
+- The [Swift host probes](../../apps/roamie/mobile/README.md#swift-host-checks) exercised the production runtime, Bot focus and voice coordinator on macOS with an isolated OMS, real Speech and synthetic input. The second turn ended before the recorder adopted its new operation. One follow-up reply played. Manual playback after interruption kept input closed. These checks cover neither iOS signing nor a physical audio route.
+
 - Two API 36 installations on the same disposable machine displayed independent local languages and themes. Verified an inherited Bot model, a racing change to the same slot, explicit reconfirmation and restoration of inheritance. A second Control client checked the saved values.
 - The same installations edited one to-do concurrently. The first save advanced revision 3 to 4. The rejected editor retained its input until explicit reload, which displayed the other installation's result. Verified search and inspection of a synthetic memory, read-only display of a managed job, and empty MCP and device directories.
 

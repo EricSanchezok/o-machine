@@ -64,6 +64,19 @@ Use `adb reverse tcp:8081 tcp:8081` for a localhost Metro session. Only the debu
 
 `:roamie-core-bridge:assembleDebugAndroidTest` builds a separate test application for the live speech conversation. It skips without a disposable test invitation. Use an isolated test OMS with Speech and a working model. Reverse its loopback port for the emulator, install the test APK, and pipe a short-lived full-plane invitation to `adb exec-in run-as dev.omachine.roamie.bridge.test tee cache/speech-test-invitation` with stdout discarded. Run `adb shell am instrument -w dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner`. The two fixed voice previews and a synthetic turn use provider quota. No production credentials, invitations or microphone recordings belong in test assets.
 
+### Swift host checks
+
+Run `node scripts/test-ios-host.mjs` from `apps/roamie` on a Mac with Swift 6 and the Mac Catalyst SDK. This builds the current bindings, converts synthetic audio at five rates with AVFAudio, exercises the Swift runtime with temporary storage and checks platform APIs against the installed SDK. It never opens the computer's microphone.
+
+For live tests, pipe short-lived invitations from an isolated OMS directly to the same command. Never pass invitations in argv or write them to the repository. The test process consumes one URL per line.
+
+| Option | Required input | Observable result |
+| --- | --- | --- |
+| `--pairing-stdin runtime` | Full and Data-only links, in that order | Restore the selected pairing and its private draft after restarting. With an existing Bot, a delayed leave cannot close a newer observation. |
+| `--pairing-stdin voice` | One full link with Speech and a working model | Run a synthetic two-turn conversation using provider quota. End an interruption before the new operation arrives. Deliver a late playback completion, mute, simulate device loss, then read a reply without recording. |
+
+The live voice probe substitutes the audio device only. Validate actual microphone access, routing, speaker echo, permissions and system interruption on physical phones. A Catalyst API check does not build or sign an iPhone app.
+
 ## Where changes belong
 
 | Directory | Owns | Can use |

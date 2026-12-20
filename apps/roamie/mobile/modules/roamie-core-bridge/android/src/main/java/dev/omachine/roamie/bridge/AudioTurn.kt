@@ -12,18 +12,38 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import uniffi.o_machine_roamie_ffi.SpeechCapture
 import uniffi.o_machine_roamie_ffi.SpeechReading
+import uniffi.o_machine_roamie_ffi.VoiceAction
 
 internal class AudioTurn(
     val generation: String,
-    var operation: String?,
+    operation: String?,
     val preview: Boolean = false,
 ) {
     val playbackClaimed = AtomicBoolean()
+    var operation = operation
+        private set
     var interrupted = false
+    private var endRequested = false
     var capture: SpeechCapture? = null
     @Volatile var microphone: Microphone? = null
     @Volatile var output: SpeechOutput? = null
     @Volatile var work: Job? = null
+
+    // A short interruption can end while Rust is assigning the new operation.
+    // Send the terminal signal only after the recorder belongs to that operation.
+    fun endCapture(): VoiceAction.SpeechEnded? {
+        if (endRequested) return null
+        endRequested = true
+        if (interrupted) return null
+        return VoiceAction.SpeechEnded(checkNotNull(operation))
+    }
+
+    fun adoptCapture(id: String): VoiceAction.SpeechEnded? {
+        check(interrupted)
+        operation = id
+        interrupted = false
+        return if (endRequested) VoiceAction.SpeechEnded(id) else null
+    }
 
     fun silence() {
         work?.cancel()

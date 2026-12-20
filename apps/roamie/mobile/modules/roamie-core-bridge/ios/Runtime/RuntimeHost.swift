@@ -1,0 +1,159 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import Foundation
+import o_machine_roamie_ffi
+
+/// Owns a single UniFFI worker and cursor. Rust owns durable selection and recovery.
+/// All mutable host state is confined to MainActor. The async FFI runs on Tokio.
+@MainActor
+final class RuntimeHost {
+    private var worker: RoamieRuntimeHandle?
+    private var subscription: StatusSubscription?
+    private var observation: Task<Void, Never>?
+    private var startup: Task<Void, Error>?
+    private var closed = false
+    private var selecting = false
+    private var lastConnected: String?
+    private(set) var state: HostState
+    var onChange: (() -> Void)?
+    var onConnected: (() -> Void)?
+    var onStatus: ((RuntimeStatus) -> Void)?
+
+    init(state: HostState) {
+        self.state = state
+    }
+
+    func initialize(directories: StorageDirectories, vault: SecretVaultBridge, audio: AudioSink) async throws {
+        guard !closed else { throw HostFailure.closed }
+        if let startup { return try await startup.value }
+        guard worker == nil else { return }
+        let task = Task {
+            let initial = state
+            let runtime = try await RoamieRuntimeHandle.open(
+                directories: directories, vault: NativeSecretVault(bridge: vault),
+                host: initial, config: defaultRuntimeConfig(), audio: audio
+            )
+            guard !closed else {
+                try await runtime.shutdown()
+                throw HostFailure.closed
+            }
+            worker = runtime
+            if state != initial { try await runtime.updateHost(host: state) }
+            observe(runtime.subscribe())
+            if let pairing = try await runtime.launchPairing() {
+                do { _ = try await runtime.activate(pairing: pairing) }
+                catch { onChange?() }
+            }
+        }
+        startup = task
+        defer { startup = nil }
+        do { try await task.value }
+        catch {
+            if let runtime = worker {
+                stopObserving()
+                worker = nil
+                try? await runtime.shutdown()
+            }
+            throw error
+        }
+    }
+
+    func current() throws -> RoamieRuntimeHandle {
+        guard let worker, !closed else { throw HostFailure.closed }
+        return worker
+    }
+
+    func session(_ generation: String) throws -> SessionHandle {
+        guard let session = try current().currentSession(), session.id().generation == generation else {
+            throw HostFailure.staleSession
+        }
+        return session
+    }
+
+    func withSession<T>(_ generation: String, _ action: (SessionHandle) async throws -> T) async throws -> T {
+        let selected = try session(generation)
+        let result = try await action(selected)
+        guard try current().status().version?.sessionId == selected.id() else { throw HostFailure.staleSession }
+        return result
+    }
+
+    func redeem(_ uri: String) async throws {
+        guard !selecting else { throw HostFailure.staleOperation }
+        selecting = true
+        defer { selecting = false }
+        let runtime = try current()
+        let pairing = try await runtime.pair(uri: uri, platform: .ios, deviceLabel: nil)
+        _ = try await runtime.activate(pairing: pairing)
+        onChange?()
+    }
+
+    func select(instance: String, remove: Bool) async throws {
+        guard !selecting else { throw HostFailure.staleOperation }
+        selecting = true
+        defer { selecting = false }
+        let runtime = try current()
+        guard let pairing = try await runtime.pairings().first(where: { $0.instanceId() == instance }) else {
+            throw HostFailure.pairingRemoved
+        }
+        if remove { _ = try await runtime.removePairing(pairing: pairing) }
+        else { _ = try await runtime.activate(pairing: pairing) }
+        onChange?()
+    }
+
+    func update(_ change: (inout HostState) -> Void) async throws {
+        let previous = state
+        change(&state)
+        guard let worker, !closed, previous != state else { return }
+        let submitted = state
+        try await worker.updateHost(host: submitted)
+        // An actor can re-enter while a native call is suspended. The latest
+        // permission and lifecycle facts must win even after a rapid transition.
+        if submitted != state { try await worker.updateHost(host: state) }
+    }
+
+    private func observe(_ cursor: StatusSubscription) {
+        subscription = cursor
+        observation = Task { [weak self] in
+            do {
+                var status = try await cursor.latest()
+                while !Task.isCancelled {
+                    self?.receive(status)
+                    status = try await cursor.changed()
+                }
+            } catch {
+                if !Task.isCancelled { self?.onChange?() }
+            }
+        }
+    }
+
+    private func receive(_ status: RuntimeStatus) {
+        let previous = lastConnected
+        let environment = status.environment
+        let connected = environment?.application == .foreground &&
+            environment?.authentication == .authenticated && environment?.data == .connected
+        lastConnected = connected ? status.version?.sessionId.generation : nil
+        if lastConnected != nil && lastConnected != previous { onConnected?() }
+        onStatus?(status)
+        onChange?()
+    }
+
+    private func stopObserving() {
+        observation?.cancel()
+        subscription?.cancel()
+        observation = nil
+        subscription = nil
+        lastConnected = nil
+    }
+
+    func shutdown() async {
+        guard !closed else { return }
+        closed = true
+        startup?.cancel()
+        stopObserving()
+        let runtime = worker
+        worker = nil
+        try? await runtime?.shutdown()
+    }
+}
