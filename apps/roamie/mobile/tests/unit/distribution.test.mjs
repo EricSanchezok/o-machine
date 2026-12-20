@@ -3,60 +3,97 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import assert from 'node:assert/strict';
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import {parseDistribution,writeCatalog} from '../../plugins/notifications/distribution.cjs';
-import {configureRepositories} from '../../plugins/notifications/index.cjs';
-import {configureManifest} from '../../plugins/notifications/manifest.cjs';
+import { parseDistribution, writeCatalog } from '../../plugins/notifications/distribution.cjs';
+import { configureRepositories } from '../../plugins/notifications/index.cjs';
+import { configureManifest } from '../../plugins/notifications/manifest.cjs';
 
-const relayOrigins=['https://relay.example'];
-const fixture={"fcm":{"appId":"1:10000002:android:ccccdddd3333","projectId":"roamie-fixture","senderId":"10000002","apiKey":"fixture-client-only"},"huawei":{"appId":"10000001"},"honor":{"appId":"10000002"},"oppo":{"appKey":"development-client","clientSecret":"development-public-identifier"},"xiaomi":{"appId":"10000003","appKey":"development-client"},"vivo":{"appId":"10000004","apiKey":"development-client"}};
-test('distributions reject untrusted origins, extra secrets and unknown channels',()=>{
-  for(const origin of ['https://trusted.example/','http://private.example','https://user@relay.example','https://relay.example/path','https://relay.example?query']){
-    assert.throws(()=>parseDistribution({relayOrigins:[origin]}));
+const relayOrigins = ['https://relay.example'];
+const fixture = {
+  fcm: {
+    appId: '1:10000002:android:ccccdddd3333',
+    projectId: 'roamie-fixture',
+    senderId: '10000002',
+    apiKey: 'fixture-client-only',
+  },
+  huawei: { appId: '10000001' },
+  honor: { appId: '10000002' },
+  oppo: { appKey: 'development-client', clientSecret: 'development-public-identifier' },
+  xiaomi: { appId: '10000003', appKey: 'development-client' },
+  vivo: { appId: '10000004', apiKey: 'development-client' },
+};
+test('distributions reject untrusted origins, extra secrets and unknown channels', () => {
+  for (const origin of [
+    'https://trusted.example/',
+    'http://private.example',
+    'https://user@relay.example',
+    'https://relay.example/path',
+    'https://relay.example?query',
+  ]) {
+    assert.throws(() => parseDistribution({ relayOrigins: [origin] }));
   }
-  assert.throws(()=>parseDistribution({android:{fcm:fixture.fcm}}));
-  assert.throws(()=>parseDistribution({relayOrigins,android:{amazon:{}}}));
-  assert.throws(()=>parseDistribution({relayOrigins,android:{fcm:{...fixture.fcm,privateKey:'unexpected'}}}));
-  assert.throws(()=>parseDistribution({relayOrigins,appleEnvironment:'preview'}));
-  assert.throws(()=>parseDistribution({relayOrigins,android:{vivo:{appId:'1',apiKey:'quoted"string'}}}));
-  assert.deepEqual(parseDistribution({}).android,{});
+  assert.throws(() => parseDistribution({ android: { fcm: fixture.fcm } }));
+  assert.throws(() => parseDistribution({ relayOrigins, android: { amazon: {} } }));
+  assert.throws(() =>
+    parseDistribution({
+      relayOrigins,
+      android: { fcm: { ...fixture.fcm, privateKey: 'unexpected' } },
+    }),
+  );
+  assert.throws(() => parseDistribution({ relayOrigins, appleEnvironment: 'preview' }));
+  assert.throws(() =>
+    parseDistribution({ relayOrigins, android: { vivo: { appId: '1', apiKey: 'quoted"string' } } }),
+  );
+  assert.deepEqual(parseDistribution({}).android, {});
 });
 
-test('repeated prebuild preserves unrelated entries and drops removed SDK hooks',()=>{
-  const metadata={$:{'android:name':'unrelated','android:value':'kept'}};
-  const manifest={$:{}};
-  const app={'meta-data':[metadata]};
-  for(let attempt=0;attempt<2;attempt++) configureManifest(manifest,app,fixture);
-  assert.equal(app.service.length,3);
-  assert.equal(app.receiver.length,2);
-  assert.equal(app.provider.length,3);
-  assert.ok(app.provider.every(({ $:item })=>item['tools:node']==='remove'));
-  assert.ok(app['meta-data'].some(({ $:item })=>item['android:name']==='firebase_messaging_installation_id_enabled' && item['android:value']==='true'));
-  assert.ok(app['meta-data'].some(({ $:item })=>item['android:name']==='firebase_messaging_auto_init_enabled' && item['android:value']==='false'));
-  configureManifest(manifest,app,{});
-  assert.deepEqual(app['meta-data'],[metadata]);
-  assert.deepEqual([app.receiver,app.provider,app.service],[[],[],[]]);
-  const build='allprojects {}\n';
-  const configured=configureRepositories(build,fixture);
-  assert.equal(configureRepositories(configured,fixture),configured);
-  assert.equal(configureRepositories(configured,{}),build);
+test('repeated prebuild preserves unrelated entries and drops removed SDK hooks', () => {
+  const metadata = { $: { 'android:name': 'unrelated', 'android:value': 'kept' } };
+  const manifest = { $: {} };
+  const app = { 'meta-data': [metadata] };
+  for (let attempt = 0; attempt < 2; attempt++) configureManifest(manifest, app, fixture);
+  assert.equal(app.service.length, 3);
+  assert.equal(app.receiver.length, 2);
+  assert.equal(app.provider.length, 3);
+  assert.ok(app.provider.every(({ $: item }) => item['tools:node'] === 'remove'));
+  assert.ok(
+    app['meta-data'].some(
+      ({ $: item }) =>
+        item['android:name'] === 'firebase_messaging_installation_id_enabled' &&
+        item['android:value'] === 'true',
+    ),
+  );
+  assert.ok(
+    app['meta-data'].some(
+      ({ $: item }) =>
+        item['android:name'] === 'firebase_messaging_auto_init_enabled' &&
+        item['android:value'] === 'false',
+    ),
+  );
+  configureManifest(manifest, app, {});
+  assert.deepEqual(app['meta-data'], [metadata]);
+  assert.deepEqual([app.receiver, app.provider, app.service], [[], [], []]);
+  const build = 'allprojects {}\n';
+  const configured = configureRepositories(build, fixture);
+  assert.equal(configureRepositories(configured, fixture), configured);
+  assert.equal(configureRepositories(configured, {}), build);
 });
 
-test('native catalog contains exactly the selected adapters and clears old identifiers',()=>{
-  const root=mkdtempSync(join(tmpdir(),'roamie-prebuild-'));
-  const read=(file)=>readFileSync(join(root,'roamie-notifications',file),'utf8');
+test('native catalog contains exactly the selected adapters and clears old identifiers', () => {
+  const root = mkdtempSync(join(tmpdir(), 'roamie-prebuild-'));
+  const read = (file) => readFileSync(join(root, 'roamie-notifications', file), 'utf8');
   try {
-    writeCatalog(root,parseDistribution({relayOrigins,android:fixture}));
-    assert.deepEqual(JSON.parse(read('providers.json')).sort(),Object.keys(fixture).sort());
-    assert.match(read('Distribution.kt'),/FcmTransport\(/);
-    writeCatalog(root,parseDistribution({}));
-    assert.equal(read('providers.json'),'[]');
+    writeCatalog(root, parseDistribution({ relayOrigins, android: fixture }));
+    assert.deepEqual(JSON.parse(read('providers.json')).sort(), Object.keys(fixture).sort());
+    assert.match(read('Distribution.kt'), /FcmTransport\(/);
+    writeCatalog(root, parseDistribution({}));
+    assert.equal(read('providers.json'), '[]');
     assert.ok(!read('Distribution.kt').includes('FcmTransport'));
     assert.ok(!read('Distribution.kt').includes(fixture.oppo.appKey));
   } finally {
-    rmSync(root,{recursive:true,force:true});
+    rmSync(root, { recursive: true, force: true });
   }
 });

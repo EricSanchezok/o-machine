@@ -62,7 +62,7 @@ The [build script](../scripts/build-ffi.mjs) prints the Cargo library path for t
 
 ### Apple
 
-Run `node scripts/build-ffi.mjs ios` with full Xcode and Rust targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` and `x86_64-apple-ios`. Use a fresh destination. Link the static `RoamieCore.xcframework` from `target/native/ios` and compile the generated Swift source from its sibling `bindings` directory. The framework includes the C header and module map.
+Run `node scripts/build-ffi.mjs ios` with full Xcode and Rust targets `aarch64-apple-ios`, `aarch64-apple-ios-sim` and `x86_64-apple-ios`. Use a fresh destination. Link the static `RoamieCore.xcframework` from `target/native/ios` and compile the generated Swift source from its sibling `bindings` directory. The framework includes the C header and module map. The build copies [RoamieBindings.podspec](RoamieBindings.podspec) alongside it. The [mobile build](../mobile/README.md#apple-build) loads this local pod, then links the app bridge and audio module.
 
 ### Android
 

@@ -34,6 +34,7 @@ function buildApple(bindings, scratch) {
   if (existsSync(framework)) throw new Error("Use a fresh output directory for " + framework);
   run("xcodebuild", ["-create-xcframework", "-library", device, "-headers", headers,
     "-library", simulator, "-headers", headers, "-output", framework]);
+  copyFileSync(join(workspace, "ffi", "RoamieBindings.podspec"), join(destination, "RoamieBindings.podspec"));
 }
 
 function buildAndroid() {

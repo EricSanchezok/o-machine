@@ -6,6 +6,9 @@
   "description": "First-party native mobile companion app (iOS & Android) for O-Machine built on React Native New Architecture, Expo CNG, and UniFFI Rust Core",
   "scripts": {
     "start": "expo start",
+    "generate": "expo prebuild --template expo-template-bare-minimum@56.0.38 --no-install",
+    "preandroid": "npm run generate -- --platform android",
+    "preios": "npm run generate -- --platform ios",
     "android": "expo run:android",
     "ios": "expo run:ios",
     "test": "tsx --test tests/unit/*.test.ts tests/unit/*.test.mjs",
@@ -37,9 +40,11 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.15",
+    "@expo/plist": "0.7.0",
     "@types/node": "^22.19.0",
     "@types/react": "~19.2.2",
     "tsx": "^4.21.0",
-    "typescript": "~5.9.3"
+    "typescript": "~5.9.3",
+    "xcode": "4.0.0"
   }
 }

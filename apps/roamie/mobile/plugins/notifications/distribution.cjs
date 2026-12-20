@@ -17,8 +17,12 @@ const channels = {
 };
 
 function requireFields(value, allowed) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)
-    || Object.keys(value).some((key) => !allowed.includes(key))) {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).some((key) => !allowed.includes(key))
+  ) {
     throw new Error('Unexpected notification distribution settings');
   }
 }
@@ -31,9 +35,17 @@ function readDistribution(root) {
 function parseDistribution(input) {
   requireFields(input, ['relayOrigins', 'android', 'appleEnvironment']);
   const { relayOrigins = [], android = {}, appleEnvironment } = input;
-  if (!Array.isArray(relayOrigins) || relayOrigins.length > 16
-    || relayOrigins.some((origin) => typeof origin !== 'string' || !origin.startsWith('https://')
-      || new URL(origin).origin !== origin || origin.length > 512)) {
+  if (
+    !Array.isArray(relayOrigins) ||
+    relayOrigins.length > 16 ||
+    relayOrigins.some(
+      (origin) =>
+        typeof origin !== 'string' ||
+        !origin.startsWith('https://') ||
+        new URL(origin).origin !== origin ||
+        origin.length > 512,
+    )
+  ) {
     throw new Error('Use exact HTTPS relay origins without credentials, paths or a trailing slash');
   }
   if (appleEnvironment !== undefined && !['development', 'production'].includes(appleEnvironment)) {
@@ -65,15 +77,18 @@ function writeCatalog(platformRoot, { relayOrigins, android }) {
     return `    ${type}(${values.join(', ')}),`;
   });
   fs.writeFileSync(path.join(directory, 'providers.json'), JSON.stringify(providers));
-  fs.writeFileSync(path.join(directory, 'Distribution.kt'), [
-    'package dev.omachine.roamie.notifications',
-    '',
-    `internal val signedRelayOrigins = listOf<String>(${relayOrigins.map((origin) => JSON.stringify(origin)).join(', ')})`,
-    'internal val installedTransports = listOf<PlatformTransport>(',
-    ...registrations,
-    ')',
-    '',
-  ].join('\n'));
+  fs.writeFileSync(
+    path.join(directory, 'Distribution.kt'),
+    [
+      'package dev.omachine.roamie.notifications',
+      '',
+      `internal val signedRelayOrigins = listOf<String>(${relayOrigins.map((origin) => JSON.stringify(origin)).join(', ')})`,
+      'internal val installedTransports = listOf<PlatformTransport>(',
+      ...registrations,
+      ')',
+      '',
+    ].join('\n'),
+  );
 }
 
 module.exports = { parseDistribution, readDistribution, writeCatalog };

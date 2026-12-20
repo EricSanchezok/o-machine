@@ -51,7 +51,7 @@ Use Java 17, SDK 36 and NDK 27.1.12297006. The native script resolves Android to
 ```sh
 npm ci
 npm run ffi:build -- android
-npx expo prebuild --no-install --platform android
+npm run generate -- --platform android
 npm run typecheck
 npm run lint
 npm run lint:design
@@ -63,6 +63,22 @@ cd android
 Use `adb reverse tcp:8081 tcp:8081` for a localhost Metro session. Only the debug build adds localhost and the emulator host alias to Android's cleartext network policy. To run without a JS server, assemble a release variant with an embedded bundle. The local development signature is unsuitable for distribution.
 
 `:roamie-core-bridge:assembleDebugAndroidTest` builds a separate test application for the live speech conversation. It skips without a disposable test invitation. Use an isolated test OMS with Speech and a working model. Reverse its loopback port for the emulator, install the test APK, and pipe a short-lived full-plane invitation to `adb exec-in run-as dev.omachine.roamie.bridge.test tee cache/speech-test-invitation` with stdout discarded. Run `adb shell am instrument -w dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner`. The two fixed voice previews and a synthetic turn use provider quota. No production credentials, invitations or microphone recordings belong in test assets.
+
+### Apple build
+
+Use a Mac with full Xcode, the iPhone SDK, Swift 6, CocoaPods and the [Rust Apple targets](../ffi/README.md#apple). From this directory, run the following on a fresh generated tree.
+
+```sh
+npm ci
+npm run ffi:build -- ios
+npm run generate -- --platform ios
+(cd ios && pod install)
+npm run ios
+```
+
+The [generation command](package.json) pins the SDK 56 bare template. Expo 56.0.24 bundles a 57.0.9 template mentioning React Native 0.86, while its own native module catalog expects 0.85.3. Keep JS, native packages and the template aligned when upgrading. The [config plugin](plugins/ios/index.cjs) registers the local binary pod, installs the early application delegate, embeds extensions, adds both permission locales and declares [required API reasons](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitypereasons). Never store customizations in the generated `ios` or `android` tree.
+
+Use a signing team with the app and extension identifiers, the Roamie App Group and, for APNs builds, the matching push entitlement. See the [distribution settings](modules/roamie-native-notifications/README.md). Supply only client configuration in the build. Review actual entitlements, privacy reports and provider settings in the archive before distribution.
 
 ### iOS sharing and pairing
 

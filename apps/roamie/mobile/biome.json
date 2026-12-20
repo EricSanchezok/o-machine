@@ -1,7 +1,14 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
   "files": {
-    "includes": ["app.config.ts", "src/**", "modules/**/*.ts", "tests/**/*.ts"]
+    "includes": [
+      "app.config.ts",
+      "src/**",
+      "modules/**/*.ts",
+      "tests/**/*.ts",
+      "tests/**/*.mjs",
+      "plugins/**/*.cjs"
+    ]
   },
   "formatter": {
     "enabled": true,
@@ -18,7 +25,7 @@
   "linter": {
     "enabled": true,
     "rules": {
-      "recommended": true
+      "preset": "recommended"
     }
   }
 }

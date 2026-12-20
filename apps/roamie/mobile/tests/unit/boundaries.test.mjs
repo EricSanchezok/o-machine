@@ -8,11 +8,23 @@ import { verifySources } from '../../../scripts/verify-ui.mjs';
 
 const cases = [
   ['import cycle', { 'bridge/a.ts': "import './b';", 'bridge/b.ts': "export * from './a';" }],
-  ['illegal dependency', { 'features/chat/r.tsx': "import '@/features/bots/Bot';", 'features/bots/Bot.tsx': '' }],
-  ['illegal dependency', { 'bridge/x.ts': "import('../navigation/root');", 'navigation/root.tsx': '' }],
-  ['native bridge bypass', { 'design/Button.tsx': "import { requireNativeModule as load } from 'expo';" }],
+  [
+    'illegal dependency',
+    { 'features/chat/r.tsx': "import '@/features/bots/Bot';", 'features/bots/Bot.tsx': '' },
+  ],
+  [
+    'illegal dependency',
+    { 'bridge/x.ts': "import('../navigation/root');", 'navigation/root.tsx': '' },
+  ],
+  [
+    'native bridge bypass',
+    { 'design/Button.tsx': "import { requireNativeModule as load } from 'expo';" },
+  ],
   ['native bridge bypass', { 'features/chat/r.tsx': "require('expo-modules-core');" }],
-  ['use a shared primitive', { 'features/chat/r.tsx': "import { Pressable as P } from 'react-native';" }],
+  [
+    'use a shared primitive',
+    { 'features/chat/r.tsx': "import { Pressable as P } from 'react-native';" },
+  ],
   ['raw color', { 'features/chat/r.tsx': "const background = '#ffc000';" }],
   ['raw spacing', { 'features/chat/r.tsx': 'const s = { marginLeft: 11 };' }],
   ['raw typography', { 'features/chat/r.tsx': 'const s = { fontSize: 17 };' }],
@@ -20,15 +32,25 @@ const cases = [
   ['untranslated expression', { 'features/chat/r.tsx': "const title = <Text>{'Send'}</Text>;" }],
   ['untranslated attribute', { 'features/chat/r.tsx': 'const a = <Action label="Send" />;' }],
   ['missing translation', { 'i18n/messages.ts': "const messages = { save: ['Save'] };" }],
-  ['translation parameters differ', { 'i18n/messages.ts': "const messages = { x: ['Hi {you}', '你好 {name}'] };" }],
+  [
+    'translation parameters differ',
+    { 'i18n/messages.ts': "const messages = { x: ['Hi {you}', '你好 {name}'] };" },
+  ],
 ];
 for (const [index, [failure, files]] of cases.entries()) {
-  test('rejects ' + failure + ' (' + index + ')', () => {
-    assert.ok(verifySources(new Map(Object.entries(files))).some((error) => error.includes(failure)));
+  test(`rejects ${failure} (${index})`, () => {
+    assert.ok(
+      verifySources(new Map(Object.entries(files))).some((error) => error.includes(failure)),
+    );
   });
 }
 
 test('allows layout and physical dimensions that depend on the screen', () => {
-  const sources = new Map([['features/chat/r.tsx', 'const style = {flex: 1, width: screenWidth / 2, padding: space.medium};']]);
+  const sources = new Map([
+    [
+      'features/chat/r.tsx',
+      'const style = {flex: 1, width: screenWidth / 2, padding: space.medium};',
+    ],
+  ]);
   assert.deepEqual(verifySources(sources), []);
 });

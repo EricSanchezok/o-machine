@@ -12,8 +12,11 @@ const metadata = new Set([
   'firebase_analytics_collection_enabled',
   'com.google.firebase.messaging.default_notification_channel_id',
   'com.google.firebase.messaging.default_notification_icon',
-  'com.huawei.hms.client.appid', 'push_kit_auto_init_enabled',
-  'com.hihonor.push.app_id', 'com.vivo.push.app_id', 'com.vivo.push.api_key',
+  'com.huawei.hms.client.appid',
+  'push_kit_auto_init_enabled',
+  'com.hihonor.push.app_id',
+  'com.vivo.push.app_id',
+  'com.vivo.push.api_key',
 ]);
 
 function configureManifest(manifest, app, channels) {
@@ -22,20 +25,24 @@ function configureManifest(manifest, app, channels) {
     app[kind] = (app[kind] ?? []).filter((node) => {
       const name = node.$['android:name'];
       if (kind === 'meta-data') return !metadata.has(name);
-      if (kind === 'provider') return ![firebaseInitializer, huaweiInitializer, huaweiDeviceInitializer].includes(name);
+      if (kind === 'provider')
+        return ![firebaseInitializer, huaweiInitializer, huaweiDeviceInitializer].includes(name);
       return !name.startsWith(`${packageName}.`);
     });
   }
-  const connect = (kind, type, actions, exported = false) => app[kind].push({
-    $: { 'android:name': `${packageName}.${type}`, 'android:exported': String(exported) },
-    'intent-filter': [{ action: actions.map((name) => ({ $: { 'android:name': name } })) }],
-  });
-  const set = (name, value, field = 'value') => app['meta-data'].push({
-    $: { 'android:name': name, [`android:${field}`]: value },
-  });
-  const removeProvider = (name) => app.provider.push({
-    $: { 'android:name': name, 'tools:node': 'remove' },
-  });
+  const connect = (kind, type, actions, exported = false) =>
+    app[kind].push({
+      $: { 'android:name': `${packageName}.${type}`, 'android:exported': String(exported) },
+      'intent-filter': [{ action: actions.map((name) => ({ $: { 'android:name': name } })) }],
+    });
+  const set = (name, value, field = 'value') =>
+    app['meta-data'].push({
+      $: { 'android:name': name, [`android:${field}`]: value },
+    });
+  const removeProvider = (name) =>
+    app.provider.push({
+      $: { 'android:name': name, 'tools:node': 'remove' },
+    });
 
   if (channels.fcm) {
     removeProvider(firebaseInitializer);
@@ -43,7 +50,11 @@ function configureManifest(manifest, app, channels) {
     set('firebase_messaging_installation_id_enabled', 'true');
     set('firebase_analytics_collection_enabled', 'false');
     set('com.google.firebase.messaging.default_notification_channel_id', 'roamie.activity');
-    set('com.google.firebase.messaging.default_notification_icon', '@drawable/roamie_notification', 'resource');
+    set(
+      'com.google.firebase.messaging.default_notification_icon',
+      '@drawable/roamie_notification',
+      'resource',
+    );
     connect('service', 'FcmService', ['com.google.firebase.MESSAGING_EVENT']);
   }
   if (channels.huawei) {
@@ -59,7 +70,8 @@ function configureManifest(manifest, app, channels) {
   }
   if (channels.xiaomi) {
     connect('receiver', 'XiaomiReceiver', [
-      'com.xiaomi.mipush.RECEIVE_MESSAGE', 'com.xiaomi.mipush.MESSAGE_ARRIVED',
+      'com.xiaomi.mipush.RECEIVE_MESSAGE',
+      'com.xiaomi.mipush.MESSAGE_ARRIVED',
       'com.xiaomi.mipush.ERROR',
     ]);
   }

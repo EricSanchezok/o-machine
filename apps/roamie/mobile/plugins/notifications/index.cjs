@@ -3,8 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 const {
-  AndroidConfig, withAndroidManifest, withAppBuildGradle, withDangerousMod, withEntitlementsPlist,
-  withInfoPlist, withProjectBuildGradle,
+  AndroidConfig,
+  withAndroidManifest,
+  withAppBuildGradle,
+  withDangerousMod,
+  withEntitlementsPlist,
+  withInfoPlist,
+  withProjectBuildGradle,
 } = require('expo/config-plugins');
 const { readDistribution, writeCatalog } = require('./distribution.cjs');
 const { configureManifest } = require('./manifest.cjs');
@@ -18,24 +23,32 @@ function configureRepositories(contents, channels) {
   if (channels.huawei) repositories.push(['huawei', 'https://developer.huawei.com/repo/']);
   if (channels.honor) repositories.push(['hihonor', 'https://developer.honor.com/repo/']);
   if (!repositories.length) return `${base}\n`;
-  const lines = repositories.map(([group, url]) => `
+  const lines = repositories
+    .map(
+      ([group, url]) => `
     exclusiveContent {
       forRepository { maven { url = uri('${url}') } }
       filter { includeGroupByRegex('com[.]${group}[.].*') }
-    }`).join('');
+    }`,
+    )
+    .join('');
   return `${base}\n${begin}\nallprojects { repositories {${lines}\n} }\n${end}\n`;
 }
 
 function withNotifications(config) {
-  config = withDangerousMod(config, ['android', (mod) => {
-    const { projectRoot, platformProjectRoot } = mod.modRequest;
-    writeCatalog(platformProjectRoot, readDistribution(projectRoot));
-    return mod;
-  }]);
+  config = withDangerousMod(config, [
+    'android',
+    (mod) => {
+      const { projectRoot, platformProjectRoot } = mod.modRequest;
+      writeCatalog(platformProjectRoot, readDistribution(projectRoot));
+      return mod;
+    },
+  ]);
   // expo-localization appends the same resource filter on incremental prebuilds.
   config = withAppBuildGradle(config, (mod) => {
     mod.modResults.contents = mod.modResults.contents.replace(
-      /(^[ \t]*resourceConfigurations \+= \["b\+en", "b\+zh\+Hans"\]\r?\n)\1+/gm, '$1',
+      /(^[ \t]*resourceConfigurations \+= \["b\+en", "b\+zh\+Hans"\]\r?\n)\1+/gm,
+      '$1',
     );
     return mod;
   });
