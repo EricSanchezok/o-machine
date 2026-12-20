@@ -84,6 +84,7 @@ async fn offline_restart_restores_pending_delivery_and_rejects_the_old_pairing()
             .failure();
         assert_eq!(locked.code, FailureCode::VaultLocked);
         assert_eq!(locked.recovery, RecoveryAction::UnlockDevice);
+        assert!(runtime.launch_pairing().await?.is_none());
         assert_eq!(runtime.status().last_error, Some(locked));
         device.vault.locked.store(false, Ordering::Relaxed);
         runtime.on_unlocked().await?;
@@ -133,6 +134,14 @@ async fn offline_restart_restores_pending_delivery_and_rejects_the_old_pairing()
             .ok_or("foreign pairing accepted")?;
         assert_eq!(stale.failure().code, FailureCode::StaleOperation);
         let restored = reopened.pairings().await?.pop().ok_or("missing device")?;
+        assert_eq!(
+            reopened
+                .launch_pairing()
+                .await?
+                .ok_or("missing selection")?
+                .instance_id(),
+            restored.instance_id()
+        );
         let active = reopened.activate(restored.clone()).await?;
         let chat = active.snapshot().await?.chat;
         assert!(matches!(
@@ -142,11 +151,13 @@ async fn offline_restart_restores_pending_delivery_and_rejects_the_old_pairing()
         assert_eq!(chat.outbox[0].content.text, "离线 👋");
         assert_eq!(chat.outbox[0].priority, Priority::Urgent);
         active.discard_unsent(message_id).await?;
+        verify_offline_composition(&active).await?;
         assert!(matches!(
             reopened.remove_pairing(restored).await?,
             RemovalStatus::Complete
         ));
         assert!(device.vault.unlocked()?.is_empty());
+        assert!(reopened.launch_pairing().await?.is_none());
         reopened.shutdown().await?;
         Ok(())
     })
@@ -250,5 +261,22 @@ async fn abandoning_the_initial_shutdown_wait_does_not_abandon_the_worker() -> T
         FailureCode::Closed
     );
     runtime.shutdown().await?;
+    Ok(())
+}
+
+async fn verify_offline_composition(active: &o_machine_roamie_ffi::SessionHandle) -> TestResult {
+    let editor = active.open_composition(None).await?;
+    let key = active
+        .save_composition(None, editor.revision, "新的草稿".into(), None)
+        .await?;
+    active.enqueue_composition(key.clone(), vec![]).await?;
+    assert!(active.open_composition(None).await?.content.text.is_empty());
+    assert!(
+        active
+            .enqueue_composition(key.clone(), vec![])
+            .await
+            .is_err()
+    );
+    active.discard_unsent(key).await?;
     Ok(())
 }

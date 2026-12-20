@@ -23,6 +23,11 @@ pub struct Pairing {
 }
 
 impl Pairing {
+    /// A device-local identity for native navigation. It cannot authorize a request.
+    pub fn instance_id(&self) -> String {
+        format!("{:032x}", u128::from_be_bytes(self.id))
+    }
+
     pub const fn profile(&self) -> &MachineProfile {
         &self.profile
     }
@@ -55,6 +60,45 @@ pub struct Preferences {
 }
 
 impl LocalStore {
+    /// A missing selection is deliberate. Never choose the first sorted profile implicitly.
+    pub fn launch_pairing(&self) -> StorageResult<Option<Pairing>> {
+        let id = self
+            .connection
+            .query_row(
+                "SELECT pairing_id FROM launch_selection WHERE singleton=1",
+                [],
+                |row| row.get::<_, [u8; 16]>(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => Ok(self
+                .pairings()?
+                .into_iter()
+                .find(|pairing| pairing.id == id)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn remember_activation(&mut self, pairing: &Pairing) -> StorageResult<()> {
+        let transaction = self.write()?;
+        pairing.require_current(&transaction)?;
+        transaction.execute(
+            "INSERT INTO launch_selection(singleton, pairing_id) VALUES (1, ?1)
+             ON CONFLICT(singleton) DO UPDATE SET pairing_id=excluded.pairing_id",
+            [pairing.id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn forget_activation(&mut self, pairing: &Pairing) -> StorageResult<()> {
+        self.connection.execute(
+            "DELETE FROM launch_selection WHERE pairing_id=?1",
+            [pairing.id],
+        )?;
+        Ok(())
+    }
+
     /// Register metadata after the host verifies a pairing. Credentials have a separate lifetime.
     pub fn register_pairing(&mut self, profile: MachineProfile) -> StorageResult<Pairing> {
         Self::insert_pairing(&self.connection, random_id()?, profile)

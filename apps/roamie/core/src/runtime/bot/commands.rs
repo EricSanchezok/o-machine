@@ -12,6 +12,7 @@ use crate::{
         blob::{MessageAttachment, UploadedBlob},
         bot::BotActivity,
         chat::MessageDraft,
+        identifiers::LocalMessageId,
         machine::ChannelIdentity,
     },
     runtime::{
@@ -128,6 +129,17 @@ impl BotThread {
         draft: &MessageDraft,
         priority: Priority,
     ) -> RuntimeResult<BotInstruction> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        self.instruction_with_key(draft, priority, u128::from_be_bytes(bytes))
+    }
+
+    fn instruction_with_key(
+        &self,
+        draft: &MessageDraft,
+        priority: Priority,
+        nonce: u128,
+    ) -> RuntimeResult<BotInstruction> {
         self.require_focus()?;
         draft.validate_submission()?;
         for attachment in &draft.attachments {
@@ -136,9 +148,6 @@ impl BotThread {
             }
         }
         let parts = draft.resolved_parts()?;
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).map_err(|_| RuntimeError::RuntimeUnavailable)?;
-        let nonce = u128::from_be_bytes(bytes);
         Ok(BotInstruction {
             channel: self.session.id().channel.clone(),
             request: BotTalkRequest {
@@ -172,6 +181,58 @@ impl BotThread {
             })
         })
         .await
+    }
+
+    /// Persist the immutable instruction before dispatch. A retry after restart
+    /// reuses the same idempotency key, text and uploaded parts.
+    pub async fn send_composition(
+        &self,
+        revision: LocalMessageId,
+        uploads: Vec<UploadedBlob>,
+    ) -> RuntimeResult<BotInstructionReceipt> {
+        self.require_focus()?;
+        let mut draft = self
+            .session
+            .open_composition(Some(self.bot_id.clone()))
+            .await?;
+        if revision != draft.revision || (draft.awaiting_receipt && !uploads.is_empty()) {
+            return Err(RoamieError::StaleOperation.into());
+        }
+        draft.content.attachments.extend(
+            uploads
+                .into_iter()
+                .map(|blob| MessageAttachment::Uploaded { blob }),
+        );
+        let instruction =
+            self.instruction_with_key(&draft.content, Priority::high(), revision.get())?;
+        let bot = self.bot_id.clone();
+        self.session
+            .call(move |session, resources| {
+                resources.store.reserve_instruction(
+                    &session.pairing,
+                    &bot,
+                    revision,
+                    &draft.content,
+                )?;
+                Ok(())
+            })
+            .await?;
+        let receipt = self.send_instruction(&instruction).await?;
+        self.release_composition(revision).await?;
+        Ok(receipt)
+    }
+
+    /// Discard only the local retry. This cannot recall a remote instruction.
+    pub async fn release_composition(&self, revision: LocalMessageId) -> RuntimeResult<()> {
+        let bot = self.bot_id.clone();
+        self.session
+            .call(move |session, resources| {
+                resources
+                    .store
+                    .release_instruction(&session.pairing, &bot, revision)?;
+                Ok(())
+            })
+            .await
     }
 
     pub async fn rename(&self, name: String) -> RuntimeResult<BotActivity> {

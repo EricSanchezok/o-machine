@@ -84,6 +84,11 @@ impl RoamieRuntime {
             .await
     }
 
+    pub async fn launch_pairing(&self) -> RuntimeResult<Option<Pairing>> {
+        self.call(|worker| Ok(worker.resources.store.launch_pairing()?))
+            .await
+    }
+
     /// Supply routes for an existing verified pairing, including profiles created before schema v4.
     /// The new candidates take effect on the next connection. The pinned machine cannot change.
     pub async fn set_endpoints(

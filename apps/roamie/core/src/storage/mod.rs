@@ -7,6 +7,7 @@
 
 mod bot_repo;
 mod codec;
+mod composition;
 mod database;
 mod enrollment;
 mod error;
@@ -19,6 +20,7 @@ mod secret_vault;
 mod session;
 mod settings_repo;
 
+pub use composition::Composition;
 pub use database::LocalStore;
 pub use error::{StorageError, StorageResult};
 pub use outbox_repo::StagedAttachment;

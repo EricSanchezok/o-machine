@@ -176,6 +176,30 @@ impl BotThread {
             .await
     }
 
+    pub async fn send_composition(
+        &self,
+        revision: String,
+        uploads: Vec<UploadedBlob>,
+    ) -> Result<BotInstructionReceipt, BridgeError> {
+        let revision = revision.try_into()?;
+        let uploads = uploads
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?;
+        self.focus
+            .run_while_open(move |thread| async move {
+                Ok(thread.send_composition(revision, uploads).await?.into())
+            })
+            .await
+    }
+
+    pub async fn release_composition(&self, revision: String) -> Result<(), BridgeError> {
+        let revision = revision.try_into()?;
+        self.focus
+            .run_while_open(move |thread| async move { thread.release_composition(revision).await })
+            .await
+    }
+
     pub async fn rename(&self, name: String) -> Result<BotActivity, BridgeError> {
         self.focus
             .run_while_open(move |thread| async move { Ok(thread.rename(name).await?.into()) })

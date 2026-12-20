@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Exercise durable outcomes with real files and independent connections.
+mod composition;
 mod credentials;
 mod delivery;
 mod history;

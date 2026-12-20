@@ -5,6 +5,7 @@
 //! Scoped commands forward to the original mobile session, even after a switch.
 
 use super::SessionHandle;
+use crate::types::MessageDraft;
 use crate::{
     BridgeError,
     executor::execute,
@@ -14,8 +15,67 @@ use crate::{
     },
 };
 
+#[derive(uniffi::Record)]
+pub struct Composition {
+    pub revision: String,
+    pub content: MessageDraft,
+    pub reply_to: Option<String>,
+    pub awaiting_receipt: bool,
+}
+
 #[uniffi::export]
 impl SessionHandle {
+    pub async fn open_composition(
+        &self,
+        bot_id: Option<String>,
+    ) -> Result<Composition, BridgeError> {
+        let draft = self
+            .session
+            .open_composition(bot_id.map(TryInto::try_into).transpose()?)
+            .await?;
+        Ok(Composition {
+            revision: draft.revision.into(),
+            content: draft.content.into(),
+            reply_to: draft.reply_to.map(Into::into),
+            awaiting_receipt: draft.awaiting_receipt,
+        })
+    }
+
+    pub async fn save_composition(
+        &self,
+        bot_id: Option<String>,
+        revision: String,
+        text: String,
+        reply_to: Option<String>,
+    ) -> Result<String, BridgeError> {
+        Ok(self
+            .session
+            .save_composition(
+                bot_id.map(TryInto::try_into).transpose()?,
+                revision.try_into()?,
+                text,
+                reply_to.map(TryInto::try_into).transpose()?,
+            )
+            .await?
+            .into())
+    }
+
+    pub async fn enqueue_composition(
+        &self,
+        revision: String,
+        media: Vec<StagedAttachment>,
+    ) -> Result<MessageEnqueueReceipt, BridgeError> {
+        let parts = media
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?;
+        Ok(self
+            .session
+            .enqueue_composition(revision.try_into()?, parts)
+            .await?
+            .into())
+    }
+
     pub async fn snapshot(&self) -> Result<SessionSnapshot, BridgeError> {
         let session = self.session.clone();
         execute(async move { Ok(session.snapshot().await?.into()) }).await

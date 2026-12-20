@@ -30,6 +30,7 @@ async fn assert_stopped(
     assert_eq!(status.last_error, Some(error.into()));
     let env = status.environment.ok_or("missing terminal status")?;
     assert_eq!(env.authentication, authentication);
+    assert!(connected.runtime.launch_pairing().await?.is_none());
     assert_eq!(env.data, ConnectionState::Disconnected);
     assert_eq!(env.signal, ConnectionState::Disconnected);
     connected.runtime.on_network_path_changed().await?;

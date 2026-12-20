@@ -19,7 +19,9 @@ use super::{
 use crate::{
     ChatSession, RoamieError,
     contract::{
-        connection::SessionEnvironment, delivery::ChannelRecovery, identifiers::ChannelEventId,
+        connection::SessionEnvironment,
+        delivery::ChannelRecovery,
+        identifiers::{ChannelEventId, LocalMessageId},
         machine::SessionId,
     },
 };
@@ -27,7 +29,7 @@ use crate::{
 /// Read-only projection plus the last committed queue. Mutate through the storage owner.
 pub struct StoredSession {
     chat: Option<ChatSession>,
-    pairing: Pairing,
+    pub(super) pairing: Pairing,
     revision: i64,
     queue: Queue,
 }
@@ -132,6 +134,16 @@ impl LocalStore {
         media: &[StagedAttachment],
         apply: impl FnOnce(&mut ChatSession) -> crate::Result<T>,
     ) -> StorageResult<T> {
+        self.commit_transition(session, media, None, apply)
+    }
+
+    pub(super) fn commit_transition<T>(
+        &mut self,
+        session: &mut StoredSession,
+        media: &[StagedAttachment],
+        submitted_revision: Option<LocalMessageId>,
+        apply: impl FnOnce(&mut ChatSession) -> crate::Result<T>,
+    ) -> StorageResult<T> {
         outbox_repo::validate_attachments(media)?;
         let mut chat = session.chat.take().ok_or(StorageError::ReloadRequired)?;
         let previous = chat.version().clone();
@@ -159,6 +171,17 @@ impl LocalStore {
             let next = queue_snapshot(&chat);
             let transaction = self.write()?;
             let revision = session.advance_checkpoint(&transaction, cursor, cursor)?;
+            if let Some(submitted) = submitted_revision {
+                // A different writer may have edited the draft since it was read.
+                // Consume it only in the transaction that admits its exact message.
+                let retired = transaction.execute(
+                    "DELETE FROM compositions WHERE pairing_id=?1 AND recipient='' AND local_id=?2",
+                    params![session.pairing.id, submitted.get().to_be_bytes()],
+                )?;
+                if retired != 1 || !next.contains_key(&submitted) {
+                    return Err(RoamieError::StaleOperation.into());
+                }
+            }
             outbox_repo::save_changes(
                 &transaction,
                 &session.pairing,

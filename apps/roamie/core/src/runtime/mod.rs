@@ -9,6 +9,7 @@ mod blob;
 mod bot;
 mod channels;
 mod chat;
+mod composition;
 mod control;
 mod downloads;
 mod error;

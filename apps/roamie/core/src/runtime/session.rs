@@ -78,6 +78,7 @@ impl Session {
             environment,
             resources.config.history_window,
         )?;
+        resources.store.remember_activation(&pairing)?;
         let transport =
             connect.then(|| Transport::start(client, pairing.profile().clone(), &resources.config));
         Ok(Self {
@@ -156,6 +157,7 @@ impl Session {
         environment.data = ConnectionState::Disconnected;
         if let Some(authentication) = error.and_then(RuntimeError::authentication_failure) {
             environment.authentication = authentication;
+            resources.store.forget_activation(&self.pairing)?;
         } else if self.recovery.retry_at.is_some() && resources.host.can_connect() {
             environment.data = ConnectionState::Reconnecting;
         }

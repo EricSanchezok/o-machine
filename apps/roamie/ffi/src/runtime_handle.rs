@@ -13,6 +13,7 @@ mod media;
 
 use audio::dispatch_audio;
 pub use bot::*;
+pub use chat::Composition;
 pub use control::*;
 pub use media::*;
 
@@ -59,6 +60,10 @@ pub struct StatusSubscription {
 
 #[uniffi::export]
 impl PairingHandle {
+    pub fn instance_id(&self) -> String {
+        self.pairing.instance_id()
+    }
+
     pub fn profile(&self) -> MachineProfile {
         self.pairing.profile().into()
     }
@@ -137,6 +142,14 @@ impl RoamieRuntimeHandle {
         let pairing =
             execute(async move { runtime.pair(&uri, platform.into(), device_label).await }).await?;
         Ok(self.bind(pairing))
+    }
+
+    pub async fn launch_pairing(&self) -> Result<Option<Arc<PairingHandle>>, BridgeError> {
+        Ok(self
+            .runtime
+            .launch_pairing()
+            .await?
+            .map(|pairing| self.bind(pairing)))
     }
 
     pub async fn pairings(&self) -> Result<Vec<Arc<PairingHandle>>, BridgeError> {

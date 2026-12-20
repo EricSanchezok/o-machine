@@ -22,6 +22,14 @@ Monitor the status subscription for a fresh session and obtain its handle with `
 
 The SDK verifies a live machine challenge and pins the endpoint identity. For Control-capable tokens the runtime also compares the source and machine returned by `token.whoami`. Data-only tokens rely on the source assigned at redemption and the pairing's private vault slot. Never substitute a token from another source. A failed credential check, revocation or identity mismatch on Data, Signal, Control or media requests stops both connections and automatic recovery for the current session. A denied optional request leaves chat available.
 
+### Cold start and drafts
+
+Use `launch_pairing` after opening the worker. A successful local activation remembers its pairing instance. Authentication failure and removal forget that selection. An empty selection requires an explicit choice. A weak network never selects a different machine. See [phone entry paths](mobile/README.md#enter-and-return).
+
+Open a [composition](core/src/storage/composition.rs) with the selected Bot ID or `None` for the paired channel. Serialize saves, keep the returned revision and flush outstanding edits before send. The key changes on every save. On a stale revision, reopen the editor before applying another edit. Text and the main channel's quote survive restart. Temporary file selections belong to the native host until submission.
+
+Use `enqueue_composition` to retire a main draft and stage its exact attachments in the same transaction. Independent voice messages keep the editor intact. Use the focused Bot's `send_composition` to persist its instruction before dispatch. If the receipt is missing, reopen the locked composition and retry with no additional uploads. An explicit `release_composition` discards the local retry, with no effect on remote work.
+
 ### Deliver and observe
 
 Pass a stable local message ID to [`enqueue`](core/src/runtime/chat.rs). Its receipt confirms the local commit. The worker requests history from the durable cursor, uploads staged content and sends queued messages in insertion order. A retry preserves the original key. Isolated refusals remain visible for `discard_unsent`. On an interrupted write, refresh the session and check that ID before resubmission.
