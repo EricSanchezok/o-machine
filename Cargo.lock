@@ -3302,12 +3302,29 @@ dependencies = [
 name = "om-ext-push"
 version = "0.1.1"
 dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "chacha20poly1305",
+ "clap",
  "gateway",
  "host",
+ "jiff",
  "kernel",
  "proto",
+ "rand 0.10.4",
+ "reqwest 0.13.5",
  "sdk",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "storage",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

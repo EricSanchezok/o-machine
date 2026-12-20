@@ -4,7 +4,7 @@ schema_version = 2
 package = "omachine/push"
 version = "0.1.1"
 name = "Push Notification Broker"
-description = "Pure-Rust remote push notification broker (APNs, FCM, UnifiedPush, WebPush, and zero-plaintext Push Relay) waking offline mobile and web clients from SignalBus events"
+description = "Private per-installation mobile notification delivery through a configured relay"
 protocol = "om-ext/1"
 api_level = 1
 
@@ -21,9 +21,17 @@ pass_env = []
 upcalls = ["control", "signal"]
 control_provide = ["$self"]
 signal_emit = ["$self"]
-syscalls = ["storage", "timeline_read"]
+syscalls = ["storage", "timeline_read", "secrets"]
 
 [config]
 schema_version = 1
 reload = "hot"
 test_action = "$self.test_config"
+
+[[config.fields]]
+key = "relay_origin"
+type = "string"
+title = "Roamie relay origin"
+description = "HTTPS origin of the distributor or self-hosted relay. Leave empty to disable remote delivery."
+default = ""
+max_len = 512

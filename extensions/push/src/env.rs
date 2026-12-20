@@ -2,13 +2,24 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Single authoritative process environment registry for `om-ext-push` (`oms-ext-push` and
-//! `om-push`).
-//!
-//! Architectural invariant: this module is the only file in `extensions/push/src/` permitted to
-//! read `std::env` (enforced deterministically by `scripts/verify-rust-hygiene.mjs`).
+//! Read only the standard extension process and companion CLI environments.
 
-pub use host::env::EnvVarSpec;
+#[cfg(feature = "host")]
+use sdk::daemon::ExtensionRuntimeEnv;
 
-/// Authoritative `OMACHINE_PUSH_*` environment variable descriptors for `om-ext-push`.
-pub const ENV_SPECS: &[EnvVarSpec] = &[];
+#[cfg(feature = "host")]
+pub const ENV_SPECS: &[host::env::EnvVarSpec] = sdk::daemon::DAEMON_ENV_SPECS;
+
+#[cfg(feature = "cli")]
+pub const CLI_ENV_SPECS: &[host::env::EnvVarSpec] = sdk::cli::CLI_ENV_SPECS;
+
+#[cfg(feature = "host")]
+pub fn load_environment() -> Result<ExtensionRuntimeEnv, &'static str> {
+    sdk::daemon::load_daemon_env_from(|name| std::env::var(name).ok())
+        .map_err(|_| "Push must be started by OMS")
+}
+
+#[cfg(feature = "cli")]
+pub fn is_json_env_set() -> bool {
+    sdk::cli::ExtensionCliTarget::is_json_env_set_from(|key| std::env::var(key).ok())
+}

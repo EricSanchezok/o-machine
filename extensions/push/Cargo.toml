@@ -21,12 +21,12 @@ required-features = ["host"]
 name = "om-push"
 path = "src/bin/om_push.rs"
 test = false
-required-features = ["client"]
+required-features = ["cli"]
 
 [[test]]
 name = "unit"
 path = "tests/unit/main.rs"
-required-features = ["host"]
+required-features = ["host", "cli"]
 
 [[test]]
 name = "integration"
@@ -34,17 +34,36 @@ path = "tests/integration/main.rs"
 required-features = ["host", "client"]
 
 [features]
-default = ["host", "client"]
-ext-client = ["sdk/ext"]
-client = ["sdk/ext-cli", "host/tui"]
-host = ["ext-client", "sdk/ext-daemon", "host/process"]
+default = ["host", "cli"]
+ext-client = ["client"]
+client = ["sdk/client", "dep:reqwest"]
+cli = ["client", "dep:clap", "dep:tokio", "sdk/ext-cli", "host/tui"]
+host = ["dep:host", "dep:async-trait", "dep:jiff", "dep:tokio", "dep:reqwest", "sdk/ext-daemon", "host/process"]
 
 [dependencies]
 proto.workspace = true
-host.workspace = true
-sdk = { workspace = true, default-features = false, features = ["client"] }
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rand.workspace = true
+url.workspace = true
+zeroize.workspace = true
+chacha20poly1305.workspace = true
+subtle = "2.6"
+thiserror.workspace = true
+clap = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+host = { workspace = true, optional = true }
+sdk = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true, features = ["json"] }
+jiff = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "signal"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+toml.workspace = true
+axum.workspace = true
 gateway = { workspace = true, features = ["server"] }
 kernel.workspace = true
 storage = { workspace = true, features = ["in-memory"] }

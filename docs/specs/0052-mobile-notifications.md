@@ -25,4 +25,6 @@ Test duplicate and late events, two devices sharing one source, revocation, addr
 
 ## Evidence
 
-Implementation and platform validation pending.
+- Built, packaged and installed the [broker](../../extensions/push/README.md) on an isolated OMS. Verified the disabled initial state, a negative health probe and rejection of extra status fields.
+- The loopback gateway test runs the real extension with two operator credentials sharing a source and a third on a different source. A recording relay observes one encrypted wake-up for the background device. Backfill, other channels, echoes, duplicate facts and interrupted replies are ignored. Only the original installation can consume that receipt once. Revocation pauses both installations until each reauthenticates.
+- Unit tests cover malformed hints, stale registrations, rotation, unknown outcomes, finite retries, quiet windows through a repeated daylight-saving hour and paused recovery. These results cover the OMS boundary only.
