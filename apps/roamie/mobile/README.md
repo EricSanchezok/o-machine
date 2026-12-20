@@ -12,6 +12,10 @@ Roamie opens on a conversation. A person can keep reading while a task runs, sen
 | Alert, widget or live activity | Resolve the original installation, pairing and target, then load current data | Explain missing access or offline verification. Never substitute the current Bot or a new pairing. |
 | Shared file or text | Review the content, machine and destination | Permit cancellation, expire temporary files and require confirmation before submitting anything. |
 
+Account for names shared by different pairings. The phone shows a channel identifier when several connections to a machine share its name. For different machines with the same name it adds a machine ID suffix, expanding a conflicting suffix to the full ID. These labels follow the connection through share review and removal. Only the pairing instance identifies an operation or draft.
+
+The QR and paste flows present the same review. If camera permission is denied, the screen offers pasting as the primary action. On Android the scanner excludes its preview from screenshots, follows device rotation and can be dismissed without scanning. Recheck expiry when the review returns from the background. Rust checks again before redemption.
+
 ## Daily paths
 
 - The main heading names the machine. Open the side menu to switch machines or reach Bots, services, settings and diagnostics. Data-only users can continue reading and writing to their channel without access to Control.

@@ -67,7 +67,7 @@ export function SpeechSettings({
       t('shared'),
       t('saveChange', {
         field: t('voice'),
-        name: home.machine.display_name,
+        name: home.machine.label,
         before: selected.saved_voice ?? selected.voice,
         after: next,
       }),

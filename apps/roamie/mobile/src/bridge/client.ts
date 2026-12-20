@@ -5,6 +5,7 @@
 import { type NativeModule, requireNativeModule } from 'expo';
 import type { Request } from './actions';
 import type { BotUpdate } from './botReading';
+import { labelMachines } from './home';
 import type { ServiceOperations } from './services';
 import type {
   AudioState,
@@ -15,6 +16,7 @@ import type {
   Home,
   InputSource,
   LocalFile,
+  Pairing,
   PairingPreview,
   VoiceCommand,
 } from './types';
@@ -124,7 +126,10 @@ export async function service<K extends keyof ServiceOperations>(
 }
 
 export async function readHome(): Promise<Home> {
-  return JSON.parse(await native.readHome());
+  const home: Omit<Home, 'machines'> & { machines: Pairing[] } = JSON.parse(
+    await native.readHome(),
+  );
+  return { ...home, machines: labelMachines(home.machines) };
 }
 
 export function observeBot(

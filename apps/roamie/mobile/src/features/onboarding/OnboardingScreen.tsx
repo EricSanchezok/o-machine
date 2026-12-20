@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ScrollView, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { native } from '../../bridge/client';
+import { failureCode } from '../../bridge/failure';
 import { useCommand } from '../../bridge/operations';
 import type { PairingPreview } from '../../bridge/types';
 import { Action } from '../../design/primitives/Action';
@@ -16,6 +17,8 @@ import { useTheme } from '../../design/Theme';
 import { radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
+
+type PairingSource = 'scan' | 'paste' | 'link';
 
 export function OnboardingScreen({
   back,
@@ -30,10 +33,11 @@ export function OnboardingScreen({
   consumeLink: () => void;
   paired: () => void;
 }) {
-  const { t, language } = useLanguage();
-  const { colors } = useTheme();
+  const { t } = useLanguage();
   const [preview, setPreview] = useState<(PairingPreview & { fromLink: boolean }) | null>(null);
   const { busy, run } = useCommand();
+  const [reading, setReading] = useState<PairingSource>();
+  const [cameraDenied, setCameraDenied] = useState(false);
   const handled = useRef<string | null>(null);
   const pending = useRef<string | null>(null);
   const mounted = useRef(true);
@@ -49,11 +53,13 @@ export function OnboardingScreen({
   }, []);
 
   const begin = useCallback(
-    (source: 'scan' | 'paste' | 'link') =>
+    (source: PairingSource) =>
       run(async () => {
         const fromLink = source === 'link';
+        setReading(source);
         try {
           const result = await native.previewPairing(source, fromLink ? link : null);
+          if (source === 'scan') setCameraDenied(false);
           if (!result) {
             if (fromLink) consumeLink();
             return;
@@ -66,7 +72,13 @@ export function OnboardingScreen({
           setPreview({ ...result, fromLink });
         } catch (error) {
           if (fromLink) consumeLink();
+          if (source === 'scan' && failureCode(error) === 'permission_required') {
+            setCameraDenied(true);
+            return;
+          }
           throw error;
+        } finally {
+          setReading(undefined);
         }
       }),
     [run, link, consumeLink],
@@ -102,11 +114,11 @@ export function OnboardingScreen({
       >
         <View
           style={{
-            flex: 1,
+            flexGrow: 1,
             alignItems: 'center',
             justifyContent: 'center',
             gap: space.regular,
-            paddingVertical: space.hero,
+            paddingVertical: space.section,
           }}
         >
           <RoamieAvatar visible={visible && !preview} size={118} />
@@ -116,16 +128,21 @@ export function OnboardingScreen({
           <Text variant="title" style={{ marginTop: space.section, textAlign: 'center' }}>
             {t('connectTitle')}
           </Text>
-          <Text tone="secondary" style={{ textAlign: 'center', maxWidth: 340 }}>
-            {t('connectHint')}
+          <Text
+            tone="secondary"
+            accessibilityLiveRegion="polite"
+            style={{ textAlign: 'center', maxWidth: 340 }}
+          >
+            {t(cameraDenied ? 'connectWithoutCamera' : 'connectHint')}
           </Text>
         </View>
         <View style={{ gap: space.medium, width: '100%', maxWidth: 420, alignSelf: 'center' }}>
           <Action
             label={t('scan')}
             icon={QrCode}
-            tone="primary"
-            busy={busy}
+            tone={cameraDenied ? 'surface' : 'primary'}
+            busy={reading === 'scan'}
+            disabled={busy}
             testID="scan-ticket"
             onPress={() => begin('scan')}
             style={{ minHeight: size.bar }}
@@ -133,44 +150,107 @@ export function OnboardingScreen({
           <Action
             label={t('paste')}
             icon={ClipboardPaste}
-            tone="surface"
+            tone={cameraDenied ? 'primary' : 'surface'}
+            busy={reading === 'paste'}
             disabled={busy}
             testID="paste-ticket"
             onPress={() => begin('paste')}
             style={{ minHeight: size.bar }}
           />
+          {cameraDenied && (
+            <Action
+              label={t('openSettings')}
+              tone="plain"
+              disabled={busy}
+              onPress={() => native.openSettings()}
+            />
+          )}
+          {busy && (!reading || reading === 'link') && (
+            <Text accessibilityLiveRegion="polite" tone="secondary" style={{ textAlign: 'center' }}>
+              {t('connecting')}
+            </Text>
+          )}
         </View>
       </ScrollView>
       {preview && (
-        <Sheet title={t('verify')} dismiss={() => resolve(false)}>
-          <Text variant="detail" tone="secondary">
-            {t('verifyHint')}
-          </Text>
-          <View
-            style={{
-              backgroundColor: colors.raised,
-              padding: space.regular,
-              borderRadius: radius.medium,
-              gap: space.small,
-            }}
-          >
-            <Text selectable variant="code">
-              {preview.machine_id}
-            </Text>
-            <Text tone="secondary" variant="detail">
-              {t('expires', { time: formatMoment(preview.expires_at_ms, language) })}
-            </Text>
-          </View>
-          <Action
-            label={t('connect')}
-            icon={ShieldCheck}
-            tone="primary"
-            testID="confirm-pair"
-            busy={busy}
-            onPress={() => resolve(true)}
-          />
-        </Sheet>
+        <PairingReview
+          key={preview.id}
+          preview={preview}
+          visible={visible}
+          busy={busy}
+          resolve={resolve}
+        />
       )}
     </Page>
+  );
+}
+
+function PairingReview({
+  preview,
+  visible,
+  busy,
+  resolve,
+}: {
+  preview: PairingPreview;
+  visible: boolean;
+  busy: boolean;
+  resolve: (accept: boolean) => void;
+}) {
+  const { t, language } = useLanguage();
+  const { colors } = useTheme();
+  const expiresAt = preview.expires_at_ms;
+  const [expired, setExpired] = useState(() => expiresAt <= Date.now());
+
+  // Background timers may be suspended. Recheck on return, and leave the
+  // authoritative deadline check to the runtime immediately before pairing.
+  useEffect(() => {
+    if (!visible || expired) return;
+    let timer: ReturnType<typeof setTimeout>;
+    function checkExpiry() {
+      const remaining = expiresAt - Date.now();
+      if (remaining <= 0) setExpired(true);
+      else timer = setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647));
+    }
+    checkExpiry();
+    return () => clearTimeout(timer);
+  }, [visible, expiresAt, expired]);
+
+  return (
+    <Sheet title={t('verify')} dismiss={() => resolve(false)}>
+      <Text variant="detail" tone="secondary">
+        {t('verifyHint')}
+      </Text>
+      <View
+        style={{
+          backgroundColor: colors.raised,
+          padding: space.regular,
+          borderRadius: radius.medium,
+          gap: space.small,
+        }}
+      >
+        <Text selectable variant="code">
+          {preview.machine_id}
+        </Text>
+        <Text
+          accessibilityLiveRegion="polite"
+          tone={expired ? 'danger' : 'secondary'}
+          variant="detail"
+        >
+          {expired ? t('expiredTicket') : t('expires', { time: formatMoment(expiresAt, language) })}
+        </Text>
+      </View>
+      {expired ? (
+        <Action label={t('done')} tone="primary" busy={busy} onPress={() => resolve(false)} />
+      ) : (
+        <Action
+          label={t('connect')}
+          icon={ShieldCheck}
+          tone="primary"
+          testID="confirm-pair"
+          busy={busy}
+          onPress={() => resolve(true)}
+        />
+      )}
+    </Sheet>
   );
 }

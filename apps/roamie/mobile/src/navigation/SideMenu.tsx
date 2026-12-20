@@ -38,7 +38,7 @@ export function SideMenu({
       <Group>
         <Row
           icon={MonitorSmartphone}
-          title={machine.display_name}
+          title={machine.label}
           detail={t('machines')}
           trailing={<ChevronRight color={colors.secondary} size={size.smallIcon} />}
           onPress={() => open('machines')}

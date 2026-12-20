@@ -100,7 +100,7 @@ export function VoiceScreen({
 
   return (
     <Page
-      title={home.machine.display_name}
+      title={home.machine.label}
       scroll={false}
       footer={controls}
       action={<Action iconOnly icon={ChevronDown} label={t('collapse')} onPress={minimize} />}

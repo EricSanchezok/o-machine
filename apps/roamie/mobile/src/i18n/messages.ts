@@ -104,6 +104,18 @@ export const messages = {
   chooseMachine: ['Choose a machine', '选择机器'],
   selected: ['Selected', '已选中'],
   noMachine: ['No machine selected', '未选择机器'],
+  connectWithoutCamera: [
+    'Scanning needs camera access. You can also copy the pairing link and paste it here.',
+    '扫码需要相机权限。你也可以复制配对链接，在这里粘贴。',
+  ],
+  expiredTicket: [
+    'This code has expired. Create a new one on your machine.',
+    '配对码已过期，请在机器上重新生成。',
+  ],
+  alreadyPaired: [
+    'This channel is already paired. Select the existing connection in Machines.',
+    '这个频道已配对，请从机器列表选择已有连接。',
+  ],
 
   // Chat and media
   sayHello: ['What’s on your mind?', '想聊点什么？'],

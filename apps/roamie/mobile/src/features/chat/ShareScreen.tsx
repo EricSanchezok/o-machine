@@ -61,26 +61,22 @@ export function ShareScreen({ home, share, close }: ShareProps) {
   }, [sheet, cancel, dismiss]);
 
   function confirm() {
-    showDialog(
-      t('shareWith', { name: recipient, machine: machine.display_name }),
-      machine.machine_id,
-      [
-        { text: t('cancel'), style: 'cancel' },
-        {
-          text: t('send'),
-          onPress: () =>
-            run(async () => {
-              try {
-                await native.resolveShare(share.id, generation, bot?.bot_id ?? null, original);
-                close(bot);
-              } catch {
-                close();
-                showDialog(t('shareFailed'));
-              }
-            }),
-        },
-      ],
-    );
+    showDialog(t('shareWith', { name: recipient, machine: machine.label }), machine.machine_id, [
+      { text: t('cancel'), style: 'cancel' },
+      {
+        text: t('send'),
+        onPress: () =>
+          run(async () => {
+            try {
+              await native.resolveShare(share.id, generation, bot?.bot_id ?? null, original);
+              close(bot);
+            } catch {
+              close();
+              showDialog(t('shareFailed'));
+            }
+          }),
+      },
+    ]);
   }
 
   return (
@@ -103,7 +99,7 @@ export function ShareScreen({ home, share, close }: ShareProps) {
       </Text>
       <View>
         <Row
-          title={machine.display_name}
+          title={machine.label}
           icon={Monitor}
           detail={machine.machine_id}
           onPress={() => setSheet('machine')}
@@ -141,7 +137,7 @@ export function ShareScreen({ home, share, close }: ShareProps) {
           {home.machines.map((item) => (
             <Row
               key={item.instance_id}
-              title={item.display_name}
+              title={item.label}
               detail={item.machine_id}
               icon={item.instance_id === home.active ? Check : Monitor}
               onPress={() => {

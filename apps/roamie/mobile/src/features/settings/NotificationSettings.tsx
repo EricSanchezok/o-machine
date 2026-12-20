@@ -43,7 +43,7 @@ export function NotificationSettings({ home, back }: { home: ActiveHome; back: (
         <Action icon={RefreshCw} iconOnly busy={loading} label={t('refresh')} onPress={refresh} />
       }
     >
-      <Text variant="heading">{home.machine.display_name}</Text>
+      <Text variant="heading">{home.machine.label}</Text>
       {!home.machine.control ? (
         <Text tone="secondary">{t('noControl')}</Text>
       ) : error ? (
@@ -96,7 +96,7 @@ export function NotificationSettings({ home, back }: { home: ActiveHome; back: (
             <NotificationRegistration
               directory={directory}
               generation={generation}
-              machine={home.machine.display_name}
+              machine={home.machine.label}
               refresh={refresh}
               loading={loading || busy}
             />

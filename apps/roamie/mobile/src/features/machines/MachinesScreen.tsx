@@ -31,7 +31,7 @@ export function MachinesScreen({
   const { colors } = useTheme();
   const { run, busy } = useCommand();
   function remove(machine: Machine) {
-    showDialog(t('disconnect'), t('removeConfirmation', { name: machine.display_name }), [
+    showDialog(t('disconnect'), t('removeConfirmation', { name: machine.label }), [
       { text: t('cancel'), style: 'cancel' },
       {
         text: t('remove'),
@@ -51,7 +51,7 @@ export function MachinesScreen({
           <Group key={machine.instance_id}>
             <View style={{ flexDirection: 'row', alignItems: 'center', paddingRight: space.small }}>
               <Row
-                title={machine.display_name}
+                title={machine.label}
                 style={{ flex: 1 }}
                 disabled={busy}
                 accessibilityState={{ selected: current }}

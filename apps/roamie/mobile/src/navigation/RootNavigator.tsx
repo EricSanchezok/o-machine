@@ -297,7 +297,7 @@ function ConversationNavigator({
             <ServiceScreen
               generation={generation}
               target={route.service}
-              machineName={home.machine.display_name}
+              machineName={home.machine.label}
               back={back}
             />
           );

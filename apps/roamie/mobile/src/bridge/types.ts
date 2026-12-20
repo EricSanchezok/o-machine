@@ -3,13 +3,14 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Decimal identifiers stay strings, including 128-bit editor revisions.
-export type Machine = {
+export type Pairing = {
   instance_id: string;
   display_name: string;
   machine_id: string;
   source_id: string;
   control: boolean;
 };
+export type Machine = Pairing & { label: string };
 export type PairingPreview = { id: string; machine_id: string; expires_at_ms: number };
 export type Connection = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 export type BlobInfo = { blob_id: string; mime: string; name: string | null };

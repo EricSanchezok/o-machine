@@ -67,7 +67,7 @@ export function ConversationDetailsScreen({ home, back }: { home: ActiveHome; ba
       <Group title={t('main')}>
         <ProgressChoice home={home} bot={null} />
       </Group>
-      <Group title={home.machine.display_name}>
+      <Group title={home.machine.label}>
         {!control && <Row title={t('limited')} detail={t('conversationOnlyNote')} />}
         <Row title={t('dataChannel')} detail={t(environment.data)} />
         {control && <Row title={t('signals')} detail={t(environment.signal)} />}

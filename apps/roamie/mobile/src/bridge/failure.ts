@@ -16,9 +16,11 @@ export function failureCode(error: unknown) {
 export function failureTitle(error: unknown) {
   switch (failureCode(error)) {
     case 'invalid_pairing_ticket':
-    case 'pairing_ticket_expired':
-    case 'already_paired':
       return 'badTicket';
+    case 'pairing_ticket_expired':
+      return 'expiredTicket';
+    case 'already_paired':
+      return 'alreadyPaired';
     case 'token_revoked':
     case 'authentication_expired':
     case 'machine_identity_mismatch':

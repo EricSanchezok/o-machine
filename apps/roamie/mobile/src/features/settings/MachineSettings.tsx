@@ -33,7 +33,7 @@ export function MachineSettings({ home, back, speech }: ScreenProps) {
   const [pending, setPending] = useState<Change>();
   const [notice, setNotice] = useState<'saved' | 'changed' | 'unknownOutcome'>();
   const field = (slot: ModelSlot) => t(slot === 'default' ? 'defaultModel' : 'botModel');
-  const name = home.machine.display_name;
+  const name = home.machine.label;
   function confirm(current: ModelSettings, change: Change) {
     const { slot, target } = change;
     const expected = slot === 'default' ? current.default_model : current.bot_model;

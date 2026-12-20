@@ -144,7 +144,7 @@ export function ChatScreen({
       title={
         constrained
           ? [
-              machine.display_name,
+              machine.label,
               status !== 'connected' && t(status),
               calling && t(muted ? 'muted' : 'handsFree'),
             ]
@@ -172,7 +172,7 @@ export function ChatScreen({
             testID="menu"
           />
           <Action
-            label={machine.display_name}
+            label={machine.label}
             onPress={details}
             style={{ flexShrink: 1, gap: space.hair, paddingHorizontal: space.small }}
           >
@@ -180,8 +180,8 @@ export function ChatScreen({
               {!keyboard && !compact && (
                 <RoamieAvatar state={avatar} size={54} visible={visible && !selected} />
               )}
-              <Text variant="action" numberOfLines={1}>
-                {machine.display_name}
+              <Text variant="action" numberOfLines={1} ellipsizeMode="middle">
+                {machine.label}
               </Text>
               {status !== 'connected' && (
                 <Text tone="secondary" variant="caption">
@@ -444,7 +444,7 @@ export function ChatScreen({
         control={machine.control}
         quote={quote(editor.replyTo)}
         submitted={goToLatest}
-        placeholder={t('ask', { name: machine.display_name })}
+        placeholder={t('ask', { name: machine.label })}
         voice={machine.control ? voice : undefined}
         playing={!calling && session.voice.playback.state === 'playing'}
         voiceInput={machine.control && !calling ? preferences.voiceInput : undefined}

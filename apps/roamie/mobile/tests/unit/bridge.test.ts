@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Editor } from '../../src/bridge/editor';
 import { failureTitle } from '../../src/bridge/failure';
-import { connectedHome, HomeReader } from '../../src/bridge/home';
+import { connectedHome, HomeReader, labelMachines } from '../../src/bridge/home';
 import type { Draft, Home, Session } from '../../src/bridge/types';
 
 function unexpected(): never {
@@ -31,6 +31,7 @@ function home(generation: string, revision: number): Home {
         source_id: 'phone',
         machine_id: 'A',
         display_name: 'Atelier',
+        label: 'Atelier',
         control: true,
       },
     ],
@@ -40,6 +41,33 @@ function home(generation: string, revision: number): Home {
     session: { generation, revision } as Session,
   };
 }
+
+test('name collisions reveal the channel and machine without renumbering on reorder', () => {
+  const phone = home('5', 0).machines[0];
+  const tablet = { ...phone, instance_id: 'tablet', source_id: 'tablet', display_name: 'atelier' };
+  const remote = { ...phone, instance_id: 'other', machine_id: 'om1_otherabc123' };
+  const twin = { ...phone, instance_id: 'twin', machine_id: 'om1_twinabc123' };
+  const solo = { ...phone, instance_id: 'one', machine_id: 'B', display_name: 'Foundry' };
+  const pairings = [phone, tablet, remote, twin, solo];
+  const labeled = labelMachines(pairings);
+  assert.deepEqual(
+    labeled.map(({ label }) => label),
+    [
+      'Atelier · phone · A',
+      'atelier · tablet · A',
+      'Atelier · om1_otherabc123',
+      'Atelier · om1_twinabc123',
+      'Foundry',
+    ],
+  );
+  assert.deepEqual(labelMachines([...pairings].reverse()).reverse(), labeled);
+  assert.equal(labelMachines([phone])[0].label, 'Atelier');
+  assert.deepEqual(
+    labelMachines([phone, tablet]).map(({ label }) => label),
+    ['Atelier · phone', 'atelier · tablet'],
+  );
+  assert.equal(labelMachines([phone, remote])[1].label, 'Atelier · abc123');
+});
 
 test('home matches a pairing instance, never a reused display name or a removed channel', () => {
   const view = home('5', 0);
@@ -196,6 +224,9 @@ test('a failed compare-and-save never authorizes a stale send', async () => {
   assert.equal(await edit.flush(), '50');
 });
 test('the alert displays public categories, never a raw native message', () => {
+  assert.equal(failureTitle({ code: 'ERR_ALREADY_PAIRED' }), 'alreadyPaired');
+  assert.equal(failureTitle({ code: 'ERR_INVALID_PAIRING_TICKET' }), 'badTicket');
+  assert.equal(failureTitle({ code: 'ERR_PAIRING_TICKET_EXPIRED' }), 'expiredTicket');
   assert.equal(failureTitle({ code: 'ERR_TOKEN_REVOKED', message: 'private' }), 'expired');
   assert.equal(failureTitle({ code: 'ERR_PERMISSION_REQUIRED' }), 'permissionRequired');
   assert.equal(failureTitle(new Error('private')), 'actionFailed');
