@@ -234,10 +234,9 @@ pub(super) struct BodySession {
     pub(super) active_tool_cancels: BTreeMap<u64, CancelToken>,
     pub(super) active_mutating_tools: BTreeSet<u64>,
     pub(super) pre_tool_state: Option<SessionState>,
-    /// Turn-scoped yield deadline after a mutating Brain tool finishes so System-1 does not hijack
-    /// control mid-turn between consecutive Brain tool calls, while automatically resuming on
-    /// `BotStatusChanged(Idle|Failed|Cancelled)`, `set_directive`, or deadline expiry.
-    pub(super) brain_turn_yield_until_ms: Option<i64>,
+    /// Start of the reservation between physical calls in the same Brain turn.
+    /// Only a newer Body observation may request an early handoff.
+    pub(super) brain_turn_yield_since_ms: Option<i64>,
     /// Tracks whether the bound specialist Bot is currently inside an active inference turn
     /// (`Some(true)` on `BotStatus::Running` / `BeforeInfer`, `Some(false)` on
     /// `BotStatus::Idle | Failed | Cancelled`, `None` before status signals are observed).
@@ -287,7 +286,7 @@ impl BodySession {
             active_tool_cancels: BTreeMap::new(),
             active_mutating_tools: BTreeSet::new(),
             pre_tool_state: None,
-            brain_turn_yield_until_ms: None,
+            brain_turn_yield_since_ms: None,
             bot_turn_active: None,
             last_action_chunk: None,
             axis_commits: BTreeMap::new(),
@@ -338,7 +337,7 @@ impl BodySession {
         let cancels = std::mem::take(&mut self.active_tool_cancels);
         self.active_mutating_tools.clear();
         self.pre_tool_state = None;
-        self.brain_turn_yield_until_ms = None;
+        self.brain_turn_yield_since_ms = None;
         for (_, tok) in cancels {
             tok.cancel();
         }
@@ -396,7 +395,7 @@ impl BodySession {
         }
         self.directive_revision = self.directive_revision.saturating_add(1);
         self.state = next_state;
-        self.brain_turn_yield_until_ms = None;
+        self.brain_turn_yield_since_ms = None;
         self.axis_commits.clear();
         self.steady_state.reset();
         self.human_takeover_realtime_session_id = None;
@@ -440,29 +439,30 @@ impl BodySession {
         (reset, Arc::clone(&self.perception_slot))
     }
 
-    /// Releases an active Turn-Scoped Brain Yield once no mutating Brain tools remain in-flight
-    /// and either the Brain turn ended (`force == true`) or the safety ceiling elapsed.
-    /// Returns `true` when the session transitioned back into `CerebellumActive`.
-    pub(super) fn release_brain_turn_yield_if_ready(&mut self, now_ms: i64, force: bool) -> bool {
-        let Some(until_ms) = self.brain_turn_yield_until_ms else {
-            return false;
-        };
-        if !self.active_mutating_tools.is_empty() {
-            return false;
-        }
-        if !force && now_ms < until_ms {
-            return false;
-        }
-        self.brain_turn_yield_until_ms = None;
-        if self.state != SessionState::BrainToolActive {
-            return false;
-        }
-        let prev = self.pre_tool_state.take();
-        let resume_cerebellum = self.directive.is_some()
+    pub(super) fn brain_turn_yield_deadline(&self) -> Option<i64> {
+        self.brain_turn_yield_since_ms
+            .map(|start| start.saturating_add(BRAIN_TURN_YIELD_CAP_MS))
+    }
+
+    fn can_resume_directive(&self) -> bool {
+        self.directive.is_some()
             && !self.is_safety_locked()
-            && (prev == Some(SessionState::CerebellumActive)
-                || self.last_used_cerebellum_id.is_some());
-        self.state = if resume_cerebellum {
+            && (self.pre_tool_state == Some(SessionState::CerebellumActive)
+                || self.last_used_cerebellum_id.is_some())
+    }
+
+    /// A turn can end, time out, or receive an explicit Body handoff. None
+    /// of these may release an in-flight tool, a hold, or a revoked assignment.
+    pub(super) fn release_brain_turn_yield(&mut self) -> bool {
+        if self.state != SessionState::BrainToolActive
+            || !self.active_mutating_tools.is_empty()
+            || self.brain_turn_yield_since_ms.take().is_none()
+        {
+            return false;
+        }
+        let resume = self.can_resume_directive();
+        self.pre_tool_state = None;
+        self.state = if resume {
             SessionState::CerebellumActive
         } else {
             self.idle_or_locked_state()
@@ -561,50 +561,27 @@ impl Drop for ToolLeaseGuard<'_> {
             .sessions
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(session) = sessions.get_mut(&self.body_id) {
-            session.active_tool_cancels.remove(&self.tool_token_id);
-            session
-                .active_tool_cancels
-                .retain(|_, tok| !tok.is_cancelled());
-            if self.suspends_cerebellum {
-                session.active_mutating_tools.remove(&self.tool_token_id);
-                session
-                    .active_mutating_tools
-                    .retain(|id| session.active_tool_cancels.contains_key(id));
-                if session.state == SessionState::BrainToolActive
-                    && session.active_mutating_tools.is_empty()
-                {
-                    let should_resume_cerebellum = session.directive.is_some()
-                        && !session.is_safety_locked()
-                        && (session.pre_tool_state == Some(SessionState::CerebellumActive)
-                            || session.last_used_cerebellum_id.is_some());
-                    if should_resume_cerebellum {
-                        if self.invocation_channel == InvocationChannel::CliBridge
-                            || session.bot_turn_active == Some(false)
-                        {
-                            // CLI bridge or out-of-turn actuating call (e.g. `om-call` inside a
-                            // workspace script or watcher): resume System-1 immediately instead of
-                            // holding a 25s turn-scoped yield waiting for a BotStatusChanged(Idle)
-                            // that may not arrive.
-                            session.pre_tool_state = None;
-                            session.brain_turn_yield_until_ms = None;
-                            session.state = SessionState::CerebellumActive;
-                            session.perception_slot.wake();
-                        } else {
-                            // Hold a Turn-Scoped Yield until `BotStatusChanged(Idle|Failed|Cancelled)`,
-                            // a fresh `set_directive`, or the safety cap elapses so S1 never hijacks
-                            // control mid-turn while always resuming automatically once Brain finishes.
-                            session.brain_turn_yield_until_ms =
-                                Some(now_ms.saturating_add(BRAIN_TURN_YIELD_CAP_MS));
-                            session.perception_slot.wake();
-                        }
-                    } else {
-                        session.pre_tool_state = None;
-                        session.brain_turn_yield_until_ms = None;
-                        session.state = session.idle_or_locked_state();
-                    }
-                }
-            }
+        let Some(session) = sessions.get_mut(&self.body_id) else {
+            return;
+        };
+        session.active_tool_cancels.remove(&self.tool_token_id);
+        // A cancellation request alone does not finish a sibling call. The
+        // last physical guard owns the handoff, unless a stop retired it.
+        if !self.suspends_cerebellum
+            || !session.active_mutating_tools.remove(&self.tool_token_id)
+            || !session.active_mutating_tools.is_empty()
+            || session.state != SessionState::BrainToolActive
+        {
+            return;
         }
+        session.brain_turn_yield_since_ms = Some(now_ms);
+        let reserve = self.invocation_channel == InvocationChannel::DirectTool
+            && session.bot_turn_active != Some(false)
+            && session.can_resume_directive();
+        if !reserve {
+            session.release_brain_turn_yield();
+        }
+        // Wake for immediate dispatch or to arm the reservation deadline.
+        session.perception_slot.wake();
     }
 }

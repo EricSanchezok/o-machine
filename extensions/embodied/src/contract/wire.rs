@@ -429,6 +429,10 @@ pub struct BodyProjection {
     /// wide equal-value discrete menus and relies on explicit `topics` + stall detection.
     #[serde(default)]
     pub suppress_confidence_escalation: bool,
+    /// Request early resumption of this directive after a physical Brain call
+    /// has settled. Never interrupts an actuator or selects a response.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_directive_resume: bool,
 }
 
 /// Atomic same-tick perception frame pushed by Body (`body.perception`) or returned by `body.sense`.

@@ -4153,6 +4153,7 @@ async fn scenario_14_typesafe_systemone_dialect_and_empty_options_lobby_skip() -
         )]
         .into(),
         suppress_confidence_escalation: true,
+        request_directive_resume: false,
     });
     let mut dense = fresh.clone();
     dense.sequence += 1;
@@ -4835,6 +4836,7 @@ async fn scenario_15_hardening_invariants_supersede_safety_lock_topics_and_obser
         decision_axes: Vec::new(),
         topics: BTreeMap::new(),
         suppress_confidence_escalation: true,
+        request_directive_resume: false,
     });
     body1.send_perception(p10).await?;
     assert!(
@@ -4891,6 +4893,7 @@ async fn scenario_15_hardening_invariants_supersede_safety_lock_topics_and_obser
         decision_axes: Vec::new(),
         topics: BTreeMap::new(),
         suppress_confidence_escalation: true,
+        request_directive_resume: false,
     });
     body2.send_perception(p1).await?;
     assert!(
@@ -5156,6 +5159,7 @@ async fn scenario_15_hardening_invariants_supersede_safety_lock_topics_and_obser
         )]
         .into(),
         suppress_confidence_escalation: true,
+        request_directive_resume: false,
     });
     body2.send_perception(p_esc).await?;
     assert!(
@@ -7470,6 +7474,127 @@ done"#
     Ok(())
 }
 
+fn intervention_frame(seq: u64, rev: u64) -> Result<BodyPerceptionFrame, serde_json::Error> {
+    let mut frame = simple_perception(seq, "reachable intervention", None);
+    frame.timestamp_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or_default();
+    frame.projection = Some(serde_json::from_value(json!({
+        "directive_revision": rev,
+        "request_directive_resume": true
+    }))?);
+    frame.options.truncate(1);
+    Ok(frame)
+}
+
+/// The same assignment can require an immediate response after an actuator
+/// settles, even while the Brain remains in a separate inference or read.
+async fn verify_requested_directive_resume(
+    harness: &EmbodiedHarness,
+    body: &MockWsBody,
+    bot_id: &proto::BotId,
+    act: &str,
+    revision: u64,
+) -> TestResult {
+    let (entered, release) = body.arm_tool_gate().await;
+    harness
+        .oracle
+        .push_turn(vec![CapabilityCall::new("s21_resume", act, json!({}))]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            bot_id,
+            vec![Part::text(
+                "Complete a physical step and inspect the result.",
+            )],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(5), entered).await??;
+    let count = body.executes.lock().await.len();
+    let assert_held = |frame: BodyPerceptionFrame| async move {
+        let seq = frame.sequence;
+        body.send_perception(frame).await?;
+        assert!(
+            wait_until(Duration::from_secs(3), || async {
+                harness
+                    .admin
+                    .embodied_session_inspect("coord_bot")
+                    .await
+                    .is_ok_and(|s| s.last_perception_sequence >= seq)
+            })
+            .await
+        );
+        let current = harness.admin.embodied_session_inspect("coord_bot").await?;
+        assert_eq!(
+            current.state,
+            SessionState::BrainToolActive,
+            "sequence {seq}"
+        );
+        assert_eq!(body.executes.lock().await.len(), count);
+        TestResult::Ok(())
+    };
+    assert_held(intervention_frame(4, revision)?).await?;
+    let (reading, finish) = harness.oracle.arm_infer_gate().await;
+    let _ = release.send(());
+    tokio::time::timeout(Duration::from_secs(5), reading).await??;
+    assert_held(intervention_frame(5, revision.saturating_sub(1))?).await?;
+    let mut old = intervention_frame(6, revision)?;
+    old.timestamp_ms -= 60_000;
+    assert_held(old).await?;
+    let mut empty = intervention_frame(7, revision)?;
+    empty.options.clear();
+    assert_held(empty).await?;
+    let mut in_use = intervention_frame(8, revision)?;
+    in_use.active_execution = Some(ActiveExecution {
+        action_id: "grip".to_owned(),
+        elapsed_ms: 1,
+        progress: None,
+        interruptible: false,
+        stalled: false,
+    });
+    assert_held(in_use).await?;
+    let mut future = intervention_frame(9, revision)?;
+    future.timestamp_ms += 60_000;
+    assert_held(future).await?;
+    body.send_perception(intervention_frame(10, revision)?)
+        .await?;
+    let dispatched = wait_until(Duration::from_secs(3), || async {
+        body.executes.lock().await.len() > count
+    })
+    .await;
+    let _ = finish.send(());
+    let _ = harness.wait_bot_idle(bot_id).await?;
+    assert!(
+        dispatched,
+        "fresh intervention remained blocked after the physical tool returned"
+    );
+    let current = harness.admin.embodied_session_inspect("coord_bot").await?;
+    assert_eq!(current.state, SessionState::CerebellumActive);
+    assert_eq!(current.directive_revision, revision);
+    assert_eq!(body.executes.lock().await.len(), count + 1);
+    let trace = harness
+        .admin
+        .embodied_session_trace(&SessionTraceRequest {
+            body_id: "coord_bot".to_owned(),
+            limit: Some(1),
+            after_step_sequence: None,
+        })
+        .await?;
+    assert_eq!(
+        trace.entries.last().map(|e| e.perception_sequence),
+        Some(10)
+    );
+    Ok(())
+}
+
 async fn verify_suspended_directive_halt(
     harness: &EmbodiedHarness,
     body: &MockWsBody,
@@ -7759,6 +7884,7 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
         decision_axes: Vec::new(),
         topics: BTreeMap::new(),
         suppress_confidence_escalation: true,
+        request_directive_resume: false,
     });
     sole_frame.options = vec![DiscreteOption {
         id: "only_hold".to_owned(),
@@ -7832,6 +7958,7 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
         ],
         topics: BTreeMap::new(),
         suppress_confidence_escalation: true,
+        request_directive_resume: false,
     });
     mixed_frame.options = vec![DiscreteOption {
         id: "only_hold".to_owned(),
@@ -7958,6 +8085,7 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
         decision_axes: Vec::new(),
         topics: BTreeMap::new(),
         suppress_confidence_escalation: true,
+        request_directive_resume: false,
     });
     body.send_perception(yield_frame).await?;
     assert!(
@@ -8011,6 +8139,7 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
         "S1 must resume dispatching body.execute automatically after turn end"
     );
 
+    verify_requested_directive_resume(&harness, &body, &bot.id, &cap_act, active_rev).await?;
     verify_suspended_directive_halt(&harness, &body, &bot.id, &cap_act, &cap_dir).await?;
 
     // 5. Brain `stop(emergency=true)`: enters EmergencyHold, permits `read_only` tools, rejects
@@ -8634,6 +8763,7 @@ async fn steady_state_decision_continuation_and_wakeup() -> TestResult {
             }],
             topics: BTreeMap::new(),
             suppress_confidence_escalation: true,
+            request_directive_resume: false,
         }),
         control_revision: 0,
         sequence: seq,
@@ -8922,6 +9052,7 @@ async fn single_option_quiet_and_event_driven_cruise_continuation() -> TestResul
                     }],
                     topics: BTreeMap::new(),
                     suppress_confidence_escalation: true,
+                    request_directive_resume: false,
                 }),
                 control_revision: 0,
                 sequence: seq,
@@ -9023,6 +9154,7 @@ async fn single_option_quiet_and_event_driven_cruise_continuation() -> TestResul
                 decision_axes: Vec::new(),
                 topics: BTreeMap::new(),
                 suppress_confidence_escalation: true,
+                request_directive_resume: false,
             }),
             control_revision: 0,
             sequence: seq,
@@ -9320,6 +9452,7 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
             decision_axes: Vec::new(),
             topics: BTreeMap::new(),
             suppress_confidence_escalation: true,
+            request_directive_resume: false,
         }),
         control_revision: 0,
         sequence: 1,

@@ -219,7 +219,8 @@ impl SessionCoordinator {
     /// updates its lightweight `< 1 ms` `BeforeInfer` preview cache (zero network I/O).
     pub(crate) fn on_perception(&self, body_id: &str, frame: BodyPerceptionFrame) {
         let preview = sanitize_untrusted_text(&frame.summary_text, 240);
-        let slot = {
+        let request = self.resume_request(body_id, &frame);
+        {
             let mut sessions = self
                 .sessions
                 .write()
@@ -234,14 +235,49 @@ impl SessionCoordinator {
                 session.axis_commits.clear();
                 session.steady_state.reset();
             }
+            if let Some((revision, now)) = request
+                && session.directive.as_ref().is_some_and(|d| {
+                    d.directive_revision == revision && d.expires_at_ms.is_none_or(|end| now < end)
+                })
+                && session
+                    .brain_turn_yield_since_ms
+                    .is_some_and(|start| frame.timestamp_ms >= start)
+                && frame.sequence > session.last_perception_sequence
+            {
+                session.release_brain_turn_yield();
+            }
             session.control_revision = frame.control_revision;
             session.last_perception_sequence = frame.sequence;
             session.last_perception_at_ms = Some(frame.timestamp_ms);
             session.last_perception_options_empty = frame.options.is_empty();
             session.last_summary_preview = Some(preview);
-            Arc::clone(&session.perception_slot)
-        };
-        slot.push(frame);
+            // Publish before releasing the session lock. A newly resumed loop
+            // must never take a frame that predates this handoff.
+            session.perception_slot.push(frame);
+        }
+    }
+
+    /// A Body can offer control back for two negotiated observation periods.
+    /// The push path is the only caller. A read-only sense cannot resume work.
+    fn resume_request(&self, body_id: &str, frame: &BodyPerceptionFrame) -> Option<(u64, i64)> {
+        let projection = frame.projection.as_ref()?;
+        if !projection.request_directive_resume
+            || frame.active_execution.is_some()
+            || frame.options.is_empty()
+            || self.is_cerebellum_active(body_id)
+        {
+            return None;
+        }
+        let handshake = self.bodies.handshake(body_id)?;
+        if !handshake.supports_projection_context {
+            return None;
+        }
+        let rate = self.session_rate_hz(body_id, Some(&handshake));
+        let now = self.now_ms();
+        let age = now.saturating_sub(frame.timestamp_ms);
+        (0..=2_000 / i64::from(rate))
+            .contains(&age)
+            .then_some((projection.directive_revision, now))
     }
 
     /// Tears down any active Bot lease and per-Body session when an operator disables a Body.
@@ -728,7 +764,7 @@ impl SessionCoordinator {
             session.directive = Some(directive);
             session.is_default_activity = false;
             session.hold_reason = None;
-            session.brain_turn_yield_until_ms = None;
+            session.brain_turn_yield_since_ms = None;
             session.axis_commits.clear();
             session.steady_state.reset();
             session.escalation_gate.reset_for_new_directive();
@@ -1039,7 +1075,7 @@ impl SessionCoordinator {
             session.next_tool_token_id = session.next_tool_token_id.saturating_add(1);
             if suspends_cerebellum {
                 session.cancel_in_flight_step();
-                session.brain_turn_yield_until_ms = None;
+                session.brain_turn_yield_since_ms = None;
                 if session.active_mutating_tools.is_empty()
                     && session.state != SessionState::BrainToolActive
                 {
@@ -1526,6 +1562,10 @@ impl SessionCoordinator {
     // -----------------------------------------------------------------------
 
     pub(crate) fn effective_max_rate_hz(&self, body_id: &str) -> u32 {
+        self.session_rate_hz(body_id, self.bodies.handshake(body_id).as_ref())
+    }
+
+    fn session_rate_hz(&self, body_id: &str, handshake: Option<&BodyHandshake>) -> u32 {
         let cfg_cap = self
             .runtime_config
             .read()
@@ -1535,7 +1575,7 @@ impl SessionCoordinator {
             .bodies
             .get_spec(body_id)
             .and_then(|s| s.max_rate_hz_override);
-        let hs_rate = self.bodies.handshake(body_id).map(|h| h.max_rate_hz);
+        let hs_rate = handshake.map(|h| h.max_rate_hz);
         spec_override
             .or(hs_rate)
             .unwrap_or(cfg_cap)
@@ -1970,7 +2010,7 @@ impl SessionCoordinator {
                 .filter(|(_, s)| s.bound_bot_id.as_ref() == Some(bot_id))
             {
                 s.bot_turn_active = Some(false);
-                if s.release_brain_turn_yield_if_ready(now_ms, true) {
+                if s.release_brain_turn_yield() {
                     slots_to_wake.push(Arc::clone(&s.perception_slot));
                 }
                 if let Some(ev) = s.activity.on_turn_ended(now_ms) {
@@ -1997,12 +2037,12 @@ impl SessionCoordinator {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let session = sessions.get_mut(body_id)?;
-        let until_ms = session.brain_turn_yield_until_ms?;
+        let until_ms = session.brain_turn_yield_deadline()?;
         if !session.active_mutating_tools.is_empty() {
             return None;
         }
         if now_ms >= until_ms {
-            let _ = session.release_brain_turn_yield_if_ready(now_ms, false);
+            let _ = session.release_brain_turn_yield();
             return Some(0);
         }
         u64::try_from(until_ms.saturating_sub(now_ms)).ok()
