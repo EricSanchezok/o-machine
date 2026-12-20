@@ -7468,6 +7468,103 @@ done"#
     Ok(())
 }
 
+async fn verify_suspended_directive_halt(
+    harness: &EmbodiedHarness,
+    body: &MockWsBody,
+    bot_id: &proto::BotId,
+    act: &str,
+    assign: &str,
+) -> TestResult {
+    // A normal halt revokes the same directive whether a tool still owns the
+    // actuator or has returned to the same Brain turn.
+    for during_tool in [false, true] {
+        let phase = if during_tool {
+            "in_tool"
+        } else {
+            "during_yield"
+        };
+        let (entered, release) = body.arm_tool_gate().await;
+        harness.oracle.push_turn(vec![CapabilityCall::new(
+            format!("s21_{phase}"),
+            act,
+            json!({}),
+        )]);
+        harness
+            .kernel
+            .bots()
+            .talk(
+                &BotSender::Agent(Caller::Foreground),
+                bot_id,
+                vec![Part::text("Take one physical step.")],
+                proto::event::Priority::Normal,
+                None,
+            )
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), entered).await??;
+        let release = if during_tool {
+            release
+        } else {
+            let (yielded, release_turn) = harness.oracle.arm_infer_gate().await;
+            let _ = release.send(());
+            tokio::time::timeout(Duration::from_secs(5), yielded).await??;
+            release_turn
+        };
+        let before = harness.admin.embodied_session_inspect("coord_bot").await?;
+        assert_eq!(before.state, SessionState::BrainToolActive);
+        assert!(before.directive.is_some());
+        let controls = body.controls.lock().await.len();
+        body.send_event(BodyEvent::Alert {
+            code: "work_cancelled".to_owned(),
+            urgency: om_ext_embodied::EscalationUrgency::High,
+            halt_cerebellum: true,
+            cooldown_secs: None,
+            summary: "The work area was withdrawn.".to_owned(),
+            frame_id: None,
+            frame: None,
+        })
+        .await?;
+        assert!(
+            wait_until(Duration::from_secs(3), || async {
+                body.controls.lock().await[controls..]
+                    .iter()
+                    .any(|cmd| cmd.mode == BodyControlMode::SoftPause)
+            })
+            .await,
+            "missing pause {phase}"
+        );
+        let _ = release.send(());
+        let _ = harness.wait_bot_idle(bot_id).await?;
+        let after = harness.admin.embodied_session_inspect("coord_bot").await?;
+        assert_eq!(
+            after.state,
+            SessionState::ReadyIdle,
+            "stale task resumed {phase}"
+        );
+        assert!(after.directive.is_none());
+        assert!(after.directive_revision > before.directive_revision);
+        if !during_tool {
+            harness.oracle.push_turn(vec![CapabilityCall::new(
+                "s21_restart",
+                assign,
+                json!({"intent":"Resume work in a new area."}),
+            )]);
+            harness
+                .kernel
+                .bots()
+                .talk(
+                    &BotSender::Agent(Caller::Foreground),
+                    bot_id,
+                    vec![Part::text("Start a new assignment.")],
+                    proto::event::Priority::Normal,
+                    None,
+                )
+                .await?;
+            let _ = harness.wait_bot_idle(bot_id).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Verifies:
 /// 1. `attach` and `stop(emergency=false)` send `BodyControlMode::Release` so Brain emergency
 ///    hold clears cleanly (while operator emergency stop / safety lock cannot be bypassed).
@@ -7911,6 +8008,8 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
         .await,
         "S1 must resume dispatching body.execute automatically after turn end"
     );
+
+    verify_suspended_directive_halt(&harness, &body, &bot.id, &cap_act, &cap_dir).await?;
 
     // 5. Brain `stop(emergency=true)`: enters EmergencyHold, permits `read_only` tools, rejects
     //    mutating physical tools, and `stop(emergency=false)` sends `Release` to recover cleanly.

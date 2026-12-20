@@ -243,8 +243,17 @@ impl SessionCoordinator {
                         .clone()
                         .map(|cid| (cid, s.remote_session_id.clone()));
                     state_halted = true;
-                } else if s.state == SessionState::CerebellumActive {
-                    let next_state = s.idle_or_locked_state();
+                } else if s.state == SessionState::CerebellumActive
+                    || (s.state == SessionState::BrainToolActive && s.directive.is_some())
+                {
+                    // Revoke the suspended directive too. A running tool keeps its
+                    // lease until it unwinds; a yielded turn has no actuator left.
+                    let next_state = if s.active_mutating_tools.is_empty() {
+                        s.idle_or_locked_state()
+                    } else {
+                        SessionState::BrainToolActive
+                    };
+                    s.pre_tool_state = None;
                     let new_rev = s.halt_actuation(next_state, false, true, None);
                     halt_cmd = Some(BodyControlCommand {
                         mode: BodyControlMode::SoftPause,
