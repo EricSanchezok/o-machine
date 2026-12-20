@@ -3369,6 +3369,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "om-ext-speech"
+version = "0.1.1"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "host",
+ "proto",
+ "reqwest 0.13.5",
+ "sdk",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "om-ext-todo"
 version = "0.1.1"
 dependencies = [

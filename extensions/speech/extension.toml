@@ -1,0 +1,42 @@
+schema_version = 2
+
+[extension]
+package = "omachine/speech"
+version = "0.1.1"
+name = "Speech"
+description = "Short-utterance speech recognition and synthesis with one shared voice"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["speech@1.0"]
+
+[runtime]
+command = "bin/oms-ext-speech"
+args = []
+pass_env = []
+
+[permissions]
+upcalls = ["control"]
+control_provide = ["$self"]
+syscalls = []
+
+[config]
+schema_version = 1
+reload = "hot"
+
+[[config.fields]]
+key = "api_key"
+type = "string"
+title = "DashScope API key"
+description = "Mainland China Model Studio key, held in this extension's secret vault"
+secret = true
+max_len = 512
+
+[[config.fields]]
+key = "voice"
+type = "enum"
+title = "Shared voice"
+description = "Voice used by every client of this Speech instance"
+options = ["Cherry", "Ethan", "Serena", "Chelsie", "Momo", "Vivian"]
+default = "Cherry"

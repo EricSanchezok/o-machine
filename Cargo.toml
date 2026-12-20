@@ -18,6 +18,7 @@ members = [
     "extensions/embodied",
     "extensions/ops",
     "extensions/push",
+    "extensions/speech",
     "apps/server",
     "apps/cli",
 ]

@@ -25,4 +25,6 @@ Exercise real extension discovery, invalid inputs, credential redaction, interru
 
 ## Evidence
 
-Implementation and provider validation pending.
+- [Speech](../../extensions/speech/README.md) passed manifest, access, bounds and WAV normalization checks. The opt-in provider test synthesized and recognized the expected weekday in Mandarin and English using different voices.
+- Two separately paired Control clients of an isolated OMS observed the same updated voice. Preview left the configuration intact and a service restart preserved the saved selection. An in-flight two-part reading kept its original voice during an edit. Another actor and a repeated final part were rejected.
+- See [the mobile host](0050-roamie-mobile-host.md) for device verification. These service checks do not establish echo cancellation or physical output latency.
