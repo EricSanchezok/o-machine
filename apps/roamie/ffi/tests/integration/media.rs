@@ -4,7 +4,7 @@
 
 use super::{
     harness::{TestResult, with_gateway},
-    host::{Device, assert_failure, connected, enroll, pending_read},
+    host::{Device, assert_failure, connected, enroll, host, pending_read},
 };
 use o_machine_roamie_ffi::{
     FailureCode, MediaCancellation, MediaLink,
@@ -212,6 +212,70 @@ async fn one_committed_channel_row_replaces_its_staged_echo_after_upload() -> Te
             changes.changed().await?;
         }
         runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn offline_outbox_labels_survive_restart_without_exposing_bytes_or_reusing_another_messages_name()
+-> TestResult {
+    with_gateway(|client, id| async move {
+        let device = Device::new()?;
+        let (runtime, _) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        runtime.update_host(host(NetworkState::Offline)).await?;
+        let session = runtime.activate(pairing).await?;
+        let part = u128::MAX.to_string();
+        for (message, name, size) in [("7", "fold/one.txt", 75), ("8", "two.txt", 90)] {
+            session
+                .enqueue(
+                    SendMessageInput {
+                        priority: Priority::Normal,
+                        local_message_id: message.into(),
+                        draft: MessageDraft {
+                            text: String::new(),
+                            attachments: vec![MessageAttachment::Staged {
+                                attachment_id: part.clone(),
+                            }],
+                        },
+                        reply_to: None,
+                    },
+                    vec![StagedAttachment {
+                        local_message_id: message.into(),
+                        attachment_id: part.clone(),
+                        name: Some(name.into()),
+                        mime: "text/plain".into(),
+                        content: vec![73; size],
+                    }],
+                )
+                .await?;
+        }
+        let snapshot = runtime.home_view().await?;
+        assert!(!snapshot.contains("fold/"));
+        assert!(!snapshot.contains("73,73"));
+        let home: serde_json::Value = serde_json::from_str(&snapshot)?;
+        let pending = &home["session"]["pending"];
+        let first = &pending[0]["staged_files"][&part];
+        assert_eq!(
+            *first,
+            serde_json::json!({"mime":"text/plain","size_bytes":75,"name":"one.txt"})
+        );
+        assert_eq!(pending[1]["staged_files"][&part]["name"], "two.txt");
+        runtime.shutdown().await?;
+
+        let (reopened, _) = device.open(NetworkState::Offline).await?;
+        let pairing = reopened.pairings().await?.pop().ok_or("missing pairing")?;
+        let session = reopened.activate(pairing).await?;
+        let restored: serde_json::Value = serde_json::from_str(&reopened.home_view().await?)?;
+        assert_eq!(&restored["session"]["pending"], pending);
+        session.discard_unsent("7".into()).await?;
+        let remaining: serde_json::Value = serde_json::from_str(&reopened.home_view().await?)?;
+        assert_eq!(
+            remaining["session"]["pending"],
+            serde_json::json!([pending[1]])
+        );
+        reopened.shutdown().await?;
         Ok(())
     })
     .await

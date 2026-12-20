@@ -307,6 +307,26 @@ impl SessionHandle {
             .await
     }
 
+    /// Read staging metadata at the same revision as the pending message.
+    /// Bytes and filesystem handles stay with the storage owner.
+    pub async fn snapshot_with_attachment_metadata(
+        &self,
+    ) -> RuntimeResult<(
+        SessionSnapshot,
+        Vec<crate::storage::StagedAttachmentMetadata>,
+    )> {
+        self.call(|session, _| {
+            let snapshot = session.stored.chat()?.snapshot();
+            let files = if snapshot.environment.require_authenticated().is_ok() {
+                session.stored.staged_metadata().to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok((snapshot, files))
+        })
+        .await
+    }
+
     pub async fn end(&self) -> RuntimeResult<()> {
         let id = self.id.clone();
         self.runtime

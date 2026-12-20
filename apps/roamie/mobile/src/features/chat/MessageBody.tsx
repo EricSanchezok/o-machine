@@ -5,14 +5,15 @@
 import { MoreHorizontal } from 'lucide-react-native';
 import { useState } from 'react';
 import { View } from 'react-native';
-import type { Part } from '../../bridge/types';
+import type { Part, PendingFile } from '../../bridge/types';
 import { Markdown } from '../../design/markdown/Markdown';
 import { Action } from '../../design/primitives/Action';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
 import { radius, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
-import { Attachment } from './Attachment';
+import { formatBytes } from '../../i18n/locale';
+import { Attachment, AttachmentLabel } from './Attachment';
 
 export function textOf(parts: Part[]) {
   return parts
@@ -23,6 +24,8 @@ export function textOf(parts: Part[]) {
     .join('\n');
 }
 
+export type DisplayPart = Part | { kind: 'staged'; file: PendingFile };
+
 export function MessageBody({
   parts,
   generation,
@@ -32,7 +35,7 @@ export function MessageBody({
   quote,
   open,
 }: {
-  parts: Part[];
+  parts: DisplayPart[];
   generation: string;
   user?: boolean;
   plain?: boolean;
@@ -41,9 +44,9 @@ export function MessageBody({
   open?: () => void;
 }) {
   const { colors } = useTheme();
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const firstFile = parts.findIndex((part) => part.kind === 'blob');
-  const hasMedia = firstFile >= 0;
+  const hasMedia = firstFile >= 0 || parts.some((part) => part.kind === 'staged');
   const fileActions = open && !parts.some((part) => part.kind === 'text' && part.text.trim());
   const [expanded, setExpanded] = useState(false);
   const limit = expanded ? parts.length : 12;
@@ -84,6 +87,16 @@ export function MessageBody({
                 {t('unsupported')}
               </Text>
             );
+          if (part.kind === 'staged') {
+            return (
+              <AttachmentLabel
+                key={key}
+                name={part.file.name ?? t('attachment')}
+                mime={part.file.mime}
+                detail={formatBytes(part.file.size_bytes, language)}
+              />
+            );
+          }
           if (part.kind === 'blob') {
             const { blob_id, mime, name } = part.blob;
             return (

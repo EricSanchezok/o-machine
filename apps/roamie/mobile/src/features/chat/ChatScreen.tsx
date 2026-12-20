@@ -23,7 +23,7 @@ import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useMuted } from '../../bridge/audio';
 import { native, request } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
-import type { ActiveHome, DevicePreferences, Message, Part, Turn } from '../../bridge/types';
+import type { ActiveHome, DevicePreferences, Message, Turn } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Page, Sheet, useKeyboardLayout } from '../../design/primitives/Page';
@@ -31,7 +31,7 @@ import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { Composer } from './Composer';
-import { MessageBody, textOf } from './MessageBody';
+import { type DisplayPart, MessageBody, textOf } from './MessageBody';
 import { TimelineDetails } from './TimelineDetails';
 import { useConversationList } from './useConversationList';
 import { useEditor } from './useEditor';
@@ -276,17 +276,20 @@ export function ChatScreen({
           )}
           ListFooterComponent={
             <View style={{ gap: space.medium }}>
-              {pending.map(({ message, delivery }) => {
+              {pending.map(({ message, delivery, staged_files: staged }) => {
                 const id = message.local_message_id;
-                const parts: Part[] = message.content.text
+                const parts: DisplayPart[] = message.content.text
                   ? [{ kind: 'text', text: message.content.text }]
                   : [];
                 for (const item of message.content.attachments) {
-                  parts.push(
-                    item.state === 'uploaded'
-                      ? { kind: 'blob', blob: item.blob }
-                      : { kind: 'text', text: t('attachment') },
-                  );
+                  if (item.state === 'uploaded') {
+                    parts.push({ kind: 'blob', blob: item.blob });
+                  } else {
+                    const file = staged[item.attachment_id];
+                    parts.push(
+                      file ? { kind: 'staged', file } : { kind: 'text', text: t('attachment') },
+                    );
+                  }
                 }
                 return (
                   <View key={id} style={{ gap: space.tiny }}>

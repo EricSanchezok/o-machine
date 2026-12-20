@@ -34,7 +34,9 @@ export type Draft = {
   replyTo: string | null;
   awaitingReceipt: boolean;
 };
+export type PendingFile = { name: string | null; mime: string; size_bytes: number };
 export type Pending = {
+  staged_files: Record<string, PendingFile>;
   message: { local_message_id: string; content: Content; reply_to: string | null };
   delivery: { state: Delivery };
 };

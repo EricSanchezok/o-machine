@@ -10,7 +10,7 @@ use proto::event::Event;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    LocalStore, Pairing, StagedAttachment, StorageError, StorageResult,
+    LocalStore, Pairing, StagedAttachment, StagedAttachmentMetadata, StorageError, StorageResult,
     codec::{event_id, event_key},
     history_repo::{history_window, local_echoes, save_message, save_page},
     outbox_repo::{self, Queue},
@@ -32,11 +32,26 @@ pub struct StoredSession {
     pub(super) pairing: Pairing,
     revision: i64,
     queue: Queue,
+    staged_metadata: Vec<StagedAttachmentMetadata>,
 }
 
 impl StoredSession {
     pub fn chat(&self) -> StorageResult<&ChatSession> {
         self.chat.as_ref().ok_or(StorageError::ReloadRequired)
+    }
+
+    pub(crate) fn staged_metadata(&self) -> &[StagedAttachmentMetadata] {
+        &self.staged_metadata
+    }
+
+    /// Publish the same committed change to both queue projections. A rollback
+    /// leaves all previous labels intact and never exposes an uncommitted file.
+    fn publish_queue(&mut self, next: Queue, added: &[StagedAttachment]) {
+        self.staged_metadata
+            .retain(|file| file.still_pending(&next));
+        self.staged_metadata
+            .extend(added.iter().map(StagedAttachmentMetadata::from));
+        self.queue = next;
     }
 
     fn advance_checkpoint(
@@ -95,10 +110,11 @@ impl LocalStore {
             .optional()?
             .ok_or(StorageError::PairingRemoved)?;
         let cursor = cursor.map(event_id).transpose()?;
+        let (outbox, staged_metadata) = outbox_repo::load(&transaction, pairing)?;
         let state = ChannelRecovery {
             channel: pairing.channel().clone(),
             last_synchronized_event_id: cursor,
-            outbox: outbox_repo::load(&transaction, pairing)?,
+            outbox,
         };
         let mut chat = ChatSession::recover(state, session_id.clone(), environment)?;
         let page = history_window(&transaction, pairing, None, window)?;
@@ -114,6 +130,7 @@ impl LocalStore {
             pairing: pairing.clone(),
             revision,
             queue,
+            staged_metadata,
         })
     }
 
@@ -200,7 +217,7 @@ impl LocalStore {
                 }
             }
             transaction.commit()?;
-            session.queue = next;
+            session.publish_queue(next, media);
             session.revision = revision;
         }
         session.chat = Some(chat);
@@ -247,7 +264,7 @@ impl LocalStore {
         chat.apply_committed_page(page)?;
         session.chat = Some(chat);
         if let Some(next) = updated_queue {
-            session.queue = next;
+            session.publish_queue(next, &[]);
         }
         session.revision = revision;
         Ok(())

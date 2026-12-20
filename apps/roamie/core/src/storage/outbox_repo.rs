@@ -7,7 +7,7 @@
 
 use indexmap::IndexMap;
 use rusqlite::{Connection, params};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     LocalStore, Pairing, StorageError, StorageResult,
@@ -32,6 +32,37 @@ pub struct StagedAttachment {
     pub mime: String,
     pub name: Option<String>,
     pub content: Vec<u8>,
+}
+
+/// The in-memory outbox keeps labels and sizes only. Its key includes the
+/// message because attachment IDs may repeat in other queued messages.
+#[derive(Clone)]
+pub struct StagedAttachmentMetadata {
+    pub local_message_id: LocalMessageId,
+    pub attachment_id: LocalAttachmentId,
+    pub mime: String,
+    pub name: Option<String>,
+    pub size_bytes: usize,
+}
+
+impl From<&StagedAttachment> for StagedAttachmentMetadata {
+    fn from(file: &StagedAttachment) -> Self {
+        Self {
+            local_message_id: file.local_message_id,
+            attachment_id: file.attachment_id,
+            mime: file.mime.clone(),
+            name: file.name.clone(),
+            size_bytes: file.content.len(),
+        }
+    }
+}
+
+impl StagedAttachmentMetadata {
+    pub(super) fn still_pending(&self, queue: &Queue) -> bool {
+        queue
+            .get(&self.local_message_id)
+            .is_some_and(|entry| staged_ids(entry).any(|id| id == self.attachment_id))
+    }
 }
 
 /// Validate supplied bytes without touching session state. Membership in the
@@ -109,7 +140,10 @@ fn staged_ids(entry: &OutboxEntry) -> impl Iterator<Item = LocalAttachmentId> + 
         })
 }
 
-pub(super) fn load(connection: &Connection, pairing: &Pairing) -> StorageResult<Vec<OutboxEntry>> {
+pub(super) fn load(
+    connection: &Connection,
+    pairing: &Pairing,
+) -> StorageResult<(Vec<OutboxEntry>, Vec<StagedAttachmentMetadata>)> {
     let mut statement = connection.prepare(
         "SELECT local_id, intent, delivery, attempts, observed_id, history.event_id
          FROM outbox LEFT JOIN history USING(pairing_id, local_id)
@@ -117,7 +151,7 @@ pub(super) fn load(connection: &Connection, pairing: &Pairing) -> StorageResult<
     )?;
     let mut rows = statement.query([pairing.id])?;
     let mut queue = Vec::new();
-    let mut expected = BTreeSet::new();
+    let mut expected = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let entry = OutboxEntry {
             message: decode(&row.get::<_, String>(1)?)?,
@@ -134,21 +168,37 @@ pub(super) fn load(connection: &Connection, pairing: &Pairing) -> StorageResult<
         {
             return Err(StorageError::Corrupt);
         }
-        expected.extend(staged_ids(&entry).map(|id| (key, id.get().to_be_bytes())));
+        for id in staged_ids(&entry) {
+            expected.insert(
+                (key, id.get().to_be_bytes()),
+                (entry.message.local_message_id, id),
+            );
+        }
         queue.push(entry);
     }
-    let mut staged = connection
-        .prepare("SELECT local_id, attachment_id FROM staged_attachments WHERE pairing_id=?1")?;
+    let mut files = Vec::with_capacity(expected.len());
+    let mut staged = connection.prepare(
+        "SELECT local_id, attachment_id, mime, name, length(content)
+         FROM staged_attachments WHERE pairing_id=?1",
+    )?;
     let mut rows = staged.query([pairing.id])?;
     while let Some(row) = rows.next()? {
-        if !expected.remove(&(row.get(0)?, row.get(1)?)) {
-            return Err(StorageError::Corrupt);
-        }
+        let (local_message_id, attachment_id) = expected
+            .remove(&(row.get(0)?, row.get(1)?))
+            .ok_or(StorageError::Corrupt)?;
+        files.push(StagedAttachmentMetadata {
+            local_message_id,
+            attachment_id,
+            mime: row.get(2)?,
+            name: row.get(3)?,
+            size_bytes: usize::try_from(row.get::<_, i64>(4)?)
+                .map_err(|_| StorageError::Corrupt)?,
+        });
     }
     if !expected.is_empty() {
         return Err(StorageError::Corrupt);
     }
-    Ok(queue)
+    Ok((queue, files))
 }
 
 pub(super) fn save_changes(

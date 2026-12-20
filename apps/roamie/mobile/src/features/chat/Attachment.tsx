@@ -24,12 +24,9 @@ type Props = PhotoSource & {
 export function Attachment({ generation, kind, id, name, mime, detail, compact, trailing }: Props) {
   const { colors } = useTheme();
   const { run, busy } = useCommand();
-  const type = mime.split('/')[0];
-  const Icon =
-    type === 'image' ? ImageIcon : type === 'video' ? Play : type === 'audio' ? Music2 : FileText;
   const source = useMemo(() => ({ generation, kind, id }), [generation, kind, id]);
   const [loaded, setLoaded] = useState<PhotoSource>();
-  const visible = source === loaded;
+  const thumbnailVisible = source === loaded;
   return (
     <View
       style={{
@@ -53,13 +50,13 @@ export function Attachment({ generation, kind, id, name, mime, detail, compact, 
           gap: 0,
         }}
       >
-        {type === 'image' && (
+        {mime.startsWith('image/') && (
           <PhotoThumbnail
             key={JSON.stringify([generation, kind, id])}
             source={source}
             pointerEvents="none"
             style={
-              visible
+              thumbnailVisible
                 ? {
                     width: compact ? size.bar : '100%',
                     height: compact ? size.bar : undefined,
@@ -75,30 +72,53 @@ export function Attachment({ generation, kind, id, name, mime, detail, compact, 
             }
           />
         )}
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: space.medium,
-            paddingHorizontal: space.medium,
-            paddingVertical: space.small,
-            flex: compact ? 1 : undefined,
-          }}
-        >
-          {!visible && <Icon color={colors.secondary} size={size.icon} />}
-          <View style={{ flex: 1, gap: space.hair }}>
-            <Text variant="action" numberOfLines={2}>
-              {name}
-            </Text>
-            {(!visible || compact) && (
-              <Text variant="detail" tone="secondary" numberOfLines={1}>
-                {detail}
-              </Text>
-            )}
-          </View>
-        </View>
+        <AttachmentLabel
+          name={name}
+          mime={mime}
+          detail={detail}
+          compact={compact}
+          thumbnailVisible={thumbnailVisible}
+        />
       </Action>
       {trailing}
+    </View>
+  );
+}
+
+export function AttachmentLabel({
+  name,
+  mime,
+  detail,
+  compact,
+  thumbnailVisible = false,
+}: Pick<Props, 'name' | 'mime' | 'detail' | 'compact'> & { thumbnailVisible?: boolean }) {
+  const { colors } = useTheme();
+  const type = mime.split('/')[0];
+  const Icon =
+    type === 'image' ? ImageIcon : type === 'video' ? Play : type === 'audio' ? Music2 : FileText;
+
+  return (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: space.medium,
+        paddingHorizontal: space.medium,
+        paddingVertical: space.small,
+        flex: compact ? 1 : undefined,
+      }}
+    >
+      {!thumbnailVisible && <Icon color={colors.secondary} size={size.icon} />}
+      <View style={{ flex: 1, gap: space.hair }}>
+        <Text variant="action" numberOfLines={1} ellipsizeMode="middle">
+          {name}
+        </Text>
+        {(!thumbnailVisible || compact) && (
+          <Text variant="detail" tone="secondary" numberOfLines={1}>
+            {detail}
+          </Text>
+        )}
+      </View>
     </View>
   );
 }

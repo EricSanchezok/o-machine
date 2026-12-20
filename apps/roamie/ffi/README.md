@@ -36,6 +36,8 @@ Numeric IDs cross as canonical positive decimal strings, including the host's 12
 - Use `prepare_photo` before staging a photo. `enqueue` accepts the complete staged parts for a durable message. For a direct Bot upload, provide a known length and a `MediaReader`. Return up to the requested limit (at most 256 KiB), with empty bytes only at EOF. A blocking read in progress can finish after cancellation. Keep the underlying file valid through that callback.
 - Give each transfer or renewal wait a fresh `MediaCancellation`. Keep file callbacks independent of the UI thread and any locks needed for cancellation.
 
+In `home_view`, each pending message owns its `staged_files` map. Keys are decimal attachment IDs scoped to that message. Each value contains a display name, MIME type and byte count. Use the normal blob reference once the upload is confirmed. Never use a label as a path.
+
 ### Streamed files
 
 Use a separate provisional destination per transfer. `stream_media` reads from the network. `stream_preview` allows [bounded offline replay](../README.md#compose-and-transfer-attachments). Both deliver one range at a time to `MediaWriter.write` in offset order. The bridge copies each borrowed range into a native buffer of at most 512 KiB. Finish the write before returning. Report `MediaIoFailure` to stop on an I/O error. Publish the file only after successful return. A network transfer includes final digest verification. The native thumbnail view uses `photo_thumbnail` for selected files and `cached_photo_thumbnail` for downloaded photos. Only its rendered dimensions reach JavaScript.

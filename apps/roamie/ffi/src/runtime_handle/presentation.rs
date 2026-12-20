@@ -19,13 +19,14 @@ use o_machine_roamie_core::{
         connection::SessionEnvironment,
         delivery::OutboxEntry,
         events::SessionSnapshot,
+        identifiers::{LocalAttachmentId, LocalMessageId},
         voice::VoiceSnapshot,
     },
     runtime::{ProgressStatus, RuntimeError, RuntimeResult, UploadProgress},
-    storage::Pairing,
+    storage::{Pairing, StagedAttachmentMetadata},
 };
 use serde::Serialize;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) fn encode(value: &impl Serialize) -> RuntimeResult<String> {
     serde_json::to_string(value).map_err(|_| RuntimeError::Protocol)
@@ -74,6 +75,49 @@ impl From<&UploadProgress> for Upload {
 }
 
 #[derive(Serialize)]
+struct PendingFile {
+    name: Option<String>,
+    mime: String,
+    size_bytes: usize,
+}
+
+impl From<StagedAttachmentMetadata> for PendingFile {
+    fn from(file: StagedAttachmentMetadata) -> Self {
+        let name = file
+            .name
+            .as_deref()
+            .and_then(|name| name.rsplit(['/', '\\']).next())
+            .map(|name| {
+                name.chars()
+                    .filter(|character| {
+                        let directional = matches!(
+                            character,
+                            '\u{061c}' | '\u{200e}' | '\u{200f}' |
+                            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        );
+                        !character.is_control() && !directional
+                    })
+                    .take(180)
+                    .collect::<String>()
+            })
+            .filter(|name| !name.trim().is_empty());
+        let mime = file.mime.split(';').next().unwrap_or_default().to_owned();
+        Self {
+            name,
+            mime,
+            size_bytes: file.size_bytes,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PendingMessage<'a> {
+    #[serde(flatten)]
+    entry: &'a OutboxEntry,
+    staged_files: BTreeMap<LocalAttachmentId, PendingFile>,
+}
+
+#[derive(Serialize)]
 struct Conversation<'a> {
     generation: String,
     revision: u32,
@@ -81,13 +125,31 @@ struct Conversation<'a> {
     messages: &'a [ChatMessage],
     history: &'a HistoryProgress,
     turns: &'a [TrajectoryState],
-    pending: Vec<&'a OutboxEntry>,
+    pending: Vec<PendingMessage<'a>>,
     voice: &'a VoiceSnapshot,
     avatar: AvatarIntent,
 }
 
-impl<'a> From<&'a SessionSnapshot> for Conversation<'a> {
-    fn from(view: &'a SessionSnapshot) -> Self {
+impl<'a> Conversation<'a> {
+    fn new(view: &'a SessionSnapshot, staged: Vec<StagedAttachmentMetadata>) -> Self {
+        let mut files: BTreeMap<LocalMessageId, BTreeMap<LocalAttachmentId, PendingFile>> =
+            BTreeMap::new();
+        for file in staged {
+            files
+                .entry(file.local_message_id)
+                .or_default()
+                .insert(file.attachment_id, file.into());
+        }
+        let pending = view
+            .chat
+            .visible_pending_messages()
+            .map(|entry| PendingMessage {
+                entry,
+                staged_files: files
+                    .remove(&entry.message.local_message_id)
+                    .unwrap_or_default(),
+            })
+            .collect();
         Self {
             generation: view.version.session_id.generation.into(),
             revision: view.version.revision,
@@ -95,7 +157,7 @@ impl<'a> From<&'a SessionSnapshot> for Conversation<'a> {
             messages: &view.chat.messages,
             history: &view.chat.history,
             turns: &view.chat.active_trajectories,
-            pending: view.chat.visible_pending_messages().collect(),
+            pending,
             voice: &view.voice,
             avatar: view.avatar,
         }
@@ -132,7 +194,7 @@ impl RoamieRuntimeHandle {
             let Some(session) = runtime.current_session() else {
                 return encode(&view);
             };
-            let snapshot = session.snapshot().await?;
+            let (snapshot, staged) = session.snapshot_with_attachment_metadata().await?;
             let pairing = pairings
                 .iter()
                 .find(|p| p.channel() == &session.id().channel)
@@ -159,7 +221,7 @@ impl RoamieRuntimeHandle {
                     });
                 }
             }
-            view.session = Some(Conversation::from(&snapshot));
+            view.session = Some(Conversation::new(&snapshot, staged));
             if runtime
                 .current_session()
                 .is_none_or(|current| current.id() != session.id())
