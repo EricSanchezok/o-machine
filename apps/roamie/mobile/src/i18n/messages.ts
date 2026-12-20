@@ -553,6 +553,10 @@ export const messages = {
   quietHourDown: ['Subtract one hour', '减少一小时'],
   quietMinuteUp: ['Add five minutes', '增加五分钟'],
   quietMinuteDown: ['Subtract five minutes', '减少五分钟'],
+  notificationServiceChanged: [
+    'This machine’s notification service or relay changed. Turn off notifications, check the new relay, then turn them back on.',
+    '这台机器的通知服务或中继已更换。请先关闭通知，核对新中继后再开启。',
+  ],
 
   // Recording and attachment errors
   audioEmpty: [

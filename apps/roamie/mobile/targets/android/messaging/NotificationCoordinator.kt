@@ -49,8 +49,12 @@ internal class NotificationCoordinator(
         if (!alerts.permitted()) throw HostFailure("permission_required")
         host.refreshPermissions()
         host.withSession(generation) { session ->
-            val directory = JSONObject(session.notificationDirectory(origins)).getJSONArray("instances")
-            val trusted = (0 until directory.length()).map(directory::getJSONObject).any {
+            val directory = JSONObject(session.notificationDirectory(origins))
+            if (directory.getJSONObject("device").getString("registration") == "service_changed") {
+                throw HostFailure("notification_disable_first")
+            }
+            val instances = directory.getJSONArray("instances")
+            val trusted = (0 until instances.length()).map(instances::getJSONObject).any {
                 it.getString("namespace") == namespace && !it.isNull("trusted_origin")
             }
             if (!trusted) throw HostFailure("notification_relay")

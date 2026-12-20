@@ -63,6 +63,7 @@ test('system permission, platform request, proof and registered device are separ
   value.transport = 'requesting';
   assert.equal(notificationOptions(value).message, 'notificationWorking');
   value.transport = 'ready';
+  value.automatic = ['fcm'];
   value.device.registration = 'registering';
   assert.equal(notificationOptions(value).pending, true);
   assert.equal(notificationOptions(value).registered, false);
@@ -74,6 +75,28 @@ test('system permission, platform request, proof and registered device are separ
   value.permitted = false;
   assert.equal(notificationOptions(value).message, 'notificationPermission');
   assert.equal(notificationOptions(value).registered, false);
+});
+
+test('a local grant cannot advertise delivery through a replacement relay or offline service', () => {
+  const value = directory();
+  value.selectedProvider = 'unified_push';
+  value.selectedDistributor = value.distributors[0];
+  value.device.namespace = 'push';
+  value.device.registration = 'service_changed';
+  const changed = notificationOptions(value);
+  assert.equal(changed.bound, true);
+  assert.equal(changed.registered, false);
+  assert.equal(changed.unavailable, 'notificationServiceChanged');
+  assert.equal(changed.message, changed.unavailable);
+
+  value.device.registration = 'registered';
+  value.offline = true;
+  const offline = notificationOptions(value);
+  assert.equal(offline.registered, false);
+  assert.equal(offline.message, 'notificationOffline');
+  value.offline = false;
+  value.distributors = [];
+  assert.equal(notificationOptions(value).message, 'notificationNoChannel');
 });
 
 test('quiet hours wrap independently and subscriptions use stable Bot IDs', () => {

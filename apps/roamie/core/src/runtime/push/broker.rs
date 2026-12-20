@@ -34,12 +34,12 @@ pub(super) struct Broker {
 pub(super) async fn directory(
     client: &OMachineClient,
     trusted_origins: &[String],
-) -> RuntimeResult<Vec<PushInstance>> {
+) -> RuntimeResult<Vec<(SourceId, PushInstance)>> {
     let mut views = Vec::new();
     for service in instances(client, INTERFACE, ACTIONS).await? {
-        if service.owner.is_none() {
+        let Some(owner) = service.owner else {
             continue;
-        }
+        };
         let status = PushClient::new(client, &service.namespace)?
             .status()
             .await?;
@@ -47,11 +47,14 @@ pub(super) async fn directory(
         let trusted_origin = status
             .relay_origin
             .filter(|value| trusted(value, trusted_origins));
-        views.push(PushInstance {
-            namespace: service.namespace,
-            trusted_origin,
-            configured,
-        });
+        views.push((
+            owner,
+            PushInstance {
+                namespace: service.namespace,
+                trusted_origin,
+                configured,
+            },
+        ));
     }
     Ok(views)
 }
@@ -62,6 +65,12 @@ pub(super) fn trusted(origin: &str, trusted_origins: &[String]) -> bool {
 }
 
 impl Broker {
+    pub(super) fn matches(&self, owner: &SourceId, instance: &PushInstance) -> bool {
+        self.owner == *owner
+            && self.namespace == instance.namespace
+            && instance.trusted_origin.as_ref() == Some(&self.origin)
+    }
+
     pub(super) async fn select(
         client: &OMachineClient,
         namespace: &str,

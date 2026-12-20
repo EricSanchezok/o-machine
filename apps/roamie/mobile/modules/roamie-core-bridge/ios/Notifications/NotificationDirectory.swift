@@ -27,11 +27,16 @@ struct NotificationDirectory {
         }
     }
 
-    func accepts(_ namespace: String) -> Bool {
+    func validateEnrollmentTarget(_ namespace: String) throws {
+        let device = value["device"] as? [String: Any]
+        if device?["registration"] as? String == "service_changed" {
+            throw HostFailure.notificationDisableFirst
+        }
         let instances = value["instances"] as? [[String: Any]] ?? []
-        return instances.contains {
+        let trusted = instances.contains {
             ($0["namespace"] as? String) == namespace && $0["trusted_origin"] is String
         }
+        guard trusted else { throw HostFailure.notificationRelay }
     }
 
     func display(choice: NotificationChoice?, permitted: Bool, supported: Bool) throws -> String {

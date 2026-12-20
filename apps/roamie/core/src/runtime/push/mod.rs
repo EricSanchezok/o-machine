@@ -14,7 +14,7 @@ mod visibility;
 use super::now_ms;
 use super::{RoamieRuntime, RuntimeError, RuntimeResult, SessionHandle};
 use crate::{
-    contract::push::{PushDirectory, PushSnapshot},
+    contract::push::{PushDirectory, PushRegistrationState, PushSnapshot},
     storage::Pairing,
 };
 use broker::Broker;
@@ -57,30 +57,43 @@ impl SessionHandle {
         .await
     }
 
-    /// Local status stays readable during an outage so opt-out remains possible.
-    pub async fn push_snapshot(&self) -> RuntimeResult<PushSnapshot> {
+    // Read both fields from the same vault revision. The broker stays in Rust.
+    async fn local_push_status(&self) -> RuntimeResult<(PushSnapshot, Option<Broker>)> {
         self.call(|session, resources| {
             let pairing = &session.pairing;
             let device = Installation::read(resources, pairing)?;
             let permitted = resources.host.device.notifications_permitted;
-            Ok(snapshot(pairing, device.as_ref(), permitted, now_ms()?))
+            let view = snapshot(pairing, device.as_ref(), permitted, now_ms()?);
+            Ok((view, device.map(|installation| installation.broker)))
         })
         .await
+    }
+
+    /// Local status stays readable during an outage so opt-out remains possible.
+    pub async fn push_snapshot(&self) -> RuntimeResult<PushSnapshot> {
+        let (device, _) = self.local_push_status().await?;
+        Ok(device)
     }
 
     pub async fn push_directory(
         &self,
         trusted_origins: Vec<String>,
     ) -> RuntimeResult<PushDirectory> {
-        let instances = self
+        let services = self
             .control(
                 move |client| async move { broker::directory(&client, &trusted_origins).await },
             )
             .await?;
-        Ok(PushDirectory {
-            instances,
-            device: self.push_snapshot().await?,
-        })
+        let (mut device, registered) = self.local_push_status().await?;
+        if let Some(broker) = registered
+            && !services
+                .iter()
+                .any(|(owner, instance)| broker.matches(owner, instance))
+        {
+            device.registration = PushRegistrationState::ServiceChanged;
+        }
+        let instances = services.into_iter().map(|(_, instance)| instance).collect();
+        Ok(PushDirectory { device, instances })
     }
 
     pub async fn update_push_preferences(&self, preferences: Preferences) -> RuntimeResult<()> {

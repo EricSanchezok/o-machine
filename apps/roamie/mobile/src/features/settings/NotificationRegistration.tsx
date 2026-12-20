@@ -86,30 +86,40 @@ export function NotificationRegistration({
   }
   return (
     <>
-      {!!unavailable && <Text tone="secondary">{t(unavailable)}</Text>}
-      {bound && (
+      {(bound || unavailable) && (
         <Text accessibilityLiveRegion="polite" variant="action" tone={registered ? 'live' : 'ink'}>
           {t(message)}
         </Text>
       )}
-      {!!brokers.length && (
+      {bound && relay ? (
         <Group title={t('notificationRelay')}>
-          {brokers.map((item) => {
-            const selected = item.namespace === namespace;
-            return (
-              <Row
-                key={item.namespace}
-                title={item.namespace}
-                detail={item.trusted_origin ?? undefined}
-                accessibilityRole="radio"
-                accessibilityState={{ checked: selected }}
-                disabled={waiting || bound}
-                onPress={() => selectBroker(item.namespace)}
-                trailing={selected ? check : undefined}
-              />
-            );
-          })}
+          <Row
+            title={relay.namespace}
+            detail={relay.trusted_origin ?? undefined}
+            trailing={registered ? check : undefined}
+          />
         </Group>
+      ) : (
+        !bound &&
+        !!brokers.length && (
+          <Group title={t('notificationRelay')}>
+            {brokers.map((item) => {
+              const selected = item.namespace === namespace;
+              return (
+                <Row
+                  key={item.namespace}
+                  title={item.namespace}
+                  detail={item.trusted_origin ?? undefined}
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: selected }}
+                  disabled={waiting}
+                  onPress={() => selectBroker(item.namespace)}
+                  trailing={selected ? check : undefined}
+                />
+              );
+            })}
+          </Group>
+        )
       )}
       {(provider || channels.length > 0) && (
         <Group title={t('notificationChannel')}>

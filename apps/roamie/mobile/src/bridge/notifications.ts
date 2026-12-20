@@ -23,6 +23,7 @@ export type NotificationDirectory = {
       | 'unregistered'
       | 'registering'
       | 'registered'
+      | 'service_changed'
       | 'renewal_required';
     namespace: string | null;
     provider: string | null;
@@ -57,6 +58,7 @@ function channelProblem(directory: NotificationDirectory, compatible: boolean, a
       ? 'notificationUntrusted'
       : 'notificationNoRelay';
   }
+  if (directory.device.registration === 'service_changed') return 'notificationServiceChanged';
   if (!available) return 'notificationNoChannel';
   return undefined;
 }
@@ -71,15 +73,16 @@ export function notificationOptions(directory: NotificationDirectory) {
   channels.push(...directory.distributors);
   const compatible = brokers.some((item) => !lockedNamespace || item.namespace === lockedNamespace);
   const available = bound ? channels.includes(selectedDistributor ?? null) : channels.length > 0;
+  const unavailable = channelProblem(directory, compatible, available);
   return {
-    unavailable: channelProblem(directory, compatible, available),
-    message: registrationMessage(directory),
+    unavailable,
+    message: unavailable ?? registrationMessage(directory),
     bound,
     brokers,
     lockedNamespace,
     channels,
     lockedChannel: bound ? (selectedDistributor ?? null) : undefined,
-    registered: device.registration === 'registered' && directory.permitted,
+    registered: device.registration === 'registered' && directory.permitted && !unavailable,
     pending:
       transport === 'requesting' ||
       (device.registration === 'registering' && transport !== 'failed'),

@@ -60,12 +60,12 @@ async fn trust_and_platform_permission_precede_address_submission_and_pending_su
     let pairing = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
     let session = runtime.activate(&pairing).await?;
     wait_until(&runtime, |_| true).await?;
-    let approved = vec![machine.origin.clone()];
+    let approved = vec![machine.relay.origin.clone()];
     let directory = session.push_directory(approved.clone()).await?;
     assert_eq!(directory.instances.len(), 1);
     assert_eq!(
         directory.instances[0].trusted_origin.as_ref(),
-        Some(&machine.origin)
+        Some(&machine.relay.origin)
     );
     assert_eq!(
         directory.device.registration,
@@ -73,7 +73,7 @@ async fn trust_and_platform_permission_precede_address_submission_and_pending_su
     );
     assert_eq!(
         session
-            .enroll_push(target(&machine.origin, "fake-address"))
+            .enroll_push(target(&machine.relay.origin, "fake-address"))
             .await
             .err(),
         Some(RuntimeError::PermissionDenied)
@@ -86,11 +86,11 @@ async fn trust_and_platform_permission_precede_address_submission_and_pending_su
             .err(),
         Some(RuntimeError::PermissionDenied)
     );
-    assert!(machine.inbound.try_recv().is_err());
+    assert!(machine.relay.inbound.try_recv().is_err());
     session
-        .enroll_push(target(&machine.origin, "fake-address"))
+        .enroll_push(target(&machine.relay.origin, "fake-address"))
         .await?;
-    let challenge = machine.receive().await?;
+    let challenge = machine.relay.receive().await?;
     assert_eq!(
         session.push_snapshot().await?.registration,
         PushRegistrationState::Registering
@@ -133,7 +133,7 @@ async fn trust_and_platform_permission_precede_address_submission_and_pending_su
     );
     verify_quiet_hours(&active).await?;
     assert!(active.disable_push().await?);
-    assert!(machine.revoked.try_recv().is_ok());
+    assert!(machine.relay.revoked.try_recv().is_ok());
     assert_eq!(
         active.push_snapshot().await?.registration,
         PushRegistrationState::Unregistered
@@ -143,9 +143,69 @@ async fn trust_and_platform_permission_precede_address_submission_and_pending_su
 }
 
 #[tokio::test]
+async fn changing_to_another_trusted_relay_requires_an_explicit_new_registration() -> TestResult {
+    let mut machine = Machine::start().await?;
+    let root = tempfile::tempdir()?;
+    let runtime = open(&layout(root.path())?, Arc::default(), permitted()).await?;
+    let pairing = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
+    let session = runtime.activate(&pairing).await?;
+    wait_until(&runtime, |_| true).await?;
+    let mut replacement = harness::Relay::start().await?;
+    let approved = vec![machine.relay.origin.clone(), replacement.origin.clone()];
+    session
+        .enroll_push(target(&machine.relay.origin, "first"))
+        .await?;
+    let challenge = machine.relay.receive().await?;
+    runtime
+        .accept_notification(&challenge, approved.clone())
+        .await?;
+    assert_eq!(
+        session
+            .push_directory(approved.clone())
+            .await?
+            .device
+            .registration,
+        PushRegistrationState::Registered
+    );
+
+    machine.switch_relay(&replacement.origin).await?;
+    let changed = session.push_directory(approved.clone()).await?;
+    assert_eq!(
+        changed.instances[0].trusted_origin.as_ref(),
+        Some(&replacement.origin)
+    );
+    assert_eq!(
+        changed.device.registration,
+        PushRegistrationState::ServiceChanged
+    );
+    assert!(
+        session
+            .enroll_push(target(&replacement.origin, "second"))
+            .await
+            .is_err()
+    );
+    assert!(replacement.inbound.try_recv().is_err());
+    assert!(session.disable_push().await?);
+    assert!(machine.relay.revoked.try_recv().is_ok());
+    session
+        .enroll_push(target(&replacement.origin, "second"))
+        .await?;
+    let challenge = replacement.receive().await?;
+    runtime
+        .accept_notification(&challenge, approved.clone())
+        .await?;
+    assert_eq!(
+        session.push_directory(approved).await?.device.registration,
+        PushRegistrationState::Registered
+    );
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_a_fresh_receipt_selects_the_original_pairing_and_only_once() -> TestResult {
     let mut machine = Machine::start().await?;
-    let approved = vec![machine.origin.clone()];
+    let approved = vec![machine.relay.origin.clone()];
     let root = tempfile::tempdir()?;
     let runtime = open(&layout(root.path())?, Arc::default(), permitted()).await?;
     let original = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
@@ -153,15 +213,15 @@ async fn only_a_fresh_receipt_selects_the_original_pairing_and_only_once() -> Te
     let session = runtime.activate(&original).await?;
     wait_until(&runtime, |_| true).await?;
     session
-        .enroll_push(target(&machine.origin, "first"))
+        .enroll_push(target(&machine.relay.origin, "first"))
         .await?;
-    let challenge = machine.receive().await?;
+    let challenge = machine.relay.receive().await?;
     runtime
         .accept_notification(&challenge, approved.clone())
         .await?;
     machine.reply(&original.channel().source_id).await?;
     assert!(
-        timeout(Duration::from_millis(350), machine.inbound.recv())
+        timeout(Duration::from_millis(350), machine.relay.inbound.recv())
             .await
             .is_err()
     );
@@ -169,7 +229,7 @@ async fn only_a_fresh_receipt_selects_the_original_pairing_and_only_once() -> Te
     wait_until(&runtime, |_| true).await?;
     sleep(Duration::from_millis(120)).await;
     let expected = machine.reply(&original.channel().source_id).await?;
-    let received = machine.receive().await?;
+    let received = machine.relay.receive().await?;
     let registration = Hint::parse(&received)?.registration();
     let forged = Hint::Notification {
         registration,
@@ -223,7 +283,7 @@ async fn only_a_fresh_receipt_selects_the_original_pairing_and_only_once() -> Te
         *other.channel()
     );
     let _ = runtime.remove_pairing(&original).await?;
-    assert!(machine.revoked.try_recv().is_ok());
+    assert!(machine.relay.revoked.try_recv().is_ok());
     assert!(
         runtime
             .accept_notification(&received, approved)
@@ -238,20 +298,24 @@ async fn only_a_fresh_receipt_selects_the_original_pairing_and_only_once() -> Te
 async fn rotation_preserves_previous_address_until_proof_and_background_releases_presence()
 -> TestResult {
     let mut machine = Machine::start().await?;
-    let approved = vec![machine.origin.clone()];
+    let approved = vec![machine.relay.origin.clone()];
     let root = tempfile::tempdir()?;
     let vault = Arc::default();
     let runtime = open(&layout(root.path())?, Arc::clone(&vault), permitted()).await?;
     let pairing = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
     let session = runtime.activate(&pairing).await?;
     wait_until(&runtime, |_| true).await?;
-    session.enroll_push(target(&machine.origin, "old")).await?;
-    let first = machine.receive().await?;
+    session
+        .enroll_push(target(&machine.relay.origin, "old"))
+        .await?;
+    let first = machine.relay.receive().await?;
     runtime
         .accept_notification(&first, approved.clone())
         .await?;
-    session.enroll_push(target(&machine.origin, "new")).await?;
-    let second = machine.receive().await?;
+    session
+        .enroll_push(target(&machine.relay.origin, "new"))
+        .await?;
+    let second = machine.relay.receive().await?;
     let recognized = |hint: &str| {
         o_machine_roamie_core::runtime::recognizes_notification(
             vault.as_ref(),
@@ -262,13 +326,13 @@ async fn rotation_preserves_previous_address_until_proof_and_background_releases
     };
     assert!(!recognized(&first));
     assert!(recognized(&second));
-    assert!(machine.revoked.try_recv().is_err());
+    assert!(machine.relay.revoked.try_recv().is_err());
     let mut hidden = permitted();
     hidden.application = ApplicationState::Background;
     runtime.update_host(hidden).await?;
     sleep(Duration::from_millis(150)).await;
     machine.reply(&pairing.channel().source_id).await?;
-    let notice = machine.receive().await?;
+    let notice = machine.relay.receive().await?;
     assert!(recognized(&notice));
     vault
         .locked
@@ -297,7 +361,7 @@ async fn rotation_preserves_previous_address_until_proof_and_background_releases
     runtime
         .accept_notification(&second, approved.clone())
         .await?;
-    assert!(machine.revoked.try_recv().is_ok());
+    assert!(machine.relay.revoked.try_recv().is_ok());
     assert!(!recognized(&notice));
     assert!(!recognized(&second));
     assert!(

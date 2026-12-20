@@ -40,14 +40,22 @@ use tokio::{
 
 pub(super) struct Machine {
     pub admin: OMachineClient,
-    pub origin: String,
-    pub inbound: mpsc::Receiver<String>,
-    pub revoked: mpsc::Receiver<()>,
+    pub relay: Relay,
     events: Arc<dyn EventStore>,
     kernel: Arc<Kernel>,
     gateway: GatewayServer,
+    driver: OMachineClient,
+    service: Arc<PushService>,
     stop: CancelToken,
-    tasks: Vec<JoinHandle<()>>,
+    server: JoinHandle<()>,
+    extension: JoinHandle<()>,
+}
+
+pub(super) struct Relay {
+    pub origin: String,
+    pub inbound: mpsc::Receiver<String>,
+    pub revoked: mpsc::Receiver<()>,
+    listener: JoinHandle<()>,
 }
 
 fn active() -> Json<Response> {
@@ -91,13 +99,56 @@ fn distributor(received: mpsc::Sender<String>, revoked: mpsc::Sender<()>) -> Rou
         )
 }
 
-impl Machine {
+impl Relay {
     pub(super) async fn start() -> TestResult<Self> {
         let (received, inbound) = mpsc::channel(16);
         let (revocations, revoked) = mpsc::channel(16);
         let distributor = distributor(received, revocations);
         let local = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", local.local_addr()?);
+        let listener = tokio::spawn(async move {
+            let _ = axum::serve(local, distributor).await;
+        });
+        Ok(Self {
+            origin,
+            inbound,
+            revoked,
+            listener,
+        })
+    }
+
+    pub(super) async fn receive(&mut self) -> TestResult<String> {
+        Ok(timeout(Duration::from_secs(4), self.inbound.recv())
+            .await?
+            .ok_or("distributor stopped")?)
+    }
+}
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+fn run_broker(
+    driver: OMachineClient,
+    service: Arc<PushService>,
+    origin: &str,
+    stop: CancelToken,
+) -> JoinHandle<()> {
+    let mut config = ExtensionConfigSnapshot::default();
+    config.extension_id = "push".into();
+    config.revision = 1;
+    config.values.insert("relay_origin".into(), origin.into());
+    let extension =
+        ExtensionClient::connect(driver, service.registration()).with_initial_config(config);
+    tokio::spawn(async move {
+        extension.run(service, stop).await;
+    })
+}
+
+impl Machine {
+    pub(super) async fn start() -> TestResult<Self> {
+        let relay = Relay::start().await?;
         let Loopback {
             listener,
             events,
@@ -129,51 +180,56 @@ impl Machine {
         let server = tokio::spawn(async move {
             let _ = runner.serve_listener(listener).await;
         });
-        let relay = tokio::spawn(async move {
-            let _ = axum::serve(local, distributor).await;
-        });
         let driver = OMachineClient::new(ClientConfig::new(admin.active_endpoint(), credential))?;
         let service = Arc::new(
             PushService::open(Source::new(id.source_id(), "extension"), driver.clone())
                 .await
                 .map_err(|error| error.message)?,
         );
-        let mut config = ExtensionConfigSnapshot::default();
-        config.extension_id = "push".into();
-        config.revision = 1;
-        config
-            .values
-            .insert("relay_origin".into(), origin.clone().into());
-        let extension =
-            ExtensionClient::connect(driver, service.registration()).with_initial_config(config);
         let stop = CancelToken::new();
-        let cancel = stop.clone();
-        let handler = tokio::spawn(async move {
-            extension.run(service, cancel).await;
-        });
+        let extension = run_broker(driver.clone(), service.clone(), &relay.origin, stop.clone());
         let machine = Self {
             admin,
-            origin,
-            inbound,
-            revoked,
+            relay,
             events,
             kernel,
             gateway,
+            driver,
+            service,
             stop,
-            tasks: vec![server, relay, handler],
+            server,
+            extension,
         };
-        let api = PushClient::new(&machine.admin, "push")?;
+        machine.wait_for_origin(&machine.relay.origin).await?;
+        Ok(machine)
+    }
+
+    pub(super) async fn switch_relay(&mut self, origin: &str) -> TestResult<()> {
+        self.stop.cancel();
+        timeout(Duration::from_secs(5), &mut self.extension).await??;
+        self.stop = CancelToken::new();
+        self.extension = run_broker(
+            self.driver.clone(),
+            self.service.clone(),
+            origin,
+            self.stop.clone(),
+        );
+        self.wait_for_origin(origin).await
+    }
+
+    async fn wait_for_origin(&self, origin: &str) -> TestResult<()> {
+        let api = PushClient::new(&self.admin, "push")?;
         timeout(Duration::from_secs(5), async {
             while !api
                 .status()
                 .await
-                .is_ok_and(|status| status.relay_origin.as_ref() == Some(&machine.origin))
+                .is_ok_and(|status| status.relay_origin.as_deref() == Some(origin))
             {
                 sleep(Duration::from_millis(15)).await;
             }
         })
         .await?;
-        Ok(machine)
+        Ok(())
     }
 
     pub(super) async fn reply(&self, source: &SourceId) -> TestResult<u64> {
@@ -193,12 +249,6 @@ impl Machine {
         });
         Ok(id)
     }
-
-    pub(super) async fn receive(&mut self) -> TestResult<String> {
-        Ok(timeout(Duration::from_secs(4), self.inbound.recv())
-            .await?
-            .ok_or("distributor stopped")?)
-    }
 }
 
 impl Drop for Machine {
@@ -206,8 +256,7 @@ impl Drop for Machine {
         self.stop.cancel();
         self.gateway.shutdown();
         self.kernel.shutdown();
-        for task in &self.tasks {
-            task.abort();
-        }
+        self.server.abort();
+        self.extension.abort();
     }
 }

@@ -27,6 +27,8 @@ The [Expo plugin](../../plugins/notifications/index.cjs) writes the signed origi
 
 ## Runtime boundaries
 
+Changing a relay, even to a second origin the build trusts, does not transfer device consent. Refresh Notifications after a configuration change. If the service owner, namespace or trusted origin no longer matches the registration, turn off notifications for this machine, review the new origin and opt in again. This clears previous preferences. Set quiet hours and followed Bots again on the new registration.
+
 - Android includes only the selected [SDK source sets](android/build.gradle). Listing candidates checks manufacturer, package availability and installed distributors without initializing push SDKs. The user can select automatic delivery or a compatible UnifiedPush distributor. The connector shares a distributor across its instances. Changing it requires removing the active subscriptions first.
 - Each SDK reports an address, failure or bounded hint to the non-exported receiver. The [host coordinator](../../targets/android/messaging/NotificationCoordinator.kt) checks the original opt-in. It resumes registration after a foreground reconnect. A background callback never activates a pairing. Failure to obtain an address may select another eligible provider. An unknown send result never triggers automatic fan-out.
 - The pairing index contains selection and status only. The runtime stores receipts and grants in protected native storage. Stop local registration even if remote revocation cannot be confirmed. An OS-rendered alert can outlive that decision. Its tap must still pass pairing, permission, validity, authority and target checks.

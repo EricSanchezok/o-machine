@@ -53,7 +53,7 @@ final class NotificationCoordinator {
         guard distributor == nil, supported else { throw HostFailure.notificationUnsupported }
         let session = try host.session(generation)
         let directory = try await NotificationDirectory.load(session: session, origins: origins)
-        guard directory.accepts(namespace) else { throw HostFailure.notificationRelay }
+        try directory.validateEnrollmentTarget(namespace)
         let permission = try await center.requestAuthorization(options: [.alert, .sound])
         try await host.update { $0.device.notificationsPermitted = permission }
         guard permission else { throw HostFailure.permissionRequired }

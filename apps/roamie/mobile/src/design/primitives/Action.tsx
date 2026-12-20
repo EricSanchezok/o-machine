@@ -130,21 +130,21 @@ export function Row({
   destructive?: boolean;
 } & Omit<ActionProps, 'label' | 'children' | 'tone'>) {
   const { colors } = useTheme();
-  return (
-    <Action
-      label={[title, detail].filter(Boolean).join(', ')}
-      {...props}
-      style={[
-        {
-          minHeight: size.bar,
-          paddingHorizontal: space.regular,
-          paddingVertical: space.medium,
-          gap: space.medium,
-          borderRadius: radius.medium,
-        },
-        props.style,
-      ]}
-    >
+  const label = [title, detail].filter(Boolean).join(', ');
+  const style: StyleProp<ViewStyle> = [
+    {
+      flexDirection: 'row',
+      alignItems: 'center',
+      minHeight: size.bar,
+      paddingHorizontal: space.regular,
+      paddingVertical: space.medium,
+      gap: space.medium,
+      borderRadius: radius.medium,
+    },
+    props.style,
+  ];
+  const content = (
+    <>
       {Icon && (
         <Icon color={destructive ? colors.danger : colors.ink} size={size.icon} strokeWidth={1.8} />
       )}
@@ -159,6 +159,18 @@ export function Row({
         )}
       </View>
       {trailing}
+    </>
+  );
+  if (!props.onPress && !props.onLongPress && !props.disabled && !props.busy) {
+    return (
+      <View accessible accessibilityLabel={label} style={style}>
+        {content}
+      </View>
+    );
+  }
+  return (
+    <Action label={label} {...props} style={style}>
+      {content}
     </Action>
   );
 }

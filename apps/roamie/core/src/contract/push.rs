@@ -20,6 +20,8 @@ pub enum PushRegistrationState {
     Unregistered,
     Registering,
     Registered,
+    /// The live directory no longer contains the approved owner and relay.
+    ServiceChanged,
     RenewalRequired,
 }
 
