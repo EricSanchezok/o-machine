@@ -25,6 +25,25 @@ const cases = [
     'use a shared primitive',
     { 'features/chat/r.tsx': "import { Pressable as P } from 'react-native';" },
   ],
+  [
+    'use the shared Field',
+    { 'design/Other.tsx': "import { TextInput as Edit } from 'react-native';" },
+  ],
+  [
+    'disable fullscreen editing',
+    { 'design/primitives/Field.tsx': 'const field = <TextInput disableFullscreenUI={false} />' },
+  ],
+  [
+    'hide the Android underline',
+    {
+      'design/primitives/Field.tsx':
+        'const field = <TextInput disableFullscreenUI underlineColorAndroid="transparent" {...props} />',
+    },
+  ],
+  [
+    'focus cannot add a border',
+    { 'design/Other.tsx': 'const style = {borderColor: focused ? ink : background};' },
+  ],
   ['raw color', { 'features/chat/r.tsx': "const background = '#ffc000';" }],
   ['raw spacing', { 'features/chat/r.tsx': 'const s = { marginLeft: 11 };' }],
   ['raw typography', { 'features/chat/r.tsx': 'const s = { fontSize: 17 };' }],

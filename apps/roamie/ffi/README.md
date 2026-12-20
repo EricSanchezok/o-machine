@@ -38,7 +38,7 @@ Numeric IDs cross as canonical positive decimal strings, including the host's 12
 
 ### Streamed files
 
-Use a separate provisional destination per transfer. `stream_media` delivers one range at a time to `MediaWriter.write` in offset order. The bridge copies each borrowed range into a native buffer of at most 512 KiB. Finish the write before returning. Report `MediaIoFailure` to stop on an I/O error. Publish the file only on successful return from `stream_media`, after digest verification.
+Use a separate provisional destination per transfer. `stream_media` reads from the network. `stream_preview` allows [bounded offline replay](../README.md#compose-and-transfer-attachments). Both deliver one range at a time to `MediaWriter.write` in offset order. The bridge copies each borrowed range into a native buffer of at most 512 KiB. Finish the write before returning. Report `MediaIoFailure` to stop on an I/O error. Publish the file only after successful return. A network transfer includes final digest verification. The native thumbnail view uses `photo_thumbnail` for selected files and `cached_photo_thumbnail` for downloaded photos. Only its rendered dimensions reach JavaScript.
 
 Cancelling the token ends the wait even when a write is blocked. An admitted callback may finish later. Keep the file valid until that callback returns and discard partial output on failure or cancellation. The bridge admits up to four streaming writers per process across session changes. A stalled callback retains its slot until it returns. Further transfers can report `AtCapacity`.
 

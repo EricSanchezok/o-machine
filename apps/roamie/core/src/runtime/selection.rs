@@ -102,6 +102,21 @@ pub(super) enum Selection {
 }
 
 impl Selection {
+    /// Identity for local data across transport changes. Resolve it on the worker
+    /// in the same command as the read or write. Never use it to select a peer.
+    pub(super) fn authenticated_pairing(&self, instance: &str) -> RuntimeResult<&Pairing> {
+        let session = self
+            .active()
+            .filter(|session| session.pairing.instance_id() == instance)
+            .ok_or(crate::RoamieError::StaleSession)?;
+        session
+            .stored
+            .chat()?
+            .environment()
+            .require_authenticated()?;
+        Ok(&session.pairing)
+    }
+
     pub(super) fn active(&self) -> Option<&Session> {
         match self {
             Self::Active(session) => Some(session),

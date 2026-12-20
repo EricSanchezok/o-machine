@@ -22,6 +22,7 @@ export function Field({
       placeholderTextColor={colors.secondary}
       selectionColor={colors.live}
       cursorColor={colors.live}
+      disableFullscreenUI
       underlineColorAndroid="transparent"
       style={[
         typography.body,

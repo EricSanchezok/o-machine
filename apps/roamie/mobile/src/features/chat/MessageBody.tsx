@@ -2,18 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { MoreHorizontal } from 'lucide-react-native';
 import { useState } from 'react';
 import { View } from 'react-native';
-import { native } from '../../bridge/client';
-import { useCommand } from '../../bridge/operations';
 import type { Part } from '../../bridge/types';
 import { Markdown } from '../../design/markdown/Markdown';
-import { Attachment } from '../../design/media/Attachments';
 import { Action } from '../../design/primitives/Action';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
 import { radius, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import { Attachment } from './Attachment';
 
 export function textOf(parts: Part[]) {
   return parts
@@ -43,13 +42,16 @@ export function MessageBody({
 }) {
   const { colors } = useTheme();
   const { t } = useLanguage();
-  const { run } = useCommand();
+  const firstFile = parts.findIndex((part) => part.kind === 'blob');
+  const hasMedia = firstFile >= 0;
+  const fileActions = open && !parts.some((part) => part.kind === 'text' && part.text.trim());
   const [expanded, setExpanded] = useState(false);
   const limit = expanded ? parts.length : 12;
   return (
     <View
       style={{
         alignSelf: user ? 'flex-end' : 'flex-start',
+        width: hasMedia ? '88%' : undefined,
         maxWidth: user ? '88%' : '98%',
         gap: space.tiny,
       }}
@@ -68,7 +70,7 @@ export function MessageBody({
         style={{
           backgroundColor: user ? colors.raised : undefined,
           paddingVertical: open && parts.every((part) => part.kind === 'text') ? 0 : space.small,
-          paddingHorizontal: user ? space.regular : space.tiny,
+          paddingHorizontal: user && !hasMedia ? space.regular : space.tiny,
           borderRadius: radius.bubble,
           borderBottomRightRadius: user ? radius.small : radius.bubble,
           gap: space.small,
@@ -90,8 +92,13 @@ export function MessageBody({
                 name={name ?? t('attachment')}
                 mime={mime}
                 detail={mime}
-                open={() =>
-                  run(() => native.openFile(generation, 'blob', blob_id, mime, name ?? ''))
+                generation={generation}
+                kind="blob"
+                id={blob_id}
+                trailing={
+                  fileActions && index === firstFile ? (
+                    <Action icon={MoreHorizontal} iconOnly label={t('more')} onPress={open} />
+                  ) : null
                 }
               />
             );
@@ -107,6 +114,7 @@ export function MessageBody({
               style={{
                 alignItems: 'center',
                 paddingVertical: space.small,
+                paddingHorizontal: user && hasMedia ? space.medium : 0,
                 justifyContent: 'flex-start',
                 borderRadius: radius.medium,
               }}

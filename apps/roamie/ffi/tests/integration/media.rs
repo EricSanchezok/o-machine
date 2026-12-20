@@ -91,6 +91,17 @@ async fn readers_writers_and_renderer_lifetimes_span_only_one_visible_transfer()
             )
             .await?;
         assert_eq!(*output.lock().map_err(|_| "writer failed")?, data);
+        for _ in 0..2 {
+            let preview = Arc::new(Mutex::new(Vec::new()));
+            session
+                .stream_preview(
+                    blob.blob_id.clone(),
+                    Box::new(Writer(preview.clone())),
+                    MediaCancellation::new(),
+                )
+                .await?;
+            assert_eq!(*preview.lock().map_err(|_| "preview failed")?, data);
+        }
         assert_eq!(
             session
                 .media(blob.blob_id.clone(), MediaCancellation::new())

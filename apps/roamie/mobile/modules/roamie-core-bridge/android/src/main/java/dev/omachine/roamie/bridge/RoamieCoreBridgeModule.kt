@@ -90,6 +90,29 @@ class RoamieCoreBridgeModule : Module() {
         Name("RoamieCoreBridge")
         Events("changed", "entry", "process", "audio", "notifications")
 
+        View(PhotoThumbnailView::class) {
+            Events("onThumbnail")
+            Prop("source") { view: PhotoThumbnailView, source: Map<String, String>? ->
+                val generation = source?.get("generation")
+                val id = source?.get("id")
+                val kind = source?.get("kind")
+                if (generation == null || id == null || kind == null) {
+                    view.bind(null)
+                } else {
+                    view.bind {
+                        host.withSession(generation) { session ->
+                            when (kind) {
+                                "local" -> media.thumbnail(id)
+                                "blob" -> session.cachedPhotoThumbnail(id)
+                                else -> null
+                            }
+                        }
+                    }
+                }
+            }
+            OnViewDestroys { view: PhotoThumbnailView -> view.bind(null) }
+        }
+
         OnCreate {
             speech = VoiceCoordinator(application, { host }) { emit("audio", it) }
             host = RuntimeHost(application, speech) { emit("changed", emptyMap<String, Any>()) }
@@ -224,6 +247,12 @@ class RoamieCoreBridgeModule : Module() {
                     is ConversationEntry.Progress -> host.current().openProgress(entry.reference)
                 }
             }
+        }
+        AsyncFunction("mediaCacheBytes") Coroutine { instance: String ->
+            deviceOperation { host.current().mediaCacheBytes(instance).toDouble() }
+        }
+        AsyncFunction("clearMediaCache") Coroutine { instance: String ->
+            deviceOperation { host.current().clearMediaCache(instance) }
         }
         AsyncFunction("openDraft") Coroutine { instance: String, bot: String? ->
             deviceOperation {

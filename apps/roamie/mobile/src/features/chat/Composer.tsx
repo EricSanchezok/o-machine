@@ -8,7 +8,9 @@ import {
   Camera,
   File,
   Image as ImageIcon,
+  Paperclip,
   Plus,
+  Reply,
   Square,
   X,
 } from 'lucide-react-native';
@@ -18,16 +20,17 @@ import { native } from '../../bridge/client';
 import type { Editor } from '../../bridge/editor';
 import { useCommand } from '../../bridge/operations';
 import type { Draft, InputSource, LocalFile } from '../../bridge/types';
-import { Attachment } from '../../design/media/Attachments';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Field } from '../../design/primitives/Field';
-import { Sheet, useKeyboardVisible } from '../../design/primitives/Page';
+import { Sheet, useKeyboardLayout } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
+import { ToggleRow } from '../../design/primitives/ToggleRow';
 import { useTheme } from '../../design/Theme';
 import { radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatBytes } from '../../i18n/locale';
+import { Attachment } from './Attachment';
 
 import { type HoldState, HoldToTalk } from './HoldToTalk';
 
@@ -55,15 +58,14 @@ type ComposerProps = {
 export function Composer(props: ComposerProps) {
   const { generation, bot, editor, control, quote, locked, voice, voiceInput, text } = props;
   const { colors } = useTheme();
-  const { width, height, fontScale } = useWindowDimensions();
-  const keyboard = useKeyboardVisible();
-  const compact = keyboard && (height < 740 || fontScale > 1.15);
+  const { width, fontScale } = useWindowDimensions();
+  const { compact, constrained } = useKeyboardLayout();
   const shortHint = width / fontScale < 340 || props.placeholder.length > 30;
   const { t, language } = useLanguage();
   const showDialog = useDialog();
   const { busy, run } = useCommand();
   const [files, setFiles] = useState<LocalFile[]>([]);
-  const [picking, setPicking] = useState(false);
+  const [sheet, setSheet] = useState<'add' | 'review'>();
   const [original, setOriginal] = useState(false);
   const [hold, setHold] = useState<HoldState>('idle');
   const recording = hold !== 'idle';
@@ -77,11 +79,25 @@ export function Composer(props: ComposerProps) {
       owned.clear();
     };
   }, [owned]);
+  const selection = [
+    quote && t('reply'),
+    files.length > 0 && t('selectedFiles', { count: files.length }),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  useEffect(() => {
+    if (props.saveFailed || locked || recording) Keyboard.dismiss();
+  }, [props.saveFailed, locked, recording]);
+
   const hasMessage = !!text.trim() || files.length > 0;
   const disabled = busy || !props.ready || recording;
 
+  useEffect(() => {
+    if (sheet === 'review' && !selection) setSheet(undefined);
+  }, [selection, sheet]);
+
   function pick(source: InputSource) {
-    setPicking(false);
+    setSheet(undefined);
     void run(async () => {
       const received = await native.pick(source);
       for (const file of received) {
@@ -121,69 +137,74 @@ export function Composer(props: ComposerProps) {
     });
   }
 
+  function reviewSelection() {
+    Keyboard.dismiss();
+    setSheet('review');
+  }
+
+  const reply = quote ? (
+    <Row
+      title={quote}
+      titleLines={compact && sheet !== 'review' ? 1 : 2}
+      style={{ backgroundColor: colors.raised }}
+      disabled={busy}
+      accessibilityHint={t('cancel')}
+      onPress={props.unquote}
+      trailing={<X size={size.smallIcon} color={colors.secondary} />}
+    />
+  ) : null;
+  const selectionDetails = (
+    <>
+      {reply}
+      {files.map((file) => (
+        <Attachment
+          key={file.id}
+          generation={generation}
+          id={file.id}
+          kind="local"
+          compact
+          name={file.name}
+          mime={file.mime}
+          detail={formatBytes(file.bytes, language)}
+          trailing={
+            <Action
+              iconOnly
+              icon={X}
+              disabled={busy}
+              label={t('removeFile', { name: file.name })}
+              onPress={() => remove(file)}
+            />
+          }
+        />
+      ))}
+
+      {files.some((file) => file.photo) && (
+        <ToggleRow title={t('original')} checked={original} change={setOriginal} disabled={busy} />
+      )}
+    </>
+  );
+
   return (
     <View
       style={{
         paddingHorizontal: space.medium,
-        paddingBottom: space.small,
-        paddingTop: space.small,
+        paddingVertical: constrained ? space.tiny : space.small,
       }}
     >
-      {quote && (!compact || !files.length) && (
-        <Row
-          title={quote}
-          titleLines={compact ? 1 : 2}
-          style={{ backgroundColor: colors.raised }}
-          disabled={busy}
-          accessibilityHint={t('cancel')}
-          onPress={props.unquote}
-          trailing={<X size={size.smallIcon} color={colors.secondary} />}
-        />
-      )}
-      {compact && !!files.length && (
-        <Action
-          label={[quote && t('reply'), t('selectedFiles', { count: files.length })]
-            .filter(Boolean)
-            .join(' · ')}
-          onPress={Keyboard.dismiss}
-        />
-      )}
-      {!compact && files.length > 0 && (
-        <ScrollView
-          keyboardShouldPersistTaps="handled"
-          style={{ maxHeight: size.field * 2.5 }}
-          contentContainerStyle={{ gap: space.tiny, marginBottom: space.small }}
-        >
-          {files.map((file) => (
-            <Attachment
-              key={file.id}
-              name={file.name}
-              mime={file.mime}
-              detail={formatBytes(file.bytes, language)}
-              open={() =>
-                run(() => native.openFile(generation, 'local', file.id, file.mime, file.name))
-              }
-              trailing={
-                <Action
-                  iconOnly
-                  icon={X}
-                  disabled={busy}
-                  label={t('removeFile', { name: file.name })}
-                  onPress={() => remove(file)}
-                />
-              }
-            />
-          ))}
-        </ScrollView>
-      )}
-      {!compact && files.some((file) => file.mime.startsWith('image/')) && (
-        <Action
-          label={t(original ? 'original' : 'optimized')}
-          accessibilityRole="switch"
-          accessibilityState={{ checked: original }}
-          onPress={() => setOriginal(!original)}
-        />
-      )}
+      {!constrained &&
+        (files.length === 0 ? (
+          reply
+        ) : compact ? (
+          <Action label={selection} onPress={reviewSelection} icon={Paperclip} />
+        ) : (
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            style={{ maxHeight: size.field * 4 }}
+            contentContainerStyle={{ gap: space.tiny, paddingBottom: space.small }}
+          >
+            {selectionDetails}
+          </ScrollView>
+        ))}
       {props.saveFailed && (
         <View style={{ gap: space.tiny }}>
           <Text tone="danger" variant="detail">
@@ -244,14 +265,27 @@ export function Composer(props: ComposerProps) {
           elevation: 5,
         }}
       >
-        {control && !locked && (
+        {constrained && selection ? (
           <Action
-            label={t('add')}
             iconOnly
-            icon={Plus}
-            disabled={disabled}
-            onPress={() => setPicking(true)}
+            icon={files.length ? Paperclip : Reply}
+            label={selection}
+            onPress={reviewSelection}
           />
+        ) : (
+          control &&
+          !locked && (
+            <Action
+              label={t('add')}
+              iconOnly
+              icon={Plus}
+              disabled={disabled}
+              onPress={() => {
+                Keyboard.dismiss();
+                setSheet('add');
+              }}
+            />
+          )
         )}
         <Field
           label={props.placeholder}
@@ -266,7 +300,7 @@ export function Composer(props: ComposerProps) {
           style={{
             flex: 1,
             minHeight: size.action,
-            maxHeight: size.action * (compact ? 1.75 : 3),
+            maxHeight: size.action * (constrained ? 1 : compact ? 1.75 : 3),
             paddingVertical: compact ? space.small : space.medium,
           }}
         />
@@ -305,8 +339,13 @@ export function Composer(props: ComposerProps) {
           </>
         )}
       </View>
-      {picking && (
-        <Sheet title={t('add')} dismiss={() => setPicking(false)}>
+      {sheet === 'review' && !!selection && (
+        <Sheet title={selection} dismiss={() => setSheet(undefined)}>
+          {selectionDetails}
+        </Sheet>
+      )}
+      {sheet === 'add' && (
+        <Sheet title={t('add')} dismiss={() => setSheet(undefined)}>
           <Row title={t('camera')} icon={Camera} onPress={() => pick('camera')} />
           <Row title={t('photo')} icon={ImageIcon} onPress={() => pick('photo')} />
           <Row title={t('file')} icon={File} onPress={() => pick('file')} />

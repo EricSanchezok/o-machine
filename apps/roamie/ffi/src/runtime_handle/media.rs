@@ -5,7 +5,7 @@
 //! Keep signed addresses out of records. The native renderer and file consumer
 //! explicitly cancel long waits, including on hosts that keep polling cancelled tasks.
 
-use super::SessionHandle;
+use super::{RoamieRuntimeHandle, SessionHandle};
 use crate::{
     BridgeError,
     callbacks::{MediaReader, MediaWriter},
@@ -122,7 +122,28 @@ fn write_range(
 }
 
 #[uniffi::export]
+impl RoamieRuntimeHandle {
+    pub async fn media_cache_bytes(&self, instance: String) -> Result<u64, BridgeError> {
+        Ok(self.runtime.media_cache_bytes(instance).await?)
+    }
+
+    pub async fn clear_media_cache(&self, instance: String) -> Result<(), BridgeError> {
+        self.runtime.clear_media_cache(instance).await?;
+        Ok(())
+    }
+}
+
+#[uniffi::export]
 impl SessionHandle {
+    pub async fn cached_photo_thumbnail(
+        &self,
+        blob_id: String,
+    ) -> Result<Option<Vec<u8>>, BridgeError> {
+        let session = self.session.clone();
+        let id = blob_id.try_into()?;
+        execute(async move { session.cached_photo_thumbnail(id).await }).await
+    }
+
     pub async fn media(
         &self,
         blob_id: String,
@@ -139,31 +160,23 @@ impl SessionHandle {
         writer: Box<dyn MediaWriter>,
         cancellation: Arc<MediaCancellation>,
     ) -> Result<(), BridgeError> {
-        let session = self.session.clone();
-        let id = blob_id.try_into()?;
-        // Poll cancellation outside the download task. A synchronous foreign
-        // write cannot yield, even when Tokio makes its worker available.
-        let stopped = cancellation.token.child();
-        let _stop_on_drop = stopped.drop_guard();
-        let download = execute(async move {
-            // Keep the slot until the last callback exits, even across session
-            // changes. Never queue another range behind a blocked native write.
-            static NATIVE_WRITER_SLOTS: Semaphore = Semaphore::const_new(4);
-            let _slot = NATIVE_WRITER_SLOTS
-                .try_acquire()
-                .map_err(|_| RuntimeError::AtCapacity)?;
-            let transfer =
-                session.stream_media(&id, |chunk| write_range(writer.as_ref(), &chunk, &stopped));
-            stopped
-                .run_until_cancelled(transfer)
-                .await
-                .ok_or(RoamieError::OperationCancelled)?
-        });
-        tokio::select! {
-            biased;
-            () = cancellation.token.cancelled() => Err(RoamieError::OperationCancelled.into()),
-            result = download => result,
-        }
+        self.write_media(blob_id, writer, cancellation, TransferPolicy::NetworkOnly)
+            .await
+    }
+
+    pub async fn stream_preview(
+        &self,
+        blob_id: String,
+        writer: Box<dyn MediaWriter>,
+        cancellation: Arc<MediaCancellation>,
+    ) -> Result<(), BridgeError> {
+        self.write_media(
+            blob_id,
+            writer,
+            cancellation,
+            TransferPolicy::CacheSmallFiles,
+        )
+        .await
     }
 
     pub async fn clear_media_cache(&self) -> Result<u64, BridgeError> {
@@ -185,5 +198,51 @@ impl SessionHandle {
         })
         .await?;
         Ok(MediaLink::new(link))
+    }
+}
+
+enum TransferPolicy {
+    NetworkOnly,
+    CacheSmallFiles,
+}
+
+impl SessionHandle {
+    async fn write_media(
+        &self,
+        blob_id: String,
+        writer: Box<dyn MediaWriter>,
+        cancellation: Arc<MediaCancellation>,
+        policy: TransferPolicy,
+    ) -> Result<(), BridgeError> {
+        let session = self.session.clone();
+        let id = blob_id.try_into()?;
+        // Poll cancellation outside the download task. A synchronous foreign
+        // write cannot yield, even when Tokio makes its worker available.
+        let stopped = cancellation.token.child();
+        let _stop_on_drop = stopped.drop_guard();
+        let download = execute(async move {
+            // Keep the slot until the last callback exits, even across session
+            // changes. Never queue another range behind a blocked native write.
+            static NATIVE_WRITER_SLOTS: Semaphore = Semaphore::const_new(4);
+            let _slot = NATIVE_WRITER_SLOTS
+                .try_acquire()
+                .map_err(|_| RuntimeError::AtCapacity)?;
+            let write = |chunk: MediaChunk<'_>| write_range(writer.as_ref(), &chunk, &stopped);
+            let transfer = async {
+                match policy {
+                    TransferPolicy::NetworkOnly => session.stream_media(&id, write).await,
+                    TransferPolicy::CacheSmallFiles => session.stream_preview(id, write).await,
+                }
+            };
+            stopped
+                .run_until_cancelled(transfer)
+                .await
+                .ok_or(RoamieError::OperationCancelled)?
+        });
+        tokio::select! {
+            biased;
+            () = cancellation.token.cancelled() => Err(RoamieError::OperationCancelled.into()),
+            result = download => result,
+        }
     }
 }

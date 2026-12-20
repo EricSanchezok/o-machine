@@ -26,7 +26,7 @@ import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, DevicePreferences, Message, Part, Turn } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
-import { Page, Sheet, useKeyboardVisible } from '../../design/primitives/Page';
+import { Page, Sheet, useKeyboardLayout } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
@@ -70,7 +70,7 @@ export function ChatScreen({
     useConversationList<Message>();
   const [exhaustedBefore, setExhaustedBefore] = useState<string>();
   const muted = useMuted();
-  const keyboard = useKeyboardVisible();
+  const { visible: keyboard, compact, constrained } = useKeyboardLayout();
   const calling = session.voice.mode === 'hands_free' || muted;
   const activeBots = bots.filter((bot) => bot.status === 'running');
   const progressCount = turns.length + activeBots.length;
@@ -139,60 +139,77 @@ export function ChatScreen({
   }
 
   return (
-    <Page scroll={false}>
-      <View
-        style={{
-          paddingHorizontal: space.medium,
-          paddingVertical: space.tiny,
-          flexDirection: 'row',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-        }}
-      >
-        <Action
-          label={t('menu')}
-          iconOnly
-          icon={Menu}
-          tone="surface"
-          onPress={menu}
-          testID="menu"
-        />
-        <Action
-          label={machine.display_name}
-          onPress={details}
-          style={{ flexShrink: 1, gap: space.hair, paddingHorizontal: space.small }}
+    <Page
+      scroll={false}
+      title={
+        constrained
+          ? [
+              machine.display_name,
+              status !== 'connected' && t(status),
+              calling && t(muted ? 'muted' : 'handsFree'),
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          : undefined
+      }
+    >
+      {!constrained && (
+        <View
+          style={{
+            paddingHorizontal: space.medium,
+            paddingVertical: space.tiny,
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
         >
-          <View style={{ alignItems: 'center', flexShrink: 1 }}>
-            {!keyboard && <RoamieAvatar state={avatar} size={54} visible={visible && !selected} />}
-            <Text variant="action" numberOfLines={1}>
-              {machine.display_name}
-            </Text>
-            {status !== 'connected' && (
-              <Text tone="secondary" variant="caption">
-                {t(status)}
-              </Text>
-            )}
-          </View>
-        </Action>
-        {keyboard && progressCount > 0 ? (
           <Action
-            label={t('activeCount', { count: progressCount })}
+            label={t('menu')}
             iconOnly
-            icon={Activity}
+            icon={Menu}
             tone="surface"
-            onPress={activity}
+            onPress={menu}
+            testID="menu"
           />
-        ) : (
           <Action
-            label={t('more')}
-            iconOnly
-            icon={MoreHorizontal}
-            tone="surface"
+            label={machine.display_name}
             onPress={details}
-          />
-        )}
-      </View>
-      <View style={{ flex: 1 }}>
+            style={{ flexShrink: 1, gap: space.hair, paddingHorizontal: space.small }}
+          >
+            <View style={{ alignItems: 'center', flexShrink: 1 }}>
+              {!keyboard && !compact && (
+                <RoamieAvatar state={avatar} size={54} visible={visible && !selected} />
+              )}
+              <Text variant="action" numberOfLines={1}>
+                {machine.display_name}
+              </Text>
+              {status !== 'connected' && (
+                <Text tone="secondary" variant="caption">
+                  {t(status)}
+                </Text>
+              )}
+            </View>
+          </Action>
+          {keyboard && progressCount > 0 ? (
+            <Action
+              label={t('activeCount', { count: progressCount })}
+              iconOnly
+              icon={Activity}
+              tone="surface"
+              onPress={activity}
+            />
+          ) : (
+            <Action
+              label={t('more')}
+              iconOnly
+              icon={MoreHorizontal}
+              tone="surface"
+              onPress={details}
+            />
+          )}
+        </View>
+      )}
+      <View style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
         <FlatList
           ref={list}
           data={messages}
@@ -386,7 +403,7 @@ export function ChatScreen({
           )}
         </View>
       )}
-      {calling && (
+      {calling && !constrained && (
         <View
           style={{
             flexDirection: 'row',

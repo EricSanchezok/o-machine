@@ -75,7 +75,6 @@ enum ScreenAction {
         voice: String,
     },
     Context {},
-    ClearCache {},
 }
 
 #[uniffi::export]
@@ -171,7 +170,6 @@ impl ScreenAction {
                 target,
             } => encode(&session.change_model(slot, expected, target).await?),
             Self::Context {} => encode(&session.context_occupancy().await?),
-            Self::ClearCache {} => encode(&session.clear_media_cache().await?),
         }
     }
 }

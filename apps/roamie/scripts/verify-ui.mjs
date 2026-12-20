@@ -55,6 +55,7 @@ function inspectFile(path, files, imports, errors) {
   const file = ts.createSourceFile(path, files.get(path), ts.ScriptTarget.Latest, true);
   const [area, feature] = path.split('/');
   const report = (node, message) => errors.push(path + ':' + (1 + file.getLineAndCharacterOfPosition(node.getStart(file)).line) + ' ' + message);
+  const isField = path === 'design/primitives/Field.tsx';
   if (!allowed[area]) report(file, 'unknown directory');
   if (path === 'i18n/messages.ts') translationProblems(file, report);
 
@@ -97,10 +98,37 @@ function inspectFile(path, files, imports, errors) {
       if (/^(?:padding|margin|gap|rowGap|columnGap|borderRadius)/.test(prop) && ts.isNumericLiteral(node.initializer) &&
           node.initializer.text !== '0') report(node, 'raw spacing');
     }
-    if (area !== 'design' && ts.isImportDeclaration(node) && node.moduleSpecifier.text === 'react-native') {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      if (/(?:^|\.)TextInput$/.test(node.tagName.getText(file))) {
+        if (!isField) report(node, 'use the shared Field');
+        // A later spread must not re-enable the system editor or underline.
+        const attributes = new Map();
+        for (const attribute of node.attributes.properties) {
+          if (ts.isJsxSpreadAttribute(attribute)) attributes.clear();
+          else attributes.set(attribute.name.getText(file), attribute.initializer);
+        }
+        const fullscreen = attributes.get('disableFullscreenUI');
+        const underline = attributes.get('underlineColorAndroid');
+        if (!attributes.has('disableFullscreenUI') ||
+            (fullscreen && !(ts.isJsxExpression(fullscreen) && fullscreen.expression?.kind === ts.SyntaxKind.TrueKeyword))) {
+          report(node, 'disable fullscreen editing');
+        }
+        if (!underline || !ts.isStringLiteral(underline) || underline.text !== 'transparent') {
+          report(node, 'hide the Android underline');
+        }
+      }
+    }
+    if (ts.isPropertyAssignment(node)) {
+      const prop = node.name.getText(file).replace(/['"]/g, '');
+      if (/^(?:outline|border(?:Color|Width|Style))/.test(prop) &&
+          (isField || /focus/i.test(node.parent.parent.getText(file)))) report(node, 'focus cannot add a border');
+    }
+    if (ts.isImportDeclaration(node) && node.moduleSpecifier.text === 'react-native') {
       const specifiers = node.importClause?.namedBindings;
       if (specifiers && ts.isNamedImports(specifiers)) for (const binding of specifiers.elements) {
-        if (/^(?:Text|TextInput|Pressable|Touchable.*|Button)$/.test((binding.propertyName ?? binding.name).text)) report(binding, 'use a shared primitive');
+        const original = (binding.propertyName ?? binding.name).text;
+        if (original === 'TextInput' && (!isField || binding.name.text !== original)) report(binding, 'use the shared Field');
+        if (area !== 'design' && /^(?:Text|TextInput|Pressable|Touchable.*|Button)$/.test(original)) report(binding, 'use a shared primitive');
       }
     }
     if (ts.isJsxText(node) && node.getText(file).trim()) report(node, 'untranslated text');

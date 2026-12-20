@@ -2,10 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Keep one network range in flight. Only the buffered reader publishes to the cache.
+//! Keep one network range in flight. Only complete, verified bytes enter the cache.
 
 use super::{
-    RuntimeError, RuntimeResult, SessionHandle, blob::validate_blob_path, control::RequestClass,
+    RoamieRuntime, RuntimeError, RuntimeResult, SessionHandle, blob::validate_blob_path,
+    control::RequestClass, image_compress::MAX_THUMBNAIL_SOURCE,
 };
 use crate::storage::StorageError;
 use proto::BlobId;
@@ -18,6 +19,24 @@ pub struct MediaChunk<'a> {
     pub offset: usize,
     pub total_bytes: usize,
     pub bytes: &'a [u8],
+}
+
+impl RoamieRuntime {
+    pub async fn media_cache_bytes(&self, instance: String) -> RuntimeResult<u64> {
+        self.call(move |worker| {
+            let pairing = worker.selection.authenticated_pairing(&instance)?;
+            Ok(worker.resources.store.media_cache_bytes(pairing)?)
+        })
+        .await
+    }
+
+    pub async fn clear_media_cache(&self, instance: String) -> RuntimeResult<usize> {
+        self.call(move |worker| {
+            let pairing = worker.selection.authenticated_pairing(&instance)?;
+            Ok(worker.resources.store.clear_media_cache(pairing)?)
+        })
+        .await
+    }
 }
 
 impl SessionHandle {
@@ -66,24 +85,84 @@ impl SessionHandle {
             .await
     }
 
+    pub(super) async fn read_cached_media(
+        &self,
+        id: &BlobId,
+        max_bytes: usize,
+    ) -> RuntimeResult<Option<Vec<u8>>> {
+        let lookup = id.clone();
+        self.call(move |session, resources| {
+            session
+                .stored
+                .chat()?
+                .environment()
+                .require_authenticated()?;
+            match resources
+                .store
+                .cached_media_with_limit(&session.pairing, &lookup, max_bytes)
+            {
+                Ok(hit) => Ok(hit),
+                Err(StorageError::PairingRemoved) => Err(StorageError::PairingRemoved.into()),
+                Err(_) => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// Supply a temporary viewer file. Large originals stream directly. For
+    /// smaller media, allow offline replay and remember only verified downloads.
+    pub async fn stream_preview(
+        &self,
+        id: BlobId,
+        mut consume: impl FnMut(MediaChunk<'_>) -> std::io::Result<()> + Send,
+    ) -> RuntimeResult<()> {
+        if let Some(cached) = self.read_cached_media(&id, MAX_THUMBNAIL_SOURCE).await? {
+            for (index, bytes) in cached.chunks(RANGE_BYTES).enumerate() {
+                consume(MediaChunk {
+                    offset: index * RANGE_BYTES,
+                    total_bytes: cached.len(),
+                    bytes,
+                })
+                .map_err(StorageError::from)?;
+            }
+            // A native writer can block while another device becomes active.
+            return self
+                .call(|session, _| {
+                    session
+                        .stored
+                        .chat()?
+                        .environment()
+                        .require_authenticated()?;
+                    Ok(())
+                })
+                .await;
+        }
+        let mut cache = None;
+        self.stream_media(&id, |chunk| {
+            if chunk.offset == 0 && chunk.total_bytes <= MAX_THUMBNAIL_SOURCE {
+                let mut buffer = Vec::new();
+                if buffer.try_reserve_exact(chunk.total_bytes).is_ok() {
+                    cache = Some(buffer);
+                }
+            }
+            if let Some(buffer) = &mut cache {
+                buffer.extend_from_slice(chunk.bytes);
+            }
+            consume(chunk)
+        })
+        .await?;
+        if let Some(bytes) = cache {
+            self.remember_download(id, bytes).await?;
+        }
+        Ok(())
+    }
+
     /// Read a downloaded blob offline when present. A cache write failure cannot lose a successful fetch.
     pub async fn media(&self, id: BlobId) -> RuntimeResult<Vec<u8>> {
-        let lookup = id.clone();
-        let cached = self
-            .call(move |session, resources| {
-                session
-                    .stored
-                    .chat()?
-                    .environment()
-                    .require_authenticated()?;
-                match resources.store.cached_media(&session.pairing, &lookup) {
-                    Ok(hit) => Ok(hit),
-                    Err(StorageError::PairingRemoved) => Err(StorageError::PairingRemoved.into()),
-                    Err(_) => Ok(None),
-                }
-            })
-            .await?;
-        if let Some(bytes) = cached {
+        if let Some(bytes) = self
+            .read_cached_media(&id, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+            .await?
+        {
             return Ok(bytes);
         }
         let mut content = Vec::new();
@@ -97,6 +176,10 @@ impl SessionHandle {
             Ok(())
         })
         .await?;
+        self.remember_download(id, content).await
+    }
+
+    async fn remember_download(&self, id: BlobId, content: Vec<u8>) -> RuntimeResult<Vec<u8>> {
         self.call(move |session, resources| {
             session
                 .stored

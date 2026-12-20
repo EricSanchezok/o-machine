@@ -104,7 +104,7 @@ impl BotThread {
     pub async fn upload_attachment(&self, attachment: MediaUpload) -> RuntimeResult<UploadedBlob> {
         self.require_focus()?;
         let bytes = attachment.validated_size()?;
-        let blob = self
+        let receipt = self
             .session
             .control_with_admission(
                 move |_, _, resources| resources.upload_budget.reserve(bytes),
@@ -119,7 +119,9 @@ impl BotThread {
             )
             .await?;
         self.require_focus()?;
-        Ok(blob)
+        self.session
+            .call(move |session, resources| Ok(receipt.cache_photo(resources, &session.pairing)))
+            .await
     }
 
     /// Prepare once per user action. A new instruction always gets a new identity,

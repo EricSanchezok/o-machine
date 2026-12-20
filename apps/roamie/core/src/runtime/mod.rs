@@ -39,7 +39,7 @@ pub use bot::{
 pub use channels::{ReadOnlyChannel, ReadOnlyPage};
 pub use downloads::MediaChunk;
 pub use error::{RuntimeError, RuntimeResult};
-pub use image_compress::prepare_photo;
+pub use image_compress::{photo_thumbnail, prepare_photo};
 pub use lifecycle::HostState;
 pub use machine::MobilePlatform;
 pub use media_link::MediaLink;

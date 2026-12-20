@@ -178,3 +178,25 @@ fn cache_repair_refuses_a_symlink_to_another_file() -> TestResult {
     assert_eq!(fs::read(target)?, b"preserve");
     Ok(())
 }
+
+#[test]
+fn cache_reports_only_current_payloads_for_the_selected_pairing() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut store = LocalStore::open(&layout(root.path())?)?;
+    let first = register(&mut store, &identity(1)?)?;
+    let second = register(&mut store, &identity(2)?)?;
+    let image = BlobId::new("blob:image")?;
+    let audio = BlobId::new("blob:audio")?;
+    assert_eq!(store.media_cache_bytes(&first)?, 0);
+    store.cache_media(&first, &image, b"one", 12)?;
+    store.cache_media(&first, &audio, b"two", 12)?;
+    store.cache_media(&second, &image, b"other", 12)?;
+    assert_eq!(store.media_cache_bytes(&first)?, 6);
+    store.cache_media(&first, &image, b"longer", 8)?;
+    assert_eq!(store.media_cache_bytes(&first)?, 6);
+    assert!(store.cached_media(&first, &audio)?.is_none());
+    assert_eq!(store.clear_media_cache(&first)?, 1);
+    assert_eq!(store.media_cache_bytes(&first)?, 0);
+    assert_eq!(store.media_cache_bytes(&second)?, 5);
+    Ok(())
+}

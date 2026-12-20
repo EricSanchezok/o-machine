@@ -13,6 +13,7 @@ enum ImportFailure: Error {
 /// A file's source name is a display label. Only locally generated UUIDs form paths.
 struct ImportedFile: Codable, Equatable, Sendable {
     static let maximumCount = 8
+    private static let photoTypes: Set<String> = ["image/jpeg", "image/png", "image/webp"]
     static let maximumBytes = 50 * 1024 * 1024
     let key: UUID
     let name: String
@@ -58,7 +59,7 @@ struct ImportedFile: Codable, Equatable, Sendable {
             let detected = UTType(filenameExtension: source.pathExtension)
             let mime = type?.preferredMIMEType ?? detected?.preferredMIMEType ?? "application/octet-stream"
             return ImportedFile(key: key, name: name, mime: mime, bytes: count,
-                photo: photo && ["image/jpeg", "image/png"].contains(mime))
+                photo: photo && photoTypes.contains(mime))
         } catch {
             try? output.close()
             try? FileManager.default.removeItem(at: destination)
@@ -85,7 +86,7 @@ struct ImportedFile: Codable, Equatable, Sendable {
     func validate(in directory: URL) throws {
         guard name == Self.label(name), mime.utf8.count <= 128,
               mime.range(of: #"^[a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+$"#, options: .regularExpression) != nil,
-              !photo || mime == "image/jpeg" || mime == "image/png" else { throw ImportFailure.invalid }
+              !photo || Self.photoTypes.contains(mime) else { throw ImportFailure.invalid }
         let file = try Self.openRegular(location(in: directory), limit: Self.maximumBytes)
         defer { try? file.close() }
         guard try file.seekToEnd() == bytes else { throw ImportFailure.invalid }

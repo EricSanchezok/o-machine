@@ -15,6 +15,7 @@ import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import { formatBytes } from '../../i18n/locale';
 import { ProgressChoice } from './ProgressChoice';
 
 export function ConversationDetailsScreen({ home, back }: { home: ActiveHome; back: () => void }) {
@@ -23,6 +24,7 @@ export function ConversationDetailsScreen({ home, back }: { home: ActiveHome; ba
   const { run, busy } = useCommand();
   const { generation, environment, pending } = home.session;
   const control = environment.planes.control;
+  const cache = useResource(useCallback(() => native.mediaCacheBytes(home.active), [home.active]));
   const usage = useResource(
     useCallback(
       async () => (control ? request(generation, 'context') : null),
@@ -38,7 +40,8 @@ export function ConversationDetailsScreen({ home, back }: { home: ActiveHome; ba
         style: 'destructive',
         onPress: () =>
           void run(async () => {
-            await request(generation, 'clear_cache');
+            await native.clearMediaCache(home.active);
+            cache.refresh();
             showDialog(t('cacheCleared'));
           }),
       },
@@ -49,7 +52,16 @@ export function ConversationDetailsScreen({ home, back }: { home: ActiveHome; ba
       title={t('conversationDetails')}
       back={back}
       action={
-        control && <Action iconOnly label={t('refresh')} icon={RefreshCw} onPress={usage.refresh} />
+        <Action
+          iconOnly
+          label={t('refresh')}
+          icon={RefreshCw}
+          busy={cache.loading || usage.loading}
+          onPress={() => {
+            cache.refresh();
+            usage.refresh();
+          }}
+        />
       }
     >
       <Group title={t('main')}>
@@ -106,7 +118,17 @@ export function ConversationDetailsScreen({ home, back }: { home: ActiveHome; ba
         </Group>
       )}
       <Group title={t('device')}>
-        <Row icon={HardDrive} title={t('clearCache')} onPress={clear} disabled={busy} />
+        <Row
+          icon={HardDrive}
+          title={t('clearCache')}
+          detail={
+            cache.value === undefined
+              ? t(cache.loading ? 'loading' : 'unavailable')
+              : t('cacheUsage', { size: formatBytes(cache.value, language) })
+          }
+          onPress={clear}
+          disabled={busy || cache.loading || cache.value === 0}
+        />
         <Row
           icon={Share2}
           title={t('exportInfo')}

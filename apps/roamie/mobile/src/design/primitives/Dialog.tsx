@@ -11,6 +11,7 @@ import {
   useState,
 } from 'react';
 import { Keyboard, Modal, ScrollView, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLanguage } from '../../i18n/Language';
 import { useTheme } from '../Theme';
 import { radius, space } from '../tokens';
@@ -32,6 +33,7 @@ export function useDialog() {
 // appearance differs. The host remounts when the pairing changes.
 export function DialogProvider({ children }: PropsWithChildren) {
   const { t } = useLanguage();
+  const insets = useSafeAreaInsets();
   const { colors, reduceMotion } = useTheme();
   const [queue, setQueue] = useState<Dialog[]>([]);
   const [current] = queue;
@@ -67,7 +69,8 @@ export function DialogProvider({ children }: PropsWithChildren) {
           <View
             style={{
               flex: 1,
-              padding: space.wide,
+              paddingHorizontal: Math.max(space.wide, insets.left, insets.right),
+              paddingVertical: Math.max(space.wide, insets.top, insets.bottom),
               alignItems: 'center',
               justifyContent: 'center',
               backgroundColor: colors.scrim,
@@ -90,24 +93,24 @@ export function DialogProvider({ children }: PropsWithChildren) {
                   {current.title}
                 </Text>
                 {!!current.body && <Text tone="secondary">{current.body}</Text>}
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: space.small }}>
+                  {(current.choices ?? [{ text: t('done') }]).map((choice) => (
+                    <Action
+                      key={choice.text}
+                      label={choice.text}
+                      style={{ flexGrow: 1, maxWidth: '100%' }}
+                      tone={
+                        choice.style === 'cancel'
+                          ? 'surface'
+                          : choice.style === 'destructive'
+                            ? 'danger'
+                            : 'primary'
+                      }
+                      onPress={() => select(choice)}
+                    />
+                  ))}
+                </View>
               </ScrollView>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: space.small }}>
-                {(current.choices ?? [{ text: t('done') }]).map((choice) => (
-                  <Action
-                    key={choice.text}
-                    label={choice.text}
-                    style={{ flexGrow: 1, flexBasis: 100 }}
-                    tone={
-                      choice.style === 'cancel'
-                        ? 'surface'
-                        : choice.style === 'destructive'
-                          ? 'danger'
-                          : 'primary'
-                    }
-                    onPress={() => select(choice)}
-                  />
-                ))}
-              </View>
             </View>
           </View>
         </Modal>

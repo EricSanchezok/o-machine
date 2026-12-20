@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { ChevronLeft, X } from 'lucide-react-native';
-import { type ReactNode, useEffect, useState } from 'react';
+import { type ReactNode, useSyncExternalStore } from 'react';
 import {
   Keyboard,
   KeyboardAvoidingView,
@@ -11,6 +11,7 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -20,17 +21,32 @@ import { radius, size, space } from '../tokens';
 import { Action } from './Action';
 import { Text } from './Text';
 
-export function useKeyboardVisible() {
-  const [visible, setVisible] = useState(() => Keyboard.isVisible());
-  useEffect(() => {
-    const show = Keyboard.addListener('keyboardDidShow', () => setVisible(true));
-    const hide = Keyboard.addListener('keyboardDidHide', () => setVisible(false));
-    return () => {
-      show.remove();
-      hide.remove();
-    };
-  }, []);
-  return visible;
+function subscribeKeyboard(notify: () => void) {
+  const shown = Keyboard.addListener('keyboardDidShow', notify);
+  const hidden = Keyboard.addListener('keyboardDidHide', notify);
+  return () => {
+    shown.remove();
+    hidden.remove();
+  };
+}
+
+function keyboardTop() {
+  return Keyboard.metrics()?.screenY;
+}
+
+// Some Android windows resize for the IME, others draw behind it. Use the
+// smaller measured extent rather than subtracting the keyboard height twice.
+export function useKeyboardLayout() {
+  const { height, fontScale } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const top = useSyncExternalStore(subscribeKeyboard, keyboardTop);
+  const visible = top !== undefined;
+  const available = Math.min(height, top ?? height) - insets.top;
+  return {
+    visible,
+    compact: available < size.action * 9 || (visible && fontScale > 1.15),
+    constrained: visible && available < size.action * 4,
+  };
 }
 
 export function Page({
@@ -51,7 +67,7 @@ export function Page({
   const { colors } = useTheme();
   const { t } = useLanguage();
   const insets = useSafeAreaInsets();
-  const keyboard = useKeyboardVisible();
+  const { visible: keyboard, constrained } = useKeyboardLayout();
   const edge = Math.max(insets.left, insets.right);
   return (
     <KeyboardAvoidingView
@@ -72,7 +88,17 @@ export function Page({
           paddingBottom: keyboard ? 0 : insets.bottom,
         }}
       >
-        {!!title && (
+        {!!title && constrained && (
+          <Text
+            accessibilityRole="header"
+            variant="caption"
+            numberOfLines={1}
+            style={{ textAlign: 'center' }}
+          >
+            {title}
+          </Text>
+        )}
+        {!!title && !constrained && (
           <View
             style={{
               flexDirection: 'row',
@@ -109,11 +135,12 @@ export function Page({
             }}
           >
             {children}
+            {constrained && footer}
           </ScrollView>
         ) : (
           children
         )}
-        {footer && (
+        {footer && (!constrained || !scroll) && (
           <View style={{ paddingHorizontal: space.regular, paddingVertical: space.medium }}>
             {footer}
           </View>
@@ -135,7 +162,7 @@ export function Sheet({
   side?: boolean;
 }) {
   const { colors, reduceMotion } = useTheme();
-  const keyboard = useKeyboardVisible();
+  const { visible: keyboard, constrained } = useKeyboardLayout();
   const insets = useSafeAreaInsets();
   const { t } = useLanguage();
   return (
@@ -162,9 +189,9 @@ export function Sheet({
           style={[
             {
               backgroundColor: colors.surface,
-              paddingBottom: insets.bottom + space.regular,
+              paddingBottom: keyboard ? space.tiny : insets.bottom + space.regular,
               paddingTop: space.small,
-              paddingHorizontal: space.regular,
+              paddingHorizontal: space.regular + Math.max(insets.left, insets.right),
               borderTopRightRadius: radius.sheet,
             },
             side
@@ -179,28 +206,29 @@ export function Sheet({
                   alignSelf: 'center',
                   width: '100%',
                   maxWidth: size.column,
-                  maxHeight: '90%',
+                  maxHeight: constrained ? '100%' : '90%',
                   borderTopLeftRadius: radius.sheet,
                 },
           ]}
         >
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              paddingLeft: space.small,
-              marginBottom: space.small,
-            }}
-          >
-            <Text accessibilityRole="header" variant="title" style={{ flex: 1 }}>
-              {title}
-            </Text>
-            <Action iconOnly icon={X} label={t('close')} onPress={dismiss} />
-          </View>
           <ScrollView
             keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
             contentContainerStyle={{ gap: space.small }}
           >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                paddingLeft: space.small,
+                marginBottom: space.small,
+              }}
+            >
+              <Text accessibilityRole="header" variant="title" style={{ flex: 1 }}>
+                {title}
+              </Text>
+              <Action iconOnly icon={X} label={t('close')} onPress={dismiss} />
+            </View>
             {children}
           </ScrollView>
         </View>

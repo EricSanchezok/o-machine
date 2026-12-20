@@ -113,8 +113,7 @@ export const messages = {
   camera: ['Take a photo', '拍照'],
   photo: ['Choose photos', '选择照片'],
   file: ['Choose a file', '选择文件'],
-  original: ['Send original', '发送原图'],
-  optimized: ['Optimize photos', '优化照片'],
+  original: ['Send original photos', '发送原图'],
   attachments: ['Attachments', '附件'],
   attachment: ['Attachment', '附件'],
   removeFile: ['Remove {name}', '移除 {name}'],
@@ -596,4 +595,7 @@ export const messages = {
     'This pairing supports text and replies. Voice, file uploads and machine settings need management access.',
     '此配对支持文字和引用回复。语音、上传附件和机器设置需要管理权限。',
   ],
+
+  // Media usage
+  cacheUsage: ['Media cached for this pairing · {size}', '此配对的媒体缓存 · {size}'],
 } as const satisfies Record<string, readonly [string, string]>;

@@ -66,6 +66,7 @@ export const size = {
   smallIcon: 18,
   column: 720,
   recording: 68,
+  attachmentPreview: 280,
 } as const;
 export const typography = {
   display: { fontSize: 34, lineHeight: 42, fontWeight: '700', letterSpacing: -0.75 },

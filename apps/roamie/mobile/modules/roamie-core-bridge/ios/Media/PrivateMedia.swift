@@ -11,7 +11,7 @@ struct LocalFile: Sendable {
     let file: ImportedFile
 
     var display: [String: Any] {
-        ["id": id, "name": file.name, "mime": file.mime, "bytes": file.bytes]
+        ["id": id, "name": file.name, "mime": file.mime, "bytes": file.bytes, "photo": file.photo]
     }
 }
 
@@ -81,6 +81,22 @@ actor PrivateMedia {
         }
     }
 
+    private func read(_ file: ImportedFile) throws -> Data {
+        let input = try ImportedFile.openRegular(file.location(in: imports), limit: file.bytes)
+        defer { try? input.close() }
+        guard let data = try input.read(upToCount: file.bytes), data.count == file.bytes else {
+            throw HostFailure.invalidAttachment
+        }
+        return data
+    }
+
+    func thumbnail(_ id: String) async throws -> Data? {
+        guard let file = files[id], file.bytes <= 8 * 1024 * 1024, file.mime.hasPrefix("image/") else {
+            return nil
+        }
+        return try await photoThumbnail(bytes: read(file))
+    }
+
     func stage(_ ids: [String], revision: String, original: Bool) async throws -> [StagedAttachment] {
         guard ids.count <= ImportedFile.maximumCount, ids.count == Set(ids).count else {
             throw HostFailure.invalidAttachment
@@ -91,11 +107,7 @@ actor PrivateMedia {
             try Task.checkCancellation()
             guard let file = files[id], file.bytes <= remaining else { throw HostFailure.invalidAttachment }
             remaining -= file.bytes
-            let input = try ImportedFile.openRegular(file.location(in: imports), limit: file.bytes)
-            defer { try? input.close() }
-            guard let data = try input.read(upToCount: file.bytes), data.count == file.bytes else {
-                throw HostFailure.invalidAttachment
-            }
+            let data = try read(file)
             let item = StagedAttachment(localMessageId: revision, attachmentId: id,
                 mime: file.mime, name: file.name, content: data)
             if file.photo && !original { staged.append(try await preparePhoto(photo: item)) }
@@ -168,7 +180,7 @@ actor PrivateMedia {
                 let writer = try PreviewWriter(destination: destination)
                 defer { writer.discard() }
                 try await withTaskCancellationHandler {
-                    try await session.streamMedia(blobId: id, writer: writer, cancellation: token)
+                    try await session.streamPreview(blobId: id, writer: writer, cancellation: token)
                 } onCancel: { token.cancel() }
                 try Task.checkCancellation()
                 try writer.finish()

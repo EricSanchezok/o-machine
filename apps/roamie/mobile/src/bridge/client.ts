@@ -56,6 +56,8 @@ declare class CoreBridge extends NativeModule<Events> {
   resolvePairing(id: string, accept: boolean): Promise<void>;
   activate(instance: string): Promise<void>;
   removePairing(instance: string): Promise<void>;
+  mediaCacheBytes(instance: string): Promise<number>;
+  clearMediaCache(instance: string): Promise<void>;
   openDraft(instance: string, bot: string | null): Promise<Draft>;
   saveDraft(
     instance: string,

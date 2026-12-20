@@ -60,7 +60,8 @@ async fn screens_cannot_select_an_rpc_or_cross_session_boundaries() -> TestResul
 }
 
 #[tokio::test]
-async fn drafts_follow_only_the_active_pairing_across_transport_recovery() -> TestResult {
+async fn drafts_and_cached_media_follow_the_active_pairing_across_transport_recovery() -> TestResult
+{
     with_gateway(|client, id| async move {
         let device = Device::new()?;
         let (runtime, _) = device.open(NetworkState::Online).await?;
@@ -69,12 +70,15 @@ async fn drafts_follow_only_the_active_pairing_across_transport_recovery() -> Te
         let session = connected(&runtime, pairing).await?;
         let draft = runtime.open_composition(instance.clone(), None).await?;
         runtime.update_host(host(NetworkState::Offline)).await?;
+        assert_eq!(runtime.media_cache_bytes(instance.clone()).await?, 0);
         let first = runtime
             .save_composition(instance.clone(), None, draft.revision, "你好".into(), None)
             .await?;
         runtime.update_host(host(NetworkState::Online)).await?;
         let current = runtime.current_session().ok_or("lost selection")?;
         assert_ne!(current.id().generation, session.id().generation);
+        runtime.clear_media_cache(instance.clone()).await?;
+        assert_eq!(runtime.media_cache_bytes(instance.clone()).await?, 0);
         let revision = runtime
             .save_composition(
                 instance.clone(),
@@ -111,7 +115,7 @@ async fn drafts_follow_only_the_active_pairing_across_transport_recovery() -> Te
 }
 
 #[tokio::test]
-async fn draft_reads_and_edits_cannot_follow_another_pairing_or_a_new_enrollment() -> TestResult {
+async fn local_data_cannot_follow_another_pairing_or_a_new_enrollment() -> TestResult {
     with_gateway(|client, id| async move {
         let device = Device::new()?;
         let (runtime, _) = device.open(NetworkState::Online).await?;
@@ -130,6 +134,8 @@ async fn draft_reads_and_edits_cannot_follow_another_pairing_or_a_new_enrollment
             .await?;
         let other = enroll(&runtime, &client, &id).await?;
         let foreign = other.instance_id();
+        assert!(runtime.media_cache_bytes(foreign.clone()).await.is_err());
+        assert!(runtime.clear_media_cache(foreign.clone()).await.is_err());
         assert!(
             runtime
                 .open_composition(foreign.clone(), None)
@@ -149,6 +155,7 @@ async fn draft_reads_and_edits_cannot_follow_another_pairing_or_a_new_enrollment
                 .is_err()
         );
         current.end().await?;
+        assert!(runtime.clear_media_cache(instance.clone()).await.is_err());
         assert!(
             runtime
                 .open_composition(instance.clone(), None)
@@ -167,6 +174,9 @@ async fn draft_reads_and_edits_cannot_follow_another_pairing_or_a_new_enrollment
         let fresh = replacement.instance_id();
         assert_ne!(fresh, instance);
         runtime.activate(replacement).await?;
+        assert!(runtime.media_cache_bytes(instance.clone()).await.is_err());
+        assert!(runtime.clear_media_cache(instance.clone()).await.is_err());
+        assert_eq!(runtime.media_cache_bytes(fresh.clone()).await?, 0);
         assert!(
             runtime
                 .save_composition(instance, None, revision, "old device".into(), None)

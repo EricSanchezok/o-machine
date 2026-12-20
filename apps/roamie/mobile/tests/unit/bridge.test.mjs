@@ -106,4 +106,16 @@ for (const [platform, source] of [
       /requireNativeModule<CoreBridge>\('(\w+)'\)/.exec(client.text)[1],
     );
   });
+  test(`${platform} photo thumbnails exchange only source identity and dimensions`, () => {
+    const declaration = read('src/bridge/photo.ts');
+    assert.match(declaration, /source: PhotoSource;/);
+    assert.match(declaration, /onThumbnail: .*width: number; height: number/);
+    assert.match(
+      source,
+      /View\(PhotoThumbnailView.*\)\s*\{[^{}]+Events\("onThumbnail"\)\s*Prop\("source"\)/,
+    );
+    const keys = [...source.matchAll(/source\?(?:\.get\(|\[)"(\w+)"/g)].map((match) => match[1]);
+    assert.deepEqual(keys.sort(), ['generation', 'id', 'kind']);
+    for (const key of keys) assert.ok(declaration.includes(key + ':'));
+  });
 }

@@ -22,7 +22,7 @@ import { useNotifications } from '../../bridge/useNotifications';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Field } from '../../design/primitives/Field';
-import { Page, Sheet } from '../../design/primitives/Page';
+import { Page, Sheet, useKeyboardLayout } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { ToggleRow } from '../../design/primitives/ToggleRow';
 import { space } from '../../design/tokens';
@@ -46,6 +46,7 @@ export function BotThreadScreen({
   back: () => void;
 }) {
   const { t } = useLanguage();
+  const { constrained } = useKeyboardLayout();
   const showDialog = useDialog();
   const { generation } = home.session;
   const id = bot.bot_id;
@@ -126,16 +127,18 @@ export function BotThreadScreen({
         )
       }
     >
-      {connection === 'disconnected' ? (
-        <Action tone="surface" label={t('retry')} onPress={() => setAttempt(attempt + 1)} />
-      ) : (
-        !connected && (
-          <Text variant="detail" tone="secondary" style={{ textAlign: 'center' }}>
-            {t(connection)}
-          </Text>
-        )
-      )}
+      {!constrained &&
+        (connection === 'disconnected' ? (
+          <Action tone="surface" label={t('retry')} onPress={() => setAttempt(attempt + 1)} />
+        ) : (
+          !connected && (
+            <Text variant="detail" tone="secondary" style={{ textAlign: 'center' }}>
+              {t(connection)}
+            </Text>
+          )
+        ))}
       <FlatList
+        style={{ display: constrained ? 'none' : 'flex' }}
         ref={list}
         data={timeline?.rows ?? []}
         keyExtractor={(row, index) =>
@@ -194,7 +197,9 @@ export function BotThreadScreen({
           ) : null
         }
       />
-      {!following && <Action label={t('latest')} icon={ChevronDown} onPress={returnToLatest} />}
+      {!following && !constrained && (
+        <Action label={t('latest')} icon={ChevronDown} onPress={returnToLatest} />
+      )}
       {closed ? (
         <Text tone="secondary" style={{ padding: space.section }}>
           {t('closed')}

@@ -138,7 +138,7 @@ export type Home = {
   failure: string | null;
 };
 export type ActiveHome = Home & { active: string; session: Session; machine: Machine };
-export type LocalFile = { id: string; name: string; mime: string; bytes: number };
+export type LocalFile = { id: string; name: string; mime: string; bytes: number; photo: boolean };
 export type Service = { namespace: string; interface: string; actions: string[] };
 export type Channel = { source_id: string; online: boolean; last_event_at_ms: number | null };
 export type ExternalEntry =

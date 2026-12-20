@@ -15,6 +15,26 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
     public func definition() -> ModuleDefinition {
         Name("RoamieCoreBridge")
         Events("changed", "entry", "process", "audio", "notifications")
+        View(PhotoThumbnailView.self) { [weak self] in
+            Events("onThumbnail")
+            Prop("source") { (view: PhotoThumbnailView, source: [String: String]?) in
+                guard let generation = source?["generation"], let kind = source?["kind"],
+                      let id = source?["id"] else {
+                    view.bind(nil)
+                    return
+                }
+                view.bind { [weak self] in
+                    guard let device = self?.device else { return nil }
+                    return try await device.runtime.withSession(generation) { session in
+                        switch kind {
+                        case "local": return try await device.media.thumbnail(id)
+                        case "blob": return try await session.cachedPhotoThumbnail(blobId: id)
+                        default: return nil
+                        }
+                    }
+                }
+            }
+        }
         OnDestroy { [self] in
             Task { @MainActor in
                 closed = true
@@ -63,6 +83,17 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             }
         }
 
+        AsyncFunction("mediaCacheBytes") { (instance: String, promise: Promise) in
+            self.perform(promise) { device in
+                Double(try await device.runtime.current().mediaCacheBytes(instance: instance))
+            }
+        }
+        AsyncFunction("clearMediaCache") { (instance: String, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.runtime.current().clearMediaCache(instance: instance)
+                return nil
+            }
+        }
         AsyncFunction("openDraft") { (instance: String, bot: String?, promise: Promise) in
             self.perform(promise) { device in
                 let draft = try await device.runtime.current().openComposition(instance: instance, botId: bot)

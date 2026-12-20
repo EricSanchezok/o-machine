@@ -40,7 +40,6 @@ export type ScreenActions = {
   speech_directory: [{ preferred: string | null }, SpeechDirectory];
   change_shared_voice: [{ namespace: string; revision: string; voice: string }, SpeechProfile];
   context: [undefined, { usage_percent: number | null; has_compacted_history: boolean }];
-  clear_cache: [undefined, number];
 };
 
 export type Request = <K extends keyof ScreenActions>(

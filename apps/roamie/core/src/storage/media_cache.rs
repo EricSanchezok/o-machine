@@ -52,18 +52,43 @@ impl LocalStore {
         pairing: &Pairing,
         blob_id: &BlobId,
     ) -> StorageResult<Option<Vec<u8>>> {
+        self.cached_media_with_limit(pairing, blob_id, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+    }
+
+    /// Skip large originals in SQLite before allocating a preview buffer.
+    pub(crate) fn cached_media_with_limit(
+        &self,
+        pairing: &Pairing,
+        blob_id: &BlobId,
+        max_bytes: usize,
+    ) -> StorageResult<Option<Vec<u8>>> {
         pairing.require_current(&self.connection)?;
         let item = self.with_media_database(|database| {
             Ok(database
                 .query_row(
-                    "SELECT content FROM media_cache WHERE pairing_id=?1 AND blob_id=?2",
-                    params![pairing.id, blob_id.as_str()],
+                    "SELECT content FROM media_cache WHERE pairing_id=?1 AND blob_id=?2 AND length(content)<=?3",
+                    params![pairing.id, blob_id.as_str(), i64::try_from(max_bytes).unwrap_or(i64::MAX)],
                     |row| row.get(0),
                 )
                 .optional()?)
         })?;
         pairing.require_current(&self.connection)?;
         Ok(item)
+    }
+
+    /// Logical payload bytes for this pairing. Excludes the durable outbox and
+    /// SQLite file overhead shared with other pairings.
+    pub fn media_cache_bytes(&self, pairing: &Pairing) -> StorageResult<u64> {
+        pairing.require_current(&self.connection)?;
+        let used: i64 = self.with_media_database(|database| {
+            Ok(database.query_row(
+                "SELECT coalesce(sum(length(content)),0) FROM media_cache WHERE pairing_id=?1",
+                [pairing.id],
+                |row| row.get(0),
+            )?)
+        })?;
+        pairing.require_current(&self.connection)?;
+        u64::try_from(used).map_err(|_| StorageError::Corrupt)
     }
 
     pub fn clear_media_cache(&mut self, pairing: &Pairing) -> StorageResult<usize> {

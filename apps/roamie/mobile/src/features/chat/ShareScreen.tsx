@@ -8,14 +8,15 @@ import { BackHandler, View } from 'react-native';
 import { native, request } from '../../bridge/client';
 import { useCommand, useResource } from '../../bridge/operations';
 import type { ActiveHome, Bot, BotCursor, ExternalEntry } from '../../bridge/types';
-import { Attachment } from '../../design/media/Attachments';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Page, Sheet } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
+import { ToggleRow } from '../../design/primitives/ToggleRow';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatBytes } from '../../i18n/locale';
+import { Attachment } from './Attachment';
 
 interface ShareProps {
   home: ActiveHome;
@@ -36,7 +37,7 @@ export function ShareScreen({ home, share, close }: ShareProps) {
   const { run, busy } = useCommand();
   const recipient = bot?.name ?? t('main');
   const canSend = machine.control || (!bot && !share.files.length);
-  const photos = share.files.some((file) => ['image/jpeg', 'image/png'].includes(file.mime));
+  const photos = share.files.some((file) => file.photo);
   const dismiss = useCallback(() => setSheet(undefined), []);
 
   const cancel = useCallback(
@@ -119,23 +120,18 @@ export function ShareScreen({ home, share, close }: ShareProps) {
       {share.files.map((file) => (
         <Attachment
           key={file.id}
+          generation={generation}
+          id={file.id}
+          kind="local"
           name={file.name}
           mime={file.mime}
           detail={formatBytes(file.bytes, language)}
-          open={() =>
-            run(() => native.openFile(generation, 'local', file.id, file.mime, file.name))
-          }
         />
       ))}
       {photos && (
-        <Action
-          accessibilityRole="switch"
-          accessibilityState={{ checked: original }}
-          label={t(original ? 'original' : 'optimized')}
-          onPress={() => setOriginal(!original)}
-        />
+        <ToggleRow title={t('original')} checked={original} change={setOriginal} disabled={busy} />
       )}
-      {share.files.some((file) => original || !['image/jpeg', 'image/png'].includes(file.mime)) && (
+      {!!share.files.length && (
         <Text variant="detail" tone="secondary">
           {t('shareOriginal')}
         </Text>

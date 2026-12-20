@@ -22,7 +22,7 @@ use o_machine_roamie_core::{
         identifiers::{LocalAttachmentId, LocalMessageId},
         lifecycle::NetworkState,
     },
-    runtime::{RuntimeError, prepare_photo},
+    runtime::{RuntimeError, photo_thumbnail, prepare_photo},
     storage::StagedAttachment,
 };
 use std::sync::Arc;
@@ -56,6 +56,74 @@ async fn range_progress_matches_delivered_bytes_and_corruption_never_enters_cach
         assert_eq!(session.clear_media_cache().await?, 0);
         assert_eq!(session.media(id).await?, bytes);
         assert_eq!(session.clear_media_cache().await?, 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ranges() -> TestResult
+{
+    with_responses(async |connected| {
+        let session = &connected.session;
+        let large = 8 * 1024 * 1024 + 1;
+        let large_id = connected.upload_blob(vec![7; large]).await?;
+        let mut received = 0;
+        session
+            .stream_preview(large_id, |chunk| {
+                assert_eq!(received, chunk.offset);
+                assert_eq!(chunk.total_bytes, large);
+                assert!(chunk.bytes.len() <= 512 * 1024);
+                received += chunk.bytes.len();
+                Ok(())
+            })
+            .await?;
+        assert_eq!(received, large);
+        assert_eq!(session.clear_media_cache().await?, 0);
+
+        let expected = [vec![1; 512 * 1024], vec![2; 109]].concat();
+        let id = connected.upload_blob(expected.clone()).await?;
+        assert!(
+            session
+                .stream_preview(id.clone(), |_| {
+                    Err(std::io::Error::other("full volume"))
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(session.clear_media_cache().await?, 0);
+        let path = format!("{PATH_BLOBS}/{id}");
+        connected.next_reply(&path, Reply::Forward)?;
+        connected.next_reply(&path, Reply::Forward)?;
+        connected.next_reply(&path, Reply::CorruptBody)?;
+        assert_eq!(
+            session.stream_preview(id.clone(), |_| Ok(())).await,
+            Err(RuntimeError::Protocol)
+        );
+        assert_eq!(session.clear_media_cache().await?, 0);
+
+        session.stream_preview(id.clone(), |_| Ok(())).await?;
+        let mut offline = host();
+        offline.network = NetworkState::Offline;
+        connected.runtime.update_host(offline).await?;
+        let local = connected.runtime.current_session().ok_or("lost session")?;
+        let mut replay = Vec::new();
+        local
+            .stream_preview(id.clone(), |chunk| {
+                assert_eq!(chunk.offset, replay.len());
+                assert!(chunk.bytes.len() <= 512 * 1024);
+                replay.extend_from_slice(chunk.bytes);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(replay, expected);
+        assert_eq!(local.clear_media_cache().await?, 1);
+        assert!(
+            local
+                .stream_preview(id, |_| panic!("uncached offline read"))
+                .await
+                .is_err()
+        );
         Ok(())
     })
     .await
@@ -151,10 +219,57 @@ async fn offline_photo_and_original_file_keep_distinct_bytes_across_restart() ->
         assert_eq!(photo.name.as_deref(), Some("sample.jpg"));
         assert_eq!(file.mime, "image/png");
         assert_eq!(file.name.as_deref(), Some("sample.png"));
+        assert_eq!(
+            reopened.media_cache_bytes(pairing.instance_id()).await?,
+            (original.len() + prepared.len()) as u64
+        );
+        let preview = session
+            .cached_photo_thumbnail(photo.blob_id.clone())
+            .await?
+            .ok_or("missing verified preview")?;
+        let decoded = image::load_from_memory(&preview)?;
+        assert_eq!(decoded.width(), 384);
+        assert!(decoded.height() < decoded.width());
         assert_eq!(session.media(photo.blob_id.clone()).await?, prepared);
         assert_eq!(session.media(file.blob_id.clone()).await?, original);
+        assert!(
+            reopened
+                .clear_media_cache("another pairing".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(reopened.clear_media_cache(pairing.instance_id()).await?, 2);
+        assert_eq!(reopened.media_cache_bytes(pairing.instance_id()).await?, 0);
+        assert!(
+            session
+                .cached_photo_thumbnail(photo.blob_id.clone())
+                .await?
+                .is_none()
+        );
+        assert_eq!(reopened.media_cache_bytes(pairing.instance_id()).await?, 0);
         reopened.shutdown().await?;
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn local_thumbnail_skips_invalid_and_unbounded_images_without_stretching_small_sources()
+-> TestResult {
+    for bytes in [
+        vec![],
+        b"not a photo".to_vec(),
+        vec![0; 8 * 1024 * 1024 + 1],
+    ] {
+        assert!(photo_thumbnail(bytes).await?.is_none());
+    }
+    let mut source = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(23, 37).write_to(&mut source, image::ImageFormat::Png)?;
+    let thumbnail = photo_thumbnail(source.into_inner())
+        .await?
+        .ok_or("missing local preview")?;
+    let decoded = image::load_from_memory(&thumbnail)?;
+    assert_eq!((decoded.width(), decoded.height()), (23, 37));
+    assert!(decoded.color().has_alpha());
+    Ok(())
 }

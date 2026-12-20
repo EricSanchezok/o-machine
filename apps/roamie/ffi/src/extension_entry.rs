@@ -23,6 +23,11 @@ pub fn preview_pairing(uri: String, now_ms: i64) -> Result<PairingPreview, Bridg
 }
 
 #[uniffi::export]
+pub async fn photo_thumbnail(bytes: Vec<u8>) -> Result<Option<Vec<u8>>, BridgeError> {
+    execute(async move { runtime::photo_thumbnail(bytes).await }).await
+}
+
+#[uniffi::export]
 pub async fn prepare_photo(photo: StagedAttachment) -> Result<StagedAttachment, BridgeError> {
     execute(async move { Ok(runtime::prepare_photo(photo.try_into()?).await?.into()) }).await
 }

@@ -203,6 +203,7 @@ fn stale_handles_report_removal_and_cannot_clear_a_new_pairings_media() -> TestR
         store.cached_media(&old, &blob).err(),
         store.staged_attachment(&old, local, attachment).err(),
         store.clear_media_cache(&old).err(),
+        store.media_cache_bytes(&old).err(),
         store.preferences(&old).err(),
         store.cache_media(&old, &blob, b"stale", 10).err(),
     ] {

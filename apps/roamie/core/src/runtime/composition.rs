@@ -14,19 +14,12 @@ use crate::{
 use proto::BotId;
 
 impl Selection {
-    // The worker checks the active instance and accesses storage in the same
-    // command. A reconnect may refresh the transport while the user types.
     fn editor_pairing(&self, instance: &str, bot: Option<&BotId>) -> RuntimeResult<&Pairing> {
-        let session = self
-            .active()
-            .filter(|session| session.pairing.instance_id() == instance)
-            .ok_or(crate::RoamieError::StaleSession)?;
-        let environment = session.stored.chat()?.environment();
-        environment.require_authenticated()?;
-        if bot.is_some() && !environment.planes.control {
+        let pairing = self.authenticated_pairing(instance)?;
+        if bot.is_some() && !pairing.profile().planes.control {
             return Err(RuntimeError::PermissionDenied);
         }
-        Ok(&session.pairing)
+        Ok(pairing)
     }
 }
 

@@ -20,7 +20,7 @@ use crate::{
     },
     storage::StorageError,
 };
-use proto::BlobId;
+use proto::{BlobId, Bytes};
 use sdk::OMachineClient;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -51,7 +51,32 @@ pub(super) fn content_id(digest: &sha2::digest::Output<Sha256>) -> String {
 pub(super) struct UploadResult {
     id: UploadId,
     attempt: u64,
-    result: RuntimeResult<UploadedBlob>,
+    result: RuntimeResult<VerifiedUpload>,
+}
+
+/// Keep the existing bounded upload allocation until the verified receipt
+/// reaches its owner. Cache failure cannot change a delivery result.
+pub(super) struct VerifiedUpload {
+    blob: UploadedBlob,
+    photo: Option<Bytes>,
+}
+
+impl VerifiedUpload {
+    pub(super) fn cache_photo(
+        self,
+        resources: &mut Resources,
+        pairing: &crate::storage::Pairing,
+    ) -> UploadedBlob {
+        if let Some(bytes) = self.photo {
+            let _ = resources.store.cache_media(
+                pairing,
+                &self.blob.blob_id,
+                &bytes,
+                resources.config.media_budget_bytes,
+            );
+        }
+        self.blob
+    }
 }
 
 pub(super) async fn upload_verified(
@@ -59,7 +84,7 @@ pub(super) async fn upload_verified(
     media: MediaUpload,
     permit: Arc<UploadPermit>,
     progress: impl Fn(u64, u64) + Send + Sync + 'static,
-) -> RuntimeResult<UploadedBlob> {
+) -> RuntimeResult<VerifiedUpload> {
     let (body, expected_id) = tokio::task::spawn_blocking(move || {
         let body = media.into_blob(permit)?;
         let expected_id = content_id(&Sha256::digest(&body.bytes));
@@ -68,6 +93,9 @@ pub(super) async fn upload_verified(
     .await
     .map_err(|_| RuntimeError::RuntimeUnavailable)??;
     let expected = body.bytes.len();
+    let photo = (expected <= super::image_compress::MAX_THUMBNAIL_SOURCE
+        && body.mime.starts_with("image/"))
+    .then(|| body.bytes.clone());
     let receipt = client.blobs().upload_with_progress(body, progress).await?;
     if receipt.id.as_str() != expected_id
         || usize::try_from(receipt.size_bytes).ok() != Some(expected)
@@ -75,10 +103,13 @@ pub(super) async fn upload_verified(
     {
         return Err(RuntimeError::Protocol);
     }
-    Ok(UploadedBlob {
-        blob_id: receipt.id,
-        mime: receipt.mime,
-        name: receipt.name,
+    Ok(VerifiedUpload {
+        blob: UploadedBlob {
+            blob_id: receipt.id,
+            mime: receipt.mime,
+            name: receipt.name,
+        },
+        photo,
     })
 }
 
@@ -203,7 +234,8 @@ impl Session {
             return Ok(());
         };
         match upload.result {
-            Ok(blob) => {
+            Ok(receipt) => {
+                let blob = receipt.cache_photo(resources, &self.pairing);
                 resources.store.transition(&mut self.stored, |chat| {
                     chat.attach_uploaded_blob(id.message, id.attachment, blob, &self.id)
                 })?;
