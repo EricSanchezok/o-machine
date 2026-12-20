@@ -88,6 +88,23 @@ The same test APK can exercise the installed application. Use a muted Android em
 adb shell am instrument -w -e class dev.omachine.roamie.bridge.RecordingGesturesTest -e recordingGestures 1 dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
+### Standalone Android verification
+
+Run `npm run build:apk` here from a POSIX shell with Java 17, Node 22 and `ANDROID_HOME` set. This command finishes both Rust libraries and the matching UniFFI bindings before generating the Android project, assembling the release variant and verifying the APK. The shared [Android build settings](plugins/android-build.json) keep Expo and cargo-ndk on the same supported architectures. Override the NDK location with `ANDROID_NDK_HOME` if necessary.
+
+[APK verification](../scripts/verify-android-apk.mjs) checks the package, build variant, APK signature, bundled release JS, exact ABI set and [16 KB alignment](https://developer.android.com/guide/practices/page-sizes). The Rust library in each ABI must equal the current native output byte for byte, allowing the NDK strip step. Rebuild native artifacts after changing Rust. Comparing an APK to an old native directory alone cannot detect source changes. This check does not validate a store signing identity. To inspect a single-ABI development build, use `npm run verify:apk -- --debug --abi arm64-v8a`.
+
+The [installed conversation test](tests/e2e/android_conversation.py) requires a fresh, unpaired emulator with English or Simplified Chinese selected. Use an isolated OMS with a working model and an idle test Bot whose recent history includes an expandable execution block. Replace the example serial, port, independently verified machine ID and Bot name below. The script uses real model calls, sends synthetic messages, expands execution history, sends one follow-up and verifies a launcher cold start from the Bot screen. It leaves data intact. It fails if the model does not return the requested text. Pass `--artifacts NEW_DIRECTORY` only for synthetic data to retain screenshots.
+
+```sh
+serial=emulator-5554
+adb -s "$serial" install -r android/app/build/outputs/apk/release/app-release.apk
+adb -s "$serial" reverse tcp:49372 tcp:49372
+om --json pair create --planes full --ttl-secs 200 --label 'Emulator check' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["uri"])' |
+  python3 tests/e2e/android_conversation.py --serial "$serial" --machine-id "$machine_id" --bot Atlas
+```
+
 ### Apple build
 
 Use a Mac with full Xcode, the iPhone SDK, Swift 6, CocoaPods and the [Rust Apple targets](../ffi/README.md#apple). From this directory, run the following on a fresh generated tree.

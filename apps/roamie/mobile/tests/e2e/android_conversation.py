@@ -1,0 +1,203 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Exercise an installed Roamie APK against a disposable, model-backed OMS.
+
+Start with an unpaired emulator. Pipe one temporary full invitation into
+stdin. Choose an idle Bot with visible execution history and no existing drafts
+on this device. Only synthetic content belongs in this test.
+"""
+
+import argparse
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+PACKAGE = "dev.omachine.roamie"
+BOTS = ("Bots", "Bot")
+REPLY = ("Reply", "引用回复")
+PROGRESS = ("Execution details, ", "执行过程, ")
+INSTRUCTIONS = ("Send an instruction", "补充指令")
+
+
+def labels(node):
+    return tuple(node.get(key, "") for key in ("resource-id", "content-desc", "text"))
+
+
+def named(nodes, *names):
+    return next((node for node in nodes if any(name in labels(node) for name in names)), None)
+
+
+def rows(nodes, *prefixes):
+    return [node for node in nodes if node.get("content-desc", "").startswith(prefixes)]
+
+
+def enabled(node):
+    return node is not None and node.get("enabled") == "true"
+
+
+class Device:
+    def __init__(self, serial, artifacts):
+        if not re.fullmatch(r"emulator-[0-9]{4,5}", serial):
+            raise ValueError("Select a local Android emulator")
+        self.serial = serial
+        self.artifacts = artifacts
+        if self.adb("shell", "getprop", "ro.kernel.qemu").strip() != b"1":
+            raise RuntimeError("This test requires an emulator")
+        if artifacts:
+            artifacts.mkdir(mode=0o700, parents=True, exist_ok=False)
+
+    def adb(self, *args, body=b""):
+        # Even read-only ADB commands must never inherit the invitation pipe.
+        result = subprocess.run(
+            ["adb", "-s", self.serial, *map(str, args)],
+            input=body, capture_output=True, timeout=20,
+        )
+        if result.returncode:
+            raise RuntimeError(f"ADB {args[0]} failed")
+        return result.stdout
+
+    def screen(self):
+        xml = self.adb("exec-out", "uiautomator", "dump", "/dev/tty")
+        start = xml.find(b"<hierarchy")
+        end = xml.find(b"</hierarchy>")
+        if start < 0 or end < 0:
+            return []
+        root = ET.fromstring(xml[start:end + len(b"</hierarchy>")])
+        return [
+            node.attrib for node in root.iter("node")
+            if node.get("package") == PACKAGE and node.get("visible-to-user") != "false"
+        ]
+
+    def wait(self, stage, ready, timeout=25):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            nodes = self.screen()
+            if ready(nodes):
+                return nodes
+            time.sleep(0.25)
+        # Never include a UI dump, invitation or server response in CI output.
+        raise RuntimeError("Timed out waiting for " + stage)
+
+    def capture(self, stage):
+        print("Verified", stage, flush=True)
+        if self.artifacts:
+            (self.artifacts / (stage + ".png")).write_bytes(self.adb("exec-out", "screencap", "-p"))
+
+    def tap(self, node):
+        if not enabled(node):
+            raise RuntimeError("Expected a ready control")
+        x, y, right, bottom = map(int, re.findall(r"\d+", node["bounds"]))
+        if x >= right or y >= bottom:
+            raise RuntimeError("Control is outside the visible viewport")
+        self.adb("shell", "input", "tap", (x + right) // 2, (y + bottom) // 2)
+        time.sleep(0.35)
+
+    def launch(self):
+        self.adb(
+            "shell", "am", "start", "-W", "-a", "android.intent.action.MAIN",
+            "-c", "android.intent.category.LAUNCHER", "-n", PACKAGE + "/.MainActivity",
+        )
+
+    def pair(self, machine_id):
+        self.launch()
+        self.wait("unpaired welcome", lambda ui: enabled(named(ui, "scan-ticket")))
+        self.capture("01-welcome")
+        uri = sys.stdin.buffer.readline(16385).decode().strip()
+        if not re.fullmatch(r"om://p/[^\s]{1,16376}", uri):
+            raise ValueError("Expected one short-lived pairing link on stdin")
+        # Send the command via stdin. The URI is never a host process argument.
+        command = "am start -a android.intent.action.VIEW -d " + shlex.quote(uri) + " " + PACKAGE
+        self.adb("shell", "-T", body=(command + "\n").encode())
+        ui = self.wait("pairing confirmation", lambda ui: enabled(named(ui, "confirm-pair")))
+        if named(ui, machine_id) is None:
+            raise RuntimeError("Machine ID mismatch, leaving invitation unredeemed")
+        self.tap(named(ui, "confirm-pair"))
+        self.wait("main conversation", home, timeout=50)
+        self.capture("02-paired")
+
+    def send(self, marker):
+        ui = self.wait("ready composer", lambda ui: enabled(named(ui, "composer")))
+        field = named(ui, "composer")
+        if field.get("text") and field.get("text") not in (field.get("hint"), field.get("content-desc")):
+            raise RuntimeError("Composer is not empty")
+        self.tap(field)
+        prompt = "Reply with only " + marker
+        self.adb("shell", "input", "text", prompt.replace(" ", "%s"))
+        ui = self.wait(
+            "typed message",
+            lambda ui: enabled(named(ui, "send")) and (named(ui, "composer") or {}).get("text") == prompt,
+        )
+        self.tap(named(ui, "send"))
+        if b"mInputShown=true" in self.adb("shell", "dumpsys", "input_method"):
+            self.adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        return self.wait("a matching model reply", lambda ui: named(ui, marker) is not None, timeout=70)
+
+
+def home(ui):
+    return enabled(named(ui, "menu")) and enabled(named(ui, "composer"))
+
+
+def expanded_steps(ui):
+    return any(
+        text in ("Thinking", "思考中")
+        or re.search(r" · (Completed|已完成|Failed|执行失败|Running|执行中)( · |$)", text)
+        for node in ui for text in labels(node)
+    )
+
+
+def exercise(device, bot):
+    # Separate markers distinguish these replies from previous Bot history.
+    suffix = str(1000 + secrets.randbelow(9000))
+    first, second, followup = ("Harbor" + suffix, "Pine" + suffix, "Orchid" + suffix)
+    print("Synthetic turn suffix", suffix, flush=True)
+    ui = device.send(first)
+    device.tap(named(ui, first))
+    ui = device.wait("reply action", lambda ui: enabled(named(ui, *REPLY)))
+    device.tap(named(ui, *REPLY))
+    device.wait("selected quote", lambda ui: home(ui) and sum(first in labels(n) for n in ui) >= 2)
+    device.capture("03-quote")
+    ui = device.send(second)
+    device.capture("04-replied")
+    device.tap(named(ui, "menu"))
+    ui = device.wait("Bot menu", lambda ui: enabled(named(ui, *BOTS)))
+    device.tap(named(ui, *BOTS))
+    ui = device.wait("one visible test Bot", lambda ui: len(rows(ui, bot + ", ")) == 1)
+    device.tap(rows(ui, bot + ", ")[0])
+    ui = device.wait(
+        "Bot and visible execution history",
+        lambda ui: enabled(named(ui, *INSTRUCTIONS)) and named(ui, bot) is not None and rows(ui, *PROGRESS),
+    )
+    device.tap(rows(ui, *PROGRESS)[-1])
+    details = device.wait("expanded steps", expanded_steps)
+    device.capture("05-execution")
+    device.tap(rows(details, *PROGRESS)[-1])
+    device.send(followup)
+    device.capture("06-followup")
+    device.adb("shell", "am", "force-stop", PACKAGE)
+    device.launch()
+    device.wait("main conversation after a cold launch", lambda ui: home(ui) and named(ui, second) is not None)
+    device.capture("07-cold-return")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serial", required=True)
+    parser.add_argument("--machine-id", required=True, help="Expected independent machine identifier")
+    parser.add_argument("--bot", required=True, help="Unique name of an idle, disposable Bot")
+    parser.add_argument("--artifacts", type=Path, help="New directory for synthetic screenshots")
+    args = parser.parse_args()
+    device = Device(args.serial, args.artifacts)
+    device.pair(args.machine_id)
+    exercise(device, args.bot)
+
+
+if __name__ == "__main__":
+    main()

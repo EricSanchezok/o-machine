@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import type { ExpoConfig } from 'expo/config';
+import androidBuild from './plugins/android-build.json';
 import identity from './src/design/identity.json';
 
 const applicationId = 'dev.omachine.roamie';
@@ -72,6 +73,8 @@ const config: ExpoConfig = {
       {
         android: {
           minSdkVersion: 26,
+          buildArchs: androidBuild.architectures,
+          buildToolsVersion: androidBuild.buildToolsVersion,
           extraMavenRepos: [
             'https://raw.githubusercontent.com/rustls/rustls-platform-verifier/maven-archive/android-release-support/maven',
           ],

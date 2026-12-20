@@ -16,6 +16,8 @@
     "format": "biome check --write .",
     "lint:design": "node ../scripts/verify-ui.mjs",
     "typecheck": "tsc --noEmit",
+    "build:apk": "npm run ffi:build -- android && npm run generate -- --platform android && (cd android && NODE_ENV=production ./gradlew :app:assembleRelease) && npm run verify:apk",
+    "verify:apk": "node ../scripts/verify-android-apk.mjs",
     "ffi:build": "node ../scripts/build-ffi.mjs",
     "ffi:sync": "node ../scripts/sync-bindings.mjs"
   },
@@ -24,7 +26,6 @@
     "@shopify/react-native-skia": "2.6.2",
     "expo": "~56.0.24",
     "expo-build-properties": "~56.0.27",
-    "expo-haptics": "~56.0.3",
     "expo-localization": "~56.0.6",
     "expo-navigation-bar": "56.0.3",
     "expo-splash-screen": "~56.0.16",
