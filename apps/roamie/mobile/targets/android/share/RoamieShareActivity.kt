@@ -35,7 +35,7 @@ class RoamieShareActivity : ComponentActivity() {
             Intent.ACTION_VIEW -> {
                 val value = input.dataString ?: throw IllegalArgumentException()
                 require(value.startsWith("om://p/") && value.length <= 16_384)
-                Incoming.post(mapOf("kind" to "pair"), ticket = value)
+                Incoming.post(mapOf("kind" to "pair", "id" to localId()), ticket = value)
             }
             Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
                 val text = input.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
@@ -62,7 +62,7 @@ internal object Incoming {
     private class Entry(val payload: Map<String, Any>, val ticket: String?, val share: SharedContent?, val hint: String?)
     private val queue = ArrayDeque<Entry>()
     private var currentNotification: Pair<String, String>? = null
-    private var currentTicket: String? = null
+    private var currentTicket: Entry? = null
     private var currentShare: SharedContent? = null
     @Volatile var notify: (() -> Unit)? = null
     private var media: PrivateMedia? = null
@@ -72,7 +72,11 @@ internal object Incoming {
         return media ?: PrivateMedia(context.applicationContext).also { media = it }
     }
 
-    @Synchronized fun takeTicket(): String? = currentTicket.also { currentTicket = null }
+    @Synchronized fun takeTicket(id: String?): String {
+        val item = currentTicket?.takeIf { it.payload["id"] == id } ?: throw HostFailure("stale_operation")
+        currentTicket = null
+        return checkNotNull(item.ticket)
+    }
 
     @Synchronized fun claimShare(id: String): SharedContent {
         val share = currentShare?.takeIf { it.id == id } ?: throw HostFailure("stale_operation")
@@ -100,9 +104,11 @@ internal object Incoming {
     @Synchronized
     fun next(): Map<String, Any>? {
         currentShare?.let { return it.preview() }
+        currentTicket?.let { return it.payload }
+        currentNotification?.let { return mapOf("kind" to "notification", "id" to it.first) }
         val entry = queue.removeFirstOrNull() ?: return null
         currentNotification = entry.hint?.let { Pair(entry.payload.getValue("id") as String, it) }
-        currentTicket = entry.ticket
+        currentTicket = entry.takeIf { it.ticket != null }
         currentShare = entry.share
         return entry.payload
     }

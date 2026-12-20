@@ -64,9 +64,13 @@ Use `adb reverse tcp:8081 tcp:8081` for a localhost Metro session. Only the debu
 
 `:roamie-core-bridge:assembleDebugAndroidTest` builds a separate test application for the live speech conversation. It skips without a disposable test invitation. Use an isolated test OMS with Speech and a working model. Reverse its loopback port for the emulator, install the test APK, and pipe a short-lived full-plane invitation to `adb exec-in run-as dev.omachine.roamie.bridge.test tee cache/speech-test-invitation` with stdout discarded. Run `adb shell am instrument -w dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner`. The two fixed voice previews and a synthetic turn use provider quota. No production credentials, invitations or microphone recordings belong in test assets.
 
+### iOS sharing and pairing
+
+The signed app and share extension need the same App Group. The extension saves a bounded local selection for review. Open Roamie within 15 minutes, select the intended recipient, then confirm. Each transfer moves through private writing, ready and claimed directories. Stale files are pruned on the next access. Only the app can redeem an invitation or send a message. Camera and pasteboard access require a user gesture. Each confirmation refers to one preview ID. A newer link waits for dismissal or completion of the open preview.
+
 ### Swift host checks
 
-Run `node scripts/test-ios-host.mjs` from `apps/roamie` on a Mac with Swift 6 and the Mac Catalyst SDK. This builds the current bindings, converts synthetic audio at five rates with AVFAudio, exercises the Swift runtime with temporary storage and checks platform APIs against the installed SDK. It never opens the computer's microphone.
+Run `node scripts/test-ios-host.mjs` from `apps/roamie` on a Mac with Swift 6 and the Mac Catalyst SDK. This builds the current bindings, converts synthetic audio at five rates with AVFAudio, exercises the Swift runtime, one-shot sharing and streamed media with temporary storage, then checks platform APIs against the installed SDK. It never opens the computer's microphone.
 
 For live tests, pipe short-lived invitations from an isolated OMS directly to the same command. Never pass invitations in argv or write them to the repository. The test process consumes one URL per line.
 

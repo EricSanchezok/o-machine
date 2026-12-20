@@ -21,37 +21,74 @@ export function OnboardingScreen({
   back,
   visible,
   link,
+  consumeLink,
   paired,
 }: {
   back?: () => void;
   visible: boolean;
-  link: boolean;
+  link: string | null;
+  consumeLink: () => void;
   paired: () => void;
 }) {
   const { t, language } = useLanguage();
   const { colors } = useTheme();
-  const [preview, setPreview] = useState<PairingPreview | null>(null);
+  const [preview, setPreview] = useState<(PairingPreview & { fromLink: boolean }) | null>(null);
   const { busy, run } = useCommand();
-  const handled = useRef(false);
+  const handled = useRef<string | null>(null);
+  const pending = useRef<string | null>(null);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      const id = pending.current;
+      pending.current = null;
+      if (id) void native.resolvePairing(id, false).catch(() => {});
+    };
+  }, []);
+
   const begin = useCallback(
     (source: 'scan' | 'paste' | 'link') =>
       run(async () => {
-        setPreview(await native.previewPairing(source));
+        const fromLink = source === 'link';
+        try {
+          const result = await native.previewPairing(source, fromLink ? link : null);
+          if (!result) {
+            if (fromLink) consumeLink();
+            return;
+          }
+          if (!mounted.current) {
+            await native.resolvePairing(result.id, false);
+            return;
+          }
+          pending.current = result.id;
+          setPreview({ ...result, fromLink });
+        } catch (error) {
+          if (fromLink) consumeLink();
+          throw error;
+        }
       }),
-    [run],
+    [run, link, consumeLink],
   );
   useEffect(() => {
-    if (link && !handled.current) {
-      handled.current = true;
+    if (visible && !busy && !preview && link && handled.current !== link) {
+      handled.current = link;
       void begin('link');
     }
-  }, [link, begin]);
+  }, [link, begin, busy, preview, visible]);
 
   function resolve(accept: boolean) {
+    if (!preview) return;
     void run(async () => {
+      pending.current = null;
       setPreview(null);
-      await native.resolvePairing(accept);
-      if (accept) paired();
+      try {
+        await native.resolvePairing(preview.id, accept);
+        if (accept) paired();
+      } finally {
+        if (preview.fromLink) consumeLink();
+      }
     });
   }
   return (

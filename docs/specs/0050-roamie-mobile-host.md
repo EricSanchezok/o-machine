@@ -28,6 +28,8 @@ Check old stores, restart, revocation, stale callbacks, weak networks, two simul
 
 ## Evidence
 
+- AOSP reproduced an invalid pairing link blocking the next link. Retested invalid, valid and queued links with separate one-shot preview identities. The macOS media probe rejected incomplete, repeated, expired, oversized and symlinked transfers, and exercised actual item providers. The iOS extension API check is separate from device acceptance.
+
 - The [Swift host probes](../../apps/roamie/mobile/README.md#swift-host-checks) exercised the production runtime, Bot focus and voice coordinator on macOS with an isolated OMS, real Speech and synthetic input. The second turn ended before the recorder adopted its new operation. One follow-up reply played. Manual playback after interruption kept input closed. These checks cover neither iOS signing nor a physical audio route.
 
 - Two API 36 installations on the same disposable machine displayed independent local languages and themes. Verified an inherited Bot model, a racing change to the same slot, explicit reconfirmation and restoration of inheritance. A second Control client checked the saved values.

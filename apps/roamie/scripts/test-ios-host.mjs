@@ -31,6 +31,10 @@ const swift = (directory) => readdirSync(join(workspace, directory), { recursive
   .map((file) => join(directory, file));
 const runtime = swift(join(core, "Runtime"));
 const voice = swift(join(core, "Voice"));
+const strings = join(core, "System", "SystemStrings.swift");
+const sharing = [...swift(join(core, "Sharing")), strings];
+const media = [...swift(join(core, "Media")), ...sharing];
+const presentation = swift(join(core, "Presentation"));
 
 withTemporaryDirectory((scratch) => {
   const artifact = buildLibrary();
@@ -68,6 +72,7 @@ withTemporaryDirectory((scratch) => {
     }
   }
   probe("Audio", []);
+  probe("Media", [...runtime, ...media]);
   probe("Runtime", [...runtime, join(tests, "TestSupport.swift")]);
   probe("Voice", [...runtime, ...voice, join(tests, "TestSupport.swift")]);
 
@@ -83,6 +88,8 @@ withTemporaryDirectory((scratch) => {
   module(libraryName, [generated]);
   module("RoamieNativeAudio", swift(audio));
   run("swiftc", [...ios, "-typecheck", "-warnings-as-errors", "-module-name", "RoamieCoreBridge",
-    ...runtime, ...voice, join(core, "KeychainSecretVault.swift")]);
+    ...runtime, ...voice, ...media, ...presentation, join(core, "KeychainSecretVault.swift")]);
+  run("swiftc", [...ios, "-typecheck", "-application-extension", "-warnings-as-errors",
+    "-module-name", "RoamieShare", ...sharing, ...swift("mobile/targets/ios/share-extension")]);
   console.log("Swift host and Mac Catalyst API checks passed");
 });

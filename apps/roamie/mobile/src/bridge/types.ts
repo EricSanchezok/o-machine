@@ -10,7 +10,7 @@ export type Machine = {
   source_id: string;
   control: boolean;
 };
-export type PairingPreview = { machine_id: string; expires_at_ms: number };
+export type PairingPreview = { id: string; machine_id: string; expires_at_ms: number };
 export type Connection = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 export type BlobInfo = { blob_id: string; mime: string; name: string | null };
 export type Part =
@@ -126,7 +126,7 @@ export type LocalFile = { id: string; name: string; mime: string; bytes: number 
 export type Service = { namespace: string; interface: string; actions: string[] };
 export type Channel = { source_id: string; online: boolean; last_event_at_ms: number | null };
 export type ExternalEntry =
-  | { kind: 'pair' }
+  | { kind: 'pair'; id: string }
   | { kind: 'share'; id: string; files: LocalFile[]; text: string }
   | { kind: 'notification'; id: string }
   | { kind: 'unavailable' };

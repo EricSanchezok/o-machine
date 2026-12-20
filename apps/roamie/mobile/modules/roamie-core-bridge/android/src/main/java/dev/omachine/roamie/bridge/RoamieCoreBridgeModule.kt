@@ -153,19 +153,20 @@ class RoamieCoreBridgeModule : Module() {
             preferences.edit().putString(name, value).apply()
             if (name == "language") notifications.refresh(languageChanged = true)
         }
-        AsyncFunction("previewPairing") Coroutine { source: String ->
+        AsyncFunction("previewPairing") Coroutine { source: String, entry: String? ->
             deviceOperation {
                 if (source == "scan") permission(Manifest.permission.CAMERA)
-                input.preview(source)
+                input.preview(source, entry)
             }
         }
-        AsyncFunction("resolvePairing") Coroutine { accept: Boolean ->
+        AsyncFunction("resolvePairing") Coroutine { id: String, accept: Boolean ->
             deviceOperation {
+                val invitation = input.takeInvitation(id)
                 if (accept) {
                     speech.suspendAudio()
                     bots.clear()
+                    host.redeem(invitation)
                 }
-                input.resolve(accept, host)
             }
         }
         AsyncFunction("activate") Coroutine { id: String ->

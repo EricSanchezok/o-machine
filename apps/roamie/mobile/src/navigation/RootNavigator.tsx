@@ -136,7 +136,8 @@ export function RootNavigator(props: NavigatorProps) {
       ) : !home.machines.length || adding || entry?.kind === 'pair' ? (
         <OnboardingScreen
           visible={visible}
-          link={entry?.kind === 'pair'}
+          link={entry?.kind === 'pair' ? entry.id : null}
+          consumeLink={consumeEntry}
           back={home.machines.length ? finishPairing : undefined}
           paired={finishPairing}
         />
@@ -230,11 +231,9 @@ function ConversationNavigator({
           <OnboardingScreen
             back={back}
             visible={visible}
-            link={entry?.kind === 'pair'}
-            paired={() => {
-              consumeEntry();
-              main();
-            }}
+            link={entry?.kind === 'pair' ? entry.id : null}
+            consumeLink={consumeEntry}
+            paired={main}
           />
         );
       case 'bots':

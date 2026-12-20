@@ -46,8 +46,11 @@ declare class CoreBridge extends NativeModule<Events> {
     original: boolean,
   ): Promise<void>;
   preference(key: keyof DevicePreferences, value: string): Promise<void>;
-  previewPairing(source: 'scan' | 'paste' | 'link'): Promise<PairingPreview | null>;
-  resolvePairing(accept: boolean): Promise<void>;
+  previewPairing(
+    source: 'scan' | 'paste' | 'link',
+    entry: string | null,
+  ): Promise<PairingPreview | null>;
+  resolvePairing(id: string, accept: boolean): Promise<void>;
   activate(instance: string): Promise<void>;
   removePairing(instance: string): Promise<void>;
   screenAction(generation: string, request: string): Promise<string>;

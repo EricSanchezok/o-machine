@@ -21,7 +21,8 @@ import java.util.concurrent.atomic.AtomicReference
 /** Android intents and unredeemed tickets never enter the React Native event bus. */
 internal class DeviceInput(private val files: PrivateMedia, private val activity: () -> Activity) {
     private val pending = AtomicReference<CompletableDeferred<OnActivityResultPayload>?>(null)
-    private val ticket = AtomicReference<String?>(null)
+    private class Invitation(val id: String, val uri: String)
+    private val ticket = AtomicReference<Invitation?>(null)
 
     fun onResult(payload: OnActivityResultPayload) {
         if (payload.requestCode == REQUEST) pending.getAndSet(null)?.complete(payload)
@@ -42,8 +43,7 @@ internal class DeviceInput(private val files: PrivateMedia, private val activity
         } finally { pending.compareAndSet(result, null) }
     }
 
-    suspend fun preview(source: String): Map<String, Any>? {
-        ticket.set(null)
+    suspend fun preview(source: String, entry: String?): Map<String, Any>? {
         val value = when (source) {
             "paste" -> withContext(Dispatchers.Main) {
                 val clip = activity().getSystemService(ClipboardManager::class.java)?.primaryClip
@@ -57,17 +57,19 @@ internal class DeviceInput(private val files: PrivateMedia, private val activity
                 val result = launch(intent) ?: return null
                 ScanIntentResult.parseActivityResult(result.resultCode, result.data).contents
             }
-            "link" -> Incoming.takeTicket()
+            "link" -> Incoming.takeTicket(entry)
             else -> null
         }?.trim()?.takeIf { it.length <= 16_384 } ?: throw HostFailure("invalid_pairing_ticket")
         val preview = previewPairing(value, System.currentTimeMillis())
-        ticket.set(value)
-        return mapOf("machine_id" to preview.machineId, "expires_at_ms" to preview.expiresAtMs)
+        val invitation = Invitation(localId(), value)
+        ticket.set(invitation)
+        return mapOf("id" to invitation.id, "machine_id" to preview.machineId, "expires_at_ms" to preview.expiresAtMs)
     }
 
-    suspend fun resolve(accept: Boolean, host: RuntimeHost) {
-        val uri = ticket.getAndSet(null) ?: throw HostFailure("invalid_pairing_ticket")
-        if (accept) host.redeem(uri)
+    fun takeInvitation(id: String): String {
+        val current = ticket.get()?.takeIf { it.id == id } ?: throw HostFailure("stale_operation")
+        if (!ticket.compareAndSet(current, null)) throw HostFailure("stale_operation")
+        return current.uri
     }
 
     suspend fun pick(source: String): List<Map<String, Any>> {
