@@ -691,4 +691,20 @@ export const messages = {
   fileAudio: ['Audio', '音频'],
   filePdf: ['PDF document', 'PDF 文档'],
   fileOther: ['File', '文件'],
+
+  // Execution details
+  stepMessage: ['Send an internal message', '传递内部消息'],
+  stepSetTasks: ['Set the task list', '设置待办清单'],
+  stepUpdateTasks: ['Update tasks', '更新待办事项'],
+  stepRecall: ['Search memory', '检索记忆'],
+  stepRecallSource: ['Read the original record', '查看原始记录'],
+  stepRemember: ['Save a memory', '保存记忆'],
+  stepSetWake: ['Set a wake-up', '设置唤醒'],
+  stepListWakes: ['Check wake-ups', '查看唤醒安排'],
+  stepCancelWake: ['Cancel a wake-up', '取消唤醒'],
+  unnamedStep: ['Tool call', '工具调用'],
+  viewToolNames: ['View tool names', '查看工具名称'],
+  toolNames: ['Tool names', '工具名称'],
+  previewPartial: ['Partial preview', '预览内容不完整'],
+  previewFailed: ['Preview ended with an error', '预览中断，执行出错'],
 } as const satisfies Record<string, readonly [string, string]>;

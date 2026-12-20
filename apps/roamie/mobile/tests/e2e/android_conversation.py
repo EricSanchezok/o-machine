@@ -25,6 +25,8 @@ BOTS = ("Bots", "Bot")
 REPLY = ("Reply", "引用回复")
 PROGRESS = ("Execution details, ", "执行过程, ")
 INSTRUCTIONS = ("Send an instruction", "补充指令")
+VIEW_TOOL_NAMES = ("View tool names", "查看工具名称")
+TOOL_NAMES = ("Tool names", "工具名称")
 
 
 def labels(node):
@@ -204,6 +206,15 @@ def exercise(device, bot):
     details = device.wait("expanded steps with their heading", lambda ui: expanded_steps(ui)
                           and enabled(named(ui, label)))
     device.capture("05-execution")
+    names = named(details, *VIEW_TOOL_NAMES)
+    if enabled(names):
+        device.tap(names)
+        device.wait("original tool names", lambda ui: named(ui, *TOOL_NAMES) is not None
+                    and any(re.fullmatch(r"talk|ext_\w+", item) for node in ui for item in labels(node)))
+        device.capture("05-tool-names")
+        device.adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        details = device.wait("same expanded execution", lambda ui: expanded_steps(ui)
+                              and enabled(named(ui, label)) and named(ui, *TOOL_NAMES) is None)
     device.tap(named(details, label))
     device.wait("collapsed steps", lambda ui: enabled(named(ui, label)) and not expanded_steps(ui))
     device.send(followup)

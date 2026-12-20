@@ -165,6 +165,28 @@ export function Sheet({
   const { visible: keyboard, constrained } = useKeyboardLayout();
   const insets = useSafeAreaInsets();
   const { t } = useLanguage();
+  const header = (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingLeft: space.small,
+        marginBottom: space.small,
+      }}
+    >
+      <Text
+        accessibilityRole="header"
+        accessibilityLabel={title}
+        numberOfLines={2}
+        ellipsizeMode="tail"
+        variant="title"
+        style={{ flex: 1 }}
+      >
+        {title}
+      </Text>
+      <Action iconOnly icon={X} label={t('close')} onPress={dismiss} />
+    </View>
+  );
   return (
     <Modal
       transparent
@@ -211,24 +233,14 @@ export function Sheet({
                 },
           ]}
         >
+          {!constrained && header}
           <ScrollView
+            style={{ flexShrink: 1 }}
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode="on-drag"
             contentContainerStyle={{ gap: space.small }}
           >
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                paddingLeft: space.small,
-                marginBottom: space.small,
-              }}
-            >
-              <Text accessibilityRole="header" variant="title" style={{ flex: 1 }}>
-                {title}
-              </Text>
-              <Action iconOnly icon={X} label={t('close')} onPress={dismiss} />
-            </View>
+            {constrained && header}
             {children}
           </ScrollView>
         </View>

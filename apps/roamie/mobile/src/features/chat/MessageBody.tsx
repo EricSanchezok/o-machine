@@ -46,6 +46,7 @@ export function MessageBody({
   const { t } = useLanguage();
   const firstFile = parts.findIndex((part) => part.kind === 'blob');
   const hasMedia = firstFile >= 0 || parts.some((part) => part.kind === 'staged');
+  const captionInset = user && hasMedia ? space.medium : 0;
   const fileActions = open && !parts.some((part) => part.kind === 'text' && part.text.trim());
   const [expanded, setExpanded] = useState(false);
   const limit = expanded ? parts.length : 12;
@@ -116,7 +117,12 @@ export function MessageBody({
             );
           }
           const content = plain ? <Text>{part.text}</Text> : <Markdown text={part.text} />;
-          if (!open) return <View key={key}>{content}</View>;
+          if (!open)
+            return (
+              <View key={key} style={{ paddingHorizontal: captionInset }}>
+                {content}
+              </View>
+            );
           return (
             <Action
               key={key}
@@ -126,7 +132,7 @@ export function MessageBody({
               style={{
                 alignItems: 'center',
                 paddingVertical: space.small,
-                paddingHorizontal: user && hasMedia ? space.medium : 0,
+                paddingHorizontal: captionInset,
                 justifyContent: 'flex-start',
                 borderRadius: radius.medium,
               }}

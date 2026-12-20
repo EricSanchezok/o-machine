@@ -1,0 +1,24 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import type { MessageKey } from '../../i18n/locale';
+
+// Only exact, known names get a local description. A custom namespace must
+// keep its identity, even when its final verb matches an installed extension.
+const descriptions = {
+  talk: 'stepMessage',
+  ext_todo_todo__set: 'stepSetTasks',
+  ext_todo_todo__update: 'stepUpdateTasks',
+  ext_memory_memory__recall: 'stepRecall',
+  ext_memory_memory__drill_down: 'stepRecallSource',
+  ext_memory_memory__remember: 'stepRemember',
+  ext_scheduler_wake__set: 'stepSetWake',
+  ext_scheduler_wake__list: 'stepListWakes',
+  ext_scheduler_wake__cancel: 'stepCancelWake',
+} as const satisfies Record<string, MessageKey>;
+
+export function stepDescription(name: string | null) {
+  if (!name || !Object.hasOwn(descriptions, name)) return undefined;
+  return descriptions[name as keyof typeof descriptions];
+}

@@ -2,15 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import {
-  ChevronDown,
-  CircleStop,
-  ListChecks,
-  MoreHorizontal,
-  Pencil,
-  Puzzle,
-  Trash2,
-} from 'lucide-react-native';
+import { ChevronDown, CircleStop, MoreHorizontal, Pencil, Trash2 } from 'lucide-react-native';
 import { useEffect, useReducer, useRef, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import {
@@ -32,12 +24,11 @@ import { Text } from '../../design/primitives/Text';
 import { ToggleRow } from '../../design/primitives/ToggleRow';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import { BotTimelineRow } from './BotTimelineRow';
 import { ClosedBotDraft } from './ClosedBotDraft';
 import { Composer } from './Composer';
-import { MessageBody } from './MessageBody';
 import { ProgressChoice } from './ProgressChoice';
-import { TimelineDetails } from './TimelineDetails';
-import { type AnchorDetails, useConversationList } from './useConversationList';
+import { useConversationList } from './useConversationList';
 import { useEditor } from './useEditor';
 
 let nextOpening = 0;
@@ -218,20 +209,22 @@ export function BotThreadScreen({
             />
           ) : null
         }
-        renderItem={({ item }) =>
-          item.kind === 'message' ? (
-            <BotMessage onToggle={anchorDetails} row={item} generation={generation} />
-          ) : (
-            <ProcessBlock onToggle={anchorDetails} row={item} />
-          )
-        }
+        renderItem={({ item }) => (
+          <BotTimelineRow row={item} generation={generation} onToggle={anchorDetails} />
+        )}
         ListHeaderComponent={
-          timeline?.preview?.text ? (
+          timeline?.preview &&
+          (timeline.preview.text || timeline.preview.truncated || timeline.preview.failed) ? (
             <View style={{ gap: space.tiny }}>
               <Text tone="secondary" variant="caption">
-                {t('preview')}
+                {t(timeline.preview.truncated ? 'previewPartial' : 'preview')}
               </Text>
-              <Text>{timeline.preview.text}</Text>
+              {!!timeline.preview.text && <Text>{timeline.preview.text}</Text>}
+              {timeline.preview.failed && (
+                <Text tone="danger" variant="caption">
+                  {t('previewFailed')}
+                </Text>
+              )}
             </View>
           ) : null
         }
@@ -301,83 +294,6 @@ export function BotThreadScreen({
         </Sheet>
       )}
     </Page>
-  );
-}
-
-const inputLabels = {
-  foreground: 'botInputMain',
-  other_bot: 'botInputBot',
-  other_source: 'botInputOther',
-} as const;
-
-function BotMessage({
-  row,
-  generation,
-  onToggle,
-}: {
-  row: Extract<BotRow, { kind: 'message' }>;
-  generation: string;
-  onToggle: AnchorDetails;
-}) {
-  const { t } = useLanguage();
-  const body = (
-    <MessageBody
-      parts={row.parts}
-      plain={row.origin !== 'assistant'}
-      user={row.origin === 'this_device'}
-      generation={generation}
-      interrupted={row.interrupted}
-    />
-  );
-  if (row.origin === 'assistant' || row.origin === 'this_device') return body;
-  if (row.origin === 'extension') {
-    return (
-      <TimelineDetails icon={Puzzle} title={t('botInputExtension')} onToggle={onToggle}>
-        {body}
-      </TimelineDetails>
-    );
-  }
-  return (
-    <View style={{ gap: space.tiny }}>
-      <Text variant="caption" tone="secondary">
-        {t(inputLabels[row.origin])}
-      </Text>
-      {body}
-    </View>
-  );
-}
-
-function ProcessBlock({
-  row,
-  onToggle,
-}: {
-  row: Extract<BotRow, { kind: 'process' }>;
-  onToggle: AnchorDetails;
-}) {
-  const { t } = useLanguage();
-  return (
-    <TimelineDetails
-      icon={ListChecks}
-      title={t('taskProgress')}
-      detail={t('stepCount', { count: row.steps.length })}
-      onToggle={onToggle}
-    >
-      {row.steps.map((step, index) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: repeated steps have no ID and are append-only.
-        <Text key={`${step.kind}-${index}`} variant="detail">
-          {step.kind === 'thinking'
-            ? t('thinking')
-            : [
-                step.name,
-                t(step.phase ?? 'unknownStep'),
-                step.elapsed_ms !== null && t('durationMs', { time: step.elapsed_ms }),
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-        </Text>
-      ))}
-      {row.interrupted && <Text tone="secondary">{t('interrupted')}</Text>}
-    </TimelineDetails>
   );
 }
 
