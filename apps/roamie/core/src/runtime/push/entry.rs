@@ -100,9 +100,11 @@ impl RoamieRuntime {
             return Ok(NotificationEntry::Confirmed { pairing });
         }
 
-        let destination = recipient.resolve(&hint).await?;
-        let session_id = self
-            .call(move |worker| worker.open_verified(&recipient.selected, recipient.pairing))
+        let verification = recipient.resolve(&hint).await;
+        let (session_id, destination) = self
+            .call(move |worker| {
+                worker.open_verified(&recipient.selected, recipient.pairing, verification)
+            })
             .await?;
         let generation = session_id.generation.into();
         Ok(match destination {
@@ -127,6 +129,9 @@ impl RoamieRuntime {
                 return Err(RuntimeError::PermissionDenied);
             }
             for pairing in resources.store.pairings()? {
+                if pairing.blocked_outbox_count().is_some() {
+                    continue;
+                }
                 let Some(device) = Installation::read(resources, &pairing)? else {
                     continue;
                 };

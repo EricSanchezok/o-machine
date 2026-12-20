@@ -114,12 +114,16 @@ internal class RuntimeHost(
         }
     }
 
-    suspend fun choose(instance: String, remove: Boolean) = lifecycle.withLock {
+    /** Resolve the exact installation while holding the selection lock and release every FFI handle. */
+    suspend fun withPairing(
+        instance: String,
+        action: suspend (RoamieRuntimeHandle, PairingHandle) -> Unit,
+    ) = lifecycle.withLock {
         val worker = current()
         val pairings = worker.pairings()
         try {
             val pairing = pairings.firstOrNull { it.instanceId() == instance } ?: throw HostFailure("pairing_removed")
-            if (remove) worker.removePairing(pairing) else worker.activate(pairing).close()
+            action(worker, pairing)
             changed()
         } finally { pairings.forEach { it.close() } }
     }

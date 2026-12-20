@@ -158,8 +158,11 @@ impl Session {
         environment.data = ConnectionState::Disconnected;
         if let Some(authentication) = error.and_then(RuntimeError::authentication_failure) {
             environment.authentication = authentication;
-            resources.clear_progress_owner(&self.pairing);
-            resources.store.forget_activation(&self.pairing)?;
+            // Commit any in-flight delivery transition before closing the
+            // local store to this pairing. A failed transition still denies access.
+            let updated = self.update_environment(resources, environment);
+            resources.deny_access(&self.pairing, authentication)?;
+            return updated;
         } else if self.recovery.retry_at.is_some() && resources.host.can_connect() {
             environment.data = ConnectionState::Reconnecting;
         }

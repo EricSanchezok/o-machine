@@ -14,6 +14,8 @@ Roamie opens on a conversation. A person can keep reading while a task runs, sen
 
 Account for names shared by different pairings. The phone shows a channel identifier when several connections to a machine share its name. For different machines with the same name it adds a machine ID suffix, expanding a conflicting suffix to the full ID. These labels follow the connection through share review and removal. Only the pairing instance identifies an operation or draft.
 
+After a confirmed credential or identity failure, the affected row shows a pairing reminder. It cannot open a conversation or receive a share. Before removing a connection with queued work, the user must separately confirm discarding the indicated number of local records and attachments. Some sends may already have arrived. Discarding the local queue cannot recall them. See [pairing access](../../../docs/decisions/0069-roamie-pairing-access.md).
+
 The QR and paste flows present the same review. If camera permission is denied, the screen offers pasting as the primary action. On Android the scanner excludes its preview from screenshots, follows device rotation and can be dismissed without scanning. Recheck expiry when the review returns from the background. Rust checks again before redemption.
 
 ## Daily paths

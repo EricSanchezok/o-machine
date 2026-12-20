@@ -204,12 +204,16 @@ async fn only_a_fresh_receipt_selects_the_original_pairing_and_only_once() -> Te
     wait_until(&runtime, |_| true).await?;
     runtime.activate(&other).await?;
     wait_until(&runtime, |_| true).await?;
-    assert!(
-        runtime
-            .accept_notification(&received, approved.clone())
-            .await
-            .is_err()
-    );
+    let replay = runtime
+        .accept_notification(&received, approved.clone())
+        .await;
+    let saved = runtime.pairings().await?;
+    let source = saved
+        .iter()
+        .find(|item| **item == original)
+        .ok_or("missing recipient")?;
+    assert!(matches!(replay, Err(RuntimeError::Refused)));
+    assert_eq!(source.blocked_outbox_count(), None);
     assert_eq!(
         runtime
             .current_session()

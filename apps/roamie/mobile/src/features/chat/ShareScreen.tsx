@@ -134,19 +134,21 @@ export function ShareScreen({ home, share, close }: ShareProps) {
       )}
       {sheet === 'machine' && (
         <Sheet title={t('machines')} dismiss={dismiss}>
-          {home.machines.map((item) => (
-            <Row
-              key={item.instance_id}
-              title={item.label}
-              detail={item.machine_id}
-              icon={item.instance_id === home.active ? Check : Monitor}
-              onPress={() => {
-                dismiss();
-                if (item.instance_id !== home.active)
-                  void run(() => native.activate(item.instance_id));
-              }}
-            />
-          ))}
+          {home.machines
+            .filter((item) => item.blocked_outbox_count == null)
+            .map((item) => (
+              <Row
+                key={item.instance_id}
+                title={item.label}
+                detail={item.machine_id}
+                icon={item.instance_id === home.active ? Check : Monitor}
+                onPress={() => {
+                  dismiss();
+                  if (item.instance_id !== home.active)
+                    void run(() => native.activate(item.instance_id));
+                }}
+              />
+            ))}
         </Sheet>
       )}
       {sheet === 'recipient' && (

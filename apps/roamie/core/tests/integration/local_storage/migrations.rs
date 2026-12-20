@@ -35,7 +35,7 @@ fn upgrade_captures_uncheckpointed_writes_once() -> TestResult {
     LocalStore::open(&directories)?.verify_integrity()?;
     assert_eq!(
         writer.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
-        6
+        7
     );
     let backups: Vec<_> = fs::read_dir(path.parent().ok_or("parent")?)?
         .collect::<Result<Vec<_>, _>>()?
@@ -280,6 +280,15 @@ fn idle_maintenance_reclaims_a_bounded_batch_on_new_databases() -> TestResult {
 
 #[test]
 fn version_five_preserves_the_selected_machine_and_each_private_draft() -> TestResult {
+    verify_mobile_upgrade(5)
+}
+
+#[test]
+fn version_six_preserves_the_progress_pin_and_offline_access() -> TestResult {
+    verify_mobile_upgrade(6)
+}
+
+fn verify_mobile_upgrade(version: i64) -> TestResult {
     let root = tempfile::tempdir()?;
     let db = version_one(root.path())?;
     for migration in [
@@ -309,9 +318,22 @@ fn version_five_preserves_the_selected_machine_and_each_private_draft() -> TestR
           '{"text":"横图单独放一页","attachments":[]}',NULL,1 FROM pairings;
         PRAGMA user_version=5;"#,
     )?;
+    if version == 6 {
+        db.execute_batch(include_str!(
+            "../../../src/storage/migrations/sql/0006_progress.sql"
+        ))?;
+        db.execute_batch("INSERT INTO progress_pin SELECT 1, zeroblob(16), pairing_id, NULL, 1, 2, 0 FROM pairings;
+                          PRAGMA user_version=6;")?;
+    }
     let mut store = LocalStore::open(&layout(root.path())?)?;
     let pairing = store.launch_pairing()?.ok_or("lost activation")?;
     assert_eq!(pairing.channel(), &id.channel);
+    assert!(pairing.blocked_outbox_count().is_none());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM pairing_denials", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
     let chat = store.open_composition(&pairing, None)?;
     let bot = store.open_composition(&pairing, Some(&proto::BotId::new("bot_editor")?))?;
     assert_eq!(chat.content.text, "Friday");
@@ -320,7 +342,7 @@ fn version_five_preserves_the_selected_machine_and_each_private_draft() -> TestR
     assert_eq!(
         db.query_row("SELECT count(*) FROM progress_pin", [], |row| row
             .get::<_, i64>(0))?,
-        0
+        i64::from(version == 6)
     );
     let backup = fs::read_dir(database_path(root.path()).parent().ok_or("parent")?)?
         .collect::<Result<Vec<_>, _>>()?
@@ -330,7 +352,7 @@ fn version_five_preserves_the_selected_machine_and_each_private_draft() -> TestR
     let previous = Connection::open(backup.path())?;
     assert_eq!(
         previous.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        5
+        version
     );
     assert_eq!(
         previous.query_row("SELECT count(*) FROM compositions", [], |row| row

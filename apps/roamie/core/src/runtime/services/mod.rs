@@ -131,7 +131,17 @@ impl Target<'_> {
         self.require(contract, action).await?;
         let payload = serde_json::to_value(request).map_err(|_| RuntimeError::Protocol)?;
         let operation = format!("{}.{action}", self.namespace);
-        let response = self.client.control_ok(&operation, payload).await?;
-        serde_json::from_value(response).map_err(|_| RuntimeError::Protocol)
+        let response = self.client.control(operation, payload).await?;
+        if !response.ok {
+            // A Control error belongs to this service. Only transport failures
+            // above can establish that the paired credential has expired.
+            return Err(match response.payload["code"].as_str() {
+                Some("unauthorized" | "forbidden") => RuntimeError::PermissionDenied,
+                Some("control_timeout" | "capability_timeout") => RuntimeError::TimedOut,
+                _ if response.payload["retryable"] == true => RuntimeError::Interrupted,
+                _ => RuntimeError::Refused,
+            });
+        }
+        serde_json::from_value(response.payload).map_err(|_| RuntimeError::Protocol)
     }
 }

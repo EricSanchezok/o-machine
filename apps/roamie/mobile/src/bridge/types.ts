@@ -9,6 +9,7 @@ export type Pairing = {
   machine_id: string;
   source_id: string;
   control: boolean;
+  blocked_outbox_count: number | null;
 };
 export type Machine = Pairing & { label: string };
 export type PairingPreview = { id: string; machine_id: string; expires_at_ms: number };

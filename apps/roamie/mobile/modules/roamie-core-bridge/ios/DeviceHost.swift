@@ -77,14 +77,6 @@ final class DeviceHost {
         try await runtime.redeem(uri)
     }
 
-    func select(_ instance: String, remove: Bool) async throws {
-        let pending = remove ? await notifications.delivered(for: instance) : []
-        voice.suspendAudio()
-        bots.clear()
-        try await runtime.select(instance: instance, remove: remove)
-        if remove { notifications.forget(instance, notices: pending) }
-    }
-
     func submit(generation: String, bot: String?, revision: String, files: [String], original: Bool) async throws {
         try await runtime.withSession(generation) { session in
             let thread = try bot.map { try bots.active(generation: generation, id: $0) }

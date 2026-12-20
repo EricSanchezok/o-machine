@@ -121,6 +121,22 @@ impl RoamieRuntime {
         .await
     }
 
+    /// Clear only the blocked local queue after an explicit count-checked confirmation.
+    pub async fn abandon_blocked_outbox(
+        &self,
+        pairing: &Pairing,
+        expected_count: u64,
+    ) -> RuntimeResult<()> {
+        let pairing = pairing.clone();
+        self.call(move |worker| {
+            Ok(worker
+                .resources
+                .store
+                .abandon_blocked_outbox(&pairing, expected_count)?)
+        })
+        .await
+    }
+
     pub async fn remove_pairing(&self, pairing: &Pairing) -> RuntimeResult<RemovalStatus> {
         let _change = self.notifications.changes.lock().await;
         let pairing = pairing.clone();

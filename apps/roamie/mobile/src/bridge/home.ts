@@ -33,7 +33,8 @@ export function labelMachines(pairings: readonly Pairing[]): Machine[] {
 
 export function connectedHome(home: Home): ActiveHome | null {
   const machine = home.machines.find((entry) => entry.instance_id === home.active);
-  if (!machine || !home.active || !home.session) return null;
+  if (!machine || machine.blocked_outbox_count != null || !home.active || !home.session)
+    return null;
   return { ...home, active: home.active, session: home.session, machine };
 }
 

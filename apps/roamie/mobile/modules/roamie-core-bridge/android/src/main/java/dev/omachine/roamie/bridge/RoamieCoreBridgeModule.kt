@@ -195,15 +195,23 @@ class RoamieCoreBridgeModule : Module() {
             deviceOperation {
                 speech.suspendAudio()
                 bots.clear()
-                host.choose(instance, false)
+                host.withPairing(instance) { runtime, pairing -> runtime.activate(pairing).close() }
             }
         }
         AsyncFunction("removePairing") Coroutine { instance: String ->
             deviceOperation {
                 speech.suspendAudio()
                 bots.clear()
-                host.choose(instance, true)
+                host.withPairing(instance) { runtime, pairing -> runtime.removePairing(pairing) }
                 notifications.forget(instance)
+            }
+        }
+        AsyncFunction("abandonBlockedOutbox") Coroutine { instance: String, expectedCount: Int ->
+            deviceOperation {
+                if (expectedCount <= 0) throw HostFailure("stale_operation")
+                host.withPairing(instance) { runtime, pairing ->
+                    runtime.abandonBlockedOutbox(pairing, expectedCount.toULong())
+                }
             }
         }
         AsyncFunction("notificationSettings") Coroutine { generation: String ->

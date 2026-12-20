@@ -5,6 +5,7 @@
 import { Check, Plus, Trash2 } from 'lucide-react-native';
 import { View } from 'react-native';
 import { native } from '../../bridge/client';
+import { failureTitle } from '../../bridge/failure';
 import { useCommand } from '../../bridge/operations';
 import type { Home, Machine } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
@@ -30,6 +31,19 @@ export function MachinesScreen({
   const showDialog = useDialog();
   const { colors } = useTheme();
   const { run, busy } = useCommand();
+  const failure = home.failure && failureTitle(home.failure);
+
+  function abandonQueue(machine: Machine, count: number) {
+    showDialog(t('abandonBlocked', { count }), t('confirmAbandon', { name: machine.label }), [
+      { text: t('cancel'), style: 'cancel' },
+      {
+        text: t('discard'),
+        style: 'destructive',
+        onPress: () => run(() => native.abandonBlockedOutbox(machine.instance_id, count)),
+      },
+    ]);
+  }
+
   function remove(machine: Machine) {
     showDialog(t('disconnect'), t('removeConfirmation', { name: machine.label }), [
       { text: t('cancel'), style: 'cancel' },
@@ -43,9 +57,41 @@ export function MachinesScreen({
   return (
     <Page title={t('machines')} back={back}>
       {!home.session && (
-        <Text tone="secondary">{t(home.failure ? 'expired' : 'chooseMachine')}</Text>
+        <Text tone="secondary">
+          {t(failure && failure !== 'expired' ? failure : 'chooseMachine')}
+        </Text>
       )}
       {home.machines.map((machine) => {
+        const blockedCount = machine.blocked_outbox_count;
+        if (blockedCount != null) {
+          return (
+            <Group key={machine.instance_id}>
+              <View style={{ padding: space.regular, gap: space.small }}>
+                <Text variant="action">{machine.label}</Text>
+                <Text variant="detail">{t('closedConnection')}</Text>
+                <Text variant="caption" tone="secondary" selectable>
+                  {machine.machine_id}
+                </Text>
+              </View>
+              {blockedCount > 0 ? (
+                <Action
+                  label={t('abandonBlocked', { count: blockedCount })}
+                  disabled={busy}
+                  tone="danger"
+                  onPress={() => abandonQueue(machine, blockedCount)}
+                />
+              ) : (
+                <Action
+                  label={t('disconnect')}
+                  icon={Trash2}
+                  disabled={busy}
+                  tone="danger"
+                  onPress={() => remove(machine)}
+                />
+              )}
+            </Group>
+          );
+        }
         const current = machine.instance_id === home.active && !!home.session;
         return (
           <Group key={machine.instance_id}>

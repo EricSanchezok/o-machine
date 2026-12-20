@@ -99,7 +99,9 @@ struct VoiceProbe {
             let session = try await connectedSession(host)
             try await exercise(session, voice, device)
             await voice.shutdown()
-            try await host.select(instance: session.pairingInstanceId(), remove: true)
+            try await host.withPairing(session.pairingInstanceId()) { runtime, pairing in
+                _ = try await runtime.removePairing(pairing: pairing)
+            }
             await host.shutdown()
         } catch {
             await voice.shutdown()

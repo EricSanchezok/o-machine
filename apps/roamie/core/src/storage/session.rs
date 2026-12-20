@@ -66,7 +66,8 @@ impl StoredSession {
             .ok_or(RoamieError::CounterExhausted)?;
         let matched = connection.execute(
             "UPDATE pairings SET revision=?1, cursor=?2
-             WHERE pairing_id=?3 AND revision=?4 AND cursor IS ?5",
+             WHERE pairing_id=?3 AND revision=?4 AND cursor IS ?5
+               AND NOT EXISTS (SELECT 1 FROM pairing_denials WHERE pairing_id=?3)",
             params![
                 revision,
                 next.map(event_key),
@@ -100,7 +101,7 @@ impl LocalStore {
         if pairing.channel() != &session_id.channel {
             return Err(RoamieError::ChannelMismatch.into());
         }
-        let transaction = self.connection.transaction()?;
+        let transaction = self.pairing_snapshot(pairing)?;
         let (revision, cursor): (i64, Option<[u8; 8]>) = transaction
             .query_row(
                 "SELECT revision, cursor FROM pairings WHERE pairing_id=?1",

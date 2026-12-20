@@ -91,7 +91,8 @@ impl LocalStore {
         };
         let changed = self.connection.execute(
             "UPDATE compositions SET local_id=?4, content=?5, reply_to=?6
-             WHERE pairing_id=?1 AND recipient=?2 AND local_id=?3 AND awaiting_receipt=0",
+             WHERE pairing_id=?1 AND recipient=?2 AND local_id=?3 AND awaiting_receipt=0
+               AND NOT EXISTS(SELECT 1 FROM pairing_denials WHERE pairing_id=?1)",
             params![
                 pairing.id,
                 recipient(bot),
@@ -113,9 +114,12 @@ impl LocalStore {
         media: &[StagedAttachment],
     ) -> StorageResult<MessageEnqueueReceipt> {
         let session_id = session.chat()?.version().session_id.clone();
-        let mut composition = read(&self.connection, &session.pairing, "")?
-            .filter(|draft| draft.revision == revision)
-            .ok_or(RoamieError::StaleOperation)?;
+        let mut composition = {
+            let snapshot = self.pairing_snapshot(&session.pairing)?;
+            read(&snapshot, &session.pairing, "")?
+        }
+        .filter(|draft| draft.revision == revision)
+        .ok_or(RoamieError::StaleOperation)?;
         for part in media {
             if part.local_message_id != revision {
                 return Err(RoamieError::InvalidAttachment.into());
@@ -150,6 +154,7 @@ impl LocalStore {
         content: &MessageDraft,
     ) -> StorageResult<()> {
         let transaction = self.write()?;
+        pairing.require_current(&transaction)?;
         let composition = read(&transaction, pairing, bot.as_str())?
             .filter(|draft| draft.revision == revision && draft.content.text == content.text)
             .ok_or(RoamieError::StaleOperation)?;
@@ -183,7 +188,8 @@ impl LocalStore {
     ) -> StorageResult<()> {
         let changed = self.connection.execute(
             "DELETE FROM compositions WHERE pairing_id=?1 AND recipient=?2 AND local_id=?3
-             AND awaiting_receipt=1",
+             AND awaiting_receipt=1
+             AND NOT EXISTS(SELECT 1 FROM pairing_denials WHERE pairing_id=?1)",
             params![pairing.id, bot.as_str(), revision.get().to_be_bytes()],
         )?;
         require_match(changed)

@@ -176,11 +176,14 @@ pub(super) async fn connected(
     Ok(session)
 }
 
-pub(super) async fn ticket_uri(client: &OMachineClient, id: &SessionId) -> TestResult<String> {
+pub(super) fn operator(client: &OMachineClient, id: &SessionId) -> TestResult<OMachineClient> {
     let mut config = ClientConfig::new(client.active_endpoint(), "roamie-operator-fixture");
     config.expected_machine_id = Some(id.channel.machine_id.clone());
-    let admin = OMachineClient::new(config)?;
-    let ticket = admin
+    Ok(OMachineClient::new(config)?)
+}
+
+pub(super) async fn ticket_uri(client: &OMachineClient, id: &SessionId) -> TestResult<String> {
+    let ticket = operator(client, id)?
         .pairing()
         .create(&CreatePairingRequest::full(None))
         .await?;

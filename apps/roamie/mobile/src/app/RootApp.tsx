@@ -64,7 +64,9 @@ function Application({ preferences, restore, save }: AppProps) {
     if (attempt > 0) setError(undefined);
     let live = true;
     function failed(reason: unknown) {
-      if (live) setError(failureTitle(reason));
+      if (!live) return;
+      setHome(undefined);
+      setError(failureTitle(reason));
     }
     const reader = new HomeReader(
       readHome,

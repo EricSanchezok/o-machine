@@ -7,7 +7,7 @@
 use super::{enroll, host, open, operator, wait_until};
 use crate::{
     harness::{DeviceVault, TestResult, with_gateway},
-    local_storage::{input, layout},
+    local_storage::{database_path, input, layout},
 };
 use o_machine_roamie_core::{
     RoamieError,
@@ -27,7 +27,9 @@ async fn revoked_token_stops_automatic_recovery_and_cannot_queue_another_send() 
     with_gateway(|client, id| async move {
         let root = tempfile::tempdir()?;
         let admin = operator(&client, &id)?;
-        let runtime = open(&layout(root.path())?, Arc::default(), host()).await?;
+        let dirs = layout(root.path())?;
+        let vault = Arc::new(DeviceVault::default());
+        let runtime = open(&dirs, vault.clone(), host()).await?;
         let pairing = enroll(&runtime, &admin, CreatePairingRequest::data_only(None)).await?;
         let session = runtime.activate(&pairing).await?;
         wait_until(&runtime, |_| true).await?;
@@ -62,6 +64,15 @@ async fn revoked_token_stops_automatic_recovery_and_cannot_queue_another_send() 
         );
         assert_eq!(runtime.status().last_error, state.last_error);
         runtime.shutdown().await?;
+
+        let restarted = open(&dirs, vault, offline).await?;
+        assert!(restarted.launch_pairing().await?.is_none());
+        assert!(matches!(
+            restarted.activate(&pairing).await,
+            Err(RuntimeError::Domain(RoamieError::TokenRevoked))
+        ));
+        assert!(restarted.current_session().is_none());
+        restarted.shutdown().await?;
         Ok(())
     })
     .await
@@ -98,7 +109,17 @@ async fn wrong_control_source_fails_before_sending_and_does_not_expose_the_token
         assert_eq!(status.last_error, Some(RoamieError::ChannelMismatch.into()));
         assert!(!format!("{status:?}").contains("roamie-operator-fixture"));
         let active = runtime.current_session().ok_or("missing session")?;
-        assert_eq!(active.snapshot().await?.chat.outbox[0].attempts, 0);
+        assert!(matches!(
+            active.snapshot().await,
+            Err(RuntimeError::Domain(RoamieError::MachineIdentityMismatch))
+        ));
+        // Verify durable attempts without granting a rejected session read access.
+        let database = rusqlite::Connection::open(database_path(root.path()))?;
+        let attempted: Vec<i64> = database
+            .prepare("SELECT attempts FROM outbox")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(attempted, vec![0]);
         runtime.shutdown().await?;
         Ok(())
     })

@@ -7,8 +7,11 @@
 use super::{RoamieRuntime, RuntimeResult, worker::Resources};
 use crate::{
     RoamieError,
-    contract::lifecycle::{ApplicationState, DeviceCapabilities, NetworkState},
-    storage::RemovalStatus,
+    contract::{
+        connection::AuthenticationState,
+        lifecycle::{ApplicationState, DeviceCapabilities, NetworkState},
+    },
+    storage::{Pairing, RemovalStatus},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +35,19 @@ impl HostState {
 }
 
 impl Resources {
+    pub(super) fn deny_access(
+        &mut self,
+        pairing: &Pairing,
+        reason: AuthenticationState,
+    ) -> RuntimeResult<()> {
+        self.clear_progress_owner(pairing);
+        // The journal resumes any pending erasure after unlock or restart.
+        let _retirement = self
+            .store
+            .deny_access(pairing, reason, self.vault.as_ref())?;
+        Ok(())
+    }
+
     pub(super) fn cleanup(&mut self) -> RuntimeResult<()> {
         self.store.retire_incomplete_enrollments()?;
         let credentials = self.store.retry_credential_cleanup(self.vault.as_ref())?;
@@ -72,6 +88,11 @@ impl RoamieRuntime {
                 return Ok(());
             };
             let mut environment = session.stored.chat()?.environment();
+            if environment.authentication != AuthenticationState::Authenticated {
+                // Keep the final reason visible. A new route, permission change
+                // or foreground transition cannot reopen a closed channel.
+                return Ok(());
+            }
             if host.application == ApplicationState::Background
                 || host.network == NetworkState::Offline
             {

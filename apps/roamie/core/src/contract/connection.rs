@@ -48,14 +48,20 @@ pub struct SessionEnvironment {
     pub device: DeviceCapabilities,
 }
 
-impl SessionEnvironment {
-    pub fn require_authenticated(self) -> Result<()> {
-        match self.authentication {
+impl AuthenticationState {
+    pub(crate) fn require_authenticated(self) -> Result<()> {
+        match self {
             AuthenticationState::Authenticated => Ok(()),
             AuthenticationState::Expired => Err(RoamieError::AuthenticationExpired),
             AuthenticationState::Revoked => Err(RoamieError::TokenRevoked),
             AuthenticationState::IdentityMismatch => Err(RoamieError::MachineIdentityMismatch),
         }
+    }
+}
+
+impl SessionEnvironment {
+    pub fn require_authenticated(self) -> Result<()> {
+        self.authentication.require_authenticated()
     }
 
     pub fn require_writable_channel(self) -> Result<()> {

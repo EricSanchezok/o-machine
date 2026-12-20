@@ -30,11 +30,12 @@ impl Worker {
         }
     }
 
-    pub(super) fn open_verified(
+    pub(super) fn open_verified<T>(
         &mut self,
         expected: &EntrySelection,
         pairing: Pairing,
-    ) -> RuntimeResult<SessionId> {
+        verification: RuntimeResult<T>,
+    ) -> RuntimeResult<(SessionId, T)> {
         self.resources.host.require_online()?;
         let current = self.selection.active();
         if current.map(|session| &session.id) != expected.active.as_ref()
@@ -43,6 +44,24 @@ impl Worker {
             return Err(crate::RoamieError::StaleSession.into());
         }
         self.resources.store.check_pairing(&pairing)?;
+        let destination = match verification {
+            Ok(value) => value,
+            Err(error) => {
+                // Only an authenticated entry can surface a terminal OMS denial.
+                // A rejected hint or stale link cannot invalidate a selection.
+                if let Some(reason) = error.authentication_failure() {
+                    if current.is_some_and(|session| session.pairing == pairing) {
+                        self.fail(error);
+                    } else {
+                        self.resources.deny_access(&pairing, reason)?;
+                        if self.selection.pairing() == Some(&pairing) {
+                            self.selection = Selection::Failed(error);
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
         if let Some(session) = current
             && session.pairing == pairing
         {
@@ -51,9 +70,9 @@ impl Worker {
                 .chat()?
                 .environment()
                 .require_authenticated()?;
-            return Ok(session.id.clone());
+            return Ok((session.id.clone(), destination));
         }
-        self.activate(pairing)
+        Ok((self.activate(pairing)?, destination))
     }
 }
 

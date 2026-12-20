@@ -5,6 +5,7 @@
 //! Blocking, device-local storage. Keep each connection on a host worker.
 //! The domain never opens a database or accesses platform credentials.
 
+mod access;
 mod bot_repo;
 mod codec;
 mod composition;

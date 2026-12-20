@@ -33,6 +33,7 @@ function home(generation: string, revision: number): Home {
         display_name: 'Atelier',
         label: 'Atelier',
         control: true,
+        blocked_outbox_count: null,
       },
     ],
     bots: [],
@@ -75,6 +76,10 @@ test('home matches a pairing instance, never a reused display name or a removed 
   assert.equal(connectedHome({ ...view, active: 'Atelier' }), null);
   assert.equal(connectedHome({ ...view, session: null }), null);
   assert.equal(connectedHome({ ...view, machines: [] }), null);
+  for (const count of [0, 1]) {
+    const machines = view.machines.map((item) => ({ ...item, blocked_outbox_count: count }));
+    assert.equal(connectedHome({ ...view, machines }), null);
+  }
 });
 
 test('coalesces invalidations, rejects late snapshots and accepts a lower revision after reactivation', async () => {

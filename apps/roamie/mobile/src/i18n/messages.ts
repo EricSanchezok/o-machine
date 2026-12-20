@@ -610,4 +610,15 @@ export const messages = {
 
   // Media usage
   cacheUsage: ['Media cached for this pairing · {size}', '此配对的媒体缓存 · {size}'],
+
+  // Closed connections
+  closedConnection: [
+    'Pair again with a new code to regain access.',
+    '此连接已失效，需要使用新配对码重新连接。',
+  ],
+  abandonBlocked: ['Discard local queue ({count})', '放弃本机待发记录（{count}）'],
+  confirmAbandon: [
+    'Discard the local queue and its attachments for {name}? This cannot be undone. Some messages may already have arrived and will not be recalled.',
+    '确定要放弃「{name}」在这部手机上的待发记录及其附件吗？此操作无法撤销。已经送达的消息不会被撤回。',
+  ],
 } as const satisfies Record<string, readonly [string, string]>;

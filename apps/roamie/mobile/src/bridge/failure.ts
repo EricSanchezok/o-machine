@@ -22,6 +22,7 @@ export function failureTitle(error: unknown) {
     case 'already_paired':
       return 'alreadyPaired';
     case 'token_revoked':
+    case 'missing_credential':
     case 'authentication_expired':
     case 'machine_identity_mismatch':
       return 'expired';

@@ -39,6 +39,7 @@ struct PairedMachine<'a> {
     machine_id: &'a str,
     source_id: &'a str,
     control: bool,
+    blocked_outbox_count: Option<u64>,
 }
 
 impl<'a> From<&'a Pairing> for PairedMachine<'a> {
@@ -49,6 +50,7 @@ impl<'a> From<&'a Pairing> for PairedMachine<'a> {
             machine_id: pairing.channel().machine_id.as_str(),
             source_id: pairing.channel().source_id.as_str(),
             control: pairing.profile().planes.control,
+            blocked_outbox_count: pairing.blocked_outbox_count(),
         }
     }
 }
@@ -194,12 +196,18 @@ impl RoamieRuntimeHandle {
             let Some(session) = runtime.current_session() else {
                 return encode(&view);
             };
-            let (snapshot, staged) = session.snapshot_with_attachment_metadata().await?;
             let pairing = pairings
                 .iter()
                 .find(|p| p.channel() == &session.id().channel)
                 .ok_or(RoamieError::StaleSession)?;
-            view.active = Some(pairing.instance_id());
+            if pairing.blocked_outbox_count().is_some()
+                || status
+                    .environment
+                    .is_some_and(|environment| environment.require_authenticated().is_err())
+            {
+                return encode(&view);
+            }
+            let (snapshot, staged) = session.snapshot_with_attachment_metadata().await?;
             if snapshot.environment.require_authenticated().is_err() {
                 // Do not publish cached transcript data after a revocation.
                 return encode(&view);
@@ -221,13 +229,18 @@ impl RoamieRuntimeHandle {
                     });
                 }
             }
-            view.session = Some(Conversation::new(&snapshot, staged));
-            if runtime
-                .current_session()
-                .is_none_or(|current| current.id() != session.id())
+            // The generation can survive a terminal denial. Recheck both
+            // facts after the last asynchronous read before exposing a chat.
+            let current = runtime.status();
+            if current.version.as_ref().map(|v| &v.session_id) != Some(session.id())
+                || current
+                    .environment
+                    .is_none_or(|env| env.require_authenticated().is_err())
             {
                 return Err(RoamieError::StaleSession.into());
             }
+            view.active = Some(pairing.instance_id());
+            view.session = Some(Conversation::new(&snapshot, staged));
             encode(&view)
         })
         .await

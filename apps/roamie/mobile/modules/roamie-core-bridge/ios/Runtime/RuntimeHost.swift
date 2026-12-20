@@ -89,7 +89,8 @@ final class RuntimeHost {
         onChange?()
     }
 
-    func select(instance: String, remove: Bool) async throws {
+    func withPairing(_ instance: String,
+                     _ action: (RoamieRuntimeHandle, PairingHandle) async throws -> Void) async throws {
         guard !selecting else { throw HostFailure.staleOperation }
         selecting = true
         defer { selecting = false }
@@ -97,8 +98,7 @@ final class RuntimeHost {
         guard let pairing = try await runtime.pairings().first(where: { $0.instanceId() == instance }) else {
             throw HostFailure.pairingRemoved
         }
-        if remove { _ = try await runtime.removePairing(pairing: pairing) }
-        else { _ = try await runtime.activate(pairing: pairing) }
+        try await action(runtime, pairing)
         onChange?()
     }
 

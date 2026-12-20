@@ -60,8 +60,21 @@ impl<'a> PushClient<'a> {
         let operation = format!("{}.{action}", self.namespace);
         let payload = serde_json::to_value(request)
             .map_err(|_| GatewayError::Codec("Invalid push request".into()))?;
-        let value = self.client.control_ok(&operation, payload).await?;
-        serde_json::from_value(value)
+        // A service can deny a single receipt on a valid connection. Preserve
+        // the distinction from a gateway HTTP 401, which retires the pairing.
+        let response = self.client.control(&operation, payload).await?;
+        if !response.ok {
+            return Err(GatewayError::Control {
+                op: operation,
+                code: response.payload["code"]
+                    .as_str()
+                    .unwrap_or("control_error")
+                    .to_owned(),
+                message: "The push service refused this request".into(),
+                retryable: response.payload["retryable"].as_bool().unwrap_or(false),
+            });
+        }
+        serde_json::from_value(response.payload)
             .map_err(|_| GatewayError::Codec("Invalid push response".into()))
     }
 }

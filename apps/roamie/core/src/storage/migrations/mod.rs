@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0004_pairing_routes.sql"),
     include_str!("sql/0005_mobile_state.sql"),
     include_str!("sql/0006_progress.sql"),
+    include_str!("sql/0007_pairing_denials.sql"),
 ];
 
 pub(super) fn initialize(connection: &mut Connection, path: &Path) -> StorageResult<()> {
@@ -103,6 +104,9 @@ fn validate_schema(connection: &Connection, version: usize) -> StorageResult<()>
     }
     if version >= 6 {
         required.push("progress_pin");
+    }
+    if version >= 7 {
+        required.push("pairing_denials");
     }
     let mut query = connection
         .prepare("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)")?;

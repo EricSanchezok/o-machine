@@ -4,7 +4,7 @@
 
 use super::{
     harness::{TestResult, with_gateway},
-    host::{Device, connected, enroll, host},
+    host::{Device, assert_failure, connected, enroll, host, operator},
 };
 use o_machine_roamie_ffi::{FailureCode, types::NetworkState};
 use serde_json::{Value, json};
@@ -54,6 +54,88 @@ async fn screens_cannot_select_an_rpc_or_cross_session_boundaries() -> TestResul
         let home: Value = serde_json::from_str(&runtime.home_view().await?)?;
         assert!(home["session"].is_null());
         runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_blocked_directory_row_exposes_only_counts_until_the_user_clears_it() -> TestResult {
+    with_gateway(|client, id| async move {
+        let admin = operator(&client, &id)?;
+        let device = Device::new()?;
+        let (runtime, _) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        let instance = pairing.instance_id();
+        let session = connected(&runtime, pairing.clone()).await?;
+        let token = admin
+            .tokens()
+            .list()
+            .await?
+            .into_iter()
+            .find(|token| token.policy.source_id.as_str() == pairing.profile().channel.source_id)
+            .ok_or("missing test credential")?;
+
+        runtime.update_host(host(NetworkState::Offline)).await?;
+        let draft = runtime.open_composition(instance.clone(), None).await?;
+        let revision = runtime
+            .save_composition(
+                instance.clone(),
+                None,
+                draft.revision,
+                "held offline".into(),
+                None,
+            )
+            .await?;
+        session.enqueue_composition(revision, vec![]).await?;
+        let view: Value = serde_json::from_str(&runtime.home_view().await?)?;
+        assert!(view["machines"][0]["blocked_outbox_count"].is_null());
+        assert!(view.to_string().contains("held offline"));
+        assert_failure(
+            runtime.abandon_blocked_outbox(pairing.clone(), 1).await,
+            FailureCode::InvalidTransition,
+        );
+        assert!(admin.tokens().revoke(&token.id).await?);
+        let changes = runtime.subscribe();
+        runtime.update_host(host(NetworkState::Online)).await?;
+        let mut status = changes.latest().await?;
+        while status.last_error.is_none() {
+            status = changes.changed().await?;
+        }
+        assert_eq!(
+            status.last_error.map(|failure| failure.code),
+            Some(FailureCode::AuthenticationExpired)
+        );
+        runtime.update_host(host(NetworkState::Offline)).await?;
+        assert!(runtime.open_composition(instance, None).await.is_err());
+        let denied: Value = serde_json::from_str(&runtime.home_view().await?)?;
+        assert!(denied["active"].is_null() && denied["session"].is_null());
+        assert!(!denied.to_string().contains("held offline"));
+        assert_eq!(denied["machines"][0]["blocked_outbox_count"], 1);
+        runtime.shutdown().await?;
+
+        let (restarted, _) = device.open(NetworkState::Offline).await?;
+        assert!(restarted.launch_pairing().await?.is_none());
+        let blocked = restarted
+            .pairings()
+            .await?
+            .pop()
+            .ok_or("lost closed pairing")?;
+        assert!(restarted.activate(blocked.clone()).await.is_err());
+        assert_failure(
+            restarted.abandon_blocked_outbox(blocked.clone(), 2).await,
+            FailureCode::StaleOperation,
+        );
+        assert_failure(
+            restarted.remove_pairing(blocked.clone()).await,
+            FailureCode::PendingDeliveries,
+        );
+        restarted.abandon_blocked_outbox(blocked.clone(), 1).await?;
+        let cleared: Value = serde_json::from_str(&restarted.home_view().await?)?;
+        assert_eq!(cleared["machines"][0]["blocked_outbox_count"], 0);
+        restarted.remove_pairing(blocked).await?;
+        assert!(restarted.pairings().await?.is_empty());
+        restarted.shutdown().await?;
         Ok(())
     })
     .await

@@ -36,6 +36,7 @@ function nativeParameter(parameter) {
   const type = raw.replace(/\?$/, '');
   const kind = {
     String: 'string',
+    Int: 'number',
     Bool: 'boolean',
     Boolean: 'boolean',
     '[String]': 'string[]',

@@ -11,15 +11,25 @@ use super::{
     codec::{decode, encode, random_id},
 };
 use crate::contract::{
+    connection::AuthenticationState,
     machine::{ChannelIdentity, MachineProfile},
     voice::VoiceInputFormat,
 };
 
 /// A handle from an earlier pairing cannot address a replacement, even for the same channel.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct Pairing {
     pub(super) id: [u8; 16],
     profile: MachineProfile,
+    blocked_outbox_count: Option<u64>,
+}
+
+// The directory can change while a handle is held. Only the installation
+// and its immutable profile identify a pairing.
+impl PartialEq for Pairing {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.profile == other.profile
+    }
 }
 
 impl Pairing {
@@ -36,18 +46,38 @@ impl Pairing {
         &self.profile.channel
     }
 
+    /// Directory metadata only. A value (including zero) means the connection
+    /// requires a fresh pairing. Operations check the current database row.
+    pub const fn blocked_outbox_count(&self) -> Option<u64> {
+        self.blocked_outbox_count
+    }
+
+    pub(super) fn access_denial(
+        &self,
+        connection: &Connection,
+    ) -> StorageResult<Option<AuthenticationState>> {
+        let reason: Option<String> = connection
+            .query_row(
+                "SELECT authentication FROM pairings LEFT JOIN pairing_denials USING(pairing_id)
+             WHERE pairing_id=?1 AND machine_id=?2 AND source_id=?3",
+                params![
+                    self.id,
+                    self.channel().machine_id.as_str(),
+                    self.channel().source_id.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::PairingRemoved)?;
+        match reason.as_deref().map(decode).transpose()? {
+            Some(AuthenticationState::Authenticated) => Err(StorageError::Corrupt),
+            other => Ok(other),
+        }
+    }
+
     pub(super) fn require_current(&self, connection: &Connection) -> StorageResult<()> {
-        if !connection
-            .prepare(
-                "SELECT 1 FROM pairings WHERE pairing_id=?1 AND machine_id=?2 AND source_id=?3",
-            )?
-            .exists(params![
-                self.id,
-                self.channel().machine_id.as_str(),
-                self.channel().source_id.as_str()
-            ])?
-        {
-            return Err(StorageError::PairingRemoved);
+        if let Some(reason) = self.access_denial(connection)? {
+            reason.require_authenticated()?;
         }
         Ok(())
     }
@@ -93,11 +123,7 @@ impl LocalStore {
 
     pub fn forget_activation(&mut self, pairing: &Pairing) -> StorageResult<()> {
         let transaction = self.write()?;
-        transaction.execute(
-            "DELETE FROM launch_selection WHERE pairing_id=?1",
-            [pairing.id],
-        )?;
-        transaction.execute("DELETE FROM progress_pin WHERE pairing_id=?1", [pairing.id])?;
+        clear_selection(&transaction, pairing)?;
         transaction.commit()?;
         Ok(())
     }
@@ -126,12 +152,21 @@ impl LocalStore {
         if inserted == 0 {
             return Err(StorageError::AlreadyPaired);
         }
-        Ok(Pairing { id, profile })
+        Ok(Pairing {
+            id,
+            profile,
+            blocked_outbox_count: None,
+        })
     }
 
     pub fn pairings(&self) -> StorageResult<Vec<Pairing>> {
         let mut statement = self.connection.prepare(
-            "SELECT pairing_id, machine_id, source_id, display_name, planes FROM pairings ORDER BY machine_id, source_id",
+            "SELECT pairing_id, machine_id, source_id, display_name, planes,
+                    CASE WHEN authentication IS NOT NULL
+                    THEN (SELECT count(*) FROM outbox WHERE outbox.pairing_id=pairings.pairing_id)
+                    END
+             FROM pairings LEFT JOIN pairing_denials USING(pairing_id)
+             ORDER BY machine_id, source_id",
         )?;
         let mut rows = statement.query([])?;
         let mut pairings = Vec::new();
@@ -144,6 +179,10 @@ impl LocalStore {
             };
             pairings.push(Pairing {
                 id: row.get(0)?,
+                blocked_outbox_count: row
+                    .get::<_, Option<i64>>(5)?
+                    .map(|n| u64::try_from(n).map_err(|_| StorageError::Corrupt))
+                    .transpose()?,
                 profile: MachineProfile {
                     channel,
                     display_name: row.get(3)?,
@@ -189,4 +228,13 @@ impl LocalStore {
             })
             .transpose()
     }
+}
+
+pub(super) fn clear_selection(connection: &Connection, pairing: &Pairing) -> StorageResult<()> {
+    connection.execute(
+        "DELETE FROM launch_selection WHERE pairing_id=?1",
+        [pairing.id],
+    )?;
+    connection.execute("DELETE FROM progress_pin WHERE pairing_id=?1", [pairing.id])?;
+    Ok(())
 }

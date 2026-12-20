@@ -71,14 +71,33 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             }
         }
         AsyncFunction("activate") { (instance: String, promise: Promise) in
-            self.perform(promise) {
-                try await $0.select(instance, remove: false)
+            self.perform(promise) { device in
+                device.voice.suspendAudio()
+                device.bots.clear()
+                try await device.runtime.withPairing(instance) { runtime, pairing in
+                    _ = try await runtime.activate(pairing: pairing)
+                }
                 return nil
             }
         }
         AsyncFunction("removePairing") { (instance: String, promise: Promise) in
-            self.perform(promise) {
-                try await $0.select(instance, remove: true)
+            self.perform(promise) { device in
+                let notices = await device.notifications.delivered(for: instance)
+                device.voice.suspendAudio()
+                device.bots.clear()
+                try await device.runtime.withPairing(instance) { runtime, pairing in
+                    _ = try await runtime.removePairing(pairing: pairing)
+                }
+                device.notifications.forget(instance, notices: notices)
+                return nil
+            }
+        }
+        AsyncFunction("abandonBlockedOutbox") { (instance: String, expectedCount: Int, promise: Promise) in
+            self.perform(promise) { device in
+                guard expectedCount > 0 else { throw HostFailure.staleOperation }
+                try await device.runtime.withPairing(instance) { runtime, pairing in
+                    try await runtime.abandonBlockedOutbox(pairing: pairing, expectedCount: UInt64(expectedCount))
+                }
                 return nil
             }
         }

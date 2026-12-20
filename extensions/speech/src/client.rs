@@ -89,8 +89,21 @@ impl<'a> SpeechClient<'a> {
         let operation = format!("{}.{action}", self.namespace);
         let body = serde_json::to_value(payload)
             .map_err(|_| GatewayError::Codec("invalid speech request".into()))?;
-        let response = self.client.control_ok(&operation, body).await?;
-        serde_json::from_value(response)
+        // A service can deny a single request on a valid connection. Preserve
+        // the distinction from a gateway HTTP 401, which retires the pairing.
+        let response = self.client.control(&operation, body).await?;
+        if !response.ok {
+            return Err(GatewayError::Control {
+                op: operation,
+                code: response.payload["code"]
+                    .as_str()
+                    .unwrap_or("control_error")
+                    .to_owned(),
+                message: "The speech service refused this request".into(),
+                retryable: response.payload["retryable"].as_bool().unwrap_or(false),
+            });
+        }
+        serde_json::from_value(response.payload)
             .map_err(|_| GatewayError::Codec("invalid speech response".into()))
     }
 }

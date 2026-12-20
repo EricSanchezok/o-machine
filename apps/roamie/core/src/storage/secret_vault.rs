@@ -142,7 +142,7 @@ impl LocalStore {
         vault: &dyn SecretVault,
     ) -> StorageResult<RemovalStatus> {
         let transaction = self.write()?;
-        pairing.require_current(&transaction)?;
+        pairing.access_denial(&transaction)?;
         let count: i64 = transaction.query_row(
             "SELECT count(*) FROM outbox WHERE pairing_id=?1",
             [pairing.id],
@@ -153,7 +153,7 @@ impl LocalStore {
             return Err(StorageError::PendingDeliveries { count });
         }
         transaction.execute(
-            "INSERT INTO retired_credentials(pairing_id) VALUES (?1)",
+            "INSERT OR IGNORE INTO retired_credentials(pairing_id) VALUES (?1)",
             [pairing.id],
         )?;
         transaction.execute(
@@ -188,7 +188,7 @@ impl LocalStore {
         Ok(result)
     }
 
-    fn erase_retired(
+    pub(super) fn erase_retired(
         &mut self,
         id: [u8; 16],
         vault: &dyn SecretVault,

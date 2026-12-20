@@ -196,6 +196,17 @@ impl RoamieRuntimeHandle {
             .await?)
     }
 
+    pub async fn abandon_blocked_outbox(
+        &self,
+        pairing: Arc<PairingHandle>,
+        expected_count: u64,
+    ) -> Result<(), BridgeError> {
+        Ok(self
+            .runtime
+            .abandon_blocked_outbox(self.owned_pairing(&pairing)?, expected_count)
+            .await?)
+    }
+
     pub async fn remove_pairing(
         &self,
         pairing: Arc<PairingHandle>,

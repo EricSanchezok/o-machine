@@ -142,7 +142,10 @@ async fn two_installations_only_the_background_one_receives_a_single_private_hin
         second.resolve(&resolve).await?,
         Destination::Reply { event_id: 6 }
     );
-    assert!(second.resolve(&resolve).await.is_err());
+    assert!(matches!(
+        second.resolve(&resolve).await,
+        Err(sdk::GatewayError::Control { code, .. }) if code == "unauthorized"
+    ));
     assert!(
         timeout(Duration::from_millis(150), app.received.recv())
             .await

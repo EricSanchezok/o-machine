@@ -249,16 +249,19 @@ impl RoamieRuntime {
                 }
             })
             .await?;
-        machine::authenticate(&client, pairing.profile(), &ServerClock::default()).await?;
-        let activity = match bot_id {
-            Some(id) => Some(bot::verified_activity(&client, &id).await?),
-            None => None,
-        };
+        let verification = async {
+            machine::authenticate(&client, pairing.profile(), &ServerClock::default()).await?;
+            match bot_id {
+                Some(id) => Ok(Some(bot::verified_activity(&client, &id).await?)),
+                None => Ok(None),
+            }
+        }
+        .await;
         let instance = pairing.instance_id();
-        let session_id = self
+        let (session_id, activity) = self
             .call(move |worker| {
                 worker.resources.require_pin(&reference)?;
-                worker.open_verified(&selection, pairing)
+                worker.open_verified(&selection, pairing, verification)
             })
             .await?;
         let generation = session_id.generation.into();

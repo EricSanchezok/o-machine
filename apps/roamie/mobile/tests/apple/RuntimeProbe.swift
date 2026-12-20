@@ -93,7 +93,9 @@ struct RuntimeProbe {
         }
         let limited = try await second.snapshot()
         precondition(!limited.environment.planes.control)
-        try await host.select(instance: selected, remove: false)
+        try await host.withPairing(selected) { runtime, pairing in
+            _ = try await runtime.activate(pairing: pairing)
+        }
         _ = try await connectedSession(host)
         await host.shutdown()
         print("Pairing replacement preserved per-recipient draft isolation")
@@ -105,8 +107,12 @@ struct RuntimeProbe {
         precondition(restoredId == selected)
         let preserved = try await reopened.current().openComposition(instance: selected, botId: nil)
         precondition(preserved.content.text == "Local only")
-        try await reopened.select(instance: secondId, remove: true)
-        try await reopened.select(instance: restoredId, remove: true)
+        try await reopened.withPairing(secondId) { runtime, pairing in
+            _ = try await runtime.removePairing(pairing: pairing)
+        }
+        try await reopened.withPairing(restoredId) { runtime, pairing in
+            _ = try await runtime.removePairing(pairing: pairing)
+        }
         let remaining = try await reopened.current().pairings()
         precondition(remaining.isEmpty)
         await reopened.shutdown()
