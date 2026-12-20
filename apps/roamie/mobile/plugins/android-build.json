@@ -3,6 +3,20 @@
     "arm64-v8a",
     "x86_64"
   ],
+  "minSdkVersion": 26,
+  "permissions": [
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.CAMERA",
+    "android.permission.INTERNET",
+    "android.permission.MODIFY_AUDIO_SETTINGS",
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.RECORD_AUDIO"
+  ],
+  "blockedPermissions": [
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.SYSTEM_ALERT_WINDOW",
+    "android.permission.WRITE_EXTERNAL_STORAGE"
+  ],
   "buildToolsVersion": "36.0.0",
   "ndkVersion": "27.1.12297006"
 }

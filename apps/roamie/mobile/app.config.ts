@@ -42,17 +42,8 @@ const config: ExpoConfig = {
       monochromeImage: './assets/monochrome.png',
     },
     allowBackup: false,
-    permissions: [
-      'android.permission.CAMERA',
-      'android.permission.RECORD_AUDIO',
-      'android.permission.ACCESS_NETWORK_STATE',
-      'android.permission.MODIFY_AUDIO_SETTINGS',
-      'android.permission.POST_NOTIFICATIONS',
-    ],
-    blockedPermissions: [
-      'android.permission.READ_EXTERNAL_STORAGE',
-      'android.permission.WRITE_EXTERNAL_STORAGE',
-    ],
+    permissions: androidBuild.permissions,
+    blockedPermissions: androidBuild.blockedPermissions,
   },
   plugins: [
     [
@@ -72,7 +63,7 @@ const config: ExpoConfig = {
       'expo-build-properties',
       {
         android: {
-          minSdkVersion: 26,
+          minSdkVersion: androidBuild.minSdkVersion,
           buildArchs: androidBuild.architectures,
           buildToolsVersion: androidBuild.buildToolsVersion,
           extraMavenRepos: [

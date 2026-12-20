@@ -51,6 +51,30 @@ function checkLoadSegments(library) {
   }
 }
 
+function checkManifest() {
+  const manifest = capture(join(sdkTools, "aapt2"), ["dump", "badging", apk]);
+  if (!manifest.startsWith("package: name='dev.omachine.roamie' ") ||
+      /^application-debuggable\s*$/m.test(manifest) !== Boolean(values.debug)) {
+    throw new Error(`Expected a Roamie ${variant} APK`);
+  }
+  const minimum = /^(?:minSdkVersion|sdkVersion):'(\d+)'/m.exec(manifest);
+  if (Number(minimum?.[1]) !== build.minSdkVersion) {
+    throw new Error("Expected Android API " + build.minSdkVersion + " as the minimum");
+  }
+  const requested = new Set(Array.from(
+    manifest.matchAll(/^uses-permission(?:-sdk-\d+)?: name='([^']+)'/gm),
+    (match) => match[1],
+  ));
+  for (const permission of build.permissions) {
+    if (!requested.has(permission)) throw new Error("APK missing " + permission);
+  }
+  for (const permission of build.blockedPermissions) {
+    // The Expo debug source set can retain developer overlays.
+    if (values.debug && permission === "android.permission.SYSTEM_ALERT_WINDOW") continue;
+    if (requested.has(permission)) throw new Error("Unexpected APK permission " + permission);
+  }
+}
+
 function checkContents(scratch) {
   const entries = capture("jar", ["tf", apk]).split(/\r?\n/);
   if (!values.debug && !entries.includes("assets/index.android.bundle")) {
@@ -77,11 +101,7 @@ function checkContents(scratch) {
 
 run(join(sdkTools, "apksigner"), ["verify", apk]);
 run(join(sdkTools, "zipalign"), ["-c", "-P", "16", "4", apk]);
-const manifest = capture(join(sdkTools, "aapt2"), ["dump", "badging", apk]);
-if (!manifest.startsWith("package: name='dev.omachine.roamie' ") ||
-    /^application-debuggable\s*$/m.test(manifest) !== Boolean(values.debug)) {
-  throw new Error(`Expected a Roamie ${variant} APK`);
-}
+checkManifest();
 withTemporaryDirectory(checkContents);
 const digest = createHash("sha256");
 for await (const part of createReadStream(apk)) digest.update(part);
