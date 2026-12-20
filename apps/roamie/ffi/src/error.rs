@@ -10,7 +10,8 @@ use o_machine_roamie_core::{
     storage::{StorageError, VaultError},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FailureCode {
     InvalidIdentifier,
     CounterExhausted,

@@ -1610,6 +1610,7 @@ dependencies = [
  "indexmap",
  "kernel",
  "mime",
+ "om-ext-speech",
  "png",
  "proto",
  "reqwest",
@@ -1638,6 +1639,8 @@ dependencies = [
  "rustix",
  "rustls-platform-verifier",
  "sdk",
+ "serde",
+ "serde_json",
  "storage",
  "tempfile",
  "thiserror",
@@ -1645,6 +1648,18 @@ dependencies = [
  "tokio-util",
  "uniffi",
  "zeroize",
+]
+
+[[package]]
+name = "om-ext-speech"
+version = "0.1.1"
+dependencies = [
+ "base64 0.23.1",
+ "proto",
+ "sdk",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

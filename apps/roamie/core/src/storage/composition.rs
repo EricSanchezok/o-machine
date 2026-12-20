@@ -21,7 +21,7 @@ use crate::{
 use proto::BotId;
 use rusqlite::{Connection, OptionalExtension, params};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Composition {
     pub revision: LocalMessageId,
     pub content: MessageDraft,

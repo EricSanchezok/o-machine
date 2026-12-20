@@ -75,6 +75,9 @@ pub enum VoiceAction {
     Play {
         event_id: String,
     },
+    SpeechDuringPlayback {
+        operation_id: String,
+    },
     PlaybackFinished {
         operation_id: String,
     },
@@ -100,6 +103,9 @@ impl TryFrom<VoiceAction> for runtime::VoiceAction {
             }
             VoiceAction::Finish { operation_id } => Self::Finish(operation_id.try_into()?),
             VoiceAction::Play { event_id } => Self::Play(event_id.try_into()?),
+            VoiceAction::SpeechDuringPlayback { operation_id } => {
+                Self::SpeechDuringPlayback(operation_id.try_into()?)
+            }
             VoiceAction::PlaybackFinished { operation_id } => {
                 Self::PlaybackFinished(operation_id.try_into()?)
             }

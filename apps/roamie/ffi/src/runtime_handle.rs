@@ -10,12 +10,15 @@ mod bot;
 mod chat;
 mod control;
 mod media;
+mod presentation;
+mod speech;
 
 use audio::dispatch_audio;
 pub use bot::*;
 pub use chat::Composition;
 pub use control::*;
 pub use media::*;
+pub use speech::SpeechReading;
 
 use crate::{
     BridgeError,

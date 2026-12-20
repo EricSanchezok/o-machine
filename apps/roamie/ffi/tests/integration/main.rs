@@ -8,6 +8,7 @@
 mod harness;
 
 mod host;
+mod presentation;
 mod sessions;
 
 mod bots;

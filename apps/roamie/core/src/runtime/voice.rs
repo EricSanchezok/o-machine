@@ -31,6 +31,7 @@ pub enum VoiceAction {
     SpeechEnded(VoiceOperationId),
     Finish(VoiceOperationId),
     Play(ChannelEventId),
+    SpeechDuringPlayback(VoiceOperationId),
     PlaybackFinished(VoiceOperationId),
     Failed(VoiceOperationId),
     Interrupt,
@@ -54,6 +55,9 @@ impl SessionHandle {
                         chat.finish_voice_capture(operation, id).map(Some)
                     }
                     VoiceAction::Play(event) => chat.read_reply_aloud(event, id).map(Some),
+                    VoiceAction::SpeechDuringPlayback(operation) => {
+                        chat.on_speech_during_playback(operation, id).map(Some)
+                    }
                     VoiceAction::PlaybackFinished(operation) => {
                         chat.on_playback_finished(operation, id)
                     }

@@ -22,6 +22,10 @@ On view exit call `BotThread.leave` before releasing native handles. Repeated ca
 
 ## Values and callbacks
 
+The mobile shell invalidates on status changes and reads a generation-scoped `home_view`. Use `process_view` for a Bot timeline and the closed [screen action list](src/runtime_handle/presentation/actions.rs) for screen commands. Keep decimal identifiers as strings. A native session rejects operations after pairing changes. Pairing links, platform keys, and media bytes stay in the native host.
+
+For [speech](../../../extensions/speech/README.md), resolve the selected instance before entering a voice interaction. Deliver each `AudioRequest` once. Capture and playback have independent operation IDs. On a hands-free interruption stop playout immediately, retain the brief input lead and submit `SpeechDuringPlayback` with the interrupted ID. Only a subsequent `StartCapture` can adopt that input. Pass the active ID to `recognize_capture` or `prepare_reading`. Returning to the foreground never replays a command from a snapshot.
+
 Numeric IDs cross as canonical positive decimal strings, including the host's 128-bit local message and attachment IDs. Allocate a unique ID once per submission. Preserve strings verbatim through all presentation layers. Bot revisions, upload revisions and upload attempt IDs are decimal strings too. Times ending in `_ms` use milliseconds. Byte counts use unsigned integers. Handle `BridgeError.Failed` through [failure codes and recovery actions](src/error.rs). Only a pending-delivery conflict carries the delivery count.
 
 [Native callbacks](src/callbacks.rs) can run on background threads. Keep them thread-safe and avoid synchronous calls back into the worker. Avoid strong cycles from retained callbacks to the runtime. Keep vault contents, native handles, local paths and signed media URLs out of JavaScript and logs.

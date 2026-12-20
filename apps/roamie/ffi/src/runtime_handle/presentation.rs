@@ -1,0 +1,194 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Display values shared by the Kotlin and Swift hosts. A change event only
+//! invalidates a view. The host reads the current generation again before use.
+//! This boundary has no SDK operation names, bearer tokens, URLs or paths.
+
+mod actions;
+
+use super::{BotTimeline, RoamieRuntimeHandle};
+use crate::{BridgeError, Failure, FailureCode, executor::execute};
+use o_machine_roamie_core::{
+    RoamieError,
+    contract::{
+        avatar::AvatarIntent,
+        bot::BotActivity,
+        chat::{ChatMessage, HistoryProgress, TrajectoryState},
+        connection::SessionEnvironment,
+        delivery::OutboxEntry,
+        events::SessionSnapshot,
+        voice::VoiceSnapshot,
+    },
+    runtime::{RuntimeError, RuntimeResult, UploadProgress},
+    storage::Pairing,
+};
+use serde::Serialize;
+use std::sync::Arc;
+
+fn encode(value: &impl Serialize) -> RuntimeResult<String> {
+    serde_json::to_string(value).map_err(|_| RuntimeError::Protocol)
+}
+
+#[derive(Serialize)]
+struct PairedMachine<'a> {
+    instance_id: String,
+    display_name: &'a str,
+    machine_id: &'a str,
+    source_id: &'a str,
+    control: bool,
+}
+
+impl<'a> From<&'a Pairing> for PairedMachine<'a> {
+    fn from(pairing: &'a Pairing) -> Self {
+        Self {
+            instance_id: pairing.instance_id(),
+            display_name: &pairing.profile().display_name,
+            machine_id: pairing.channel().machine_id.as_str(),
+            source_id: pairing.channel().source_id.as_str(),
+            control: pairing.profile().planes.control,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Upload {
+    message: String,
+    attachment: String,
+    bytes: u64,
+    total: u64,
+    error: Option<FailureCode>,
+}
+
+impl From<&UploadProgress> for Upload {
+    fn from(value: &UploadProgress) -> Self {
+        Self {
+            message: value.id.message.into(),
+            attachment: value.id.attachment.into(),
+            bytes: value.bytes_streamed,
+            total: value.total_bytes,
+            error: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Conversation<'a> {
+    generation: String,
+    revision: u32,
+    environment: &'a SessionEnvironment,
+    messages: &'a [ChatMessage],
+    history: &'a HistoryProgress,
+    turns: &'a [TrajectoryState],
+    pending: Vec<&'a OutboxEntry>,
+    voice: &'a VoiceSnapshot,
+    avatar: AvatarIntent,
+}
+
+impl<'a> From<&'a SessionSnapshot> for Conversation<'a> {
+    fn from(view: &'a SessionSnapshot) -> Self {
+        Self {
+            generation: view.version.session_id.generation.into(),
+            revision: view.version.revision,
+            environment: &view.environment,
+            messages: &view.chat.messages,
+            history: &view.chat.history,
+            turns: &view.chat.active_trajectories,
+            pending: view.chat.visible_pending_messages().collect(),
+            voice: &view.voice,
+            avatar: view.avatar,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Home<'a> {
+    machines: Vec<PairedMachine<'a>>,
+    active: Option<String>,
+    session: Option<Conversation<'a>>,
+    bots: Vec<BotActivity>,
+    uploads: Vec<Upload>,
+    failure: Option<FailureCode>,
+}
+
+#[uniffi::export]
+impl RoamieRuntimeHandle {
+    pub async fn home_view(&self) -> Result<String, BridgeError> {
+        let runtime = self.runtime.clone();
+        execute(async move {
+            let pairings = runtime.pairings().await?;
+            let status = runtime.status();
+            let mut view = Home {
+                machines: pairings.iter().map(PairedMachine::from).collect(),
+                active: None,
+                session: None,
+                bots: Vec::new(),
+                uploads: Vec::new(),
+                failure: status.last_error.map(|error| Failure::from(error).code),
+            };
+            let Some(session) = runtime.current_session() else {
+                return encode(&view);
+            };
+            let snapshot = session.snapshot().await?;
+            let pairing = pairings
+                .iter()
+                .find(|p| p.channel() == &session.id().channel)
+                .ok_or(RoamieError::StaleSession)?;
+            view.active = Some(pairing.instance_id());
+            if snapshot.environment.require_authenticated().is_err() {
+                // Do not publish cached transcript data after a revocation.
+                return encode(&view);
+            }
+            if status.version.as_ref().map(|v| &v.session_id) != Some(session.id()) {
+                return Err(RoamieError::StaleSession.into());
+            }
+            if pairing.profile().planes.control {
+                view.bots = session.bot_activity().await?;
+                view.uploads
+                    .extend(status.upload_progress.iter().map(Upload::from));
+                for failure in session.upload_failures().await? {
+                    view.uploads.push(Upload {
+                        message: failure.id.message.into(),
+                        attachment: failure.id.attachment.into(),
+                        bytes: 0,
+                        total: 0,
+                        error: Some(Failure::from(failure.error).code),
+                    });
+                }
+            }
+            view.session = Some(Conversation::from(&snapshot));
+            if runtime
+                .current_session()
+                .is_none_or(|current| current.id() != session.id())
+            {
+                return Err(RoamieError::StaleSession.into());
+            }
+            encode(&view)
+        })
+        .await
+    }
+}
+
+#[uniffi::export]
+impl BotTimeline {
+    pub async fn process_view(self: Arc<Self>) -> Result<String, BridgeError> {
+        execute(async move {
+            let timeline = &self.timeline;
+            encode(&serde_json::json!({
+                "bot_id": timeline.bot_id(),
+                "generation": timeline.session_id().generation,
+                "next_before": timeline.next_before(),
+                "rows": timeline.rows(),
+                "preview": timeline.preview(),
+            }))
+        })
+        .await
+    }
+}
+
+#[derive(Serialize)]
+struct ChannelPage {
+    messages: Vec<ChatMessage>,
+    next_before: Option<o_machine_roamie_core::contract::identifiers::ChannelEventId>,
+}

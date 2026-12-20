@@ -121,6 +121,29 @@ impl ChatSession {
         })
     }
 
+    /// Native output has already stopped and the detector retained the leading
+    /// samples. The playback ID arbitrates with a concurrent natural completion.
+    pub fn on_speech_during_playback(
+        &mut self,
+        operation_id: VoiceOperationId,
+        session_id: &SessionId,
+    ) -> Result<VoiceEffect> {
+        self.require_active(session_id)?;
+        if self.voice.snapshot.mode != Some(VoiceInteractionMode::HandsFree) {
+            return Err(RoamieError::StaleOperation);
+        }
+        let Some(
+            effect @ VoiceEffect::StartCapture {
+                operation_id: next, ..
+            },
+        ) = self.on_playback_finished(operation_id, session_id)?
+        else {
+            return Err(RoamieError::InvalidTransition);
+        };
+        self.on_speech_detected(next, session_id)?;
+        Ok(effect)
+    }
+
     pub fn on_playback_finished(
         &mut self,
         operation_id: VoiceOperationId,

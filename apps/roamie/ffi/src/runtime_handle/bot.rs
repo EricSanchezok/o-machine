@@ -43,7 +43,7 @@ pub struct BotInstruction {
 
 #[derive(uniffi::Object)]
 pub struct BotTimeline {
-    timeline: o_machine_roamie_core::BotTimeline,
+    pub(super) timeline: o_machine_roamie_core::BotTimeline,
     focus: Arc<proto::CancelToken>,
 }
 

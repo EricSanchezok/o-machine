@@ -4,12 +4,14 @@
 
 //! Discover services by versioned interface. An installed instance can use any namespace.
 
-use proto::{ControlServiceSummary, InterfaceContract};
+use proto::{ControlServiceSummary, InterfaceContract, SourceId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionService {
     pub namespace: String,
+    #[serde(default)]
+    pub owner: Option<SourceId>,
     pub interface: InterfaceContract,
     pub actions: Vec<String>,
 }
@@ -26,6 +28,7 @@ impl ServerCapabilities {
             .filter_map(|service| {
                 Some(ExtensionService {
                     namespace: service.namespace.clone(),
+                    owner: service.owner.clone(),
                     interface: service.interface.clone()?,
                     actions: service
                         .actions

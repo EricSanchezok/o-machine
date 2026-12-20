@@ -87,6 +87,34 @@ fn hands_free_speaks_only_a_new_attributable_reply_and_reopens_once() -> TestRes
 }
 
 #[test]
+fn interrupting_playback_consumes_the_old_operation_and_keeps_the_first_onset() -> TestResult {
+    let (mut chat, id) = awaiting_reply()?;
+    let Some(VoiceEffect::PlayReply { operation_id, .. }) =
+        chat.apply_data_frame(live(reply(&id, 12, Some(8))), &id)?
+    else {
+        return Err("missing playback".into());
+    };
+    let VoiceEffect::StartCapture {
+        operation_id: next, ..
+    } = chat.on_speech_during_playback(operation_id, &id)?
+    else {
+        return Err("missing capture".into());
+    };
+    assert_ne!(next, operation_id);
+    assert_eq!(
+        chat.on_playback_finished(operation_id, &id),
+        Err(RoamieError::StaleOperation)
+    );
+    assert_eq!(
+        chat.on_speech_during_playback(operation_id, &id),
+        Err(RoamieError::StaleOperation)
+    );
+    assert!(matches!(chat.on_speech_ended(next, &id)?,
+        Some(VoiceEffect::FinishCapture { operation_id: finished, .. }) if finished == next));
+    Ok(())
+}
+
+#[test]
 fn pressing_and_releasing_can_queue_audio_without_recognition_or_network() -> TestResult {
     let (mut chat, id) = session()?;
     let mut environment = online();
