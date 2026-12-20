@@ -216,10 +216,9 @@ export const messages = {
 
   // Speech
   handsFree: ['Hands-free', '免提对话'],
-  holdToTalk: ['Hold to talk', '按住说话'],
-  dictate: ['Hold to dictate', '按住转文字'],
-  voiceNote: ['Hold to send a recording', '按住发语音'],
-  record: ['Record voice message', '录制语音消息'],
+  dictate: ['Dictate a message', '语音转文字'],
+  voiceNote: ['Voice message', '语音消息'],
+  record: ['Start recording', '开始录音'],
   sendRecording: ['Send recording', '发送录音'],
   release: ['Release to send · Slide up to cancel', '松开发送 · 上滑取消'],
   releaseCancel: ['Release to cancel', '松开取消'],
@@ -250,6 +249,26 @@ export const messages = {
   audioLimit: ['Try a shorter message.', '请缩短这条语音。'],
   recordOnly: ['Send original recording', '发送原声消息'],
   useDictation: ['Transcribe and send text', '转成文字后发送'],
+  cancelRecording: ['Cancel recording', '取消录音'],
+  voiceDetected: ['Recording… Finish when you’re ready.', '正在录音，说完后可以发送。'],
+  recordingHint: [
+    'Tap for recording controls or hold to talk.',
+    '点按打开录音控制，也可以按住说话。',
+  ],
+  recordingTextNotice: [
+    'Record up to 30 seconds. When you send, this machine’s speech provider transcribes the audio. Only the text appears in the chat.',
+    '最多录制 30 秒。点发送后，这台机器的语音服务商会把录音转成文字，对话里只保留文字。',
+  ],
+  recordingAudioNotice: [
+    'Record up to 30 seconds. Send the original audio to this conversation.',
+    '最多录制 30 秒。发送后，对话里会保留原声录音。',
+  ],
+  recordingShortcut: [
+    'You can also hold the microphone in the chat. Release to send or slide up to cancel.',
+    '也可以在对话里按住麦克风说话，松开发送，上滑取消。',
+  ],
+  sendDictation: ['Transcribe and send', '转文字并发送'],
+  enableMicrophone: ['Allow microphone access', '允许使用麦克风'],
 
   // Device preferences
   language: ['Language', '语言'],
@@ -559,10 +578,7 @@ export const messages = {
   ],
 
   // Recording and attachment errors
-  audioEmpty: [
-    'No speech recorded. Hold the microphone while speaking.',
-    '没有录到声音。请按住麦克风说话。',
-  ],
+  audioEmpty: ['No speech detected. Try recording again.', '没有检测到说话声，请重新录音。'],
   invalidMedia: ['Check the file size and format, then try again.', '请检查文件大小和格式后重试。'],
 
   // Conversation progress

@@ -447,7 +447,15 @@ export function ChatScreen({
         placeholder={t('ask', { name: machine.label })}
         voice={machine.control ? voice : undefined}
         playing={!calling && session.voice.playback.state === 'playing'}
-        voiceInput={machine.control && !calling ? preferences.voiceInput : undefined}
+        recordingOptions={
+          machine.control && !calling
+            ? {
+                input: preferences.voiceInput,
+                capture: session.voice.capture,
+                microphonePermitted: environment.device.voice.microphone_permitted,
+              }
+            : undefined
+        }
       />
       {referenced && (
         <Sheet title={t('main')} dismiss={() => setReferenced(undefined)}>

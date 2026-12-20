@@ -23,7 +23,7 @@ final class DeviceHost {
     let media: PrivateMedia
     let entries = AppEntries.shared
 
-    init(hold: HoldGesture, emit: @escaping (String, [String: Any]) -> Void) throws {
+    init(recordingIntent: RecordingIntent, emit: @escaping (String, [String: Any]) -> Void) throws {
         let manager = FileManager.default
         let support = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                       appropriateFor: nil, create: true)
@@ -31,7 +31,7 @@ final class DeviceHost {
         directories = try StorageLocation.runtime(support: support, caches: caches)
         media = try PrivateMedia(caches: caches)
         runtime = RuntimeHost(state: DeviceLifecycle.initial)
-        voice = VoiceCoordinator(host: runtime, device: VoiceDevice(), hold: hold)
+        voice = VoiceCoordinator(host: runtime, device: VoiceDevice(), recordingIntent: recordingIntent)
         notifications = NotificationCoordinator(host: runtime, vault: NativeSecretVault(bridge: vault))
         lifecycle = DeviceLifecycle(host: runtime, voice: voice, notifications: notifications)
         RoamieSystemEntry.shared.notifications = notifications

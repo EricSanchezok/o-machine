@@ -31,8 +31,7 @@ import { radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatBytes } from '../../i18n/locale';
 import { Attachment } from './Attachment';
-
-import { type HoldState, HoldToTalk } from './HoldToTalk';
+import { PushToTalk, type RecordingOptions, type RecordingState } from './PushToTalk';
 
 type ComposerProps = {
   generation: string;
@@ -50,13 +49,13 @@ type ComposerProps = {
   ready: boolean;
   saveFailed: boolean;
   locked: boolean;
-  voiceInput?: 'dictation' | 'audio_message';
+  recordingOptions?: RecordingOptions;
   voice?: () => void;
   playing?: boolean;
 };
 
 export function Composer(props: ComposerProps) {
-  const { generation, bot, editor, control, quote, locked, voice, voiceInput, text } = props;
+  const { generation, bot, editor, control, quote, locked, voice, recordingOptions, text } = props;
   const { colors } = useTheme();
   const { width, fontScale } = useWindowDimensions();
   const { compact, constrained } = useKeyboardLayout();
@@ -67,8 +66,8 @@ export function Composer(props: ComposerProps) {
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [sheet, setSheet] = useState<'add' | 'review'>();
   const [original, setOriginal] = useState(false);
-  const [hold, setHold] = useState<HoldState>('idle');
-  const recording = hold !== 'idle';
+  const [recordingState, setRecordingState] = useState<RecordingState>('idle');
+  const recording = recordingState !== 'idle';
   const owned = useMemo(() => new Set<string>(), []);
   const mounted = useRef(true);
   useEffect(() => {
@@ -250,14 +249,15 @@ export function Composer(props: ComposerProps) {
           />
         </View>
       )}
-      {recording && (
+      {(recordingState === 'release' || recordingState === 'releaseCancel') && (
         <Text
-          tone={hold === 'releaseCancel' ? 'danger' : 'live'}
+          testID={recordingState === 'releaseCancel' ? 'cancel-on-release' : 'send-on-release'}
+          tone={recordingState === 'releaseCancel' ? 'danger' : 'live'}
           variant="detail"
           accessibilityLiveRegion="polite"
           style={{ padding: space.small, textAlign: 'center' }}
         >
-          {t(hold)}
+          {t(recordingState)}
         </Text>
       )}
       <View
@@ -326,13 +326,13 @@ export function Composer(props: ComposerProps) {
           />
         ) : (
           <>
-            {voiceInput && !props.playing && (
-              <HoldToTalk
+            {recordingOptions && !props.playing && (
+              <PushToTalk
                 generation={generation}
-                input={voiceInput}
+                {...recordingOptions}
                 disabled={busy || !props.ready}
-                state={hold}
-                feedback={setHold}
+                state={recordingState}
+                feedback={setRecordingState}
               />
             )}
             <Action

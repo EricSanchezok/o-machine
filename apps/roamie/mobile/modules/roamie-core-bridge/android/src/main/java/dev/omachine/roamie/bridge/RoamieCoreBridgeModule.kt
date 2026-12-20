@@ -306,7 +306,13 @@ class RoamieCoreBridgeModule : Module() {
                 }
             }
         }
-        Function("setHeld") { token: String? -> speech.heldToken = token }
+        AsyncFunction("requestMicrophonePermission") Coroutine { ->
+            deviceOperation {
+                permission(Manifest.permission.RECORD_AUDIO)
+                host.refreshPermissions()
+            }
+        }
+        Function("updateRecordingIntent") { id: String, active: Boolean -> speech.recordingIntent.update(id, active) }
         AsyncFunction("voice") Coroutine { generation: String, command: String, argument: String ->
             deviceOperation {
                 if (command in setOf("hands_free", "dictation", "audio_message", "unmute"))

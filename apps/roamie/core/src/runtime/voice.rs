@@ -10,7 +10,7 @@ use crate::{
         delivery::MessageEnqueueReceipt,
         identifiers::{ChannelEventId, LocalMessageId, VoiceOperationId},
         machine::SessionId,
-        voice::{VoiceEffect, VoiceInputFormat, VoiceInteractionMode},
+        voice::{VoiceEffect, VoiceInputFormat, VoiceInteractionMode, VoiceSnapshot},
     },
     storage::StagedAttachment,
 };
@@ -38,6 +38,12 @@ pub enum VoiceAction {
 }
 
 impl SessionHandle {
+    /// Order a read with capture commands without cloning messages, quotes or attachments.
+    pub async fn voice_snapshot(&self) -> RuntimeResult<VoiceSnapshot> {
+        self.call(|session, _| Ok(session.stored.chat()?.voice_snapshot()))
+            .await
+    }
+
     pub async fn voice(&self, action: VoiceAction) -> RuntimeResult<()> {
         self.call(move |session, resources| {
             let id = &session.id;

@@ -92,7 +92,8 @@ declare class CoreBridge extends NativeModule<Events> {
     mime: string,
     name: string,
   ): Promise<void>;
-  setHeld(token: string | null): void;
+  requestMicrophonePermission(): Promise<void>;
+  updateRecordingIntent(id: string, active: boolean): void;
   voice(generation: string, command: VoiceCommand, argument: string): Promise<void>;
   speechTarget(generation: string): Promise<string | null>;
   selectSpeech(generation: string, namespace: string | null): Promise<void>;

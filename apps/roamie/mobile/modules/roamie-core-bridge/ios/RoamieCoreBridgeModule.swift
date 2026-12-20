@@ -5,10 +5,10 @@
 import ExpoModulesCore
 import UIKit
 
-/// Expo may call synchronous gesture functions on its JS thread. HoldGesture
+/// Expo may call synchronous gesture functions on its JS thread. RecordingIntent
 /// is lock-protected. All other mutable state is confined to MainActor.
 public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
-    private let hold = HoldGesture()
+    private let recordingIntent = RecordingIntent()
     @MainActor private var device: DeviceHost?
     @MainActor private var closed = false
 
@@ -184,7 +184,13 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             }
         }
 
-        Function("setHeld") { (token: String?) in self.hold.set(token) }
+        AsyncFunction("requestMicrophonePermission") { (promise: Promise) in
+            self.perform(promise) { device in
+                try await device.lifecycle.requireMicrophone()
+                return nil
+            }
+        }
+        Function("updateRecordingIntent") { (id: String, active: Bool) in self.recordingIntent.update(id, active: active) }
         AsyncFunction("voice") { (generation: String, command: String, argument: String, promise: Promise) in
             self.perform(promise) { device in
                 if ["hands_free", "dictation", "audio_message", "unmute"].contains(command) {
@@ -296,7 +302,7 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             do {
                 guard !closed else { throw HostFailure.closed }
                 if device == nil {
-                    device = try DeviceHost(hold: hold) { [weak self] event, fields in
+                    device = try DeviceHost(recordingIntent: recordingIntent) { [weak self] event, fields in
                         guard let self, !self.closed else { return }
                         self.sendEvent(event, fields)
                     }

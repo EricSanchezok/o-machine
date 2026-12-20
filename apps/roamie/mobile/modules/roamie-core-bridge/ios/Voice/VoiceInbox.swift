@@ -44,12 +44,18 @@ final class VoiceInbox: AudioSink {
     func close() { input.finish() }
 }
 
-/// React can release a hold while an OS permission prompt is still visible.
-/// Invalidate it synchronously on the calling thread.
-final class HoldGesture: @unchecked Sendable {
+/// JS can release a recording while a permission prompt or service lookup is pending.
+final class RecordingIntent: @unchecked Sendable {
     private let lock = NSLock()
-    private var token: String?
+    private var requested: String?
 
-    func set(_ value: String?) { lock.withLock { token = value } }
-    func isHeld(_ value: String) -> Bool { lock.withLock { token == value } }
+    func update(_ id: String, active: Bool) {
+        lock.withLock {
+            if active { requested = id }
+            else if requested == id { requested = nil }
+        }
+    }
+
+    func isRequested(_ id: String) -> Bool { lock.withLock { !id.isEmpty && requested == id } }
+    func clear() { lock.withLock { requested = nil } }
 }

@@ -11,7 +11,7 @@ use crate::{
     executor::execute,
     types::{
         ChatMessage, MessageEnqueueReceipt, MessageReference, SendMessageInput, SessionSnapshot,
-        StagedAttachment, UploadFailure, UploadId, VoiceAction,
+        StagedAttachment, UploadFailure, UploadId, VoiceAction, VoiceSnapshot,
     },
 };
 
@@ -143,6 +143,10 @@ impl SessionHandle {
 
     pub async fn retry_uploads(&self) -> Result<(), BridgeError> {
         Ok(self.session.retry_uploads().await?)
+    }
+
+    pub async fn voice_snapshot(&self) -> Result<VoiceSnapshot, BridgeError> {
+        Ok(self.session.voice_snapshot().await?.into())
     }
 
     pub async fn voice(&self, action: VoiceAction) -> Result<(), BridgeError> {

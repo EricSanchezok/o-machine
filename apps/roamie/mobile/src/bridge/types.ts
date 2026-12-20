@@ -78,7 +78,7 @@ export type Session = {
   voice: {
     mode: 'hands_free' | 'push_to_talk' | null;
     playback: { state: 'playing' | 'idle' };
-    capture: { state: string };
+    capture: { state: 'idle' | 'staging_audio' } | { state: 'listening'; speech_detected: boolean };
   };
   avatar: VoiceStage;
 };
@@ -192,7 +192,8 @@ export type VoiceCommand =
   | 'hands_free'
   | 'dictation'
   | 'audio_message'
-  | 'finish'
+  | 'finish_recording'
+  | 'cancel_recording'
   | 'cancel'
   | 'mute'
   | 'unmute'

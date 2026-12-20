@@ -183,10 +183,20 @@ async fn voice_operations_cannot_cross_reactivation_of_the_same_pairing() -> Tes
         let VoiceEffect::StartCapture { operation_id, .. } = capture.effect else {
             return Err("wrong audio effect".into());
         };
-        let snapshot = session.snapshot().await?;
         assert!(matches!(
-            snapshot.voice.capture,
-            VoiceCaptureState::Listening { .. }
+            session.voice_snapshot().await?.capture,
+            VoiceCaptureState::Listening { operation_id: current, speech_detected: false }
+                if current == operation_id
+        ));
+        session
+            .voice(VoiceAction::SpeechDetected {
+                operation_id: operation_id.clone(),
+            })
+            .await?;
+        assert!(matches!(
+            session.voice_snapshot().await?.capture,
+            VoiceCaptureState::Listening { operation_id: current, speech_detected: true }
+                if current == operation_id
         ));
         assert!(audio.try_recv().is_err());
         let next = runtime.activate(pairing).await?;
@@ -194,6 +204,16 @@ async fn voice_operations_cannot_cross_reactivation_of_the_same_pairing() -> Tes
         assert!(matches!(
             audio.recv().await.ok_or("missing interruption")?.effect,
             VoiceEffect::StopAudio
+        ));
+        let stale_snapshot = session
+            .voice_snapshot()
+            .await
+            .err()
+            .ok_or("read a stale voice session")?;
+        assert_eq!(stale_snapshot.failure().code, FailureCode::StaleSession);
+        assert!(matches!(
+            next.voice_snapshot().await?.capture,
+            VoiceCaptureState::Idle
         ));
         let stale = session
             .submit_transcript(operation_id, "1".into(), "late".into())

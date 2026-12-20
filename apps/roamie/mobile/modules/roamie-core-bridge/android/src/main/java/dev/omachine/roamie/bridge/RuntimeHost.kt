@@ -10,7 +10,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkCapabilities
 import android.os.UserManager
 import androidx.core.app.NotificationManagerCompat
 import kotlinx.coroutines.*
@@ -29,9 +28,8 @@ internal class RuntimeHost(
     private val lifecycle = Mutex()
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = pathChanged()
-        override fun onLost(network: Network) = pathChanged()
-        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = pathChanged()
+        override fun onAvailable(network: Network) = changeDefaultNetwork(network)
+        override fun onLost(network: Network) = changeDefaultNetwork(null)
     }
     @Volatile private var runtime: RoamieRuntimeHandle? = null
     @Volatile private var applicationState = ApplicationState.FOREGROUND
@@ -46,7 +44,7 @@ internal class RuntimeHost(
         val microphone = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         return HostState(
             applicationState,
-            if (connectivity?.activeNetwork == null) NetworkState.OFFLINE else NetworkState.ONLINE,
+            if (observedPath == null) NetworkState.OFFLINE else NetworkState.ONLINE,
             DeviceCapabilities(VoiceCapabilities(microphone, false, voice, voice),
                 NotificationManagerCompat.from(context).areNotificationsEnabled()),
         )
@@ -59,12 +57,18 @@ internal class RuntimeHost(
         val root = context.noBackupFilesDir.canonicalFile
         val directories = StorageDirectories(File(root, "data").path,
             File(context.cacheDir.canonicalFile, "media").path, File(root, "logs").path)
+        observedPath = connectivity?.activeNetwork
         val worker = NativeSecretVault(AndroidSecretVault(context)).use { vault ->
             RoamieRuntimeHandle.open(directories, vault, facts(), defaultRuntimeConfig(), audio)
         }
         runtime = worker
-        observedPath = connectivity?.activeNetwork
         connectivity?.registerDefaultNetworkCallback(networkCallback)
+        // Reconcile a change during storage initialization before activating the pairing.
+        val initial = connectivity?.activeNetwork
+        if (observedPath != initial) {
+            observedPath = initial
+            worker.updateHost(facts())
+        }
         val subscription = worker.subscribe()
         status = subscription
         scope.launch {
@@ -134,16 +138,17 @@ internal class RuntimeHost(
         changed()
     }
 
-    private fun pathChanged() {
-        scope.launch {
+    private fun changeDefaultNetwork(network: Network?) {
+        // Queue on the lifecycle mutex in callback order. Re-reading activeNetwork
+        // here can miss a loss or mistake the next connection for the previous one.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             lifecycle.withLock {
                 val worker = runtime ?: return@withLock
-                val network = connectivity?.activeNetwork
-                val pathChanged = network != observedPath
+                if (observedPath == network) return@withLock
                 observedPath = network
                 try {
                     worker.updateHost(facts())
-                    if (pathChanged && network != null) worker.onNetworkPathChanged()
+                    if (network != null) worker.onNetworkPathChanged()
                 } catch (_: BridgeException) { changed() }
             }
         }
@@ -166,7 +171,7 @@ internal class RuntimeHost(
         }
     }
 
-    suspend fun refreshPermissions() {
+    suspend fun refreshPermissions() = lifecycle.withLock {
         current().updateHost(facts())
     }
 

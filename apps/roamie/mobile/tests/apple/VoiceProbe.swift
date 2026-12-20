@@ -46,7 +46,7 @@ private final class VirtualDevice: VoiceHardware {
         if resetRoute { currentRoute = "auto" }
     }
 
-    func speak(_ wave: Data) throws {
+    func speak(_ wave: Data, stopOnSilence: Bool = true) throws {
         guard let input else { throw HostFailure.audioFailure }
         let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
         let sample = try PlaybackBuffer(wave: wave, format: format)
@@ -62,9 +62,12 @@ private final class VirtualDevice: VoiceHardware {
             if offset < count {
                 chunk.floatChannelData![0].update(from: source + offset, count: min(480, count - offset))
             }
-            if try !converter.accept(chunk, onFrame: { try input($0, true) }) { return }
+            if try !converter.accept(chunk, onFrame: { try input($0, true) }) {
+                precondition(stopOnSilence, "A manual recording ended without a stop command")
+                return
+            }
         }
-        throw HostFailure.audioTimeout
+        if stopOnSilence { throw HostFailure.audioTimeout }
     }
 }
 
@@ -97,9 +100,11 @@ struct VoiceProbe {
         do {
             try await host.redeem(ticket)
             let session = try await connectedSession(host)
+            let instance = try await session.pairingInstanceId()
             try await exercise(session, voice, device)
+            try await checkNetworkInterruption(session, voice, device, host)
             await voice.shutdown()
-            try await host.withPairing(session.pairingInstanceId()) { runtime, pairing in
+            try await host.withPairing(instance) { runtime, pairing in
                 _ = try await runtime.removePairing(pairing: pairing)
             }
             await host.shutdown()
@@ -108,6 +113,31 @@ struct VoiceProbe {
             await host.shutdown()
             throw error
         }
+    }
+
+    private static func checkNetworkInterruption(_ session: SessionHandle, _ voice: VoiceCoordinator,
+                                                 _ device: VirtualDevice, _ host: RuntimeHost) async throws {
+        var failure: String?
+        voice.publish = { if let code = $0["error"] as? String { failure = code } }
+        let id = session.id().generation
+        voice.recordingIntent.update("offline", active: true)
+        try await voice.command(generation: id, action: "dictation", argument: "offline")
+        try await voice.inbox.submit {}
+        guard device.input != nil else { throw HostFailure.audioFailure }
+        let starts = device.starts
+        try await host.update { $0.network = .offline }
+        try await voice.inbox.submit {}
+        guard failure == "audio_interrupted", device.input == nil else {
+            print("Missing interruption on network loss")
+            throw HostFailure.audioFailure
+        }
+        try await host.update { $0.network = .online }
+        let reconnected = try await connectedSession(host)
+        let resumed = try await reconnected.voiceSnapshot()
+        precondition(resumed.mode == nil)
+        try await voice.inbox.submit {}
+        precondition(device.input == nil && device.starts == starts)
+        print("An offline transition ended dictation without reopening input")
     }
 
     private static func exercise(_ session: SessionHandle, _ voice: VoiceCoordinator,
@@ -128,8 +158,8 @@ struct VoiceProbe {
             throw HostFailure.audioTimeout
         }
 
-        voice.hold.set("first")
-        voice.hold.set(nil)
+        voice.recordingIntent.update("first", active: true)
+        voice.recordingIntent.update("first", active: false)
         do {
             try await voice.command(generation: id, action: "dictation", argument: "first")
             fatalError("Opened the microphone after a release")
@@ -169,5 +199,35 @@ struct VoiceProbe {
         try await Task.sleep(for: .milliseconds(200))
         precondition(device.input == nil && failure == nil)
         print("Manual playback left input closed after a system interruption")
+
+        voice.recordingIntent.update("older", active: true)
+        try await voice.command(generation: id, action: "dictation", argument: "older")
+        try await waitUntil { device.input != nil }
+        voice.recordingIntent.update("older", active: false)
+        try await voice.command(generation: id, action: "cancel_recording", argument: "older")
+        try await waitUntil { device.input == nil }
+        voice.recordingIntent.update("current", active: true)
+        voice.recordingIntent.update("older", active: false)
+        try await voice.command(generation: id, action: "dictation", argument: "current")
+        try await waitUntil { device.input != nil }
+        try device.speak(chinese, stopOnSilence: false)
+        try await voice.inbox.submit {}
+        for action in ["finish_recording", "cancel_recording"] {
+            do {
+                try await voice.command(generation: id, action: action, argument: "older")
+                fatalError("A stale command affected the current capture")
+            } catch HostFailure.cancelled { }
+            precondition(device.input != nil)
+        }
+        voice.recordingIntent.update("current", active: false)
+        try await voice.command(generation: id, action: "finish_recording", argument: "current")
+        try await waitUntil { device.input == nil }
+        for _ in 0..<400 {
+            if try await session.snapshot().voice.mode == nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let finished = try await session.snapshot().voice
+        precondition(finished.mode == nil && failure == nil && device.outputs == 3)
+        print("Only the current recording could finish, without starting hands-free playback")
     }
 }
