@@ -3,6 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { registerRootComponent } from 'expo';
+import * as SplashScreen from 'expo-splash-screen';
 import { RootApp } from './RootApp';
 
+void SplashScreen.preventAutoHideAsync();
 registerRootComponent(RootApp);

@@ -43,7 +43,7 @@ export function connectedHome(home: Home): ActiveHome | null {
 export class HomeReader {
   private reading = false;
   private dirty = false;
-  private stopped = false;
+  private state: 'waiting' | 'active' | 'stopped' = 'waiting';
   private current?: Home;
 
   constructor(
@@ -52,17 +52,30 @@ export class HomeReader {
     private readonly fail: (error: unknown) => void,
   ) {}
 
+  // Native foreground and status callbacks can arrive before launch pairing
+  // and preference restoration finish. Start with one fresh, complete read.
+  start() {
+    if (this.state !== 'waiting') return;
+    this.state = 'active';
+    return this.refresh();
+  }
+
+  private get active() {
+    return this.state === 'active';
+  }
+
   readonly refresh = async () => {
+    if (!this.active) return;
     this.dirty = true;
-    if (this.reading || this.stopped) return;
+    if (this.reading) return;
     this.reading = true;
     let retriedStaleRead = false;
     try {
-      while (this.dirty && !this.stopped) {
+      while (this.dirty && this.active) {
         this.dirty = false;
         try {
           const next = await this.read();
-          if (this.stopped) return;
+          if (!this.active) return;
           const previous = this.current?.session;
           if (
             previous &&
@@ -77,7 +90,7 @@ export class HomeReader {
           if (!retriedStaleRead && failureCode(error) === 'stale_session') {
             retriedStaleRead = true;
             this.dirty = true;
-          } else if (!this.stopped && !this.dirty) this.fail(error);
+          } else if (this.active && !this.dirty) this.fail(error);
         }
       }
     } finally {
@@ -86,6 +99,6 @@ export class HomeReader {
   };
 
   stop() {
-    this.stopped = true;
+    this.state = 'stopped';
   }
 }

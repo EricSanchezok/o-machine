@@ -55,6 +55,7 @@ internal class RuntimeHost(
     @Volatile var speechAvailable = false
     @Volatile var onConnected: (() -> Unit)? = null
     private var status: StatusSubscription? = null
+    private var observer: Job? = null
     private var observedPath: Network? = null
     private var destroyed = false
 
@@ -80,47 +81,57 @@ internal class RuntimeHost(
         val worker = NativeSecretVault(AndroidSecretVault(context)).use { vault ->
             RoamieRuntimeHandle.open(directories, vault, facts(), defaultRuntimeConfig(), audio)
         }
-        runtime = worker
-        context.registerComponentCallbacks(memoryCallbacks)
-        connectivity?.registerDefaultNetworkCallback(networkCallback)
-        // Reconcile a change during storage initialization before activating the pairing.
-        val initial = connectivity?.activeNetwork
-        if (observedPath != initial) {
-            observedPath = initial
-            worker.updateHost(facts())
-        }
-        val subscription = worker.subscribe()
-        status = subscription
-        scope.launch {
-            try {
-                var observed: String? = null
-                var first = true
-                var progress: ProgressCard? = null
-                var snapshot = subscription.latest()
-                while (isActive) {
-                    if (first || progress != snapshot.progress) {
-                        ProgressSurfaces.publish(context, snapshot.progress)
-                        progress = snapshot.progress
-                        first = false
-                    }
-                    val environment = snapshot.environment
-                    val connected = if (environment?.application == ApplicationState.FOREGROUND &&
-                        environment.data == ConnectionState.CONNECTED &&
-                        environment.authentication == AuthenticationState.AUTHENTICATED) {
-                        snapshot.version?.sessionId?.generation
-                    } else null
-                    if (connected != null && observed != connected) onConnected?.invoke()
-                    observed = connected
-                    changed()
-                    snapshot = subscription.changed()
-                }
-            } catch (_: BridgeException.Failed) {
-                if (isActive) changed()
+        try {
+            context.registerComponentCallbacks(memoryCallbacks)
+            connectivity?.registerDefaultNetworkCallback(networkCallback)
+            // Reconcile a change during storage initialization before activating the pairing.
+            val initial = connectivity?.activeNetwork
+            if (observedPath != initial) {
+                observedPath = initial
+                worker.updateHost(facts())
             }
+            worker.launchPairing()?.use { pairing ->
+                try { worker.activate(pairing).close() }
+                catch (_: BridgeException.Failed) {
+                    // The first snapshot offers reconnection or another pairing.
+                }
+            }
+            val subscription = worker.subscribe()
+            status = subscription
+            runtime = worker
+            observer = observe(subscription)
+        } catch (failure: Throwable) {
+            runtime = null
+            withContext(NonCancellable) { release(worker) }
+            throw failure
         }
-        worker.launchPairing()?.use { pairing ->
-            try { worker.activate(pairing).close() }
-            catch (_: BridgeException.Failed) { changed() }
+    }
+
+    private fun observe(subscription: StatusSubscription) = scope.launch {
+        try {
+            var observed: String? = null
+            var first = true
+            var progress: ProgressCard? = null
+            var snapshot = subscription.latest()
+            while (isActive) {
+                if (first || progress != snapshot.progress) {
+                    ProgressSurfaces.publish(context, snapshot.progress)
+                    progress = snapshot.progress
+                    first = false
+                }
+                val environment = snapshot.environment
+                val connected = if (environment?.application == ApplicationState.FOREGROUND &&
+                    environment.data == ConnectionState.CONNECTED &&
+                    environment.authentication == AuthenticationState.AUTHENTICATED) {
+                    snapshot.version?.sessionId?.generation
+                } else null
+                if (connected != null && observed != connected) onConnected?.invoke()
+                observed = connected
+                changed()
+                snapshot = subscription.changed()
+            }
+        } catch (_: BridgeException.Failed) {
+            if (isActive) changed()
         }
     }
 
@@ -205,19 +216,24 @@ internal class RuntimeHost(
         current().updateHost(facts())
     }
 
+    private suspend fun release(worker: RoamieRuntimeHandle) {
+        context.unregisterComponentCallbacks(memoryCallbacks)
+        runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
+        status?.cancel()
+        observer?.cancelAndJoin()
+        observer = null
+        status?.close()
+        status = null
+        runCatching { worker.shutdown() }
+        worker.close()
+    }
+
     fun shutdown() = scope.launch {
         lifecycle.withLock {
             destroyed = true
             val worker = runtime
             runtime = null
-            if (worker != null) {
-                context.unregisterComponentCallbacks(memoryCallbacks)
-                runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
-                status?.cancel()
-                status?.close()
-                runCatching { worker.shutdown() }
-                worker.close()
-            }
+            if (worker != null) release(worker)
         }
         scope.cancel()
     }

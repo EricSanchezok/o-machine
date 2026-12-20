@@ -4,6 +4,8 @@ Roamie opens on a conversation. A person can keep reading while a task runs, sen
 
 ## Enter and return
 
+Keep the [launch screen](https://docs.expo.dev/versions/v56.0.0/sdk/splash-screen/) until the first local snapshot or a recoverable startup error. Restore device preferences and the launch pairing before [starting reads](src/bridge/home.ts). A foreground event during initialization cannot imply that the runtime is available. A stopped reader cannot be restarted.
+
 | Entry | First screen | When the destination cannot be verified |
 | --- | --- | --- |
 | First launch | A short connection screen with Scan code and Paste link | Keep Paste available after camera denial. A preview shows the claimed machine and expiry. Pair only on confirmation. |
@@ -86,7 +88,7 @@ cd android
 
 Use `adb reverse tcp:8081 tcp:8081` for a localhost Metro session. Only the debug build adds localhost and the emulator host alias to Android's cleartext network policy. To run without a JS server, assemble a release variant with an embedded bundle. The local development signature is unsuitable for distribution.
 
-Run the [offline startup test](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/RuntimeStartupTest.kt) on API 26 and a current Android image. It creates an unpaired home using the real generated Kotlin bindings, the device vault and a separate test application's storage. From this directory, select a disposable emulator after generating the project.
+Run the [offline startup test](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/RuntimeStartupTest.kt) on API 26 and a current Android image. It creates an unpaired home using the real generated Kotlin bindings, the device vault and a separate test application's storage. A second case interrupts callback registration, checks that the partial worker and callback were retired, then opens the same home again. From this directory, select a disposable emulator after generating the project.
 
 ```sh
 serial=emulator-5554

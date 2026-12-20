@@ -82,6 +82,27 @@ test('home matches a pairing instance, never a reused display name or a removed 
   }
 });
 
+test('early foreground events wait for initialization and cannot restart a retired reader', async () => {
+  const seen: number[] = [];
+  const reader = new HomeReader(
+    async () => home('1', 7),
+    (view) => seen.push(view.session?.revision ?? -1),
+    unexpected,
+  );
+  await Promise.all([reader.refresh(), reader.refresh()]);
+  assert.deepEqual(seen, []);
+  await reader.start();
+  await reader.start();
+  assert.deepEqual(seen, [7]);
+  reader.stop();
+  await reader.start();
+  await reader.refresh();
+  assert.deepEqual(seen, [7]);
+  const retired = new HomeReader(unexpected, unexpected, unexpected);
+  retired.stop();
+  await retired.start();
+});
+
 test('coalesces invalidations, rejects late snapshots and accepts a lower revision after reactivation', async () => {
   const next = deferred<Home>();
   const seen: number[] = [];
@@ -96,7 +117,7 @@ test('coalesces invalidations, rejects late snapshots and accepts a lower revisi
     (view) => seen.push(view.session?.revision ?? -1),
     unexpected,
   );
-  const running = reader.refresh();
+  const running = reader.start();
   await Promise.all([reader.refresh(), reader.refresh(), reader.refresh()]);
   next.publish(home('7', 2));
   await running;
@@ -119,11 +140,11 @@ test('an interrupted read retries once, withdrawal blocks publication', async ()
       failures++;
     },
   );
-  await reader.refresh();
+  await reader.start();
   assert.deepEqual([tries, failures], [2, 1]);
   const pending = deferred<Home>();
   const stopped = new HomeReader(() => pending.promise, unexpected, unexpected);
-  const done = stopped.refresh();
+  const done = stopped.start();
   stopped.stop();
   pending.publish(home('8', 1));
   await done;

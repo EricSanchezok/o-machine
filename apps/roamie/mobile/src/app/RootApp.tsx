@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { NavigationBar } from 'expo-navigation-bar';
+import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, AppState, Platform, View } from 'react-native';
@@ -86,7 +87,7 @@ function Application({ preferences, restore, save }: AppProps) {
       .then((initial) => {
         if (!live) return;
         restore(initial);
-        void reader.refresh();
+        void reader.start();
       })
       .catch(failed);
     return () => {
@@ -97,6 +98,12 @@ function Application({ preferences, restore, save }: AppProps) {
     };
   }, [restore, attempt]);
 
+  // The local snapshot restores language and appearance without waiting for
+  // the network. Initialization failures must reveal the retry action too.
+  const ready = !!home || !!error;
+  useEffect(() => {
+    if (ready) SplashScreen.hide();
+  }, [ready]);
   const entries = useExternalEntry(!!home && !error);
   // Avoid resetting the navigation bar after Android has destroyed its Activity.
   useEffect(() => {
