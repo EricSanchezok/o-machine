@@ -10,6 +10,7 @@ mod bot;
 mod chat;
 mod control;
 mod media;
+mod notifications;
 mod presentation;
 mod speech;
 

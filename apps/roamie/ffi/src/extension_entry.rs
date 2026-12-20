@@ -2,10 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Stateless native entry points. Neither operation opens a session or a credential vault.
+//! Native entry points that never open a session or start the connection worker.
 
 use crate::{
     BridgeError,
+    callbacks::NativeSecretVault,
     executor::execute,
     types::{PairingPreview, StagedAttachment},
 };
@@ -24,4 +25,14 @@ pub fn preview_pairing(uri: String, now_ms: i64) -> Result<PairingPreview, Bridg
 #[uniffi::export]
 pub async fn prepare_photo(photo: StagedAttachment) -> Result<StagedAttachment, BridgeError> {
     execute(async move { Ok(runtime::prepare_photo(photo.try_into()?).await?.into()) }).await
+}
+
+#[uniffi::export]
+pub fn recognizes_notification(
+    vault: &NativeSecretVault,
+    instance_id: &str,
+    hint: String,
+    trusted_origins: &[String],
+) -> bool {
+    runtime::recognizes_notification(vault, instance_id, &Zeroizing::new(hint), trusted_origins)
 }

@@ -20,6 +20,7 @@ mod machine;
 mod media_link;
 mod media_upload;
 mod oracle;
+mod push;
 mod selection;
 mod server_clock;
 mod services;
@@ -43,6 +44,7 @@ pub use machine::MobilePlatform;
 pub use media_link::MediaLink;
 pub use media_upload::MediaUpload;
 pub use oracle::{ModelChange, ModelSettings, ModelSlot};
+pub use push::{PushEnrollment, recognizes_notification};
 pub use services::{ServiceOperation, ServiceView};
 pub use speech::{SpeechDirectory, SpeechProfile, SpeechReading, split_for_reading};
 pub use uploads::{UploadFailure, UploadId, UploadProgress};
@@ -167,6 +169,7 @@ impl StatusSubscription {
 pub struct RoamieRuntime {
     commands: mpsc::Sender<Command>,
     status: watch::Receiver<RuntimeStatus>,
+    notifications: Arc<push::Coordination>,
 }
 
 /// A capability for exactly one generation. Obtain a new handle after a version change of session ID.
@@ -208,7 +211,13 @@ impl RoamieRuntime {
             })
             .map_err(|_| RuntimeError::RuntimeUnavailable)?;
         started.await.map_err(|_| RuntimeError::Closed)??;
-        Ok(Self { commands, status })
+        let runtime = Self {
+            commands,
+            status,
+            notifications: Arc::default(),
+        };
+        push::observe_visibility(&runtime);
+        Ok(runtime)
     }
 
     pub fn subscribe(&self) -> StatusSubscription {

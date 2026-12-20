@@ -63,6 +63,23 @@ impl VaultSlot {
         ))
     }
 
+    /// A background notification may look up only an exact local push slot.
+    /// The instance ID comes from the host's consent list, never an intent.
+    pub(crate) fn push_for_instance(instance_id: &str) -> Option<Self> {
+        if instance_id.len() != 32
+            || !instance_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        {
+            return None;
+        }
+        let value = u128::from_str_radix(instance_id, 16).ok()?;
+        Some(Self::new(
+            value.to_be_bytes(),
+            CredentialKind::PushPrivateKey,
+        ))
+    }
+
     pub fn account(&self) -> &str {
         &self.0
     }

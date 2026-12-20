@@ -27,7 +27,7 @@ use o_machine_roamie_core::{
 use serde::Serialize;
 use std::sync::Arc;
 
-fn encode(value: &impl Serialize) -> RuntimeResult<String> {
+pub(super) fn encode(value: &impl Serialize) -> RuntimeResult<String> {
     serde_json::to_string(value).map_err(|_| RuntimeError::Protocol)
 }
 

@@ -1,0 +1,114 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The native host owns platform authorization and SDK callbacks. Rust owns
+//! installation, lease, receipt and route identity across foreground sessions.
+
+mod broker;
+mod enrollment;
+mod entry;
+mod installation;
+mod visibility;
+
+use super::{RoamieRuntime, RuntimeError, RuntimeResult, SessionHandle};
+use crate::{
+    contract::push::{PushDirectory, PushSnapshot},
+    storage::Pairing,
+};
+use broker::Broker;
+use installation::{Installation, snapshot};
+use om_ext_push::contract::{Preferences, RegistrationState, Update};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, Notify};
+
+pub use enrollment::PushEnrollment;
+pub(super) use enrollment::Retirement;
+pub use entry::recognizes_notification;
+pub(super) use visibility::observe_visibility;
+
+/// Registration and preference writes serialize with rotation, removal and
+/// one-time receipt consumption. Chat and audio never acquire this lock.
+#[derive(Default)]
+pub(super) struct Coordination {
+    pub(super) changes: Mutex<visibility::Visibility>,
+    refresh: Notify,
+}
+
+fn now_ms() -> RuntimeResult<i64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| RuntimeError::RuntimeUnavailable)
+}
+
+impl RoamieRuntime {
+    async fn save_push(&self, pairing: &Pairing, device: &Installation) -> RuntimeResult<()> {
+        let pairing = pairing.clone();
+        let device = device.clone();
+        self.call(move |worker| device.write(&mut worker.resources, &pairing))
+            .await?;
+        self.notifications.refresh.notify_one();
+        Ok(())
+    }
+}
+
+impl SessionHandle {
+    async fn push_installation(&self) -> RuntimeResult<(Pairing, Option<Installation>)> {
+        self.call(|session, resources| {
+            Ok((
+                session.pairing.clone(),
+                Installation::read(resources, &session.pairing)?,
+            ))
+        })
+        .await
+    }
+
+    /// Local status stays readable during an outage so opt-out remains possible.
+    pub async fn push_snapshot(&self) -> RuntimeResult<PushSnapshot> {
+        self.call(|session, resources| {
+            let pairing = &session.pairing;
+            let device = Installation::read(resources, pairing)?;
+            let permitted = resources.host.device.notifications_permitted;
+            Ok(snapshot(pairing, device.as_ref(), permitted, now_ms()?))
+        })
+        .await
+    }
+
+    pub async fn push_directory(
+        &self,
+        trusted_origins: Vec<String>,
+    ) -> RuntimeResult<PushDirectory> {
+        let instances = self
+            .control(
+                move |client| async move { broker::directory(&client, &trusted_origins).await },
+            )
+            .await?;
+        Ok(PushDirectory {
+            instances,
+            device: self.push_snapshot().await?,
+        })
+    }
+
+    pub async fn update_push_preferences(&self, preferences: Preferences) -> RuntimeResult<()> {
+        let _change = self.runtime.notifications.changes.lock().await;
+        let (pairing, device) = self.push_installation().await?;
+        let mut device = device.ok_or(RuntimeError::Refused)?;
+        let route = device.active.as_ref().ok_or(RuntimeError::Refused)?;
+        let request = Update {
+            proof: device.proof(route),
+            preferences: preferences.clone(),
+        };
+        let broker = device.broker.clone();
+        let response = self
+            .control(move |client| async move {
+                Ok(broker.connect(&client).await?.update(&request).await?)
+            })
+            .await?;
+        if response.id != route.grant.registration || response.state != RegistrationState::Active {
+            return Err(RuntimeError::Protocol);
+        }
+        device.preferences = preferences;
+        self.runtime.save_push(&pairing, &device).await
+    }
+}

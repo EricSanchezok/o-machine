@@ -131,18 +131,29 @@ impl RoamieRuntime {
     }
 
     pub async fn remove_pairing(&self, pairing: &Pairing) -> RuntimeResult<RemovalStatus> {
+        let _change = self.notifications.changes.lock().await;
         let pairing = pairing.clone();
-        self.call(move |worker| {
-            let resources = &mut worker.resources;
-            let result = resources
-                .store
-                .remove_pairing(&pairing, resources.vault.as_ref())?;
-            if worker.selection.pairing() == Some(&pairing) {
-                worker.deactivate();
-            }
-            Ok(result)
-        })
-        .await
+        let (status, cleanup) = self
+            .call(move |worker| {
+                let resources = &mut worker.resources;
+                // Vault failures must not prevent local retirement. LocalStore journals
+                // protected slots for erasure after unlock.
+                let cleanup = super::push::Retirement::prepare(resources, &pairing)
+                    .ok()
+                    .flatten();
+                let result = resources
+                    .store
+                    .remove_pairing(&pairing, resources.vault.as_ref())?;
+                if worker.selection.pairing() == Some(&pairing) {
+                    worker.deactivate();
+                }
+                Ok((result, cleanup))
+            })
+            .await?;
+        if let Some(cleanup) = cleanup {
+            cleanup.revoke().await;
+        }
+        Ok(status)
     }
 }
 
@@ -201,16 +212,29 @@ pub(super) async fn authenticate(
 ) -> RuntimeResult<()> {
     server_clock.sample(client).await?;
     if profile.planes.control {
-        let identity = client.tokens().whoami().await?;
-        if identity.machine_id.as_ref() != Some(&profile.channel.machine_id) {
-            return Err(RoamieError::MachineIdentityMismatch.into());
-        }
-        if identity.source_id != profile.channel.source_id {
-            return Err(RoamieError::ChannelMismatch.into());
-        }
-        if identity.extension.is_some() || !identity.planes.data || !identity.planes.control {
-            return Err(RuntimeError::PermissionDenied);
-        }
+        control_expiration(client, profile).await?;
     }
     Ok(())
+}
+
+/// Notification leases use the same identity check as a Data connection. Their
+/// lifetime must also end when this exact pairing's control credential expires.
+pub(super) async fn control_expiration(
+    client: &OMachineClient,
+    profile: &MachineProfile,
+) -> RuntimeResult<Option<i64>> {
+    if !profile.planes.control {
+        return Err(RuntimeError::PermissionDenied);
+    }
+    let identity = client.tokens().whoami().await?;
+    if identity.machine_id.as_ref() != Some(&profile.channel.machine_id) {
+        return Err(RoamieError::MachineIdentityMismatch.into());
+    }
+    if identity.source_id != profile.channel.source_id {
+        return Err(RoamieError::ChannelMismatch.into());
+    }
+    if identity.extension.is_some() || !identity.planes.data || !identity.planes.control {
+        return Err(RuntimeError::PermissionDenied);
+    }
+    Ok(identity.expires_at)
 }

@@ -1,0 +1,332 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Device enrollment and private navigation against a real gateway and push service.
+
+mod harness;
+
+use self::harness::Machine;
+use crate::{
+    harness::TestResult,
+    local_storage::layout,
+    runtime::{enroll, host, open, wait_until},
+};
+use o_machine_roamie_core::{
+    contract::{
+        lifecycle::ApplicationState,
+        push::{NotificationEntry, PushRegistrationState},
+    },
+    runtime::{HostState, PushEnrollment, RuntimeError},
+};
+use om_ext_push::{
+    contract::{Preferences, QuietHours},
+    crypto::{Hint, Secret},
+    relay::{Address, Language, Provider},
+};
+use sdk::CreatePairingRequest;
+use std::{sync::Arc, time::Duration};
+use tokio::time::{sleep, timeout};
+
+fn permitted() -> HostState {
+    let mut state = host();
+    state.device.notifications_permitted = true;
+    state
+}
+
+fn target(origin: &str, token: &str) -> PushEnrollment {
+    PushEnrollment {
+        namespace: "push".into(),
+        trusted_origins: vec![origin.to_owned()],
+        address: Address {
+            provider: Provider::Fcm,
+            application: "dev.omachine.roamie".into(),
+            token: token.to_owned(),
+            web_push: None,
+        },
+        language: Language::ZhHans,
+    }
+}
+
+#[tokio::test]
+async fn trust_and_platform_permission_precede_address_submission_and_pending_survives_restart()
+-> TestResult {
+    let mut machine = Machine::start().await?;
+    let root = tempfile::tempdir()?;
+    let dirs = layout(root.path())?;
+    let vault = Arc::default();
+    let runtime = open(&dirs, Arc::clone(&vault), host()).await?;
+    let pairing = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
+    let session = runtime.activate(&pairing).await?;
+    wait_until(&runtime, |_| true).await?;
+    let approved = vec![machine.origin.clone()];
+    let directory = session.push_directory(approved.clone()).await?;
+    assert_eq!(directory.instances.len(), 1);
+    assert_eq!(
+        directory.instances[0].trusted_origin.as_ref(),
+        Some(&machine.origin)
+    );
+    assert_eq!(
+        directory.device.registration,
+        PushRegistrationState::PermissionRequired
+    );
+    assert_eq!(
+        session
+            .enroll_push(target(&machine.origin, "fake-address"))
+            .await
+            .err(),
+        Some(RuntimeError::PermissionDenied)
+    );
+    runtime.update_host(permitted()).await?;
+    assert_eq!(
+        session
+            .enroll_push(target("https://wrong.example", "fake-address"))
+            .await
+            .err(),
+        Some(RuntimeError::PermissionDenied)
+    );
+    assert!(machine.inbound.try_recv().is_err());
+    session
+        .enroll_push(target(&machine.origin, "fake-address"))
+        .await?;
+    let challenge = machine.receive().await?;
+    assert_eq!(
+        session.push_snapshot().await?.registration,
+        PushRegistrationState::Registering
+    );
+    assert!(!serde_json::to_string(&session.push_snapshot().await?)?.contains("fake-address"));
+    assert!(
+        vault
+            .unlocked()?
+            .values()
+            .all(|bytes| !bytes.windows(12).any(|part| part == b"fake-address"))
+    );
+    runtime.shutdown().await?;
+    let reopened = open(&dirs, vault, permitted()).await?;
+    let active = reopened.activate(&pairing).await?;
+    wait_until(&reopened, |_| true).await?;
+    assert!(
+        reopened
+            .accept_notification(&challenge, vec![])
+            .await
+            .is_err()
+    );
+    let result = reopened
+        .accept_notification(&challenge, approved.clone())
+        .await?;
+    assert_eq!(
+        result,
+        NotificationEntry::Confirmed {
+            pairing: pairing.instance_id()
+        }
+    );
+    assert!(
+        reopened
+            .accept_notification(&challenge, approved.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        active.push_snapshot().await?.registration,
+        PushRegistrationState::Registered
+    );
+    verify_quiet_hours(&active).await?;
+    assert!(active.disable_push().await?);
+    assert!(machine.revoked.try_recv().is_ok());
+    assert_eq!(
+        active.push_snapshot().await?.registration,
+        PushRegistrationState::Unregistered
+    );
+    reopened.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_fresh_receipt_selects_the_original_pairing_and_only_once() -> TestResult {
+    let mut machine = Machine::start().await?;
+    let approved = vec![machine.origin.clone()];
+    let root = tempfile::tempdir()?;
+    let runtime = open(&layout(root.path())?, Arc::default(), permitted()).await?;
+    let original = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
+    let other = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
+    let session = runtime.activate(&original).await?;
+    wait_until(&runtime, |_| true).await?;
+    session
+        .enroll_push(target(&machine.origin, "first"))
+        .await?;
+    let challenge = machine.receive().await?;
+    runtime
+        .accept_notification(&challenge, approved.clone())
+        .await?;
+    machine.reply(&original.channel().source_id).await?;
+    assert!(
+        timeout(Duration::from_millis(350), machine.inbound.recv())
+            .await
+            .is_err()
+    );
+    runtime.activate(&other).await?;
+    wait_until(&runtime, |_| true).await?;
+    sleep(Duration::from_millis(120)).await;
+    let expected = machine.reply(&original.channel().source_id).await?;
+    let received = machine.receive().await?;
+    let registration = Hint::parse(&received)?.registration();
+    let forged = Hint::Notification {
+        registration,
+        sealed: [0; 64],
+    }
+    .encoded();
+    assert!(
+        runtime
+            .accept_notification(&forged, approved.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        runtime
+            .current_session()
+            .ok_or("no active session")?
+            .id()
+            .channel,
+        *other.channel()
+    );
+    let selected = runtime
+        .accept_notification(&received, approved.clone())
+        .await?;
+    let NotificationEntry::Reply {
+        event_id, pairing, ..
+    } = selected
+    else {
+        return Err("expected a reply".into());
+    };
+    assert_eq!(event_id, expected.to_string());
+    assert_eq!(pairing, original.instance_id());
+    wait_until(&runtime, |_| true).await?;
+    runtime.activate(&other).await?;
+    wait_until(&runtime, |_| true).await?;
+    assert!(
+        runtime
+            .accept_notification(&received, approved.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        runtime
+            .current_session()
+            .ok_or("no second session")?
+            .id()
+            .channel,
+        *other.channel()
+    );
+    let _ = runtime.remove_pairing(&original).await?;
+    assert!(machine.revoked.try_recv().is_ok());
+    assert!(
+        runtime
+            .accept_notification(&received, approved)
+            .await
+            .is_err()
+    );
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rotation_preserves_previous_address_until_proof_and_background_releases_presence()
+-> TestResult {
+    let mut machine = Machine::start().await?;
+    let approved = vec![machine.origin.clone()];
+    let root = tempfile::tempdir()?;
+    let vault = Arc::default();
+    let runtime = open(&layout(root.path())?, Arc::clone(&vault), permitted()).await?;
+    let pairing = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
+    let session = runtime.activate(&pairing).await?;
+    wait_until(&runtime, |_| true).await?;
+    session.enroll_push(target(&machine.origin, "old")).await?;
+    let first = machine.receive().await?;
+    runtime
+        .accept_notification(&first, approved.clone())
+        .await?;
+    session.enroll_push(target(&machine.origin, "new")).await?;
+    let second = machine.receive().await?;
+    let recognized = |hint: &str| {
+        o_machine_roamie_core::runtime::recognizes_notification(
+            vault.as_ref(),
+            &pairing.instance_id(),
+            hint,
+            &approved,
+        )
+    };
+    assert!(!recognized(&first));
+    assert!(recognized(&second));
+    assert!(machine.revoked.try_recv().is_err());
+    let mut hidden = permitted();
+    hidden.application = ApplicationState::Background;
+    runtime.update_host(hidden).await?;
+    sleep(Duration::from_millis(150)).await;
+    machine.reply(&pairing.channel().source_id).await?;
+    let notice = machine.receive().await?;
+    assert!(recognized(&notice));
+    vault
+        .locked
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!recognized(&notice));
+    vault
+        .locked
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let fake = Hint::Notification {
+        registration: Hint::parse(&notice)?.registration(),
+        sealed: [0; 64],
+    };
+    assert!(!recognized(&fake.encoded()));
+    assert_eq!(
+        Hint::parse(&notice)?.registration(),
+        Hint::parse(&first)?.registration()
+    );
+    assert!(
+        runtime
+            .accept_notification(&second, approved.clone())
+            .await
+            .is_err()
+    );
+    runtime.update_host(permitted()).await?;
+    wait_until(&runtime, |_| true).await?;
+    runtime
+        .accept_notification(&second, approved.clone())
+        .await?;
+    assert!(machine.revoked.try_recv().is_ok());
+    assert!(!recognized(&notice));
+    assert!(!recognized(&second));
+    assert!(
+        runtime
+            .accept_notification(&notice, approved.clone())
+            .await
+            .is_err()
+    );
+    let stale = Hint::Challenge {
+        registration: Hint::parse(&first)?.registration(),
+        challenge: Secret::generate(),
+    }
+    .encoded();
+    assert!(runtime.accept_notification(&stale, approved).await.is_err());
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+async fn verify_quiet_hours(active: &o_machine_roamie_core::runtime::SessionHandle) -> TestResult {
+    let prefs = Preferences {
+        quiet_hours: Some(QuietHours {
+            time_zone: "Asia/Shanghai".into(),
+            start_minute: 1380,
+            end_minute: 420,
+        }),
+        ..Preferences::default()
+    };
+    active.update_push_preferences(prefs.clone()).await?;
+    assert_eq!(active.push_snapshot().await?.preferences, prefs);
+    let mut invalid = prefs.clone();
+    if let Some(hours) = invalid.quiet_hours.as_mut() {
+        hours.end_minute = hours.start_minute;
+    }
+    assert!(active.update_push_preferences(invalid).await.is_err());
+    assert_eq!(active.push_snapshot().await?.preferences, prefs);
+    Ok(())
+}

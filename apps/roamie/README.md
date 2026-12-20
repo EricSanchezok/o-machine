@@ -164,6 +164,16 @@ Compare `version().projections` only within a session. Read `environment()`, `vo
 
 Execute each [voice effect](core/src/contract/voice.rs) once and return native completions with the original operation ID. Transcripts and recordings return enqueue receipts. A hands-free turn may use [confirmed send evidence](../../docs/decisions/0053-roamie-reply-attribution.md) for an unquoted reply. Expire an unanswered wait using its local message ID. Only an explicit host policy can continue playback outside the foreground, and that playback cannot reopen the microphone.
 
+## Notification enrollment and navigation
+
+Both native hosts use the same [notification runtime](core/src/runtime/push/mod.rs). Supply trusted relay origins from the signed distribution and list compatible instances with `push_directory`. Only offer enrollment for a matching origin and the current user's selected service. A Data-only pairing remains usable without reminders. Local status and removal work without a live Control request.
+
+The phone retains separate administrator, send and receipt keys per route in the pairing's protected push slot. It writes pending proof before contacting the relay. A new address or language requires verification. A confirmed grant can finish registration after a restart. The active route remains available until the replacement is proven. Update preferences on the active registration. Only explicitly followed Bots are eligible for alerts.
+
+The runtime monitors authenticated foreground sessions with a working Data connection. It releases the previous visibility lease on backgrounding or switching. A lease also expires when a process disappears. The [broker](../../extensions/push/README.md) owns quiet hours, alert eligibility, event deduplication and receipt consumption.
+
+A background receiver can use `recognizes_notification` with a local opted-in instance ID to authorize neutral presentation only. On tap, `accept_notification` opens the receipt, checks the machine and source using fresh credentials and the signed server clock, consumes the receipt on the original service, and reads the authoritative reply or Bot. A concurrent manual selection wins. Challenge callbacks can finish enrollment without navigating. Neither operation starts voice or sends a message.
+
 ## Boundaries
 
 - [`core/src/contract`](core/src/contract/mod.rs) defines mobile values. [`core/src/domain`](core/src/domain/mod.rs) implements synchronous transitions. The host supplies [separate directories](core/src/layout.rs) and device facts.

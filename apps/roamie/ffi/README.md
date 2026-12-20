@@ -80,3 +80,9 @@ cargo test --locked -p o-machine-roamie-ffi --test integration native::kotlin_bi
 Each host has independent deadlines for library build, binding generation, native compilation and execution. The [test driver](tests/integration/native.rs) creates the gateway and ticket after compilation and sends the ticket only through the host's input pipe. A timeout terminates the stage's process tree and waits for its driver to exit.
 
 The hosts use an in-memory vault and audio queue. The Kotlin [context checks](tests/native/android/Initialization.kt) use JVM stand-ins for Android classes. Verify packaging, platform TLS, hardware-backed credentials, audio and app lifecycle in signed builds separately.
+
+## Notification boundary
+
+Use the [native-only enrollment functions](src/runtime_handle/notifications.rs) with an OS address and the signed distribution's relay origins. Never forward platform tokens, encrypted hints or callback bundles to JavaScript. The UI receives [settings and validated entries](../core/src/contract/push.rs) only. Register on explicit consent and device address changes. Store only non-secret consent and local pairing identifiers in the platform's preferences.
+
+For locally rendered alerts, call [recognizes_notification](src/extension_entry.rs) off the main thread. Discard a failed lookup. After unlock and a foreground action pass the original hint to `accept_notification`. Check its returned pairing and generation against the latest home projection before navigation. See [enrollment and navigation](../README.md#notification-enrollment-and-navigation) for lifetimes and recovery.
