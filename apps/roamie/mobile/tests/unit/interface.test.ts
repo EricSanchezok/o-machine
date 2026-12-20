@@ -48,8 +48,14 @@ test('the same readable color pairs and touch sizes apply in both themes', () =>
       [palette.liveSurface, palette.live],
       [palette.dangerSurface, palette.danger],
     ];
-    for (const background of [palette.canvas, palette.surface, palette.raised]) {
-      for (const text of [palette.ink, palette.secondary, palette.danger])
+    for (const background of [
+      palette.canvas,
+      palette.surface,
+      palette.raised,
+      palette.pressed,
+      palette.focus,
+    ]) {
+      for (const text of [palette.ink, palette.secondary, palette.danger, palette.live])
         pairs.push([background, text]);
     }
     for (const [background, text] of pairs) {

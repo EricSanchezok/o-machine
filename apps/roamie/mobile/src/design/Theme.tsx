@@ -20,9 +20,22 @@ export function ThemeProvider({
   const dark = (preference === 'system' ? system : preference) === 'dark';
   const [reduceMotion, setReduced] = useState(true);
   useEffect(() => {
-    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduced);
-    void AccessibilityInfo.isReduceMotionEnabled().then(setReduced);
-    return () => subscription.remove();
+    // An event from Settings takes precedence over an older, in-flight snapshot.
+    let awaitingSnapshot = true;
+    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', (enabled) => {
+      awaitingSnapshot = false;
+      setReduced(enabled);
+    });
+    void AccessibilityInfo.isReduceMotionEnabled().then(
+      (enabled) => {
+        if (awaitingSnapshot) setReduced(enabled);
+      },
+      () => {},
+    );
+    return () => {
+      awaitingSnapshot = false;
+      subscription.remove();
+    };
   }, []);
   return (
     <ThemeContext.Provider

@@ -121,7 +121,7 @@ test('Apple extension targets have isolated sources, private entitlements and on
   }
   for (const locale of ['en', 'zh-Hans']) {
     const usage = readFileSync(
-      join(root, 'Roamie', locale + '.lproj', 'InfoPlist.strings'),
+      join(root, 'Roamie', `${locale}.lproj`, 'InfoPlist.strings'),
       'utf8',
     );
     for (const permission of ['Camera', 'Microphone', 'LocalNetwork']) {

@@ -12,7 +12,7 @@ import { radius, space, typography } from '../tokens';
 // Never load remote images, execute HTML or hand an arbitrary URI to the OS.
 function inline(tokens: Token[] = [], depth = 0): ReactNode {
   return tokens.map((token, index) => {
-    const key = index + '-' + token.type;
+    const key = `${index}-${token.type}`;
     if (depth >= 12) return token.raw;
     const children =
       'tokens' in token && token.tokens
@@ -85,7 +85,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <View style={{ gap: space.small }}>
       {tokens.map((token, index) => {
-        const key = index + '-' + token.type;
+        const key = `${index}-${token.type}`;
         switch (token.type) {
           case 'space':
             return null;
@@ -120,11 +120,11 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
                 {(token as Tokens.List).items.map((item, i) => (
                   <View
                     // biome-ignore lint/suspicious/noArrayIndexKey: list items in a committed message never reorder.
-                    key={i + '-' + item.type}
+                    key={`${i}-${item.type}`}
                     style={{ flexDirection: 'row', gap: space.small }}
                   >
                     <Text tone="secondary">
-                      {token.ordered ? String(Number(token.start) + i) + '.' : '•'}
+                      {token.ordered ? `${Number(token.start) + i}.` : '•'}
                     </Text>
                     <Text selectable style={{ flex: 1 }}>
                       {inline(item.tokens)}

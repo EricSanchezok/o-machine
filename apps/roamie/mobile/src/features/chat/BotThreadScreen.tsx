@@ -77,7 +77,7 @@ export function BotThreadScreen({
     dispatch({ kind: 'open' });
     if (!canObserve) return;
     let active = true;
-    const opening = String(++nextOpening) + '/' + attempt;
+    const opening = `${++nextOpening}/${attempt}`;
     const subscription = observeBot(generation, id, opening, (update) => {
       if (!active) return;
       pending.current = retainBotConfirmation(pending.current, update);
@@ -175,8 +175,8 @@ export function BotThreadScreen({
         data={timeline?.rows ?? []}
         keyExtractor={(row, index) =>
           row.kind === 'message'
-            ? 'message-' + row.event_id
-            : 'process-' + (row.first_event_id ?? index)
+            ? `message-${row.event_id}`
+            : `process-${row.first_event_id ?? index}`
         }
         {...events}
         keyboardDismissMode="on-drag"
@@ -357,7 +357,7 @@ function ProcessBlock({
     >
       {row.steps.map((step, index) => (
         // biome-ignore lint/suspicious/noArrayIndexKey: repeated steps have no ID and are append-only.
-        <Text key={step.kind + '-' + index} variant="detail">
+        <Text key={`${step.kind}-${index}`} variant="detail">
           {step.kind === 'thinking'
             ? t('thinking')
             : [

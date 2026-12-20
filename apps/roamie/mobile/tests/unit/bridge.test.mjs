@@ -117,6 +117,6 @@ for (const [platform, source] of [
     );
     const keys = [...source.matchAll(/source\?(?:\.get\(|\[)"(\w+)"/g)].map((match) => match[1]);
     assert.deepEqual(keys.sort(), ['generation', 'id', 'kind']);
-    for (const key of keys) assert.ok(declaration.includes(key + ':'));
+    for (const key of keys) assert.ok(declaration.includes(`${key}:`));
   });
 }

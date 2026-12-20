@@ -80,7 +80,7 @@ export function MessageBody({
         }}
       >
         {parts.slice(0, limit).map((part, index) => {
-          const key = part.kind + '-' + index;
+          const key = `${part.kind}-${index}`;
           if (part.kind === 'unsupported')
             return (
               <Text key={key} tone="secondary">

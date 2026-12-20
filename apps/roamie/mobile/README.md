@@ -40,7 +40,7 @@ The directory resolves extensions and remote services from live Control metadata
 
 ## Presentation
 
-A centered Luce sphere with two contrasting eyes identifies the conversation. Invert the black sphere in dark mode. Enlarge it only during hands-free interaction. Keep the reading column quiet, with high contrast for text and the primary composition action. Reserve color for actionable state. A failed or pending state also has text. Screen readers announce the purpose of every icon-only action.
+A centered [Luce](licenses/luce-bot-avatar.txt) sphere with two contrasting eyes identifies the conversation. Invert the black sphere in dark mode. Enlarge it only during hands-free interaction. Keep the reading column quiet, with high contrast for text and the primary composition action. Reserve color for actionable state. A failed or pending state also has text. Screen readers announce the purpose of every icon-only action.
 
 The shared canvas, sphere, eyes and accent live in [identity.json](src/design/identity.json). The Expo configuration, Luce and the theme read this palette. After changing it, run `node ../scripts/render-icons.mjs` with librsvg installed and check in the PNGs. Normal builds read the images directly. The Android widget uses the same surface and text colors. It measures each instance with the current font scale, retaining the action and time when space is tight.
 
@@ -133,5 +133,7 @@ The live voice probe substitutes the audio device only. Validate actual micropho
 | `src/design` and `src/i18n` | Reusable controls, tokens and language resources | Platform presentation APIs and local utilities |
 | `src/bridge` | Typed actions and current view data | Native modules and pure types |
 | `modules` and `targets` | Device capabilities, OS entries, work while JS is absent | Platform APIs and generated native bindings |
+
+Run `npm run lint:design` when adding a page. The check follows local imports, re-exports, dynamic imports with literal paths, and type references. It rejects cycles, cross-feature shortcuts and direct use of native controls in features. Use the shared primitives, tokens and message catalog. Exercise new layouts with the keyboard open, large text and both languages.
 
 Keep platform scene and process state separate. A foreground view releases its own observers on exit. Only the native runtime owns the transport. See the [binding guide](../ffi/README.md) for command ownership, callbacks and cancellation.

@@ -9,6 +9,25 @@ import { verifySources } from '../../../scripts/verify-ui.mjs';
 const cases = [
   ['import cycle', { 'bridge/a.ts': "import './b';", 'bridge/b.ts': "export * from './a';" }],
   [
+    'import cycle',
+    {
+      'bridge/a.ts': "type Value = import('src/bridge/b').Value;",
+      'bridge/b.ts': "export * from '@/features/../bridge/a.js';",
+    },
+  ],
+  [
+    'illegal dependency',
+    { 'bridge/a.ts': "import view = require('src/design/view');", 'design/view.ts': '' },
+  ],
+  [
+    'use an explicit mobile dependency',
+    { 'features/chat/r.tsx': "import { bridge } from 'modules/roamie-core-bridge';" },
+  ],
+  [
+    'use named React Native imports',
+    { 'features/chat/r.tsx': "import * as Native from 'react-native';" },
+  ],
+  [
     'illegal dependency',
     { 'features/chat/r.tsx': "import '@/features/bots/Bot';", 'features/bots/Bot.tsx': '' },
   ],
@@ -44,7 +63,16 @@ const cases = [
     'focus cannot add a border',
     { 'design/Other.tsx': 'const style = {borderColor: focused ? ink : background};' },
   ],
+  [
+    'focus cannot add a border',
+    { 'features/chat/r.tsx': 'const focusedField = {borderBottomWidth: 1};' },
+  ],
+  [
+    'small touch target',
+    { 'features/chat/r.tsx': 'const a = <Action style={[style, {minWidth:32}]} />;' },
+  ],
   ['raw color', { 'features/chat/r.tsx': "const background = '#ffc000';" }],
+  ['use a palette color', { 'features/chat/r.tsx': 'const icon = <Plus color="red" />;' }],
   ['raw color', { 'avatar/Face.tsx': "const eyes = '#fff';" }],
   [
     'illegal dependency',
@@ -54,11 +82,17 @@ const cases = [
     },
   ],
   ['raw spacing', { 'features/chat/r.tsx': 'const s = { marginLeft: 11 };' }],
+  ['raw spacing', { 'features/chat/r.tsx': 'const s = { marginTop: -5 };' }],
+  ['raw spacing', { 'features/chat/r.tsx': 'const s = { borderTopRightRadius: 9 };' }],
   ['raw typography', { 'features/chat/r.tsx': 'const s = { fontSize: 17 };' }],
   ['untranslated text', { 'features/chat/r.tsx': 'const title = <Text>发送</Text>;' }],
   ['untranslated expression', { 'features/chat/r.tsx': "const title = <Text>{'Send'}</Text>;" }],
   ['untranslated attribute', { 'features/chat/r.tsx': 'const a = <Action label="Send" />;' }],
   ['missing translation', { 'i18n/messages.ts': "const messages = { save: ['Save'] };" }],
+  [
+    'duplicate translation',
+    { 'i18n/messages.ts': "const messages = { save: ['Save', '保存'], 'save': ['Write', '写'] };" },
+  ],
   [
     'translation parameters differ',
     { 'i18n/messages.ts': "const messages = { x: ['Hi {you}', '你好 {name}'] };" },

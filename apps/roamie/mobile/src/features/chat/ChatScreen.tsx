@@ -530,7 +530,7 @@ function TurnProgress({
       {turn.steps.map((step, i) => (
         <Text
           // biome-ignore lint/suspicious/noArrayIndexKey: repeated steps have no ID and are append-only.
-          key={step + '-' + i}
+          key={`${step}-${i}`}
           variant="detail"
         >
           {t(step)}

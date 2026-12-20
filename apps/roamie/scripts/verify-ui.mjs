@@ -13,6 +13,7 @@ const here = fileURLToPath(import.meta.url);
 const root = resolve(dirname(here), '../mobile');
 const require = createRequire(join(root, 'package.json'));
 const ts = require('typescript');
+const packages = new Set(Object.keys(require('./package.json').dependencies));
 const allowed = {
   app: ['app', 'navigation', 'bridge', 'design', 'i18n'],
   navigation: ['navigation', 'features', 'bridge', 'design', 'i18n', 'avatar'],
@@ -25,15 +26,22 @@ const allowed = {
 
 function translationProblems(file, report) {
   const seen = new Set();
-  const parameters = (s) => [...s.matchAll(/\{(\w+)\}/g)].map(([_, name]) => name).sort().join(',');
+  const parameters = (s) =>
+    [...s.matchAll(/\{(\w+)\}/g)]
+      .map(([_, name]) => name)
+      .sort()
+      .join(',');
   function visit(node) {
     if (ts.isPropertyAssignment(node)) {
-      const key = node.name.getText(file);
+      const key = node.name.text;
       if (seen.has(key)) report(node, 'duplicate translation');
       seen.add(key);
       const value = node.initializer;
-      if (!ts.isArrayLiteralExpression(value) || value.elements.length !== 2 ||
-          !value.elements.every((entry) => ts.isStringLiteral(entry) && entry.text.trim())) {
+      if (
+        !ts.isArrayLiteralExpression(value) ||
+        value.elements.length !== 2 ||
+        !value.elements.every((entry) => ts.isStringLiteral(entry) && entry.text.trim())
+      ) {
         report(node, 'missing translation');
       } else if (parameters(value.elements[0].text) !== parameters(value.elements[1].text)) {
         report(node, 'translation parameters differ');
@@ -46,34 +54,149 @@ function translationProblems(file, report) {
 }
 
 function resolveInternal(source, target, paths) {
-  const path = (target.startsWith('@/') ? target.slice(2) :
-    posix.join(posix.dirname(source), target)).replace(/\.(?:js|tsx?)$/, '');
+  const location = target.startsWith('@/')
+    ? target.slice(2)
+    : target.startsWith('src/')
+      ? target.slice(4)
+      : posix.join(posix.dirname(source), target);
+  const path = posix.normalize(location).replace(/\.(?:js|tsx?)$/, '');
   if (path.endsWith('.json') && paths.has(path)) return path;
-  return [path + '.ts', path + '.tsx', path + '/index.ts', path + '/index.tsx'].find((candidate) => paths.has(candidate));
+  return [path + '.ts', path + '.tsx', path + '/index.ts', path + '/index.tsx'].find((candidate) =>
+    paths.has(candidate),
+  );
+}
+
+function checkTargetSize(node, report) {
+  if (
+    ts.isPropertyAssignment(node) &&
+    ['minWidth', 'minHeight'].includes(node.name.text) &&
+    ts.isNumericLiteral(node.initializer) &&
+    Number(node.initializer.text) < 48
+  ) {
+    report(node, 'small touch target');
+  }
+  ts.forEachChild(node, (child) => checkTargetSize(child, report));
+}
+
+function checkPresentation(node, { area, isField, file, report }) {
+  if (
+    area !== 'design' &&
+    ts.isStringLiteralLike(node) &&
+    /^(?:#[\da-f]{3,8}$|(?:rgba?|hsla?)\(|white$|black$|transparent$)/i.test(node.text)
+  )
+    report(node, 'raw color');
+  if (
+    area !== 'design' &&
+    (ts.isPropertyAssignment(node) || ts.isJsxAttribute(node)) &&
+    /(?:^color|Color)$/.test(node.name.text) &&
+    node.initializer
+  ) {
+    const value = ts.isJsxExpression(node.initializer)
+      ? node.initializer.expression
+      : node.initializer;
+    if (value && ts.isStringLiteralLike(value)) report(node, 'use a palette color');
+  }
+  if (area !== 'design' && ts.isPropertyAssignment(node)) {
+    const prop = node.name.text;
+    if (['fontSize', 'fontFamily', 'fontWeight', 'lineHeight', 'letterSpacing'].includes(prop))
+      report(node, 'raw typography');
+    if (/^(?:padding|margin|gap|rowGap|columnGap|border\w*Radius)/.test(prop)) {
+      const value = node.initializer;
+      const numeric = ts.isPrefixUnaryExpression(value) ? value.operand : value;
+      if (ts.isNumericLiteral(numeric) && Number(numeric.text) !== 0) report(node, 'raw spacing');
+    }
+  }
+
+  if (ts.isPropertyAssignment(node)) {
+    const prop = node.name.text;
+    if (
+      /^(?:outline|border\w*(?:Color|Width|Style)|boxShadow|shadowColor)/.test(prop) &&
+      (isField || /focus/i.test(node.parent.parent.getText(file)))
+    )
+      report(node, 'focus cannot add a border');
+  }
+}
+
+function checkControl(node, { isField, file, report }) {
+  if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+    const tag = node.tagName.getText(file);
+    if (/^(?:Action|Row|Field)$/.test(tag)) {
+      const style = node.attributes.properties.find(
+        (prop) => ts.isJsxAttribute(prop) && prop.name.text === 'style',
+      );
+      if (style) checkTargetSize(style, report);
+    }
+    if (/(?:^|\.)TextInput$/.test(tag)) {
+      if (!isField) report(node, 'use the shared Field');
+      // A later spread must not re-enable the system editor or underline.
+      const attributes = new Map();
+      for (const attribute of node.attributes.properties) {
+        if (ts.isJsxSpreadAttribute(attribute)) attributes.clear();
+        else attributes.set(attribute.name.getText(file), attribute.initializer);
+      }
+      const fullscreen = attributes.get('disableFullscreenUI');
+      const underline = attributes.get('underlineColorAndroid');
+      if (
+        !attributes.has('disableFullscreenUI') ||
+        (fullscreen &&
+          !(
+            ts.isJsxExpression(fullscreen) &&
+            fullscreen.expression?.kind === ts.SyntaxKind.TrueKeyword
+          ))
+      ) {
+        report(node, 'disable fullscreen editing');
+      }
+      if (!underline || !ts.isStringLiteral(underline) || underline.text !== 'transparent') {
+        report(node, 'hide the Android underline');
+      }
+    }
+  }
 }
 
 function inspectFile(path, files, imports, errors) {
   const file = ts.createSourceFile(path, files.get(path), ts.ScriptTarget.Latest, true);
   const [area, feature] = path.split('/');
-  const report = (node, message) => errors.push(path + ':' + (1 + file.getLineAndCharacterOfPosition(node.getStart(file)).line) + ' ' + message);
+  const report = (node, message) =>
+    errors.push(
+      path +
+        ':' +
+        (1 + file.getLineAndCharacterOfPosition(node.getStart(file)).line) +
+        ' ' +
+        message,
+    );
   const isField = path === 'design/primitives/Field.tsx';
+  const context = { area, isField, file, report };
   if (!allowed[area]) report(file, 'unknown directory');
   if (path === 'i18n/messages.ts') translationProblems(file, report);
 
   function dependency(node, target) {
-    if (target.startsWith('.') || target.startsWith('@/')) {
+    if (target.startsWith('.') || target.startsWith('@/') || target.startsWith('src/')) {
       const resolved = resolveInternal(path, target, files);
       if (!resolved) return report(node, 'import outside source or missing file ' + target);
       imports.add(resolved);
       const [next, other] = resolved.split('/');
-      if (!allowed[area]?.includes(next) || (area === 'features' && next === area && feature !== other)) {
+      if (
+        !allowed[area]?.includes(next) ||
+        (area === 'features' && next === area && feature !== other)
+      ) {
         report(node, 'illegal dependency ' + resolved);
       }
       return;
     }
-    if (target === '@luce-ui/bot-avatar' && area !== 'avatar') report(node, 'Luce belongs in avatar');
-    if (/icon/i.test(target) && target !== 'lucide-react-native') report(node, 'use the shared icon family');
-    if (area !== 'bridge' && /^(?:expo-modules-core|roamie-|react-native\/Libraries|@react-native-async-storage)/.test(target)) {
+    const name = target
+      .split('/')
+      .slice(0, target.startsWith('@') ? 2 : 1)
+      .join('/');
+    if (!packages.has(name)) report(node, 'use an explicit mobile dependency ' + target);
+    if (name === '@luce-ui/bot-avatar' && area !== 'avatar') report(node, 'Luce belongs in avatar');
+    if (/icon/i.test(target) && target !== 'lucide-react-native')
+      report(node, 'use the shared icon family');
+    if (
+      area !== 'bridge' &&
+      /^(?:expo-modules-core|roamie-|react-native\/Libraries|@react-native-async-storage)/.test(
+        target,
+      )
+    ) {
       report(node, 'native bridge bypass');
     }
     if (/\.(?:css|scss|less)$/.test(target)) report(node, 'use design tokens');
@@ -83,62 +206,78 @@ function inspectFile(path, files, imports, errors) {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
       dependency(node, node.moduleSpecifier.text);
     }
-    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || node.expression.getText(file) === 'require')) {
+    if (
+      ts.isImportTypeNode(node) &&
+      ts.isLiteralTypeNode(node.argument) &&
+      ts.isStringLiteralLike(node.argument.literal)
+    ) {
+      dependency(node, node.argument.literal.text);
+    }
+    if (ts.isExternalModuleReference(node) && ts.isStringLiteral(node.expression)) {
+      dependency(node, node.expression.text);
+    }
+    if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        node.expression.getText(file) === 'require')
+    ) {
       const value = node.arguments[0];
-      if (value && ts.isStringLiteral(value)) dependency(node, value.text);
+      if (value && ts.isStringLiteralLike(value)) dependency(node, value.text);
       else report(node, 'unresolved dynamic import');
     }
-    if (area !== 'bridge' && ts.isIdentifier(node) && /^(?:NativeModules|TurboModuleRegistry|requireNativeModule|requireOptionalNativeModule|requireNativeView|fetch|WebSocket)$/.test(node.text)) {
+    if (
+      area !== 'bridge' &&
+      ts.isIdentifier(node) &&
+      /^(?:NativeModules|TurboModuleRegistry|requireNativeModule|requireOptionalNativeModule|requireNativeView|fetch|WebSocket)$/.test(
+        node.text,
+      )
+    ) {
       report(node, 'native bridge bypass');
     }
-    if (area !== 'design' && ts.isStringLiteralLike(node) &&
-        /^(?:#[\da-f]{3,8}$|(?:rgba?|hsla?)\(|white$|black$|transparent$)/i.test(node.text)) report(node, 'raw color');
-    if (area !== 'design' && ts.isPropertyAssignment(node)) {
-      const prop = node.name.getText(file).replace(/['"]/g, '');
-      if (['fontSize', 'fontFamily', 'fontWeight', 'lineHeight', 'letterSpacing'].includes(prop)) report(node, 'raw typography');
-      if (/^(?:padding|margin|gap|rowGap|columnGap|borderRadius)/.test(prop) && ts.isNumericLiteral(node.initializer) &&
-          node.initializer.text !== '0') report(node, 'raw spacing');
-    }
-    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-      if (/(?:^|\.)TextInput$/.test(node.tagName.getText(file))) {
-        if (!isField) report(node, 'use the shared Field');
-        // A later spread must not re-enable the system editor or underline.
-        const attributes = new Map();
-        for (const attribute of node.attributes.properties) {
-          if (ts.isJsxSpreadAttribute(attribute)) attributes.clear();
-          else attributes.set(attribute.name.getText(file), attribute.initializer);
-        }
-        const fullscreen = attributes.get('disableFullscreenUI');
-        const underline = attributes.get('underlineColorAndroid');
-        if (!attributes.has('disableFullscreenUI') ||
-            (fullscreen && !(ts.isJsxExpression(fullscreen) && fullscreen.expression?.kind === ts.SyntaxKind.TrueKeyword))) {
-          report(node, 'disable fullscreen editing');
-        }
-        if (!underline || !ts.isStringLiteral(underline) || underline.text !== 'transparent') {
-          report(node, 'hide the Android underline');
-        }
-      }
-    }
-    if (ts.isPropertyAssignment(node)) {
-      const prop = node.name.getText(file).replace(/['"]/g, '');
-      if (/^(?:outline|border(?:Color|Width|Style))/.test(prop) &&
-          (isField || /focus/i.test(node.parent.parent.getText(file)))) report(node, 'focus cannot add a border');
-    }
+    checkPresentation(node, context);
+    checkControl(node, context);
     if (ts.isImportDeclaration(node) && node.moduleSpecifier.text === 'react-native') {
       const specifiers = node.importClause?.namedBindings;
-      if (specifiers && ts.isNamedImports(specifiers)) for (const binding of specifiers.elements) {
-        const original = (binding.propertyName ?? binding.name).text;
-        if (original === 'TextInput' && (!isField || binding.name.text !== original)) report(binding, 'use the shared Field');
-        if (area !== 'design' && /^(?:Text|TextInput|Pressable|Touchable.*|Button)$/.test(original)) report(binding, 'use a shared primitive');
+      if (node.importClause?.name || (specifiers && ts.isNamespaceImport(specifiers))) {
+        report(node, 'use named React Native imports');
       }
+      if (specifiers && ts.isNamedImports(specifiers))
+        for (const binding of specifiers.elements) {
+          const original = (binding.propertyName ?? binding.name).text;
+          if (original === 'TextInput' && (!isField || binding.name.text !== original))
+            report(binding, 'use the shared Field');
+          if (
+            area !== 'design' &&
+            /^(?:Text|TextInput|Pressable|Touchable.*|Button)$/.test(original)
+          )
+            report(binding, 'use a shared primitive');
+        }
     }
     if (ts.isJsxText(node) && node.getText(file).trim()) report(node, 'untranslated text');
-    if (ts.isJsxAttribute(node) && /^(?:accessibilityLabel|accessibilityHint|placeholder|title|label|detail|message)$/.test(node.name.getText(file))) {
+    if (
+      ts.isJsxAttribute(node) &&
+      /^(?:accessibilityLabel|accessibilityHint|placeholder|title|label|detail|message)$/.test(
+        node.name.getText(file),
+      )
+    ) {
       const value = node.initializer;
-      if (value && (ts.isStringLiteral(value) || (ts.isJsxExpression(value) && value.expression && ts.isStringLiteralLike(value.expression)))) report(node, 'untranslated attribute');
+      if (
+        value &&
+        (ts.isStringLiteral(value) ||
+          (ts.isJsxExpression(value) &&
+            value.expression &&
+            ts.isStringLiteralLike(value.expression)))
+      )
+        report(node, 'untranslated attribute');
     }
-    if (ts.isJsxExpression(node) && !ts.isJsxAttribute(node.parent) && node.expression &&
-        ts.isStringLiteralLike(node.expression) && /[\p{L}]/u.test(node.expression.text)) report(node, 'untranslated expression');
+    if (
+      ts.isJsxExpression(node) &&
+      !ts.isJsxAttribute(node.parent) &&
+      node.expression &&
+      ts.isStringLiteralLike(node.expression) &&
+      /[\p{L}]/u.test(node.expression.text)
+    )
+      report(node, 'untranslated expression');
     ts.forEachChild(node, visit);
   }
   visit(file);
@@ -170,8 +309,15 @@ export function verifySources(files) {
 
 if (process.argv[1] && resolve(process.argv[1]) === here) {
   const directory = join(root, 'src');
-  const paths = readdirSync(directory, { recursive: true }).filter((path) => /\.(tsx?|json)$/.test(path)).sort();
-  const files = new Map(paths.map((path) => [relative(directory, join(directory, path)).replaceAll('\\', '/'), readFileSync(join(directory, path), 'utf8')]));
+  const paths = readdirSync(directory, { recursive: true })
+    .filter((path) => /\.(tsx?|json)$/.test(path))
+    .sort();
+  const files = new Map(
+    paths.map((path) => [
+      relative(directory, join(directory, path)).replaceAll('\\', '/'),
+      readFileSync(join(directory, path), 'utf8'),
+    ]),
+  );
   const errors = verifySources(files);
   if (!files.has('i18n/messages.ts')) errors.push('missing translation catalog');
   if (errors.length) {
