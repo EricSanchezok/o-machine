@@ -8,7 +8,7 @@ import test from 'node:test';
 import { URL } from 'node:url';
 import config from '../../app.config';
 import { palettes, size, typography } from '../../src/design/tokens';
-import { formatBytes, selectLanguage, translator } from '../../src/i18n/locale';
+import { fileTypeLabel, formatBytes, selectLanguage, translator } from '../../src/i18n/locale';
 
 test('chooses the same supported language as the system extensions', () => {
   const cases = readFileSync(new URL('../shared/languages.tsv', import.meta.url), 'utf8')
@@ -27,6 +27,15 @@ test('interpolates translated text and formats byte counts', () => {
   assert.equal(translator('en')('ask', { name: '{A}' }), 'Message {A}');
   assert.match(translator('zh-Hans')('ask', { name: '$&' }), /\$&/);
   assert.equal(formatBytes(1536, 'en'), '1.5 KB');
+  assert.equal(formatBytes(1_000, 'en'), '1 KB');
+  assert.equal(formatBytes(2_703_360, 'zh-Hans'), '2.7 MB');
+  assert.equal(formatBytes(0, 'en'), '0 B');
+});
+
+test('file labels stay readable and never expose raw MIME parameters', () => {
+  assert.equal(translator('zh-Hans')(fileTypeLabel('Text/Plain; charset=utf-8')), '文本文档');
+  assert.equal(translator('en')(fileTypeLabel('application/pdf')), 'PDF document');
+  assert.equal(translator('en')(fileTypeLabel('application/octet-stream; name=x')), 'File');
 });
 
 function luminance(hex: string) {

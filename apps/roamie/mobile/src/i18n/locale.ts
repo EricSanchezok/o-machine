@@ -37,10 +37,30 @@ export function translator(language: Language) {
   };
 }
 
+// Show a readable label without passing MIME parameters through to the UI.
+// Opening a file still uses its original media type at the native boundary.
+export function fileTypeLabel(mime: string) {
+  const type = mime.split(';', 1)[0].trim().toLowerCase();
+  if (type === 'application/pdf') return 'filePdf';
+  switch (type.split('/', 1)[0]) {
+    case 'image':
+      return 'fileImage';
+    case 'text':
+      return 'fileText';
+    case 'video':
+      return 'fileVideo';
+    case 'audio':
+      return 'fileAudio';
+    default:
+      return 'fileOther';
+  }
+}
+
 export function formatBytes(bytes: number, language: Language): string {
-  const order = Math.max(0, Math.min(3, Math.floor(Math.log2(Math.max(1, bytes)) / 10)));
+  // Use decimal file sizes, in the same units as the system picker.
+  const order = Math.min(3, Math.floor(Math.log10(Math.max(1, bytes)) / 3));
   const value = new Intl.NumberFormat(language, { maximumFractionDigits: 1 }).format(
-    bytes / 1024 ** order,
+    bytes / 1000 ** order,
   );
   return [value, ['B', 'KB', 'MB', 'GB'][order]].join(' ');
 }

@@ -5,15 +5,16 @@
 import { MoreHorizontal } from 'lucide-react-native';
 import { useState } from 'react';
 import { View } from 'react-native';
-import type { Part, PendingFile } from '../../bridge/types';
+import type { Part } from '../../bridge/types';
 import { Markdown } from '../../design/markdown/Markdown';
 import { Action } from '../../design/primitives/Action';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
 import { radius, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
-import { formatBytes } from '../../i18n/locale';
-import { Attachment, AttachmentLabel } from './Attachment';
+import { fileTypeLabel } from '../../i18n/locale';
+import { Attachment, StagedAttachment } from './Attachment';
+import type { DisplayPart } from './outbox';
 
 export function textOf(parts: Part[]) {
   return parts
@@ -23,8 +24,6 @@ export function textOf(parts: Part[]) {
     .filter(Boolean)
     .join('\n');
 }
-
-export type DisplayPart = Part | { kind: 'staged'; file: PendingFile };
 
 export function MessageBody({
   parts,
@@ -44,7 +43,7 @@ export function MessageBody({
   open?: () => void;
 }) {
   const { colors } = useTheme();
-  const { t, language } = useLanguage();
+  const { t } = useLanguage();
   const firstFile = parts.findIndex((part) => part.kind === 'blob');
   const hasMedia = firstFile >= 0 || parts.some((part) => part.kind === 'staged');
   const fileActions = open && !parts.some((part) => part.kind === 'text' && part.text.trim());
@@ -89,11 +88,11 @@ export function MessageBody({
             );
           if (part.kind === 'staged') {
             return (
-              <AttachmentLabel
+              <StagedAttachment
                 key={key}
-                name={part.file.name ?? t('attachment')}
-                mime={part.file.mime}
-                detail={formatBytes(part.file.size_bytes, language)}
+                generation={generation}
+                file={part.file}
+                upload={part.upload}
               />
             );
           }
@@ -104,7 +103,7 @@ export function MessageBody({
                 key={key}
                 name={name ?? t('attachment')}
                 mime={mime}
-                detail={mime}
+                detail={t(fileTypeLabel(mime))}
                 generation={generation}
                 kind="blob"
                 id={blob_id}

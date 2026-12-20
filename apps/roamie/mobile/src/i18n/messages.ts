@@ -157,6 +157,8 @@ export const messages = {
     'This draft changed elsewhere. Reopen it to see the latest version.',
     '草稿已在别处更改，请重新打开查看最新内容。',
   ],
+  retryNamedUpload: ['Retry uploading {name}', '重新上传{name}'],
+  verifyingUpload: ['Waiting for the upload receipt', '正在确认上传结果'],
 
   // Bots and progress
   idle: ['Idle', '空闲'],
@@ -594,6 +596,10 @@ export const messages = {
   // Recording and attachment errors
   audioEmpty: ['No speech detected. Try recording again.', '没有检测到说话声，请重新录音。'],
   invalidMedia: ['Check the file size and format, then try again.', '请检查文件大小和格式后重试。'],
+  mediaTooLarge: [
+    'This file is too large. Choose a smaller file.',
+    '文件超过大小限制，请选择更小的文件。',
+  ],
 
   // Conversation progress
   conversationDetails: ['Conversation details', '对话详情'],
@@ -677,4 +683,12 @@ export const messages = {
     '放弃这部手机上的草稿？此操作无法撤销。',
   ],
   viewClosedReceipt: ['View unconfirmed instruction', '查看未确认的指令'],
+
+  // Attachment descriptions
+  fileImage: ['Image', '图片'],
+  fileText: ['Text document', '文本文档'],
+  fileVideo: ['Video', '视频'],
+  fileAudio: ['Audio', '音频'],
+  filePdf: ['PDF document', 'PDF 文档'],
+  fileOther: ['File', '文件'],
 } as const satisfies Record<string, readonly [string, string]>;

@@ -12,8 +12,6 @@ import {
   MoreHorizontal,
   PhoneOff,
   Reply,
-  RotateCw,
-  Trash2,
   Volume2,
 } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
@@ -30,7 +28,9 @@ import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { Composer } from './Composer';
-import { type DisplayPart, MessageBody, textOf } from './MessageBody';
+import { MessageBody, textOf } from './MessageBody';
+import { outboxRows } from './outbox';
+import { PendingMessage } from './PendingMessage';
 import { TurnDetails } from './TurnDetails';
 import { placeTurns } from './turns';
 import { useConversationList } from './useConversationList';
@@ -74,6 +74,7 @@ export function ChatScreen({
   const activeBots = bots.filter((bot) => bot.status === 'running');
   const progressCount = turns.length + activeBots.length;
   const turnPlacements = placeTurns(session);
+  const { rows: pendingRows } = outboxRows(pending, uploads);
   const status =
     environment.network === 'offline'
       ? 'offline'
@@ -262,92 +263,14 @@ export function ChatScreen({
           ListHeaderComponent={
             <View style={{ gap: space.medium }}>
               {earlierPage?.before === null && loadEarlier}
-              {pending.map(({ message, delivery, staged_files: staged }) => {
-                const id = message.local_message_id;
-                const parts: DisplayPart[] = message.content.text
-                  ? [{ kind: 'text', text: message.content.text }]
-                  : [];
-                for (const item of message.content.attachments) {
-                  if (item.state === 'uploaded') {
-                    parts.push({ kind: 'blob', blob: item.blob });
-                  } else {
-                    const file = staged[item.attachment_id];
-                    parts.push(
-                      file ? { kind: 'staged', file } : { kind: 'text', text: t('attachment') },
-                    );
-                  }
-                }
-                return (
-                  <View key={id} style={{ gap: space.tiny }}>
-                    <MessageBody
-                      user
-                      generation={generation}
-                      parts={parts}
-                      quote={quote(message.reply_to)}
-                    />
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'flex-end',
-                      }}
-                    >
-                      <Text
-                        variant="caption"
-                        tone={delivery.state === 'rejected' ? 'danger' : 'secondary'}
-                      >
-                        {t(delivery.state)}
-                      </Text>
-                      {(delivery.state === 'queued' || delivery.state === 'rejected') && (
-                        <Action
-                          icon={Trash2}
-                          iconOnly
-                          label={t('discard')}
-                          onPress={() =>
-                            showDialog(t('discard'), t('discardMessage'), [
-                              { text: t('cancel'), style: 'cancel' },
-                              {
-                                text: t('discard'),
-                                style: 'destructive',
-                                onPress: () =>
-                                  run(() =>
-                                    request(generation, 'discard_message', { message: id }),
-                                  ),
-                              },
-                            ])
-                          }
-                        />
-                      )}
-                    </View>
-                    {uploads
-                      .filter((upload) => upload.message === id)
-                      .map((upload) =>
-                        upload.error ? (
-                          <Action
-                            key={upload.attachment}
-                            icon={RotateCw}
-                            tone="surface"
-                            label={t('retryUpload')}
-                            onPress={() =>
-                              run(() =>
-                                request(generation, 'retry_upload', {
-                                  message: id,
-                                  attachment: upload.attachment,
-                                }),
-                              )
-                            }
-                          />
-                        ) : (
-                          <Text key={upload.attachment} variant="caption" tone="secondary">
-                            {t('progress', {
-                              percent: Math.floor((100 * upload.bytes) / Math.max(upload.total, 1)),
-                            })}
-                          </Text>
-                        ),
-                      )}
-                  </View>
-                );
-              })}
+              {pendingRows.map((row) => (
+                <PendingMessage
+                  key={row.id}
+                  row={row}
+                  generation={generation}
+                  quote={quote(row.replyTo)}
+                />
+              ))}
             </View>
           }
         />

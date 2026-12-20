@@ -4,7 +4,6 @@
 
 import { HardDrive, RefreshCw, Share2 } from 'lucide-react-native';
 import { useCallback } from 'react';
-import { View } from 'react-native';
 import { native, request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
 import { useCommand, useResource } from '../../bridge/operations';
@@ -13,9 +12,10 @@ import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
-import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatBytes } from '../../i18n/locale';
+import { StagedAttachment } from './Attachment';
+import { outboxRows } from './outbox';
 import { ProgressChoice } from './ProgressChoice';
 
 export function ConversationDetailsScreen({ home, back }: { home: ActiveHome; back: () => void }) {
@@ -24,6 +24,7 @@ export function ConversationDetailsScreen({ home, back }: { home: ActiveHome; ba
   const { run, busy } = useCommand();
   const { generation, environment, pending } = home.session;
   const control = environment.planes.control;
+  const { transfers } = outboxRows(pending, home.uploads);
   const cache = useResource(useCallback(() => native.mediaCacheBytes(home.active), [home.active]));
   const usage = useResource(
     useCallback(
@@ -87,33 +88,15 @@ export function ConversationDetailsScreen({ home, back }: { home: ActiveHome; ba
         )}
         {!!home.failure && <Text tone="danger">{t(failureTitle(home.failure))}</Text>}
       </Group>
-      {home.uploads.length > 0 && (
+      {transfers.length > 0 && (
         <Group title={t('uploads')}>
-          {home.uploads.map((upload) => (
-            <View key={upload.attachment} style={{ gap: space.small }}>
-              <Text>
-                {upload.error
-                  ? t(failureTitle(upload.error))
-                  : new Intl.NumberFormat(language, { style: 'percent' }).format(
-                      upload.bytes / Math.max(upload.total, 1),
-                    )}
-              </Text>
-              {!!upload.error && (
-                <Action
-                  tone="surface"
-                  label={t('retryUpload')}
-                  disabled={busy}
-                  onPress={() =>
-                    void run(() =>
-                      request(generation, 'retry_upload', {
-                        message: upload.message,
-                        attachment: upload.attachment,
-                      }),
-                    )
-                  }
-                />
-              )}
-            </View>
+          {transfers.map(({ file, upload }) => (
+            <StagedAttachment
+              key={`${upload.message}/${upload.attachment}`}
+              generation={generation}
+              file={file}
+              upload={upload}
+            />
           ))}
         </Group>
       )}
