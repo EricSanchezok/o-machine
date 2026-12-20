@@ -39,6 +39,8 @@ fn fixed_visible_text_and_single_opaque_hint_on_apple_and_google() {
         let google = message::fcm(&address, &alert, 90);
         let message = &google["message"];
         assert_eq!(apple["aps"]["alert"]["body"], language.body());
+        assert_eq!(apple["aps"]["mutable-content"], 1);
+        assert!(apple["aps"].get("content-available").is_none());
         assert_eq!(apple["roamie_hint"], alert.hint);
         assert_eq!(message["notification"]["body"], language.body());
         assert_eq!(message["token"], address.token);

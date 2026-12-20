@@ -36,8 +36,8 @@ class RoamieCoreBridgeModule : Module() {
     private val application get() = appContext.reactContext?.applicationContext as? Application
         ?: throw HostFailure("unavailable")
     private val preferences get() = application.getSharedPreferences("roamie.preferences", 0)
-    private val files get() = Incoming.files(application)
-    private val input by lazy { DeviceInput(files) { appContext.currentActivity ?: throw HostFailure("unavailable") } }
+    private val media get() = Incoming.files(application)
+    private val input by lazy { DeviceInput(media) { appContext.currentActivity ?: throw HostFailure("unavailable") } }
     private val bots = BotFocus { generation, bot, opening, timeline ->
         emit("process", mapOf("generation" to generation, "bot" to bot, "opening" to opening, "timeline" to timeline))
     }
@@ -134,24 +134,24 @@ class RoamieCoreBridgeModule : Module() {
                 val share = Incoming.claimShare(id)
                 try {
                     if (generation != null) host.withSession(generation) { session ->
-                        files.sendShare(session, share, bot, original)
+                        media.sendShare(session, share, bot, original)
                     }
                 } finally {
-                    share.fileIds.forEach(files::release)
+                    share.fileIds.forEach(media::release)
                 }
                 Unit
             }
         }
-        AsyncFunction("preference") { name: String, value: String ->
-            val valid = when (name) {
+        AsyncFunction("preference") { key: String, value: String ->
+            val valid = when (key) {
                 "appearance" -> value in listOf("light", "dark", "system")
                 "language" -> value in listOf("en", "zh-Hans", "system")
                 "voiceInput" -> value in listOf("audio_message", "dictation")
                 else -> false
             }
             if (!valid) throw HostFailure("unavailable")
-            preferences.edit().putString(name, value).apply()
-            if (name == "language") notifications.refresh(languageChanged = true)
+            preferences.edit().putString(key, value).apply()
+            if (key == "language") notifications.refresh(languageChanged = true)
         }
         AsyncFunction("previewPairing") Coroutine { source: String, entry: String? ->
             deviceOperation {
@@ -169,19 +169,19 @@ class RoamieCoreBridgeModule : Module() {
                 }
             }
         }
-        AsyncFunction("activate") Coroutine { id: String ->
+        AsyncFunction("activate") Coroutine { instance: String ->
             deviceOperation {
                 speech.suspendAudio()
                 bots.clear()
-                host.choose(id, false)
+                host.choose(instance, false)
             }
         }
-        AsyncFunction("removePairing") Coroutine { id: String ->
+        AsyncFunction("removePairing") Coroutine { instance: String ->
             deviceOperation {
                 speech.suspendAudio()
                 bots.clear()
-                host.choose(id, true)
-                notifications.forget(id)
+                host.choose(instance, true)
+                notifications.forget(instance)
             }
         }
         AsyncFunction("notificationSettings") Coroutine { generation: String ->
@@ -205,11 +205,11 @@ class RoamieCoreBridgeModule : Module() {
                 if (open) notifications.resolve(hint) else null
             }
         }
-        AsyncFunction("screenAction") Coroutine { generation: String, action: String ->
-            deviceOperation { host.withSession(generation) { it.screenAction(action) } }
+        AsyncFunction("screenAction") Coroutine { generation: String, request: String ->
+            deviceOperation { host.withSession(generation) { it.screenAction(request) } }
         }
-        AsyncFunction("bot") Coroutine { generation: String, id: String, command: String, argument: String ->
-            deviceOperation { host.withSession(generation) { bots.command(it, id, command, argument) } }
+        AsyncFunction("bot") Coroutine { generation: String, bot: String, command: String, argument: String ->
+            deviceOperation { host.withSession(generation) { bots.command(it, bot, command, argument) } }
         }
         AsyncFunction("pick") Coroutine { source: String ->
             deviceOperation {
@@ -217,19 +217,19 @@ class RoamieCoreBridgeModule : Module() {
                 input.pick(source)
             }
         }
-        Function("releaseFile") { id: String -> files.release(id) }
+        Function("releaseFile") { id: String -> media.release(id) }
         AsyncFunction("openFile") Coroutine { generation: String, kind: String, id: String, mime: String, name: String ->
-            deviceOperation { host.withSession(generation) { files.open(it, kind, id, mime, name) } }
+            deviceOperation { host.withSession(generation) { media.open(it, kind, id, mime, name) } }
         }
-        AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, ids: List<String>, original: Boolean ->
+        AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, files: List<String>, original: Boolean ->
             deviceOperation {
                 host.withSession(generation) { session ->
-                    val media = files.stage(ids, revision, original)
+                    val staged = media.stage(files, revision, original)
                     if (bot == null) {
-                        session.enqueueComposition(revision, media)
+                        session.enqueueComposition(revision, staged)
                     } else {
                         val thread = bots.thread(generation, bot)
-                        thread.sendComposition(revision, files.upload(thread, media))
+                        thread.sendComposition(revision, media.upload(thread, staged))
                     }
                     Unit
                 }

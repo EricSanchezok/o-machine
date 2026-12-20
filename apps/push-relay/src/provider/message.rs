@@ -13,7 +13,11 @@ pub const ANDROID_CHANNEL: &str = "roamie.activity";
 
 pub fn apns(alert: &Alert) -> Value {
     json!({
-        "aps":{"alert":{"title":alert.language.title(),"body":alert.language.body()},"sound":"default"},
+        "aps":{
+            "alert":{"title":alert.language.title(),"body":alert.language.body()},
+            "sound":"default",
+            "mutable-content":1
+        },
         "roamie_hint":alert.hint
     })
 }

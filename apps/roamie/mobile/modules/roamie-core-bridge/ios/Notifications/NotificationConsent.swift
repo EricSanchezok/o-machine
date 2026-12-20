@@ -1,0 +1,68 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import Foundation
+
+struct NotificationChoice: Codable, Equatable, Sendable {
+    enum Phase: String, Codable, Sendable {
+        case requesting, ready, refresh, failed
+    }
+    let id: UUID
+    let namespace: String
+    let phase: Phase
+    let changedAt: Date
+    let chinese: Bool
+
+    func displayedPhase(now: Date) -> Phase {
+        if phase == .requesting && !(0...30).contains(now.timeIntervalSince(changedAt)) { return .failed }
+        return phase
+    }
+}
+
+/// No address, device token or OMS credential is persisted in preferences.
+/// A registration callback may complete after an explicit disable or replacement.
+@MainActor
+final class NotificationConsent {
+    private static let key = "roamie.push.consent"
+    private let preferences: UserDefaults
+    private var choices: [String: NotificationChoice]
+
+    init(_ preferences: UserDefaults) {
+        self.preferences = preferences
+        choices = preferences.data(forKey: Self.key).flatMap {
+            try? JSONDecoder().decode([String: NotificationChoice].self, from: $0)
+        } ?? [:]
+    }
+
+    var isEmpty: Bool { choices.isEmpty }
+
+    func choice(for instance: String) -> NotificationChoice? { choices[instance] }
+
+    func request(for instance: String, namespace: String, chinese: Bool) throws -> NotificationChoice {
+        if let existing = choices[instance], existing.namespace != namespace {
+            throw HostFailure.notificationDisableFirst
+        }
+        let choice = NotificationChoice(id: UUID(), namespace: namespace, phase: .requesting,
+                                        changedAt: Date(), chinese: chinese)
+        choices[instance] = choice
+        persist()
+        return choice
+    }
+
+    func finish(for instance: String, request: UUID, phase: NotificationChoice.Phase) {
+        guard let choice = choices[instance], choice.id == request, choice.phase == .requesting else { return }
+        choices[instance] = NotificationChoice(id: request, namespace: choice.namespace, phase: phase,
+                                               changedAt: Date(), chinese: choice.chinese)
+        persist()
+    }
+
+    func forget(_ instance: String) {
+        choices.removeValue(forKey: instance)
+        persist()
+    }
+
+    private func persist() {
+        preferences.set(try? JSONEncoder().encode(choices), forKey: Self.key)
+    }
+}

@@ -2,4 +2,224 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Thin Swift Expo Module calling `RoamieCore.xcframework` UniFFI bindings and iOS Keychain.
+import ExpoModulesCore
+import UIKit
+
+/// Expo may call synchronous gesture functions on its JS thread. HoldGesture
+/// is lock-protected. All other mutable state is confined to MainActor.
+public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
+    private let hold = HoldGesture()
+    @MainActor private var device: DeviceHost?
+    @MainActor private var closed = false
+
+    public func definition() -> ModuleDefinition {
+        Name("RoamieCoreBridge")
+        Events("changed", "entry", "process", "audio", "notifications")
+        OnDestroy { [self] in
+            Task { @MainActor in
+                closed = true
+                let previous = device
+                device = nil
+                await previous?.shutdown()
+            }
+        }
+
+        AsyncFunction("initialize") { (promise: Promise) in
+            self.perform(promise) { try await $0.initialize() }
+        }
+        AsyncFunction("readHome") { (promise: Promise) in
+            self.perform(promise) { try await $0.runtime.current().homeView() }
+        }
+        AsyncFunction("nextEntry") { (promise: Promise) in
+            self.perform(promise) { try await $0.entries.next(media: $0.media) }
+        }
+        AsyncFunction("preference") { (key: String, value: String, promise: Promise) in
+            self.perform(promise) {
+                try await $0.setPreference(key, value: value)
+                return nil
+            }
+        }
+        AsyncFunction("previewPairing") { (source: String, entry: String?, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.entries.preview(source: source, entry: entry, presenter: self.presenter())
+            }
+        }
+        AsyncFunction("resolvePairing") { (id: String, accept: Bool, promise: Promise) in
+            self.perform(promise) {
+                try await $0.resolvePairing(id: id, accept: accept)
+                return nil
+            }
+        }
+        AsyncFunction("activate") { (instance: String, promise: Promise) in
+            self.perform(promise) {
+                try await $0.select(instance, remove: false)
+                return nil
+            }
+        }
+        AsyncFunction("removePairing") { (instance: String, promise: Promise) in
+            self.perform(promise) {
+                try await $0.select(instance, remove: true)
+                return nil
+            }
+        }
+
+        AsyncFunction("screenAction") { (generation: String, request: String, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.runtime.withSession(generation) { try await $0.screenAction(request: request) }
+            }
+        }
+        AsyncFunction("bot") { (generation: String, bot: String, command: String, argument: String, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.runtime.withSession(generation) {
+                    try await device.bots.command(session: $0, id: bot, action: command, argument: argument)
+                }
+            }
+        }
+        AsyncFunction("submit") { (generation: String, bot: String?, revision: String, files: [String],
+                                   original: Bool, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.submit(generation: generation, bot: bot, revision: revision,
+                                        files: files, original: original)
+                return nil
+            }
+        }
+        AsyncFunction("pick") { (source: String, promise: Promise) in
+            self.perform(promise) { device in
+                guard let batch = try await device.picker.pick(source: source, from: self.presenter()) else { return [] }
+                return try await device.media.accept(batch).map(\.display)
+            }
+        }
+        Function("releaseFile") { (id: String) in
+            _ = Task { @MainActor [self] in await device?.media.release(id) }
+        }
+        AsyncFunction("openFile") { (generation: String, kind: String, id: String, mime: String,
+                                     name: String, promise: Promise) in
+            self.perform(promise) { device in
+                let presenter = try self.presenter()
+                try await device.runtime.withSession(generation) { session in
+                    let file = try await device.media.preview(session: session, kind: kind, id: id, mime: mime)
+                    guard (try? device.runtime.session(generation)) != nil else {
+                        try? FileManager.default.removeItem(at: file)
+                        throw HostFailure.staleSession
+                    }
+                    try DocumentPreview.show(file, name: name, from: presenter)
+                }
+                return nil
+            }
+        }
+        AsyncFunction("resolveShare") { (id: String, generation: String?, bot: String?,
+                                         original: Bool, promise: Promise) in
+            self.perform(promise) {
+                try await $0.resolveShare(id: id, generation: generation, bot: bot, original: original)
+                return nil
+            }
+        }
+
+        Function("setHeld") { (token: String?) in self.hold.set(token) }
+        AsyncFunction("voice") { (generation: String, command: String, argument: String, promise: Promise) in
+            self.perform(promise) { device in
+                if ["hands_free", "dictation", "audio_message", "unmute"].contains(command) {
+                    _ = try device.runtime.session(generation)
+                    try await device.lifecycle.requireMicrophone()
+                }
+                try await device.voice.command(generation: generation, action: command, argument: argument)
+                return nil
+            }
+        }
+        AsyncFunction("speechTarget") { (generation: String, promise: Promise) in
+            self.perform(promise) { device in
+                try device.voice.preferred(device.runtime.session(generation))
+            }
+        }
+        AsyncFunction("selectSpeech") { (generation: String, namespace: String?, promise: Promise) in
+            self.perform(promise) { device in
+                try device.voice.select(device.runtime.session(generation), namespace: namespace)
+                return nil
+            }
+        }
+        AsyncFunction("previewVoice") { (generation: String, namespace: String, voice: String,
+                                         chinese: Bool, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.runtime.withSession(generation) {
+                    try await device.voice.preview($0, namespace: namespace, voice: voice, chinese: chinese)
+                }
+                return nil
+            }
+        }
+
+        AsyncFunction("notificationSettings") { (generation: String, promise: Promise) in
+            self.perform(promise) { try await $0.notifications.settings(generation: generation) }
+        }
+        AsyncFunction("enableNotifications") { (generation: String, namespace: String, distributor: String?,
+                                                promise: Promise) in
+            self.perform(promise) {
+                try await $0.notifications.enable(generation: generation, namespace: namespace, distributor: distributor)
+                return nil
+            }
+        }
+        AsyncFunction("disableNotifications") { (generation: String, promise: Promise) in
+            self.perform(promise) { try await $0.notifications.disable(generation: generation) }
+        }
+        AsyncFunction("updateNotificationPreferences") { (generation: String, preferences: String, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.runtime.withSession(generation) {
+                    try await $0.updateNotificationPreferences(preferences: preferences)
+                }
+                return nil
+            }
+        }
+        AsyncFunction("resolveNotification") { (id: String, open: Bool, promise: Promise) in
+            self.perform(promise) { device in
+                let hint = try device.entries.takeNotification(id)
+                guard open else { return nil }
+                return try await device.notifications.resolve(hint)
+            }
+        }
+
+        AsyncFunction("copyText") { (text: String, promise: Promise) in
+            self.perform(promise) { _ in
+                UIPasteboard.general.string = text
+                return nil
+            }
+        }
+        AsyncFunction("shareDiagnostics") { (generation: String, promise: Promise) in
+            self.perform(promise) {
+                try await $0.shareDiagnostics(generation, from: self.presenter())
+                return nil
+            }
+        }
+        Function("openSettings") {
+            _ = Task { @MainActor in
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    await UIApplication.shared.open(url)
+                }
+            }
+        }
+    }
+
+    @MainActor private func presenter() throws -> UIViewController {
+        guard let presenter = appContext?.utilities?.currentViewController() else { throw HostFailure.unavailable }
+        return presenter
+    }
+
+    /// Keep platform errors, secrets and paths out of the JavaScript rejection.
+    private func perform(_ promise: Promise, _ action: @escaping @MainActor (DeviceHost) async throws -> Any?) {
+        Task { @MainActor [self] in
+            do {
+                guard !closed else { throw HostFailure.closed }
+                if device == nil {
+                    device = try DeviceHost(hold: hold) { [weak self] event, fields in
+                        guard let self, !self.closed else { return }
+                        self.sendEvent(event, fields)
+                    }
+                }
+                guard let device else { throw HostFailure.closed }
+                let result = try await action(device)
+                promise.resolve(result)
+            } catch {
+                let code = error is ImportFailure ? "invalid_attachment" : HostFailure.code(for: error)
+                promise.reject(code, "Roamie could not complete the request.")
+            }
+        }
+    }
+}

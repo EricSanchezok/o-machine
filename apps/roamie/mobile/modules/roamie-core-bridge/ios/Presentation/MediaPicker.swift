@@ -99,6 +99,10 @@ final class MediaPicker: NSObject, UINavigationControllerDelegate, UIImagePicker
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { cancel(controller) }
     func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { cancel(picker) }
 
+    func stop() {
+        if let current { cancel(current) }
+    }
+
     private func cancel(_ controller: UIViewController) {
         guard controller === current, let pending else { return }
         self.pending = nil

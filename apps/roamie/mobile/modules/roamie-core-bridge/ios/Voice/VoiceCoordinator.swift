@@ -11,7 +11,7 @@ import o_machine_roamie_ffi
 @MainActor
 final class VoiceCoordinator {
     let inbox = VoiceInbox()
-    nonisolated let hold = HoldGesture()
+    nonisolated let hold: HoldGesture
     private let host: RuntimeHost
     private let device: any VoiceHardware
     private let preferences: UserDefaults
@@ -25,7 +25,9 @@ final class VoiceCoordinator {
     private var level = 0.0
     var publish: (([String: Any]) -> Void)?
 
-    init(host: RuntimeHost, device: any VoiceHardware, preferences: UserDefaults = .standard) {
+    init(host: RuntimeHost, device: any VoiceHardware, preferences: UserDefaults = .standard,
+         hold: HoldGesture = HoldGesture()) {
+        self.hold = hold
         self.host = host
         self.preferences = preferences
         self.device = device

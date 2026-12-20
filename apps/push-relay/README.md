@@ -44,6 +44,8 @@ The SQLite database and its WAL belong to one stateful deployment. Back up with 
 
 Upgrade relays before rolling out new FCM clients. New Android registrations set `fcm_target` to `installation_id`, so HTTP v1 uses `message.fid`. Existing addresses omit this field and retain `message.token`. Never infer the target type from the identifier bytes. FCM invalidates the prior registration token when a device migrates. The new route needs its own challenge.
 
+An [APNs alert](https://developer.apple.com/documentation/UserNotifications/generating-a-remote-notification) contains a generic title and body, sound and `mutable-content`. The iOS service extension can localize it offline before delivery. The original remains safe to display if the extension times out. The only routing data is the opaque `roamie_hint`. Background content fetch is never requested.
+
 To rotate a provider account, replace the private file atomically, run `check`, restart the service and confirm an enrollment and a single delivery. Retire the old account after verification. Keep the matching app build available. Credential changes that invalidate device addresses require registration again.
 
 The relay persists encrypted addresses, capability verifiers, expiry times and bounded idempotency records. A pending challenge lasts five minutes. A confirmed grant lasts thirty days. A timeout after a possible platform submission remains unknown. Only explicit non-acceptance can be retried within the dispatch window. The receiver independently checks expiry and authenticates with OMS before navigation. Provider acceptance alone gives no evidence of device display or opening.

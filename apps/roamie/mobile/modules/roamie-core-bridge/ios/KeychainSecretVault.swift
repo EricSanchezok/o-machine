@@ -8,14 +8,8 @@ import Security
 import o_machine_roamie_ffi
 #endif
 
-/// The host supplies the same entitlement-backed access group in the app and its extensions.
+/// Only the containing application has access. Extensions consume public hints and app-group files.
 final class KeychainSecretVault: SecretVaultBridge {
-    private let accessGroup: String?
-
-    init(accessGroup: String? = nil) {
-        self.accessGroup = accessGroup
-    }
-
     func read(account: String) throws -> Data? {
         var query = identity(account)
         query[kSecReturnData] = true
@@ -52,14 +46,12 @@ final class KeychainSecretVault: SecretVaultBridge {
     }
 
     private func identity(_ account: String) -> [CFString: Any] {
-        var query: [CFString: Any] = [
+        [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: "dev.omachine.roamie.credentials",
             kSecAttrAccount: account,
             kSecAttrSynchronizable: false
         ]
-        if let accessGroup { query[kSecAttrAccessGroup] = accessGroup }
-        return query
     }
 
     private func check(_ status: OSStatus) throws {

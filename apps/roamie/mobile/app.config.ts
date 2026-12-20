@@ -16,7 +16,6 @@ const config: ExpoConfig = {
     supportsTablet: true,
     entitlements: {
       'com.apple.security.application-groups': ['group.dev.omachine.roamie'],
-      'keychain-access-groups': ['$(AppIdentifierPrefix)dev.omachine.roamie.shared'],
     },
     infoPlist: {
       NSCameraUsageDescription: 'Scan a pairing code or take a photo to send.',
@@ -24,7 +23,6 @@ const config: ExpoConfig = {
       NSLocalNetworkUsageDescription: 'Connect to your O-Machine on this network.',
       CFBundleURLTypes: [{ CFBundleURLSchemes: ['om', 'roamie'] }],
       NSSupportsLiveActivities: true,
-      UIBackgroundModes: ['remote-notification'],
     },
   },
   android: {

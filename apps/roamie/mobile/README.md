@@ -68,6 +68,14 @@ Use `adb reverse tcp:8081 tcp:8081` for a localhost Metro session. Only the debu
 
 The signed app and share extension need the same App Group. The extension saves a bounded local selection for review. Open Roamie within 15 minutes, select the intended recipient, then confirm. Each transfer moves through private writing, ready and claimed directories. Stale files are pruned on the next access. Only the app can redeem an invitation or send a message. Camera and pasteboard access require a user gesture. Each confirmation refers to one preview ID. A newer link waits for dismissal or completion of the open preview.
 
+### Apple notification path
+
+The containing app owns APNs registration and the pairing vault. The [service extension](targets/ios/notification-service/NotificationService.swift) only selects generic local text and retains one well-formed opaque hint. It cannot access the pairing credentials. The app delegate installs [the notification delegate before launch completes](https://developer.apple.com/documentation/usernotifications/unusernotificationcenter/delegate). Only the user-selected action queues an entry. The native client verifies it against the original encrypted installation and the paired machine.
+
+An address can be requested only after permission and an explicit choice of a trusted relay. Losing permission, a stale choice, a failed proof or a disabled channel cannot be shown as a confirmed registration. APNs device tokens go to the enrollment operation, never the JavaScript layer or preferences. The [relay](../../push-relay/README.md) must use the same application ID and APNs environment. No silent push or background microphone is requested.
+
+Run `npm test` to compare the Expo declarations with [the TypeScript bridge](src/bridge/client.ts), including argument order, nullability, names and event channels. The checks do not validate SDK linking or provider delivery.
+
 ### Swift host checks
 
 Run `node scripts/test-ios-host.mjs` from `apps/roamie` on a Mac with Swift 6 and the Mac Catalyst SDK. This builds the current bindings, converts synthetic audio at five rates with AVFAudio, exercises the Swift runtime, one-shot sharing and streamed media with temporary storage, then checks platform APIs against the installed SDK. It never opens the computer's microphone.

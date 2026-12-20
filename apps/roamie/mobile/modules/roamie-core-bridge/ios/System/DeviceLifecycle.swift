@@ -1,0 +1,143 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import AVFoundation
+import Network
+import UIKit
+import o_machine_roamie_ffi
+
+/// Window state, permissions and connectivity are facts. Rust owns when to
+/// suspend the transports and when to reconnect. Stop capture synchronously.
+@MainActor
+final class DeviceLifecycle: NSObject {
+    private let host: RuntimeHost
+    private let voice: VoiceCoordinator
+    private let notifications: NotificationCoordinator
+    private let path = NWPathMonitor()
+    private var running = false
+    private var backgroundCount = 0
+    private var transition = 0
+    private var permissionResume: CheckedContinuation<Void, Never>?
+
+    init(host: RuntimeHost, voice: VoiceCoordinator, notifications: NotificationCoordinator) {
+        self.host = host
+        self.voice = voice
+        self.notifications = notifications
+    }
+
+    static var application: ApplicationState {
+        switch UIApplication.shared.applicationState {
+        case .active: return .foreground
+        case .inactive: return .inactive
+        default: return .background
+        }
+    }
+
+    static var microphonePermitted: Bool { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
+
+    static var initial: HostState {
+        let voice = VoiceCapabilities(microphonePermitted: microphonePermitted, allowBackgroundPlayback: false,
+                                      recognition: .unavailable, playback: .unavailable)
+        return HostState(application: application, network: .unknown,
+                         device: DeviceCapabilities(voice: voice, notificationsPermitted: false))
+    }
+
+    func start() {
+        guard !running else { return }
+        running = true
+        let center = NotificationCenter.default
+        for name in [UIApplication.didBecomeActiveNotification, UIApplication.willResignActiveNotification,
+                     UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification,
+                     UIApplication.protectedDataWillBecomeUnavailableNotification] {
+            center.addObserver(self, selector: #selector(change(_:)), name: name, object: nil)
+        }
+        path.pathUpdateHandler = { [weak self] current in
+            let network: NetworkState
+            switch current.status {
+            case .satisfied: network = .online
+            case .unsatisfied: network = .offline
+            default: network = .unknown
+            }
+            Task { @MainActor in await self?.updatePath(network) }
+        }
+        path.start(queue: DispatchQueue(label: "dev.omachine.roamie.connectivity"))
+    }
+
+    private func updatePath(_ network: NetworkState) async {
+        guard running else { return }
+        if network == .online, host.state.network == .online {
+            try? await host.current().onNetworkPathChanged()
+        } else {
+            try? await host.update { $0.network = network }
+        }
+    }
+
+    @objc private func change(_ notice: Notification) {
+        let application: ApplicationState
+        switch notice.name {
+        case UIApplication.didBecomeActiveNotification: application = .foreground
+        case UIApplication.didEnterBackgroundNotification:
+            backgroundCount += 1
+            application = .background
+        case UIApplication.protectedDataWillBecomeUnavailableNotification:
+            voice.suspendAudio()
+            return
+        default: application = .inactive
+        }
+        if application != .inactive { finishPermissionTransition() }
+        transition += 1
+        let version = transition
+        if application != .foreground { voice.suspendAudio() }
+        Task {
+            guard running, transition == version else { return }
+            try? await host.update {
+                $0.application = application
+                $0.device.voice.microphonePermitted = Self.microphonePermitted
+            }
+            guard running, transition == version, application == .foreground else { return }
+            AppEntries.shared.foreground()
+            await updatePermission()
+            await notifications.refresh()
+        }
+    }
+
+    func updatePermission() async {
+        let allowed = await notifications.permitted()
+        guard running else { return }
+        try? await host.update { $0.device.notificationsPermitted = allowed }
+    }
+
+    /// A permission alert temporarily resigns active. A trip to another app
+    /// invalidates the gesture even if the user subsequently grants access.
+    func requireMicrophone() async throws {
+        let before = backgroundCount
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            _ = await AVCaptureDevice.requestAccess(for: .audio)
+            if running, Self.application == .inactive, Self.microphonePermitted, before == backgroundCount {
+                guard permissionResume == nil else { throw HostFailure.staleOperation }
+                await withCheckedContinuation { permissionResume = $0 }
+            }
+        }
+        guard Self.microphonePermitted else { throw HostFailure.permissionRequired }
+        guard running, Self.application == .foreground, before == backgroundCount else { throw HostFailure.cancelled }
+        try await host.update {
+            $0.application = .foreground
+            $0.device.voice.microphonePermitted = true
+        }
+        guard running, Self.application == .foreground, before == backgroundCount else { throw HostFailure.cancelled }
+    }
+
+    private func finishPermissionTransition() {
+        permissionResume?.resume()
+        permissionResume = nil
+    }
+
+    func stop() {
+        finishPermissionTransition()
+        running = false
+        transition += 1
+        NotificationCenter.default.removeObserver(self)
+        path.cancel()
+    }
+}
