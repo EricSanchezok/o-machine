@@ -49,6 +49,7 @@ androidComponents.onVariants(androidComponents.selector().withBuildType('debug')
 
 android {
   namespace 'dev.omachine.roamie.bridge'
+  sourceSets.test.resources.srcDirs += [file('../../../tests/shared')]
   sourceSets.androidTest.java.srcDirs += [file('tests/instrumentation')]
   defaultConfig {
     testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'

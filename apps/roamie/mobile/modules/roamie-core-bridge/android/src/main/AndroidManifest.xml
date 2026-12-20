@@ -2,6 +2,8 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <application>
+        <activity android:name=".PairingScanner" android:exported="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar" />
         <receiver android:name=".RoamieWidget" android:exported="false"
                   android:label="@string/roamie_progress_channel">
             <intent-filter>

@@ -1,0 +1,4 @@
+<resources>
+    <string name="roamie_scan_hint">将镜头对准配对码。</string>
+    <string name="roamie_scan_cancel">取消</string>
+</resources>

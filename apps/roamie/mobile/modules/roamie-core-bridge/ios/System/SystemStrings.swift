@@ -10,12 +10,21 @@ enum RoamieGroup {
     static var preferences: UserDefaults? { UserDefaults(suiteName: identifier) }
 
     static var simplifiedChinese: Bool {
-        switch preferences?.string(forKey: "language") {
-        case "zh-Hans": return true
-        case "en": return false
-        default:
-            return Bundle.preferredLocalizations(from: ["en", "zh-Hans"]).first == "zh-Hans"
+        prefersSimplifiedChinese(preferences?.string(forKey: "language"), languages: Locale.preferredLanguages)
+    }
+
+    // Keep system extensions and the mobile language selector in agreement.
+    static func prefersSimplifiedChinese(_ preference: String?, languages: [String]) -> Bool {
+        if preference == "zh-Hans" { return true }
+        if preference == "en" { return false }
+        for language in languages {
+            let parts = language.lowercased().split { $0 == "-" || $0 == "_" }
+            if parts.first == "en" { return false }
+            if parts.first == "zh", parts.count == 1 || ["hans", "cn", "sg"].contains(parts[1]) {
+                return true
+            }
         }
+        return false
     }
 }
 

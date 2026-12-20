@@ -5,4 +5,5 @@
     <color name="roamie_ink_dark">#F5F6F6</color>
     <color name="roamie_secondary_light">#5D6463</color>
     <color name="roamie_secondary_dark">#B3BABC</color>
+    <color name="roamie_focus_light">#E1EEEB</color>
 </resources>

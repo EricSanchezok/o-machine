@@ -1,0 +1,23 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@color/roamie_ink_light">
+    <com.journeyapps.barcodescanner.DecoratedBarcodeView
+        android:id="@+id/scan_camera" android:importantForAccessibility="noHideDescendants"
+        android:layout_width="match_parent" android:layout_height="match_parent" />
+    <FrameLayout android:id="@+id/scan_controls"
+        android:layout_width="match_parent" android:layout_height="match_parent">
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_gravity="top|center_horizontal" android:gravity="center"
+            android:layout_margin="16dp" android:paddingHorizontal="20dp" android:paddingVertical="12dp"
+            android:background="@drawable/roamie_panel_dark"
+            android:text="@string/roamie_scan_hint" android:textSize="17sp"
+            android:fontFamily="sans-serif-medium" android:textColor="@color/roamie_ink_dark" />
+        <Button android:id="@+id/scan_cancel"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:minHeight="52dp" android:minWidth="160dp"
+            android:layout_gravity="bottom|center_horizontal" android:layout_margin="16dp"
+            android:background="@drawable/roamie_scan_cancel" android:paddingHorizontal="24dp"
+            android:text="@string/roamie_scan_cancel" android:textAllCaps="false" android:textSize="17sp"
+            android:fontFamily="sans-serif-medium" android:textColor="@color/roamie_ink_light" />
+    </FrameLayout>
+</FrameLayout>

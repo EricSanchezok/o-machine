@@ -10,12 +10,20 @@ import config from '../../app.config';
 import { palettes, size, typography } from '../../src/design/tokens';
 import { formatBytes, selectLanguage, translator } from '../../src/i18n/locale';
 
-test('honors explicit language, matches simplified Chinese and falls back to English', () => {
-  assert.equal(selectLanguage('en', ['zh-CN']), 'en');
-  assert.equal(selectLanguage('system', ['de', 'zh_Hans_CN']), 'zh-Hans');
-  assert.equal(selectLanguage('system', ['zh-SG']), 'zh-Hans');
-  assert.equal(selectLanguage('system', ['zh-Hant-HK', 'fr']), 'en');
-  assert.equal(selectLanguage('system', ['en-GB', 'zh-CN']), 'en');
+test('chooses the same supported language as the system extensions', () => {
+  const cases = readFileSync(new URL('../shared/languages.tsv', import.meta.url), 'utf8')
+    .trim()
+    .split('\n')
+    .slice(1);
+  assert.ok(cases.length > 0);
+  for (const row of cases) {
+    const [preference, tags, expected] = row.split('\t');
+    assert.ok(preference === 'system' || preference === 'en' || preference === 'zh-Hans');
+    assert.equal(selectLanguage(preference, tags.split(',')), expected, row);
+  }
+});
+
+test('interpolates translated text and formats byte counts', () => {
   assert.equal(translator('en')('ask', { name: '{A}' }), 'Message {A}');
   assert.match(translator('zh-Hans')('ask', { name: '$&' }), /\$&/);
   assert.equal(formatBytes(1536, 'en'), '1.5 KB');
@@ -81,11 +89,12 @@ test('launcher, splash and widget resources use the conversation identity', () =
   }
   const colors = readFileSync(
     new URL(
-      '../../modules/roamie-core-bridge/android/src/main/res/values/widget_colors.xml',
+      '../../modules/roamie-core-bridge/android/src/main/res/values/surface_colors.xml',
       import.meta.url,
     ),
     'utf8',
   );
+  assert.ok(colors.includes(`name="roamie_focus_light">${palettes.light.focus}</color>`));
   for (const theme of ['light', 'dark'] as const) {
     for (const role of ['surface', 'ink', 'secondary'] as const) {
       assert.ok(colors.includes(`name="roamie_${role}_${theme}">${palettes[theme][role]}</color>`));

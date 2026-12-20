@@ -3,7 +3,7 @@
     android:layout_width="match_parent" android:layout_height="match_parent"
     android:orientation="horizontal" android:gravity="center_vertical"
     android:paddingHorizontal="@dimen/roamie_widget_padding"
-    android:background="@drawable/roamie_widget_light">
+    android:background="@drawable/roamie_panel_light">
     <ImageView android:id="@+id/progress_face"
         android:layout_width="@dimen/roamie_widget_face" android:layout_height="@dimen/roamie_widget_face"
         android:layout_marginEnd="@dimen/roamie_widget_gap"

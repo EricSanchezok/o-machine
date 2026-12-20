@@ -74,6 +74,7 @@ withTemporaryDirectory((scratch) => {
       });
     }
   }
+  probe("Language", [strings]);
   probe("Audio", []);
   probe("Media", [...runtime, ...media]);
   probe("Notification", [join(core, "Runtime", "HostFailure.swift"),

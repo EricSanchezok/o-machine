@@ -65,7 +65,7 @@ class RoamieWidget : AppWidgetProvider() {
             if (ids.isEmpty()) return
 
             val dark = context.darkAppearance()
-            val background = if (dark) R.drawable.roamie_widget_dark else R.drawable.roamie_widget_light
+            val background = if (dark) R.drawable.roamie_panel_dark else R.drawable.roamie_panel_light
             val ink = context.getColor(if (dark) R.color.roamie_ink_dark else R.color.roamie_ink_light)
             val secondary = context.getColor(
                 if (dark) R.color.roamie_secondary_dark else R.color.roamie_secondary_light)

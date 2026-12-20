@@ -10,10 +10,24 @@ import java.util.Locale
 
 internal val Context.devicePreferences get() = getSharedPreferences("roamie.preferences", Context.MODE_PRIVATE)
 
-internal fun Context.useSimplifiedChinese(): Boolean = when (devicePreferences.getString("language", "system")) {
-    "zh-Hans" -> true
-    "en" -> false
-    else -> Locale.getDefault().language == "zh" && Locale.getDefault().script != "Hant"
+internal fun Context.useSimplifiedChinese(): Boolean {
+    val locales = resources.configuration.locales
+    return prefersSimplifiedChinese(
+        devicePreferences.getString("language", "system"),
+        List(locales.size()) { locales[it].toLanguageTag() },
+    )
+}
+
+// Match selectLanguage even for system surfaces launched before React.
+internal fun prefersSimplifiedChinese(preference: String?, languages: List<String>): Boolean {
+    if (preference == "zh-Hans") return true
+    if (preference == "en") return false
+    for (language in languages) {
+        val parts = language.lowercase().replace('_', '-').split('-', limit = 3)
+        if (parts.first() == "en") return false
+        if (parts.first() == "zh" && parts.getOrNull(1) in setOf(null, "hans", "cn", "sg")) return true
+    }
+    return false
 }
 
 internal fun Context.localized(): Context = createConfigurationContext(

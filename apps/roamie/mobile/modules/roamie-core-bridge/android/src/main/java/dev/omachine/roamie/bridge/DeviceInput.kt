@@ -51,7 +51,8 @@ internal class DeviceInput(private val files: PrivateMedia, private val activity
             }
             "scan" -> {
                 val intent = withContext(Dispatchers.Main) {
-                    ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                    ScanOptions().setCaptureActivity(PairingScanner::class.java)
+                        .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                         .setBeepEnabled(false).setOrientationLocked(false).createScanIntent(activity())
                 }
                 val result = launch(intent) ?: return null

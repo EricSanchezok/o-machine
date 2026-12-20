@@ -19,6 +19,7 @@ internal class NotificationConsent(context: Context) {
         val distributor: String?,
         val phase: String,
         val changedAt: Long = System.currentTimeMillis(),
+        val simplifiedChinese: Boolean? = null,
     ) {
         fun expired() = phase == "requesting" && System.currentTimeMillis() - changedAt !in 0..30_000
     }
@@ -28,7 +29,8 @@ internal class NotificationConsent(context: Context) {
         return runCatching {
             val item = JSONObject(text)
             Choice(instance, item.getString("namespace"), item.getString("provider"),
-                item.optString("distributor").ifEmpty { null }, item.getString("phase"), item.getLong("time"))
+                item.optString("distributor").ifEmpty { null }, item.getString("phase"), item.getLong("time"),
+                item.opt("simplifiedChinese") as? Boolean)
         }.getOrNull()
     }
 
@@ -37,6 +39,7 @@ internal class NotificationConsent(context: Context) {
     fun save(choice: Choice) {
         val entry = JSONObject().put("namespace", choice.namespace).put("provider", choice.provider)
             .put("distributor", choice.distributor).put("phase", choice.phase).put("time", choice.changedAt)
+            .put("simplifiedChinese", choice.simplifiedChinese)
         if (!index.edit().putString(choice.instance, entry.toString()).commit()) throw HostFailure("storage")
     }
 

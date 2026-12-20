@@ -172,7 +172,7 @@ class RoamieCoreBridgeModule : Module() {
             }
             if (!valid) throw HostFailure("unavailable")
             preferences.edit().putString(key, value).apply()
-            if (key == "language") notifications.refresh(languageChanged = true)
+            if (key == "language") notifications.refresh()
             if (key != "voiceInput") ProgressSurfaces.refresh(application)
         }
         AsyncFunction("previewPairing") Coroutine { source: String, entry: String? ->

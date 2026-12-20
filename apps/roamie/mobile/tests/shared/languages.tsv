@@ -1,0 +1,17 @@
+preference	language_tags	selected
+system	en-GB,zh-CN	en
+system	zh-Hans	zh-Hans
+system	zh-TW,zh-Hant-CN,fr	en
+system	zh_Hant_HK,en-US	en
+system	de,zh_Hans_CN	zh-Hans
+system	zh-Hant-TW,zh-SG	zh-Hans
+system	fr-CA,zh	zh-Hans
+system	zh-CN-u-nu-hanidec	zh-Hans
+system	zh-Hans-HK	zh-Hans
+system	zh-TW	en
+system	zh-HK	en
+system	zh-MO	en
+system	fr,en-AU,zh-SG	en
+system	fr,ja-JP	en
+en	zh-Hans-CN	en
+zh-Hans	en-US	zh-Hans

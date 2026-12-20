@@ -98,23 +98,27 @@ internal class NotificationCoordinator(
                         return@withLock
                     }
                 }
+                val simplifiedChinese = context.useSimplifiedChinese()
                 val phase = when {
                     kind != PlatformEvents.ADDRESS || address == null -> "failed"
                     !host.isForeground() || !alerts.permitted() -> "refresh"
-                    else -> submitAddress(current, address)
+                    else -> submitAddress(current, address, simplifiedChinese)
                 }
-                consent.save(current.copy(phase = phase, changedAt = System.currentTimeMillis()))
+                consent.save(current.copy(phase = phase, changedAt = System.currentTimeMillis(),
+                    simplifiedChinese = simplifiedChinese))
                 changed()
             }
         }
     }
 
-    private suspend fun submitAddress(choice: NotificationConsent.Choice, address: String): String {
+    private suspend fun submitAddress(
+        choice: NotificationConsent.Choice, address: String, simplifiedChinese: Boolean,
+    ): String {
         return try {
             val active = host.current().currentSession() ?: return "refresh"
             active.use { session ->
                 if (session.pairingInstanceId() != choice.instance) return "refresh"
-                session.enrollNotifications(choice.namespace, origins, address, context.useSimplifiedChinese())
+                session.enrollNotifications(choice.namespace, origins, address, simplifiedChinese)
             }
             "ready"
         } catch (cancelled: CancellationException) {
@@ -155,7 +159,7 @@ internal class NotificationCoordinator(
     suspend fun forget(instance: String) = changes.withLock { consent.forget(context, instance) }
 
     /** Called on an authenticated foreground transition, never by a timer while asleep. */
-    fun refresh(languageChanged: Boolean = false) {
+    fun refresh() {
         if (consent.all().isEmpty()) return
         scope.launch {
             try {
@@ -166,7 +170,7 @@ internal class NotificationCoordinator(
                         if (!alerts.permitted() || !host.isForeground()) return@withLock
                         val elapsed = System.currentTimeMillis() - choice.changedAt
                         if (choice.phase == "refresh" || (choice.phase == "ready" &&
-                            (languageChanged || elapsed !in 0..86_400_000))) {
+                            (choice.simplifiedChinese != context.useSimplifiedChinese() || elapsed !in 0..86_400_000))) {
                             request(choice.instance, choice.namespace, choice.distributor, listOf(choice.provider))
                         }
                     }
