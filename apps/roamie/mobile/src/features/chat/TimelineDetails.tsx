@@ -12,7 +12,7 @@ import { useTheme } from '../../design/Theme';
 import { radius, size, space } from '../../design/tokens';
 import type { AnchorDetails } from './useConversationList';
 
-// Expanding long content is a reading gesture. Keep the disclosure in place.
+// Preserve the reader's place while keeping newly opened content reachable.
 export function TimelineDetails({
   icon: Icon,
   title,

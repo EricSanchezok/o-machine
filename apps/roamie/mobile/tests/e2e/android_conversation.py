@@ -112,28 +112,32 @@ class Device:
             "-c", "android.intent.category.LAUNCHER", "-n", PACKAGE + "/.MainActivity",
         )
 
-    def find_execution(self, bot):
-        # The latest messages may have no tool calls. Search a bounded
-        # number of viewports without touching other actions or loading pages.
-        for _ in range(12):
-            ui = self.wait(
-                "Bot timeline",
-                lambda ui: enabled(named(ui, *INSTRUCTIONS)) and named(ui, bot) is not None
-                and (rows(ui, *PROGRESS) or any(n.get("scrollable") == "true" for n in ui)),
-            )
-            timeline = next((n for n in ui if n["class"] == "android.widget.ScrollView"), None)
+    def find_timeline_action(self, ui, prefixes, *, toward_history):
+        # An inverted list can report buttons behind the composer. Check the
+        # actual viewport after every gesture, including the final one.
+        remaining_swipes = 24
+        while True:
+            timeline = next((node for node in ui if node["class"] == "android.widget.ScrollView"), None)
             if not timeline:
                 break
             left, top, right, bottom = bounds(timeline)
-            height = bottom - top
+            for action in rows(ui, *prefixes):
+                if not enabled(action) or action.get("clickable") != "true":
+                    continue
+                x, y, end, lower = bounds(action)
+                if left <= x < end <= right and top <= y < lower <= bottom:
+                    return action
+            if not remaining_swipes:
+                break
+            remaining_swipes -= 1
             center = (left + right) // 2
-            for heading in rows(ui, *PROGRESS):
-                _, y, _, end = bounds(heading)
-                if top <= y < end <= bottom:
-                    return heading
-            self.adb("shell", "input", "swipe", center, top + height // 5,
-                     center, top + height * 3 // 5, 580)
-        raise RuntimeError("No recent execution block found in the Bot timeline")
+            inset = (bottom - top) // 4
+            start, stop = top + inset, bottom - inset
+            if not toward_history:
+                start, stop = stop, start
+            self.adb("shell", "input", "swipe", center, start, center, stop, 680)
+            ui = self.wait("Bot timeline", lambda nodes: enabled(named(nodes, *INSTRUCTIONS)))
+        raise RuntimeError("Could not reach the requested action in the Bot timeline")
 
     def pair(self, machine_id):
         self.launch()
@@ -182,7 +186,7 @@ def expanded_steps(ui):
     )
 
 
-def exercise(device, bot):
+def exercise(device, bot, require_tool_names):
     # Separate markers distinguish these replies from previous Bot history.
     suffix = str(1000 + secrets.randbelow(9000))
     first, second, followup = ("Harbor" + suffix, "Pine" + suffix, "Orchid" + suffix)
@@ -200,23 +204,7 @@ def exercise(device, bot):
     device.tap(named(ui, *BOTS))
     ui = device.wait("one visible test Bot", lambda ui: len(rows(ui, bot + ", ")) == 1)
     device.tap(rows(ui, bot + ", ")[0])
-    heading = device.find_execution(bot)
-    label = heading["content-desc"]
-    device.tap(heading)
-    details = device.wait("expanded steps with their heading", lambda ui: expanded_steps(ui)
-                          and enabled(named(ui, label)))
-    device.capture("05-execution")
-    names = named(details, *VIEW_TOOL_NAMES)
-    if enabled(names):
-        device.tap(names)
-        device.wait("original tool names", lambda ui: named(ui, *TOOL_NAMES) is not None
-                    and any(re.fullmatch(r"talk|ext_\w+", item) for node in ui for item in labels(node)))
-        device.capture("05-tool-names")
-        device.adb("shell", "input", "keyevent", "KEYCODE_BACK")
-        details = device.wait("same expanded execution", lambda ui: expanded_steps(ui)
-                              and enabled(named(ui, label)) and named(ui, *TOOL_NAMES) is None)
-    device.tap(named(details, label))
-    device.wait("collapsed steps", lambda ui: enabled(named(ui, label)) and not expanded_steps(ui))
+    inspect_execution(device, bot, require_tool_names)
     device.send(followup)
     device.capture("06-followup")
     device.adb("shell", "am", "force-stop", PACKAGE)
@@ -225,16 +213,43 @@ def exercise(device, bot):
     device.capture("07-cold-return")
 
 
+def inspect_execution(device, bot, require_tool_names):
+    timeline = device.wait(
+        "Bot timeline",
+        lambda ui: enabled(named(ui, *INSTRUCTIONS)) and named(ui, bot) is not None
+        and (rows(ui, *PROGRESS) or any(n.get("scrollable") == "true" for n in ui)),
+    )
+    heading = device.find_timeline_action(timeline, PROGRESS, toward_history=True)
+    label = heading["content-desc"]
+    device.tap(heading)
+    details = device.wait("expanded steps with their heading", lambda ui: expanded_steps(ui)
+                          and enabled(named(ui, label)))
+    device.capture("05-execution")
+    names = named(details, *VIEW_TOOL_NAMES)
+    if require_tool_names or enabled(names):
+        device.tap(device.find_timeline_action(details, VIEW_TOOL_NAMES, toward_history=False))
+        device.wait("original tool names", lambda ui: named(ui, *TOOL_NAMES) is not None
+                    and any(re.fullmatch(r"talk|ext_\w+", item) for node in ui for item in labels(node)))
+        device.capture("05-tool-names")
+        device.adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        details = device.wait("Bot timeline after tool names", lambda ui: enabled(named(ui, *INSTRUCTIONS))
+                              and named(ui, *TOOL_NAMES) is None)
+    device.tap(device.find_timeline_action(details, (label,), toward_history=True))
+    device.wait("collapsed steps", lambda ui: enabled(named(ui, label)) and not expanded_steps(ui))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
     parser.add_argument("--machine-id", required=True, help="Expected independent machine identifier")
     parser.add_argument("--bot", required=True, help="Unique name of an idle, disposable Bot")
+    parser.add_argument("--require-tool-names", action="store_true",
+                        help="Scroll through a long process and require a known tool")
     parser.add_argument("--artifacts", type=Path, help="New directory for synthetic screenshots")
     args = parser.parse_args()
     device = Device(args.serial, args.artifacts)
     device.pair(args.machine_id)
-    exercise(device, args.bot)
+    exercise(device, args.bot, args.require_tool_names)
 
 
 if __name__ == "__main__":

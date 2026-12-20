@@ -8,6 +8,25 @@ import { size } from '../../design/tokens';
 
 export type AnchorDetails = (row: View) => () => void;
 
+type VerticalBounds = { top: number; height: number };
+
+// Preserve the heading's position if the expanded content fits below it.
+// Taller disclosures start at the top so the first step stays reachable.
+export function detailsScrollOffset(
+  before: VerticalBounds,
+  after: VerticalBounds,
+  frame: VerticalBounds,
+  currentOffset: number,
+) {
+  let target = before.top;
+  if (after.height > before.height) {
+    const availableTop = frame.top + frame.height - after.height;
+    target = Math.max(frame.top, Math.min(before.top, availableTop));
+  }
+  // The native list is inverted. Increasing the offset moves the row down.
+  return Math.max(0, currentOffset + target - after.top);
+}
+
 // Keep domain snapshots chronological. In the inverted native viewport offset
 // zero is the latest message, even before variable-height rows are measured.
 export function useConversationList<Item>(rows: readonly Item[], browsingHistory = false) {
@@ -30,15 +49,9 @@ export function useConversationList<Item>(rows: readonly Item[], browsingHistory
       if (!viewport || !('scrollTop' in viewport) || !row.isConnected) return;
       const after = row.getBoundingClientRect();
       const frame = viewport.getBoundingClientRect();
-      // Leave the lower half available to read newly opened content.
-      const target =
-        after.height > before.height
-          ? Math.max(frame.top, Math.min(before.top, frame.top + frame.height / 2))
-          : before.top;
-      const shift = target - after.top;
       list.current?.scrollToOffset({
         animated: false,
-        offset: Math.max(0, viewport.scrollTop + shift),
+        offset: detailsScrollOffset(before, after, frame, viewport.scrollTop),
       });
     };
   }, []);
