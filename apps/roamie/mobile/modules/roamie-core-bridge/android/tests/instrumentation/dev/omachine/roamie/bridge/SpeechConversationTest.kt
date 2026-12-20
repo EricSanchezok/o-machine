@@ -33,7 +33,9 @@ class SpeechConversationTest {
 
     @Test fun recognizesAndInterruptsCommittedReply() {
         val invitation = File(context.cacheDir, "speech-test-invitation")
-        assumeTrue("Requires a disposable paired OMS with Speech", invitation.isFile)
+        val required = InstrumentationRegistry.getArguments().getString("requireSpeech") == "1"
+        if (required) assertTrue("Missing test invitation", invitation.isFile)
+        else assumeTrue("Requires a disposable paired OMS with Speech", invitation.isFile)
         val uri = try { invitation.readText().trim() } finally { invitation.delete() }
         runBlocking {
             val root = File(context.noBackupFilesDir.canonicalFile, "t-" + localId().take(7)).also { check(it.mkdir()) }

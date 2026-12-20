@@ -82,7 +82,23 @@ cd android
 
 Use `adb reverse tcp:8081 tcp:8081` for a localhost Metro session. Only the debug build adds localhost and the emulator host alias to Android's cleartext network policy. To run without a JS server, assemble a release variant with an embedded bundle. The local development signature is unsuitable for distribution.
 
-`:roamie-core-bridge:assembleDebugAndroidTest` builds a separate test application for the live speech conversation. It skips without a disposable test invitation. Use an isolated test OMS with Speech and a working model. Reverse its loopback port for the emulator, install the test APK, and pipe a short-lived full-plane invitation to `adb exec-in run-as dev.omachine.roamie.bridge.test tee cache/speech-test-invitation` with stdout discarded. Run `adb shell am instrument -w -e class dev.omachine.roamie.bridge.SpeechConversationTest dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner`. The two fixed voice previews and a synthetic turn use provider quota. No production credentials, invitations or microphone recordings belong in test assets.
+Run the [offline startup test](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/RuntimeStartupTest.kt) on API 26 and a current Android image. It creates an unpaired home using the real generated Kotlin bindings, the device vault and a separate test application's storage. From this directory, select a disposable emulator after generating the project.
+
+```sh
+serial=emulator-5554
+(cd android && ./gradlew :roamie-core-bridge:assembleDebugAndroidTest)
+adb -s "$serial" install -r modules/roamie-core-bridge/android/build/outputs/apk/androidTest/debug/roamie-core-bridge-debug-androidTest.apk
+adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.RuntimeStartupTest dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+The optional [live speech check](tests/e2e/android_speech.py) uses the same test APK. Point `om` at a disposable OMS with Speech and a working model. Reverse its port and pipe a short-lived full-plane invitation to the runner. The two fixed voice previews and a synthetic turn use provider quota. The runner requires explicit measurements for both recognition passes, playback and interruption. A skipped test cannot satisfy it. Keep production credentials, invitations and recordings out of test assets.
+
+```sh
+adb -s "$serial" reverse tcp:49372 tcp:49372
+om --json pair create --planes full --ttl-secs 90 --label 'Speech check' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["uri"])' |
+  python3 tests/e2e/android_speech.py --serial "$serial"
+```
 
 The same test APK can exercise the installed application. Use a muted Android emulator with a disposable full pairing and Speech enabled. Grant microphone permission, open the main conversation with an empty composer, and run the following command. The test checks Android cancellation, slide to cancel, tap to record, disabled send on silence and microphone release through AppOps. It never taps send.
 

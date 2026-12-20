@@ -205,22 +205,20 @@ internal class RuntimeHost(
         current().updateHost(facts())
     }
 
-    fun shutdown() {
-        scope.launch {
-            lifecycle.withLock {
-                destroyed = true
-                val worker = runtime
-                runtime = null
-                if (worker != null) {
-                    context.unregisterComponentCallbacks(memoryCallbacks)
-                    runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
-                    status?.cancel()
-                    status?.close()
-                    runCatching { worker.shutdown() }
-                    worker.close()
-                }
+    fun shutdown() = scope.launch {
+        lifecycle.withLock {
+            destroyed = true
+            val worker = runtime
+            runtime = null
+            if (worker != null) {
+                context.unregisterComponentCallbacks(memoryCallbacks)
+                runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
+                status?.cancel()
+                status?.close()
+                runCatching { worker.shutdown() }
+                worker.close()
             }
-            scope.cancel()
         }
+        scope.cancel()
     }
 }
