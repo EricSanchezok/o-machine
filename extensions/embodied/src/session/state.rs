@@ -59,7 +59,7 @@ pub(super) struct DialogueInterrupt {
 /// `BeforeInfer`, and concurrent Brain tool batches (`active_brain_calls`).
 #[derive(Debug, Default)]
 pub(super) struct DialogueWatermarkState {
-    pub(super) latest_seq: u64,
+    latest_seq: Option<u64>,
     pub(super) latest_relevant_seq: u64,
     pub(super) enqueued_seq: u64,
     pub(super) brain_seen_seq: u64,
@@ -71,11 +71,18 @@ pub(super) struct DialogueWatermarkState {
 }
 
 impl DialogueWatermarkState {
-    pub(super) fn record_batch(&mut self, lines: &[Utterance], pending: bool, now_ms: i64) -> u64 {
-        let mut max_seq = 0_u64;
-        for line in lines {
-            max_seq = max_seq.max(line.sequence);
-            self.latest_seq = self.latest_seq.max(line.sequence);
+    /// Delivery can retry a batch after its tail. Only a new line can change pending state.
+    pub(super) fn record_batch<'a>(
+        &mut self,
+        lines: &'a [Utterance],
+        pending: bool,
+        now_ms: i64,
+    ) -> Option<(&'a [Utterance], u64)> {
+        let offset = lines.partition_point(|line| Some(line.sequence) <= self.latest_seq);
+        let fresh = &lines[offset..];
+        let max_seq = fresh.last()?.sequence;
+        self.latest_seq = Some(max_seq);
+        for line in fresh {
             if line.relevant {
                 self.latest_relevant_seq = self.latest_relevant_seq.max(line.sequence);
                 if self.recent_relevant.len() >= MAX_RECENT_RELEVANT_UTTERANCES {
@@ -86,20 +93,7 @@ impl DialogueWatermarkState {
         }
         self.pending = pending;
         self.pending_since_ms = pending.then_some(now_ms);
-        max_seq
-    }
-
-    pub(super) fn observe_detached(&mut self, lines: &[Utterance]) {
-        for line in lines {
-            self.latest_seq = self.latest_seq.max(line.sequence);
-        }
-        self.latest_relevant_seq = self.latest_relevant_seq.max(self.latest_seq);
-        self.enqueued_seq = self.enqueued_seq.max(self.latest_seq);
-        self.brain_seen_seq = self.brain_seen_seq.max(self.latest_seq);
-        self.deferred_seen_seq = self.deferred_seen_seq.max(self.latest_seq);
-        self.pending = false;
-        self.pending_since_ms = None;
-        self.recent_relevant.clear();
+        Some((fresh, max_seq))
     }
 
     pub(super) fn mark_enqueued(&mut self, max_seq: u64) {
@@ -168,7 +162,7 @@ impl DialogueWatermarkState {
     /// Synchronizes watermark baseline when a new Bot lease attaches to an already-connected Body
     /// without rolling backwards below the Body's live sequence.
     pub(super) fn reset_for_new_lease(&mut self) {
-        let baseline = self.latest_seq;
+        let baseline = self.latest_seq.unwrap_or_default();
         self.latest_relevant_seq = baseline;
         self.enqueued_seq = baseline;
         self.brain_seen_seq = baseline;

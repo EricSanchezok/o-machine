@@ -6423,7 +6423,7 @@ async fn scenario_18_whisper_isolation_and_precommit_dialogue_watermark_guard() 
     );
 
     // 3. Pending tail (`pending: true`) holds `set_directive` until `pending: false` clears it.
-    body.send_event(BodyEvent::Dialogue {
+    let previous_batch = BodyEvent::Dialogue {
         batch_id: "split_3".to_owned(),
         pending: true,
         lines: vec![om_ext_embodied::Utterance {
@@ -6436,8 +6436,8 @@ async fn scenario_18_whisper_isolation_and_precommit_dialogue_watermark_guard() 
             relevant: true,
             scene: json!({}),
         }],
-    })
-    .await?;
+    };
+    body.send_event(previous_batch.clone()).await?;
     assert!(
         wait_until(Duration::from_secs(3), || async {
             count_bot_text_events(&harness, &bot.id, "Take the iron from the chest")
@@ -6491,6 +6491,8 @@ async fn scenario_18_whisper_isolation_and_precommit_dialogue_watermark_guard() 
         }],
     })
     .await?;
+    // Retrying a delayed earlier delivery must not reopen an already drained tail.
+    body.send_event(previous_batch).await?;
     assert!(
         wait_until(Duration::from_secs(3), || async {
             count_bot_text_events(&harness, &bot.id, "Only take 5 ingots")

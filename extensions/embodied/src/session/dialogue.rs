@@ -56,32 +56,37 @@ impl SessionCoordinator {
             warn!(%body_id, %batch_id, error = %err, "dropping dialogue batch with invalid batch_id");
             return;
         }
-        if lines.is_empty() || lines.len() > MAX_DIALOGUE_LINES_PER_BATCH {
+        if lines.is_empty()
+            || lines.len() > MAX_DIALOGUE_LINES_PER_BATCH
+            || lines
+                .windows(2)
+                .any(|pair| pair[0].sequence >= pair[1].sequence)
+        {
             warn!(
                 %body_id,
                 %batch_id,
                 line_count = lines.len(),
-                "dropping dialogue batch with out-of-range line count"
+                "dropping dialogue batch with invalid length or order"
             );
             return;
         }
         let now_ms = self.now_ms();
-        let Some((bot_id, lease_epoch, max_seq)) = ({
+        let Some((bot_id, lease_epoch, lines, max_seq)) = ({
             let mut sessions = self
                 .sessions
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             sessions.get_mut(body_id).and_then(|s| {
+                let (lines, max_seq) = s.dialogue.record_batch(lines, pending, now_ms)?;
                 if let Some(id) = s.bound_bot_id.clone() {
-                    let max_seq = s.dialogue.record_batch(lines, pending, now_ms);
-                    Some((id, s.lease_epoch, max_seq))
+                    Some((id, s.lease_epoch, lines, max_seq))
                 } else {
-                    s.dialogue.observe_detached(lines);
+                    s.dialogue.reset_for_new_lease();
                     None
                 }
             })
         }) else {
-            debug!(%body_id, %batch_id, "dropping dialogue batch for detached body");
+            debug!(%body_id, %batch_id, "ignoring replayed or detached dialogue batch");
             return;
         };
         let text = format_dialogue_batch(body_id, lines, pending);
