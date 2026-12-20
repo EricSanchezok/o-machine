@@ -36,7 +36,7 @@ Add one `[[routes]]` per enabled provider with a matching `credentials_file`. Th
 | `vivo` | Numeric `app_id`, `app_key`, `app_secret`, numeric `classification` (0 or 1) and optional `category` | [vivo Push](https://swsdl.vivo.com.cn/appstore/developer/uploadfile/20200807/kRs6hw/PUSH-UPS-API%E6%8E%A5%E5%8F%A3%E6%96%87%E6%A1%A3%20-%202.9.1.pdf) |
 | `unified_push` | `allowed_origins` array of exact HTTPS origins. Optional `vapid_private_key` as an unpadded base64url P-256 private scalar paired with `contact` as a mailto or HTTPS URI | [UnifiedPush](https://unifiedpush.org/developers/intro/) and [Web Push encryption](https://www.rfc-editor.org/rfc/rfc8291) |
 
-For example, a deployment with a distributor it controls at `https://notify.example.org` uses `{"allowed_origins":["https://notify.example.org"]}` in `distributors.json`. Restrict the allowlist to dedicated services under trusted DNS and egress policy. Redirects are refused. Numeric loopback HTTP is available for local tests.
+For example, a deployment with a distributor it controls at `https://notify.example.org` uses `{"allowed_origins":["https://notify.example.org"]}` in `distributors.json`. Restrict the allowlist to dedicated services under trusted DNS and egress policy. Redirects are refused. Numeric loopback HTTP is available for local tests. Validated loopback HTTP requests go directly to that listener so the local subscription URL stays off system proxies. HTTPS routes retain normal proxy handling.
 
 ## Recovery and rotation
 

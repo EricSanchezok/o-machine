@@ -21,6 +21,8 @@ Separate extension policy, platform transport, relay and OS entry points. Suppor
 
 ## Verification
 
+Exercise local enrollment and encrypted delivery with an unreachable proxy for HTTP and an empty proxy exclusion list. Validated numeric loopback HTTP must reach only the selected listener. Keep HTTPS proxy policy unchanged.
+
 Test duplicate and late events, two devices sharing one source, revocation, address rotation, quiet hours, foreground, locked phone, interrupted delivery and tapping an old alert. Exercise the installed app on Google APIs and AOSP images. Report each provider's implementation, build, registration, submission, device receipt, navigation and production approval separately. Missing credentials or hardware defer only the affected verification.
 
 ## Evidence

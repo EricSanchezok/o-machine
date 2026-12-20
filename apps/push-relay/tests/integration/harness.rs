@@ -45,6 +45,7 @@ impl Sender for RecordingSender {
 
 pub(super) struct Relay {
     pub origin: String,
+    pub loopback: reqwest::Client,
     pub sender: Arc<RecordingSender>,
     pub store: Store,
     task: JoinHandle<()>,
@@ -60,6 +61,12 @@ impl Relay {
         let store = Store::open(path, key).await?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", listener.local_addr()?);
+        // Only the private listener above participates in this test. A system
+        // proxy may accept loopback requests and forward them elsewhere.
+        let loopback = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         let sender = Arc::new(RecordingSender::default());
         let app = router(store.clone(), sender.clone())
             .into_make_service_with_connect_info::<SocketAddr>();
@@ -68,6 +75,7 @@ impl Relay {
         });
         Ok(Self {
             origin,
+            loopback,
             sender,
             store,
             task,
@@ -75,7 +83,8 @@ impl Relay {
     }
 
     pub(super) async fn post(&self, path: &str, body: &impl Serialize) -> TestResult<Response> {
-        let response = reqwest::Client::new()
+        let response = self
+            .loopback
             .post(format!("{}{path}", self.origin))
             .json(body)
             .send()

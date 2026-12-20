@@ -33,6 +33,7 @@ pub use response::classify;
 
 pub struct Platforms {
     client: Client,
+    loopback: Client,
     application: String,
     routes: HashMap<Provider, Route>,
 }
@@ -59,15 +60,19 @@ impl Platforms {
                 return Err(ConfigurationError::Provider(route.provider));
             }
         }
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| ConfigurationError::Invalid)?;
+        let client = || {
+            Client::builder()
+                .redirect(Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(5))
+        };
         Ok(Self {
-            client,
+            client: client().build().map_err(|_| ConfigurationError::Invalid)?,
+            loopback: client()
+                .no_proxy()
+                .build()
+                .map_err(|_| ConfigurationError::Invalid)?,
             routes,
             application: deployment.application.clone(),
         })
@@ -141,7 +146,15 @@ impl Sender for Platforms {
                 Ok(value) => value,
                 Err(outcome) => return outcome,
             };
-        let result = match self.client.execute(request).await {
+        // Only allowlisted numeric loopback subscriptions may use plain HTTP.
+        // Never forward their private subscription URL to a system proxy.
+        let delivery =
+            if address.provider == Provider::UnifiedPush && request.url().scheme() == "http" {
+                &self.loopback
+            } else {
+                &self.client
+            };
+        let result = match delivery.execute(request).await {
             Ok(response) => response,
             Err(error) if error.is_connect() => return Outcome::Retryable,
             Err(_) => return Outcome::Unknown,

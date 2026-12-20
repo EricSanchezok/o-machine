@@ -12,7 +12,7 @@ om ext config push test
 om push status
 ```
 
-An empty origin disables delivery. The health probe verifies the versioned relay response. It cannot establish provider approval or device reachability. HTTP is accepted only for numeric loopback addresses in local tests. The transport refuses redirects. Moving to another origin requires fresh enrollment. No provider key belongs in OMS.
+An empty origin disables delivery. The only allowed HTTP origins are numeric loopback addresses for local testing. These requests stay on the device even when a system proxy is configured. The health probe verifies the versioned relay response. It cannot establish provider approval or device reachability. HTTP is accepted only for numeric loopback addresses in local tests. The transport refuses redirects. Moving to another origin requires fresh enrollment. No provider key belongs in OMS.
 
 ## Control contract
 

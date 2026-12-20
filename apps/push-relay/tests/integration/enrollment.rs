@@ -128,7 +128,7 @@ async fn removing_one_enrollment_leaves_a_second_pairing_at_the_same_address_act
 async fn limit_challenges_by_target_and_deny_unexpected_body_content() -> TestResult {
     let dir = tempfile::tempdir()?;
     let server = Relay::open(&dir.path().join("relay"), &Secret::generate()).await?;
-    let client = reqwest::Client::new();
+    let client = &server.loopback;
     let url = format!("{}{}", server.origin, relay::CHALLENGE_PATH);
     for extra in ["content", "title", "redirect", "url"] {
         let mut injected = serde_json::to_value(Phone::new().request())?;

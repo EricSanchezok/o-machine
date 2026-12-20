@@ -10,17 +10,32 @@ use std::time::Duration;
 #[derive(Clone)]
 pub(crate) struct Transport {
     http: Client,
+    loopback: Client,
 }
 
 impl Transport {
     pub(crate) fn new() -> Result<Self, reqwest::Error> {
-        let http = Client::builder()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(12))
-            .build()?;
-        Ok(Self { http })
+        let client = || {
+            Client::builder()
+                .redirect(Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(12))
+        };
+        Ok(Self {
+            http: client().build()?,
+            loopback: client().no_proxy().build()?,
+        })
+    }
+
+    // parse_origin permits cleartext only on numeric loopback. Keep those
+    // requests local even if the host proxies every HTTP destination.
+    fn client_for(&self, validated_origin: &str) -> &Client {
+        if validated_origin.starts_with("http://") {
+            &self.loopback
+        } else {
+            &self.http
+        }
     }
 
     #[cfg(feature = "host")]
@@ -28,7 +43,7 @@ impl Transport {
         let Some(origin) = parse_origin(origin) else {
             return false;
         };
-        self.http
+        self.client_for(&origin)
             .get(format!("{origin}/health"))
             .send()
             .await
@@ -51,7 +66,7 @@ impl Transport {
             return Response::new(Outcome::Denied);
         };
         let response = self
-            .http
+            .client_for(&origin)
             .post(format!("{origin}{path}"))
             .json(request)
             .send()
