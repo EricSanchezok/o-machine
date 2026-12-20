@@ -43,7 +43,9 @@ export function MessageBody({
   return (
     <View
       style={{
-        alignSelf: user ? 'flex-end' : 'flex-start',
+        // A reply can start with a list, table or code block. Give it the
+        // reading column even when no paragraph establishes an intrinsic width.
+        alignSelf: user ? 'flex-end' : 'stretch',
         width: hasMedia ? '88%' : undefined,
         maxWidth: user ? '88%' : '98%',
         gap: space.tiny,
@@ -120,14 +122,14 @@ export function MessageBody({
               onPress={open}
               onLongPress={open}
               style={{
-                alignItems: 'center',
+                flexDirection: 'column',
+                alignItems: 'stretch',
                 paddingVertical: space.small,
                 paddingHorizontal: captionInset,
-                justifyContent: 'flex-start',
                 borderRadius: radius.medium,
               }}
             >
-              <View style={{ flexShrink: 1 }}>{content}</View>
+              {content}
             </Action>
           );
         })}

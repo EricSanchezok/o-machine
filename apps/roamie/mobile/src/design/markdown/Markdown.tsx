@@ -2,18 +2,19 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { Lexer, type Token, type Tokens } from 'marked';
+import type { Token, Tokens } from 'marked';
 import { memo, type ReactNode, useMemo } from 'react';
 import { Linking, ScrollView, View } from 'react-native';
 import { Text } from '../primitives/Text';
 import { useTheme } from '../Theme';
 import { radius, space, typography } from '../tokens';
+import { listMarker, maxMarkdownDepth, parseMarkdown } from './content';
 
 // Never load remote images, execute HTML or hand an arbitrary URI to the OS.
 function inline(tokens: Token[] = [], depth = 0): ReactNode {
   return tokens.map((token, index) => {
     const key = `${index}-${token.type}`;
-    if (depth >= 12) return token.raw;
+    if (depth >= maxMarkdownDepth) return token.raw;
     const children =
       'tokens' in token && token.tokens
         ? inline(token.tokens, depth + 1)
@@ -73,14 +74,7 @@ function inline(tokens: Token[] = [], depth = 0): ReactNode {
 
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const { colors } = useTheme();
-  const tokens = useMemo(() => {
-    if (text.length > 65_536) return null;
-    try {
-      return Lexer.lex(text, { gfm: true, breaks: true });
-    } catch {
-      return null;
-    }
-  }, [text]);
+  const tokens = useMemo(() => parseMarkdown(text), [text]);
   if (!tokens) return <Text selectable>{text}</Text>;
   return (
     <View style={{ gap: space.small }}>
@@ -114,18 +108,17 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
                 {inline(token.tokens)}
               </Text>
             );
-          case 'list':
+          case 'list': {
+            const list = token as Tokens.List;
             return (
               <View key={key} style={{ gap: space.tiny }}>
-                {(token as Tokens.List).items.map((item, i) => (
+                {list.items.map((item, index) => (
                   <View
                     // biome-ignore lint/suspicious/noArrayIndexKey: list items in a committed message never reorder.
-                    key={`${i}-${item.type}`}
+                    key={`${index}-${item.type}`}
                     style={{ flexDirection: 'row', gap: space.small }}
                   >
-                    <Text tone="secondary">
-                      {token.ordered ? `${Number(token.start) + i}.` : '•'}
-                    </Text>
+                    <Text tone="secondary">{listMarker(list, index)}</Text>
                     <Text selectable style={{ flex: 1 }}>
                       {inline(item.tokens)}
                     </Text>
@@ -133,6 +126,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
                 ))}
               </View>
             );
+          }
           case 'blockquote':
             return (
               <Text selectable key={key} tone="secondary" style={{ paddingLeft: space.medium }}>

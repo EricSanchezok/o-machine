@@ -58,3 +58,24 @@ test('file references use display names and unsupported parts reveal no identifi
   assert.equal(quote('1'), 'Missing');
   assert.equal(quote('2'), 'A note\ngarden.txt');
 });
+
+test('a quoted list keeps its numbering and words without changing the original or a user message', () => {
+  const text = '1. **柳树** — 看倒影\n\n2. [石桥](https://example.org/bridge) — *低角度*';
+  const reply = row('1', { kind: 'text', text });
+  reply.role = 'assistant';
+  const quote = quoteLookup([reply, row('2', { kind: 'text', text })], 'Unavailable');
+  assert.equal(quote('1'), '1. 柳树 — 看倒影 2. 石桥 — 低角度');
+  assert.equal(quote('2'), text);
+  assert.equal(messageText(reply.parts), text);
+});
+
+test('an assistant quote keeps code and filenames literal and never loads an image', () => {
+  const reply = row(
+    '3',
+    { kind: 'text', text: '### Field notes\n`**star**` ![willow](https://example.org/tree.jpg)' },
+    { kind: 'blob', blob: { blob_id: 'private', mime: 'text/plain', name: '__lake__.txt' } },
+  );
+  reply.role = 'assistant';
+  const quote = quoteLookup([reply], 'Missing');
+  assert.equal(quote('3'), 'Field notes **star** willow\n__lake__.txt');
+});

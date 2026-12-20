@@ -51,6 +51,8 @@ For a Bot rename, hold the proposed text locally. After opening the conversation
 
 In a Bot conversation, expand [execution details](src/features/chat/BotTimelineRow.tsx) to see the operation, reported outcome and elapsed time. Only [known exact tool names](src/features/chat/stepDescriptions.ts) get a translated label. Keep the original names selectable in a separate sheet. Show an unknown name inline, including its namespace. Preserve partial or failed preview markers until the final message replaces the preview.
 
+Let assistant messages use the reading column, including replies with only a list. Display [quote previews](src/features/chat/messageText.ts) from the same channel. Render inline labels from assistant Markdown, keep user text and filenames literal and copy the unmodified source. A preview never fetches a link or media.
+
 Read the [history cursor](../README.md#deliver-and-observe) from the same snapshot as the rows. Both conversation screens invert the native viewport to start at the newest row. Only the presentation array is reversed. A reader gesture or an expanded process pauses following. On an [Android trim request](https://developer.android.com/reference/android/content/ComponentCallbacks2) at background pressure or legacy running-critical levels, or an [Apple memory warning](https://developer.apple.com/documentation/uikit/uiapplication/didreceivememorywarningnotification), keep the newest 24 rows plus protected speech, delivery and unsynchronized rows. Simply hiding the app does not trigger a trim.
 
 The shared canvas, sphere, eyes and accent live in [identity.json](src/design/identity.json). The Expo configuration, Luce and the theme read this palette. After changing it, run `node ../scripts/render-icons.mjs` with librsvg installed and check in the PNGs. Normal builds read the images directly. The Android widget uses the same surface and text colors. It measures each instance with the current font scale, retaining the action and time when space is tight.
@@ -120,6 +122,12 @@ The same test APK can exercise the installed application. Use a muted Android em
 
 ```sh
 adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.RecordingGesturesTest -e recordingGestures 1 dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+On a disposable emulator, open a short main conversation with a single assistant reply that starts directly with a numbered list. Use three sentences of at least 30 characters each on separate lines beginning with `1. `, `2. ` and `3. `. Leave the list fully visible and dismiss the keyboard. The [layout test](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/ReplyLayoutTest.kt) checks both the reading width and the presence of visible text past the numbers. It discards the screenshot in memory. Repeat in both appearances and at 320 dp with 150% text.
+
+```sh
+adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.ReplyLayoutTest -e listReply 1 dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
 ### Standalone Android verification
