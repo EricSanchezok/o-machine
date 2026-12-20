@@ -43,7 +43,7 @@ impl ChatSession {
             }
             DataServerFrame::Sync { events, has_more } => {
                 let messages = self.project_page(None, events, has_more)?;
-                self.merge_validated_rows(messages, None);
+                self.merge_validated_rows(messages, self.history_progress());
             }
             DataServerFrame::Stream {
                 turn_id: 0,

@@ -47,6 +47,8 @@ final class DeviceLifecycle: NSObject {
         guard !running else { return }
         running = true
         let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(trimHistory(_:)),
+                           name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
         for name in [UIApplication.didBecomeActiveNotification, UIApplication.willResignActiveNotification,
                      UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification,
                      UIApplication.protectedDataWillBecomeUnavailableNotification] {
@@ -62,6 +64,13 @@ final class DeviceLifecycle: NSObject {
             Task { @MainActor in await self?.updatePath(network) }
         }
         path.start(queue: DispatchQueue(label: "dev.omachine.roamie.connectivity"))
+    }
+
+    @objc private func trimHistory(_: Notification) {
+        Task { @MainActor [weak self] in
+            guard let self, running else { return }
+            _ = try? await host.current().onMemoryWarning(retainLatest: 24)
+        }
     }
 
     private func updatePath(_ network: NetworkState) async {

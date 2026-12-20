@@ -133,11 +133,20 @@ pub struct TrajectoryState {
     pub failed: bool,
 }
 
+/// A page starts just before the contiguous tail. An empty tail after
+/// eviction needs the newest page, with no upper bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlierPage {
+    pub before: Option<ChannelEventId>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryProgress {
     pub last_seen_event_id: Option<ChannelEventId>,
     pub last_synchronized_event_id: Option<ChannelEventId>,
     pub oldest_loaded_event_id: Option<ChannelEventId>,
+    #[serde(default)]
+    pub earlier_page: Option<EarlierPage>,
     pub synchronization: SynchronizationState,
 }
 

@@ -71,6 +71,7 @@ export type Session = {
   messages: Message[];
   history: {
     oldest_loaded_event_id: string | null;
+    earlier_page: { before: string | null } | null;
     synchronization: 'pending' | 'catching_up' | 'current';
   };
   turns: Turn[];

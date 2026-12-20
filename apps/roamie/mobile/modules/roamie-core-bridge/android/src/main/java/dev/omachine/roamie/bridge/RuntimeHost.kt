@@ -6,7 +6,9 @@ package dev.omachine.roamie.bridge
 
 import android.Manifest
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -17,6 +19,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import uniffi.o_machine_roamie_ffi.*
 import java.io.File
+
+private const val RETAINED_MESSAGES_UNDER_PRESSURE = 24u
 
 /** Own the process worker and its single status subscription across screen changes. */
 internal class RuntimeHost(
@@ -30,6 +34,21 @@ internal class RuntimeHost(
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = changeDefaultNetwork(network)
         override fun onLost(network: Network) = changeDefaultNetwork(null)
+    }
+    private val memoryCallbacks = object : ComponentCallbacks2 {
+        override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+        @Deprecated("Only dispatched on older versions of Android")
+        override fun onLowMemory() = trimHistory()
+
+        @Suppress("DEPRECATION")
+        override fun onTrimMemory(level: Int) {
+            // Hiding the UI alone should preserve the reader's scroll position.
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL until ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                trimHistory()
+            }
+        }
     }
     @Volatile private var runtime: RoamieRuntimeHandle? = null
     @Volatile private var applicationState = ApplicationState.FOREGROUND
@@ -62,6 +81,7 @@ internal class RuntimeHost(
             RoamieRuntimeHandle.open(directories, vault, facts(), defaultRuntimeConfig(), audio)
         }
         runtime = worker
+        context.registerComponentCallbacks(memoryCallbacks)
         connectivity?.registerDefaultNetworkCallback(networkCallback)
         // Reconcile a change during storage initialization before activating the pairing.
         val initial = connectivity?.activeNetwork
@@ -154,6 +174,16 @@ internal class RuntimeHost(
         }
     }
 
+    private fun trimHistory() {
+        scope.launch {
+            lifecycle.withLock {
+                val worker = runtime ?: return@withLock
+                try { worker.onMemoryWarning(RETAINED_MESSAGES_UNDER_PRESSURE) }
+                catch (_: BridgeException.Failed) { changed() }
+            }
+        }
+    }
+
     fun transition(next: ApplicationState) {
         if (applicationState == next) return
         applicationState = next
@@ -182,6 +212,7 @@ internal class RuntimeHost(
                 val worker = runtime
                 runtime = null
                 if (worker != null) {
+                    context.unregisterComponentCallbacks(memoryCallbacks)
                     runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
                     status?.cancel()
                     status?.close()

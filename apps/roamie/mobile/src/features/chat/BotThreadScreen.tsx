@@ -37,7 +37,7 @@ import { Composer } from './Composer';
 import { MessageBody } from './MessageBody';
 import { ProgressChoice } from './ProgressChoice';
 import { TimelineDetails } from './TimelineDetails';
-import { useConversationList } from './useConversationList';
+import { type AnchorDetails, useConversationList } from './useConversationList';
 import { useEditor } from './useEditor';
 
 let nextOpening = 0;
@@ -69,7 +69,9 @@ export function BotThreadScreen({
   // Permanent closure survives an observation restart on this keyed screen.
   const [closed, setClosed] = useState(bot.status === 'closed');
   const [attempt, setAttempt] = useState(0);
-  const { list, following, pause, goToLatest, events } = useConversationList<BotRow>(!!history);
+  const timeline = canObserve && live?.generation === generation ? (history ?? live) : undefined;
+  const { list, newestFirst, following, anchorDetails, goToLatest, events } =
+    useConversationList<BotRow>(timeline?.rows ?? [], !!history);
   const { run, busy } = useCommand();
 
   useEffect(() => {
@@ -96,7 +98,6 @@ export function BotThreadScreen({
       void native.bot(generation, id, 'leave', opening).catch(() => {});
     };
   }, [canObserve, generation, id, attempt]);
-  const timeline = canObserve && live?.generation === generation ? (history ?? live) : undefined;
   function confirm(action: BotConfirmation['action']) {
     if (
       !connected ||
@@ -172,7 +173,8 @@ export function BotThreadScreen({
       <FlatList
         style={{ display: constrained ? 'none' : 'flex' }}
         ref={list}
-        data={timeline?.rows ?? []}
+        inverted
+        data={newestFirst}
         keyExtractor={(row, index) =>
           row.kind === 'message'
             ? `message-${row.event_id}`
@@ -181,7 +183,12 @@ export function BotThreadScreen({
         {...events}
         keyboardDismissMode="on-drag"
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ gap: space.medium, padding: space.regular, flexGrow: 1 }}
+        contentContainerStyle={{
+          gap: space.medium,
+          padding: space.regular,
+          flexGrow: 1,
+          justifyContent: 'flex-end',
+        }}
         ListEmptyComponent={
           <Text tone="secondary">
             {t(
@@ -197,7 +204,7 @@ export function BotThreadScreen({
             )}
           </Text>
         }
-        ListHeaderComponent={
+        ListFooterComponent={
           connected && timeline?.next_before ? (
             <Action
               label={t('earlier')}
@@ -213,12 +220,12 @@ export function BotThreadScreen({
         }
         renderItem={({ item }) =>
           item.kind === 'message' ? (
-            <BotMessage onExpand={pause} row={item} generation={generation} />
+            <BotMessage onToggle={anchorDetails} row={item} generation={generation} />
           ) : (
-            <ProcessBlock onExpand={pause} row={item} />
+            <ProcessBlock onToggle={anchorDetails} row={item} />
           )
         }
-        ListFooterComponent={
+        ListHeaderComponent={
           timeline?.preview?.text ? (
             <View style={{ gap: space.tiny }}>
               <Text tone="secondary" variant="caption">
@@ -306,11 +313,11 @@ const inputLabels = {
 function BotMessage({
   row,
   generation,
-  onExpand,
+  onToggle,
 }: {
   row: Extract<BotRow, { kind: 'message' }>;
   generation: string;
-  onExpand: () => void;
+  onToggle: AnchorDetails;
 }) {
   const { t } = useLanguage();
   const body = (
@@ -325,7 +332,7 @@ function BotMessage({
   if (row.origin === 'assistant' || row.origin === 'this_device') return body;
   if (row.origin === 'extension') {
     return (
-      <TimelineDetails icon={Puzzle} title={t('botInputExtension')} onExpand={onExpand}>
+      <TimelineDetails icon={Puzzle} title={t('botInputExtension')} onToggle={onToggle}>
         {body}
       </TimelineDetails>
     );
@@ -342,10 +349,10 @@ function BotMessage({
 
 function ProcessBlock({
   row,
-  onExpand,
+  onToggle,
 }: {
   row: Extract<BotRow, { kind: 'process' }>;
-  onExpand: () => void;
+  onToggle: AnchorDetails;
 }) {
   const { t } = useLanguage();
   return (
@@ -353,7 +360,7 @@ function ProcessBlock({
       icon={ListChecks}
       title={t('taskProgress')}
       detail={t('stepCount', { count: row.steps.length })}
-      onExpand={onExpand}
+      onToggle={onToggle}
     >
       {row.steps.map((step, index) => (
         // biome-ignore lint/suspicious/noArrayIndexKey: repeated steps have no ID and are append-only.

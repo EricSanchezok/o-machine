@@ -43,6 +43,7 @@ impl Default for ConversationState {
                 last_seen_event_id: None,
                 last_synchronized_event_id: None,
                 oldest_loaded_event_id: None,
+                earlier_page: None,
                 synchronization: SynchronizationState::Pending,
             },
             bindings: MessageBindings::default(),

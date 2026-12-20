@@ -14,6 +14,7 @@ use crate::{
         StagedAttachment, UploadFailure, UploadId, VoiceAction, VoiceSnapshot,
     },
 };
+use o_machine_roamie_core::contract::identifiers::ChannelEventId;
 
 #[derive(uniffi::Record)]
 pub struct Composition {
@@ -109,7 +110,7 @@ impl SessionHandle {
     pub async fn load_earlier(&self, before: String, limit: u32) -> Result<u64, BridgeError> {
         Ok(self
             .session
-            .load_earlier(before.try_into()?, limit as usize)
+            .load_earlier(ChannelEventId::try_from(before)?, limit as usize)
             .await? as u64)
     }
 

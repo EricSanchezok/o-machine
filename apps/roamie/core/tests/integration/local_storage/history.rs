@@ -166,10 +166,16 @@ fn full_width_pagination_and_machine_scopes_are_independent() -> TestResult {
     store.commit_history_page(&mut session, None, events, false, &id)?;
     let mut restored = store.restore_session(&pairing, &id, online(), 2)?;
     let newest = restored.chat()?.history_progress();
-    let older = store.history(&pairing, newest.oldest_loaded_event_id, 2)?;
+    let cursor = newest.earlier_page.ok_or("missing paging boundary")?;
+    assert_eq!(cursor.before, Some(ChannelEventId::new(ids[2])?));
+    let older = store.history(&pairing, cursor.before, 2)?;
+    assert!(!older.has_earlier);
     store.transition(&mut restored, |chat| {
         chat.hydrate_cached_history(older, &id)
     })?;
+    assert!(restored.chat()?.history_progress().earlier_page.is_none());
+    assert!(store.history(&pairing, None, 3)?.has_earlier);
+    assert!(!store.history(&pairing, None, 4)?.has_earlier);
     assert_eq!(
         restored
             .chat()?

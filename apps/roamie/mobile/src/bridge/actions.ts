@@ -17,7 +17,7 @@ import type {
 
 // Keep the request and its result adjacent. Every entry has a closed Rust variant.
 export type ScreenActions = {
-  earlier_messages: [{ before: string }, number];
+  earlier_messages: [{ before: string | null }, number];
   quote: [{ event_id: string }, Message | null];
   discard_message: [{ message: string }, null];
   retry_upload: [{ message: string; attachment: string }, boolean];

@@ -221,6 +221,7 @@ fn eviction_and_cache_hydration_cannot_revive_a_playback_candidate() -> TestResu
     let cached = CachedHistoryPage {
         channel: id.channel.clone(),
         before: None,
+        has_earlier: false,
         messages: page.messages().to_vec(),
     };
     chat.apply_committed_page(page)?;

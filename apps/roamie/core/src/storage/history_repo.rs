@@ -76,16 +76,21 @@ pub(super) fn history_window(
     let mut rows = statement.query(params![
         pairing.id,
         upper.to_be_bytes(),
-        u32::try_from(limit).map_err(|_| StorageError::InvalidWindow)?
+        u32::try_from(limit + 1).map_err(|_| StorageError::InvalidWindow)?
     ])?;
     let mut messages = Vec::new();
-    while let Some(row) = rows.next()? {
+    while messages.len() < limit
+        && let Some(row) = rows.next()?
+    {
         messages.push(decode_message(row)?);
     }
+    // Probe a single indexed row. Never decode a body outside the requested page.
+    let has_earlier = messages.len() == limit && rows.next()?.is_some();
     messages.reverse();
     Ok(CachedHistoryPage {
         channel: pairing.channel().clone(),
         before,
+        has_earlier,
         messages,
     })
 }

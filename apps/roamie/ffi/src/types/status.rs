@@ -44,10 +44,16 @@ impl From<events::SnapshotVersion> for SnapshotVersion {
 }
 
 #[derive(Clone, uniffi::Record)]
+pub struct EarlierPage {
+    pub before: Option<String>,
+}
+
+#[derive(Clone, uniffi::Record)]
 pub struct HistoryProgress {
     pub last_seen_event_id: Option<String>,
     pub last_synchronized_event_id: Option<String>,
     pub oldest_loaded_event_id: Option<String>,
+    pub earlier_page: Option<EarlierPage>,
     pub synchronization: SynchronizationState,
 }
 
@@ -57,6 +63,9 @@ impl From<chat::HistoryProgress> for HistoryProgress {
             last_seen_event_id: history.last_seen_event_id.map(Into::into),
             last_synchronized_event_id: history.last_synchronized_event_id.map(Into::into),
             oldest_loaded_event_id: history.oldest_loaded_event_id.map(Into::into),
+            earlier_page: history.earlier_page.map(|page| EarlierPage {
+                before: page.before.map(Into::into),
+            }),
             synchronization: history.synchronization.into(),
         }
     }

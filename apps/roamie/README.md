@@ -40,6 +40,8 @@ The [progress runtime](core/src/runtime/progress.rs) binds one explicit choice t
 
 Pass a stable local message ID to [`enqueue`](core/src/runtime/chat.rs). Its receipt confirms the local commit. The worker requests history from the durable cursor, uploads staged content and sends queued messages in insertion order. A retry preserves the original key. Isolated refusals remain visible for `discard_unsent`. On an interrupted write, refresh the session and check that ID before resubmission.
 
+Use `history.earlier_page` to read [cached history](core/src/storage/history_repo.rs). If present, pass its exclusive `before` boundary to `load_earlier`. A page with no upper bound restores the newest committed window after a complete eviction. An absent page means there is nothing to request. The oldest loaded event may be an isolated row retained for playback or delivery. Only pages adjacent to the continuous tail can move the boundary. Loading a page leaves the network cursor and playback eligibility unchanged.
+
 Control access enables [attachments and media](#conversation-and-media). Supply exactly the staged parts of each new message. A failed upload preserves its staged bytes. Other parts can upload and retry independently. The ordered queue waits for earlier unresolved parts.
 
 Observe `upload_revision` within each generation. `upload_error` identifies the first failure in send order. Use `upload_failures()` to read all waiting or blocked parts in message and draft order. Each [attachment](core/src/runtime/uploads.rs) has a separate retry budget for that generation. Use `retry_upload(id)` to reset one failed part or `retry_uploads()` to reset all failures. A single retry returns `false` for an ID with no outstanding failure. Both calls leave running requests alone.
@@ -192,7 +194,7 @@ A background receiver can use `recognizes_notification` with a local opted-in in
 
 - [`core/src/contract`](core/src/contract/mod.rs) defines mobile values. [`core/src/domain`](core/src/domain/mod.rs) implements synchronous transitions. The host supplies [separate directories](core/src/layout.rs) and device facts.
 - [`storage`](core/src/storage/mod.rs) owns durable local state. [`runtime`](core/src/runtime/mod.rs) owns SDK connections, uploads and platform scheduling. The domain runs without those adapters.
-- [`ffi`](ffi/README.md) owns the native executor, scoped handles and Swift and Kotlin type mappings. [`mobile`](mobile/) contains the React Native and Expo host scaffold and platform adapters. The native host supplies the vault and audio queue. [`scripts`](scripts/) builds the Rust library and generates both bindings.
+- [`ffi`](ffi/README.md) owns the native executor, scoped handles and Swift and Kotlin type mappings. [`mobile`](mobile/) contains the React Native screens and Expo platform adapters. The native host supplies the vault and audio queue. [`scripts`](scripts/) builds the Rust library and generates both bindings.
 - [Push delivery](../../extensions/push/README.md) is an optional service. The conversation model can run with neither notification permission nor a Signal connection.
 
 ## Local verification

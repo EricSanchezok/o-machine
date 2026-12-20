@@ -17,6 +17,9 @@ use super::{
 pub struct CachedHistoryPage {
     pub channel: ChannelIdentity,
     pub before: Option<ChannelEventId>,
+    /// The store observed another committed row below this page.
+    #[serde(default)]
+    pub has_earlier: bool,
     pub messages: Vec<ChatMessage>,
 }
 

@@ -86,16 +86,23 @@ fn recovery_hydrates_a_window_then_pages_backwards_without_a_network_frame() -> 
         CachedHistoryPage {
             channel: id.channel.clone(),
             before: None,
+            has_earlier: true,
             messages: rows[2..].to_vec(),
         },
         &next,
     )?;
     let older = CachedHistoryPage {
         channel: id.channel.clone(),
-        before: fresh.history_progress().oldest_loaded_event_id,
+        before: fresh
+            .history_progress()
+            .earlier_page
+            .ok_or("missing first page")?
+            .before,
+        has_earlier: false,
         messages: rows[..2].to_vec(),
     };
     fresh.hydrate_cached_history(older.clone(), &next)?;
+    assert!(fresh.history_progress().earlier_page.is_none());
     let version = fresh.version().clone();
     fresh.hydrate_cached_history(older, &next)?;
     assert_eq!(fresh.version(), &version);
@@ -130,6 +137,7 @@ fn foreign_uncommitted_unordered_or_overlapping_cache_pages_are_atomic_rejection
         let page = CachedHistoryPage {
             channel,
             before: anchor,
+            has_earlier: false,
             messages,
         };
         assert!(matches!(

@@ -306,3 +306,63 @@ async fn local_progress_opens_its_verified_conversation_without_notification_con
     })
     .await
 }
+
+#[tokio::test]
+async fn paging_after_eviction_recovers_committed_rows_without_resending() -> TestResult {
+    with_gateway(|client, id| async move {
+        let device = Device::new()?;
+        let (runtime, _) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        let instance = pairing.instance_id();
+        let session = connected(&runtime, pairing).await?;
+        let changes = runtime.subscribe();
+        let draft = runtime.open_composition(instance.clone(), None).await?;
+        let revision = runtime
+            .save_composition(
+                instance,
+                None,
+                draft.revision,
+                "offline reading".into(),
+                None,
+            )
+            .await?;
+        session.enqueue_composition(revision, vec![]).await?;
+        loop {
+            changes.latest().await?;
+            let chat = session.snapshot().await?.chat;
+            if chat.outbox.is_empty() && chat.history.last_synchronized_event_id.is_some() {
+                break;
+            }
+            changes.changed().await?;
+        }
+        runtime.update_host(host(NetworkState::Offline)).await?;
+        let offline = runtime.current_session().ok_or("no offline session")?;
+        assert_eq!(runtime.on_memory_warning(0).await?, 1);
+        let view: Value = serde_json::from_str(&runtime.home_view().await?)?;
+        let history = &view["session"]["history"];
+        assert_eq!(history["earlier_page"], json!({"before":null}));
+        let native = offline.snapshot().await?.chat;
+        assert!(native.messages.is_empty());
+        assert!(
+            native
+                .history
+                .earlier_page
+                .ok_or("no recovery page")?
+                .before
+                .is_none()
+        );
+        let load = json!({"action":"earlier_messages", "before":history["earlier_page"]["before"]});
+        assert_eq!(offline.screen_action(load.to_string()).await?, "1");
+        let restored = offline.snapshot().await?.chat;
+        assert!(restored.history.earlier_page.is_none());
+        assert_eq!(
+            restored.history.last_synchronized_event_id,
+            native.history.last_synchronized_event_id
+        );
+        assert_eq!(restored.messages.len(), 1);
+        assert!(restored.outbox.is_empty());
+        runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
+}

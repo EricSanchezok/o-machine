@@ -5,7 +5,10 @@
 //! Channel facts arrive through live delivery, historical replay and storage commits.
 //! Only the last path advances recovery progress.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    ops::Bound::{Excluded, Unbounded},
+};
 
 use proto::event::{Event, EventKind, EventStream};
 
@@ -13,7 +16,7 @@ use super::super::{ChatSession, Projection};
 use crate::{
     Result, RoamieError,
     contract::{
-        chat::{ChatMessage, ChatMessageRole, ChatPart},
+        chat::{ChatMessage, ChatMessageRole, ChatPart, EarlierPage, HistoryProgress},
         connection::SynchronizationState,
         delivery::{MessageDeliveryState, OutboxEntry},
         history::{CachedHistoryPage, PreparedHistoryPage},
@@ -56,13 +59,14 @@ impl ChatSession {
         for message in &page.messages {
             self.validate_row(message)?;
         }
-        let cursor = page.next_cursor();
-        let synchronization = if page.has_more {
+        let mut progress = self.history_progress();
+        progress.last_synchronized_event_id = page.next_cursor();
+        progress.synchronization = if page.has_more {
             SynchronizationState::CatchingUp
         } else {
             SynchronizationState::Current
         };
-        self.merge_validated_rows(page.messages, Some((cursor, synchronization)));
+        self.merge_validated_rows(page.messages, progress);
         Ok(())
     }
 
@@ -87,7 +91,26 @@ impl ChatSession {
             self.validate_row(message)?;
         }
         validate_order(None, &page.messages)?;
-        self.merge_validated_rows(page.messages, None);
+        let mut progress = self.history_progress();
+        // An out-of-order page may add rows, but only a page adjoining the
+        // contiguous tail may advance its boundary.
+        let adjoining = match progress.earlier_page {
+            None => page.before.is_none() && self.conversation.messages.is_empty(),
+            Some(previous) => previous.before == page.before,
+        };
+        if page.has_earlier && page.messages.is_empty() {
+            return Err(RoamieError::InvalidHistoryPage);
+        }
+        if adjoining {
+            progress.earlier_page = if page.has_earlier {
+                Some(EarlierPage {
+                    before: page.messages.first().map(|first| first.event_id),
+                })
+            } else {
+                None
+            };
+        }
+        self.merge_validated_rows(page.messages, progress);
         Ok(())
     }
 
@@ -116,6 +139,7 @@ impl ChatSession {
         };
         // BTreeMap visits rows in event order. No copy of the transcript is needed for eviction.
         let mut remaining = loaded;
+        let mut last_evicted = None;
         self.conversation.messages.retain(|event_id, message| {
             remaining -= 1;
             if remaining < retain_latest || *event_id > committed || Some(*event_id) == playing {
@@ -128,10 +152,27 @@ impl ChatSession {
                 }
                 self.conversation.bindings.evict_loaded(local_id);
             }
+            last_evicted = Some(*event_id);
             false
         });
         let removed = loaded - self.conversation.messages.len();
-        if removed > 0 {
+        if let Some(last_evicted) = last_evicted {
+            // A playing reply or pending echo can survive below the gap.
+            // Its id still belongs in oldest_loaded_event_id, not in the cursor.
+            // Releasing an even older pin must not skip a pre-existing gap.
+            let moved_boundary = match self.conversation.progress.earlier_page {
+                None => true,
+                Some(previous) => previous.before.is_some_and(|first| last_evicted >= first),
+            };
+            if moved_boundary {
+                let before = self
+                    .conversation
+                    .messages
+                    .range((Excluded(last_evicted), Unbounded))
+                    .next()
+                    .map(|(id, _)| *id);
+                self.conversation.progress.earlier_page = Some(EarlierPage { before });
+            }
             self.voice
                 .retain_loaded_replies(|id| self.conversation.messages.contains_key(id));
             self.conversation.progress.oldest_loaded_event_id = self
@@ -156,7 +197,7 @@ impl ChatSession {
             }
             self.validate_row(message)?;
         }
-        self.merge_validated_rows(messages, None);
+        self.merge_validated_rows(messages, self.history_progress());
         Ok(())
     }
 
@@ -185,18 +226,15 @@ impl ChatSession {
     pub(super) fn merge_validated_rows(
         &mut self,
         messages: Vec<ChatMessage>,
-        commit: Option<(Option<ChannelEventId>, SynchronizationState)>,
+        progress: HistoryProgress,
     ) {
         let previous = self.history_progress();
+        self.conversation.progress = progress;
         let loaded = self.conversation.messages.len();
         for message in messages {
             if !self.conversation.messages.contains_key(&message.event_id) {
                 self.insert_message(message);
             }
-        }
-        if let Some((cursor, state)) = commit {
-            self.conversation.progress.last_synchronized_event_id = cursor;
-            self.conversation.progress.synchronization = state;
         }
         if previous != self.history_progress() || loaded != self.conversation.messages.len() {
             self.advance_revision(Projection::Conversation);

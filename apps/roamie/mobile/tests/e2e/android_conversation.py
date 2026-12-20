@@ -5,7 +5,7 @@
 """Exercise an installed Roamie APK against a disposable, model-backed OMS.
 
 Start with an unpaired emulator. Pipe one temporary full invitation into
-stdin. Choose an idle Bot with visible execution history and no existing drafts
+stdin. Choose an idle Bot with recent execution history and no existing drafts
 on this device. Only synthetic content belongs in this test.
 """
 
@@ -41,6 +41,10 @@ def rows(nodes, *prefixes):
 
 def enabled(node):
     return node is not None and node.get("enabled") == "true"
+
+
+def bounds(node):
+    return tuple(map(int, re.findall(r"-?\d+", node["bounds"])))
 
 
 class Device:
@@ -94,7 +98,7 @@ class Device:
     def tap(self, node):
         if not enabled(node):
             raise RuntimeError("Expected a ready control")
-        x, y, right, bottom = map(int, re.findall(r"\d+", node["bounds"]))
+        x, y, right, bottom = bounds(node)
         if x >= right or y >= bottom:
             raise RuntimeError("Control is outside the visible viewport")
         self.adb("shell", "input", "tap", (x + right) // 2, (y + bottom) // 2)
@@ -105,6 +109,29 @@ class Device:
             "shell", "am", "start", "-W", "-a", "android.intent.action.MAIN",
             "-c", "android.intent.category.LAUNCHER", "-n", PACKAGE + "/.MainActivity",
         )
+
+    def find_execution(self, bot):
+        # The latest messages may have no tool calls. Search a bounded
+        # number of viewports without touching other actions or loading pages.
+        for _ in range(12):
+            ui = self.wait(
+                "Bot timeline",
+                lambda ui: enabled(named(ui, *INSTRUCTIONS)) and named(ui, bot) is not None
+                and (rows(ui, *PROGRESS) or any(n.get("scrollable") == "true" for n in ui)),
+            )
+            timeline = next((n for n in ui if n["class"] == "android.widget.ScrollView"), None)
+            if not timeline:
+                break
+            left, top, right, bottom = bounds(timeline)
+            height = bottom - top
+            center = (left + right) // 2
+            for heading in rows(ui, *PROGRESS):
+                _, y, _, end = bounds(heading)
+                if top <= y < end <= bottom:
+                    return heading
+            self.adb("shell", "input", "swipe", center, top + height // 5,
+                     center, top + height * 3 // 5, 580)
+        raise RuntimeError("No recent execution block found in the Bot timeline")
 
     def pair(self, machine_id):
         self.launch()
@@ -171,14 +198,14 @@ def exercise(device, bot):
     device.tap(named(ui, *BOTS))
     ui = device.wait("one visible test Bot", lambda ui: len(rows(ui, bot + ", ")) == 1)
     device.tap(rows(ui, bot + ", ")[0])
-    ui = device.wait(
-        "Bot and visible execution history",
-        lambda ui: enabled(named(ui, *INSTRUCTIONS)) and named(ui, bot) is not None and rows(ui, *PROGRESS),
-    )
-    device.tap(rows(ui, *PROGRESS)[-1])
-    details = device.wait("expanded steps", expanded_steps)
+    heading = device.find_execution(bot)
+    label = heading["content-desc"]
+    device.tap(heading)
+    details = device.wait("expanded steps with their heading", lambda ui: expanded_steps(ui)
+                          and enabled(named(ui, label)))
     device.capture("05-execution")
-    device.tap(rows(details, *PROGRESS)[-1])
+    device.tap(named(details, label))
+    device.wait("collapsed steps", lambda ui: enabled(named(ui, label)) and not expanded_steps(ui))
     device.send(followup)
     device.capture("06-followup")
     device.adb("shell", "am", "force-stop", PACKAGE)

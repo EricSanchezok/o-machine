@@ -26,7 +26,7 @@ use serde_json::json;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum ScreenAction {
     EarlierMessages {
-        before: ChannelEventId,
+        before: Option<ChannelEventId>,
     },
     Quote {
         event_id: ChannelEventId,

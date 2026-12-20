@@ -78,12 +78,9 @@ async fn verified_pairing_recovers_offline_fifo_after_restart_and_fences_old_cal
         .await?;
         assert_eq!(current.chat.messages.len(), 3);
         let session = runtime.current_session().ok_or("no active session")?;
-        assert_eq!(
-            session
-                .load_earlier(current.chat.messages[0].event_id, 10)
-                .await?,
-            2
-        );
+        let history = current.chat.history;
+        let page = history.earlier_page.ok_or("no earlier rows")?;
+        assert_eq!(session.load_earlier(page.before, 10).await?, 2);
         let snapshot = session.snapshot().await?;
         assert_eq!(
             snapshot
@@ -96,6 +93,25 @@ async fn verified_pairing_recovers_offline_fifo_after_restart_and_fences_old_cal
         );
         assert_eq!(runtime.on_memory_warning(1).await?, 4);
         assert_eq!(session.snapshot().await?.chat.messages.len(), 1);
+        assert_eq!(runtime.on_memory_warning(0).await?, 1);
+        let resume = session
+            .snapshot()
+            .await?
+            .chat
+            .history
+            .earlier_page
+            .ok_or("no cached page")?;
+        assert_eq!(resume.before, None);
+        assert_eq!(session.load_earlier(resume.before, 3).await?, 3);
+        let earlier = session
+            .snapshot()
+            .await?
+            .chat
+            .history
+            .earlier_page
+            .ok_or("no earlier page")?;
+        assert_eq!(session.load_earlier(earlier.before, 2).await?, 2);
+        assert_eq!(session.snapshot().await?.chat, snapshot.chat);
         let durable = LocalStore::open(&directories)?;
         assert_eq!(durable.history(&paired, None, 10)?.messages.len(), 5);
         runtime.shutdown().await?;

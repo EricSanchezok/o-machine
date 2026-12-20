@@ -6,6 +6,7 @@ use o_machine_roamie_core::{
     RoamieError,
     contract::{
         connection::SynchronizationState,
+        history::CachedHistoryPage,
         identifiers::{ChannelEventId, LocalMessageId},
         voice::VoiceEffect,
     },
@@ -190,8 +191,16 @@ fn memory_pressure_keeps_pending_playing_and_uncommitted_rows() -> TestResult {
     assert_eq!(chat.change_since(&version), None);
 
     chat.apply_data_frame(ack(local, 2), &id)?;
+    assert_eq!(chat.trim_synchronized_history(0, &id)?, 1);
+    assert_eq!(
+        chat.history_progress()
+            .earlier_page
+            .ok_or("lost the gap")?
+            .before,
+        Some(ChannelEventId::new(6)?)
+    );
     chat.on_playback_finished(operation_id, &id)?;
-    assert_eq!(chat.trim_synchronized_history(0, &id)?, 2);
+    assert_eq!(chat.trim_synchronized_history(0, &id)?, 1);
     let progress = chat.snapshot().chat.history;
     assert_eq!(
         progress.oldest_loaded_event_id,
@@ -212,8 +221,79 @@ fn memory_pressure_keeps_pending_playing_and_uncommitted_rows() -> TestResult {
     assert_eq!(chat.trim_synchronized_history(0, &id)?, 1);
     assert_eq!(chat.snapshot().chat.history.oldest_loaded_event_id, None);
     assert_eq!(
+        chat.history_progress()
+            .earlier_page
+            .ok_or("lost the latest page")?
+            .before,
+        None
+    );
+    assert_eq!(
         chat.recovery_state().last_synchronized_event_id,
         Some(ChannelEventId::new(6)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn retained_playback_is_not_a_paging_boundary() -> TestResult {
+    let (mut chat, id) = session()?;
+    let rows = [1, 4, 7, 25, 31].map(|event| reply(&id, event, None));
+    super::fixtures::commit_page(&mut chat, None, rows.to_vec(), false, &id)?;
+    let original = chat.snapshot().chat.messages;
+    chat.read_reply_aloud(ChannelEventId::new(1)?, &id)?;
+    assert_eq!(chat.trim_synchronized_history(2, &id)?, 2);
+    let progress = chat.history_progress();
+    assert_eq!(
+        progress.oldest_loaded_event_id,
+        Some(ChannelEventId::new(1)?)
+    );
+    let before = progress
+        .earlier_page
+        .ok_or("expected an older page")?
+        .before;
+    assert_eq!(before, Some(ChannelEventId::new(25)?));
+    // A cached range requested before eviction cannot cover the new gap.
+    chat.hydrate_cached_history(
+        CachedHistoryPage {
+            channel: id.channel.clone(),
+            before: progress.oldest_loaded_event_id,
+            has_earlier: false,
+            messages: Vec::new(),
+        },
+        &id,
+    )?;
+    assert_eq!(chat.history_progress(), progress);
+    chat.hydrate_cached_history(
+        CachedHistoryPage {
+            channel: id.channel.clone(),
+            before,
+            has_earlier: true,
+            messages: original[1..3].to_vec(),
+        },
+        &id,
+    )?;
+    let next = chat
+        .history_progress()
+        .earlier_page
+        .ok_or("missing last page")?;
+    assert_eq!(next.before, Some(ChannelEventId::new(4)?));
+    // A page containing only the protected reply must still retire its button.
+    let previous = chat.version().clone();
+    chat.hydrate_cached_history(
+        CachedHistoryPage {
+            channel: id.channel.clone(),
+            before: next.before,
+            has_earlier: false,
+            messages: original[..1].to_vec(),
+        },
+        &id,
+    )?;
+    assert!(chat.change_since(&previous).is_some());
+    assert_eq!(chat.snapshot().chat.messages, original);
+    assert!(chat.history_progress().earlier_page.is_none());
+    assert_eq!(
+        chat.history_progress().last_synchronized_event_id,
+        progress.last_synchronized_event_id
     );
     Ok(())
 }

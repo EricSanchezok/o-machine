@@ -206,11 +206,14 @@ impl SessionHandle {
     }
 
     /// Hydrate a bounded older page without changing the cloud cursor.
-    pub async fn load_earlier(&self, before: ChannelEventId, limit: usize) -> RuntimeResult<usize> {
+    pub async fn load_earlier(
+        &self,
+        before: impl Into<Option<ChannelEventId>>,
+        limit: usize,
+    ) -> RuntimeResult<usize> {
+        let before = before.into();
         self.call(move |session, resources| {
-            let page = resources
-                .store
-                .history(&session.pairing, Some(before), limit)?;
+            let page = resources.store.history(&session.pairing, before, limit)?;
             let count = page.messages.len();
             resources.store.transition(&mut session.stored, |chat| {
                 chat.hydrate_cached_history(page, &session.id)

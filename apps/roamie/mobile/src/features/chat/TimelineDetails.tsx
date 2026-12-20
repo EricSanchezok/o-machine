@@ -3,31 +3,41 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { ChevronDown, ChevronUp, type LucideIcon } from 'lucide-react-native';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useRef, useState } from 'react';
 import { View } from 'react-native';
 import { Row } from '../../design/primitives/Action';
 import { useTheme } from '../../design/Theme';
 import { radius, size, space } from '../../design/tokens';
+import type { AnchorDetails } from './useConversationList';
 
 // Expanding long content is a reading gesture. Keep the disclosure in place.
 export function TimelineDetails({
   icon: Icon,
   title,
   detail,
-  onExpand,
+  onToggle,
   children,
 }: {
   icon: LucideIcon;
   title: string;
   detail?: string;
-  onExpand: () => void;
+  onToggle: AnchorDetails;
   children: ReactNode;
 }) {
-  const [expanded, toggle] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const row = useRef<View>(null);
+  const restorePosition = useRef<(() => void) | null>(null);
   const { colors } = useTheme();
   const Indicator = expanded ? ChevronUp : ChevronDown;
   return (
-    <View style={{ backgroundColor: colors.raised, borderRadius: radius.medium }}>
+    <View
+      ref={row}
+      onLayout={() => {
+        restorePosition.current?.();
+        restorePosition.current = null;
+      }}
+      style={{ backgroundColor: colors.raised, borderRadius: radius.medium }}
+    >
       <Row
         icon={Icon}
         title={title}
@@ -35,8 +45,8 @@ export function TimelineDetails({
         trailing={<Indicator size={size.smallIcon} color={colors.secondary} />}
         accessibilityState={{ expanded }}
         onPress={() => {
-          if (!expanded) onExpand();
-          toggle(!expanded);
+          restorePosition.current = row.current && onToggle(row.current);
+          setExpanded(!expanded);
         }}
       />
       {expanded && (

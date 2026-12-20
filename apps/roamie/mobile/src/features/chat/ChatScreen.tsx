@@ -33,7 +33,7 @@ import { useLanguage } from '../../i18n/Language';
 import { Composer } from './Composer';
 import { type DisplayPart, MessageBody, textOf } from './MessageBody';
 import { TimelineDetails } from './TimelineDetails';
-import { useConversationList } from './useConversationList';
+import { type AnchorDetails, useConversationList } from './useConversationList';
 import { useEditor } from './useEditor';
 
 type ChatProps = {
@@ -66,9 +66,8 @@ export function ChatScreen({
   const { run, busy } = useCommand();
   const editor = useEditor(home.active, null);
   const [selected, select] = useState<Message>();
-  const { list, following, setFollowing, pause, goToLatest, events } =
-    useConversationList<Message>();
-  const [exhaustedBefore, setExhaustedBefore] = useState<string>();
+  const { list, newestFirst, following, pause, anchorDetails, goToLatest, events } =
+    useConversationList(messages);
   const muted = useMuted();
   const { visible: keyboard, compact, constrained } = useKeyboardLayout();
   const calling = session.voice.mode === 'hands_free' || muted;
@@ -85,16 +84,17 @@ export function ChatScreen({
   const shown = new Map(messages.map((message) => [message.event_id, textOf(message.parts)]));
   const quote = (id: string | null) =>
     id ? shown.get(id)?.slice(0, 160) || t('missingQuote') : undefined;
-  const oldest = session.history.oldest_loaded_event_id;
+  const earlierPage = session.history.earlier_page;
   const [referenced, setReferenced] = useState<Message>();
-  const index = target ? messages.findIndex((message) => message.event_id === target) : -1;
+  const index = target ? newestFirst.findIndex((message) => message.event_id === target) : -1;
   useEffect(() => {
     if (!visible || !target) return;
     if (index >= 0) {
-      setFollowing(index === messages.length - 1);
+      if (index > 0) pause();
       setReferenced(undefined);
       const frame = requestAnimationFrame(() => {
-        list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.35 });
+        if (index === 0) goToLatest();
+        else list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.65 });
         targetHandled();
       });
       return () => cancelAnimationFrame(frame);
@@ -117,26 +117,13 @@ export function ChatScreen({
     return () => {
       current = false;
     };
-  }, [
-    visible,
-    target,
-    targetHandled,
-    generation,
-    index,
-    messages.length,
-    showDialog,
-    t,
-    list,
-    setFollowing,
-  ]);
+  }, [visible, target, targetHandled, generation, index, pause, goToLatest, showDialog, t, list]);
   function earlier() {
-    if (!oldest) return;
+    if (!earlierPage) return;
     pause();
-    void run(async () => {
-      const count = await request(generation, 'earlier_messages', { before: oldest });
-      if (count === 0) setExhaustedBefore(oldest);
-    });
+    void run(() => request(generation, 'earlier_messages', earlierPage));
   }
+  const loadEarlier = <Action label={t('earlier')} busy={busy} onPress={earlier} />;
 
   return (
     <Page
@@ -212,8 +199,9 @@ export function ChatScreen({
       <View style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
         <FlatList
           ref={list}
-          data={messages}
-          onScrollToIndexFailed={({ index }) => setReferenced(messages[index])}
+          inverted
+          data={newestFirst}
+          onScrollToIndexFailed={({ index }) => setReferenced(newestFirst[index])}
           keyExtractor={(item) => item.event_id}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
@@ -222,15 +210,11 @@ export function ChatScreen({
             paddingHorizontal: space.large,
             paddingVertical: space.regular,
             flexGrow: 1,
+            justifyContent: 'flex-end',
             gap: space.medium,
           }}
-          ListHeaderComponent={
-            oldest && oldest !== exhaustedBefore && messages.length >= 30 ? (
-              <Action label={t('earlier')} busy={busy} onPress={earlier} />
-            ) : null
-          }
           ListEmptyComponent={
-            !pending.length ? (
+            !pending.length && !earlierPage ? (
               <View
                 style={{
                   justifyContent: 'center',
@@ -253,6 +237,7 @@ export function ChatScreen({
           }
           renderItem={({ item }) => (
             <View style={{ gap: space.tiny }}>
+              {earlierPage?.before === item.event_id && loadEarlier}
               <MessageBody
                 generation={generation}
                 user={item.role === 'user'}
@@ -265,7 +250,7 @@ export function ChatScreen({
                 .filter((turn) => turn.trigger_event_ids.includes(item.event_id))
                 .map((turn) => (
                   <TurnProgress
-                    onExpand={pause}
+                    onToggle={anchorDetails}
                     key={turn.turn_id}
                     turn={turn}
                     canStop={machine.control}
@@ -274,8 +259,9 @@ export function ChatScreen({
                 ))}
             </View>
           )}
-          ListFooterComponent={
+          ListHeaderComponent={
             <View style={{ gap: space.medium }}>
+              {earlierPage?.before === null && loadEarlier}
               {pending.map(({ message, delivery, staged_files: staged }) => {
                 const id = message.local_message_id;
                 const parts: DisplayPart[] = message.content.text
@@ -518,12 +504,12 @@ function TurnProgress({
   turn,
   canStop,
   generation,
-  onExpand,
+  onToggle,
 }: {
   turn: Turn;
   canStop: boolean;
   generation: string;
-  onExpand: () => void;
+  onToggle: AnchorDetails;
 }) {
   const showDialog = useDialog();
   const { t } = useLanguage();
@@ -533,7 +519,7 @@ function TurnProgress({
       icon={Activity}
       title={t('turn', { id: turn.turn_id })}
       detail={t('stepCount', { count: turn.steps.length })}
-      onExpand={onExpand}
+      onToggle={onToggle}
     >
       {turn.steps.map((step, i) => (
         <Text
