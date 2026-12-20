@@ -5,7 +5,6 @@
 import { MoreHorizontal } from 'lucide-react-native';
 import { useState } from 'react';
 import { View } from 'react-native';
-import type { Part } from '../../bridge/types';
 import { Markdown } from '../../design/markdown/Markdown';
 import { Action } from '../../design/primitives/Action';
 import { Text } from '../../design/primitives/Text';
@@ -15,15 +14,6 @@ import { useLanguage } from '../../i18n/Language';
 import { fileTypeLabel } from '../../i18n/locale';
 import { Attachment, StagedAttachment } from './Attachment';
 import type { DisplayPart } from './outbox';
-
-export function textOf(parts: Part[]) {
-  return parts
-    .map((part) =>
-      part.kind === 'text' ? part.text : part.kind === 'blob' ? part.blob.name : null,
-    )
-    .filter(Boolean)
-    .join('\n');
-}
 
 export function MessageBody({
   parts,

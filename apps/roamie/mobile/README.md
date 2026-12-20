@@ -25,7 +25,7 @@ The QR and paste flows present the same review. If camera permission is denied, 
 ## Daily paths
 
 - The main heading names the machine. Open the side menu to switch machines or reach Bots, services, settings and diagnostics. Data-only users can continue reading and writing to their channel without access to Control.
-- Read from the latest message. While reading history, a new message offers a jump to the latest reply. Select a message to quote it or hear it. Keep an unavailable quoted event visible as a reference. Other channels open read-only.
+- Read from the latest message. While reading history, a new message offers a jump to the latest reply. Select a message to quote it or hear it. Keep an unavailable quoted event visible as a reference. Search [other channels](src/features/chat/ChannelsScreen.tsx) by source. Open a read-only snapshot, load earlier pages or refresh to return to current history. Resolve quotes within that channel only. Both Back controls return to the filtered directory.
 - Compose near the bottom edge. Text, quote and attachment choices remain visible before send. Use the original-photo switch for camera and eligible photo selections. The document picker always sends unchanged bytes. Optimization can still preserve the original and its metadata. A pending send has its own delivery state. The chat and transfer list share [one outbox projection](src/features/chat/outbox.ts). Join progress on both message and attachment IDs. A retry belongs to that staged file alone. A completed stream still needs a verified receipt. Show decimal file sizes and localized file categories, and pass the original MIME type to the viewer. Cleanup of disposable media cannot discard it.
 - Open each turn once under its newest visible input. [Activity](src/features/chat/ActivityScreen.tsx) retains access when no inputs are loaded. It can return to the triggering message on the same channel. Both views use the same disclosure. Mark partial step counts, withhold cross-channel details and offer stop only for [Rust-confirmed targets](../ffi/README.md). The activity entry appears only with real work to show. Open a Bot to follow execution, scroll earlier history or send an instruction. Back ends observation and keeps the directory search or archive selection. The directory refreshes visible entries from newer roster observations without reordering them. Foreground cancellation identifies a turn. Bot stop targets the selected Bot's current work at dispatch. A pending confirmation expires on an observed change of name, status, connection or opening. The server does not provide atomic compare-and-stop. Permanent closure has a separate confirmation with the Bot name. A closed conversation remains readable. Keep local drafts or unconfirmed instructions available for copying and explicit local discard.
 - Tap the microphone to review what will be sent and start, cancel or finish a recording with separate controls. Granting microphone access does not start recording. After permission is granted, holding the microphone also works. Release to send, or slide up to cancel. Dictation sends text, while original audio retains a voice message. Both modes have a 30-second limit. A silent or interrupted capture is discarded.
@@ -127,6 +127,13 @@ adb -s "$serial" reverse tcp:49372 tcp:49372
 om --json pair create --planes full --ttl-secs 200 --label 'Emulator check' |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["uri"])' |
   python3 tests/e2e/android_conversation.py --serial "$serial" --machine-id "$machine_id" --bot Atlas
+```
+
+Run the [read-only channel test](tests/e2e/android_channels.py) from the paired main screen in portrait. Use a second source with 51–100 short, unique synthetic messages. Its last message should quote the first. Supply that source, the first text in the newest 50 messages and the quoted text. The test checks the missing reference, reading position during pagination, resolved quote and both return paths.
+
+```sh
+python3 -B tests/e2e/android_channels.py --serial "$serial" \
+  --source cli:walks --anchor 'Walk 07' --quote 'Walk 01'
 ```
 
 ### Apple build

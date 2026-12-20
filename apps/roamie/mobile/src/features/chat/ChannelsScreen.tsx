@@ -2,88 +2,99 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { ChevronRight, RefreshCw } from 'lucide-react-native';
 import { useCallback, useState } from 'react';
-import { View } from 'react-native';
+import { FlatList, Keyboard, View } from 'react-native';
 import { request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
-import { useCommand, useResource } from '../../bridge/operations';
-import type { Channel, Message } from '../../bridge/types';
+import { useResource } from '../../bridge/operations';
 import { Action, Row } from '../../design/primitives/Action';
-import { Group, Page } from '../../design/primitives/Page';
+import { Field } from '../../design/primitives/Field';
+import { Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
-import { space } from '../../design/tokens';
+import { useTheme } from '../../design/Theme';
+import { size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
-import { MessageBody } from './MessageBody';
 
-export function ChannelsScreen({ generation, back }: { generation: string; back: () => void }) {
+type Props = {
+  generation: string;
+  back: () => void;
+  open: (sourceId: string) => void;
+};
+
+export function ChannelsScreen({ generation, back, open }: Props) {
   const { t, language } = useLanguage();
+  const { colors } = useTheme();
   const directory = useResource(useCallback(() => request(generation, 'channels'), [generation]));
-  const [channel, select] = useState<Channel>();
-  const [page, show] = useState<{ messages: Message[]; next_before: string | null }>();
-  const { busy, run } = useCommand();
-  function load(target: Channel, before: string | null) {
-    void run(async () => {
-      const response = await request(generation, 'channel_history', {
-        source_id: target.source_id,
-        before,
-      });
-      select(target);
-      show({
-        ...response,
-        messages: response.messages.concat(before ? (page?.messages ?? []) : []),
-      });
-    });
-  }
+  const [search, setSearch] = useState('');
+  const query = search.trim().toLowerCase();
+  const matches = directory.value?.filter((channel) =>
+    channel.source_id.toLowerCase().includes(query),
+  );
   return (
     <Page
-      title={channel?.source_id ?? t('channels')}
-      back={channel ? () => select(undefined) : back}
+      title={t('channels')}
+      back={back}
+      scroll={false}
+      action={
+        <Action
+          iconOnly
+          icon={RefreshCw}
+          label={t('refresh')}
+          busy={directory.loading}
+          onPress={directory.refresh}
+        />
+      }
     >
-      {channel ? (
-        <>
-          <Text tone="secondary" variant="detail">
-            {t('readOnly')}
-          </Text>
-          {page?.next_before && (
-            <Action
-              label={t('earlier')}
-              busy={busy}
-              onPress={() => load(channel, page.next_before)}
+      <FlatList
+        data={matches}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        keyExtractor={(channel) => channel.source_id}
+        contentContainerStyle={{ padding: space.regular, gap: space.small }}
+        ListHeaderComponent={
+          <Field
+            label={t('search')}
+            value={search}
+            onChangeText={setSearch}
+            autoCorrect={false}
+            autoCapitalize="none"
+            returnKeyType="search"
+          />
+        }
+        renderItem={({ item }) => {
+          const lastEvent = item.last_event_at_ms;
+          const status = t(item.online ? 'connected' : 'offline');
+          return (
+            <Row
+              title={item.source_id}
+              detail={
+                lastEvent === null
+                  ? status
+                  : [status, formatMoment(lastEvent, language)].join(' · ')
+              }
+              trailing={<ChevronRight size={size.smallIcon} color={colors.secondary} />}
+              onPress={() => {
+                Keyboard.dismiss();
+                open(item.source_id);
+              }}
             />
-          )}
-          {page?.messages.map((message) => (
-            <View key={message.event_id} style={{ gap: space.tiny }}>
-              <MessageBody
-                parts={message.parts}
-                generation={generation}
-                user={message.role === 'user'}
-              />
-              <Text variant="caption" tone="secondary">
-                {formatMoment(message.created_at_ms, language)}
-              </Text>
+          );
+        }}
+        ListEmptyComponent={
+          directory.error ? (
+            <View style={{ gap: space.small }}>
+              <Text tone="danger">{t(failureTitle(directory.error))}</Text>
+              <Action label={t('retry')} onPress={directory.refresh} />
             </View>
-          ))}
-        </>
-      ) : (
-        <Group>
-          {directory.error ? (
-            <Text tone="danger">{t(failureTitle(directory.error))}</Text>
-          ) : directory.value?.length ? (
-            directory.value.map((item) => (
-              <Row
-                key={item.source_id}
-                title={item.source_id}
-                detail={t(item.online ? 'connected' : 'offline')}
-                disabled={busy}
-                onPress={() => load(item, null)}
-              />
-            ))
           ) : (
-            <Text tone="secondary">{t(directory.loading ? 'loading' : 'noChannels')}</Text>
-          )}
-        </Group>
-      )}
+            <Text tone="secondary">
+              {t(directory.loading ? 'loading' : query ? 'noMatchingChannels' : 'noChannels')}
+            </Text>
+          )
+        }
+      />
     </Page>
   );
 }

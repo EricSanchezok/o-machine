@@ -14,7 +14,7 @@ import {
   Reply,
   Volume2,
 } from 'lucide-react-native';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useMuted } from '../../bridge/audio';
@@ -28,7 +28,8 @@ import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { Composer } from './Composer';
-import { MessageBody, textOf } from './MessageBody';
+import { MessageBody } from './MessageBody';
+import { messageText, quoteLookup } from './messageText';
 import { outboxRows } from './outbox';
 import { PendingMessage } from './PendingMessage';
 import { TurnDetails } from './TurnDetails';
@@ -83,9 +84,7 @@ export function ChatScreen({
         : environment.data === 'connected' && session.history.synchronization !== 'current'
           ? 'awaitingSync'
           : environment.data;
-  const shown = new Map(messages.map((message) => [message.event_id, textOf(message.parts)]));
-  const quote = (id: string | null) =>
-    id ? shown.get(id)?.slice(0, 160) || t('missingQuote') : undefined;
+  const quote = useMemo(() => quoteLookup(messages, t('missingQuote')), [messages, t]);
   const earlierPage = session.history.earlier_page;
   const [referenced, setReferenced] = useState<Message>();
   const index = target ? newestFirst.findIndex((message) => message.event_id === target) : -1;
@@ -404,7 +403,7 @@ export function ChatScreen({
             title={t('copyMessage')}
             onPress={() => {
               select(undefined);
-              void run(() => native.copyText(textOf(selected.parts)));
+              void run(() => native.copyText(messageText(selected.parts)));
             }}
           />
           {machine.control && selected.role === 'assistant' && (

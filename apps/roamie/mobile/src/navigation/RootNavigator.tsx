@@ -22,6 +22,7 @@ import { useDialog } from '../design/primitives/Dialog';
 import { BotsScreen } from '../features/bots/BotsScreen';
 import { ActivityScreen } from '../features/chat/ActivityScreen';
 import { BotThreadScreen } from '../features/chat/BotThreadScreen';
+import { ChannelHistoryScreen } from '../features/chat/ChannelHistoryScreen';
 import { ChannelsScreen } from '../features/chat/ChannelsScreen';
 import { ChatScreen } from '../features/chat/ChatScreen';
 import { ConversationDetailsScreen } from '../features/chat/ConversationDetailsScreen';
@@ -39,7 +40,7 @@ import type { Destination } from './routes';
 import { SideMenu } from './SideMenu';
 import type { useExternalEntry } from './useExternalEntry';
 
-type Route = Destination | { bot: Bot } | { service: Service };
+type Route = Destination | { bot: Bot } | { service: Service } | { channel: string };
 interface NavigatorProps extends ReturnType<typeof useExternalEntry> {
   home: Home;
   visible: boolean;
@@ -227,6 +228,7 @@ function ConversationNavigator({
     switch (route) {
       case undefined:
       case 'bots':
+      case 'channels':
         return null;
       case 'machines':
         return <MachinesScreen home={home} back={back} add={() => open('pair')} selected={main} />;
@@ -253,8 +255,6 @@ function ConversationNavigator({
             }}
           />
         );
-      case 'channels':
-        return <ChannelsScreen generation={generation} back={back} />;
       case 'diagnostics':
         return <ConversationDetailsScreen home={home} back={back} />;
       case 'machineSettings':
@@ -292,6 +292,16 @@ function ConversationNavigator({
           />
         );
       default:
+        if ('channel' in route) {
+          return (
+            <ChannelHistoryScreen
+              key={`${generation}/${route.channel}`}
+              generation={generation}
+              sourceId={route.channel}
+              back={back}
+            />
+          );
+        }
         if ('service' in route) {
           if (serviceKind(route.service) === 'speech')
             return <SpeechSettings home={home} back={back} instance={route.service.namespace} />;
@@ -327,6 +337,15 @@ function ConversationNavigator({
       {!sharing && stack.includes('bots') && (
         <View style={{ flex: 1, display: route === 'bots' ? 'flex' : 'none' }}>
           <BotsScreen home={home} back={back} open={thread} />
+        </View>
+      )}
+      {!sharing && stack.includes('channels') && (
+        <View style={{ flex: 1, display: route === 'channels' ? 'flex' : 'none' }}>
+          <ChannelsScreen
+            generation={generation}
+            back={back}
+            open={(channel) => open({ channel })}
+          />
         </View>
       )}
       {sharing ? (

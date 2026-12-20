@@ -707,4 +707,8 @@ export const messages = {
   toolNames: ['Tool names', '工具名称'],
   previewPartial: ['Partial preview', '预览内容不完整'],
   previewFailed: ['Preview ended with an error', '预览中断，执行出错'],
+
+  // Other channels
+  noMatchingChannels: ['No matching channels', '没有匹配的频道'],
+  channelStart: ['Start of channel', '已到频道开头'],
 } as const satisfies Record<string, readonly [string, string]>;
