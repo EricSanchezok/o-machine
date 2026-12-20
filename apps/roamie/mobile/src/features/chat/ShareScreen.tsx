@@ -5,9 +5,10 @@
 import { Check, MessagesSquare, Monitor, Send, X } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
 import { BackHandler, View } from 'react-native';
-import { native, request } from '../../bridge/client';
-import { useCommand, useResource } from '../../bridge/operations';
-import type { ActiveHome, Bot, BotCursor, ExternalEntry } from '../../bridge/types';
+import { native } from '../../bridge/client';
+import { useCommand } from '../../bridge/operations';
+import type { ActiveHome, Bot, ExternalEntry } from '../../bridge/types';
+import { useBotDirectory } from '../../bridge/useBotDirectory';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Page, Sheet } from '../../design/primitives/Page';
@@ -163,7 +164,7 @@ export function ShareScreen({ home, share, close }: ShareProps) {
           />
           {machine.control && (
             <BotRecipients
-              generation={generation}
+              home={home}
               choose={(next) => {
                 setBot(next);
                 dismiss();
@@ -176,25 +177,19 @@ export function ShareScreen({ home, share, close }: ShareProps) {
   );
 }
 
-function BotRecipients({ generation, choose }: { generation: string; choose: (bot: Bot) => void }) {
+function BotRecipients({ home, choose }: { home: ActiveHome; choose: (bot: Bot) => void }) {
   const { t } = useLanguage();
-  const [cursor, setCursor] = useState<BotCursor | null>(null);
-  const bots = useResource(
-    useCallback(
-      () => request(generation, 'bots', { cursor, closed: false, search: null }),
-      [generation, cursor],
-    ),
-  );
-  if (bots.loading) return <Text tone="secondary">{t('loading')}</Text>;
-  if (!bots.value) return <Action label={t('retry')} onPress={bots.refresh} />;
-  const page = bots.value;
+  const { bots, hasMore, loadMore, loadingMore, loading, error, refresh } = useBotDirectory(home);
+  if (error) return <Action label={t('retry')} onPress={refresh} />;
+  if (loading && !bots.length) return <Text tone="secondary">{t('loading')}</Text>;
   return (
     <View style={{ gap: space.tiny }}>
-      {page.items.map((bot) => (
+      {bots.map((bot) => (
         <Row key={bot.bot_id} title={bot.name} detail={bot.bot_id} onPress={() => choose(bot)} />
       ))}
-      {page.cursor && <Action label={t('more')} onPress={() => setCursor(page.cursor)} />}
-      {cursor && <Action label={t('refresh')} onPress={() => setCursor(null)} />}
+      {hasMore && (
+        <Action label={t('more')} disabled={loading} busy={loadingMore} onPress={loadMore} />
+      )}
     </View>
   );
 }

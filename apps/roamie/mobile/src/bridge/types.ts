@@ -90,6 +90,7 @@ export type Bot = {
   updated_at_ms: number;
 };
 export type BotCursor = { updated_at: number; id: string };
+export type BotDirectoryPage = { items: Bot[]; cursor: BotCursor | null };
 export type Step =
   | { kind: 'thinking'; event_id: string | null }
   | {

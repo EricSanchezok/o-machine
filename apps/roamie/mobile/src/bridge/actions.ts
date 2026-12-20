@@ -5,6 +5,7 @@
 import type {
   Bot,
   BotCursor,
+  BotDirectoryPage,
   Channel,
   Message,
   ModelSettings,
@@ -21,10 +22,7 @@ export type ScreenActions = {
   discard_message: [{ message: string }, null];
   retry_upload: [{ message: string; attachment: string }, boolean];
   cancel_turn: [{ turn_id: string }, null];
-  bots: [
-    { closed: boolean; cursor: BotCursor | null; search: string | null },
-    { items: Bot[]; cursor: BotCursor | null },
-  ];
+  bots: [{ closed: boolean; cursor: BotCursor | null; search: string | null }, BotDirectoryPage];
   create_bot: [{ name: string; role: string }, Bot];
   channels: [undefined, Channel[]];
   channel_history: [

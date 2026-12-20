@@ -14,6 +14,31 @@ export type BotUpdate = {
   timeline?: string;
 };
 
+export type BotConfirmation = {
+  action: 'stop' | 'close';
+  name: string;
+  status: Bot['status'];
+};
+
+// Keep a decision only while observing the same work. Losing the connection
+// or passing through idle invalidates it even if the Bot later starts again.
+export function retainBotConfirmation(
+  pending: BotConfirmation | undefined,
+  update: BotUpdate,
+): BotConfirmation | undefined {
+  if (
+    !pending ||
+    update.connection !== 'connected' ||
+    !update.timeline ||
+    pending.name !== update.name ||
+    pending.status !== update.status ||
+    update.status === 'closed'
+  )
+    return undefined;
+  if (pending.action === 'stop' && update.status !== 'running') return undefined;
+  return pending;
+}
+
 type Reading = {
   connection: Connection;
   name?: string;

@@ -172,8 +172,8 @@ export const messages = {
   stop: ['Stop', '停止'],
   stopTurn: ['Stop this turn?', '停止本轮执行？'],
   stopBot: [
-    'Stop work on {name}? You can send a new instruction later.',
-    '停止「{name}」当前的工作？稍后仍可发送新指令。',
+    'Stop the work {name} is doing when the request arrives? You can send another instruction later.',
+    '停止「{name}」收到请求时正在执行的工作？稍后仍可发送新指令。',
   ],
   newBot: ['Create Bot', '创建 Bot'],
   botName: ['Bot name', 'Bot 名称'],
@@ -197,16 +197,21 @@ export const messages = {
     'No receipt yet. Retry the same instruction or discard the local retry.',
     '尚未收到回执。可以重试原指令，或放弃本机重试。',
   ],
-  discardRetry: [
-    'Discarding the retry won’t stop work already started.',
-    '放弃本机重试不会停止已开始的工作。',
-  ],
+  discardRetry: ['Discard local retry', '放弃本机重试'],
   emptyActivity: ['No recent activity', '暂无动态'],
   watch: ['Notify me about this Bot', '接收此 Bot 的提醒'],
   durationMs: ['{time} ms', '{time} 毫秒'],
   stopWarning: [
     'This asks the machine to stop. Actions already completed may remain.',
     '将请求机器停止执行，已完成的操作可能仍会生效。',
+  ],
+  botChanged: [
+    'The Bot changed. Check its current work before trying again.',
+    'Bot 的状态或名称已变更，请查看最新情况后再试。',
+  ],
+  deleteRetry: [
+    'Remove this retry from this device? This won’t recall anything that has already arrived.',
+    '从这部手机移除重试记录？已送达的指令不会被撤回。',
   ],
 
   // Speech
@@ -621,4 +626,21 @@ export const messages = {
     'Discard the local queue and its attachments for {name}? This cannot be undone. Some messages may already have arrived and will not be recalled.',
     '确定要放弃「{name}」在这部手机上的待发记录及其附件吗？此操作无法撤销。已经送达的消息不会被撤回。',
   ],
+
+  // Closed Bot drafts
+  viewLocalDraft: ['View local draft', '查看本机草稿'],
+  localDraftOnly: [
+    'This Bot is closed. You can still copy the unsent text.',
+    '这个 Bot 已关闭。你仍可以复制未发出的文字。',
+  ],
+  closedDelivery: [
+    'This Bot is closed. The last instruction may already have arrived. You can no longer retry it.',
+    '这个 Bot 已关闭。上一条指令可能已经送达，目前无法重试。',
+  ],
+  deleteLocalDraft: ['Discard local draft', '放弃本机草稿'],
+  deleteClosedText: [
+    'Discard this draft from this device? This can’t be undone.',
+    '放弃这部手机上的草稿？此操作无法撤销。',
+  ],
+  viewClosedReceipt: ['View unconfirmed instruction', '查看未确认的指令'],
 } as const satisfies Record<string, readonly [string, string]>;

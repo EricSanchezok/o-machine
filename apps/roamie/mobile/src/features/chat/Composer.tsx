@@ -226,17 +226,26 @@ export function Composer(props: ComposerProps) {
           </View>
         </View>
       )}
-      {locked && (
+      {locked && bot && (
         <View style={{ gap: space.small }}>
           <Text tone="secondary">{t('unconfirmed')}</Text>
           <Action
             tone="danger"
             label={t('discardRetry')}
+            disabled={busy || !props.canSubmit}
             onPress={() =>
-              run(async () => {
-                if (bot) await native.bot(generation, bot, 'release', await editor.flush());
-                await props.reload();
-              })
+              showDialog(t('deleteRetry'), undefined, [
+                { text: t('cancel'), style: 'cancel' },
+                {
+                  text: t('discard'),
+                  style: 'destructive',
+                  onPress: () =>
+                    run(async () => {
+                      await native.bot(generation, bot, 'release', await editor.flush());
+                      await props.reload();
+                    }),
+                },
+              ])
             }
           />
         </View>

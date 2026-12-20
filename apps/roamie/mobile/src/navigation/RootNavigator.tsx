@@ -226,6 +226,7 @@ function ConversationNavigator({
   function screen() {
     switch (route) {
       case undefined:
+      case 'bots':
         return null;
       case 'machines':
         return <MachinesScreen home={home} back={back} add={() => open('pair')} selected={main} />;
@@ -239,8 +240,6 @@ function ConversationNavigator({
             paired={main}
           />
         );
-      case 'bots':
-        return <BotsScreen generation={generation} back={back} open={thread} />;
       case 'activity':
         return (
           <ActivityScreen
@@ -321,6 +320,12 @@ function ConversationNavigator({
           voice={() => open('voice')}
         />
       </View>
+      {/* Keep a directory search, pages and scroll position while inspecting a Bot. */}
+      {!sharing && stack.includes('bots') && (
+        <View style={{ flex: 1, display: route === 'bots' ? 'flex' : 'none' }}>
+          <BotsScreen home={home} back={back} open={thread} />
+        </View>
+      )}
       {sharing ? (
         <ShareScreen
           key={entry.id}

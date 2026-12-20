@@ -11,9 +11,14 @@ import {
   Puzzle,
   Trash2,
 } from 'lucide-react-native';
-import { useEffect, useReducer, useState } from 'react';
+import { useEffect, useReducer, useRef, useState } from 'react';
 import { FlatList, View } from 'react-native';
-import { botReading, initialReading } from '../../bridge/botReading';
+import {
+  type BotConfirmation,
+  botReading,
+  initialReading,
+  retainBotConfirmation,
+} from '../../bridge/botReading';
 import { native, observeBot } from '../../bridge/client';
 import { notificationOptions, toggleBot } from '../../bridge/notifications';
 import { useCommand } from '../../bridge/operations';
@@ -27,6 +32,7 @@ import { Text } from '../../design/primitives/Text';
 import { ToggleRow } from '../../design/primitives/ToggleRow';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import { ClosedBotDraft } from './ClosedBotDraft';
 import { Composer } from './Composer';
 import { MessageBody } from './MessageBody';
 import { ProgressChoice } from './ProgressChoice';
@@ -48,6 +54,7 @@ export function BotThreadScreen({
   const { t } = useLanguage();
   const { constrained } = useKeyboardLayout();
   const showDialog = useDialog();
+  const pending = useRef<BotConfirmation | undefined>(undefined);
   const { generation } = home.session;
   const id = bot.bot_id;
   const editor = useEditor(home.active, id);
@@ -59,7 +66,8 @@ export function BotThreadScreen({
   const canObserve = home.session.environment.data === 'connected';
   const connection = canObserve ? reading.connection : 'reconnecting';
   const connected = connection === 'connected' && live?.generation === generation;
-  const closed = (reading.status ?? bot.status) === 'closed';
+  // Permanent closure survives an observation restart on this keyed screen.
+  const [closed, setClosed] = useState(bot.status === 'closed');
   const [attempt, setAttempt] = useState(0);
   const { list, following, pause, goToLatest, events } = useConversationList<BotRow>(!!history);
   const { run, busy } = useCommand();
@@ -72,8 +80,10 @@ export function BotThreadScreen({
     const opening = String(++nextOpening) + '/' + attempt;
     const subscription = observeBot(generation, id, opening, (update) => {
       if (!active) return;
+      pending.current = retainBotConfirmation(pending.current, update);
       dispatch({ kind: 'snapshot', update });
       if (update.name) rename(update.name);
+      if (update.status === 'closed') setClosed(true);
       if (update.connection !== 'connected' || update.status === 'closed') setMode(undefined);
     });
     void native.bot(generation, id, 'open', opening).catch(() => {
@@ -81,22 +91,44 @@ export function BotThreadScreen({
     });
     return () => {
       active = false;
+      pending.current = undefined;
       subscription.remove();
       void native.bot(generation, id, 'leave', opening).catch(() => {});
     };
   }, [canObserve, generation, id, attempt]);
   const timeline = canObserve && live?.generation === generation ? (history ?? live) : undefined;
-  function confirm(close: boolean) {
+  function confirm(action: BotConfirmation['action']) {
+    if (
+      !connected ||
+      !reading.status ||
+      closed ||
+      (action === 'stop' && reading.status !== 'running')
+    )
+      return;
+    const decision = { action, name: currentName, status: reading.status };
+    pending.current = decision;
     setMode(undefined);
+    const close = action === 'close';
     const subject = t(close ? 'closeBot' : 'stop');
     showDialog(subject, t(close ? 'closeConfirmation' : 'stopBot', { name: currentName }), [
-      { text: t('cancel'), style: 'cancel' },
+      {
+        text: t('cancel'),
+        style: 'cancel',
+        onPress: () => {
+          pending.current = undefined;
+        },
+      },
       {
         text: subject,
         style: 'destructive',
         onPress: () =>
           run(async () => {
-            await native.bot(generation, id, close ? 'close' : 'stop', '');
+            if (pending.current !== decision) {
+              showDialog(t('botChanged'));
+              return;
+            }
+            pending.current = undefined;
+            await native.bot(generation, id, action, '');
             if (close) back();
           }),
       },
@@ -187,7 +219,7 @@ export function BotThreadScreen({
           )
         }
         ListFooterComponent={
-          timeline?.preview ? (
+          timeline?.preview?.text ? (
             <View style={{ gap: space.tiny }}>
               <Text tone="secondary" variant="caption">
                 {t('preview')}
@@ -201,9 +233,7 @@ export function BotThreadScreen({
         <Action label={t('latest')} icon={ChevronDown} onPress={returnToLatest} />
       )}
       {closed ? (
-        <Text tone="secondary" style={{ padding: space.section }}>
-          {t('closed')}
-        </Text>
+        <ClosedBotDraft draft={editor} generation={generation} bot={id} connected={connected} />
       ) : (
         <Composer
           {...editor}
@@ -246,10 +276,19 @@ export function BotThreadScreen({
                   setMode('rename');
                 }}
               />
-              {reading.status === 'running' && (
-                <Row title={t('stop')} icon={CircleStop} onPress={() => confirm(false)} />
-              )}
-              <Row title={t('closeBot')} icon={Trash2} destructive onPress={() => confirm(true)} />
+              <Row
+                title={t('stop')}
+                icon={CircleStop}
+                disabled={busy || reading.status !== 'running'}
+                onPress={() => confirm('stop')}
+              />
+              <Row
+                title={t('closeBot')}
+                icon={Trash2}
+                disabled={busy || !reading.status}
+                destructive
+                onPress={() => confirm('close')}
+              />
             </>
           )}
         </Sheet>

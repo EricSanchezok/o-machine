@@ -3,12 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { Archive, ChevronRight, Plus, RefreshCw } from 'lucide-react-native';
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import { request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
-import { useCommand, useResource } from '../../bridge/operations';
-import type { Bot, BotCursor } from '../../bridge/types';
+import { useCommand } from '../../bridge/operations';
+import type { ActiveHome, Bot } from '../../bridge/types';
+import { useBotDirectory } from '../../bridge/useBotDirectory';
 import { Action, Row } from '../../design/primitives/Action';
 import { Field } from '../../design/primitives/Field';
 import { Group, Page, Sheet } from '../../design/primitives/Page';
@@ -19,14 +20,15 @@ import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
 
 export function BotsScreen({
-  generation,
+  home,
   back,
   open,
 }: {
-  generation: string;
+  home: ActiveHome;
   back: () => void;
   open: (bot: Bot) => void;
 }) {
+  const { generation } = home.session;
   const { t, language } = useLanguage();
   const { colors } = useTheme();
   const { width, fontScale } = useWindowDimensions();
@@ -36,32 +38,16 @@ export function BotsScreen({
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [closed, setClosed] = useState(false);
-  type DirectoryPage = { items: Bot[]; cursor: BotCursor | null };
-  const [pages, setPages] = useState<DirectoryPage & { first: DirectoryPage }>();
   const { busy, run } = useCommand();
   useEffect(() => {
     const timer = setTimeout(() => {
       setQuery(search.trim());
-      setPages(undefined);
     }, 300);
     return () => clearTimeout(timer);
   }, [search]);
 
-  const directory = useResource(
-    useCallback(
-      () =>
-        request(generation, 'bots', {
-          closed,
-          cursor: null,
-          search: query || null,
-        }),
-      [generation, query, closed],
-    ),
-  );
-  const first = directory.value;
-  const more = pages?.first === first ? pages : undefined;
-  const cursor = more ? more.cursor : directory.value?.cursor;
-  const bots = (directory.value?.items ?? []).concat(more?.items ?? []);
+  const directory = useBotDirectory(home, closed, query);
+  const { bots, hasMore, loadingMore, loadMore } = directory;
   return (
     <Page
       title={t('bots')}
@@ -89,19 +75,13 @@ export function BotsScreen({
           label={t(closed ? 'viewActive' : 'viewClosed')}
           icon={Archive}
           style={{ flexShrink: 1 }}
-          onPress={() => {
-            setPages(undefined);
-            setClosed(!closed);
-          }}
+          onPress={() => setClosed(!closed)}
         />
         <Action
           label={t('refresh')}
           iconOnly={width / fontScale < 440}
           icon={RefreshCw}
-          onPress={() => {
-            setPages(undefined);
-            directory.refresh();
-          }}
+          onPress={directory.refresh}
           busy={directory.loading}
         />
       </View>
@@ -109,7 +89,7 @@ export function BotsScreen({
         <Text tone="danger">{t(failureTitle(directory.error))}</Text>
       ) : (
         <Group>
-          {!directory.loading && !bots.length && (
+          {!directory.loading && !hasMore && !bots.length && (
             <Text tone="secondary" style={{ padding: space.regular }}>
               {t('noBots')}
             </Text>
@@ -129,24 +109,12 @@ export function BotsScreen({
           ))}
         </Group>
       )}
-      {first && cursor && (
+      {hasMore && (
         <Action
           label={t('more')}
-          busy={busy}
-          onPress={() =>
-            run(async () => {
-              const page = await request(generation, 'bots', {
-                closed,
-                cursor,
-                search: query || null,
-              });
-              setPages({
-                first,
-                items: (more?.items ?? []).concat(page.items),
-                cursor: page.cursor,
-              });
-            })
-          }
+          busy={loadingMore}
+          disabled={directory.loading}
+          onPress={loadMore}
         />
       )}
       {creating && (

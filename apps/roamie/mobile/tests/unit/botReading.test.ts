@@ -4,7 +4,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { type BotUpdate, botReading, initialReading } from '../../src/bridge/botReading';
+import {
+  type BotUpdate,
+  botReading,
+  initialReading,
+  retainBotConfirmation,
+} from '../../src/bridge/botReading';
 import type { Timeline } from '../../src/bridge/types';
 
 const last: Timeline = {
@@ -24,6 +29,33 @@ const update: BotUpdate = {
   status: 'running',
   timeline: JSON.stringify(last),
 };
+
+test('a Bot decision survives streaming but cannot outlive the work the user saw', () => {
+  for (const action of ['stop', 'close'] as const) {
+    const decision = { action, name: 'Atlas', status: 'running' } as const;
+    const delta = { ...update, timeline: JSON.stringify({ ...last, preview: { text: 'draft' } }) };
+    assert.equal(retainBotConfirmation(decision, delta), decision);
+    for (const change of [
+      { name: 'New name' },
+      { status: 'idle' },
+      { status: 'closed' },
+      { status: 'cancelled' },
+      { connection: 'reconnecting' },
+      { connection: 'disconnected' },
+      { timeline: undefined },
+    ] as const) {
+      const expired = retainBotConfirmation(decision, { ...update, ...change });
+      assert.equal(expired, undefined);
+      assert.equal(retainBotConfirmation(expired, update), undefined);
+    }
+  }
+  const idle = { ...update, status: 'idle' } as const;
+  assert.equal(
+    retainBotConfirmation({ action: 'stop', name: 'Atlas', status: 'idle' }, idle),
+    undefined,
+  );
+  assert.ok(retainBotConfirmation({ action: 'close', name: 'Atlas', status: 'idle' }, idle));
+});
 
 test('a delayed history page cannot restore a cleared, replaced or released timeline', () => {
   const live = botReading(initialReading, { kind: 'snapshot', update });
