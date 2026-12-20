@@ -54,6 +54,8 @@ pub enum BotMessageOrigin {
     OtherBot,
     OtherSource,
     Assistant,
+    /// A machine extension submitted this input to the Bot.
+    Extension,
 }
 
 #[derive(Serialize)]

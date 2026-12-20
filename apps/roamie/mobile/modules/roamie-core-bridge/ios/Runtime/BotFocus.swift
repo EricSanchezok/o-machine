@@ -22,7 +22,7 @@ final class BotFocus {
     private var live: BotTimeline?
     private var history: BotTimeline?
     private var viewport: UInt64 = 0
-    var publish: ((String, String, String, String) -> Void)?
+    var publish: (([String: Any]) -> Void)?
 
     func active(generation: String, id: String) throws -> BotThread {
         guard let thread, selection?.generation == generation, selection?.bot == id else {
@@ -90,18 +90,40 @@ final class BotFocus {
             do {
                 var snapshot = try await stream.latest()
                 while !Task.isCancelled {
-                    if let timeline = snapshot.timeline {
-                        let view = try await timeline.processView()
-                        guard self?.selection == requested, !Task.isCancelled else { return }
-                        self?.live = timeline
-                        self?.publish?(requested.generation, requested.bot, requested.opening, view)
-                    }
+                    let timeline = snapshot.connection == .disconnected ? nil : snapshot.timeline
+                    let content = try await timeline?.processView()
+                    guard self?.selection == requested, !Task.isCancelled else { return }
+                    self?.live = timeline
+                    self?.update(requested, snapshot: snapshot, content: content)
+                    if snapshot.connection == .disconnected { return }
                     snapshot = try await stream.changed()
                 }
             } catch {
-                // Dropping the screen cancels the subscription. No implicit reopen.
+                guard self?.selection == requested, !Task.isCancelled else { return }
+                self?.update(requested, snapshot: nil, content: nil)
             }
         }
+    }
+
+    private func update(_ requested: Selection, snapshot: BotThreadSnapshot?, content: String?) {
+        var event: [String: Any] = [
+            "generation": requested.generation,
+            "bot": requested.bot,
+            "opening": requested.opening,
+            "connection": String(describing: snapshot?.connection ?? .disconnected),
+        ]
+        if let activity = snapshot?.activity {
+            event["name"] = activity.name
+            event["status"] = String(describing: activity.status)
+        }
+        if let content {
+            event["timeline"] = content
+        } else {
+            viewport &+= 1
+            live = nil
+            history = nil
+        }
+        publish?(event)
     }
 
     func clear() {

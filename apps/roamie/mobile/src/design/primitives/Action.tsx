@@ -113,14 +113,18 @@ export function Action({
 
 export function Row({
   title,
+  titleLines,
   detail,
+  detailLines,
   icon: Icon,
   trailing,
   destructive,
   ...props
 }: {
   title: string;
+  titleLines?: number;
   detail?: string;
+  detailLines?: number;
   icon?: LucideIcon;
   trailing?: ReactNode;
   destructive?: boolean;
@@ -145,11 +149,11 @@ export function Row({
         <Icon color={destructive ? colors.danger : colors.ink} size={size.icon} strokeWidth={1.8} />
       )}
       <View style={{ flex: 1, gap: space.hair }}>
-        <Text tone={destructive ? 'danger' : 'ink'} variant="action">
+        <Text tone={destructive ? 'danger' : 'ink'} variant="action" numberOfLines={titleLines}>
           {title}
         </Text>
         {!!detail && (
-          <Text tone="secondary" variant="detail">
+          <Text tone="secondary" variant="detail" numberOfLines={detailLines}>
             {detail}
           </Text>
         )}

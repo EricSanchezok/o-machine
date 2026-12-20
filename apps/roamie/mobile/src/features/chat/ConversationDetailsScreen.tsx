@@ -48,14 +48,17 @@ export function ConversationDetailsScreen({ home, back }: { home: ActiveHome; ba
     <Page
       title={t('conversationDetails')}
       back={back}
-      action={<Action iconOnly label={t('refresh')} icon={RefreshCw} onPress={usage.refresh} />}
+      action={
+        control && <Action iconOnly label={t('refresh')} icon={RefreshCw} onPress={usage.refresh} />
+      }
     >
       <Group title={t('main')}>
         <ProgressChoice home={home} bot={null} />
       </Group>
       <Group title={home.machine.display_name}>
+        {!control && <Row title={t('limited')} detail={t('conversationOnlyNote')} />}
         <Row title={t('dataChannel')} detail={t(environment.data)} />
-        <Row title={t('signals')} detail={t(environment.signal)} />
+        {control && <Row title={t('signals')} detail={t(environment.signal)} />}
         <Row title={t('outbox')} detail={t('pendingCount', { count: pending.length })} />
         {control && (
           <Row

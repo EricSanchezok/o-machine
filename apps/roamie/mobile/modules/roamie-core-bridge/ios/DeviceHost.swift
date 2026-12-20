@@ -41,9 +41,7 @@ final class DeviceHost {
         runtime.onStatus = { [weak progress] in progress?.update($0) }
         notifications.changed = { emit("notifications", [:]) }
         voice.publish = { emit("audio", $0) }
-        bots.publish = { generation, bot, opening, timeline in
-            emit("process", ["generation": generation, "bot": bot, "opening": opening, "timeline": timeline])
-        }
+        bots.publish = { emit("process", $0) }
         lifecycle.start()
     }
 

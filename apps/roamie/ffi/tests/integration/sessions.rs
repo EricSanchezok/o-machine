@@ -151,7 +151,7 @@ async fn offline_restart_restores_pending_delivery_and_rejects_the_old_pairing()
         assert_eq!(chat.outbox[0].content.text, "离线 👋");
         assert_eq!(chat.outbox[0].priority, Priority::Urgent);
         active.discard_unsent(message_id).await?;
-        verify_offline_composition(&active).await?;
+        verify_offline_composition(&reopened, &active).await?;
         assert!(matches!(
             reopened.remove_pairing(restored).await?,
             RemovalStatus::Complete
@@ -264,13 +264,30 @@ async fn abandoning_the_initial_shutdown_wait_does_not_abandon_the_worker() -> T
     Ok(())
 }
 
-async fn verify_offline_composition(active: &o_machine_roamie_ffi::SessionHandle) -> TestResult {
-    let editor = active.open_composition(None).await?;
-    let key = active
-        .save_composition(None, editor.revision, "新的草稿".into(), None)
+async fn verify_offline_composition(
+    runtime: &o_machine_roamie_ffi::RoamieRuntimeHandle,
+    active: &o_machine_roamie_ffi::SessionHandle,
+) -> TestResult {
+    let instance = active.pairing_instance_id().await?;
+    let editor = runtime.open_composition(instance.clone(), None).await?;
+    let key = runtime
+        .save_composition(
+            instance.clone(),
+            None,
+            editor.revision,
+            "新的草稿".into(),
+            None,
+        )
         .await?;
     active.enqueue_composition(key.clone(), vec![]).await?;
-    assert!(active.open_composition(None).await?.content.text.is_empty());
+    assert!(
+        runtime
+            .open_composition(instance, None)
+            .await?
+            .content
+            .text
+            .is_empty()
+    );
     assert!(
         active
             .enqueue_composition(key.clone(), vec![])

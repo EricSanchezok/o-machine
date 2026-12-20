@@ -36,12 +36,13 @@ export function BotsScreen({
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [closed, setClosed] = useState(false);
-  const [more, setMore] = useState<{ items: Bot[]; cursor: BotCursor | null }>();
+  type DirectoryPage = { items: Bot[]; cursor: BotCursor | null };
+  const [pages, setPages] = useState<DirectoryPage & { first: DirectoryPage }>();
   const { busy, run } = useCommand();
   useEffect(() => {
     const timer = setTimeout(() => {
       setQuery(search.trim());
-      setMore(undefined);
+      setPages(undefined);
     }, 300);
     return () => clearTimeout(timer);
   }, [search]);
@@ -57,6 +58,8 @@ export function BotsScreen({
       [generation, query, closed],
     ),
   );
+  const first = directory.value;
+  const more = pages?.first === first ? pages : undefined;
   const cursor = more ? more.cursor : directory.value?.cursor;
   const bots = (directory.value?.items ?? []).concat(more?.items ?? []);
   return (
@@ -79,14 +82,15 @@ export function BotsScreen({
           flexDirection: 'row',
           alignItems: 'center',
           justifyContent: 'space-between',
-          flexWrap: 'wrap',
+          gap: space.small,
         }}
       >
         <Action
           label={t(closed ? 'viewActive' : 'viewClosed')}
           icon={Archive}
+          style={{ flexShrink: 1 }}
           onPress={() => {
-            setMore(undefined);
+            setPages(undefined);
             setClosed(!closed);
           }}
         />
@@ -95,7 +99,7 @@ export function BotsScreen({
           iconOnly={width / fontScale < 440}
           icon={RefreshCw}
           onPress={() => {
-            setMore(undefined);
+            setPages(undefined);
             directory.refresh();
           }}
           busy={directory.loading}
@@ -114,8 +118,10 @@ export function BotsScreen({
             <Row
               key={bot.bot_id}
               title={bot.name}
+              titleLines={2}
+              detailLines={2}
               onPress={() => open(bot)}
-              detail={[t(bot.status), bot.status_note, formatMoment(bot.updated_at_ms, language)]
+              detail={[t(bot.status), formatMoment(bot.updated_at_ms, language), bot.status_note]
                 .filter(Boolean)
                 .join(' · ')}
               trailing={<ChevronRight size={size.smallIcon} color={colors.secondary} />}
@@ -123,7 +129,7 @@ export function BotsScreen({
           ))}
         </Group>
       )}
-      {cursor && (
+      {first && cursor && (
         <Action
           label={t('more')}
           busy={busy}
@@ -134,7 +140,11 @@ export function BotsScreen({
                 cursor,
                 search: query || null,
               });
-              setMore({ items: (more?.items ?? []).concat(page.items), cursor: page.cursor });
+              setPages({
+                first,
+                items: (more?.items ?? []).concat(page.items),
+                cursor: page.cursor,
+              });
             })
           }
         />

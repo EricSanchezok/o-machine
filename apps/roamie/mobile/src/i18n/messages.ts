@@ -578,4 +578,22 @@ export const messages = {
     'Lock screen updates are off. The Home Screen widget is still available.',
     '锁屏进度未开启。仍可使用桌面组件。',
   ],
+
+  // Conversation reading
+  botInputMain: ['From the main chat', '来自主对话'],
+  botInputBot: ['From another Bot', '来自其他 Bot'],
+  botInputOther: ['From another source', '来自其他来源'],
+  botInputExtension: ['Extension input', '扩展输入'],
+  messageHint: ['Message', '发消息'],
+  selectedFiles: ['Attachments · {count}', '附件 · {count}'],
+  botDraftOffline: [
+    'You can edit your draft here and send it after reconnecting.',
+    '可以继续写草稿，重连后再发送。',
+  ],
+
+  // Permission scope
+  conversationOnlyNote: [
+    'This pairing supports text and replies. Voice, file uploads and machine settings need management access.',
+    '此配对支持文字和引用回复。语音、上传附件和机器设置需要管理权限。',
+  ],
 } as const satisfies Record<string, readonly [string, string]>;

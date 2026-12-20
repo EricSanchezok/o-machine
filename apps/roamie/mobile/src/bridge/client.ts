@@ -4,17 +4,18 @@
 
 import { type NativeModule, requireNativeModule } from 'expo';
 import type { Request } from './actions';
+import type { BotUpdate } from './botReading';
 import type { ServiceOperations } from './services';
 import type {
   AudioState,
   BotCommand,
   DevicePreferences,
+  Draft,
   ExternalEntry,
   Home,
   InputSource,
   LocalFile,
   PairingPreview,
-  Timeline,
   VoiceCommand,
 } from './types';
 
@@ -22,7 +23,7 @@ type Events = {
   changed: () => void;
   notifications: () => void;
   entry: () => void;
-  process: (event: { generation: string; bot: string; opening: string; timeline: string }) => void;
+  process: (event: BotUpdate) => void;
   audio: (event: AudioState) => void;
 };
 
@@ -55,6 +56,14 @@ declare class CoreBridge extends NativeModule<Events> {
   resolvePairing(id: string, accept: boolean): Promise<void>;
   activate(instance: string): Promise<void>;
   removePairing(instance: string): Promise<void>;
+  openDraft(instance: string, bot: string | null): Promise<Draft>;
+  saveDraft(
+    instance: string,
+    bot: string | null,
+    revision: string,
+    text: string,
+    replyTo: string | null,
+  ): Promise<string>;
   screenAction(generation: string, request: string): Promise<string>;
   bot(
     generation: string,
@@ -120,11 +129,10 @@ export function observeBot(
   generation: string,
   bot: string,
   opening: string,
-  update: (timeline: Timeline) => void,
+  update: (event: BotUpdate) => void,
 ) {
   return native.addListener('process', (event) => {
     if (event.generation !== generation || event.bot !== bot || event.opening !== opening) return;
-    const timeline: Timeline = JSON.parse(event.timeline);
-    if (timeline.generation === generation && timeline.bot_id === bot) update(timeline);
+    update(event);
   });
 }

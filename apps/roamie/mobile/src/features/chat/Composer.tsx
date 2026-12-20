@@ -13,16 +13,16 @@ import {
   X,
 } from 'lucide-react-native';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ScrollView, View } from 'react-native';
+import { Keyboard, ScrollView, useWindowDimensions, View } from 'react-native';
 import { native } from '../../bridge/client';
 import type { Editor } from '../../bridge/editor';
 import { useCommand } from '../../bridge/operations';
-import type { InputSource, LocalFile } from '../../bridge/types';
+import type { Draft, InputSource, LocalFile } from '../../bridge/types';
 import { Attachment } from '../../design/media/Attachments';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Field } from '../../design/primitives/Field';
-import { Sheet } from '../../design/primitives/Page';
+import { Sheet, useKeyboardVisible } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
 import { radius, size, space } from '../../design/tokens';
@@ -36,12 +36,14 @@ type ComposerProps = {
   bot: string | null;
   editor: Editor;
   placeholder: string;
+  submitted: () => void;
   control: boolean;
   text: string;
   change: (text: string) => void;
   quote?: string;
   unquote: () => void;
-  reload: () => Promise<void>;
+  reload: () => Promise<Draft | undefined>;
+  canSubmit: boolean;
   ready: boolean;
   saveFailed: boolean;
   locked: boolean;
@@ -53,6 +55,10 @@ type ComposerProps = {
 export function Composer(props: ComposerProps) {
   const { generation, bot, editor, control, quote, locked, voice, voiceInput, text } = props;
   const { colors } = useTheme();
+  const { width, height, fontScale } = useWindowDimensions();
+  const keyboard = useKeyboardVisible();
+  const compact = keyboard && (height < 740 || fontScale > 1.15);
+  const shortHint = width / fontScale < 340 || props.placeholder.length > 30;
   const { t, language } = useLanguage();
   const showDialog = useDialog();
   const { busy, run } = useCommand();
@@ -100,12 +106,17 @@ export function Composer(props: ComposerProps) {
           generation,
           bot,
           revision,
-          files.map((file) => file.id),
+          locked ? [] : files.map((file) => file.id),
           original,
         );
-        files.forEach(remove);
+        props.submitted();
       } finally {
-        await props.reload();
+        // A reserved Bot instruction already owns the uploaded parts, even
+        // when its receipt was lost. A retry must reuse those exact parts.
+        const current = await props.reload();
+        if (current && (current.awaitingReceipt || current.revision !== revision)) {
+          files.forEach(remove);
+        }
       }
     });
   }
@@ -118,9 +129,10 @@ export function Composer(props: ComposerProps) {
         paddingTop: space.small,
       }}
     >
-      {quote && (
+      {quote && (!compact || !files.length) && (
         <Row
           title={quote}
+          titleLines={compact ? 1 : 2}
           style={{ backgroundColor: colors.raised }}
           disabled={busy}
           accessibilityHint={t('cancel')}
@@ -128,7 +140,15 @@ export function Composer(props: ComposerProps) {
           trailing={<X size={size.smallIcon} color={colors.secondary} />}
         />
       )}
-      {files.length > 0 && (
+      {compact && !!files.length && (
+        <Action
+          label={[quote && t('reply'), t('selectedFiles', { count: files.length })]
+            .filter(Boolean)
+            .join(' · ')}
+          onPress={Keyboard.dismiss}
+        />
+      )}
+      {!compact && files.length > 0 && (
         <ScrollView
           keyboardShouldPersistTaps="handled"
           style={{ maxHeight: size.field * 2.5 }}
@@ -156,7 +176,7 @@ export function Composer(props: ComposerProps) {
           ))}
         </ScrollView>
       )}
-      {files.some((file) => file.mime.startsWith('image/')) && (
+      {!compact && files.some((file) => file.mime.startsWith('image/')) && (
         <Action
           label={t(original ? 'original' : 'optimized')}
           accessibilityRole="switch"
@@ -235,6 +255,7 @@ export function Composer(props: ComposerProps) {
         )}
         <Field
           label={props.placeholder}
+          placeholder={shortHint ? t('messageHint') : props.placeholder}
           value={text}
           onChangeText={props.change}
           embedded
@@ -242,7 +263,12 @@ export function Composer(props: ComposerProps) {
           testID="composer"
           maxLength={60000}
           editable={!disabled && !locked}
-          style={{ flex: 1, minHeight: size.action, maxHeight: size.action * 3 }}
+          style={{
+            flex: 1,
+            minHeight: size.action,
+            maxHeight: size.action * (compact ? 1.75 : 3),
+            paddingVertical: compact ? space.small : space.medium,
+          }}
         />
         {hasMessage || locked || !voice ? (
           <Action
@@ -252,7 +278,7 @@ export function Composer(props: ComposerProps) {
             icon={ArrowUp}
             tone="primary"
             busy={busy}
-            disabled={disabled || props.saveFailed || (!hasMessage && !locked)}
+            disabled={disabled || !props.canSubmit || props.saveFailed || (!hasMessage && !locked)}
             onPress={submit}
           />
         ) : (

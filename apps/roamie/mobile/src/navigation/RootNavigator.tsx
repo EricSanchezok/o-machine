@@ -302,7 +302,7 @@ function ConversationNavigator({
             />
           );
         }
-        return <BotThreadScreen home={home} bot={route.bot} back={back} />;
+        return <BotThreadScreen key={route.bot.bot_id} home={home} bot={route.bot} back={back} />;
     }
   }
 

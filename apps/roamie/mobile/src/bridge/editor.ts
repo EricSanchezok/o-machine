@@ -2,11 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import type { Request } from './actions';
+import type { native } from './client';
 import type { Draft } from './types';
 
-type Target = string | null;
-type Edit = { text: string; reply_to: string | null };
+type DraftStore = Pick<typeof native, 'openDraft' | 'saveDraft'>;
+type Edit = { text: string; replyTo: string | null };
 
 // A new screen for the same recipient must see the previous screen's last write.
 const writes = new Map<string, Promise<void>>();
@@ -19,17 +19,17 @@ export class Editor {
   private failure?: unknown;
 
   constructor(
-    private readonly request: Request,
-    private readonly generation: string,
-    private readonly bot: Target,
+    private readonly store: DraftStore,
+    private readonly instance: string,
+    private readonly bot: string | null,
     private readonly report: (error: unknown) => void,
   ) {
-    this.key = JSON.stringify([generation, bot]);
+    this.key = JSON.stringify([instance, bot]);
   }
 
   async open(): Promise<Draft> {
     await writes.get(this.key);
-    const draft = await this.request(this.generation, 'open_draft', { bot_id: this.bot });
+    const draft = await this.store.openDraft(this.instance, this.bot);
     this.revision = draft.revision;
     this.failure = undefined;
     this.pending = undefined;
@@ -48,11 +48,13 @@ export class Editor {
       while (this.pending && this.revision) {
         const edit = this.pending;
         this.pending = undefined;
-        this.revision = await this.request(this.generation, 'save_draft', {
-          bot_id: this.bot,
-          revision: this.revision,
-          ...edit,
-        });
+        this.revision = await this.store.saveDraft(
+          this.instance,
+          this.bot,
+          this.revision,
+          edit.text,
+          edit.replyTo,
+        );
       }
     } catch (error) {
       this.failure = error;

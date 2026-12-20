@@ -236,6 +236,7 @@ fn project_event(local: &SourceId, event: Event) -> Result<BotEvent> {
                 Some(sender) if &sender.id == local => BotMessageOrigin::ThisDevice,
                 Some(sender) if sender.kind == "foreground" => BotMessageOrigin::Foreground,
                 Some(sender) if sender.kind == "bot" => BotMessageOrigin::OtherBot,
+                Some(sender) if sender.id.extension_id().is_some() => BotMessageOrigin::Extension,
                 _ => BotMessageOrigin::OtherSource,
             };
             if let Some(source) = source {

@@ -20,7 +20,7 @@ import { radius, size, space } from '../tokens';
 import { Action } from './Action';
 import { Text } from './Text';
 
-function useKeyboardVisible() {
+export function useKeyboardVisible() {
   const [visible, setVisible] = useState(() => Keyboard.isVisible());
   useEffect(() => {
     const show = Keyboard.addListener('keyboardDidShow', () => setVisible(true));

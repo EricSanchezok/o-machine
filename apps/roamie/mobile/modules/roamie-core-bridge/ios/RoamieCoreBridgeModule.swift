@@ -63,6 +63,25 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             }
         }
 
+        AsyncFunction("openDraft") { (instance: String, bot: String?, promise: Promise) in
+            self.perform(promise) { device in
+                let draft = try await device.runtime.current().openComposition(instance: instance, botId: bot)
+                return [
+                    "revision": draft.revision,
+                    "text": draft.content.text,
+                    "replyTo": draft.replyTo as Any? ?? NSNull(),
+                    "awaitingReceipt": draft.awaitingReceipt
+                ] as [String: Any]
+            }
+        }
+        AsyncFunction("saveDraft") { (instance: String, bot: String?, revision: String, text: String,
+                                      replyTo: String?, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.runtime.current().saveComposition(
+                    instance: instance, botId: bot, revision: revision, text: text, replyTo: replyTo
+                )
+            }
+        }
         AsyncFunction("screenAction") { (generation: String, request: String, promise: Promise) in
             self.perform(promise) { device in
                 try await device.runtime.withSession(generation) { try await $0.screenAction(request: request) }

@@ -30,9 +30,9 @@ export type DraftAttachment =
 type Content = { text: string; attachments: DraftAttachment[] };
 export type Draft = {
   revision: string;
-  content: Content;
-  reply_to: string | null;
-  awaiting_receipt: boolean;
+  text: string;
+  replyTo: string | null;
+  awaitingReceipt: boolean;
 };
 export type Pending = {
   message: { local_message_id: string; content: Content; reply_to: string | null };
@@ -101,7 +101,13 @@ export type BotRow =
       kind: 'message';
       event_id: string;
       created_at_ms: number;
-      origin: 'this_device' | 'foreground' | 'other_bot' | 'other_source' | 'assistant';
+      origin:
+        | 'this_device'
+        | 'foreground'
+        | 'other_bot'
+        | 'other_source'
+        | 'extension'
+        | 'assistant';
       parts: Part[];
       interrupted: boolean;
     }

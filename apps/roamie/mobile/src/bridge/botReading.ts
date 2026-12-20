@@ -1,0 +1,66 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import type { Bot, Connection, Timeline } from './types';
+
+export type BotUpdate = {
+  generation: string;
+  bot: string;
+  opening: string;
+  connection: Connection;
+  name?: string;
+  status?: Bot['status'];
+  timeline?: string;
+};
+
+type Reading = {
+  connection: Connection;
+  name?: string;
+  status?: Bot['status'];
+  live?: Timeline;
+  history?: Timeline;
+  viewport: number;
+};
+
+type Change =
+  | { kind: 'open' | 'failed' | 'latest' }
+  | { kind: 'snapshot'; update: BotUpdate }
+  | { kind: 'earlier'; viewport: number; page: Timeline };
+
+export const initialReading: Reading = { connection: 'connecting', viewport: 0 };
+
+// A history request can finish after a terminal error, a retry, or a jump to
+// the live tail. None of those transitions may revive the old browsing copy.
+export function botReading(previous: Reading, change: Change): Reading {
+  const next = previous.viewport + 1;
+  switch (change.kind) {
+    case 'open':
+      return { ...initialReading, viewport: next };
+    case 'failed':
+      return { connection: 'disconnected', viewport: next };
+    case 'latest':
+      return { ...previous, history: undefined, viewport: next };
+    case 'earlier':
+      if (
+        !previous.live ||
+        previous.connection !== 'connected' ||
+        previous.viewport !== change.viewport ||
+        change.page.generation !== previous.live.generation ||
+        change.page.bot_id !== previous.live.bot_id
+      )
+        return previous;
+      return { ...previous, history: change.page, viewport: next };
+    case 'snapshot': {
+      const { name, status, connection, generation, bot, timeline } = change.update;
+      if (connection === 'disconnected' || !timeline) {
+        return { name, status, connection, viewport: next };
+      }
+      const live: Timeline = JSON.parse(timeline);
+      if (live.generation !== generation || live.bot_id !== bot) {
+        return { connection: 'disconnected', viewport: next };
+      }
+      return { ...previous, live, name, status, connection };
+    }
+  }
+}

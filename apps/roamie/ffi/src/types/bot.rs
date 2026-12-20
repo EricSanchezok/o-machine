@@ -32,7 +32,8 @@ mirror_enum!(
     Foreground,
     OtherBot,
     OtherSource,
-    Assistant
+    Assistant,
+    Extension
 );
 
 #[derive(Clone, uniffi::Record)]

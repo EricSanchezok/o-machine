@@ -53,8 +53,10 @@ struct RuntimeProbe {
         if let bot = try await first.queryBots(query: query).items.first {
             let focus = BotFocus()
             var seen = false
-            focus.publish = { generation, id, opening, value in
-                if generation == first.id().generation && id == bot.botId && opening == "second" && !value.isEmpty {
+            focus.publish = { event in
+                if event["generation"] as? String == first.id().generation, event["bot"] as? String == bot.botId,
+                   event["opening"] as? String == "second", event["connection"] as? String == "connected",
+                   event["name"] as? String == bot.name, event["timeline"] is String {
                     seen = true
                 }
             }
@@ -68,8 +70,8 @@ struct RuntimeProbe {
             focus.clear()
             print("A delayed leave did not close the replacement Bot")
         }
-        let draft = try await first.openComposition(botId: nil)
-        _ = try await first.saveComposition(botId: nil, revision: draft.revision, text: "Local only", replyTo: nil)
+        let draft = try await host.current().openComposition(instance: selected, botId: nil)
+        _ = try await host.current().saveComposition(instance: selected, botId: nil, revision: draft.revision, text: "Local only", replyTo: nil)
         try await host.redeem(data)
         let second = try await connectedSession(host)
         let secondId = try await second.pairingInstanceId()
@@ -78,8 +80,17 @@ struct RuntimeProbe {
             _ = try host.session(first.id().generation)
             preconditionFailure("Accepted stale generation")
         } catch HostFailure.staleSession {}
-        let privateDraft = try await second.openComposition(botId: nil)
+        let privateDraft = try await host.current().openComposition(instance: secondId, botId: nil)
         precondition(privateDraft.content.text.isEmpty)
+        for (pairing, bot) in [(selected, nil), (secondId, "bot_private")] {
+            do {
+                _ = try await host.current().openComposition(instance: pairing, botId: bot)
+                preconditionFailure("Draft crossed a pairing or Control boundary")
+            } catch {
+                let code = HostFailure.code(for: error)
+                precondition(code == (pairing == selected ? "stale_session" : "permission_denied"))
+            }
+        }
         let limited = try await second.snapshot()
         precondition(!limited.environment.planes.control)
         try await host.select(instance: selected, remove: false)
@@ -92,7 +103,7 @@ struct RuntimeProbe {
         let restored = try await connectedSession(reopened)
         let restoredId = try await restored.pairingInstanceId()
         precondition(restoredId == selected)
-        let preserved = try await restored.openComposition(botId: nil)
+        let preserved = try await reopened.current().openComposition(instance: selected, botId: nil)
         precondition(preserved.content.text == "Local only")
         try await reopened.select(instance: secondId, remove: true)
         try await reopened.select(instance: restoredId, remove: true)

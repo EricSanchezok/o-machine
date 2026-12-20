@@ -16,7 +16,7 @@ use o_machine_roamie_core::{
     runtime::{ModelSlot, RuntimeResult, ServiceOperation, SessionHandle as Session, UploadId},
 };
 use proto::{
-    BotId, SourceId,
+    SourceId,
     store::{BotCursor, BotQuery, BotStatus},
 };
 use serde::Deserialize;
@@ -25,15 +25,6 @@ use serde_json::json;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum ScreenAction {
-    OpenDraft {
-        bot_id: Option<BotId>,
-    },
-    SaveDraft {
-        bot_id: Option<BotId>,
-        revision: LocalMessageId,
-        text: String,
-        reply_to: Option<ChannelEventId>,
-    },
     EarlierMessages {
         before: ChannelEventId,
     },
@@ -120,17 +111,6 @@ impl ScreenAction {
                         .await?,
                 )
             }
-            Self::OpenDraft { bot_id } => encode(&session.open_composition(bot_id).await?),
-            Self::SaveDraft {
-                bot_id,
-                revision,
-                text,
-                reply_to,
-            } => encode(
-                &session
-                    .save_composition(bot_id, revision, text, reply_to)
-                    .await?,
-            ),
             Self::EarlierMessages { before } => encode(&session.load_earlier(before, 50).await?),
             Self::Quote { event_id } => encode(
                 &session

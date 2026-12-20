@@ -8,14 +8,16 @@ import {
   ListChecks,
   MoreHorizontal,
   Pencil,
+  Puzzle,
   Trash2,
 } from 'lucide-react-native';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useReducer, useState } from 'react';
 import { FlatList, View } from 'react-native';
+import { botReading, initialReading } from '../../bridge/botReading';
 import { native, observeBot } from '../../bridge/client';
 import { notificationOptions, toggleBot } from '../../bridge/notifications';
 import { useCommand } from '../../bridge/operations';
-import type { ActiveHome, Bot, BotRow, Timeline } from '../../bridge/types';
+import type { ActiveHome, Bot, BotRow } from '../../bridge/types';
 import { useNotifications } from '../../bridge/useNotifications';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
@@ -23,12 +25,13 @@ import { Field } from '../../design/primitives/Field';
 import { Page, Sheet } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { ToggleRow } from '../../design/primitives/ToggleRow';
-import { useTheme } from '../../design/Theme';
-import { radius, size, space } from '../../design/tokens';
+import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { Composer } from './Composer';
 import { MessageBody } from './MessageBody';
 import { ProgressChoice } from './ProgressChoice';
+import { TimelineDetails } from './TimelineDetails';
+import { useConversationList } from './useConversationList';
 import { useEditor } from './useEditor';
 
 let nextOpening = 0;
@@ -46,39 +49,42 @@ export function BotThreadScreen({
   const showDialog = useDialog();
   const { generation } = home.session;
   const id = bot.bot_id;
-  const editor = useEditor(generation, id);
+  const editor = useEditor(home.active, id);
   const [mode, setMode] = useState<'menu' | 'rename'>();
   const [name, setName] = useState(bot.name);
   const [currentName, rename] = useState(bot.name);
-  const [live, setLive] = useState<Timeline>();
-  const [history, setHistory] = useState<Timeline>();
-  const [error, setError] = useState(false);
+  const [reading, dispatch] = useReducer(botReading, initialReading);
+  const { live, history, viewport } = reading;
+  const canObserve = home.session.environment.data === 'connected';
+  const connection = canObserve ? reading.connection : 'reconnecting';
+  const connected = connection === 'connected' && live?.generation === generation;
+  const closed = (reading.status ?? bot.status) === 'closed';
   const [attempt, setAttempt] = useState(0);
-  const [following, setFollowing] = useState(true);
+  const { list, following, pause, goToLatest, events } = useConversationList<BotRow>(!!history);
   const { run, busy } = useCommand();
-  const list = useRef<FlatList<BotRow>>(null);
 
   useEffect(() => {
+    setMode(undefined);
+    dispatch({ kind: 'open' });
+    if (!canObserve) return;
     let active = true;
     const opening = String(++nextOpening) + '/' + attempt;
-    setHistory(undefined);
-    setLive(undefined);
-    const subscription = observeBot(generation, id, opening, (value) => {
-      if (active) {
-        setLive(value);
-        setError(false);
-      }
+    const subscription = observeBot(generation, id, opening, (update) => {
+      if (!active) return;
+      dispatch({ kind: 'snapshot', update });
+      if (update.name) rename(update.name);
+      if (update.connection !== 'connected' || update.status === 'closed') setMode(undefined);
     });
     void native.bot(generation, id, 'open', opening).catch(() => {
-      if (active) setError(true);
+      if (active) dispatch({ kind: 'failed' });
     });
     return () => {
       active = false;
       subscription.remove();
       void native.bot(generation, id, 'leave', opening).catch(() => {});
     };
-  }, [generation, id, attempt]);
-  const timeline = history ?? live;
+  }, [canObserve, generation, id, attempt]);
+  const timeline = canObserve && live?.generation === generation ? (history ?? live) : undefined;
   function confirm(close: boolean) {
     setMode(undefined);
     const subject = t(close ? 'closeBot' : 'stop');
@@ -95,13 +101,22 @@ export function BotThreadScreen({
       },
     ]);
   }
+  function returnToLatest() {
+    if (history) {
+      dispatch({ kind: 'latest' });
+      void run(() => native.bot(generation, id, 'latest', ''));
+    }
+    goToLatest();
+  }
+
   return (
     <Page
       title={currentName}
       back={back}
       scroll={false}
       action={
-        bot.status !== 'closed' && (
+        connected &&
+        !closed && (
           <Action
             label={t('more')}
             iconOnly
@@ -111,8 +126,14 @@ export function BotThreadScreen({
         )
       }
     >
-      {error && (
+      {connection === 'disconnected' ? (
         <Action tone="surface" label={t('retry')} onPress={() => setAttempt(attempt + 1)} />
+      ) : (
+        !connected && (
+          <Text variant="detail" tone="secondary" style={{ textAlign: 'center' }}>
+            {t(connection)}
+          </Text>
+        )
       )}
       <FlatList
         ref={list}
@@ -122,26 +143,34 @@ export function BotThreadScreen({
             ? 'message-' + row.event_id
             : 'process-' + (row.first_event_id ?? index)
         }
-        onScroll={({ nativeEvent: e }) =>
-          setFollowing(
-            e.contentSize.height - e.contentOffset.y - e.layoutMeasurement.height < size.bar,
-          )
-        }
-        maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-        onContentSizeChange={() => {
-          if (!history && following) list.current?.scrollToEnd({ animated: false });
-        }}
+        {...events}
+        keyboardDismissMode="on-drag"
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ gap: space.medium, padding: space.regular, flexGrow: 1 }}
-        ListEmptyComponent={<Text tone="secondary">{t(timeline ? 'empty' : 'loading')}</Text>}
+        ListEmptyComponent={
+          <Text tone="secondary">
+            {t(
+              timeline
+                ? 'empty'
+                : !canObserve && !closed
+                  ? 'botDraftOffline'
+                  : connected
+                    ? 'loading'
+                    : connection === 'disconnected'
+                      ? 'unavailable'
+                      : 'awaitingSync',
+            )}
+          </Text>
+        }
         ListHeaderComponent={
-          timeline?.next_before ? (
+          connected && timeline?.next_before ? (
             <Action
               label={t('earlier')}
               busy={busy}
               onPress={() =>
                 run(async () => {
                   const page = await native.bot(generation, id, 'earlier', '');
-                  if (page) setHistory(JSON.parse(page));
+                  if (page) dispatch({ kind: 'earlier', page: JSON.parse(page), viewport });
                 })
               }
             />
@@ -149,14 +178,9 @@ export function BotThreadScreen({
         }
         renderItem={({ item }) =>
           item.kind === 'message' ? (
-            <MessageBody
-              parts={item.parts}
-              user={item.origin === 'this_device'}
-              generation={generation}
-              interrupted={item.interrupted}
-            />
+            <BotMessage onExpand={pause} row={item} generation={generation} />
           ) : (
-            <ProcessBlock row={item} />
+            <ProcessBlock onExpand={pause} row={item} />
           )
         }
         ListFooterComponent={
@@ -170,19 +194,8 @@ export function BotThreadScreen({
           ) : null
         }
       />
-      {(history || !following) && (
-        <Action
-          label={t('latest')}
-          icon={ChevronDown}
-          onPress={() => {
-            setHistory(undefined);
-            setFollowing(true);
-            list.current?.scrollToEnd();
-            void run(() => native.bot(generation, id, 'latest', ''));
-          }}
-        />
-      )}
-      {bot.status === 'closed' ? (
+      {!following && <Action label={t('latest')} icon={ChevronDown} onPress={returnToLatest} />}
+      {closed ? (
         <Text tone="secondary" style={{ padding: space.section }}>
           {t('closed')}
         </Text>
@@ -192,8 +205,9 @@ export function BotThreadScreen({
           generation={generation}
           bot={id}
           control
+          submitted={returnToLatest}
           placeholder={t('botFollowup')}
-          ready={!!live && editor.ready}
+          canSubmit={connected}
         />
       )}
       {mode && (
@@ -219,8 +233,17 @@ export function BotThreadScreen({
             <>
               <ProgressChoice home={home} bot={id} />
               <BotNotificationChoice generation={generation} id={id} />
-              <Row title={t('rename')} icon={Pencil} onPress={() => setMode('rename')} />
-              <Row title={t('stop')} icon={CircleStop} onPress={() => confirm(false)} />
+              <Row
+                title={t('rename')}
+                icon={Pencil}
+                onPress={() => {
+                  setName(currentName);
+                  setMode('rename');
+                }}
+              />
+              {reading.status === 'running' && (
+                <Row title={t('stop')} icon={CircleStop} onPress={() => confirm(false)} />
+              )}
               <Row title={t('closeBot')} icon={Trash2} destructive onPress={() => confirm(true)} />
             </>
           )}
@@ -230,39 +253,80 @@ export function BotThreadScreen({
   );
 }
 
-function ProcessBlock({ row }: { row: Extract<BotRow, { kind: 'process' }> }) {
-  const [expanded, toggle] = useState(false);
+const inputLabels = {
+  foreground: 'botInputMain',
+  other_bot: 'botInputBot',
+  other_source: 'botInputOther',
+} as const;
+
+function BotMessage({
+  row,
+  generation,
+  onExpand,
+}: {
+  row: Extract<BotRow, { kind: 'message' }>;
+  generation: string;
+  onExpand: () => void;
+}) {
   const { t } = useLanguage();
-  const { colors } = useTheme();
+  const body = (
+    <MessageBody
+      parts={row.parts}
+      plain={row.origin !== 'assistant'}
+      user={row.origin === 'this_device'}
+      generation={generation}
+      interrupted={row.interrupted}
+    />
+  );
+  if (row.origin === 'assistant' || row.origin === 'this_device') return body;
+  if (row.origin === 'extension') {
+    return (
+      <TimelineDetails icon={Puzzle} title={t('botInputExtension')} onExpand={onExpand}>
+        {body}
+      </TimelineDetails>
+    );
+  }
   return (
-    <View style={{ backgroundColor: colors.raised, borderRadius: radius.medium }}>
-      <Row
-        title={t('taskProgress')}
-        detail={t('stepCount', { count: row.steps.length })}
-        icon={ListChecks}
-        accessibilityState={{ expanded }}
-        onPress={() => toggle(!expanded)}
-      />
-      {expanded && (
-        <View style={{ padding: space.regular, gap: space.small }}>
-          {row.steps.map((step, index) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: repeated steps have no ID and are append-only.
-            <Text key={step.kind + '-' + index} variant="detail">
-              {step.kind === 'thinking'
-                ? t('thinking')
-                : [
-                    step.name,
-                    t(step.phase ?? 'unknownStep'),
-                    step.elapsed_ms !== null && t('durationMs', { time: step.elapsed_ms }),
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-            </Text>
-          ))}
-          {row.interrupted && <Text tone="secondary">{t('interrupted')}</Text>}
-        </View>
-      )}
+    <View style={{ gap: space.tiny }}>
+      <Text variant="caption" tone="secondary">
+        {t(inputLabels[row.origin])}
+      </Text>
+      {body}
     </View>
+  );
+}
+
+function ProcessBlock({
+  row,
+  onExpand,
+}: {
+  row: Extract<BotRow, { kind: 'process' }>;
+  onExpand: () => void;
+}) {
+  const { t } = useLanguage();
+  return (
+    <TimelineDetails
+      icon={ListChecks}
+      title={t('taskProgress')}
+      detail={t('stepCount', { count: row.steps.length })}
+      onExpand={onExpand}
+    >
+      {row.steps.map((step, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: repeated steps have no ID and are append-only.
+        <Text key={step.kind + '-' + index} variant="detail">
+          {step.kind === 'thinking'
+            ? t('thinking')
+            : [
+                step.name,
+                t(step.phase ?? 'unknownStep'),
+                step.elapsed_ms !== null && t('durationMs', { time: step.elapsed_ms }),
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+        </Text>
+      ))}
+      {row.interrupted && <Text tone="secondary">{t('interrupted')}</Text>}
+    </TimelineDetails>
   );
 }
 

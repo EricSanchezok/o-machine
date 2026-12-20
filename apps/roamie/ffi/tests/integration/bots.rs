@@ -105,7 +105,7 @@ async fn immutable_history_and_observers_are_scoped_to_the_original_focus() -> T
         assert!(!current.stop().await?);
         assert_eq!(current.close_permanently().await?.status, BotStatus::Closed);
         let reopened = session.open_bot(bot.bot_id).await?;
-        verify_bot_composition(&session, &reopened).await?;
+        verify_bot_composition(&runtime, &session, &reopened).await?;
         assert_eq!(
             reopened
                 .load_earlier(snapshot, 1)
@@ -217,13 +217,18 @@ async fn leaving_releases_the_signal_stream_even_when_native_handles_survive() -
 }
 
 async fn verify_bot_composition(
+    runtime: &o_machine_roamie_ffi::RoamieRuntimeHandle,
     session: &SessionHandle,
     reopened: &o_machine_roamie_ffi::BotThread,
 ) -> TestResult {
     let recipient = Some(reopened.bot_id());
-    let editor = session.open_composition(recipient.clone()).await?;
-    let current_key = session
+    let instance = session.pairing_instance_id().await?;
+    let editor = runtime
+        .open_composition(instance.clone(), recipient.clone())
+        .await?;
+    let current_key = runtime
         .save_composition(
+            instance.clone(),
             recipient.clone(),
             editor.revision.clone(),
             "new direction".into(),
@@ -246,8 +251,8 @@ async fn verify_bot_composition(
             .is_err()
     );
     assert!(
-        session
-            .open_composition(recipient)
+        runtime
+            .open_composition(instance, recipient)
             .await?
             .content
             .text

@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Scoped commands forward to the original mobile session, even after a switch.
+//! Edit drafts by pairing and submit them through the original session.
 
-use super::SessionHandle;
+use super::{RoamieRuntimeHandle, SessionHandle};
 use crate::types::MessageDraft;
 use crate::{
     BridgeError,
@@ -24,14 +24,15 @@ pub struct Composition {
 }
 
 #[uniffi::export]
-impl SessionHandle {
+impl RoamieRuntimeHandle {
     pub async fn open_composition(
         &self,
+        instance: String,
         bot_id: Option<String>,
     ) -> Result<Composition, BridgeError> {
         let draft = self
-            .session
-            .open_composition(bot_id.map(TryInto::try_into).transpose()?)
+            .runtime
+            .open_composition(instance, bot_id.map(TryInto::try_into).transpose()?)
             .await?;
         Ok(Composition {
             revision: draft.revision.into(),
@@ -43,14 +44,16 @@ impl SessionHandle {
 
     pub async fn save_composition(
         &self,
+        instance: String,
         bot_id: Option<String>,
         revision: String,
         text: String,
         reply_to: Option<String>,
     ) -> Result<String, BridgeError> {
         Ok(self
-            .session
+            .runtime
             .save_composition(
+                instance,
                 bot_id.map(TryInto::try_into).transpose()?,
                 revision.try_into()?,
                 text,
@@ -59,7 +62,10 @@ impl SessionHandle {
             .await?
             .into())
     }
+}
 
+#[uniffi::export]
+impl SessionHandle {
     pub async fn enqueue_composition(
         &self,
         revision: String,

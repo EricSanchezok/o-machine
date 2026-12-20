@@ -38,9 +38,7 @@ class RoamieCoreBridgeModule : Module() {
     private val preferences get() = application.devicePreferences
     private val media get() = Incoming.files(application)
     private val input by lazy { DeviceInput(media) { appContext.currentActivity ?: throw HostFailure("unavailable") } }
-    private val bots = BotFocus { generation, bot, opening, timeline ->
-        emit("process", mapOf("generation" to generation, "bot" to bot, "opening" to opening, "timeline" to timeline))
-    }
+    private val bots = BotFocus { update -> emit("process", update) }
     private lateinit var host: RuntimeHost
     private lateinit var speech: VoiceCoordinator
     private lateinit var notifications: NotificationCoordinator
@@ -226,6 +224,20 @@ class RoamieCoreBridgeModule : Module() {
                     is ConversationEntry.Progress -> host.current().openProgress(entry.reference)
                 }
             }
+        }
+        AsyncFunction("openDraft") Coroutine { instance: String, bot: String? ->
+            deviceOperation {
+                val draft = host.current().openComposition(instance, bot)
+                mapOf(
+                    "revision" to draft.revision,
+                    "text" to draft.content.text,
+                    "replyTo" to draft.replyTo,
+                    "awaitingReceipt" to draft.awaitingReceipt,
+                )
+            }
+        }
+        AsyncFunction("saveDraft") Coroutine { instance: String, bot: String?, revision: String, text: String, replyTo: String? ->
+            deviceOperation { host.current().saveComposition(instance, bot, revision, text, replyTo) }
         }
         AsyncFunction("screenAction") Coroutine { generation: String, request: String ->
             deviceOperation { host.withSession(generation) { it.screenAction(request) } }

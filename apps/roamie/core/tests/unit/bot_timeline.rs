@@ -8,17 +8,17 @@ use super::fixtures::{TestResult, reply, session};
 use o_machine_roamie_core::{
     BotTimeline, RoamieError,
     contract::{
-        bot::{BotChange, BotProcessStep, BotRow},
+        bot::{BotChange, BotMessageOrigin, BotProcessStep, BotRow},
         chat::ExecutionStep,
         identifiers::BotEventId,
     },
 };
 use proto::{
-    BotId, Signal, StreamFrame,
+    BotId, Signal, SourceId, StreamFrame,
     actor::Actor,
     capability::CapabilityCall,
     control::EventPage,
-    event::{AssistantTurn, Event, EventKind, EventStream, Part, ReasoningBlock},
+    event::{AssistantTurn, Event, EventKind, EventStream, Part, ReasoningBlock, Source},
 };
 use serde_json::json;
 
@@ -288,5 +288,48 @@ fn replaying_an_earlier_assistant_step_cannot_clear_a_later_draft() -> TestResul
     )?)?;
     assert_eq!(history.observe(committed(call(10)?))?, BotChange::Unchanged);
     assert_eq!(history.preview().ok_or("lost preview")?.text, "next step");
+    Ok(())
+}
+
+#[test]
+fn extension_inputs_use_the_authenticated_source_even_when_message_text_is_identical() -> TestResult
+{
+    let make = |id, sender: Source| -> TestResult<Event> {
+        let mut input = event(
+            id,
+            EventKind::User {
+                parts: vec![Part::text("[Scheduler Wakeup] check the weather")],
+            },
+        )?;
+        input.source = Some(sender);
+        Ok(input)
+    };
+    let events = vec![
+        make(1, Source::new(SourceId::new("ext:reminders")?, "extension"))?,
+        make(2, Source::new(SourceId::new("mobile:other")?, "extension"))?,
+        make(3, Source::new(session()?.1.channel.source_id, "control"))?,
+    ];
+    let view = timeline(events, false)?;
+    let rows = view.rows();
+    assert!(matches!(
+        &rows[..],
+        [
+            BotRow::Message {
+                origin: BotMessageOrigin::Extension,
+                ..
+            },
+            BotRow::Message {
+                origin: BotMessageOrigin::OtherSource,
+                ..
+            },
+            BotRow::Message {
+                origin: BotMessageOrigin::ThisDevice,
+                ..
+            },
+        ]
+    ));
+    let rendered = serde_json::to_string(&rows)?;
+    assert_eq!(rendered.matches("check the weather").count(), 3);
+    assert!(!rendered.contains("ext:reminders"));
     Ok(())
 }

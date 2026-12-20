@@ -4,7 +4,6 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { Request } from '../../src/bridge/actions';
 import { Editor } from '../../src/bridge/editor';
 import { failureTitle } from '../../src/bridge/failure';
 import { connectedHome, HomeReader } from '../../src/bridge/home';
@@ -100,76 +99,100 @@ test('an interrupted read retries once, withdrawal blocks publication', async ()
 const version = '18446744073709551617';
 function draft(revision = version): Draft {
   return {
-    content: { text: '', attachments: [] },
+    text: '',
     revision,
-    reply_to: null,
-    awaiting_receipt: false,
+    replyTo: null,
+    awaitingReceipt: false,
   };
 }
 test('the composer flushes the last edit and quotes against the exact preceding revision', async () => {
   const writes: unknown[] = [];
   const saved = deferred<string>();
-  const send = (async (_generation: string, action: string, payload: unknown) => {
-    if (action === 'open_draft') return draft();
-    writes.push(payload);
-    return writes.length === 1 ? saved.promise : '23';
-  }) as Request;
-  const editor = new Editor(send, '10', null, unexpected);
+  const editor = new Editor(
+    {
+      openDraft: async () => draft(),
+      saveDraft: async (instance, bot, revision, text, replyTo) => {
+        writes.push({ instance, bot, revision, text, replyTo });
+        return writes.length === 1 ? saved.promise : '23';
+      },
+    },
+    '10',
+    null,
+    unexpected,
+  );
   await editor.open();
-  editor.update({ text: 'A', reply_to: null });
+  editor.update({ text: 'A', replyTo: null });
   await Promise.resolve();
-  editor.update({ text: 'AB', reply_to: null });
-  editor.update({ text: 'ABC', reply_to: version });
+  editor.update({ text: 'AB', replyTo: null });
+  editor.update({ text: 'ABC', replyTo: version });
   const receipt = editor.flush();
   saved.publish('22');
   assert.equal(await receipt, '23');
   assert.deepEqual(writes, [
-    { bot_id: null, text: 'A', reply_to: null, revision: version },
-    { bot_id: null, text: 'ABC', reply_to: version, revision: '22' },
+    { instance: '10', bot: null, text: 'A', replyTo: null, revision: version },
+    { instance: '10', bot: null, text: 'ABC', replyTo: version, revision: '22' },
   ]);
 });
 test('a reopened bot waits for the previous editor, other recipients can load', async () => {
   const saved = deferred<string>();
-  const reads: (string | null)[] = [];
-  const send = (async (_generation: string, action: string, payload: { bot_id: string | null }) => {
-    if (action === 'save_draft') return saved.promise;
-    reads.push(payload.bot_id);
-    return draft();
-  }) as Request;
+  const reads: unknown[] = [];
+  const send = {
+    async openDraft(instance: string, bot: string | null) {
+      reads.push([instance, bot]);
+      return draft();
+    },
+    async saveDraft() {
+      return saved.promise;
+    },
+  };
   const first = new Editor(send, '11', 'A', unexpected);
   await first.open();
-  first.update({ text: 'Draft', reply_to: null });
+  first.update({ text: 'Draft', replyTo: null });
   const same = new Editor(send, '11', 'A', unexpected).open();
   await new Editor(send, '11', 'B', unexpected).open();
   await new Editor(send, '11', null, unexpected).open();
-  assert.deepEqual(reads, ['A', 'B', null]);
+  await new Editor(send, '12', 'A', unexpected).open();
+  assert.deepEqual(reads, [
+    ['11', 'A'],
+    ['11', 'B'],
+    ['11', null],
+    ['12', 'A'],
+  ]);
   saved.publish('11');
   await same;
-  assert.deepEqual(reads, ['A', 'B', null, 'A']);
+  assert.deepEqual(reads, [
+    ['11', 'A'],
+    ['11', 'B'],
+    ['11', null],
+    ['12', 'A'],
+    ['11', 'A'],
+  ]);
 });
 test('a failed compare-and-save never authorizes a stale send', async () => {
   let saves = 0;
   const errors: unknown[] = [];
   const edit = new Editor(
-    (async (_generation: string, action: string) => {
-      if (action === 'open_draft') return draft();
-      if (++saves === 1) throw new Error('conflict');
-      return '50';
-    }) as Request,
+    {
+      openDraft: async () => draft(),
+      saveDraft: async () => {
+        if (++saves === 1) throw new Error('conflict');
+        return '50';
+      },
+    },
     '12',
     'B',
     (error) => errors.push(error),
   );
   await edit.open();
-  edit.update({ text: 'original', reply_to: null });
+  edit.update({ text: 'original', replyTo: null });
   await assert.rejects(edit.flush(), /conflict/);
-  edit.update({ text: 'replacement', reply_to: null });
+  edit.update({ text: 'replacement', replyTo: null });
   await assert.rejects(edit.flush(), /conflict/);
   assert.equal(errors.length, 1);
   assert.equal(saves, 1);
   await edit.open();
   assert.equal(await edit.flush(), version);
-  edit.update({ text: 'confirmed', reply_to: null });
+  edit.update({ text: 'confirmed', replyTo: null });
   assert.equal(await edit.flush(), '50');
 });
 test('the alert displays public categories, never a raw native message', () => {

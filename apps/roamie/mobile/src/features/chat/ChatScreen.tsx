@@ -17,7 +17,7 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react-native';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useMuted } from '../../bridge/audio';
@@ -26,13 +26,14 @@ import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, DevicePreferences, Message, Part, Turn } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
-import { Page, Sheet } from '../../design/primitives/Page';
+import { Page, Sheet, useKeyboardVisible } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
-import { useTheme } from '../../design/Theme';
-import { radius, size, space } from '../../design/tokens';
+import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { Composer } from './Composer';
 import { MessageBody, textOf } from './MessageBody';
+import { TimelineDetails } from './TimelineDetails';
+import { useConversationList } from './useConversationList';
 import { useEditor } from './useEditor';
 
 type ChatProps = {
@@ -63,12 +64,13 @@ export function ChatScreen({
   const { t } = useLanguage();
   const showDialog = useDialog();
   const { run, busy } = useCommand();
-  const editor = useEditor(generation, null);
+  const editor = useEditor(home.active, null);
   const [selected, select] = useState<Message>();
-  const [following, follow] = useState(true);
-  const [hasEarlier, setHasEarlier] = useState(true);
-  const list = useRef<FlatList<Message>>(null);
+  const { list, following, setFollowing, pause, goToLatest, events } =
+    useConversationList<Message>();
+  const [exhaustedBefore, setExhaustedBefore] = useState<string>();
   const muted = useMuted();
+  const keyboard = useKeyboardVisible();
   const calling = session.voice.mode === 'hands_free' || muted;
   const activeBots = bots.filter((bot) => bot.status === 'running');
   const progressCount = turns.length + activeBots.length;
@@ -83,14 +85,13 @@ export function ChatScreen({
   const shown = new Map(messages.map((message) => [message.event_id, textOf(message.parts)]));
   const quote = (id: string | null) =>
     id ? shown.get(id)?.slice(0, 160) || t('missingQuote') : undefined;
-  const scrollToEnd = () => list.current?.scrollToEnd({ animated: false });
   const oldest = session.history.oldest_loaded_event_id;
   const [referenced, setReferenced] = useState<Message>();
   const index = target ? messages.findIndex((message) => message.event_id === target) : -1;
   useEffect(() => {
     if (!visible || !target) return;
     if (index >= 0) {
-      follow(index === messages.length - 1);
+      setFollowing(index === messages.length - 1);
       setReferenced(undefined);
       const frame = requestAnimationFrame(() => {
         list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.35 });
@@ -116,13 +117,25 @@ export function ChatScreen({
     return () => {
       current = false;
     };
-  }, [visible, target, targetHandled, generation, index, messages.length, showDialog, t]);
+  }, [
+    visible,
+    target,
+    targetHandled,
+    generation,
+    index,
+    messages.length,
+    showDialog,
+    t,
+    list,
+    setFollowing,
+  ]);
   function earlier() {
     if (!oldest) return;
-    follow(false);
-    void run(async () =>
-      setHasEarlier((await request(generation, 'earlier_messages', { before: oldest })) > 0),
-    );
+    pause();
+    void run(async () => {
+      const count = await request(generation, 'earlier_messages', { before: oldest });
+      if (count === 0) setExhaustedBefore(oldest);
+    });
   }
 
   return (
@@ -150,7 +163,7 @@ export function ChatScreen({
           style={{ flexShrink: 1, gap: space.hair, paddingHorizontal: space.small }}
         >
           <View style={{ alignItems: 'center', flexShrink: 1 }}>
-            <RoamieAvatar state={avatar} size={54} visible={visible && !selected} />
+            {!keyboard && <RoamieAvatar state={avatar} size={54} visible={visible && !selected} />}
             <Text variant="action" numberOfLines={1}>
               {machine.display_name}
             </Text>
@@ -161,7 +174,23 @@ export function ChatScreen({
             )}
           </View>
         </Action>
-        <Action label={t('more')} iconOnly icon={MoreHorizontal} tone="surface" onPress={details} />
+        {keyboard && progressCount > 0 ? (
+          <Action
+            label={t('activeCount', { count: progressCount })}
+            iconOnly
+            icon={Activity}
+            tone="surface"
+            onPress={activity}
+          />
+        ) : (
+          <Action
+            label={t('more')}
+            iconOnly
+            icon={MoreHorizontal}
+            tone="surface"
+            onPress={details}
+          />
+        )}
       </View>
       <View style={{ flex: 1 }}>
         <FlatList
@@ -171,16 +200,7 @@ export function ChatScreen({
           keyExtractor={(item) => item.event_id}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
-          onContentSizeChange={() => {
-            if (following) scrollToEnd();
-          }}
-          onLayout={() => {
-            if (following) scrollToEnd();
-          }}
-          maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-          onScroll={({ nativeEvent: { contentOffset, layoutMeasurement, contentSize } }) =>
-            follow(contentSize.height - layoutMeasurement.height - contentOffset.y < size.bar)
-          }
+          {...events}
           contentContainerStyle={{
             paddingHorizontal: space.large,
             paddingVertical: space.regular,
@@ -188,7 +208,7 @@ export function ChatScreen({
             gap: space.medium,
           }}
           ListHeaderComponent={
-            hasEarlier && oldest && messages.length >= 30 ? (
+            oldest && oldest !== exhaustedBefore && messages.length >= 30 ? (
               <Action label={t('earlier')} busy={busy} onPress={earlier} />
             ) : null
           }
@@ -227,7 +247,13 @@ export function ChatScreen({
               {turns
                 .filter((turn) => turn.trigger_event_ids.includes(item.event_id))
                 .map((turn) => (
-                  <Progress key={turn.turn_id} turn={turn} generation={generation} />
+                  <TurnProgress
+                    onExpand={pause}
+                    key={turn.turn_id}
+                    turn={turn}
+                    canStop={machine.control}
+                    generation={generation}
+                  />
                 ))}
             </View>
           )}
@@ -319,28 +345,46 @@ export function ChatScreen({
             </View>
           }
         />
-        {!following && (
+        {!following && keyboard && (
           <Action
             label={t('latest')}
             icon={ArrowDown}
             iconOnly
             tone="surface"
             style={{ position: 'absolute', bottom: space.small, right: space.large }}
-            onPress={() => {
-              follow(true);
-              scrollToEnd();
-            }}
+            onPress={goToLatest}
           />
         )}
       </View>
-      {progressCount > 0 && (
-        <Action
-          label={t('activeCount', { count: progressCount })}
-          icon={Activity}
-          tone="surface"
-          style={{ alignSelf: 'center' }}
-          onPress={activity}
-        />
+      {!keyboard && (progressCount > 0 || !following) && (
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: space.small,
+            paddingHorizontal: space.medium,
+          }}
+        >
+          {progressCount > 0 && (
+            <Action
+              label={t('activeCount', { count: progressCount })}
+              icon={Activity}
+              tone="surface"
+              style={{ flexShrink: 1 }}
+              onPress={activity}
+            />
+          )}
+          {!following && (
+            <Action
+              label={t('latest')}
+              icon={ArrowDown}
+              iconOnly={progressCount > 0}
+              tone="surface"
+              onPress={goToLatest}
+            />
+          )}
+        </View>
       )}
       {calling && (
         <View
@@ -375,11 +419,13 @@ export function ChatScreen({
       <Composer
         {...editor}
         bot={null}
+        canSubmit
         generation={generation}
         control={machine.control}
         quote={quote(editor.replyTo)}
+        submitted={goToLatest}
         placeholder={t('ask', { name: machine.display_name })}
-        voice={voice}
+        voice={machine.control ? voice : undefined}
         playing={!calling && session.voice.playback.state === 'playing'}
         voiceInput={machine.control && !calling ? preferences.voiceInput : undefined}
       />
@@ -440,52 +486,55 @@ export function ChatScreen({
   );
 }
 
-export function Progress({ turn, generation }: { turn: Turn; generation: string }) {
+function TurnProgress({
+  turn,
+  canStop,
+  generation,
+  onExpand,
+}: {
+  turn: Turn;
+  canStop: boolean;
+  generation: string;
+  onExpand: () => void;
+}) {
   const showDialog = useDialog();
   const { t } = useLanguage();
-  const { colors } = useTheme();
-  const [expanded, expand] = useState(false);
   const { run, busy } = useCommand();
   return (
-    <View style={{ backgroundColor: colors.raised, borderRadius: radius.medium }}>
-      <Row
-        icon={Activity}
-        title={t('turn', { id: turn.turn_id })}
-        detail={t('stepCount', { count: turn.steps.length })}
-        accessibilityState={{ expanded }}
-        onPress={() => expand(!expanded)}
-      />
-      {expanded && (
-        <>
-          {turn.steps.map((step, i) => (
-            <Text
-              // biome-ignore lint/suspicious/noArrayIndexKey: repeated steps have no ID and are append-only.
-              key={step + '-' + i}
-              variant="detail"
-              style={{ paddingHorizontal: space.regular }}
-            >
-              {t(step)}
-            </Text>
-          ))}
-          <Action
-            icon={CircleStop}
-            tone="danger"
-            busy={busy}
-            label={t('stop')}
-            onPress={() =>
-              showDialog(t('stopTurn'), t('stopWarning'), [
-                { text: t('cancel'), style: 'cancel' },
-                {
-                  text: t('stop'),
-                  style: 'destructive',
-                  onPress: () =>
-                    run(() => request(generation, 'cancel_turn', { turn_id: turn.turn_id })),
-                },
-              ])
-            }
-          />
-        </>
+    <TimelineDetails
+      icon={Activity}
+      title={t('turn', { id: turn.turn_id })}
+      detail={t('stepCount', { count: turn.steps.length })}
+      onExpand={onExpand}
+    >
+      {turn.steps.map((step, i) => (
+        <Text
+          // biome-ignore lint/suspicious/noArrayIndexKey: repeated steps have no ID and are append-only.
+          key={step + '-' + i}
+          variant="detail"
+        >
+          {t(step)}
+        </Text>
+      ))}
+      {canStop && (
+        <Action
+          icon={CircleStop}
+          tone="danger"
+          busy={busy}
+          label={t('stop')}
+          onPress={() =>
+            showDialog(t('stopTurn'), t('stopWarning'), [
+              { text: t('cancel'), style: 'cancel' },
+              {
+                text: t('stop'),
+                style: 'destructive',
+                onPress: () =>
+                  run(() => request(generation, 'cancel_turn', { turn_id: turn.turn_id })),
+              },
+            ])
+          }
+        />
       )}
-    </View>
+    </TimelineDetails>
   );
 }

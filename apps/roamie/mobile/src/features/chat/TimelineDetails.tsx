@@ -1,0 +1,55 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ChevronDown, ChevronUp, type LucideIcon } from 'lucide-react-native';
+import { type ReactNode, useState } from 'react';
+import { View } from 'react-native';
+import { Row } from '../../design/primitives/Action';
+import { useTheme } from '../../design/Theme';
+import { radius, size, space } from '../../design/tokens';
+
+// Expanding long content is a reading gesture. Keep the disclosure in place.
+export function TimelineDetails({
+  icon: Icon,
+  title,
+  detail,
+  onExpand,
+  children,
+}: {
+  icon: LucideIcon;
+  title: string;
+  detail?: string;
+  onExpand: () => void;
+  children: ReactNode;
+}) {
+  const [expanded, toggle] = useState(false);
+  const { colors } = useTheme();
+  const Indicator = expanded ? ChevronUp : ChevronDown;
+  return (
+    <View style={{ backgroundColor: colors.raised, borderRadius: radius.medium }}>
+      <Row
+        icon={Icon}
+        title={title}
+        detail={detail}
+        trailing={<Indicator size={size.smallIcon} color={colors.secondary} />}
+        accessibilityState={{ expanded }}
+        onPress={() => {
+          if (!expanded) onExpand();
+          toggle(!expanded);
+        }}
+      />
+      {expanded && (
+        <View
+          style={{
+            paddingHorizontal: space.regular,
+            paddingBottom: space.regular,
+            gap: space.small,
+          }}
+        >
+          {children}
+        </View>
+      )}
+    </View>
+  );
+}

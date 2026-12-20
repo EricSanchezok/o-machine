@@ -6,7 +6,6 @@ import type {
   Bot,
   BotCursor,
   Channel,
-  Draft,
   Message,
   ModelSettings,
   ModelSlot,
@@ -17,11 +16,6 @@ import type {
 
 // Keep the request and its result adjacent. Every entry has a closed Rust variant.
 export type ScreenActions = {
-  open_draft: [{ bot_id: string | null }, Draft];
-  save_draft: [
-    { bot_id: string | null; revision: string; text: string; reply_to: string | null },
-    string,
-  ];
   earlier_messages: [{ before: string }, number];
   quote: [{ event_id: string }, Message | null];
   discard_message: [{ message: string }, null];

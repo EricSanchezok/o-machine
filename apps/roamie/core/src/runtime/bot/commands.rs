@@ -191,9 +191,19 @@ impl BotThread {
         uploads: Vec<UploadedBlob>,
     ) -> RuntimeResult<BotInstructionReceipt> {
         self.require_focus()?;
+        let bot = self.bot_id.clone();
         let mut draft = self
             .session
-            .open_composition(Some(self.bot_id.clone()))
+            .call(move |session, resources| {
+                session
+                    .stored
+                    .chat()?
+                    .environment()
+                    .require_authenticated()?;
+                Ok(resources
+                    .store
+                    .open_composition(&session.pairing, Some(&bot))?)
+            })
             .await?;
         if revision != draft.revision || (draft.awaiting_receipt && !uploads.is_empty()) {
             return Err(RoamieError::StaleOperation.into());

@@ -4,7 +4,7 @@
 
 use super::{
     harness::{TestResult, with_gateway},
-    host::{Device, connected, enroll},
+    host::{Device, connected, enroll, host},
 };
 use o_machine_roamie_ffi::{FailureCode, types::NetworkState};
 use serde_json::{Value, json};
@@ -18,7 +18,10 @@ async fn screens_cannot_select_an_rpc_or_cross_session_boundaries() -> TestResul
         let session = connected(&runtime, pairing).await?;
         let home: Value = serde_json::from_str(&runtime.home_view().await?)?;
         let generation = session.id().generation;
-        assert_eq!(home["session"]["generation"].as_str(), Some(generation.as_str()));
+        assert_eq!(
+            home["session"]["generation"].as_str(),
+            Some(generation.as_str())
+        );
         assert_eq!(home["machines"][0]["instance_id"], home["active"]);
         for forbidden in ["endpoint", "token", "secret", "data_dir", "cache_dir"] {
             assert!(!home.to_string().contains(forbidden));
@@ -29,23 +32,159 @@ async fn screens_cannot_select_an_rpc_or_cross_session_boundaries() -> TestResul
             json!({"action":"save_draft","revision":1,"text":"hi"}),
             json!({"action":"synthesize", "text":"arbitrary text"}),
         ] {
-            assert_eq!(session.screen_action(command.to_string()).await.err().ok_or_else(|| format!("unexpected acceptance for {}", command["action"]))?.failure().code, FailureCode::InvalidTransition);
+            assert_eq!(
+                session
+                    .screen_action(command.to_string())
+                    .await
+                    .err()
+                    .ok_or_else(|| format!("unexpected acceptance for {}", command["action"]))?
+                    .failure()
+                    .code,
+                FailureCode::InvalidTransition
+            );
         }
-        let open = json!({"action":"open_draft", "bot_id":null}).to_string();
-        let draft: Value = serde_json::from_str(&session.screen_action(open.clone()).await?)?;
-        assert!(draft["revision"].is_string());
-        let update = json!({"action":"save_draft","bot_id":null,"revision":draft["revision"],"text":"你好","reply_to":null}).to_string();
-        let revision: String = serde_json::from_str(&session.screen_action(update.clone()).await?)?;
-        assert_ne!(revision, draft["revision"]);
-        assert_eq!(session.screen_action(update).await.err().ok_or("stale edit accepted")?.failure().code, FailureCode::StaleOperation);
         assert!(session.resolve_speech(None).await.is_err());
         session.end().await?;
-        assert!(session.screen_action(open).await.is_err());
+        assert!(
+            session
+                .screen_action(json!({"action":"context"}).to_string())
+                .await
+                .is_err()
+        );
         let home: Value = serde_json::from_str(&runtime.home_view().await?)?;
         assert!(home["session"].is_null());
         runtime.shutdown().await?;
         Ok(())
-    }).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn drafts_follow_only_the_active_pairing_across_transport_recovery() -> TestResult {
+    with_gateway(|client, id| async move {
+        let device = Device::new()?;
+        let (runtime, _) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        let instance = pairing.instance_id();
+        let session = connected(&runtime, pairing).await?;
+        let draft = runtime.open_composition(instance.clone(), None).await?;
+        runtime.update_host(host(NetworkState::Offline)).await?;
+        let first = runtime
+            .save_composition(instance.clone(), None, draft.revision, "你好".into(), None)
+            .await?;
+        runtime.update_host(host(NetworkState::Online)).await?;
+        let current = runtime.current_session().ok_or("lost selection")?;
+        assert_ne!(current.id().generation, session.id().generation);
+        let revision = runtime
+            .save_composition(
+                instance.clone(),
+                None,
+                first.clone(),
+                "你好，重连".into(),
+                None,
+            )
+            .await?;
+        assert_ne!(first, revision);
+        assert_eq!(
+            runtime
+                .save_composition(instance.clone(), None, first, "late".into(), None)
+                .await
+                .err()
+                .ok_or("stale edit accepted")?
+                .failure()
+                .code,
+            FailureCode::StaleOperation
+        );
+        assert!(session.enqueue_composition(revision, vec![]).await.is_err());
+        assert_eq!(
+            runtime
+                .open_composition(instance.clone(), None)
+                .await?
+                .content
+                .text,
+            "你好，重连"
+        );
+        runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn draft_reads_and_edits_cannot_follow_another_pairing_or_a_new_enrollment() -> TestResult {
+    with_gateway(|client, id| async move {
+        let device = Device::new()?;
+        let (runtime, _) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        let instance = pairing.instance_id();
+        let current = connected(&runtime, pairing.clone()).await?;
+        let draft = runtime.open_composition(instance.clone(), None).await?;
+        let revision = runtime
+            .save_composition(
+                instance.clone(),
+                None,
+                draft.revision,
+                "Private draft".into(),
+                None,
+            )
+            .await?;
+        let other = enroll(&runtime, &client, &id).await?;
+        let foreign = other.instance_id();
+        assert!(
+            runtime
+                .open_composition(foreign.clone(), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime
+                .save_composition(
+                    foreign,
+                    None,
+                    revision.clone(),
+                    "crossed pairing".into(),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        current.end().await?;
+        assert!(
+            runtime
+                .open_composition(instance.clone(), None)
+                .await
+                .is_err()
+        );
+        runtime.activate(other).await?;
+        assert!(
+            runtime
+                .open_composition(instance.clone(), None)
+                .await
+                .is_err()
+        );
+        runtime.remove_pairing(pairing).await?;
+        let replacement = enroll(&runtime, &client, &id).await?;
+        let fresh = replacement.instance_id();
+        assert_ne!(fresh, instance);
+        runtime.activate(replacement).await?;
+        assert!(
+            runtime
+                .save_composition(instance, None, revision, "old device".into(), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime
+                .open_composition(fresh, None)
+                .await?
+                .content
+                .text
+                .is_empty()
+        );
+        runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

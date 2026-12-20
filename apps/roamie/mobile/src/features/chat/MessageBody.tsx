@@ -28,6 +28,7 @@ export function MessageBody({
   parts,
   generation,
   user = false,
+  plain = user,
   interrupted,
   quote,
   open,
@@ -35,6 +36,7 @@ export function MessageBody({
   parts: Part[];
   generation: string;
   user?: boolean;
+  plain?: boolean;
   interrupted?: boolean;
   quote?: string;
   open?: () => void;
@@ -94,7 +96,8 @@ export function MessageBody({
               />
             );
           }
-          if (!open) return <Markdown key={key} text={part.text} />;
+          const content = plain ? <Text>{part.text}</Text> : <Markdown text={part.text} />;
+          if (!open) return <View key={key}>{content}</View>;
           return (
             <Action
               key={key}
@@ -108,9 +111,7 @@ export function MessageBody({
                 borderRadius: radius.medium,
               }}
             >
-              <View style={{ flexShrink: 1 }}>
-                {user ? <Text>{part.text}</Text> : <Markdown text={part.text} />}
-              </View>
+              <View style={{ flexShrink: 1 }}>{content}</View>
             </Action>
           );
         })}
