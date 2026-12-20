@@ -59,8 +59,9 @@ internal data class SharedContent(val id: String, val text: String, val files: L
 }
 
 internal object Incoming {
-    private class Entry(val payload: Map<String, Any>, val ticket: String?, val share: SharedContent?)
+    private class Entry(val payload: Map<String, Any>, val ticket: String?, val share: SharedContent?, val hint: String?)
     private val queue = ArrayDeque<Entry>()
+    private var currentNotification: Pair<String, String>? = null
     private var currentTicket: String? = null
     private var currentShare: SharedContent? = null
     @Volatile var notify: (() -> Unit)? = null
@@ -79,13 +80,19 @@ internal object Incoming {
         return share
     }
 
-    fun post(payload: Map<String, Any>, ticket: String? = null, share: SharedContent? = null) {
+    @Synchronized fun takeNotification(id: String): String {
+        val item = currentNotification?.takeIf { it.first == id } ?: throw HostFailure("stale_operation")
+        currentNotification = null
+        return item.second
+    }
+
+    fun post(payload: Map<String, Any>, ticket: String? = null, share: SharedContent? = null, hint: String? = null) {
         synchronized(this) {
             if (queue.size >= 4) {
                 share?.fileIds?.forEach { media?.release(it) }
                 return
             }
-            queue.addLast(Entry(payload, ticket, share))
+            queue.addLast(Entry(payload, ticket, share, hint))
         }
         notify?.invoke()
     }
@@ -94,6 +101,7 @@ internal object Incoming {
     fun next(): Map<String, Any>? {
         currentShare?.let { return it.preview() }
         val entry = queue.removeFirstOrNull() ?: return null
+        currentNotification = entry.hint?.let { Pair(entry.payload.getValue("id") as String, it) }
         currentTicket = entry.ticket
         currentShare = entry.share
         return entry.payload

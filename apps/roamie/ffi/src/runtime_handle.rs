@@ -293,6 +293,10 @@ impl SessionHandle {
         self.session.id().into()
     }
 
+    pub async fn pairing_instance_id(&self) -> Result<String, BridgeError> {
+        Ok(self.session.pairing_instance_id().await?)
+    }
+
     pub async fn end(&self) -> Result<(), BridgeError> {
         Ok(self.session.end().await?)
     }

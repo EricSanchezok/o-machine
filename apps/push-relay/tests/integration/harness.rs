@@ -112,6 +112,7 @@ impl Phone {
                 provider: Provider::Fcm,
                 application: "dev.omachine.roamie".into(),
                 token: ADDRESS.into(),
+                fcm_target: None,
                 web_push: None,
             },
             language: Language::ZhHans,

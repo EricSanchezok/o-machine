@@ -43,6 +43,7 @@ const config: ExpoConfig = {
     ],
   },
   plugins: [
+    './plugins/notifications/index.cjs',
     ['expo-navigation-bar', { enforceContrast: false }],
     ['expo-localization', { supportedLocales: ['en', 'zh-Hans'] }],
     [

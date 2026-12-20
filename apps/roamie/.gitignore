@@ -9,6 +9,7 @@
 /mobile/modules/*/android/.gradle
 /mobile/modules/*/android/.cxx
 /mobile/coverage
+/mobile/notification-distribution.local.json
 /ffi/bindings
 *.xcframework
 *.jks

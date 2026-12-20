@@ -15,6 +15,7 @@ fn fixture(language: Language) -> (Address, Alert) {
         provider: Provider::Fcm,
         application: "dev.omachine.roamie".into(),
         token: "one-device".into(),
+        fcm_target: None,
         web_push: None,
     };
     let alert = Alert {
@@ -47,6 +48,10 @@ fn fixed_visible_text_and_single_opaque_hint_on_apple_and_google() {
             message["android"]["notification"]["channel_id"],
             message::ANDROID_CHANNEL
         );
+        assert_eq!(
+            message["android"]["notification"]["click_action"],
+            "dev.omachine.roamie.NOTIFICATION_OPEN"
+        );
         for body in [apple, google] {
             let wire = body.to_string();
             assert_eq!(wire.matches(&alert.hint).count(), 1);
@@ -54,6 +59,25 @@ fn fixed_visible_text_and_single_opaque_hint_on_apple_and_google() {
             assert!(!wire.contains("conversation"));
         }
     }
+}
+
+#[test]
+fn firebase_target_kind_is_explicit_even_when_identifier_bytes_are_identical()
+-> serde_json::Result<()> {
+    let (mut address, alert) = fixture(Language::En);
+    let legacy = serde_json::to_value(&address)?;
+    assert!(legacy.get("fcm_target").is_none());
+    address.fcm_target = Some(om_ext_push::relay::FcmTarget::InstallationId);
+    let wire = message::fcm(&address, &alert, 60);
+    assert_eq!(wire["message"]["fid"], address.token);
+    assert!(wire["message"].get("token").is_none());
+    let old: Address = serde_json::from_value(legacy)?;
+    assert!(old.fcm_target.is_none());
+    assert_eq!(
+        message::fcm(&old, &alert, 60)["message"]["token"],
+        address.token
+    );
+    Ok(())
 }
 
 #[test]

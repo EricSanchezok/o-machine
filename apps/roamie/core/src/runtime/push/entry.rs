@@ -8,7 +8,7 @@
 use super::{Installation, RoamieRuntime, RuntimeError, RuntimeResult, broker::trusted};
 use crate::{
     RoamieError,
-    contract::{machine::SessionId, push::NotificationEntry},
+    contract::{bot::BotActivity, machine::SessionId, push::NotificationEntry},
     runtime::{machine, server_clock::ServerClock},
     storage::{Pairing, SecretVault, VaultSlot},
 };
@@ -19,6 +19,7 @@ use om_ext_push::{
 use proto::{
     control::EventGetRequest,
     event::{EventKind, EventStream},
+    store::BotSummary,
 };
 use sdk::OMachineClient;
 use std::sync::Arc;
@@ -58,6 +59,11 @@ pub fn recognizes_notification(
                 && Receipt::open(&hint, route.grant.registration, &route.hint_key, now).is_ok()
         }),
     }
+}
+
+enum VerifiedDestination {
+    Reply(u64),
+    Bot(BotActivity),
 }
 
 struct Recipient {
@@ -122,15 +128,15 @@ impl RoamieRuntime {
             .await?;
         let generation = session_id.generation.into();
         Ok(match destination {
-            Destination::Reply { event_id } => NotificationEntry::Reply {
+            VerifiedDestination::Reply(event_id) => NotificationEntry::Reply {
                 generation,
                 pairing,
                 event_id: event_id.to_string(),
             },
-            Destination::Bot { bot_id } => NotificationEntry::Bot {
+            VerifiedDestination::Bot(activity) => NotificationEntry::Bot {
                 generation,
                 pairing,
-                bot_id: bot_id.to_string(),
+                activity,
             },
         })
     }
@@ -168,7 +174,7 @@ impl RoamieRuntime {
 }
 
 impl Recipient {
-    async fn resolve(&self, hint: &Hint) -> RuntimeResult<Destination> {
+    async fn resolve(&self, hint: &Hint) -> RuntimeResult<VerifiedDestination> {
         let route = self.device.active.as_ref().ok_or(RuntimeError::Refused)?;
         // Authenticate the ciphertext before any network work. Use the paired
         // server's signed clock for expiry, including after a clock adjustment.
@@ -185,23 +191,29 @@ impl Recipient {
             receipt: receipt.id,
         };
         let broker = self.device.broker.connect(&self.client).await?;
-        let destination = broker.resolve(&request).await?;
-        match &destination {
-            Destination::Reply { event_id } => self.require_reply(*event_id).await?,
+        match broker.resolve(&request).await? {
+            Destination::Reply { event_id } => {
+                self.require_reply(event_id).await?;
+                Ok(VerifiedDestination::Reply(event_id))
+            }
             Destination::Bot { bot_id } => {
-                if !self.device.preferences.followed_bots.contains(bot_id)
-                    || self
-                        .client
-                        .bots()
-                        .get(bot_id)
-                        .await?
-                        .is_none_or(|record| &record.id != bot_id)
-                {
+                if !self.device.preferences.followed_bots.contains(&bot_id) {
                     return Err(RuntimeError::Refused);
                 }
+                // The Bot may be archived or outside the live roster. Keep the
+                // verified summary instead of looking it up a second time in UI.
+                let record = self
+                    .client
+                    .bots()
+                    .get(&bot_id)
+                    .await?
+                    .filter(|record| record.id == bot_id)
+                    .ok_or(RuntimeError::Refused)?;
+                Ok(VerifiedDestination::Bot(BotActivity::from(
+                    &BotSummary::from(&record),
+                )))
             }
         }
-        Ok(destination)
     }
 
     async fn require_reply(&self, event_id: u64) -> RuntimeResult<()> {

@@ -36,6 +36,7 @@ internal class RuntimeHost(
     @Volatile private var runtime: RoamieRuntimeHandle? = null
     @Volatile private var applicationState = ApplicationState.FOREGROUND
     @Volatile var speechAvailable = false
+    @Volatile var onConnected: (() -> Unit)? = null
     private var status: StatusSubscription? = null
     private var observedPath: Network? = null
     private var destroyed = false
@@ -68,10 +69,19 @@ internal class RuntimeHost(
         status = subscription
         scope.launch {
             try {
-                subscription.latest()
+                var observed: String? = null
+                var snapshot = subscription.latest()
                 while (isActive) {
-                    subscription.changed()
+                    val environment = snapshot.environment
+                    val connected = if (environment?.application == ApplicationState.FOREGROUND &&
+                        environment.data == ConnectionState.CONNECTED &&
+                        environment.authentication == AuthenticationState.AUTHENTICATED) {
+                        snapshot.version?.sessionId?.generation
+                    } else null
+                    if (connected != null && observed != connected) onConnected?.invoke()
+                    observed = connected
                     changed()
+                    snapshot = subscription.changed()
                 }
             } catch (_: BridgeException.Failed) {
                 if (isActive) changed()

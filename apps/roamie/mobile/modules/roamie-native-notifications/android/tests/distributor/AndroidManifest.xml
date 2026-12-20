@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries><package android:name="dev.omachine.roamie" /></queries>
+    <application android:allowBackup="false">
+        <receiver android:name="dev.omachine.roamie.probe.Distributor" android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.distributor.REGISTER" />
+                <action android:name="org.unifiedpush.android.distributor.UNREGISTER" />
+                <action android:name="org.unifiedpush.android.distributor.MESSAGE_ACK" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name="dev.omachine.roamie.probe.Inject" android:exported="true"
+                  android:permission="android.permission.DUMP" />
+    </application>
+</manifest>

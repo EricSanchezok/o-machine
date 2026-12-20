@@ -13,13 +13,16 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import { native, observeBot } from '../../bridge/client';
+import { notificationOptions, toggleBot } from '../../bridge/notifications';
 import { useCommand } from '../../bridge/operations';
 import type { Bot, BotRow, Timeline } from '../../bridge/types';
+import { useNotifications } from '../../bridge/useNotifications';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Field } from '../../design/primitives/Field';
 import { Page, Sheet } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
+import { ToggleRow } from '../../design/primitives/ToggleRow';
 import { useTheme } from '../../design/Theme';
 import { radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
@@ -212,6 +215,7 @@ export function BotThreadScreen({
             </>
           ) : (
             <>
+              <BotNotificationChoice generation={generation} id={id} />
               <Row title={t('rename')} icon={Pencil} onPress={() => setMode('rename')} />
               <Row title={t('stop')} icon={CircleStop} onPress={() => confirm(false)} />
               <Row title={t('closeBot')} icon={Trash2} destructive onPress={() => confirm(true)} />
@@ -256,5 +260,27 @@ function ProcessBlock({ row }: { row: Extract<BotRow, { kind: 'process' }> }) {
         </View>
       )}
     </View>
+  );
+}
+
+function BotNotificationChoice({ generation, id }: { generation: string; id: string }) {
+  const { directory, loading, save } = useNotifications(generation);
+  const { t } = useLanguage();
+  const { run, busy } = useCommand();
+  if (!directory || directory.offline || !notificationOptions(directory).registered) return null;
+  const preferences = directory.device.preferences;
+  const followed = preferences.followed_bots;
+  const checked = followed.includes(id);
+  const limited = !checked && followed.length >= 64;
+  return (
+    <ToggleRow
+      title={t('notificationFollowThis')}
+      checked={checked}
+      detail={limited ? t('notificationFollowLimit') : undefined}
+      disabled={loading || busy || limited}
+      change={() =>
+        void run(() => save({ ...preferences, followed_bots: toggleBot(followed, id) }))
+      }
+    />
   );
 }

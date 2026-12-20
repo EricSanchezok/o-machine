@@ -1,0 +1,180 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package dev.omachine.roamie.bridge
+
+import android.app.Application
+import dev.omachine.roamie.notifications.NotificationTransports
+import dev.omachine.roamie.notifications.PlatformEvents
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Keep provider callbacks on their original opt-in, including across a machine switch. */
+internal class NotificationCoordinator(
+    private val context: Application,
+    private val host: RuntimeHost,
+    private val changed: () -> Unit,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val consent = NotificationConsent(context)
+    private val changes = Mutex()
+    private val origins get() = NotificationTransports.trustedOrigins
+    private val alerts get() = DeviceAlerts(context)
+
+    suspend fun settings(generation: String): String = host.withSession(generation) { session ->
+        val choice = consent.get(session.pairingInstanceId())
+        val directory = try {
+            JSONObject(session.notificationDirectory(origins))
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            JSONObject().put("device", JSONObject(session.notificationSettings()))
+                .put("instances", JSONArray()).put("offline", true)
+        }
+        val distributors = NotificationTransports.distributors(context)
+        val providerState = if (choice?.expired() == true) "failed" else choice?.phase
+        directory.put("permitted", alerts.permitted())
+            .put("automatic", JSONArray(NotificationTransports.automatic(context)))
+            .put("distributors", JSONArray(distributors)).put("transport", providerState)
+            .put("selectedNamespace", choice?.namespace)
+            .put("selectedProvider", choice?.provider).put("selectedDistributor", choice?.distributor)
+            .toString()
+    }
+
+    suspend fun enable(generation: String, namespace: String, distributor: String?) = changes.withLock {
+        alerts.ensureChannel()
+        if (!alerts.permitted()) throw HostFailure("permission_required")
+        host.refreshPermissions()
+        host.withSession(generation) { session ->
+            val directory = JSONObject(session.notificationDirectory(origins)).getJSONArray("instances")
+            val trusted = (0 until directory.length()).map(directory::getJSONObject).any {
+                it.getString("namespace") == namespace && !it.isNull("trusted_origin")
+            }
+            if (!trusted) throw HostFailure("notification_relay")
+            val id = session.pairingInstanceId()
+            val existing = consent.get(id)
+            if (existing != null && (existing.namespace != namespace || existing.distributor != distributor)) {
+                throw HostFailure("notification_disable_first")
+            }
+            val candidates = if (distributor != null) listOf(NotificationTransports.UNIFIED)
+                else NotificationTransports.automatic(context)
+            if (!request(id, namespace, distributor, candidates)) throw HostFailure("notification_unsupported")
+        }
+    }
+
+    private fun request(instance: String, namespace: String, distributor: String?, candidates: List<String>): Boolean {
+        for (provider in candidates) {
+            val choice = NotificationConsent.Choice(instance, namespace, provider, distributor, "requesting")
+            consent.save(choice)
+            val started = runCatching {
+                NotificationTransports.register(context, provider, instance, distributor)
+            }.getOrDefault(false)
+            if (started) {
+                changed()
+                scope.launch {
+                    delay(30_100)
+                    if (consent.get(instance)?.expired() == true) changed()
+                }
+                return true
+            }
+            consent.save(choice.copy(phase = "failed"))
+        }
+        changed()
+        return false
+    }
+
+    fun platformResult(choice: NotificationConsent.Choice, kind: String, address: String?) {
+        scope.launch {
+            changes.withLock {
+                val current = consent.get(choice.instance) ?: return@withLock
+                if (choice.provider != current.provider || choice.namespace != current.namespace) return@withLock
+                if (kind == PlatformEvents.FAILED && current.phase == "requesting" && current.distributor == null) {
+                    val remaining = NotificationTransports.automatic(context)
+                        .dropWhile { it != current.provider }.drop(1)
+                    if (remaining.isNotEmpty() && request(current.instance, current.namespace, null, remaining)) {
+                        return@withLock
+                    }
+                }
+                val phase = when {
+                    kind != PlatformEvents.ADDRESS || address == null -> "failed"
+                    !host.isForeground() || !alerts.permitted() -> "refresh"
+                    else -> submitAddress(current, address)
+                }
+                consent.save(current.copy(phase = phase, changedAt = System.currentTimeMillis()))
+                changed()
+            }
+        }
+    }
+
+    private suspend fun submitAddress(choice: NotificationConsent.Choice, address: String): String {
+        return try {
+            val active = host.current().currentSession() ?: return "refresh"
+            active.use { session ->
+                if (session.pairingInstanceId() != choice.instance) return "refresh"
+                session.enrollNotifications(choice.namespace, origins, address, consent.chinese())
+            }
+            "ready"
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { "failed" }
+    }
+
+    fun confirmIfVisible(instance: String, hint: String): Boolean {
+        if (!host.isForeground() || !scope.isActive) return false
+        scope.launch {
+            try { resolve(hint) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                if (consent.get(instance) != null) alerts.post(instance, hint)
+            }
+        }
+        return true
+    }
+
+    suspend fun resolve(hint: String): String = changes.withLock {
+        if (!host.isForeground()) throw HostFailure("operation_cancelled")
+        host.refreshPermissions()
+        val result = host.current().acceptNotification(hint, origins)
+        changed()
+        result
+    }
+
+    suspend fun disable(generation: String): Boolean = changes.withLock {
+        host.withSession(generation) { session ->
+            val id = session.pairingInstanceId()
+            val revoked = session.disableNotifications()
+            consent.forget(context, id)
+            changed()
+            revoked
+        }
+    }
+
+    suspend fun forget(instance: String) = changes.withLock { consent.forget(context, instance) }
+
+    /** Called on an authenticated foreground transition, never by a timer while asleep. */
+    fun refresh(languageChanged: Boolean = false) {
+        if (consent.all().isEmpty()) return
+        scope.launch {
+            try {
+                changes.withLock {
+                    val active = host.current().currentSession() ?: return@withLock
+                    active.use { session ->
+                        val choice = consent.get(session.pairingInstanceId()) ?: return@withLock
+                        if (!alerts.permitted() || !host.isForeground()) return@withLock
+                        val elapsed = System.currentTimeMillis() - choice.changedAt
+                        if (choice.phase == "refresh" || (choice.phase == "ready" &&
+                            (languageChanged || elapsed !in 0..86_400_000))) {
+                            request(choice.instance, choice.namespace, choice.distributor, listOf(choice.provider))
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { changed() }
+        }
+    }
+
+    fun close() { scope.cancel() }
+}

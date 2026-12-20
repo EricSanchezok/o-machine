@@ -62,7 +62,7 @@ export function DialogProvider({ children }: PropsWithChildren) {
           statusBarTranslucent
           navigationBarTranslucent
           animationType={reduceMotion ? 'none' : 'fade'}
-          onRequestClose={() => select()}
+          onRequestClose={() => select(current.choices?.find((item) => item.style === 'cancel'))}
         >
           <View
             style={{

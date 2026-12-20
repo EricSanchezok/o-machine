@@ -87,12 +87,22 @@ pub struct WebPushKeys {
     pub auth: String,
 }
 
+/// FCM HTTP v1 accepts two distinct target fields during migration. An address
+/// without this extension retains the original registration token semantics.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FcmTarget {
+    InstallationId,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Address {
     pub provider: Provider,
     pub application: String,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fcm_target: Option<FcmTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_push: Option<WebPushKeys>,
 }

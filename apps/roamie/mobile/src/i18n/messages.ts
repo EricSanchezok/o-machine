@@ -446,4 +446,104 @@ export const messages = {
     'Settings changed elsewhere. Review the current value before saving.',
     '其他设备已更改设置。请核对当前值后再保存。',
   ],
+
+  // Notifications
+  notificationPrivacy: [
+    'Only a generic alert appears on your lock screen. Your device registers with this relay. Conversation content stays off the relay.',
+    '锁屏只显示通用提示。这台设备会向所选中继登记，聊天内容不会发给中继。',
+  ],
+  notificationEnable: ['Turn on notifications', '开启通知'],
+  notificationDisable: ['Turn off notifications', '关闭通知'],
+  notificationRetry: ['Retry registration', '重试登记'],
+  notificationDisableFirst: [
+    'Turn off notifications before changing the relay or delivery channel.',
+    '请先关闭通知，再切换中继或推送渠道。',
+  ],
+  notificationConfirmOff: [
+    'Turn off notifications for {name} on this device?',
+    '关闭这台设备上来自 {name} 的通知？',
+  ],
+  notificationDisabledLocally: [
+    'Off on this device. The machine could not confirm removal. System alerts may still arrive until registration expires.',
+    '本机已关闭，机器暂未确认移除。登记到期前可能仍会收到系统提示。',
+  ],
+  notificationRelay: ['Relay', '中继'],
+  notificationChannel: ['Delivery channel', '推送渠道'],
+  notificationAuto: ['Automatic · {channels}', '自动选择 · {channels}'],
+  notificationNoChannel: [
+    'No channel is available on this device. You can install a UnifiedPush distributor and refresh.',
+    '此设备暂时没有可用的推送渠道。可以安装 UnifiedPush 分发器后刷新。',
+  ],
+  notificationNoService: [
+    'Enable the Push extension on this machine to receive notifications.',
+    '请在这台机器上启用 Push 扩展，以便接收通知。',
+  ],
+  notificationNoRelay: [
+    'Set up a relay in the Push extension first.',
+    '请先在 Push 扩展中配置中继。',
+  ],
+  notificationUntrusted: [
+    'This build cannot register with the configured relay. Check the relay address or use a matching build.',
+    '当前版本不信任这个中继。请核对中继地址，或使用匹配的应用版本。',
+  ],
+  notificationFailed: [
+    'Registration failed. Check the channel and relay, then try again.',
+    '登记失败，请检查推送渠道和中继后重试。',
+  ],
+  notificationOffline: [
+    'Connect to the machine to refresh or change notification settings.',
+    '连接到机器后即可刷新或更改通知设置。',
+  ],
+  notificationPermission: [
+    'System notifications are off. Allow them in device settings to receive alerts.',
+    '系统通知已关闭。请在设备设置中允许通知。',
+  ],
+  notificationWorking: ['Requesting a delivery address…', '正在申请推送地址…'],
+  notificationVerify: [
+    'Waiting for verification. Open the verification notification if one appears.',
+    '等待验证。如果收到验证通知，请点开它。',
+  ],
+  notificationRenew: [
+    'Register again to keep receiving notifications.',
+    '请重新登记以继续接收通知。',
+  ],
+  notificationReady: ['Notifications are on', '通知已开启'],
+  notificationVerified: ['This device is verified', '此设备已通过验证'],
+  notificationUnavailable: [
+    'This notification is no longer available. The conversation has not been changed.',
+    '这条通知已失效，当前对话保持不变。',
+  ],
+  notificationCheck: [
+    'Connect to the machine to verify this notification.',
+    '请连接到机器后再验证这条通知。',
+  ],
+  notificationInterrupt: ['End voice input and open the notification?', '结束当前语音并打开通知？'],
+  notificationReplies: ['Replies in the main chat', '主对话回复'],
+  notificationRepliesDetail: [
+    'Only while this machine is in the background.',
+    '仅在这台机器的对话处于后台时提醒。',
+  ],
+  notificationFollow: ['Bot updates', 'Bot 动态'],
+  notificationFollowThis: ['Follow this Bot', '关注此 Bot'],
+  notificationUnfollow: ['Stop following', '取消关注'],
+  notificationFollowDetail: [
+    'Get an alert when a run ends. You can also follow a Bot from its conversation.',
+    '执行结束时提醒你，也可以在 Bot 对话里添加关注。',
+  ],
+  notificationFollowLimit: ['You can follow up to 64 Bots.', '最多可以关注 64 个 Bot。'],
+  notificationBotGone: ['Unavailable Bot · {suffix}', '不可用的 Bot · {suffix}'],
+  quietHours: ['Quiet hours', '免打扰'],
+  quietStart: ['From', '开始时间'],
+  quietEnd: ['Until', '结束时间'],
+  quietDifferent: ['Choose different start and end times.', '开始时间和结束时间须不同。'],
+  quietZone: ['Time zone · {zone}', '时区 · {zone}'],
+  quietLocal: ['Use current time zone · {zone}', '使用本地时区 · {zone}'],
+  quietInfo: [
+    'Silence replies and Bot updates during this time.',
+    '在此时段暂停主对话和 Bot 提醒。',
+  ],
+  quietHourUp: ['Add one hour', '增加一小时'],
+  quietHourDown: ['Subtract one hour', '减少一小时'],
+  quietMinuteUp: ['Add five minutes', '增加五分钟'],
+  quietMinuteDown: ['Subtract five minutes', '减少五分钟'],
 } as const satisfies Record<string, readonly [string, string]>;

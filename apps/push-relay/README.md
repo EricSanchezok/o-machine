@@ -28,7 +28,7 @@ Add one `[[routes]]` per enabled provider with a matching `credentials_file`. Th
 | Provider | Private JSON configuration | Wire reference |
 | --- | --- | --- |
 | `apns` | `team_id`, `key_id`, `private_key` as Apple P8 PEM, `sandbox` boolean | [APNs provider tokens](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns) |
-| `fcm` | Google service account JSON with `project_id`, `client_email` and RSA PEM `private_key` | [FCM HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api) |
+| `fcm` | Google service account JSON with `project_id`, `client_email` and RSA PEM `private_key` | [FCM HTTP v1](https://firebase.google.com/docs/cloud-messaging/send/v1-api) and [target migration](https://firebase.google.com/docs/cloud-messaging/migrate/tokens-to-fids) |
 | `huawei` | `app_id`, `client_id`, `client_secret` | [HMS Push Kit](https://developer.huawei.com/consumer/en/doc/HMS-References/push-sendapi/) |
 | `honor` | `app_id`, `client_id`, `client_secret` | [HONOR Push](https://developer.honor.com/cn/docs/11002/guides/cloud-base-api) |
 | `xiaomi` | `app_secret`, `channel_id` and `region` from `china`, `europe`, `india`, `singapore` | [Mi Push](https://dev.mi.com/xiaomihyperos/documentation/detail?pId=1559) and [regional endpoints](https://dev.mi.com/xiaomihyperos/documentation/detail?pId=1691) |
@@ -41,6 +41,8 @@ For example, a deployment with a distributor it controls at `https://notify.exam
 ## Recovery and rotation
 
 The SQLite database and its WAL belong to one stateful deployment. Back up with SQLite's online backup API or stop the process and copy the complete database including sidecars. Protect the storage key separately. The verifier rejects a mismatched key. A lost or compromised key requires a clean database, fresh key and new device enrollments. Avoid restoring an old snapshot onto a live origin because it could restore revoked registrations or remove delivery records.
+
+Upgrade relays before rolling out new FCM clients. New Android registrations set `fcm_target` to `installation_id`, so HTTP v1 uses `message.fid`. Existing addresses omit this field and retain `message.token`. Never infer the target type from the identifier bytes. FCM invalidates the prior registration token when a device migrates. The new route needs its own challenge.
 
 To rotate a provider account, replace the private file atomically, run `check`, restart the service and confirm an enrollment and a single delivery. Retire the old account after verification. Keep the matching app build available. Credential changes that invalidate device addresses require registration again.
 

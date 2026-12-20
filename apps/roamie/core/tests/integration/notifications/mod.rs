@@ -42,6 +42,7 @@ fn target(origin: &str, token: &str) -> PushEnrollment {
             provider: Provider::Fcm,
             application: "dev.omachine.roamie".into(),
             token: token.to_owned(),
+            fcm_target: None,
             web_push: None,
         },
         language: Language::ZhHans,

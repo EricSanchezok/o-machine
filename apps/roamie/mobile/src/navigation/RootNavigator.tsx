@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BackHandler, View } from 'react-native';
 import { publishAudio } from '../bridge/audio';
 import { native } from '../bridge/client';
@@ -14,7 +14,6 @@ import type {
   ActiveHome,
   Bot,
   DevicePreferences,
-  ExternalEntry,
   Home,
   SavePreference,
   Service,
@@ -31,25 +30,26 @@ import { OnboardingScreen } from '../features/onboarding/OnboardingScreen';
 import { ServiceScreen, ServicesScreen } from '../features/services/ServicesScreen';
 import { DiagnosticsScreen } from '../features/settings/DiagnosticsScreen';
 import { MachineSettings } from '../features/settings/MachineSettings';
+import { NotificationSettings } from '../features/settings/NotificationSettings';
 import { PreferencesScreen } from '../features/settings/PreferencesScreen';
 import { SpeechSettings } from '../features/voice/SpeechSettings';
 import { VoiceScreen } from '../features/voice/VoiceScreen';
 import { useLanguage } from '../i18n/Language';
 import type { Destination } from './routes';
 import { SideMenu } from './SideMenu';
+import type { useExternalEntry } from './useExternalEntry';
 
 type Route = Destination | { bot: Bot } | { service: Service };
-interface NavigatorProps {
+interface NavigatorProps extends ReturnType<typeof useExternalEntry> {
   home: Home;
   visible: boolean;
   preferences: DevicePreferences;
   savePreference: SavePreference;
-  entry: ExternalEntry | null;
-  consumeEntry: () => void;
 }
 
 export function RootNavigator(props: NavigatorProps) {
-  const { home, visible, entry, consumeEntry } = props;
+  const { home, visible, entry, consumeEntry, resolveNotification } = props;
+  const offered = useRef<string | null>(null);
   const { t } = useLanguage();
   const showDialog = useDialog();
   const [adding, setAdding] = useState(false);
@@ -79,11 +79,50 @@ export function RootNavigator(props: NavigatorProps) {
   }, [report]);
 
   useEffect(() => {
-    if (entry?.kind === 'unavailable') {
+    if (!visible || !entry) return;
+    if (entry.kind === 'unavailable' || entry.kind === 'failed') {
       consumeEntry();
-      showDialog(t('entryUnavailable'));
+      showDialog(t(entry.kind === 'failed' ? entry.message : 'entryUnavailable'));
+    } else if (entry.kind === 'notification' && offered.current !== entry.id) {
+      offered.current = entry.id;
+      const generation = home.session?.generation;
+      if (generation && home.session?.voice.mode) {
+        showDialog(t('notificationInterrupt'), undefined, [
+          {
+            text: t('cancel'),
+            style: 'cancel',
+            onPress: () => void resolveNotification(entry.id, false),
+          },
+          {
+            text: t('confirm'),
+            onPress: () => void resolveNotification(entry.id, true, generation),
+          },
+        ]);
+      } else void resolveNotification(entry.id, true);
+    } else if (entry.kind === 'verified') {
+      if (entry.destination.kind === 'confirmed') {
+        consumeEntry();
+        showDialog(t('notificationVerified'));
+        return;
+      }
+      // Activation and the native home stream arrive independently. Never apply
+      // a late result to the next machine or block later entry requests forever.
+      const timer = setTimeout(() => {
+        consumeEntry();
+        showDialog(t('notificationUnavailable'));
+      }, 10000);
+      return () => clearTimeout(timer);
     }
-  }, [entry, consumeEntry, t, showDialog]);
+  }, [
+    entry,
+    visible,
+    home.session?.voice.mode,
+    home.session?.generation,
+    resolveNotification,
+    consumeEntry,
+    t,
+    showDialog,
+  ]);
   const active = connectedHome(home);
   function finishPairing() {
     setAdding(false);
@@ -119,6 +158,8 @@ function ConversationNavigator({
   const { report, run } = useCommand();
   const [stack, setStack] = useState<Route[]>([]);
   const [menu, setMenu] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<string>();
+  const clearTarget = useCallback(() => setReplyTarget(undefined), []);
   const { generation } = home.session;
   const route = stack.at(-1);
   const sharing = entry?.kind === 'share';
@@ -145,7 +186,28 @@ function ConversationNavigator({
   useEffect(() => {
     if (entry?.kind === 'pair') open('pair');
     if (entry?.kind === 'share') setMenu(false);
-  }, [entry, open]);
+    if (entry?.kind !== 'verified' || !visible) return;
+    const destination = entry.destination;
+    if (
+      destination.kind === 'confirmed' ||
+      home.active !== destination.pairing ||
+      destination.generation !== generation
+    )
+      return;
+    if (home.session.history.synchronization !== 'current') return;
+    setMenu(false);
+    setStack(destination.kind === 'bot' ? [{ bot: destination }] : []);
+    setReplyTarget(destination.kind === 'reply' ? destination.event_id : undefined);
+    consumeEntry();
+  }, [
+    entry,
+    open,
+    home.active,
+    home.session.history.synchronization,
+    visible,
+    generation,
+    consumeEntry,
+  ]);
 
   useEffect(() => {
     if (sharing) return;
@@ -193,13 +255,15 @@ function ConversationNavigator({
         return <DiagnosticsScreen home={home} back={back} />;
       case 'machineSettings':
         return <MachineSettings home={home} back={back} speech={() => open('speech')} />;
+      case 'notifications':
+        return <NotificationSettings home={home} back={back} />;
       case 'settings':
         return (
           <PreferencesScreen
             preferences={preferences}
             back={back}
             save={savePreference}
-            notifications={() => native.openSettings()}
+            notifications={() => open('notifications')}
           />
         );
       case 'services':
@@ -246,6 +310,8 @@ function ConversationNavigator({
         <ChatScreen
           home={home}
           visible={visible && !route && !menu && !sharing}
+          target={replyTarget}
+          targetHandled={clearTarget}
           preferences={preferences}
           menu={() => setMenu(true)}
           details={() => open('diagnostics')}

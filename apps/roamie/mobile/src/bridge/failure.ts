@@ -40,6 +40,12 @@ export function failureTitle(error: unknown) {
       return 'stale';
     case 'pending_deliveries':
       return 'resolvePending';
+    case 'notification_relay':
+      return 'notificationUntrusted';
+    case 'notification_unsupported':
+      return 'notificationNoChannel';
+    case 'notification_disable_first':
+      return 'notificationDisableFirst';
     case 'speech_unavailable':
       return 'noSpeech';
     case 'audio_failure':

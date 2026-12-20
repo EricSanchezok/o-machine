@@ -5,7 +5,7 @@
 //! Operator-visible notification settings. Device addresses and proof material
 //! are never part of these views. Event numbers cross the UI boundary as strings.
 
-use super::machine::ChannelIdentity;
+use super::{bot::BotActivity, machine::ChannelIdentity};
 pub use om_ext_push::{
     contract::Preferences as PushPreferences,
     relay::{Address as PushAddress, Language as PushLanguage, Provider as PushProvider},
@@ -61,6 +61,7 @@ pub enum NotificationEntry {
     Bot {
         pairing: String,
         generation: String,
-        bot_id: String,
+        #[serde(flatten)]
+        activity: BotActivity,
     },
 }

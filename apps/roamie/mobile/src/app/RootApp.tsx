@@ -5,12 +5,12 @@
 import { NavigationBar } from 'expo-navigation-bar';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, AppState, View } from 'react-native';
+import { ActivityIndicator, AppState, Platform, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { native, readHome } from '../bridge/client';
 import { failureTitle } from '../bridge/failure';
 import { HomeReader } from '../bridge/home';
-import type { DevicePreferences, ExternalEntry, Home } from '../bridge/types';
+import type { DevicePreferences, Home } from '../bridge/types';
 import { Action } from '../design/primitives/Action';
 import { DialogProvider } from '../design/primitives/Dialog';
 import { Page } from '../design/primitives/Page';
@@ -19,6 +19,7 @@ import { ThemeProvider, useTheme } from '../design/Theme';
 import { space } from '../design/tokens';
 import { LanguageProvider, useLanguage } from '../i18n/Language';
 import { RootNavigator } from '../navigation/RootNavigator';
+import { useExternalEntry } from '../navigation/useExternalEntry';
 
 const defaults: DevicePreferences = {
   appearance: 'system',
@@ -56,7 +57,6 @@ function Application({ preferences, restore, save }: AppProps) {
   const { colors, dark } = useTheme();
   const { t } = useLanguage();
   const [home, setHome] = useState<Home>();
-  const [entry, setEntry] = useState<ExternalEntry | null>(null);
   const [error, setError] = useState<ReturnType<typeof failureTitle>>();
   const [attempt, setAttempt] = useState(0);
   const [visible, setVisible] = useState(AppState.currentState === 'active');
@@ -95,51 +95,21 @@ function Application({ preferences, restore, save }: AppProps) {
     };
   }, [restore, attempt]);
 
-  // External entries are consumed serially. Never replace an open confirmation.
-  const canReceive = !!home && !entry && !error;
+  const entries = useExternalEntry(!!home && !error);
+  // Avoid resetting the navigation bar after Android has destroyed its Activity.
   useEffect(() => {
-    if (!canReceive) return;
-    let live = true;
-    let reading = false;
-    let dirty = false;
-    async function nextEntry() {
-      dirty = true;
-      if (reading) return;
-      reading = true;
-      try {
-        while (dirty && live) {
-          dirty = false;
-          const next = await native.nextEntry();
-          if (live && next) {
-            live = false;
-            setEntry(next);
-          }
-        }
-      } catch (reason) {
-        if (live) setError(failureTitle(reason));
-      } finally {
-        reading = false;
-      }
-    }
-    const opened = native.addListener('entry', nextEntry);
-    void nextEntry();
-    return () => {
-      live = false;
-      opened.remove();
-    };
-  }, [canReceive]);
+    if (Platform.OS === 'android' && visible) NavigationBar.setStyle(dark ? 'light' : 'dark');
+  }, [dark, visible]);
 
   return (
     <>
-      <NavigationBar style={dark ? 'light' : 'dark'} />
       <StatusBar style={dark ? 'light' : 'dark'} />
       {home && !error ? (
         <DialogProvider key={home.active}>
           <RootNavigator
             home={home}
             visible={visible}
-            entry={entry}
-            consumeEntry={() => setEntry(null)}
+            {...entries}
             preferences={preferences}
             savePreference={save}
           />

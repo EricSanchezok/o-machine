@@ -40,6 +40,10 @@ Use the system text scale and keep 48 logical units available for each adjacent 
 
 Device preferences control English or Simplified Chinese and light or dark presentation. Follow the system by default. Localize dates, durations, amounts and all user-facing system entries. Keep received messages, server names and identifiers intact.
 
+## Notifications
+
+See [distribution and verification](modules/roamie-native-notifications/README.md) for registered channels, relay policy, opt-in, and the separate Android test distributor.
+
 ## Android reference
 
 Use Java 17, SDK 36 and NDK 27.1.12297006. The native script resolves Android tooling from the user environment. From this directory:

@@ -6,7 +6,7 @@
 //! All human-visible text comes from Language. One target, one opaque hint.
 
 use crate::Alert;
-use om_ext_push::relay::Address;
+use om_ext_push::relay::{Address, FcmTarget};
 use serde_json::{Value, json};
 
 pub const ANDROID_CHANNEL: &str = "roamie.activity";
@@ -19,13 +19,20 @@ pub fn apns(alert: &Alert) -> Value {
 }
 
 pub fn fcm(address: &Address, alert: &Alert, ttl: u64) -> Value {
+    let target = match address.fcm_target {
+        Some(FcmTarget::InstallationId) => "fid",
+        None => "token",
+    };
     json!({"message":{
-        "token":address.token,
+        (target):address.token,
         "notification":{"title":alert.language.title(),"body":alert.language.body()},
         "data":{"roamie_hint":alert.hint},
         "android":{
             "priority":"HIGH","ttl":format!("{ttl}s"),
-            "notification":{"channel_id":ANDROID_CHANNEL,"tag":alert.delivery.encoded()}
+            "notification":{
+                "channel_id":ANDROID_CHANNEL,"tag":alert.delivery.encoded(),
+                "click_action":"dev.omachine.roamie.NOTIFICATION_OPEN"
+            }
         }
     }})
 }

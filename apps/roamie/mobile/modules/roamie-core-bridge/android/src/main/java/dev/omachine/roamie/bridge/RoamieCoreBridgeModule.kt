@@ -43,6 +43,7 @@ class RoamieCoreBridgeModule : Module() {
     }
     private lateinit var host: RuntimeHost
     private lateinit var speech: VoiceCoordinator
+    private lateinit var notifications: NotificationCoordinator
 
     // Expo maps Activity.onPause (including system permission dialogs) to background.
     // Only a stopped window relinquishes its transport. All pauses release the microphone.
@@ -89,11 +90,14 @@ class RoamieCoreBridgeModule : Module() {
 
     override fun definition() = ModuleDefinition {
         Name("RoamieCoreBridge")
-        Events("changed", "entry", "process", "audio")
+        Events("changed", "entry", "process", "audio", "notifications")
 
         OnCreate {
             speech = VoiceCoordinator(application, { host }) { emit("audio", it) }
             host = RuntimeHost(application, speech) { emit("changed", emptyMap<String, Any>()) }
+            notifications = NotificationCoordinator(application, host) { emit("notifications", emptyMap<String, Any>()) }
+            NotificationReceiver.coordinator = notifications
+            host.onConnected = { notifications.refresh() }
             Incoming.notify = { emit("entry", emptyMap<String, Any>()) }
         }
         OnDestroy {
@@ -103,6 +107,9 @@ class RoamieCoreBridgeModule : Module() {
                 window = null
             }
             Incoming.notify = null
+            if (NotificationReceiver.coordinator === notifications) NotificationReceiver.coordinator = null
+            host.onConnected = null
+            notifications.close()
             input.close()
             speech.shutdown()
             bots.shutdown()
@@ -144,6 +151,7 @@ class RoamieCoreBridgeModule : Module() {
             }
             if (!valid) throw HostFailure("unavailable")
             preferences.edit().putString(name, value).apply()
+            if (name == "language") notifications.refresh(languageChanged = true)
         }
         AsyncFunction("previewPairing") Coroutine { source: String ->
             deviceOperation {
@@ -172,6 +180,28 @@ class RoamieCoreBridgeModule : Module() {
                 speech.suspendAudio()
                 bots.clear()
                 host.choose(id, true)
+                notifications.forget(id)
+            }
+        }
+        AsyncFunction("notificationSettings") Coroutine { generation: String ->
+            deviceOperation { notifications.settings(generation) }
+        }
+        AsyncFunction("enableNotifications") Coroutine { generation: String, namespace: String, distributor: String? ->
+            deviceOperation {
+                if (android.os.Build.VERSION.SDK_INT >= 33) permission(Manifest.permission.POST_NOTIFICATIONS)
+                notifications.enable(generation, namespace, distributor)
+            }
+        }
+        AsyncFunction("disableNotifications") Coroutine { generation: String ->
+            deviceOperation { notifications.disable(generation) }
+        }
+        AsyncFunction("updateNotificationPreferences") Coroutine { generation: String, preferences: String ->
+            deviceOperation { host.withSession(generation) { it.updateNotificationPreferences(preferences) } }
+        }
+        AsyncFunction("resolveNotification") Coroutine { id: String, open: Boolean ->
+            deviceOperation {
+                val hint = Incoming.takeNotification(id)
+                if (open) notifications.resolve(hint) else null
             }
         }
         AsyncFunction("screenAction") Coroutine { generation: String, action: String ->

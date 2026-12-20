@@ -128,7 +128,7 @@ export type Channel = { source_id: string; online: boolean; last_event_at_ms: nu
 export type ExternalEntry =
   | { kind: 'pair' }
   | { kind: 'share'; id: string; files: LocalFile[]; text: string }
-  | { kind: 'activity'; instance_id: string; bot_id: string | null; receipt: string }
+  | { kind: 'notification'; id: string }
   | { kind: 'unavailable' };
 export type DevicePreferences = {
   language: 'system' | 'en' | 'zh-Hans';

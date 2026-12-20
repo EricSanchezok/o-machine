@@ -49,6 +49,7 @@ fn subscriber(origin: &str, secret: &SecretKey, auth: &Auth) -> Address {
         provider: Provider::UnifiedPush,
         token: format!("{origin}/subscription"),
         application: APPLICATION.into(),
+        fcm_target: None,
         web_push: Some(WebPushKeys {
             p256dh: URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_point(false).as_bytes()),
             auth: URL_SAFE_NO_PAD.encode(auth),

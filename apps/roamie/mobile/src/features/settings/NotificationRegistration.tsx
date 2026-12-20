@@ -1,0 +1,177 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Check } from 'lucide-react-native';
+import { useState } from 'react';
+import { native } from '../../bridge/client';
+import { type NotificationDirectory, notificationOptions } from '../../bridge/notifications';
+import { useCommand } from '../../bridge/operations';
+import { Action, Row } from '../../design/primitives/Action';
+import { useDialog } from '../../design/primitives/Dialog';
+import { Group } from '../../design/primitives/Page';
+import { Text } from '../../design/primitives/Text';
+import { useTheme } from '../../design/Theme';
+import { size } from '../../design/tokens';
+import { useLanguage } from '../../i18n/Language';
+
+const names: Record<string, string> = {
+  huawei: 'HUAWEI Push Kit',
+  honor: 'HONOR Push',
+  xiaomi: 'Mi Push',
+  oppo: 'OPPO PUSH',
+  vivo: 'vivo Push',
+  fcm: 'FCM',
+  apns: 'APNs',
+  unified_push: 'UnifiedPush',
+};
+function channelName(id: string) {
+  return names[id] ?? id;
+}
+
+export function NotificationRegistration({
+  directory,
+  generation,
+  machine,
+  refresh,
+  loading,
+}: {
+  directory: NotificationDirectory;
+  generation: string;
+  machine: string;
+  refresh: () => void;
+  loading: boolean;
+}) {
+  const { t } = useLanguage();
+  const { colors } = useTheme();
+  const showDialog = useDialog();
+  const { run, busy } = useCommand();
+  const {
+    lockedChannel,
+    lockedNamespace,
+    brokers,
+    bound,
+    channels,
+    registered,
+    pending,
+    unavailable,
+    message,
+  } = notificationOptions(directory);
+  const [broker, selectBroker] = useState<string>();
+  const [channel, selectChannel] = useState<string | null>();
+  const { device, permitted, transport } = directory;
+  const namespace = lockedNamespace ?? (brokers.length === 1 ? brokers[0].namespace : broker);
+  const distributor =
+    lockedChannel !== undefined ? lockedChannel : channels.length === 1 ? channels[0] : channel;
+  const relay = brokers.find((item) => item.namespace === namespace);
+  const provider = directory.selectedProvider ?? device.provider;
+  const waiting = busy || loading;
+  const check = <Check color={colors.live} size={size.icon} />;
+  function turnOff() {
+    showDialog(t('notificationConfirmOff', { name: machine }), undefined, [
+      { text: t('cancel'), style: 'cancel' },
+      {
+        text: t('notificationDisable'),
+        style: 'destructive',
+        onPress: () =>
+          void run(async () => {
+            const confirmed = await native.disableNotifications(generation);
+            selectChannel(undefined);
+            selectBroker(undefined);
+            refresh();
+            if (!confirmed) showDialog(t('notificationDisabledLocally'));
+          }),
+      },
+    ]);
+  }
+  return (
+    <>
+      {!!unavailable && <Text tone="secondary">{t(unavailable)}</Text>}
+      {bound && (
+        <Text accessibilityLiveRegion="polite" variant="action" tone={registered ? 'live' : 'ink'}>
+          {t(message)}
+        </Text>
+      )}
+      {!!brokers.length && (
+        <Group title={t('notificationRelay')}>
+          {brokers.map((item) => {
+            const selected = item.namespace === namespace;
+            return (
+              <Row
+                key={item.namespace}
+                title={item.namespace}
+                detail={item.trusted_origin ?? undefined}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: selected }}
+                disabled={waiting || bound}
+                onPress={() => selectBroker(item.namespace)}
+                trailing={selected ? check : undefined}
+              />
+            );
+          })}
+        </Group>
+      )}
+      {(provider || channels.length > 0) && (
+        <Group title={t('notificationChannel')}>
+          {provider ? (
+            <Row
+              title={channelName(provider)}
+              detail={directory.selectedDistributor}
+              trailing={registered ? check : undefined}
+            />
+          ) : (
+            channels.map((id) => {
+              const selected = id === distributor;
+              return (
+                <Row
+                  key={id ?? 'automatic'}
+                  title={
+                    id
+                      ? 'UnifiedPush'
+                      : t('notificationAuto', {
+                          channels: directory.automatic.map(channelName).join(' · '),
+                        })
+                  }
+                  detail={id ?? undefined}
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: selected }}
+                  disabled={waiting}
+                  onPress={() => selectChannel(id)}
+                  trailing={selected ? check : undefined}
+                />
+              );
+            })
+          )}
+        </Group>
+      )}
+      {(!registered || transport === 'failed') && !unavailable && !pending && (
+        <>
+          <Text variant="detail" tone="secondary">
+            {t('notificationPrivacy')}
+          </Text>
+          <Action
+            tone="primary"
+            label={t(bound ? 'notificationRetry' : 'notificationEnable')}
+            disabled={
+              waiting || !relay || distributor === undefined || !channels.includes(distributor)
+            }
+            onPress={() => {
+              if (!relay || distributor === undefined) return;
+              void run(async () => {
+                try {
+                  await native.enableNotifications(generation, relay.namespace, distributor);
+                } finally {
+                  refresh();
+                }
+              });
+            }}
+          />
+        </>
+      )}
+      {!permitted && <Action label={t('openSettings')} onPress={() => native.openSettings()} />}
+      {bound && (
+        <Action tone="danger" label={t('notificationDisable')} onPress={turnOff} disabled={busy} />
+      )}
+    </>
+  );
+}

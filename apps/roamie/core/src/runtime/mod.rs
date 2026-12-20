@@ -273,6 +273,12 @@ impl SessionHandle {
         &self.id
     }
 
+    /// Identifies this pairing, including its credential generation, for native indexes.
+    pub async fn pairing_instance_id(&self) -> RuntimeResult<String> {
+        self.call(|session, _| Ok(session.pairing.instance_id()))
+            .await
+    }
+
     async fn call<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut session::Session, &mut worker::Resources) -> RuntimeResult<T>

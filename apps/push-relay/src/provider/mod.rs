@@ -96,7 +96,10 @@ impl Sender for Platforms {
             .routes
             .get(&address.provider)
             .ok_or(Outcome::Unavailable)?;
-        if address.token.is_empty() || address.token.len() > 4096 {
+        if address.token.is_empty()
+            || address.token.len() > 4096
+            || (address.fcm_target.is_some() && address.provider != Provider::Fcm)
+        {
             return Err(Outcome::InvalidAddress);
         }
         if let Account::UnifiedPush { origins, .. } = &route.account {

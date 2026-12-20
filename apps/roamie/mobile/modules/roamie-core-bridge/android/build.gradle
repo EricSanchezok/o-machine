@@ -64,12 +64,14 @@ android {
 
 dependencies {
   implementation project(':roamie-native-audio')
+  implementation project(':roamie-native-notifications')
   implementation 'net.java.dev.jna:jna:5.17.0@aar'
   implementation verifier
   verifierPolicy verifier + '@aar'
   implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
   implementation 'androidx.activity:activity-ktx:1.11.0'
   implementation 'androidx.core:core-ktx:1.17.0'
+  implementation 'androidx.startup:startup-runtime:1.2.0'
   implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
   androidTestImplementation 'androidx.test:runner:1.7.0'
   androidTestImplementation 'androidx.test.ext:junit:1.3.0'

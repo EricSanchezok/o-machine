@@ -20,6 +20,7 @@ import type {
 
 type Events = {
   changed: () => void;
+  notifications: () => void;
   entry: () => void;
   process: (event: { generation: string; bot: string; opening: string; timeline: string }) => void;
   audio: (event: AudioState) => void;
@@ -29,6 +30,15 @@ declare class CoreBridge extends NativeModule<Events> {
   initialize(): Promise<DevicePreferences>;
   readHome(): Promise<string>;
   nextEntry(): Promise<ExternalEntry | null>;
+  notificationSettings(generation: string): Promise<string>;
+  enableNotifications(
+    generation: string,
+    namespace: string,
+    distributor: string | null,
+  ): Promise<void>;
+  disableNotifications(generation: string): Promise<boolean>;
+  updateNotificationPreferences(generation: string, preferences: string): Promise<void>;
+  resolveNotification(id: string, open: boolean): Promise<string | null>;
   resolveShare(
     id: string,
     generation: string | null,

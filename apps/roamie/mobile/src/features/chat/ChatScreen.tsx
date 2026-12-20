@@ -17,7 +17,7 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react-native';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useMuted } from '../../bridge/audio';
@@ -38,6 +38,8 @@ import { useEditor } from './useEditor';
 type ChatProps = {
   home: ActiveHome;
   visible: boolean;
+  target?: string;
+  targetHandled: () => void;
   preferences: DevicePreferences;
   menu: () => void;
   details: () => void;
@@ -48,6 +50,8 @@ type ChatProps = {
 export function ChatScreen({
   home,
   visible,
+  target,
+  targetHandled,
   preferences,
   menu,
   details,
@@ -81,6 +85,38 @@ export function ChatScreen({
     id ? shown.get(id)?.slice(0, 160) || t('missingQuote') : undefined;
   const scrollToEnd = () => list.current?.scrollToEnd({ animated: false });
   const oldest = session.history.oldest_loaded_event_id;
+  const [referenced, setReferenced] = useState<Message>();
+  const index = target ? messages.findIndex((message) => message.event_id === target) : -1;
+  useEffect(() => {
+    if (!visible || !target) return;
+    if (index >= 0) {
+      follow(index === messages.length - 1);
+      setReferenced(undefined);
+      const frame = requestAnimationFrame(() => {
+        list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.35 });
+        targetHandled();
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+    // An older reply may be outside the current window. Reuse the same
+    // channel-scoped lookup as a quote, without unbounded paging on launch.
+    let current = true;
+    void request(generation, 'quote', { event_id: target })
+      .then((value) => {
+        if (!current) return;
+        if (value) setReferenced(value);
+        else showDialog(t('notificationUnavailable'));
+      })
+      .catch(() => {
+        if (current) showDialog(t('notificationCheck'));
+      })
+      .finally(() => {
+        if (current) targetHandled();
+      });
+    return () => {
+      current = false;
+    };
+  }, [visible, target, targetHandled, generation, index, messages.length, showDialog, t]);
   function earlier() {
     if (!oldest) return;
     follow(false);
@@ -131,6 +167,7 @@ export function ChatScreen({
         <FlatList
           ref={list}
           data={messages}
+          onScrollToIndexFailed={({ index }) => setReferenced(messages[index])}
           keyExtractor={(item) => item.event_id}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
@@ -346,6 +383,29 @@ export function ChatScreen({
         playing={!calling && session.voice.playback.state === 'playing'}
         voiceInput={machine.control && !calling ? preferences.voiceInput : undefined}
       />
+      {referenced && (
+        <Sheet title={t('main')} dismiss={() => setReferenced(undefined)}>
+          <MessageBody
+            generation={generation}
+            user={referenced.role === 'user'}
+            parts={referenced.parts}
+            interrupted={referenced.interrupted}
+            open={() => {
+              select(referenced);
+              setReferenced(undefined);
+            }}
+          />
+          <Action
+            label={t('reply')}
+            icon={Reply}
+            tone="primary"
+            onPress={() => {
+              editor.reply(referenced.event_id);
+              setReferenced(undefined);
+            }}
+          />
+        </Sheet>
+      )}
       {selected && (
         <Sheet title={t('more')} dismiss={() => select(undefined)}>
           <Row
