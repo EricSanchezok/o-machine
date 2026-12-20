@@ -310,7 +310,7 @@ async fn stop_wake_and_replay_share_no_history_with_the_channel() -> TestResult 
             .await?
             .timeline
             .ok_or("missing replay")?;
-        while restored.load_older(&mut timeline, 1).await? {}
+        while restored.load_earlier(&mut timeline, 1).await? {}
         assert!(matches!(
             timeline.rows().first(),
             Some(BotRow::Message {
@@ -367,8 +367,8 @@ async fn urgent_follow_up_interrupts_a_step_without_stopping_the_bot() -> TestRe
             })
         }).await?;
         let mut history = repeated.timeline.ok_or("missing repeated result")?;
-        assert!(observer.load_older(&mut history, 1).await?);
-        while observer.load_older(&mut history, 1).await? {}
+        assert!(observer.load_earlier(&mut history, 1).await?);
+        while observer.load_earlier(&mut history, 1).await? {}
         let inputs = history.rows().iter().filter(|row| matches!(row,
             BotRow::Message { origin: BotMessageOrigin::ThisDevice, .. }
         )).count();

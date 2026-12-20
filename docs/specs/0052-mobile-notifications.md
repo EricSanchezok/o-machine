@@ -1,0 +1,28 @@
+# Mobile notifications and deployable relay
+
+Artifact-Version: 1
+Status: Approved
+
+## Intent
+
+Deliver private wake-up hints for an opted-in mobile installation. Support a common deployment and a self-hosted installation with the same relay software. The foreground Data and Signal connections remain usable without push.
+
+## Contract
+
+- The push extension owns registration, preferences, quiet hours, event filtering, delivery identity and retry state. Bind a registration to an authenticated source and a specific installation and pairing. Re-enrollment invalidates stale credentials and receipts. Channel presence alone does not establish foreground state on another device.
+- Consider only eligible committed replies and authorized, followed Bot activity. Backfill, local echoes and unrelated channels must not trigger alerts. Ending a turn does not imply task success. On ambiguous revocation, suspend affected registrations until revalidated.
+- The relay accepts authenticated, bounded requests and opaque wake-up hints for authorized targets. Keep provider credentials separate from OMS and pairing credentials. No arbitrary upstream URLs or plaintext chat, names or failure details. Rate-limit sending. Treat provider acceptance, rejection, unknown outcomes and invalid addresses separately. Never broadcast one alert to every provider for a phone.
+- Support APNs, FCM, Huawei, Xiaomi, HONOR, OPPO and vivo registrations and sends. Allow compatible UnifiedPush distributors when available. On devices without a working route, preserve foreground chat and explain the limitation. Distinguish absence of consent from a provider failure.
+- System presentation uses neutral localized text. On a tap, validate the registration and original pairing, authenticate and obtain authoritative data before opening the destination. Retired links cannot change the active machine. A normal launcher start follows the [mobile host contract](0050-roamie-mobile-host.md).
+
+## Plan
+
+Separate extension policy, platform transport, relay and OS entry points. Support configuration of independent deployments without embedding server secrets into the client.
+
+## Verification
+
+Test duplicate and late events, two devices sharing one source, revocation, address rotation, quiet hours, foreground, locked phone, interrupted delivery and tapping an old alert. Exercise the installed app on Google APIs and AOSP images. Report each provider's implementation, build, registration, submission, device receipt, navigation and production approval separately. Missing credentials or hardware defer only the affected verification.
+
+## Evidence
+
+Implementation and platform validation pending.

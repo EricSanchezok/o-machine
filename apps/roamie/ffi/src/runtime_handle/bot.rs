@@ -110,7 +110,7 @@ impl BotThread {
         })
     }
 
-    pub async fn load_older(
+    pub async fn load_earlier(
         &self,
         snapshot: Arc<BotTimeline>,
         limit: u32,
@@ -121,7 +121,7 @@ impl BotThread {
         self.focus
             .run_while_open(move |thread| async move {
                 let mut timeline = snapshot.timeline.clone();
-                thread.load_older(&mut timeline, limit as usize).await?;
+                thread.load_earlier(&mut timeline, limit as usize).await?;
                 Ok(Arc::new(BotTimeline {
                     timeline,
                     focus: snapshot.focus.clone(),

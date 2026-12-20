@@ -63,7 +63,7 @@ async fn immutable_history_and_observers_are_scoped_to_the_original_focus() -> T
         let snapshot = ready(&updates).await?;
         let independent = thread.subscribe();
         ready(&independent).await?;
-        let old = thread.load_older(snapshot.clone(), 10).await?;
+        let old = thread.load_earlier(snapshot.clone(), 10).await?;
         assert_eq!(snapshot.clone().rows().await?.len(), 2);
         assert_eq!(old.clone().rows().await?.len(), 3);
         assert!(old.next_before().is_none());
@@ -107,7 +107,7 @@ async fn immutable_history_and_observers_are_scoped_to_the_original_focus() -> T
         let reopened = session.open_bot(bot.bot_id).await?;
         assert_eq!(
             reopened
-                .load_older(snapshot, 1)
+                .load_earlier(snapshot, 1)
                 .await
                 .err()
                 .ok_or("previous focus survived")?
@@ -186,7 +186,7 @@ async fn leaving_releases_the_signal_stream_even_when_native_handles_survive() -
         assert_eq!(retained.bot_id(), bot.bot_id);
         assert_failure(retained.stop().await, FailureCode::StaleOperation);
         assert_failure(
-            retained.load_older(snapshot.clone(), 1).await,
+            retained.load_earlier(snapshot.clone(), 1).await,
             FailureCode::StaleOperation,
         );
         assert_failure(

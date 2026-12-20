@@ -1,0 +1,44 @@
+# Roamie on a phone
+
+Roamie opens on a conversation. A person can keep reading while a task runs, send another message, or switch to speech without selecting a different agent. [Ownership](../../../docs/decisions/0064-roamie-mobile-host.md) and [the host contract](../../../docs/specs/0050-roamie-mobile-host.md) apply on both platforms.
+
+## Enter and return
+
+| Entry | First screen | When the destination cannot be verified |
+| --- | --- | --- |
+| First launch | A short connection screen with Scan code and Paste link | Keep Paste available after camera denial. A preview shows the claimed machine and expiry. Pair only on confirmation. |
+| Launcher after process death | Main conversation of the last successfully activated pairing | Offer saved machines or a new pairing. Preserve the selected machine through network loss. |
+| Return from another app | Same route, reading position, quote and text | Recheck device access. Stop hands-free capture when leaving the foreground. |
+| Alert, widget or live activity | Resolve the original installation, pairing and target, then load current data | Explain missing access or offline verification. Never substitute the current Bot or a new pairing. |
+| Shared file or text | Review the content, machine and destination | Permit cancellation, expire temporary files and require confirmation before submitting anything. |
+
+## Daily paths
+
+- The main heading names the machine. Open the side menu to switch machines or reach Bots, services, settings and diagnostics. Data-only users can continue reading and writing to their channel without access to Control.
+- Read from the latest message. While reading history, a new message offers a jump to the latest reply. Select a message to quote it or hear it. Keep an unavailable quoted event visible as a reference. Other channels open read-only.
+- Compose near the bottom edge. Text, quote and attachment choices remain visible before send. A photo can be optimized or sent in its original form. A pending send has its own delivery state. A retry belongs to the existing message. Cleanup of disposable media cannot discard it.
+- Open a turn's progress alongside its reply. The activity entry appears only with real work to show. Open a Bot to follow execution, scroll earlier history or send an instruction. Back ends observation. Stop targets a particular execution. Permanent closure has a separate confirmation with the Bot name.
+- Hold to dictate a message, or choose a recording to send the original voice. A tap on the conversation control opens hands-free mode. Keep the transcript, selected route, mute and end controls accessible throughout. Speaking over a reply stops that local playback. The server may still be working.
+- In a service, select the instance before an operation. Show intended and current values, machine name and shared impact for settings. Read current values again before applying changes. On conflict, show the new value. On an uncertain response, check the result before proposing another write.
+
+## Presentation
+
+The centered black Luce sphere and two white eyes identify the conversation. Enlarge it only during hands-free interaction. Keep the reading column quiet, with high contrast for text and the primary composition action. Reserve color for actionable state. A failed or pending state also has text. Screen readers announce the purpose of every icon-only action.
+
+Use the system text scale and keep 48 logical units available for each adjacent action. Let controls wrap or stack before shortening a label. Insets and the keyboard determine the lower edge of the composer. Keyboard focus changes the surface tint without a border or glow. Reduced motion, backgrounding and hidden routes suspend decorative movement.
+
+Device preferences control English or Simplified Chinese and light or dark presentation. Follow the system by default. Localize dates, durations, amounts and all user-facing system entries. Keep received messages, server names and identifiers intact.
+
+## Where changes belong
+
+| Directory | Owns | Can use |
+| --- | --- | --- |
+| `src/app` | Composition and application lifecycle | Navigation, bridge and presentation |
+| `src/navigation` | Destinations, return behavior and feature composition | Features, bridge and presentation |
+| `src/features/<area>` | A screen and its transient state | Own feature, bridge, avatar, design and translations |
+| `src/avatar` | Luce rendering | Display inputs and presentation |
+| `src/design` and `src/i18n` | Reusable controls, tokens and language resources | Platform presentation APIs and local utilities |
+| `src/bridge` | Typed actions and current view data | Native modules and pure types |
+| `modules` and `targets` | Device capabilities, OS entries, work while JS is absent | Platform APIs and generated native bindings |
+
+Keep platform scene and process state separate. A foreground view releases its own observers on exit. Only the native runtime owns the transport. See the [binding guide](../ffi/README.md) for command ownership, callbacks and cancellation.

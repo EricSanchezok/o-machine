@@ -52,7 +52,7 @@ The [focused subscription](core/src/runtime/bot/stream.rs) filters events, turns
 
 Use [`BotTimeline::rows()`](core/src/domain/bot/rows.rs) for chronological messages and collapsible process blocks. Keep `preview()` separate. Its text is capped at 16 KiB on a UTF-8 boundary, and it retains at most 64 live capability entries. Check `truncated` before presenting a preview as complete. A capability can have an unknown outcome or lack its call at the edge of a window. A result event ID confirms a committed result. Thinking markers contain no reasoning text.
 
-The live window follows `RuntimeConfig.history_window`. Hold a snapshot and use `load_older` to extend its timeline by 1–1000 events per request. Render the joined rows again to associate results with calls from earlier pages. Release that browsing copy to return to the live window. Use the existing [media operations](#conversation-and-media) for visible blobs, which can expire on the server.
+The live window follows `RuntimeConfig.history_window`. Hold a snapshot and use `load_earlier` to extend its timeline by 1–1000 events per request. Render the joined rows again to associate results with calls from earlier pages. Release that browsing copy to return to the live window. Use the existing [media operations](#conversation-and-media) for visible blobs, which can expire on the server.
 
 #### Intervene
 

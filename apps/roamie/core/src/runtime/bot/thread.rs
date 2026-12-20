@@ -197,7 +197,7 @@ impl BotThread {
     }
 
     /// Extend a held snapshot backwards without racing or replacing the live window.
-    pub async fn load_older(
+    pub async fn load_earlier(
         &self,
         timeline: &mut BotTimeline,
         limit: usize,
