@@ -2,18 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import {
-  ArrowUp,
-  AudioLines,
-  Camera,
-  File,
-  Image as ImageIcon,
-  Paperclip,
-  Plus,
-  Reply,
-  Square,
-  X,
-} from 'lucide-react-native';
+import ArrowUp from 'lucide-react-native/icons/arrow-up';
+import AudioLines from 'lucide-react-native/icons/audio-lines';
+import Camera from 'lucide-react-native/icons/camera';
+import File from 'lucide-react-native/icons/file';
+import ImageIcon from 'lucide-react-native/icons/image';
+import Paperclip from 'lucide-react-native/icons/paperclip';
+import Plus from 'lucide-react-native/icons/plus';
+import Reply from 'lucide-react-native/icons/reply';
+import Square from 'lucide-react-native/icons/square';
+import X from 'lucide-react-native/icons/x';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Keyboard, ScrollView, useWindowDimensions, View } from 'react-native';
 import { native } from '../../bridge/client';

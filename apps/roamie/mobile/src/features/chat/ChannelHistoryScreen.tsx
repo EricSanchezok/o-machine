@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { ArrowDown, RefreshCw } from 'lucide-react-native';
+import ArrowDown from 'lucide-react-native/icons/arrow-down';
+import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { useCallback, useMemo, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import { request } from '../../bridge/client';

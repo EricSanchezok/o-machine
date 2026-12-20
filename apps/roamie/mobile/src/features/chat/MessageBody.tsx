@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { MoreHorizontal } from 'lucide-react-native';
+import MoreHorizontal from 'lucide-react-native/icons/ellipsis';
 import { useState } from 'react';
 import { View } from 'react-native';
 import { Markdown } from '../../design/markdown/Markdown';

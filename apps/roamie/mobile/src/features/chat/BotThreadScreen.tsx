@@ -2,7 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { ChevronDown, CircleStop, MoreHorizontal, Pencil, Trash2 } from 'lucide-react-native';
+import ChevronDown from 'lucide-react-native/icons/chevron-down';
+import CircleStop from 'lucide-react-native/icons/circle-stop';
+import MoreHorizontal from 'lucide-react-native/icons/ellipsis';
+import Pencil from 'lucide-react-native/icons/pencil';
+import Trash2 from 'lucide-react-native/icons/trash';
 import { useEffect, useReducer, useRef, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import {

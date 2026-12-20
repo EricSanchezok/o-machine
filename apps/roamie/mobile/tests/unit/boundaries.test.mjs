@@ -7,6 +7,14 @@ import test from 'node:test';
 import { verifySources } from '../../../scripts/verify-ui.mjs';
 
 const cases = [
+  [
+    'import icons individually',
+    { 'features/chat/r.tsx': "import { Send } from 'lucide-react-native';" },
+  ],
+  [
+    'import icons individually',
+    { 'features/chat/r.tsx': "export * from 'lucide-react-native/icons';" },
+  ],
   ['import cycle', { 'bridge/a.ts': "import './b';", 'bridge/b.ts': "export * from './a';" }],
   [
     'import cycle',
@@ -105,6 +113,14 @@ for (const [index, [failure, files]] of cases.entries()) {
     );
   });
 }
+
+test('allows a single icon and shared icon types', () => {
+  const imports = [
+    "import type { LucideIcon } from 'lucide-react-native';",
+    "import Send from 'lucide-react-native/icons/send';",
+  ];
+  assert.deepEqual(verifySources(new Map([['features/chat/r.tsx', imports.join('\n')]])), []);
+});
 
 test('allows layout and physical dimensions that depend on the screen', () => {
   const sources = new Map([

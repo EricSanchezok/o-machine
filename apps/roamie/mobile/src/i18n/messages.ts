@@ -326,6 +326,7 @@ export const messages = {
   ],
   inherited: ['Use default', '使用默认值'],
   notConfigured: ['Not configured', '未配置'],
+  artworkLicenses: ['Avatar and icon licenses', '头像与图标许可'],
 
   // Voice controls
   audioInterrupted: [

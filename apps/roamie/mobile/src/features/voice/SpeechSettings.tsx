@@ -2,7 +2,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { Check, Play, RefreshCw, Square } from 'lucide-react-native';
+import Check from 'lucide-react-native/icons/check';
+import Play from 'lucide-react-native/icons/play';
+import RefreshCw from 'lucide-react-native/icons/refresh-cw';
+import Square from 'lucide-react-native/icons/square';
 import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
 import { native, request } from '../../bridge/client';

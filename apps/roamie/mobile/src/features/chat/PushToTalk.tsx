@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { Mic, Square } from 'lucide-react-native';
+import Mic from 'lucide-react-native/icons/mic';
+import Square from 'lucide-react-native/icons/square';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, type GestureResponderEvent, Keyboard, useWindowDimensions } from 'react-native';
 import { native } from '../../bridge/client';

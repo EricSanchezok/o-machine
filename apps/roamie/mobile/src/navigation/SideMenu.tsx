@@ -2,17 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import {
-  Activity,
-  Bot,
-  Boxes,
-  ChevronRight,
-  MessagesSquare,
-  MonitorSmartphone,
-  Settings,
-  SlidersHorizontal,
-  Stethoscope,
-} from 'lucide-react-native';
+import Activity from 'lucide-react-native/icons/activity';
+import Bot from 'lucide-react-native/icons/bot';
+import Boxes from 'lucide-react-native/icons/boxes';
+import ChevronRight from 'lucide-react-native/icons/chevron-right';
+import MessagesSquare from 'lucide-react-native/icons/messages-square';
+import MonitorSmartphone from 'lucide-react-native/icons/monitor-smartphone';
+import Settings from 'lucide-react-native/icons/settings';
+import SlidersHorizontal from 'lucide-react-native/icons/sliders-horizontal';
+import Stethoscope from 'lucide-react-native/icons/stethoscope';
 import type { ActiveHome } from '../bridge/types';
 import { Row } from '../design/primitives/Action';
 import { Group, Sheet } from '../design/primitives/Page';

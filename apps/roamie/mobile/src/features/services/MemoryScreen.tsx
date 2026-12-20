@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { Search } from 'lucide-react-native';
+import Search from 'lucide-react-native/icons/search';
 import { useCallback, useState } from 'react';
 import { Keyboard, View } from 'react-native';
 import { service } from '../../bridge/client';

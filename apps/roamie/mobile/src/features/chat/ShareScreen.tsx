@@ -2,7 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { Check, MessagesSquare, Monitor, Send, X } from 'lucide-react-native';
+import Check from 'lucide-react-native/icons/check';
+import MessagesSquare from 'lucide-react-native/icons/messages-square';
+import Monitor from 'lucide-react-native/icons/monitor';
+import Send from 'lucide-react-native/icons/send';
+import X from 'lucide-react-native/icons/x';
 import { useCallback, useEffect, useState } from 'react';
 import { BackHandler, View } from 'react-native';
 import { native } from '../../bridge/client';

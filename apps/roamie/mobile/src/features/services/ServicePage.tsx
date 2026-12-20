@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react-native';
+import ChevronLeft from 'lucide-react-native/icons/chevron-left';
+import ChevronRight from 'lucide-react-native/icons/chevron-right';
+import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { type ReactNode, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
 import { failureTitle } from '../../bridge/failure';

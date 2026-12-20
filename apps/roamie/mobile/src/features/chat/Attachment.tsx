@@ -2,7 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { FileText, Image as ImageIcon, Music2, Play, RotateCw } from 'lucide-react-native';
+import Music2 from 'lucide-react-native/icons/eighth-note';
+import FileText from 'lucide-react-native/icons/file-text';
+import ImageIcon from 'lucide-react-native/icons/image';
+import Play from 'lucide-react-native/icons/play';
+import RotateCw from 'lucide-react-native/icons/rotate-cw';
 import { type ReactNode, useMemo, useState } from 'react';
 import { View } from 'react-native';
 import { native, request } from '../../bridge/client';

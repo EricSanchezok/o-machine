@@ -41,7 +41,7 @@ function buildApple(bindings, scratch) {
 function buildAndroid() {
   const jni = join(destination, "jniLibs");
   const targets = android.architectures.flatMap((abi) => ["-t", abi]);
-  run("cargo", ["ndk", ...targets, "-o", jni,
+  run("cargo", ["ndk", ...targets, "--platform", String(android.minSdkVersion), "-o", jni,
     "build", "--locked", "--release", "--lib", "-p", "o-machine-roamie-ffi"]);
   const metadata = JSON.parse(capture("cargo", ["metadata", "--locked", "--format-version", "1",
     "--filter-platform", "aarch64-linux-android"]));

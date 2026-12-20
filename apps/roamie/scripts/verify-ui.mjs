@@ -189,8 +189,14 @@ function inspectFile(path, files, imports, errors) {
       .join('/');
     if (!packages.has(name)) report(node, 'use an explicit mobile dependency ' + target);
     if (name === '@luce-ui/bot-avatar' && area !== 'avatar') report(node, 'Luce belongs in avatar');
-    if (/icon/i.test(target) && target !== 'lucide-react-native')
+    if (name === 'lucide-react-native') {
+      const typeOnly = ts.isImportDeclaration(node) && node.importClause?.isTypeOnly;
+      if (!typeOnly && !/^lucide-react-native\/icons\/[a-z0-9-]+$/.test(target)) {
+        report(node, 'import icons individually to keep unused glyphs out of the native bundle');
+      }
+    } else if (/icon/i.test(target)) {
       report(node, 'use the shared icon family');
+    }
     if (
       area !== 'bridge' &&
       /^(?:expo-modules-core|roamie-|react-native\/Libraries|@react-native-async-storage)/.test(

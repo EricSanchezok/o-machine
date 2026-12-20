@@ -4,7 +4,7 @@ Roamie opens on a conversation. A person can keep reading while a task runs, sen
 
 ## Enter and return
 
-Keep the [launch screen](https://docs.expo.dev/versions/v56.0.0/sdk/splash-screen/) until the first local snapshot or a recoverable startup error. Restore device preferences and the launch pairing before [starting reads](src/bridge/home.ts). A foreground event during initialization cannot imply that the runtime is available. A stopped reader cannot be restarted.
+Keep the [launch screen](https://docs.expo.dev/versions/v57.0.0/sdk/splash-screen/) until the first local snapshot or a recoverable startup error. Restore device preferences and the launch pairing before [starting reads](src/bridge/home.ts). A foreground event during initialization cannot imply that the runtime is available. A stopped reader cannot be restarted.
 
 | Entry | First screen | When the destination cannot be verified |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ The directory resolves extensions and remote services from live Control metadata
 
 ## Presentation
 
-A centered [Luce](licenses/luce-bot-avatar.txt) sphere with two contrasting eyes identifies the conversation. Invert the black sphere in dark mode. The sphere settles on an open-eyed frame after eight idle seconds. Listening and speaking stay responsive to live audio. Hide animation when the surface is covered or the system requests reduced motion. Keep the reading column quiet, with high contrast for text and the primary composition action. Reserve color for actionable state. A failed or pending state also has text. Screen readers announce the purpose of every icon-only action.
+A centered [Luce](src/design/artworkLicenses.ts) sphere with two contrasting eyes identifies the conversation. Invert the black sphere in dark mode. The sphere settles on an open-eyed frame after eight idle seconds. Listening and speaking stay responsive to live audio. Hide animation when the surface is covered or the system requests reduced motion. Keep the reading column quiet, with high contrast for text and the primary composition action. Reserve color for actionable state. A failed or pending state also has text. Screen readers announce the purpose of every icon-only action.
 
 In a Bot conversation, expand [execution details](src/features/chat/BotTimelineRow.tsx) to see the operation, reported outcome and elapsed time. Only [known exact tool names](src/features/chat/stepDescriptions.ts) get a translated label. Keep the original names selectable in a separate sheet. Show an unknown name inline, including its namespace. Preserve partial or failed preview markers until the final message replaces the preview.
 
@@ -70,9 +70,17 @@ Open Conversation details from the main header or the Bot's menu. Choose Track p
 - A two-minute freshness window bounds the active label. Android schedules one [inexact, non-waking alarm](https://developer.android.com/develop/background-work/services/alarms/schedule) for the next widget state change. iOS queues a [timeline entry](https://developer.apple.com/documentation/widgetkit/timelineprovider) and uses a [stale date](https://developer.apple.com/documentation/activitykit/activitycontent/staledate) for the Live Activity. The system can delay a visual update. The app always validates a tap against current storage and server access.
 - To check the distinction, follow a Bot, background Roamie, terminate its process and tap the widget. Verify that the same Bot opens. Repeat with the launcher icon and verify main chat. Replace or remove the selection and try a retained link. A failed verification must not redirect the user to an unrelated conversation.
 
+## Native dependencies
+
+Use Node 22.13 or newer within the [supported versions](package.json) and run `npm ci`. Both platforms use the template shipped in the locked Expo package. The [build dependency checks](tests/unit/buildDependencies.test.mjs) compare the React and React Native versions in that template, Expo's catalog and the installed project. After an SDK upgrade, regenerate both native projects in a clean checkout and repeat the device tests. Preserve work outside the generated directories.
+
+- Keep React Native, Reanimated and Worklets on compatible versions. [Expo SDK 57](https://expo.dev/changelog/sdk-57) describes a Hermes memory regression in the previous combination. Compare cold starts with the same pairing, conversation, theme and idle interval when changing these packages.
+- Import [Lucide](https://lucide.dev/guide/react-native) icons from individual `lucide-react-native/icons/<name>` paths. A root import is for types only. The avatar and icon notices are available offline in device preferences. This keeps the native bundle independent of the rest of the icon catalog.
+- Two [version-specific overrides](package.json) apply the [minimatch](https://github.com/advisories/GHSA-c859-jr93-m5j4) and [css-what](https://github.com/advisories/GHSA-4x64-245j-54h4) fixes to Expo fingerprinting and SVG selection. Check `npm ls minimatch css-what` and `npm audit` when updating the parent packages. Retire each override once its parent resolves a patched version directly. Keep the offline behavior tests while the overrides apply.
+
 ## Android reference
 
-Use Java 17, SDK 36 and NDK 27.1.12297006. The native script resolves Android tooling from the user environment. From this directory:
+Use Java 17, SDK 36 and NDK 27.1.12297006. The native script resolves Android tooling from the user environment. The [build settings](plugins/android-build.json) supply the same minimum API and architectures to Cargo, Gradle and APK verification. Run these commands from this directory.
 
 ```sh
 npm ci
@@ -148,7 +156,7 @@ npm run generate -- --platform ios
 npm run ios
 ```
 
-The [generation command](package.json) pins the SDK 56 bare template. Expo 56.0.24 bundles a 57.0.9 template mentioning React Native 0.86, while its own native module catalog expects 0.85.3. Keep JS, native packages and the template aligned when upgrading. The [config plugin](plugins/ios/index.cjs) registers the local binary pod, installs the early application delegate, embeds extensions, adds both permission locales and declares [required API reasons](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitypereasons). Never store customizations in the generated `ios` or `android` tree.
+The [config plugin](plugins/ios/index.cjs) registers the local binary pod, installs the early application delegate, embeds extensions, adds both permission locales and declares [required API reasons](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitypereasons). Never store customizations in the generated `ios` or `android` tree.
 
 Use a signing team with the app and extension identifiers, the Roamie App Group and, for APNs builds, the matching push entitlement. See the [distribution settings](modules/roamie-native-notifications/README.md). Supply only client configuration in the build. Review actual entitlements, privacy reports and provider settings in the archive before distribution.
 

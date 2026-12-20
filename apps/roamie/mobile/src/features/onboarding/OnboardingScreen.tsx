@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { ClipboardPaste, QrCode, ShieldCheck } from 'lucide-react-native';
+import ClipboardPaste from 'lucide-react-native/icons/clipboard-paste';
+import QrCode from 'lucide-react-native/icons/qr-code';
+import ShieldCheck from 'lucide-react-native/icons/shield-check';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ScrollView, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';

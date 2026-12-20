@@ -2,16 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import {
-  AudioLines,
-  Boxes,
-  Brain,
-  CalendarClock,
-  ListChecks,
-  Monitor,
-  Network,
-  RefreshCw,
-} from 'lucide-react-native';
+import AudioLines from 'lucide-react-native/icons/audio-lines';
+import Boxes from 'lucide-react-native/icons/boxes';
+import Brain from 'lucide-react-native/icons/brain';
+import CalendarClock from 'lucide-react-native/icons/calendar-clock';
+import ListChecks from 'lucide-react-native/icons/list-checks';
+import Monitor from 'lucide-react-native/icons/monitor';
+import Network from 'lucide-react-native/icons/network';
+import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { useCallback } from 'react';
 import { ActivityIndicator } from 'react-native';
 import { request } from '../../bridge/client';

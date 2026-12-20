@@ -6,7 +6,7 @@
   "description": "First-party native mobile companion app (iOS & Android) for O-Machine built on React Native New Architecture, Expo CNG, and UniFFI Rust Core",
   "scripts": {
     "start": "expo start",
-    "generate": "expo prebuild --template expo-template-bare-minimum@56.0.38 --no-install",
+    "generate": "expo prebuild --no-install",
     "preandroid": "npm run generate -- --platform android",
     "preios": "npm run generate -- --platform ios",
     "android": "expo run:android",
@@ -16,7 +16,7 @@
     "format": "biome check --write .",
     "lint:design": "node ../scripts/verify-ui.mjs",
     "typecheck": "tsc --noEmit",
-    "build:apk": "npm run ffi:build -- android && npm run generate -- --platform android && (cd android && NODE_ENV=production ./gradlew :app:assembleRelease) && npm run verify:apk",
+    "build:apk": "npm run ffi:build -- android && npm run generate -- --platform android && (cd android && NODE_ENV=production ./gradlew --no-daemon :app:assembleRelease) && npm run verify:apk",
     "verify:apk": "node ../scripts/verify-android-apk.mjs",
     "ffi:build": "node ../scripts/build-ffi.mjs",
     "ffi:sync": "node ../scripts/sync-bindings.mjs"
@@ -24,21 +24,21 @@
   "dependencies": {
     "@luce-ui/bot-avatar": "0.10.2",
     "@shopify/react-native-skia": "2.6.2",
-    "expo": "~56.0.24",
-    "expo-build-properties": "~56.0.27",
-    "expo-localization": "~56.0.6",
-    "expo-navigation-bar": "56.0.3",
-    "expo-splash-screen": "~56.0.16",
-    "expo-status-bar": "~56.0.4",
-    "expo-system-ui": "~56.0.5",
-    "lucide-react-native": "^0.577.0",
+    "expo": "~57.0.34",
+    "expo-build-properties": "~57.0.24",
+    "expo-localization": "~57.0.2",
+    "expo-navigation-bar": "~57.0.3",
+    "expo-splash-screen": "~57.0.12",
+    "expo-status-bar": "~57.0.1",
+    "expo-system-ui": "~57.0.4",
+    "lucide-react-native": "1.94.0",
     "marked": "^17.0.1",
     "react": "19.2.3",
-    "react-native": "0.85.3",
-    "react-native-reanimated": "4.3.1",
+    "react-native": "0.86.3",
+    "react-native-reanimated": "4.5.1",
     "react-native-safe-area-context": "~5.7.0",
     "react-native-svg": "15.15.4",
-    "react-native-worklets": "0.8.3"
+    "react-native-worklets": "0.10.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.15",
@@ -46,7 +46,18 @@
     "@types/node": "^22.19.0",
     "@types/react": "~19.2.2",
     "tsx": "^4.21.0",
-    "typescript": "~5.9.3",
+    "typescript": "~6.0.3",
     "xcode": "4.0.0"
+  },
+  "engines": {
+    "node": "^22.13.0 || ^24.3.0 || >=25.0.0"
+  },
+  "overrides": {
+    "@expo/fingerprint@0.20.17": {
+      "minimatch": "11.0.19"
+    },
+    "css-select@5.2.2": {
+      "css-what": "8.1.0"
+    }
   }
 }

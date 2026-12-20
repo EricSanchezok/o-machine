@@ -2,16 +2,24 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { Bell, Check, ChevronRight, Languages, Mic, Moon, Settings2 } from 'lucide-react-native';
+import Bell from 'lucide-react-native/icons/bell';
+import Check from 'lucide-react-native/icons/check';
+import ChevronRight from 'lucide-react-native/icons/chevron-right';
+import Info from 'lucide-react-native/icons/info';
+import Languages from 'lucide-react-native/icons/languages';
+import Mic from 'lucide-react-native/icons/mic';
+import Moon from 'lucide-react-native/icons/moon';
+import Settings2 from 'lucide-react-native/icons/settings-2';
 import { useState } from 'react';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { DevicePreferences, SavePreference } from '../../bridge/types';
+import { artworkLicenses } from '../../design/artworkLicenses';
 import { Action, Row } from '../../design/primitives/Action';
 import { Group, Page, Sheet } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
-import { size } from '../../design/tokens';
+import { size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import type { MessageKey } from '../../i18n/locale';
 
@@ -36,7 +44,7 @@ export function PreferencesScreen({
 }) {
   const { t } = useLanguage();
   const { colors } = useTheme();
-  const [selecting, select] = useState<keyof DevicePreferences>();
+  const [openPanel, setOpenPanel] = useState<keyof DevicePreferences | 'licenses'>();
   const { run, busy } = useCommand();
   const next = <ChevronRight size={size.smallIcon} color={colors.secondary} />;
   return (
@@ -46,21 +54,21 @@ export function PreferencesScreen({
           icon={Languages}
           title={t('language')}
           detail={t(choices.language[preferences.language])}
-          onPress={() => select('language')}
+          onPress={() => setOpenPanel('language')}
           trailing={next}
         />
         <Row
           icon={Moon}
           title={t('theme')}
           detail={t(choices.appearance[preferences.appearance])}
-          onPress={() => select('appearance')}
+          onPress={() => setOpenPanel('appearance')}
           trailing={next}
         />
         <Row
           icon={Mic}
           title={t('voiceMode')}
           detail={t(choices.voiceInput[preferences.voiceInput])}
-          onPress={() => select('voiceInput')}
+          onPress={() => setOpenPanel('voiceInput')}
           trailing={next}
         />
         <Row icon={Bell} title={t('notifications')} onPress={notifications} trailing={next} />
@@ -74,28 +82,41 @@ export function PreferencesScreen({
         tone="surface"
         onPress={() => native.openSettings()}
       />
-      {selecting && (
-        <Sheet title={t(titles[selecting])} dismiss={() => select(undefined)}>
-          {Object.entries(choices[selecting]).map(([value, label]) => {
-            const active = value === preferences[selecting];
-            return (
-              <Row
-                key={value}
-                title={t(label)}
-                accessibilityRole="radio"
-                accessibilityState={{ checked: active }}
-                disabled={busy}
-                trailing={active ? <Check size={size.icon} color={colors.live} /> : undefined}
-                onPress={() =>
-                  void run(async () => {
-                    await save(selecting, value as DevicePreferences[typeof selecting]);
-                    select(undefined);
-                  })
-                }
-              />
-            );
-          })}
+      <Action icon={Info} label={t('artworkLicenses')} onPress={() => setOpenPanel('licenses')} />
+      {openPanel === 'licenses' ? (
+        <Sheet title={t('artworkLicenses')} dismiss={() => setOpenPanel(undefined)}>
+          {artworkLicenses.map(({ name, license }) => (
+            <Group key={name} title={name}>
+              <Text variant="detail" style={{ padding: space.medium }}>
+                {license}
+              </Text>
+            </Group>
+          ))}
         </Sheet>
+      ) : (
+        openPanel && (
+          <Sheet title={t(titles[openPanel])} dismiss={() => setOpenPanel(undefined)}>
+            {Object.entries(choices[openPanel]).map(([value, label]) => {
+              const active = value === preferences[openPanel];
+              return (
+                <Row
+                  key={value}
+                  title={t(label)}
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: active }}
+                  disabled={busy}
+                  trailing={active ? <Check size={size.icon} color={colors.live} /> : undefined}
+                  onPress={() =>
+                    void run(async () => {
+                      await save(openPanel, value as DevicePreferences[typeof openPanel]);
+                      setOpenPanel(undefined);
+                    })
+                  }
+                />
+              );
+            })}
+          </Sheet>
+        )
       )}
     </Page>
   );

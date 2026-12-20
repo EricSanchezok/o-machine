@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { Braces, ListChecks, Puzzle } from 'lucide-react-native';
+import Braces from 'lucide-react-native/icons/braces';
+import ListChecks from 'lucide-react-native/icons/list-checks';
+import Puzzle from 'lucide-react-native/icons/puzzle';
 import { useState } from 'react';
 import { View } from 'react-native';
 import type { BotRow, Step } from '../../bridge/types';

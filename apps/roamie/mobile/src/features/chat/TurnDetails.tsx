@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { Activity, CircleStop, MessageCircle } from 'lucide-react-native';
+import Activity from 'lucide-react-native/icons/activity';
+import CircleStop from 'lucide-react-native/icons/circle-stop';
+import MessageCircle from 'lucide-react-native/icons/message-circle';
 import { request } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import { Action } from '../../design/primitives/Action';

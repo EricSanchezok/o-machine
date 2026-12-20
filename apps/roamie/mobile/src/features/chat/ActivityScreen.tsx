@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { Bot as BotIcon } from 'lucide-react-native';
+import BotIcon from 'lucide-react-native/icons/bot';
 import type { ActiveHome, Bot } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { Group, Page } from '../../design/primitives/Page';

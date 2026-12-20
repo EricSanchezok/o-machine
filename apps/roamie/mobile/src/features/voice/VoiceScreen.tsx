@@ -2,7 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { AudioLines, ChevronDown, Headphones, Mic, MicOff, PhoneOff } from 'lucide-react-native';
+import AudioLines from 'lucide-react-native/icons/audio-lines';
+import ChevronDown from 'lucide-react-native/icons/chevron-down';
+import Headphones from 'lucide-react-native/icons/headphones';
+import Mic from 'lucide-react-native/icons/mic';
+import MicOff from 'lucide-react-native/icons/mic-off';
+import PhoneOff from 'lucide-react-native/icons/phone-off';
 import { useState } from 'react';
 import { ScrollView, useWindowDimensions, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';

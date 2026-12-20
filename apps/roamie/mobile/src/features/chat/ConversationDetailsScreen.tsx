@@ -2,7 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { HardDrive, RefreshCw, Share2 } from 'lucide-react-native';
+import HardDrive from 'lucide-react-native/icons/hard-drive';
+import RefreshCw from 'lucide-react-native/icons/refresh-cw';
+import Share2 from 'lucide-react-native/icons/share-2';
 import { useCallback } from 'react';
 import { native, request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';

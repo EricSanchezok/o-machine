@@ -2,18 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import {
-  Activity,
-  ArrowDown,
-  Copy,
-  Menu,
-  Mic,
-  MicOff,
-  MoreHorizontal,
-  PhoneOff,
-  Reply,
-  Volume2,
-} from 'lucide-react-native';
+import Activity from 'lucide-react-native/icons/activity';
+import ArrowDown from 'lucide-react-native/icons/arrow-down';
+import Copy from 'lucide-react-native/icons/copy';
+import MoreHorizontal from 'lucide-react-native/icons/ellipsis';
+import Menu from 'lucide-react-native/icons/menu';
+import Mic from 'lucide-react-native/icons/mic';
+import MicOff from 'lucide-react-native/icons/mic-off';
+import PhoneOff from 'lucide-react-native/icons/phone-off';
+import Reply from 'lucide-react-native/icons/reply';
+import Volume2 from 'lucide-react-native/icons/volume-2';
 import { useEffect, useMemo, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
