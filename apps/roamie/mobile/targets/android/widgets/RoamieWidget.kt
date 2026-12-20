@@ -69,7 +69,7 @@ class RoamieWidget : AppWidgetProvider() {
             val ink = context.getColor(if (dark) R.color.roamie_ink_dark else R.color.roamie_ink_light)
             val secondary = context.getColor(
                 if (dark) R.color.roamie_secondary_dark else R.color.roamie_secondary_light)
-            val face = Icon.createWithResource(context, R.drawable.roamie_widget_face).setTint(ink)
+            val face = Icon.createWithResource(context, R.drawable.roamie_face).setTint(ink)
             val open = ProgressLinks.open(context, reference)
             val resources = context.resources
             val padding = 2 * resources.getDimension(R.dimen.roamie_widget_padding)

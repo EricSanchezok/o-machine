@@ -4,6 +4,8 @@
 
 package dev.omachine.roamie.bridge
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -19,7 +21,10 @@ class RecordingIntentTest {
         intent.update("old", false)
         assertTrue(intent.isRequested("next"))
         assertFalse(intent.isRequested("old"))
-        intent.clear()
+        assertNull(intent.clear("old"))
+        assertTrue(intent.isRequested("next"))
+        assertEquals("next", intent.clear("next"))
+        assertNull(intent.clear())
         assertFalse(intent.isRequested("next"))
     }
 }

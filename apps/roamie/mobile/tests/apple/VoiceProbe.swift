@@ -118,7 +118,11 @@ struct VoiceProbe {
     private static func checkNetworkInterruption(_ session: SessionHandle, _ voice: VoiceCoordinator,
                                                  _ device: VirtualDevice, _ host: RuntimeHost) async throws {
         var failure: String?
-        voice.publish = { if let code = $0["error"] as? String { failure = code } }
+        var interrupted: [String] = []
+        voice.publish = { event in
+            if let code = event["error"] as? String { failure = code }
+            if let recording = event["interruptedRecording"] as? String { interrupted.append(recording) }
+        }
         let id = session.id().generation
         voice.recordingIntent.update("offline", active: true)
         try await voice.command(generation: id, action: "dictation", argument: "offline")
@@ -127,7 +131,7 @@ struct VoiceProbe {
         let starts = device.starts
         try await host.update { $0.network = .offline }
         try await voice.inbox.submit {}
-        guard failure == "audio_interrupted", device.input == nil else {
+        guard failure == "audio_interrupted", interrupted == ["offline"], device.input == nil else {
             print("Missing interruption on network loss")
             throw HostFailure.audioFailure
         }

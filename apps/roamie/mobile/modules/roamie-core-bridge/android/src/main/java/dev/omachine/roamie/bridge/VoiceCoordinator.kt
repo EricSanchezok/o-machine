@@ -166,7 +166,7 @@ internal class VoiceCoordinator(
             val capture = host().withSession(id) { it.voiceSnapshot().capture }
             if (capture !is VoiceCaptureState.Listening) {
                 activeRecordingId = null
-                if (recordingIntent.isRequested(recordingId)) sendState("audio_interrupted")
+                if (recordingIntent.clear(recordingId) != null) sendState("audio_interrupted", recordingId)
             }
             return
         }
@@ -351,7 +351,7 @@ internal class VoiceCoordinator(
     }
 
     fun suspendAudio(error: String? = null) {
-        recordingIntent.clear()
+        val interrupted = recordingIntent.clear()
         epoch.incrementAndGet()
         active?.silence()
         queue.trySend {
@@ -363,7 +363,7 @@ internal class VoiceCoordinator(
             stopLocal()
             routes.reset()
             if (previous != null) runCatching { host().withSession(previous) { it.voice(VoiceAction.Interrupt) } }
-            if (error != null) sendState(error)
+            if (error != null || interrupted != null) sendState(error, interrupted)
         }
     }
 
@@ -384,11 +384,12 @@ internal class VoiceCoordinator(
         sendState()
     }
 
-    private fun sendState(error: String? = null) {
+    private fun sendState(error: String? = null, interruptedRecording: String? = null) {
         val state = mutableMapOf<String, Any>("level" to level, "muted" to muted,
             "route" to route, "preview" to (active?.preview == true),
             "routes" to availableRoutes)
         if (error != null) state["error"] = error
+        if (interruptedRecording != null) state["interruptedRecording"] = interruptedRecording
         notify(state)
     }
 }

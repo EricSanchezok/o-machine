@@ -4,6 +4,7 @@
 
 package dev.omachine.roamie.bridge
 
+import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Rect
 import android.os.Build
@@ -46,6 +47,20 @@ class RecordingGesturesTest {
         assertFalse("Silence cannot be sent", checkNotNull(find("send-recording")).isEnabled)
         tap("cancel-recording")
         await("Tap recording still active") { find("recording-control")?.isEnabled == true && !microphoneActive() }
+
+        // Go straight to Overview. Going Home first would also pause the Activity
+        // and hide the regression on launchers which keep the task alive.
+        tap("recording-control")
+        await("Reopen microphone sheet") { find("start-recording")?.isEnabled == true }
+        tap("start-recording")
+        await("Second recording did not start") { find("cancel-recording") != null && microphoneActive() }
+        check(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS))
+        await("Overview left the microphone open") { !microphoneActive() }
+        shellOutput("am start -W -n dev.omachine.roamie/.MainActivity")
+        await("Returning from Overview did not close the interrupted recording") {
+            find("recording-control")?.isEnabled == true && find("cancel-recording") == null
+        }
+        assertFalse("Resuming the app reopened the microphone", microphoneActive())
     }
 
     private fun hold(slide: Boolean) {
@@ -88,12 +103,21 @@ class RecordingGesturesTest {
     }
 
     private fun microphoneActive(): Boolean {
-        val output = automation.executeShellCommand("cmd appops get dev.omachine.roamie RECORD_AUDIO")
-        return ParcelFileDescriptor.AutoCloseInputStream(output).bufferedReader().use {
-            val status = it.readText()
-            check("RECORD_AUDIO:" in status) { "Microphone permission unavailable" }
-            "(running)" in status
+        // Oreo records only the last access time in AppOps. On the otherwise
+        // silent test emulator, check the audio policy's active inputs instead.
+        if (Build.VERSION.SDK_INT < 28) {
+            val policy = shellOutput("dumpsys media.audio_policy")
+            check("Inputs dump:" in policy) { "Audio policy unavailable" }
+            return Regex("active count: [1-9]").containsMatchIn(policy.substringAfter("Inputs dump:"))
         }
+        val status = shellOutput("cmd appops get dev.omachine.roamie RECORD_AUDIO")
+        check("RECORD_AUDIO:" in status) { "Microphone permission unavailable" }
+        return "(running)" in status
+    }
+
+    private fun shellOutput(command: String): String {
+        val output = automation.executeShellCommand(command)
+        return ParcelFileDescriptor.AutoCloseInputStream(output).bufferedReader().use { it.readText() }
     }
 
     private fun bounds(id: String): Rect {

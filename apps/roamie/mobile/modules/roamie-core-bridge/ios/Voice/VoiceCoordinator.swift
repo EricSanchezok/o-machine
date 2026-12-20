@@ -176,7 +176,9 @@ final class VoiceCoordinator {
             if case .listening = snapshot.capture { return }
             guard activeRecordingId == recordingId else { return }
             activeRecordingId = nil
-            if recordingIntent.isRequested(recordingId) { sendState(HostFailure.audioInterrupted) }
+            if recordingIntent.clear(recordingId) != nil {
+                sendState(HostFailure.audioInterrupted, interruptedRecording: recordingId)
+            }
             return
         }
         guard host.state.application == .foreground, !muted else { return }
@@ -364,7 +366,7 @@ final class VoiceCoordinator {
     }
 
     func suspendAudio(error: HostFailure? = nil) {
-        recordingIntent.clear()
+        let interrupted = recordingIntent.clear()
         epoch = UUID()
         let previous = generation
         generation = nil
@@ -375,7 +377,7 @@ final class VoiceCoordinator {
         if let previous, let session = try? host.session(previous) {
             inbox.enqueue { try? await session.voice(action: .interrupt) }
         }
-        if let error { sendState(error) }
+        if error != nil || interrupted != nil { sendState(error, interruptedRecording: interrupted) }
     }
 
     func shutdown() async {
@@ -390,13 +392,14 @@ final class VoiceCoordinator {
         sendState()
     }
 
-    private func sendState(_ error: Error? = nil) {
+    private func sendState(_ error: Error? = nil, interruptedRecording: String? = nil) {
         var state: [String: Any] = [
             "level": level, "muted": muted, "preview": active?.preview == true,
             "route": device.currentRoute,
             "routes": device.availableRoutes.map { ["id": $0.id, "name": $0.name] }
         ]
         if let error { state["error"] = HostFailure.code(for: error) }
+        if let interruptedRecording { state["interruptedRecording"] = interruptedRecording }
         publish?(state)
     }
 }

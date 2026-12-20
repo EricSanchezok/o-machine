@@ -14,9 +14,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.withResumed
+import androidx.activity.ComponentActivity
 import uniffi.o_machine_roamie_ffi.ApplicationState
 import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
@@ -43,46 +41,26 @@ class RoamieCoreBridgeModule : Module() {
     private lateinit var speech: VoiceCoordinator
     private lateinit var notifications: NotificationCoordinator
 
-    // Expo maps Activity.onPause (including system permission dialogs) to background.
-    // Only a stopped window relinquishes its transport. All pauses release the microphone.
-    private var window: LifecycleOwner? = null
-    private var stops = 0
-    private val activityEvents = object : DefaultLifecycleObserver {
-        override fun onResume(owner: LifecycleOwner) = host.transition(ApplicationState.FOREGROUND)
-        override fun onPause(owner: LifecycleOwner) {
-            speech.suspendAudio()
-            host.transition(ApplicationState.INACTIVE)
-        }
-        override fun onStop(owner: LifecycleOwner) {
-            stops++
-            host.transition(ApplicationState.BACKGROUND)
-        }
-        override fun onDestroy(owner: LifecycleOwner) {
-            if (owner === window) window = null
+    private val window = WindowPresence { state ->
+        if (!closed) {
+            if (state != ApplicationState.FOREGROUND) speech.suspendAudio()
+            host.transition(state)
         }
     }
 
     private fun observeWindow() {
-        val next = appContext.currentActivity as? LifecycleOwner ?: return
-        if (next === window) return
-        window?.lifecycle?.removeObserver(activityEvents)
-        window = next
-        next.lifecycle.addObserver(activityEvents)
+        (appContext.currentActivity as? ComponentActivity)?.let(window::attach)
     }
 
-    private suspend fun permission(name: String) = withContext(Dispatchers.Main) {
-        if (application.checkSelfPermission(name) != PackageManager.PERMISSION_GRANTED) {
-            val owner = window ?: throw HostFailure("operation_cancelled")
-            val previousStops = stops
+    private suspend fun requirePermission(name: String) = withContext(Dispatchers.Main) {
+        window.guardPermissionRequest {
+            if (application.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED)
+                return@guardPermissionRequest
             val manager = appContext.permissions ?: throw HostFailure("permission_required")
             suspendCancellableCoroutine { continuation ->
                 manager.askForPermissions({ if (continuation.isActive) continuation.resume(Unit) }, name)
             }
             if (!manager.hasGrantedPermissions(name)) throw HostFailure("permission_required")
-            owner.lifecycle.withResumed {
-                if (owner !== window || stops != previousStops) throw HostFailure("operation_cancelled")
-                host.transition(ApplicationState.FOREGROUND)
-            }
         }
     }
 
@@ -123,10 +101,7 @@ class RoamieCoreBridgeModule : Module() {
         }
         OnDestroy {
             closed = true
-            main.post {
-                window?.lifecycle?.removeObserver(activityEvents)
-                window = null
-            }
+            main.post { window.detach() }
             Incoming.notify = null
             if (NotificationReceiver.coordinator === notifications) NotificationReceiver.coordinator = null
             host.onConnected = null
@@ -177,7 +152,7 @@ class RoamieCoreBridgeModule : Module() {
         }
         AsyncFunction("previewPairing") Coroutine { source: String, entry: String? ->
             deviceOperation {
-                if (source == "scan") permission(Manifest.permission.CAMERA)
+                if (source == "scan") requirePermission(Manifest.permission.CAMERA)
                 input.preview(source, entry)
             }
         }
@@ -219,7 +194,7 @@ class RoamieCoreBridgeModule : Module() {
         }
         AsyncFunction("enableNotifications") Coroutine { generation: String, namespace: String, distributor: String? ->
             deviceOperation {
-                if (android.os.Build.VERSION.SDK_INT >= 33) permission(Manifest.permission.POST_NOTIFICATIONS)
+                if (android.os.Build.VERSION.SDK_INT >= 33) requirePermission(Manifest.permission.POST_NOTIFICATIONS)
                 notifications.enable(generation, namespace, distributor)
             }
         }
@@ -232,7 +207,7 @@ class RoamieCoreBridgeModule : Module() {
         AsyncFunction("pinProgress") Coroutine { generation: String, bot: String?, expected: String? ->
             deviceOperation {
                 if (android.os.Build.VERSION.SDK_INT >= 33) {
-                    try { permission(Manifest.permission.POST_NOTIFICATIONS) }
+                    try { requirePermission(Manifest.permission.POST_NOTIFICATIONS) }
                     catch (failure: HostFailure) {
                         if (failure.code != "permission_required") throw failure
                         // A denied notification permission still allows the launcher widget.
@@ -284,7 +259,7 @@ class RoamieCoreBridgeModule : Module() {
         }
         AsyncFunction("pick") Coroutine { source: String ->
             deviceOperation {
-                if (source == "camera") permission(Manifest.permission.CAMERA)
+                if (source == "camera") requirePermission(Manifest.permission.CAMERA)
                 input.pick(source)
             }
         }
@@ -308,7 +283,7 @@ class RoamieCoreBridgeModule : Module() {
         }
         AsyncFunction("requestMicrophonePermission") Coroutine { ->
             deviceOperation {
-                permission(Manifest.permission.RECORD_AUDIO)
+                requirePermission(Manifest.permission.RECORD_AUDIO)
                 host.refreshPermissions()
             }
         }
@@ -316,7 +291,7 @@ class RoamieCoreBridgeModule : Module() {
         AsyncFunction("voice") Coroutine { generation: String, command: String, argument: String ->
             deviceOperation {
                 if (command in setOf("hands_free", "dictation", "audio_message", "unmute"))
-                    permission(Manifest.permission.RECORD_AUDIO)
+                    requirePermission(Manifest.permission.RECORD_AUDIO)
                 speech.command(generation, command, argument)
             }
         }

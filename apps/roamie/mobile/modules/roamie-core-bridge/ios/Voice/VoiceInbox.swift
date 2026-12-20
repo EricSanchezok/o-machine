@@ -57,5 +57,12 @@ final class RecordingIntent: @unchecked Sendable {
     }
 
     func isRequested(_ id: String) -> Bool { lock.withLock { !id.isEmpty && requested == id } }
-    func clear() { lock.withLock { requested = nil } }
+    @discardableResult
+    func clear(_ id: String? = nil) -> String? {
+        lock.withLock {
+            if let id, requested != id { return nil }
+            defer { requested = nil }
+            return requested
+        }
+    }
 }

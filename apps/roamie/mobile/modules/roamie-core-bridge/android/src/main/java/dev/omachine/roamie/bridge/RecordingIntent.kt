@@ -18,5 +18,8 @@ internal class RecordingIntent {
     fun isRequested(id: String): Boolean = id.isNotEmpty() && requested == id
 
     @Synchronized
-    fun clear() { requested = null }
+    fun clear(id: String? = null): String? {
+        if (id != null && id != requested) return null
+        return requested.also { requested = null }
+    }
 }

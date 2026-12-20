@@ -18,6 +18,8 @@ After a confirmed credential or identity failure, the affected row shows a pairi
 
 The QR and paste flows present the same review. If camera permission is denied, the screen offers pasting as the primary action. On Android the scanner excludes its preview from screenshots, follows device rotation and can be dismissed without scanning. Recheck expiry when the review returns from the background. Rust checks again before redemption.
 
+[Android window presence](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/WindowPresence.kt) treats a focused app dialog and its activity as one foreground surface. Starting at API 29, the launcher can show a live, resumed window in Overview. Check [the activity's windows](https://developer.android.com/reference/android/view/inspector/WindowInspector) on focus transfer, hide the keyboard when leaving, cover the live content and interrupt audio. Disable [Recents screenshots](https://developer.android.com/reference/android/app/Activity#setRecentsScreenshotEnabled(boolean)) from API 33. Earlier systems temporarily protect the paused window. On a multi-resume device, the inactive split-screen pane shows Luce. The first tap restores the conversation without activating a hidden action. [UIKit](https://developer.apple.com/library/archive/qa/qa1838/_index.html) gets a synchronous background cover. Foreground conversations remain available for ordinary screenshots.
+
 ## Daily paths
 
 - The main heading names the machine. Open the side menu to switch machines or reach Bots, services, settings and diagnostics. Data-only users can continue reading and writing to their channel without access to Control.
@@ -100,10 +102,10 @@ om --json pair create --planes full --ttl-secs 90 --label 'Speech check' |
   python3 tests/e2e/android_speech.py --serial "$serial"
 ```
 
-The same test APK can exercise the installed application. Use a muted Android emulator with a disposable full pairing and Speech enabled. Grant microphone permission, open the main conversation with an empty composer, and run the following command. The test checks Android cancellation, slide to cancel, tap to record, disabled send on silence and microphone release through AppOps. It never taps send.
+The same test APK can exercise the installed application. Use a muted Android emulator with a disposable full pairing and Speech enabled. Grant microphone permission, open the main conversation with an empty composer, and run the following command. The test checks Android cancellation, slide to cancel, tap to record, disabled send on silence and microphone release on a direct switch to Overview. It returns to the application and checks that recording stays closed. It reads AppOps or the emulator's audio input count on Oreo. It never taps send.
 
 ```sh
-adb shell am instrument -w -e class dev.omachine.roamie.bridge.RecordingGesturesTest -e recordingGestures 1 dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
+adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.RecordingGesturesTest -e recordingGestures 1 dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
 ### Standalone Android verification

@@ -76,7 +76,10 @@ export function PushToTalk({
     });
     const audio = native.addListener('audio', (event) => {
       // The navigation host displays the failure after the recording sheet closes.
-      if (event.error && recording.current) cancel();
+      const turn = recording.current;
+      if (!turn) return;
+      if (event.interruptedRecording ? event.interruptedRecording === turn.id : event.error)
+        cancel();
     });
     return () => {
       stateChange.remove();

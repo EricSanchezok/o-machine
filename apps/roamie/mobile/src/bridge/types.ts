@@ -168,6 +168,7 @@ export type AudioState = {
   muted: boolean;
   preview: boolean;
   route: string;
+  interruptedRecording?: string;
   error?: string;
   routes: { id: string; name: string }[];
 };
