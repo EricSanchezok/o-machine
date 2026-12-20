@@ -9,6 +9,7 @@ uniffi::setup_scaffolding!();
 #[cfg(target_os = "android")]
 pub mod android;
 pub mod callbacks;
+pub mod capture;
 mod error;
 mod executor;
 pub mod extension_entry;

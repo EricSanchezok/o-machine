@@ -4,4 +4,5 @@
 
 //! Modular unit test harness for `o-machine-roamie-ffi`.
 
+mod capture;
 mod ffi_mapping;

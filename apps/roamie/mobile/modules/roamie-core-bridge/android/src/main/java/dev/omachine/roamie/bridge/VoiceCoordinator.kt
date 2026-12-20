@@ -6,10 +6,8 @@ package dev.omachine.roamie.bridge
 
 import android.app.Application
 import dev.omachine.roamie.audio.AudioRoutes
-import dev.omachine.roamie.audio.CaptureMode
 import dev.omachine.roamie.audio.Microphone
 import dev.omachine.roamie.audio.SpeechOutput
-import dev.omachine.roamie.audio.SpeechSignal
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
@@ -167,8 +165,17 @@ internal class VoiceCoordinator(
             }
             is VoiceEffect.FinishCapture -> {
                 val turn = active?.takeIf { it.operation == effect.operationId } ?: return
-                val data = checkNotNull(turn.microphone).finish()
+                checkNotNull(turn.microphone).close()
                 turn.microphone = null
+                val capture = checkNotNull(turn.capture)
+                turn.capture = null
+                val data = try {
+                    capture.use { it.finishWave() }
+                } catch (error: BridgeException.Failed) {
+                    if (error.failure.code != FailureCode.INVALID_ATTACHMENT) throw error
+                    fail(turn, "audio_empty")
+                    return
+                }
                 routes.release()
                 level = 0.0
                 sendState()
@@ -224,21 +231,35 @@ internal class VoiceCoordinator(
 
     private fun startMicrophone(turn: AudioTurn, mode: CaptureMode) {
         routes.acquire()
-        turn.microphone = Microphone.start(mode, { signal ->
-            if (turn === active) {
-                val barge = mode == CaptureMode.BARGE_IN && signal == SpeechSignal.START
-                if (barge && turn.playbackClaimed.compareAndSet(false, true)) {
-                    turn.output?.stop()
-                    turn.work?.cancel()
-                    queue.trySend {
-                        if (turn === active) {
-                            turn.interrupted = true
-                            sessionAction(turn, VoiceAction.SpeechDuringPlayback(checkNotNull(turn.operation)))
-                        }
-                    }
-                } else if (!barge) queue.trySend { receiveSignal(turn, signal) }
+        val capture = SpeechCapture(mode)
+        turn.capture = capture
+        var frames = 0
+        turn.microphone = Microphone.start(onFrame = { pcm, echoControlled ->
+            if (turn !== active) return@start false
+            val observation = capture.acceptFrame(pcm, echoControlled)
+            if (++frames % 3 == 0 && turn.output == null) updateLevel(observation.level)
+            val signal = observation.signal
+            if (mode == CaptureMode.BARGE_IN && signal == SpeechSignal.START) {
+                interruptPlayback(turn)
+            } else if (signal != SpeechSignal.NONE) {
+                queue.trySend { receiveSignal(turn, signal) }
             }
-        }, { value -> if (turn === active && turn.output == null) updateLevel(value) })
+            signal == SpeechSignal.NONE || signal == SpeechSignal.START
+        }, onFailure = {
+            queue.trySend { if (turn === active) fail(turn, "audio_failure") }
+        })
+    }
+
+    private fun interruptPlayback(turn: AudioTurn) {
+        if (turn !== active || !turn.playbackClaimed.compareAndSet(false, true)) return
+        turn.output?.stop()
+        turn.work?.cancel()
+        queue.trySend {
+            if (turn === active) {
+                turn.interrupted = true
+                sessionAction(turn, VoiceAction.SpeechDuringPlayback(checkNotNull(turn.operation)))
+            }
+        }
     }
 
     private suspend fun receiveSignal(turn: AudioTurn, signal: SpeechSignal) {
@@ -249,7 +270,6 @@ internal class VoiceCoordinator(
             SpeechSignal.END -> sessionAction(turn, VoiceAction.SpeechEnded(operation))
             SpeechSignal.TIMEOUT -> fail(turn, "audio_timeout")
             SpeechSignal.TOO_LONG -> fail(turn, "audio_limit")
-            SpeechSignal.FAILED -> fail(turn, "audio_failure")
             SpeechSignal.NONE -> Unit
         }
     }
@@ -283,6 +303,7 @@ internal class VoiceCoordinator(
         active = null
         turn?.silence()
         turn?.microphone?.close()
+        turn?.capture?.close()
         turn?.output?.close()
         routes.release()
         level = 0.0

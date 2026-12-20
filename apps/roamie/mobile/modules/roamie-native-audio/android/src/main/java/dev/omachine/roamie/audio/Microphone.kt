@@ -19,54 +19,42 @@ import kotlin.concurrent.thread
 class Microphone private constructor(
     private val recorder: AudioRecord,
     private val effects: List<AudioEffect>,
-    mode: CaptureMode,
-    private val onSignal: (SpeechSignal) -> Unit,
-    private val onMeter: (Double) -> Unit,
+    private val onFrame: (pcm: ByteArray, echoControlled: Boolean) -> Boolean,
+    private val onFailure: () -> Unit,
 ) : AutoCloseable {
     private val active = AtomicBoolean(true)
     private val closed = AtomicBoolean(false)
-    private val turn = PcmTurn(mode, effects.any { it is AcousticEchoCanceler && it.enabled })
+    private val echoControlled = effects.any { it is AcousticEchoCanceler && it.enabled }
     private val reader = thread(start = false, name = "Roamie microphone") {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-        val frame = ShortArray(FRAME_SAMPLES)
-        var frames = 0
+        val input = InputFrame()
+        val frame = input.samples
         try {
             while (active.get()) {
                 var position = 0
                 while (position < frame.size && active.get()) {
                     val count = recorder.read(frame, position, frame.size - position, AudioRecord.READ_BLOCKING)
                     if (count <= 0) {
-                        if (active.get()) onSignal(SpeechSignal.FAILED)
+                        if (active.get()) onFailure()
                         return@thread
                     }
                     position += count
                 }
                 if (!active.get()) break
-                val power = rms(frame)
-                if (++frames % 3 == 0) onMeter(meter(power))
-                val signal = turn.accept(frame, power)
-                if (signal != SpeechSignal.NONE) {
-                    onSignal(signal)
-                    if (signal != SpeechSignal.START) break
-                }
+                if (!onFrame(input.encoded(), echoControlled)) break
             }
         } catch (_: Exception) {
-            if (active.get()) onSignal(SpeechSignal.FAILED)
+            if (active.get()) onFailure()
         } finally {
-            frame.fill(0)
+            input.clear()
         }
-    }
-
-    fun finish(): ByteArray {
-        halt()
-        return try { turn.wave() } finally { turn.clear() }
     }
 
     fun silence() {
         if (active.compareAndSet(true, false)) runCatching { recorder.stop() }
     }
 
-    private fun halt() {
+    override fun close() {
         silence()
         if (closed.compareAndSet(false, true)) {
             reader.join(750)
@@ -76,14 +64,9 @@ class Microphone private constructor(
         }
     }
 
-    override fun close() {
-        halt()
-        turn.clear()
-    }
-
     companion object {
         @SuppressLint("MissingPermission")
-        fun start(mode: CaptureMode, onSignal: (SpeechSignal) -> Unit, onMeter: (Double) -> Unit): Microphone {
+        fun start(onFrame: (ByteArray, Boolean) -> Boolean, onFailure: () -> Unit): Microphone {
             val minimum = AudioRecord.getMinBufferSize(INPUT_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             check(minimum > 0)
             val recorder = AudioRecord.Builder()
@@ -105,7 +88,7 @@ class Microphone private constructor(
                 effects.forEach { runCatching { it.enabled = true } }
                 recorder.startRecording()
                 check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-                return Microphone(recorder, effects, mode, onSignal, onMeter).also { it.reader.start() }
+                return Microphone(recorder, effects, onFrame, onFailure).also { it.reader.start() }
             } catch (error: Exception) {
                 effects.forEach { it.release() }
                 recorder.release()

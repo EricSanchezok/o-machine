@@ -54,7 +54,7 @@ class SpeechOutput(private val onMeter: (Double) -> Unit) : AutoCloseable {
                         submitted += written
                     }
                 }
-                if (++frames % 3 == 0) onMeter(meter(rms(frame, count)))
+                if (++frames % 3 == 0) onMeter(playbackLevel(frame, count))
             }
         } finally {
             frame.fill(0)

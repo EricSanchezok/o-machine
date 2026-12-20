@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import uniffi.o_machine_roamie_ffi.SpeechCapture
 import uniffi.o_machine_roamie_ffi.SpeechReading
 
 internal class AudioTurn(
@@ -19,6 +20,7 @@ internal class AudioTurn(
 ) {
     val playbackClaimed = AtomicBoolean()
     var interrupted = false
+    var capture: SpeechCapture? = null
     @Volatile var microphone: Microphone? = null
     @Volatile var output: SpeechOutput? = null
     @Volatile var work: Job? = null

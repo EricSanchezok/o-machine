@@ -4,6 +4,9 @@
 
 package dev.omachine.roamie.bridge
 
+import android.app.Instrumentation
+import android.os.Bundle
+import android.os.SystemClock.elapsedRealtimeNanos
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.omachine.roamie.audio.*
 import java.io.File
@@ -69,8 +72,15 @@ class SpeechConversationTest {
         val utterance = detect(english, CaptureMode.HANDS_FREE) {
             session.voice(VoiceAction.SpeechDetected(first.operationId))
         }
+        val endOfSpeech = elapsedRealtimeNanos()
         val transcript = recognize(session, speech, first.operationId, utterance)
-        assertTrue("English preview not recognized", transcript.contains("hello", ignoreCase = true))
+        // A greeting may be omitted or punctuated differently. Require a phrase
+        // from this preview, including words beyond the initial "Hello".
+        val englishWords = transcript.lowercase().split(Regex("[^a-z]+")).toSet()
+        val englishMatches = setOf("hello", "how", "sound", "what", "like", "today").count { it in englishWords }
+        report("english_greeting", if ("hello" in englishWords) 1L else 0L)
+        report("english_keywords", englishMatches.toLong())
+        assertTrue("English preview not recognized", englishMatches >= 2)
         session.submitTranscript(first.operationId, localId(), transcript)
         val play = effects.receive() as VoiceEffect.PlayReply
         val response = session.prepareReading(speech, play.operationId).use { reading ->
@@ -78,13 +88,17 @@ class SpeechConversationTest {
             reading.synthesizePart(0u)
         }
         assertTrue(response.size > 44)
+        report("end_to_first_wave_ms", (elapsedRealtimeNanos() - endOfSpeech) / 1_000_000)
         val interruption = coroutineScope {
-            SpeechOutput {}.use { output ->
+            val firstOutput = CompletableDeferred<Long>()
+            SpeechOutput { firstOutput.complete(elapsedRealtimeNanos()) }.use { output ->
                 val playback = launch(Dispatchers.IO) { output.play(response); output.drain() }
-                delay(100)
+                report("end_to_output_meter_ms", (firstOutput.await() - endOfSpeech) / 1_000_000)
                 assertTrue("No active playout to interrupt", playback.isActive)
                 detect(chinese, CaptureMode.BARGE_IN) {
+                    val onset = elapsedRealtimeNanos()
                     output.stop()
+                    report("onset_to_stop_us", (elapsedRealtimeNanos() - onset) / 1_000)
                     playback.join()
                     session.voice(VoiceAction.SpeechDuringPlayback(play.operationId))
                 }
@@ -99,7 +113,10 @@ class SpeechConversationTest {
             assertEquals(FailureCode.STALE_OPERATION, expected.failure.code)
         }
         val second = recognize(session, speech, next.operationId, interruption)
-        assertTrue("Chinese preview not recognized", second.contains("声音") || second.contains("你好"))
+        val chineseMatches = listOf("你好", "我的", "声音", "今天", "一起", "什么").count { it in second }
+        report("mandarin_greeting", if (second.contains("你好")) 1L else 0L)
+        report("mandarin_keywords", chineseMatches.toLong())
+        assertTrue("Chinese preview not recognized", chineseMatches >= 2)
         session.voice(VoiceAction.Interrupt)
         assertEquals(null, session.snapshot().voice.mode)
     }
@@ -117,22 +134,63 @@ class SpeechConversationTest {
     private suspend fun detect(wave: ByteArray, mode: CaptureMode, start: suspend () -> Unit): ByteArray {
         val pcm = ByteBuffer.wrap(wave).order(ByteOrder.LITTLE_ENDIAN)
         assertEquals(24_000, pcm.getInt(24))
-        val detector = PcmTurn(mode, true)
+        val detector = SpeechCapture(mode)
+        val durations = mutableListOf<Long>()
+        val samples = ByteBuffer.allocate(640).order(ByteOrder.LITTLE_ENDIAN)
         var started = false
+        var firstActive: Int? = null
+        var lastActive = 0
         try {
             repeat((wave.size - 44) / 960 + 45) { frame ->
-                val samples = ShortArray(320) { sample ->
+                samples.clear()
+                repeat(320) { sample ->
                     val offset = 44 + frame * 960 + (sample * 3 / 2) * 2
-                    if (offset + 1 < wave.size) pcm.getShort(offset) else 0
+                    samples.putShort(if (offset + 1 < wave.size) pcm.getShort(offset) else 0)
                 }
-                when (detector.accept(samples)) {
-                    SpeechSignal.START -> { assertFalse(started); started = true; start() }
-                    SpeechSignal.END -> { assertTrue(started); return detector.wave() }
+                val before = elapsedRealtimeNanos()
+                val signal = detector.acceptFrame(samples.array(), true).signal
+                durations += (elapsedRealtimeNanos() - before) / 1_000
+                // Process synthetic input without sleeping. Derive detector latency
+                // from the input sample clock, separate from API and device timings.
+                if (samples.array().indices.step(2).any { kotlin.math.abs(samples.getShort(it).toInt()) > 480 }) {
+                    if (firstActive == null) firstActive = frame
+                    lastActive = frame
+                }
+                when (signal) {
+                    SpeechSignal.START -> {
+                        assertFalse(started)
+                        started = true
+                        start()
+                        report("${mode.name}_attack_ms", (frame - checkNotNull(firstActive) + 1) * 20L)
+                    }
+                    SpeechSignal.END -> {
+                        assertTrue(started)
+                        report("${mode.name}_tail_ms", (frame - lastActive) * 20L)
+                        return detector.finishWave()
+                    }
                     SpeechSignal.NONE -> Unit
                     else -> error("Unexpected end of synthetic input")
                 }
             }
             error("No utterance end")
-        } finally { detector.clear(); wave.fill(0) }
+        } finally {
+            detector.close()
+            samples.array().fill(0)
+            wave.fill(0)
+            if (durations.isNotEmpty()) {
+                durations.sort()
+                report("${mode.name}_frames", durations.size.toLong())
+                report("${mode.name}_p50_us", durations[durations.size / 2])
+                report("${mode.name}_p95_us", durations[durations.size * 95 / 100])
+                report("${mode.name}_max_us", durations.last())
+            }
+        }
+    }
+
+    // Diagnostic timings only. Emulator load varies and provider latency is external.
+    private fun report(metric: String, value: Long) {
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putString(Instrumentation.REPORT_KEY_STREAMRESULT, "speech $metric=$value\n")
+        })
     }
 }

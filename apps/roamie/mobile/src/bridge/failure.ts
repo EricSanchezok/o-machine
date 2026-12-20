@@ -54,8 +54,14 @@ export function failureTitle(error: unknown) {
       return 'audioInterrupted';
     case 'audio_timeout':
       return 'audioTimeout';
+    case 'audio_empty':
+      return 'audioEmpty';
+    case 'invalid_attachment':
+    case 'media_too_large':
+      return 'invalidMedia';
     case 'audio_limit':
       return 'audioLimit';
+    case 'delivery_outcome_unknown':
     case 'outcome_unknown':
       return 'unknownOutcome';
     case 'unavailable':

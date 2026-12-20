@@ -5,6 +5,7 @@
 //! Roamie's host-independent mobile model. Inputs are observations, outputs are data.
 //! No socket, clock, task, database or audio device is owned by this crate's domain layer.
 
+pub mod capture;
 pub mod contract;
 mod domain;
 pub mod error;

@@ -17,6 +17,17 @@ pub const MAX_PLAYBACK_BYTES: usize = HEADER_BYTES + 25 * 24_000 * 2;
 #[error("expected a bounded mono PCM16 WAVE file")]
 pub struct InvalidWave;
 
+/// Complete a client recording in place. The caller reserves `HEADER_BYTES`
+/// before its samples. This avoids a second full-size copy of microphone input.
+pub fn finalize_capture(bytes: &mut [u8]) -> Result<(), InvalidWave> {
+    if !(HEADER_BYTES..=MAX_CAPTURE_BYTES).contains(&bytes.len()) {
+        return Err(InvalidWave);
+    }
+    let encoded = header(CAPTURE_RATE, bytes.len() - HEADER_BYTES)?;
+    bytes[..HEADER_BYTES].copy_from_slice(&encoded);
+    check_capture(bytes)
+}
+
 pub fn check_capture(bytes: &[u8]) -> Result<(), InvalidWave> {
     check_header(bytes, CAPTURE_RATE, MAX_CAPTURE_BYTES)?;
     // Do not send accidental taps, silent buffers, or captures shorter than 100 ms.

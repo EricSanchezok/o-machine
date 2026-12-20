@@ -9,6 +9,7 @@ mod blob_and_compress;
 mod bot_projection;
 mod bot_timeline;
 mod cached_history;
+mod capture;
 mod channel_history;
 mod chat_reducer;
 mod contracts;

@@ -546,4 +546,11 @@ export const messages = {
   quietHourDown: ['Subtract one hour', '减少一小时'],
   quietMinuteUp: ['Add five minutes', '增加五分钟'],
   quietMinuteDown: ['Subtract five minutes', '减少五分钟'],
+
+  // Recording and attachment errors
+  audioEmpty: [
+    'No speech recorded. Hold the microphone while speaking.',
+    '没有录到声音。请按住麦克风说话。',
+  ],
+  invalidMedia: ['Check the file size and format, then try again.', '请检查文件大小和格式后重试。'],
 } as const satisfies Record<string, readonly [string, string]>;
