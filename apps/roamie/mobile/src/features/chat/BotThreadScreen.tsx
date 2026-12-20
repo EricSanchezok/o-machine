@@ -54,17 +54,23 @@ export function BotThreadScreen({
   const id = bot.bot_id;
   const editor = useEditor(home.active, id);
   const [mode, setMode] = useState<'menu' | 'rename'>();
-  const [name, setName] = useState(bot.name);
-  const [currentName, rename] = useState(bot.name);
-  const [reading, dispatch] = useReducer(botReading, initialReading);
+  const [reading, dispatch] = useReducer(botReading, {
+    ...initialReading,
+    name: bot.name,
+    status: bot.status,
+  });
+  const currentName = reading.name ?? bot.name;
+  const closed = reading.status === 'closed';
   const { live, history, viewport } = reading;
   const canObserve = home.session.environment.data === 'connected';
   const connection = canObserve ? reading.connection : 'reconnecting';
   const connected = connection === 'connected' && live?.generation === generation;
-  // Permanent closure survives an observation restart on this keyed screen.
-  const [closed, setClosed] = useState(bot.status === 'closed');
   const [attempt, setAttempt] = useState(0);
   const timeline = canObserve && live?.generation === generation ? (history ?? live) : undefined;
+  // The header already reports observer startup, retries and connection loss.
+  let emptyHint: string | undefined;
+  if (timeline) emptyHint = t('empty');
+  else if (!canObserve) emptyHint = t(closed ? 'botHistoryOffline' : 'botDraftOffline');
   const { list, newestFirst, following, anchorDetails, goToLatest, events } =
     useConversationList<BotRow>(timeline?.rows ?? [], !!history);
   const { run, busy } = useCommand();
@@ -79,8 +85,6 @@ export function BotThreadScreen({
       if (!active) return;
       pending.current = retainBotConfirmation(pending.current, update);
       dispatch({ kind: 'snapshot', update });
-      if (update.name) rename(update.name);
-      if (update.status === 'closed') setClosed(true);
       if (update.connection !== 'connected' || update.status === 'closed') setMode(undefined);
     });
     void native.bot(generation, id, 'open', opening).catch(() => {
@@ -184,21 +188,7 @@ export function BotThreadScreen({
           flexGrow: 1,
           justifyContent: 'flex-end',
         }}
-        ListEmptyComponent={
-          <Text tone="secondary">
-            {t(
-              timeline
-                ? 'empty'
-                : !canObserve && !closed
-                  ? 'botDraftOffline'
-                  : connected
-                    ? 'loading'
-                    : connection === 'disconnected'
-                      ? 'unavailable'
-                      : 'awaitingSync',
-            )}
-          </Text>
-        }
+        ListEmptyComponent={emptyHint ? <Text tone="secondary">{emptyHint}</Text> : null}
         ListFooterComponent={
           connected && timeline?.next_before ? (
             <Action
@@ -252,22 +242,16 @@ export function BotThreadScreen({
       {mode && (
         <Sheet title={currentName} dismiss={() => setMode(undefined)}>
           {mode === 'rename' ? (
-            <>
-              <Field label={t('botName')} value={name} maxLength={80} onChangeText={setName} />
-              <Action
-                label={t('save')}
-                busy={busy}
-                tone="primary"
-                disabled={!name.trim()}
-                onPress={() =>
-                  run(async () => {
-                    await native.bot(generation, id, 'rename', name.trim());
-                    rename(name.trim());
-                    setMode(undefined);
-                  })
-                }
-              />
-            </>
+            <BotNameEditor
+              currentName={currentName}
+              busy={busy}
+              save={(name) =>
+                void run(async () => {
+                  await native.bot(generation, id, 'rename', name);
+                  setMode(undefined);
+                })
+              }
+            />
           ) : (
             <>
               <ProgressChoice home={home} bot={id} />
@@ -275,10 +259,8 @@ export function BotThreadScreen({
               <Row
                 title={t('rename')}
                 icon={Pencil}
-                onPress={() => {
-                  setName(currentName);
-                  setMode('rename');
-                }}
+                disabled={busy}
+                onPress={() => setMode('rename')}
               />
               <Row
                 title={t('stop')}
@@ -298,6 +280,53 @@ export function BotThreadScreen({
         </Sheet>
       )}
     </Page>
+  );
+}
+
+function BotNameEditor({
+  currentName,
+  busy,
+  save,
+}: {
+  currentName: string;
+  busy: boolean;
+  save: (name: string) => void;
+}) {
+  const { t } = useLanguage();
+  const [nameDraft, setNameDraft] = useState(currentName);
+  const [reviewedName, setReviewedName] = useState(currentName);
+  const proposedName = nameDraft.trim();
+  return (
+    <>
+      <Field label={t('botName')} value={nameDraft} maxLength={80} onChangeText={setNameDraft} />
+      {reviewedName !== currentName ? (
+        <>
+          <Text>{t('botNameConflict', { name: currentName })}</Text>
+          <Action
+            label={t('reviewNameDraft')}
+            disabled={busy}
+            tone="primary"
+            onPress={() => setReviewedName(currentName)}
+          />
+          <Action
+            label={t('useLatestName')}
+            disabled={busy}
+            onPress={() => {
+              setReviewedName(currentName);
+              setNameDraft(currentName);
+            }}
+          />
+        </>
+      ) : (
+        <Action
+          label={t('save')}
+          busy={busy}
+          tone="primary"
+          disabled={!proposedName || proposedName === currentName}
+          onPress={() => save(proposedName)}
+        />
+      )}
+    </>
   );
 }
 

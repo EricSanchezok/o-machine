@@ -4,8 +4,10 @@
 
 package dev.omachine.roamie.bridge
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -18,6 +20,8 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
+private const val ROAMIE_PACKAGE = "dev.omachine.roamie"
+
 /**
  * Opt in only on a muted emulator with a disposable full pairing, microphone permission
  * and an empty composer. This exercises the foreground APK, including the RN responder.
@@ -28,6 +32,12 @@ class RecordingGesturesTest {
     @Test fun cancelAndReleaseDoNotLeaveAnOpenMicrophone() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("recordingGestures") == "1")
         check(Build.HARDWARE == "ranchu") { "This probe requires the Android emulator" }
+        // Library instrumentation runs in the probe APK, separately from the installed app.
+        val packages = InstrumentationRegistry.getInstrumentation().context.packageManager
+        val permission = packages.checkPermission(Manifest.permission.RECORD_AUDIO, ROAMIE_PACKAGE)
+        check(permission == PackageManager.PERMISSION_GRANTED) {
+            "Grant microphone access to Roamie, then return to an empty composer"
+        }
         automation.serviceInfo = automation.serviceInfo.apply {
             flags = flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
@@ -110,7 +120,7 @@ class RecordingGesturesTest {
             check("Inputs dump:" in policy) { "Audio policy unavailable" }
             return Regex("active count: [1-9]").containsMatchIn(policy.substringAfter("Inputs dump:"))
         }
-        val status = shellOutput("cmd appops get dev.omachine.roamie RECORD_AUDIO")
+        val status = shellOutput("cmd appops get $ROAMIE_PACKAGE RECORD_AUDIO")
         check("RECORD_AUDIO:" in status) { "Microphone permission unavailable" }
         return "(running)" in status
     }
@@ -127,7 +137,7 @@ class RecordingGesturesTest {
     }
 
     private fun find(id: String, node: AccessibilityNodeInfo? = automation.rootInActiveWindow): AccessibilityNodeInfo? {
-        if (node == null || node.packageName?.toString() != "dev.omachine.roamie") return null
+        if (node == null || node.packageName?.toString() != ROAMIE_PACKAGE) return null
         if (node.viewIdResourceName == id && node.isVisibleToUser) return node
         for (index in 0 until node.childCount) find(id, node.getChild(index))?.let { return it }
         return null

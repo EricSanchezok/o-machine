@@ -8,6 +8,14 @@ import { verifySources } from '../../../scripts/verify-ui.mjs';
 
 const cases = [
   [
+    'name the state setter setNameDraft',
+    { 'features/chat/r.tsx': "const [nameDraft, rename] = useState('');" },
+  ],
+  [
+    'name the state setter setChoice',
+    { 'features/chat/r.tsx': 'const [choice, select] = React.useState<string>();' },
+  ],
+  [
     'import icons individually',
     { 'features/chat/r.tsx': "import { Send } from 'lucide-react-native';" },
   ],
@@ -113,6 +121,16 @@ for (const [index, [failure, files]] of cases.entries()) {
     );
   });
 }
+
+test('the setter convention only applies to paired React state bindings', () => {
+  const bindings = [
+    'const [firstEvent] = useState(0);',
+    'const [nameDraft, setNameDraft] = useState<string>();',
+    'const [selection, dispatch] = useReducer(reducer, initial);',
+    'const [pending, start] = useTransition();',
+  ];
+  assert.deepEqual(verifySources(new Map([['features/chat/r.tsx', bindings.join('\\n')]])), []);
+});
 
 test('allows a single icon and shared icon types', () => {
   const imports = [

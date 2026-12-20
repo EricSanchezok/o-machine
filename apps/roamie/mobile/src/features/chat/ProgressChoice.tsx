@@ -19,7 +19,7 @@ export function ProgressChoice({ home, bot }: { home: ActiveHome; bot: string | 
   const { run, busy } = useCommand();
   const { progress } = home;
   const reference = progress?.reference ?? null;
-  const [reviewing, review] = useState<string | null>();
+  const [reviewedReference, setReviewedReference] = useState<string | null>();
   const [widgetOnly, setWidgetOnly] = useState(false);
   const tracking = progress?.pairing === home.active && progress.bot_id === bot;
   if (tracking) {
@@ -38,13 +38,13 @@ export function ProgressChoice({ home, bot }: { home: ActiveHome; bot: string | 
       />
     );
   }
-  if (reviewing !== reference) {
+  if (reviewedReference !== reference) {
     return (
       <Row
         icon={Pin}
         title={t(progress ? 'trackInstead' : bot ? 'trackProgress' : 'trackMain')}
         detail={t('trackDuration')}
-        onPress={() => review(reference)}
+        onPress={() => setReviewedReference(reference)}
       />
     );
   }
@@ -61,7 +61,7 @@ export function ProgressChoice({ home, bot }: { home: ActiveHome; bot: string | 
         onPress={() =>
           run(async () => {
             const enabled = await native.pinProgress(home.session.generation, bot, reference);
-            review(undefined);
+            setReviewedReference(undefined);
             setWidgetOnly(!enabled);
           })
         }
@@ -73,12 +73,12 @@ export function ProgressChoice({ home, bot }: { home: ActiveHome; bot: string | 
           onPress={() =>
             run(async () => {
               await native.unpinProgress(progress.reference);
-              review(undefined);
+              setReviewedReference(undefined);
             })
           }
         />
       )}
-      <Action label={t('cancel')} disabled={busy} onPress={() => review(undefined)} />
+      <Action label={t('cancel')} disabled={busy} onPress={() => setReviewedReference(undefined)} />
     </View>
   );
 }

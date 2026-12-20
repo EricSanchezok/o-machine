@@ -36,7 +36,7 @@ type Selection = { list: TodoList; item: TodoItem };
 export function TodoScreen({ generation, target, back }: ServiceProps) {
   const { t } = useLanguage();
   const { namespace } = target;
-  const [selection, select] = useState<Selection>();
+  const [selection, setSelection] = useState<Selection>();
   const page = usePageCursor();
   const source = useResource(
     useCallback(
@@ -74,7 +74,7 @@ export function TodoScreen({ generation, target, back }: ServiceProps) {
                       ? CircleAlert
                       : Circle
                 }
-                onPress={editable ? () => select({ list, item }) : undefined}
+                onPress={editable ? () => setSelection({ list, item }) : undefined}
               />
             ))}
           </Group>
@@ -85,11 +85,11 @@ export function TodoScreen({ generation, target, back }: ServiceProps) {
         <EditTodo
           key={selection.list.revision}
           selection={selection}
-          reload={select}
+          reload={setSelection}
           loading={source.loading}
           retryRead={source.refresh}
           lists={source.value?.lists}
-          dismiss={() => select(undefined)}
+          dismiss={() => setSelection(undefined)}
           save={async (edit) => {
             try {
               await service(generation, namespace, 'update_todo', {

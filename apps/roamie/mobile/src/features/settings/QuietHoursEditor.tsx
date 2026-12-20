@@ -26,12 +26,13 @@ export function QuietHoursEditor({
   change: (next: QuietHours | null) => Promise<void>;
 }) {
   const { t } = useLanguage();
-  const [editing, edit] = useState<{ boundary: Boundary; value: number }>();
+  const [timeDraft, setTimeDraft] = useState<{ boundary: Boundary; value: number }>();
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   const conflict =
-    editing &&
+    timeDraft &&
     schedule &&
-    editing.value === schedule[editing.boundary === 'start_minute' ? 'end_minute' : 'start_minute'];
+    timeDraft.value ===
+      schedule[timeDraft.boundary === 'start_minute' ? 'end_minute' : 'start_minute'];
   return (
     <>
       <Group>
@@ -52,13 +53,15 @@ export function QuietHoursEditor({
               title={t('quietStart')}
               disabled={disabled}
               trailing={<Text>{clockTime(schedule.start_minute)}</Text>}
-              onPress={() => edit({ boundary: 'start_minute', value: schedule.start_minute })}
+              onPress={() =>
+                setTimeDraft({ boundary: 'start_minute', value: schedule.start_minute })
+              }
             />
             <Row
               title={t('quietEnd')}
               disabled={disabled}
               trailing={<Text>{clockTime(schedule.end_minute)}</Text>}
-              onPress={() => edit({ boundary: 'end_minute', value: schedule.end_minute })}
+              onPress={() => setTimeDraft({ boundary: 'end_minute', value: schedule.end_minute })}
             />
             {zone !== schedule.time_zone && (
               <Row
@@ -70,10 +73,10 @@ export function QuietHoursEditor({
           </>
         )}
       </Group>
-      {editing && schedule && (
+      {timeDraft && schedule && (
         <Sheet
-          title={t(editing.boundary === 'start_minute' ? 'quietStart' : 'quietEnd')}
-          dismiss={() => edit(undefined)}
+          title={t(timeDraft.boundary === 'start_minute' ? 'quietStart' : 'quietEnd')}
+          dismiss={() => setTimeDraft(undefined)}
         >
           <View
             style={{
@@ -85,7 +88,7 @@ export function QuietHoursEditor({
           >
             {(['hour', 'minute'] as const).map((unit, index) => {
               const adjust = (direction: 1 | -1) =>
-                edit({ ...editing, value: adjustTime(editing.value, unit, direction) });
+                setTimeDraft({ ...timeDraft, value: adjustTime(timeDraft.value, unit, direction) });
               return (
                 <View key={unit} style={{ alignItems: 'center', gap: space.medium }}>
                   <Action
@@ -95,7 +98,7 @@ export function QuietHoursEditor({
                     label={t(unit === 'hour' ? 'quietHourUp' : 'quietMinuteUp')}
                     onPress={() => adjust(1)}
                   />
-                  <Text variant="display">{clockTime(editing.value).split(':')[index]}</Text>
+                  <Text variant="display">{clockTime(timeDraft.value).split(':')[index]}</Text>
                   <Action
                     tone="surface"
                     iconOnly
@@ -113,8 +116,8 @@ export function QuietHoursEditor({
             disabled={!!conflict || disabled}
             label={t('save')}
             onPress={() => {
-              const next = { ...schedule, [editing.boundary]: editing.value };
-              edit(undefined);
+              const next = { ...schedule, [timeDraft.boundary]: timeDraft.value };
+              setTimeDraft(undefined);
               void change(next);
             }}
           />

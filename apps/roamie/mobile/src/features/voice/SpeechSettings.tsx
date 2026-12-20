@@ -39,15 +39,15 @@ export function SpeechSettings({
       return request(generation, 'speech_directory', { preferred });
     }, [generation, requested]),
   );
-  const [candidate, choose] = useState<{ namespace: string; voice: string }>();
+  const [voiceChoice, setVoiceChoice] = useState<{ namespace: string; voice: string }>();
   const [notice, setNotice] = useState<'changed' | 'unknownOutcome'>();
   const [playing, setPlaying] = useState(false);
   const service = directory.value?.selected;
   const voice =
-    candidate &&
-    service?.namespace === candidate.namespace &&
-    service.voices.includes(candidate.voice)
-      ? candidate.voice
+    voiceChoice &&
+    service?.namespace === voiceChoice.namespace &&
+    service.voices.includes(voiceChoice.voice)
+      ? voiceChoice.voice
       : (service?.saved_voice ?? service?.voice);
   const pendingRevision =
     service?.saved_revision !== service?.revision ? service?.saved_revision : null;
@@ -97,7 +97,7 @@ export function SpeechSettings({
                   voice: next,
                   revision,
                 });
-                choose(undefined);
+                setVoiceChoice(undefined);
               } catch (error) {
                 const failure = failureTitle(error);
                 if (failureCode(error) === 'stale_operation') setNotice('changed');
@@ -191,7 +191,7 @@ export function SpeechSettings({
                     if (playing) await stop();
                     await native.selectSpeech(generation, name);
                     setRequested(undefined);
-                    choose(undefined);
+                    setVoiceChoice(undefined);
                     setNotice(undefined);
                     directory.refresh();
                   })
@@ -232,7 +232,7 @@ export function SpeechSettings({
                 onPress={() =>
                   void run(async () => {
                     if (playing) await stop();
-                    choose({ namespace: service.namespace, voice: option });
+                    setVoiceChoice({ namespace: service.namespace, voice: option });
                     setNotice(undefined);
                   })
                 }

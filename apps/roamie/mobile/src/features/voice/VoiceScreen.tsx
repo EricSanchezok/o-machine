@@ -37,7 +37,7 @@ export function VoiceScreen({
   const { session } = home;
   const { run, busy } = useCommand();
   const audio = useAudio();
-  const [routesOpen, showRoutes] = useState(false);
+  const [routesOpen, setRoutesOpen] = useState(false);
   const [firstEvent] = useState(() => session.messages.at(-1)?.event_id);
   const active = session.voice.mode === 'hands_free';
   const captions = session.messages
@@ -87,7 +87,7 @@ export function VoiceScreen({
             iconOnly
             icon={Headphones}
             tone="surface"
-            onPress={() => showRoutes(true)}
+            onPress={() => setRoutesOpen(true)}
             disabled={!audio.routes.length}
           />
         </View>
@@ -146,14 +146,14 @@ export function VoiceScreen({
         ))}
       </ScrollView>
       {routesOpen && (
-        <Sheet title={t('route')} dismiss={() => showRoutes(false)}>
+        <Sheet title={t('route')} dismiss={() => setRoutesOpen(false)}>
           {audio.routes.map((item) => (
             <Row
               key={item.id}
               title={routeName(item.name)}
               detail={item.id === audio.route ? t('selected') : undefined}
               onPress={() => {
-                showRoutes(false);
+                setRoutesOpen(false);
                 command('route', item.id);
               }}
             />

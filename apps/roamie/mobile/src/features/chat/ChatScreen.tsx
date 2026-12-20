@@ -18,7 +18,7 @@ import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useMuted } from '../../bridge/audio';
 import { native, request } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
-import type { ActiveHome, DevicePreferences, Message } from '../../bridge/types';
+import type { ActiveHome, DevicePreferences, Message, Session } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Page, Sheet, useKeyboardLayout } from '../../design/primitives/Page';
@@ -47,6 +47,14 @@ type ChatProps = {
   voice: () => void;
 };
 
+function conversationStatus({ environment, history }: Session) {
+  if (environment.network === 'offline') return 'offline';
+  if (environment.data === 'disconnected') return 'reconnecting';
+  if (environment.data === 'connected' && history.synchronization !== 'current')
+    return 'awaitingSync';
+  return environment.data;
+}
+
 export function ChatScreen({
   home,
   visible,
@@ -64,7 +72,7 @@ export function ChatScreen({
   const showDialog = useDialog();
   const { run, busy } = useCommand();
   const editor = useEditor(home.active, null);
-  const [selected, select] = useState<Message>();
+  const [selectedMessage, setSelectedMessage] = useState<Message>();
   const { list, newestFirst, following, pause, anchorDetails, goToLatest, events } =
     useConversationList(messages);
   const muted = useMuted();
@@ -74,23 +82,16 @@ export function ChatScreen({
   const progressCount = turns.length + activeBots.length;
   const turnPlacements = placeTurns(session);
   const { rows: pendingRows } = outboxRows(pending, uploads);
-  const status =
-    environment.network === 'offline'
-      ? 'offline'
-      : environment.data === 'disconnected'
-        ? 'reconnecting'
-        : environment.data === 'connected' && session.history.synchronization !== 'current'
-          ? 'awaitingSync'
-          : environment.data;
+  const status = conversationStatus(session);
   const quote = useMemo(() => quoteLookup(messages, t('missingQuote')), [messages, t]);
   const earlierPage = session.history.earlier_page;
-  const [referenced, setReferenced] = useState<Message>();
+  const [referencedMessage, setReferencedMessage] = useState<Message>();
   const index = target ? newestFirst.findIndex((message) => message.event_id === target) : -1;
   useEffect(() => {
     if (!visible || !target) return;
     if (index >= 0) {
       if (index > 0) pause();
-      setReferenced(undefined);
+      setReferencedMessage(undefined);
       const frame = requestAnimationFrame(() => {
         if (index === 0) goToLatest();
         else list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.65 });
@@ -104,7 +105,7 @@ export function ChatScreen({
     void request(generation, 'quote', { event_id: target })
       .then((value) => {
         if (!current) return;
-        if (value) setReferenced(value);
+        if (value) setReferencedMessage(value);
         else showDialog(t('destinationUnavailable'));
       })
       .catch(() => {
@@ -164,7 +165,7 @@ export function ChatScreen({
           >
             <View style={{ alignItems: 'center', flexShrink: 1 }}>
               {!keyboard && !compact && (
-                <RoamieAvatar state={avatar} size={54} visible={visible && !selected} />
+                <RoamieAvatar state={avatar} size={54} visible={visible && !selectedMessage} />
               )}
               <Text variant="action" numberOfLines={1} ellipsizeMode="middle">
                 {machine.label}
@@ -200,7 +201,7 @@ export function ChatScreen({
           ref={list}
           inverted
           data={newestFirst}
-          onScrollToIndexFailed={({ index }) => setReferenced(newestFirst[index])}
+          onScrollToIndexFailed={({ index }) => setReferencedMessage(newestFirst[index])}
           keyExtractor={(item) => item.event_id}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
@@ -243,7 +244,7 @@ export function ChatScreen({
                 parts={item.parts}
                 interrupted={item.interrupted}
                 quote={quote(item.reply_to)}
-                open={() => select(item)}
+                open={() => setSelectedMessage(item)}
               />
               {turnPlacements
                 .filter(({ anchor }) => anchor === item.event_id)
@@ -363,16 +364,16 @@ export function ChatScreen({
             : undefined
         }
       />
-      {referenced && (
-        <Sheet title={t('main')} dismiss={() => setReferenced(undefined)}>
+      {referencedMessage && (
+        <Sheet title={t('main')} dismiss={() => setReferencedMessage(undefined)}>
           <MessageBody
             generation={generation}
-            user={referenced.role === 'user'}
-            parts={referenced.parts}
-            interrupted={referenced.interrupted}
+            user={referencedMessage.role === 'user'}
+            parts={referencedMessage.parts}
+            interrupted={referencedMessage.interrupted}
             open={() => {
-              select(referenced);
-              setReferenced(undefined);
+              setSelectedMessage(referencedMessage);
+              setReferencedMessage(undefined);
             }}
           />
           <Action
@@ -380,37 +381,37 @@ export function ChatScreen({
             icon={Reply}
             tone="primary"
             onPress={() => {
-              editor.reply(referenced.event_id);
-              setReferenced(undefined);
+              editor.reply(referencedMessage.event_id);
+              setReferencedMessage(undefined);
             }}
           />
         </Sheet>
       )}
-      {selected && (
-        <Sheet title={t('more')} dismiss={() => select(undefined)}>
+      {selectedMessage && (
+        <Sheet title={t('more')} dismiss={() => setSelectedMessage(undefined)}>
           <Row
             icon={Reply}
             title={t('reply')}
             onPress={() => {
-              editor.reply(selected.event_id);
-              select(undefined);
+              editor.reply(selectedMessage.event_id);
+              setSelectedMessage(undefined);
             }}
           />
           <Row
             icon={Copy}
             title={t('copyMessage')}
             onPress={() => {
-              select(undefined);
-              void run(() => native.copyText(messageText(selected.parts)));
+              setSelectedMessage(undefined);
+              void run(() => native.copyText(messageText(selectedMessage.parts)));
             }}
           />
-          {machine.control && selected.role === 'assistant' && (
+          {machine.control && selectedMessage.role === 'assistant' && (
             <Row
               icon={Volume2}
               title={t('readAloud')}
               onPress={() => {
-                select(undefined);
-                void run(() => native.voice(generation, 'read', selected.event_id));
+                setSelectedMessage(undefined);
+                void run(() => native.voice(generation, 'read', selectedMessage.event_id));
               }}
             />
           )}

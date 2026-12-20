@@ -66,6 +66,19 @@ function resolveInternal(source, target, paths) {
   );
 }
 
+function checkStateNames(node, report) {
+  if (!ts.isVariableDeclaration(node) || !ts.isArrayBindingPattern(node.name)) return;
+  const call = node.initializer;
+  if (!call || !ts.isCallExpression(call)) return;
+  const name = ts.isPropertyAccessExpression(call.expression) ? call.expression.name : call.expression;
+  if (!ts.isIdentifier(name) || name.text !== 'useState') return;
+  const [value, setter] = node.name.elements;
+  if (!value?.name || !setter?.name || !ts.isIdentifier(value.name)) return;
+  const stateName = value.name.text;
+  const expected = 'set' + stateName[0].toUpperCase() + stateName.slice(1);
+  if (setter.name.text !== expected) report(setter, 'name the state setter ' + expected);
+}
+
 function checkTargetSize(node, report) {
   if (
     ts.isPropertyAssignment(node) &&
@@ -240,6 +253,7 @@ function inspectFile(path, files, imports, errors) {
     ) {
       report(node, 'native bridge bypass');
     }
+    checkStateNames(node, report);
     checkPresentation(node, context);
     checkControl(node, context);
     if (ts.isImportDeclaration(node) && node.moduleSpecifier.text === 'react-native') {

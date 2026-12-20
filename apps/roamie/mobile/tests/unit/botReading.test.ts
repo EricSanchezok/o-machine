@@ -102,3 +102,50 @@ test('transient reconnect can keep an authorized page but cannot cross a Bot bou
   assert.equal(invalid.history, undefined);
   assert.equal(invalid.live, undefined);
 });
+
+test('a Bot retains its last observed name across retries without replaying a running status', () => {
+  const first = botReading(initialReading, { kind: 'snapshot', update });
+  const rename = { ...update, name: 'Night shift' };
+  const renamed = botReading(first, { kind: 'snapshot', update: rename });
+  assert.equal(renamed.name, 'Night shift');
+  const failed = botReading(renamed, { kind: 'failed' });
+  const reopened = botReading(failed, { kind: 'open' });
+  for (const state of [failed, reopened]) {
+    assert.equal(state.name, 'Night shift');
+    assert.equal(state.status, undefined);
+    assert.equal(state.live, undefined);
+  }
+  const recovered = botReading(reopened, {
+    kind: 'snapshot',
+    update: { ...rename, name: 'Morning shift', status: 'idle' },
+  });
+  assert.equal(recovered.name, 'Morning shift');
+  assert.equal(recovered.status, 'idle');
+});
+
+test('a closed Bot stays closed through missing metadata, retry and out-of-date snapshots', () => {
+  let state = botReading(initialReading, {
+    kind: 'snapshot',
+    update: { ...update, status: 'closed' },
+  });
+  for (const change of [
+    {
+      kind: 'snapshot',
+      update: {
+        ...update,
+        status: undefined,
+        name: undefined,
+        connection: 'disconnected',
+        timeline: undefined,
+      },
+    },
+    { kind: 'open' },
+    { kind: 'failed' },
+    { kind: 'open' },
+    { kind: 'snapshot', update },
+  ] as const) {
+    state = botReading(state, change);
+    assert.equal(state.status, 'closed');
+    assert.equal(state.name, 'Atlas');
+  }
+});

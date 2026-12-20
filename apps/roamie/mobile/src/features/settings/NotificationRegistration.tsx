@@ -57,12 +57,17 @@ export function NotificationRegistration({
     unavailable,
     message,
   } = notificationOptions(directory);
-  const [broker, selectBroker] = useState<string>();
-  const [channel, selectChannel] = useState<string | null>();
+  const [selectedNamespace, setSelectedNamespace] = useState<string>();
+  const [selectedChannel, setSelectedChannel] = useState<string | null>();
   const { device, permitted, transport } = directory;
-  const namespace = lockedNamespace ?? (brokers.length === 1 ? brokers[0].namespace : broker);
+  const namespace =
+    lockedNamespace ?? (brokers.length === 1 ? brokers[0].namespace : selectedNamespace);
   const distributor =
-    lockedChannel !== undefined ? lockedChannel : channels.length === 1 ? channels[0] : channel;
+    lockedChannel !== undefined
+      ? lockedChannel
+      : channels.length === 1
+        ? channels[0]
+        : selectedChannel;
   const relay = brokers.find((item) => item.namespace === namespace);
   const provider = directory.selectedProvider ?? device.provider;
   const waiting = busy || loading;
@@ -76,8 +81,8 @@ export function NotificationRegistration({
         onPress: () =>
           void run(async () => {
             const confirmed = await native.disableNotifications(generation);
-            selectChannel(undefined);
-            selectBroker(undefined);
+            setSelectedChannel(undefined);
+            setSelectedNamespace(undefined);
             refresh();
             if (!confirmed) showDialog(t('notificationDisabledLocally'));
           }),
@@ -113,7 +118,7 @@ export function NotificationRegistration({
                   accessibilityRole="radio"
                   accessibilityState={{ checked: selected }}
                   disabled={waiting}
-                  onPress={() => selectBroker(item.namespace)}
+                  onPress={() => setSelectedNamespace(item.namespace)}
                   trailing={selected ? check : undefined}
                 />
               );
@@ -146,7 +151,7 @@ export function NotificationRegistration({
                   accessibilityRole="radio"
                   accessibilityState={{ checked: selected }}
                   disabled={waiting}
-                  onPress={() => selectChannel(id)}
+                  onPress={() => setSelectedChannel(id)}
                   trailing={selected ? check : undefined}
                 />
               );

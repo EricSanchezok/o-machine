@@ -59,11 +59,17 @@ export const initialReading: Reading = { connection: 'connecting', viewport: 0 }
 // the live tail. None of those transitions may revive the old browsing copy.
 export function botReading(previous: Reading, change: Change): Reading {
   const next = previous.viewport + 1;
+  // A new observer owns its history. The last known title and permanent closure
+  // belong to this Bot, even between observers.
+  const identity = {
+    name: previous.name,
+    status: previous.status === 'closed' ? previous.status : undefined,
+  };
   switch (change.kind) {
     case 'open':
-      return { ...initialReading, viewport: next };
+      return { ...identity, connection: 'connecting', viewport: next };
     case 'failed':
-      return { connection: 'disconnected', viewport: next };
+      return { ...identity, connection: 'disconnected', viewport: next };
     case 'latest':
       return { ...previous, history: undefined, viewport: next };
     case 'earlier':
@@ -77,13 +83,15 @@ export function botReading(previous: Reading, change: Change): Reading {
         return previous;
       return { ...previous, history: change.page, viewport: next };
     case 'snapshot': {
-      const { name, status, connection, generation, bot, timeline } = change.update;
+      const { connection, generation, bot, timeline } = change.update;
+      const name = change.update.name ?? identity.name;
+      const status = identity.status ?? change.update.status;
       if (connection === 'disconnected' || !timeline) {
         return { name, status, connection, viewport: next };
       }
       const live: Timeline = JSON.parse(timeline);
       if (live.generation !== generation || live.bot_id !== bot) {
-        return { connection: 'disconnected', viewport: next };
+        return { ...identity, connection: 'disconnected', viewport: next };
       }
       return { ...previous, live, name, status, connection };
     }

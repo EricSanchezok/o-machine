@@ -207,6 +207,12 @@ export const messages = {
     'This asks the machine to stop. Actions already completed may remain.',
     '将请求机器停止执行，已完成的操作可能仍会生效。',
   ],
+  botNameConflict: [
+    'Another device changed the name to “{name}”. Your draft is still here.',
+    '另一台设备已将名称改为「{name}」。你的输入已保留。',
+  ],
+  reviewNameDraft: ['Keep editing my draft', '继续编辑我的草稿'],
+  useLatestName: ['Use the latest name', '使用最新名称'],
   botChanged: [
     'The Bot changed. Check its current work before trying again.',
     'Bot 的状态或名称已变更，请查看最新情况后再试。',
@@ -643,6 +649,10 @@ export const messages = {
   botInputExtension: ['Extension input', '扩展输入'],
   messageHint: ['Message', '发消息'],
   selectedFiles: ['Attachments · {count}', '附件 · {count}'],
+  botHistoryOffline: [
+    'History will be available after reconnecting.',
+    '重新连接后可查看历史消息。',
+  ],
   botDraftOffline: [
     'You can edit your draft here and send it after reconnecting.',
     '可以继续写草稿，重连后再发送。',

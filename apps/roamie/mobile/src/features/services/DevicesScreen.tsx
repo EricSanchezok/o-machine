@@ -27,7 +27,7 @@ export function DevicesScreen({ generation, target, back }: ServiceProps) {
   const { t, language } = useLanguage();
   const { namespace } = target;
   const { run, busy } = useCommand();
-  const [device, inspect] = useState<BodySession>();
+  const [selectedSession, setSelectedSession] = useState<BodySession>();
   const source = useResource(
     useCallback(() => service(generation, namespace, 'list_devices'), [generation, namespace]),
   );
@@ -53,7 +53,7 @@ export function DevicesScreen({ generation, target, back }: ServiceProps) {
               target.actions.includes('session.inspect')
                 ? () =>
                     run(async () =>
-                      inspect(
+                      setSelectedSession(
                         await service(generation, namespace, 'inspect_device', {
                           body_id: item.body_id,
                         }),
@@ -64,21 +64,25 @@ export function DevicesScreen({ generation, target, back }: ServiceProps) {
           />
         ))}
       </Group>
-      {device && (
-        <Sheet title={t('deviceSession')} dismiss={() => inspect(undefined)}>
-          <Text variant="title">{device.display_name}</Text>
+      {selectedSession && (
+        <Sheet title={t('deviceSession')} dismiss={() => setSelectedSession(undefined)}>
+          <Text variant="title">{selectedSession.display_name}</Text>
           <Text variant="detail" tone="secondary">
-            {[device.kind_label, device.body_id].filter(Boolean).join(' · ')}
+            {[selectedSession.kind_label, selectedSession.body_id].filter(Boolean).join(' · ')}
           </Text>
-          <Text>{summary(device)}</Text>
-          {device.safety_locked && device.state !== 'safety_locked' && (
+          <Text>{summary(selectedSession)}</Text>
+          {selectedSession.safety_locked && selectedSession.state !== 'safety_locked' && (
             <Text tone="danger">{t('deviceSafetyLocked')}</Text>
           )}
-          {device.bound_bot_id && <Text>{t('deviceBot', { bot: device.bound_bot_id })}</Text>}
-          <Text>{t('deviceSteps', { count: device.total_steps })}</Text>
-          {!!device.last_perception_at_ms && (
+          {selectedSession.bound_bot_id && (
+            <Text>{t('deviceBot', { bot: selectedSession.bound_bot_id })}</Text>
+          )}
+          <Text>{t('deviceSteps', { count: selectedSession.total_steps })}</Text>
+          {!!selectedSession.last_perception_at_ms && (
             <Text variant="detail">
-              {t('deviceLastSeen', { time: formatMoment(device.last_perception_at_ms, language) })}
+              {t('deviceLastSeen', {
+                time: formatMoment(selectedSession.last_perception_at_ms, language),
+              })}
             </Text>
           )}
         </Sheet>

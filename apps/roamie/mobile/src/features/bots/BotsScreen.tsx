@@ -35,7 +35,7 @@ export function BotsScreen({
   const { t, language } = useLanguage();
   const { colors } = useTheme();
   const { width, fontScale } = useWindowDimensions();
-  const [creating, create] = useState(false);
+  const [creationOpen, setCreationOpen] = useState(false);
   const [name, setName] = useState('');
   const [role, setRole] = useState('');
   const [search, setSearch] = useState('');
@@ -61,7 +61,7 @@ export function BotsScreen({
           iconOnly
           icon={Plus}
           tone="primary"
-          onPress={() => create(true)}
+          onPress={() => setCreationOpen(true)}
         />
       }
     >
@@ -120,8 +120,8 @@ export function BotsScreen({
           onPress={loadMore}
         />
       )}
-      {creating && (
-        <Sheet title={t('newBot')} dismiss={() => create(false)}>
+      {creationOpen && (
+        <Sheet title={t('newBot')} dismiss={() => setCreationOpen(false)}>
           <Field label={t('botName')} value={name} maxLength={80} onChangeText={setName} />
           <Field
             label={t('botRole')}
@@ -142,7 +142,7 @@ export function BotsScreen({
                   name: name.trim(),
                   role: role.trim(),
                 });
-                create(false);
+                setCreationOpen(false);
                 setName('');
                 setRole('');
                 open(bot);

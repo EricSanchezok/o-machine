@@ -23,7 +23,7 @@ test('the bundled Expo template matches the React and React Native packages', ()
   const catalog = require(join(directory, 'bundledNativeModules.json'));
   const app = require('../../package.json');
   for (const name of ['react', 'react-native']) {
-    const installed = require(name + '/package.json').version;
+    const installed = require(`${name}/package.json`).version;
     assert.equal(app.dependencies[name], installed);
     assert.equal(catalog[name], installed);
     assert.equal(template.dependencies[name], installed);

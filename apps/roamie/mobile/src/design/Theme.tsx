@@ -18,17 +18,17 @@ export function ThemeProvider({
 }: PropsWithChildren<{ preference: Appearance }>) {
   const system = useColorScheme();
   const dark = (preference === 'system' ? system : preference) === 'dark';
-  const [reduceMotion, setReduced] = useState(true);
+  const [reduceMotion, setReduceMotion] = useState(true);
   useEffect(() => {
     // An event from Settings takes precedence over an older, in-flight snapshot.
     let awaitingSnapshot = true;
     const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', (enabled) => {
       awaitingSnapshot = false;
-      setReduced(enabled);
+      setReduceMotion(enabled);
     });
     void AccessibilityInfo.isReduceMotionEnabled().then(
       (enabled) => {
-        if (awaitingSnapshot) setReduced(enabled);
+        if (awaitingSnapshot) setReduceMotion(enabled);
       },
       () => {},
     );
