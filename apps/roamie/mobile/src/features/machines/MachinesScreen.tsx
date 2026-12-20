@@ -3,11 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { Check, Plus, Trash2 } from 'lucide-react-native';
-import { Alert, View } from 'react-native';
+import { View } from 'react-native';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { Home, Machine } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
+import { useDialog } from '../../design/primitives/Dialog';
 import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
@@ -26,10 +27,11 @@ export function MachinesScreen({
   selected: () => void;
 }) {
   const { t } = useLanguage();
+  const showDialog = useDialog();
   const { colors } = useTheme();
   const { run, busy } = useCommand();
   function remove(machine: Machine) {
-    Alert.alert(t('disconnect'), t('removeConfirmation', { name: machine.display_name }), [
+    showDialog(t('disconnect'), t('removeConfirmation', { name: machine.display_name }), [
       { text: t('cancel'), style: 'cancel' },
       {
         text: t('remove'),

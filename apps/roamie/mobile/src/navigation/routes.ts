@@ -4,6 +4,7 @@
 
 export type Destination =
   | 'machines'
+  | 'machineSettings'
   | 'settings'
   | 'diagnostics'
   | 'voice'

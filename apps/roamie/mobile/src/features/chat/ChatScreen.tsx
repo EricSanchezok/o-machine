@@ -18,13 +18,14 @@ import {
   Volume2,
 } from 'lucide-react-native';
 import { useRef, useState } from 'react';
-import { Alert, FlatList, View } from 'react-native';
+import { FlatList, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useMuted } from '../../bridge/audio';
 import { native, request } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, DevicePreferences, Message, Part, Turn } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
+import { useDialog } from '../../design/primitives/Dialog';
 import { Page, Sheet } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
@@ -56,6 +57,7 @@ export function ChatScreen({
   const { session, machine, bots, uploads } = home;
   const { generation, avatar, environment, messages, pending, turns } = session;
   const { t } = useLanguage();
+  const showDialog = useDialog();
   const { run, busy } = useCommand();
   const editor = useEditor(generation, null);
   const [selected, select] = useState<Message>();
@@ -233,7 +235,7 @@ export function ChatScreen({
                           iconOnly
                           label={t('discard')}
                           onPress={() =>
-                            Alert.alert(t('discard'), t('discardMessage'), [
+                            showDialog(t('discard'), t('discardMessage'), [
                               { text: t('cancel'), style: 'cancel' },
                               {
                                 text: t('discard'),
@@ -379,6 +381,7 @@ export function ChatScreen({
 }
 
 export function Progress({ turn, generation }: { turn: Turn; generation: string }) {
+  const showDialog = useDialog();
   const { t } = useLanguage();
   const { colors } = useTheme();
   const [expanded, expand] = useState(false);
@@ -410,7 +413,7 @@ export function Progress({ turn, generation }: { turn: Turn; generation: string 
             busy={busy}
             label={t('stop')}
             onPress={() =>
-              Alert.alert(t('stopTurn'), t('stopWarning'), [
+              showDialog(t('stopTurn'), t('stopWarning'), [
                 { text: t('cancel'), style: 'cancel' },
                 {
                   text: t('stop'),

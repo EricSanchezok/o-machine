@@ -4,13 +4,13 @@
 
 import {
   Activity,
-  AudioLines,
   Bot,
   Boxes,
   ChevronRight,
   MessagesSquare,
   MonitorSmartphone,
   Settings,
+  SlidersHorizontal,
   Stethoscope,
 } from 'lucide-react-native';
 import type { ActiveHome } from '../bridge/types';
@@ -56,7 +56,11 @@ export function SideMenu({
       </Group>
       <Group>
         {machine.control && (
-          <Row title={t('voice')} icon={AudioLines} onPress={() => open('speech')} />
+          <Row
+            title={t('machineSettings')}
+            icon={SlidersHorizontal}
+            onPress={() => open('machineSettings')}
+          />
         )}
         <Row title={t('diagnostics')} icon={Stethoscope} onPress={() => open('diagnostics')} />
         <Row title={t('settings')} icon={Settings} onPress={() => open('settings')} />

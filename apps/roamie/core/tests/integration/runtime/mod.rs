@@ -91,5 +91,6 @@ mod media;
 mod media_links;
 mod recovery;
 mod resilience;
+mod services;
 mod uploads;
 mod voice;

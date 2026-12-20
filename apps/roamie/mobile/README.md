@@ -21,6 +21,17 @@ Roamie opens on a conversation. A person can keep reading while a task runs, sen
 - Hold to dictate a message, or choose a recording to send the original voice. A tap on the conversation control opens hands-free mode. Keep the transcript, selected route, mute and end controls accessible throughout. Speaking over a reply stops that local playback. The server may still be working.
 - In a service, select the instance before an operation. Show intended and current values, machine name and shared impact for settings. Read current values again before applying changes. On conflict, show the new value. On an uncertain response, check the result before proposing another write.
 
+The directory resolves extensions and remote services from live Control metadata. The bridge accepts a closed set of typed operations and checks the selected namespace, contract and action on every call. An unknown contract has a read-only details page. A Data-only pairing cannot open management operations.
+
+| Area | Available actions | Write protection |
+| --- | --- | --- |
+| Machine | Select the default route or model, override or inherit the Bot model, preview and select a shared voice | Confirm the machine, recheck the original value, patch one field and read back. Configuration has no server-side compare-and-set. |
+| To-do | Browse by Bot, edit the title, note and status | Supply the list revision. Preserve references and leave the edit open on conflict. |
+| Schedule | Browse active and paused jobs, pause or resume an ordinary job | Recheck the identifier, update time, status and owner. Managed jobs are read-only. |
+| Memory | Browse recent entries, search and inspect | No impersonation or historical reads |
+| MCP | Inspect servers and mounted or filtered tools | No remote process controls, arguments or credentials |
+| Devices | Inspect sessions and controller state | No actuator commands |
+
 ## Presentation
 
 A centered Luce sphere with two contrasting eyes identifies the conversation. Invert the black sphere in dark mode. Enlarge it only during hands-free interaction. Keep the reading column quiet, with high contrast for text and the primary composition action. Reserve color for actionable state. A failed or pending state also has text. Screen readers announce the purpose of every icon-only action.

@@ -13,13 +13,14 @@ import {
   X,
 } from 'lucide-react-native';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, ScrollView, View } from 'react-native';
+import { ScrollView, View } from 'react-native';
 import { native } from '../../bridge/client';
 import type { Editor } from '../../bridge/editor';
 import { useCommand } from '../../bridge/operations';
 import type { InputSource, LocalFile } from '../../bridge/types';
 import { Attachment } from '../../design/media/Attachments';
 import { Action, Row } from '../../design/primitives/Action';
+import { useDialog } from '../../design/primitives/Dialog';
 import { Field } from '../../design/primitives/Field';
 import { Sheet } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
@@ -53,6 +54,7 @@ export function Composer(props: ComposerProps) {
   const { generation, bot, editor, control, quote, locked, voice, voiceInput, text } = props;
   const { colors } = useTheme();
   const { t, language } = useLanguage();
+  const showDialog = useDialog();
   const { busy, run } = useCommand();
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [picking, setPicking] = useState(false);
@@ -174,7 +176,7 @@ export function Composer(props: ComposerProps) {
             <Action
               label={t('reloadDraft')}
               onPress={() =>
-                Alert.alert(t('replaceDraft'), undefined, [
+                showDialog(t('replaceDraft'), undefined, [
                   { text: t('cancel'), style: 'cancel' },
                   { text: t('reloadDraft'), onPress: () => run(props.reload) },
                 ])

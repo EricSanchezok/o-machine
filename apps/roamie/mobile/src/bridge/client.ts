@@ -4,6 +4,7 @@
 
 import { type NativeModule, requireNativeModule } from 'expo';
 import type { Request } from './actions';
+import type { ServiceOperations } from './services';
 import type {
   AudioState,
   BotCommand,
@@ -80,6 +81,21 @@ declare class CoreBridge extends NativeModule<Events> {
 export const native = requireNativeModule<CoreBridge>('RoamieCoreBridge');
 export const request: Request = async (generation, action, ...args) =>
   JSON.parse(await native.screenAction(generation, JSON.stringify({ action, ...args[0] })));
+
+export async function service<K extends keyof ServiceOperations>(
+  generation: string,
+  namespace: string,
+  kind: K,
+  ...args: ServiceOperations[K][0] extends undefined ? [] : [ServiceOperations[K][0]]
+): Promise<ServiceOperations[K][1]> {
+  const operation = { kind, ...args[0] };
+  return JSON.parse(
+    await native.screenAction(
+      generation,
+      JSON.stringify({ action: 'service', namespace, operation }),
+    ),
+  );
+}
 
 export async function readHome(): Promise<Home> {
   return JSON.parse(await native.readHome());

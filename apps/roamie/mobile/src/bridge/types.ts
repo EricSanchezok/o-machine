@@ -174,3 +174,10 @@ export type VoiceCommand =
   | 'stop';
 export type BotCommand =
   'open' | 'leave' | 'earlier' | 'latest' | 'rename' | 'stop' | 'close' | 'release';
+
+export type ModelSlot = 'default' | 'bot';
+export type ModelSettings = {
+  default_model: string;
+  bot_model: string | null;
+  choices: { model_ids: string[]; route_aliases: string[] };
+};

@@ -2,25 +2,51 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { AudioLines, Boxes, RefreshCw } from 'lucide-react-native';
+import {
+  AudioLines,
+  Boxes,
+  Brain,
+  CalendarClock,
+  ListChecks,
+  Monitor,
+  Network,
+  RefreshCw,
+} from 'lucide-react-native';
 import { useCallback } from 'react';
 import { ActivityIndicator } from 'react-native';
 import { request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
 import { useResource } from '../../bridge/operations';
+import { serviceKind } from '../../bridge/services';
+import type { Service } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { useLanguage } from '../../i18n/Language';
+import { DevicesScreen } from './DevicesScreen';
+import { MemoryScreen } from './MemoryScreen';
+import { ScheduleScreen } from './ScheduleScreen';
+import { ServersScreen } from './ServersScreen';
+import type { ServiceProps } from './ServicePage';
+import { TodoScreen } from './TodoScreen';
+
+const icons = {
+  speech: AudioLines,
+  todo: ListChecks,
+  scheduler: CalendarClock,
+  memory: Brain,
+  mcp: Network,
+  embodied: Monitor,
+};
 
 export function ServicesScreen({
   generation,
   back,
-  speech,
+  open,
 }: {
   generation: string;
   back: () => void;
-  speech: () => void;
+  open: (service: Service) => void;
 }) {
   const { t } = useLanguage();
   const catalog = useResource(useCallback(() => request(generation, 'extensions'), [generation]));
@@ -35,22 +61,47 @@ export function ServicesScreen({
       {!catalog.loading && catalog.value?.length === 0 && (
         <Text tone="secondary">{t('extensionsEmpty')}</Text>
       )}
-      {catalog.value?.map((service) => {
-        const voice = service.interface.startsWith('speech@1.');
-        return (
-          <Group key={service.namespace}>
+      <Group>
+        {catalog.value?.map((service) => {
+          const kind = serviceKind(service);
+          return (
             <Row
-              title={service.namespace}
-              icon={voice ? AudioLines : Boxes}
-              detail={[
-                service.interface,
-                t('actionsCount', { count: service.actions.length }),
-              ].join(' · ')}
-              onPress={voice ? speech : undefined}
+              key={service.namespace}
+              title={kind ? t(kind) : service.namespace}
+              detail={kind ? service.namespace : service.interface}
+              icon={kind ? icons[kind] : Boxes}
+              onPress={() => open(service)}
             />
-          </Group>
-        );
-      })}
+          );
+        })}
+      </Group>
     </Page>
   );
+}
+
+export function ServiceScreen(props: ServiceProps) {
+  const { t } = useLanguage();
+  const { target, back } = props;
+  switch (serviceKind(target)) {
+    case 'todo':
+      return <TodoScreen {...props} />;
+    case 'scheduler':
+      return <ScheduleScreen {...props} />;
+    case 'memory':
+      return <MemoryScreen {...props} />;
+    case 'embodied':
+      return <DevicesScreen {...props} />;
+    case 'mcp':
+      return <ServersScreen {...props} />;
+    default:
+      return (
+        <Page title={t('serviceInfo')} back={back}>
+          <Text variant="title">{target.namespace}</Text>
+          <Text>{target.interface}</Text>
+          <Text tone="secondary">{t('serviceUnavailable')}</Text>
+          <Text>{t('actionsCount', { count: target.actions.length })}</Text>
+          <Text selectable>{target.actions.join(' · ')}</Text>
+        </Page>
+      );
+  }
 }

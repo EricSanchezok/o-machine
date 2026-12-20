@@ -4,11 +4,12 @@
 
 import { Mic } from 'lucide-react-native';
 import { useContext, useEffect, useRef } from 'react';
-import { Alert, AppState, type GestureResponderEvent, useWindowDimensions } from 'react-native';
+import { AppState, type GestureResponderEvent, useWindowDimensions } from 'react-native';
 import { native } from '../../bridge/client';
 import { ReportFailure } from '../../bridge/operations';
 import type { DevicePreferences } from '../../bridge/types';
 import { Action } from '../../design/primitives/Action';
+import { useDialog } from '../../design/primitives/Dialog';
 import { size } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 
@@ -25,6 +26,7 @@ interface HoldProps {
 
 export function HoldToTalk({ generation, input, state, feedback, disabled }: HoldProps) {
   const { t } = useLanguage();
+  const showDialog = useDialog();
   const { height, width } = useWindowDimensions();
   const report = useContext(ReportFailure);
   const origin = useRef({ x: 0, y: 0 });
@@ -102,7 +104,7 @@ export function HoldToTalk({ generation, input, state, feedback, disabled }: Hol
       onPressIn={({ nativeEvent }) => {
         origin.current = { x: nativeEvent.pageX, y: nativeEvent.pageY };
       }}
-      onPress={() => Alert.alert(label, t('release'))}
+      onPress={() => showDialog(label, t('release'))}
       onLongPress={start}
       delayLongPress={220}
       onTouchMove={(event) => {

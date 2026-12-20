@@ -35,6 +35,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 proto = { workspace = true, features = ["verify"] }
 sdk = { workspace = true, features = ["client"] }
+# The service contracts compile without any host process, extension CLI or tool registration.
+om-ext-embodied = { path = "../../../extensions/embodied", default-features = false }
+om-ext-mcp = { path = "../../../extensions/mcp", default-features = false }
+om-ext-memory = { path = "../../../extensions/memory", default-features = false }
+om-ext-scheduler = { path = "../../../extensions/scheduler", default-features = false }
+om-ext-todo = { path = "../../../extensions/todo", default-features = false }
 om-ext-speech = { path = "../../../extensions/speech", default-features = false, features = ["client"] }
 
 [dev-dependencies]

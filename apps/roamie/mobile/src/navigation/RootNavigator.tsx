@@ -3,12 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { useCallback, useEffect, useState } from 'react';
-import { Alert, BackHandler, View } from 'react-native';
+import { BackHandler, View } from 'react-native';
 import { publishAudio } from '../bridge/audio';
 import { native } from '../bridge/client';
 import { failureCode, failureTitle } from '../bridge/failure';
 import { connectedHome } from '../bridge/home';
 import { ReportFailure, useCommand } from '../bridge/operations';
+import { serviceKind } from '../bridge/services';
 import type {
   ActiveHome,
   Bot,
@@ -16,7 +17,9 @@ import type {
   ExternalEntry,
   Home,
   SavePreference,
+  Service,
 } from '../bridge/types';
+import { useDialog } from '../design/primitives/Dialog';
 import { ActivityScreen } from '../features/bots/ActivityScreen';
 import { BotsScreen } from '../features/bots/BotsScreen';
 import { BotThreadScreen } from '../features/chat/BotThreadScreen';
@@ -25,8 +28,9 @@ import { ChatScreen } from '../features/chat/ChatScreen';
 import { ShareScreen } from '../features/chat/ShareScreen';
 import { MachinesScreen } from '../features/machines/MachinesScreen';
 import { OnboardingScreen } from '../features/onboarding/OnboardingScreen';
-import { ServicesScreen } from '../features/services/ServicesScreen';
+import { ServiceScreen, ServicesScreen } from '../features/services/ServicesScreen';
 import { DiagnosticsScreen } from '../features/settings/DiagnosticsScreen';
+import { MachineSettings } from '../features/settings/MachineSettings';
 import { PreferencesScreen } from '../features/settings/PreferencesScreen';
 import { SpeechSettings } from '../features/voice/SpeechSettings';
 import { VoiceScreen } from '../features/voice/VoiceScreen';
@@ -34,7 +38,7 @@ import { useLanguage } from '../i18n/Language';
 import type { Destination } from './routes';
 import { SideMenu } from './SideMenu';
 
-type Route = Destination | { bot: Bot };
+type Route = Destination | { bot: Bot } | { service: Service };
 interface NavigatorProps {
   home: Home;
   visible: boolean;
@@ -47,11 +51,12 @@ interface NavigatorProps {
 export function RootNavigator(props: NavigatorProps) {
   const { home, visible, entry, consumeEntry } = props;
   const { t } = useLanguage();
+  const showDialog = useDialog();
   const [adding, setAdding] = useState(false);
   const report = useCallback(
     (error: unknown) => {
       if (failureCode(error) === 'operation_cancelled') return;
-      Alert.alert(
+      showDialog(
         t(failureTitle(error)),
         undefined,
         failureCode(error) === 'permission_required'
@@ -62,7 +67,7 @@ export function RootNavigator(props: NavigatorProps) {
           : undefined,
       );
     },
-    [t],
+    [t, showDialog],
   );
 
   useEffect(() => {
@@ -76,9 +81,9 @@ export function RootNavigator(props: NavigatorProps) {
   useEffect(() => {
     if (entry?.kind === 'unavailable') {
       consumeEntry();
-      Alert.alert(t('entryUnavailable'));
+      showDialog(t('entryUnavailable'));
     }
-  }, [entry, consumeEntry, t]);
+  }, [entry, consumeEntry, t, showDialog]);
   const active = connectedHome(home);
   function finishPairing() {
     setAdding(false);
@@ -186,6 +191,8 @@ function ConversationNavigator({
         return <ChannelsScreen generation={generation} back={back} />;
       case 'diagnostics':
         return <DiagnosticsScreen home={home} back={back} />;
+      case 'machineSettings':
+        return <MachineSettings home={home} back={back} speech={() => open('speech')} />;
       case 'settings':
         return (
           <PreferencesScreen
@@ -196,7 +203,13 @@ function ConversationNavigator({
           />
         );
       case 'services':
-        return <ServicesScreen generation={generation} back={back} speech={() => open('speech')} />;
+        return (
+          <ServicesScreen
+            generation={generation}
+            back={back}
+            open={(service) => open({ service })}
+          />
+        );
       case 'speech':
         return <SpeechSettings home={home} back={back} />;
       case 'voice':
@@ -211,6 +224,18 @@ function ConversationNavigator({
           />
         );
       default:
+        if ('service' in route) {
+          if (serviceKind(route.service) === 'speech')
+            return <SpeechSettings home={home} back={back} instance={route.service.namespace} />;
+          return (
+            <ServiceScreen
+              generation={generation}
+              target={route.service}
+              machineName={home.machine.display_name}
+              back={back}
+            />
+          );
+        }
         return <BotThreadScreen generation={generation} bot={route.bot} back={back} />;
     }
   }

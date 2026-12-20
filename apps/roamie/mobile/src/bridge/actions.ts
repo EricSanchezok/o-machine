@@ -8,6 +8,8 @@ import type {
   Channel,
   Draft,
   Message,
+  ModelSettings,
+  ModelSlot,
   Service,
   SpeechDirectory,
   SpeechProfile,
@@ -36,6 +38,11 @@ export type ScreenActions = {
     { messages: Message[]; next_before: string | null },
   ];
   extensions: [undefined, Service[]];
+  model_settings: [undefined, ModelSettings];
+  change_model: [
+    { slot: ModelSlot; expected: string | null; target: string | null },
+    { settings: ModelSettings; confirmed: boolean },
+  ];
   speech_directory: [{ preferred: string | null }, SpeechDirectory];
   change_shared_voice: [{ namespace: string; revision: string; voice: string }, SpeechProfile];
   context: [undefined, { usage_percent: number | null; has_compacted_history: boolean }];

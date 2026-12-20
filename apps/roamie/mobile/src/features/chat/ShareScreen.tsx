@@ -4,12 +4,13 @@
 
 import { Check, MessagesSquare, Monitor, Send, X } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
-import { Alert, BackHandler, View } from 'react-native';
+import { BackHandler, View } from 'react-native';
 import { native, request } from '../../bridge/client';
 import { useCommand, useResource } from '../../bridge/operations';
 import type { ActiveHome, Bot, BotCursor, ExternalEntry } from '../../bridge/types';
 import { Attachment } from '../../design/media/Attachments';
 import { Action, Row } from '../../design/primitives/Action';
+import { useDialog } from '../../design/primitives/Dialog';
 import { Page, Sheet } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
@@ -24,6 +25,7 @@ interface ShareProps {
 
 export function ShareScreen({ home, share, close }: ShareProps) {
   const { t, language } = useLanguage();
+  const showDialog = useDialog();
   const {
     machine,
     session: { generation },
@@ -58,7 +60,7 @@ export function ShareScreen({ home, share, close }: ShareProps) {
   }, [sheet, cancel, dismiss]);
 
   function confirm() {
-    Alert.alert(
+    showDialog(
       t('shareWith', { name: recipient, machine: machine.display_name }),
       machine.machine_id,
       [
@@ -72,7 +74,7 @@ export function ShareScreen({ home, share, close }: ShareProps) {
                 close(bot);
               } catch {
                 close();
-                Alert.alert(t('shareFailed'));
+                showDialog(t('shareFailed'));
               }
             }),
         },

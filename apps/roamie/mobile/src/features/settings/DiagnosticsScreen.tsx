@@ -4,12 +4,13 @@
 
 import { HardDrive, RefreshCw, Share2 } from 'lucide-react-native';
 import { useCallback } from 'react';
-import { Alert, View } from 'react-native';
+import { View } from 'react-native';
 import { native, request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
 import { useCommand, useResource } from '../../bridge/operations';
 import type { ActiveHome } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
+import { useDialog } from '../../design/primitives/Dialog';
 import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
@@ -17,6 +18,7 @@ import { useLanguage } from '../../i18n/Language';
 
 export function DiagnosticsScreen({ home, back }: { home: ActiveHome; back: () => void }) {
   const { t, language } = useLanguage();
+  const showDialog = useDialog();
   const { run, busy } = useCommand();
   const { generation, environment, pending } = home.session;
   const control = environment.planes.control;
@@ -28,7 +30,7 @@ export function DiagnosticsScreen({ home, back }: { home: ActiveHome; back: () =
   );
   const percent = usage.value?.usage_percent;
   function clear() {
-    Alert.alert(t('cache'), t('clearConfirm'), [
+    showDialog(t('cache'), t('clearConfirm'), [
       { text: t('cancel'), style: 'cancel' },
       {
         text: t('clearCache'),
@@ -36,7 +38,7 @@ export function DiagnosticsScreen({ home, back }: { home: ActiveHome; back: () =
         onPress: () =>
           void run(async () => {
             await request(generation, 'clear_cache');
-            Alert.alert(t('cacheCleared'));
+            showDialog(t('cacheCleared'));
           }),
       },
     ]);

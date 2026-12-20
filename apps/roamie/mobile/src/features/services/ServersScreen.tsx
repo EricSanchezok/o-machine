@@ -1,0 +1,89 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { useCallback, useState } from 'react';
+import { View } from 'react-native';
+import { service } from '../../bridge/client';
+import { useCommand, useResource } from '../../bridge/operations';
+import type { ServerState, ServiceOperations } from '../../bridge/services';
+import { Row } from '../../design/primitives/Action';
+import { Group, Sheet } from '../../design/primitives/Page';
+import { Text } from '../../design/primitives/Text';
+import { space } from '../../design/tokens';
+import { useLanguage } from '../../i18n/Language';
+import type { MessageKey } from '../../i18n/locale';
+import { ServicePage, type ServiceProps } from './ServicePage';
+
+const labels = {
+  disabled: 'serverDisabled',
+  connecting: 'connecting',
+  ready: 'serverReady',
+  needs_auth: 'serverAuth',
+  pin_mismatch: 'serverPin',
+  degraded: 'serverDegraded',
+  circuit_open: 'serverPaused',
+} as const satisfies Record<ServerState, MessageKey>;
+
+export function ServersScreen({ generation, target, back }: ServiceProps) {
+  const { namespace } = target;
+  const { t } = useLanguage();
+  const { run, busy } = useCommand();
+  const [detail, setDetail] = useState<{
+    name: string;
+    tools: ServiceOperations['list_tools'][1];
+  }>();
+  const source = useResource(
+    useCallback(() => service(generation, namespace, 'list_servers'), [generation, namespace]),
+  );
+  return (
+    <ServicePage
+      title={t('mcp')}
+      back={back}
+      instance={namespace}
+      empty={!source.value?.length}
+      source={source}
+    >
+      <Group>
+        {source.value?.map((server) => (
+          <Row
+            key={server.name}
+            title={server.name}
+            disabled={busy}
+            detail={[
+              t(labels[server.state]),
+              t('serverTools', {
+                mounted: server.tools_count,
+                filtered: server.filtered_tools_count,
+              }),
+            ].join(' · ')}
+            onPress={
+              target.actions.includes('get')
+                ? () =>
+                    run(async () => {
+                      const tools = await service(generation, namespace, 'list_tools', {
+                        server: server.name,
+                      });
+                      setDetail({ name: server.name, tools });
+                    })
+                : undefined
+            }
+          />
+        ))}
+      </Group>
+      {detail && (
+        <Sheet title={detail.name} dismiss={() => setDetail(undefined)}>
+          {!detail.tools.length && <Text tone="secondary">{t('empty')}</Text>}
+          {detail.tools.map((tool) => (
+            <View style={{ gap: space.tiny, padding: space.medium }} key={tool.name}>
+              <Text>{tool.name}</Text>
+              <Text tone={tool.mounted ? 'live' : 'secondary'} variant="detail">
+                {t(tool.mounted ? 'toolMounted' : 'toolFiltered')}
+              </Text>
+            </View>
+          ))}
+        </Sheet>
+      )}
+    </ServicePage>
+  );
+}

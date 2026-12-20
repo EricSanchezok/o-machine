@@ -4,26 +4,37 @@
 
 import { Check, Play, RefreshCw, Square } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, View } from 'react-native';
+import { ActivityIndicator, View } from 'react-native';
 import { native, request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
 import { useCommand, useResource } from '../../bridge/operations';
 import type { ActiveHome, SpeechProfile } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
+import { useDialog } from '../../design/primitives/Dialog';
 import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 
-export function SpeechSettings({ home, back }: { home: ActiveHome; back: () => void }) {
+export function SpeechSettings({
+  home,
+  back,
+  instance,
+}: {
+  home: ActiveHome;
+  back: () => void;
+  instance?: string;
+}) {
+  const [requested, setRequested] = useState(instance);
   const { t, language } = useLanguage();
+  const showDialog = useDialog();
   const { generation } = home.session;
   const { run, busy } = useCommand();
   const directory = useResource(
     useCallback(async () => {
-      const preferred = await native.speechTarget(generation);
+      const preferred = requested ?? (await native.speechTarget(generation));
       return request(generation, 'speech_directory', { preferred });
-    }, [generation]),
+    }, [generation, requested]),
   );
   const [candidate, choose] = useState<string>();
   const [playing, setPlaying] = useState(false);
@@ -52,7 +63,7 @@ export function SpeechSettings({ home, back }: { home: ActiveHome; back: () => v
   function confirm(selected: SpeechProfile, next: string) {
     const revision = selected.saved_revision;
     if (!revision) return;
-    Alert.alert(
+    showDialog(
       t('shared'),
       t('saveChange', {
         field: t('voice'),
@@ -144,6 +155,7 @@ export function SpeechSettings({ home, back }: { home: ActiveHome; back: () => v
                   void run(async () => {
                     if (playing) await stop();
                     await native.selectSpeech(generation, name);
+                    setRequested(undefined);
                     choose(undefined);
                     directory.refresh();
                   })

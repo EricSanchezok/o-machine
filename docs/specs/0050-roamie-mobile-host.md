@@ -28,6 +28,9 @@ Check old stores, restart, revocation, stale callbacks, weak networks, two simul
 
 ## Evidence
 
+- Two API 36 installations on the same disposable machine displayed independent local languages and themes. Verified an inherited Bot model, a racing change to the same slot, explicit reconfirmation and restoration of inheritance. A second Control client checked the saved values.
+- The same installations edited one to-do concurrently. The first save advanced revision 3 to 4. The rejected editor retained its input until explicit reload, which displayed the other installation's result. Verified search and inspection of a synthetic memory, read-only display of a managed job, and empty MCP and device directories.
+
 - The [mobile app](../../apps/roamie/mobile/README.md) has an executable React Native interface, dependency and theme checks, per-recipient editor tests and an Android host. Rust workspace and host binding tests cover the persisted selection, drafts, stale operations and audio callbacks.
 - Installed debug builds on API 36 arm64 Google APIs and AOSP emulators against a disposable OMS. Checked launch, permission interruption, cold reopening, English light and Simplified Chinese dark themes. Exercised a real reply and quote, typed draft preservation across cancelled and confirmed text shares, foreground listening, mute, minimizing, stopping on Home, and hold cancellation.
 - An isolated Android instrumentation APK on each image used the real Speech service. It synthesized and recognized English, obtained a committed reply, stopped AudioTrack during playout, rejected late completion after a second capture began, and recognized the Mandarin interruption. The inputs were synthetic. Hardware echo, acoustic latency and physical headset changes remain unverified.

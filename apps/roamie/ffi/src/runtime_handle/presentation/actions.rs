@@ -13,7 +13,7 @@ use o_machine_roamie_core::{
         chat::MessageReference,
         identifiers::{ChannelEventId, LocalAttachmentId, LocalMessageId, TurnId},
     },
-    runtime::{RuntimeResult, SessionHandle as Session, UploadId},
+    runtime::{ModelSlot, RuntimeResult, ServiceOperation, SessionHandle as Session, UploadId},
 };
 use proto::{
     BotId, SourceId,
@@ -65,6 +65,16 @@ enum ScreenAction {
         before: Option<ChannelEventId>,
     },
     Extensions {},
+    Service {
+        namespace: String,
+        operation: ServiceOperation,
+    },
+    ModelSettings {},
+    ChangeModel {
+        slot: ModelSlot,
+        expected: Option<String>,
+        target: Option<String>,
+    },
     SpeechDirectory {
         preferred: Option<String>,
     },
@@ -169,7 +179,17 @@ impl ScreenAction {
             Self::ChannelHistory { source_id, before } => {
                 channel_history(session, source_id, before).await
             }
+            Self::Service {
+                namespace,
+                operation,
+            } => encode(&session.service(namespace, operation).await?),
             Self::Extensions {} => extension_directory(session).await,
+            Self::ModelSettings {} => encode(&session.model_settings().await?),
+            Self::ChangeModel {
+                slot,
+                expected,
+                target,
+            } => encode(&session.change_model(slot, expected, target).await?),
             Self::Context {} => encode(&session.context_occupancy().await?),
             Self::ClearCache {} => encode(&session.clear_media_cache().await?),
         }
@@ -214,6 +234,7 @@ async fn extension_directory(session: &Session) -> RuntimeResult<String> {
     let services: Vec<_> = catalog
         .services
         .iter()
+        .filter(|service| service.owner.is_some())
         .map(|service| {
             json!({
                 "namespace": service.namespace,

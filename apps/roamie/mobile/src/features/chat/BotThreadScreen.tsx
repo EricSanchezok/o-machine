@@ -11,11 +11,12 @@ import {
   Trash2,
 } from 'lucide-react-native';
 import { useEffect, useRef, useState } from 'react';
-import { Alert, FlatList, View } from 'react-native';
+import { FlatList, View } from 'react-native';
 import { native, observeBot } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { Bot, BotRow, Timeline } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
+import { useDialog } from '../../design/primitives/Dialog';
 import { Field } from '../../design/primitives/Field';
 import { Page, Sheet } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
@@ -38,6 +39,7 @@ export function BotThreadScreen({
   back: () => void;
 }) {
   const { t } = useLanguage();
+  const showDialog = useDialog();
   const id = bot.bot_id;
   const editor = useEditor(generation, id);
   const [mode, setMode] = useState<'menu' | 'rename'>();
@@ -75,7 +77,7 @@ export function BotThreadScreen({
   function confirm(close: boolean) {
     setMode(undefined);
     const subject = t(close ? 'closeBot' : 'stop');
-    Alert.alert(subject, t(close ? 'closeConfirmation' : 'stopBot', { name: currentName }), [
+    showDialog(subject, t(close ? 'closeConfirmation' : 'stopBot', { name: currentName }), [
       { text: t('cancel'), style: 'cancel' },
       {
         text: subject,

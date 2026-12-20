@@ -1,0 +1,100 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import type { Service } from './types';
+
+export type TodoStatus = 'pending' | 'in_progress' | 'blocked' | 'done' | 'skipped';
+export type TodoItem = { id: number; title: string; note: string | null; status: TodoStatus };
+export type TodoList = {
+  bot_id: string;
+  goal: string | null;
+  revision: string;
+  state: 'active' | 'paused' | 'completed';
+  progress: { total: number; done: number; blocked: number; skipped: number };
+  items: TodoItem[];
+};
+export type ScheduledJob = {
+  id: string;
+  title: string;
+  status: 'active' | 'paused' | 'completed' | 'cancelled';
+  managed: boolean;
+  updated_at_ms: number;
+  last_fired_at_ms: number | null;
+  next_fire_at_ms: number | null;
+};
+export type MemoryEntry = {
+  id: string;
+  bank: string;
+  kind: 'world' | 'experience' | 'observation';
+  content: string;
+  tags: string[];
+  ingested_at_ms: number;
+};
+export type ServerState =
+  'disabled' | 'connecting' | 'ready' | 'needs_auth' | 'pin_mismatch' | 'degraded' | 'circuit_open';
+export type ServerSummary = {
+  name: string;
+  state: ServerState;
+  enabled: boolean;
+  tools_count: number;
+  filtered_tools_count: number;
+  last_transition_ms: number | null;
+};
+export type DevicePhase =
+  | 'detached'
+  | 'safety_locked'
+  | 'ready_idle'
+  | 'cerebellum_active'
+  | 'brain_tool_active'
+  | 'emergency_hold'
+  | 'paused_by_human';
+export type BodySession = {
+  body_id: string;
+  display_name: string;
+  kind_label: string | null;
+  online: boolean;
+  state: DevicePhase;
+  bound_bot_id: string | null;
+  safety_locked: boolean;
+  last_perception_at_ms: number | null;
+  total_steps: string;
+};
+
+type Cursor = { cursor: string | null };
+export type ServiceOperations = {
+  list_todos: [Cursor, { lists: TodoList[]; next_cursor: string | null }];
+  update_todo: [
+    {
+      bot_id: string;
+      revision: string;
+      edit: { id: number; title: string; note: string; status: TodoStatus };
+    },
+    null,
+  ];
+  list_jobs: [Cursor, { jobs: ScheduledJob[]; next_cursor: string | null }];
+  set_job_paused: [{ job_id: string; updated_at_ms: number; paused: boolean }, null];
+  search_memory: [{ query: string }, MemoryEntry[]];
+  read_memory: [{ memory_id: string }, MemoryEntry];
+  list_servers: [undefined, ServerSummary[]];
+  list_tools: [{ server: string }, { name: string; mounted: boolean }[]];
+  list_devices: [undefined, BodySession[]];
+  inspect_device: [{ body_id: string }, BodySession];
+};
+
+const required = {
+  todo: ['list'],
+  scheduler: ['job.list'],
+  memory: ['list', 'search'],
+  mcp: ['list'],
+  embodied: ['session.list'],
+  speech: ['status', 'preview', 'synthesize', 'recognize'],
+} as const;
+export type ServiceKind = keyof typeof required;
+
+export function serviceKind({ interface: contract, actions }: Service): ServiceKind | null {
+  const name = /^([a-z]+)@1\.[0-9]+$/.exec(contract)?.[1];
+  if (!name || !Object.hasOwn(required, name)) return null;
+  const kind = name as ServiceKind;
+  return required[kind].every((action) => actions.includes(action)) ? kind : null;
+}

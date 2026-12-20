@@ -12,6 +12,7 @@ import { failureTitle } from '../bridge/failure';
 import { HomeReader } from '../bridge/home';
 import type { DevicePreferences, ExternalEntry, Home } from '../bridge/types';
 import { Action } from '../design/primitives/Action';
+import { DialogProvider } from '../design/primitives/Dialog';
 import { Page } from '../design/primitives/Page';
 import { Text } from '../design/primitives/Text';
 import { ThemeProvider, useTheme } from '../design/Theme';
@@ -133,14 +134,16 @@ function Application({ preferences, restore, save }: AppProps) {
       <NavigationBar style={dark ? 'light' : 'dark'} />
       <StatusBar style={dark ? 'light' : 'dark'} />
       {home && !error ? (
-        <RootNavigator
-          home={home}
-          visible={visible}
-          entry={entry}
-          consumeEntry={() => setEntry(null)}
-          preferences={preferences}
-          savePreference={save}
-        />
+        <DialogProvider key={home.active}>
+          <RootNavigator
+            home={home}
+            visible={visible}
+            entry={entry}
+            consumeEntry={() => setEntry(null)}
+            preferences={preferences}
+            savePreference={save}
+          />
+        </DialogProvider>
       ) : (
         <Page>
           <View
