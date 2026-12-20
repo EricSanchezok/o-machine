@@ -48,6 +48,7 @@ function translationProblems(file, report) {
 function resolveInternal(source, target, paths) {
   const path = (target.startsWith('@/') ? target.slice(2) :
     posix.join(posix.dirname(source), target)).replace(/\.(?:js|tsx?)$/, '');
+  if (path.endsWith('.json') && paths.has(path)) return path;
   return [path + '.ts', path + '.tsx', path + '/index.ts', path + '/index.tsx'].find((candidate) => paths.has(candidate));
 }
 
@@ -90,7 +91,7 @@ function inspectFile(path, files, imports, errors) {
     if (area !== 'bridge' && ts.isIdentifier(node) && /^(?:NativeModules|TurboModuleRegistry|requireNativeModule|requireOptionalNativeModule|requireNativeView|fetch|WebSocket)$/.test(node.text)) {
       report(node, 'native bridge bypass');
     }
-    if (!['design', 'avatar'].includes(area) && ts.isStringLiteralLike(node) &&
+    if (area !== 'design' && ts.isStringLiteralLike(node) &&
         /^(?:#[\da-f]{3,8}$|(?:rgba?|hsla?)\(|white$|black$|transparent$)/i.test(node.text)) report(node, 'raw color');
     if (area !== 'design' && ts.isPropertyAssignment(node)) {
       const prop = node.name.getText(file).replace(/['"]/g, '');
@@ -169,7 +170,7 @@ export function verifySources(files) {
 
 if (process.argv[1] && resolve(process.argv[1]) === here) {
   const directory = join(root, 'src');
-  const paths = readdirSync(directory, { recursive: true }).filter((path) => /\.tsx?$/.test(path)).sort();
+  const paths = readdirSync(directory, { recursive: true }).filter((path) => /\.(tsx?|json)$/.test(path)).sort();
   const files = new Map(paths.map((path) => [relative(directory, join(directory, path)).replaceAll('\\', '/'), readFileSync(join(directory, path), 'utf8')]));
   const errors = verifySources(files);
   if (!files.has('i18n/messages.ts')) errors.push('missing translation catalog');

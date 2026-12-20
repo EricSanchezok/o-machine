@@ -45,6 +45,14 @@ const cases = [
     { 'design/Other.tsx': 'const style = {borderColor: focused ? ink : background};' },
   ],
   ['raw color', { 'features/chat/r.tsx': "const background = '#ffc000';" }],
+  ['raw color', { 'avatar/Face.tsx': "const eyes = '#fff';" }],
+  [
+    'illegal dependency',
+    {
+      'bridge/x.ts': "import palette from '../design/identity.json';",
+      'design/identity.json': '{}',
+    },
+  ],
   ['raw spacing', { 'features/chat/r.tsx': 'const s = { marginLeft: 11 };' }],
   ['raw typography', { 'features/chat/r.tsx': 'const s = { fontSize: 17 };' }],
   ['untranslated text', { 'features/chat/r.tsx': 'const title = <Text>发送</Text>;' }],

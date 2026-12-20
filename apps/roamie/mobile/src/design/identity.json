@@ -1,0 +1,14 @@
+{
+  "light": {
+    "canvas": "#FBFBFA",
+    "sphere": "#08090A",
+    "eyes": "#FFFFFF",
+    "live": "#086E5B"
+  },
+  "dark": {
+    "canvas": "#121415",
+    "sphere": "#F4F6F5",
+    "eyes": "#101313",
+    "live": "#80DFC4"
+  }
+}

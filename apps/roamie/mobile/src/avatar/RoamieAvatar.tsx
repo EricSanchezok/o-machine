@@ -17,7 +17,7 @@ interface AvatarProps {
 
 // Luce owns the motion. Waiting for a server turn stays visually quiet.
 export function RoamieAvatar({ state = 'idle', level = 0, visible, size = 52 }: AvatarProps) {
-  const { reduceMotion, dark } = useTheme();
+  const { colors, reduceMotion, dark } = useTheme();
   const active = visible && !reduceMotion;
   return (
     <View
@@ -33,8 +33,8 @@ export function RoamieAvatar({ state = 'idle', level = 0, visible, size = 52 }: 
     >
       <BotAvatar
         shape="sphere"
-        color={dark ? '#F4F6F5' : '#08090A'}
-        eyeColor={dark ? '#101313' : '#FFFFFF'}
+        color={colors.sphere}
+        eyeColor={colors.eyes}
         eyes="pill"
         material="matte"
         size={size * 1.39}

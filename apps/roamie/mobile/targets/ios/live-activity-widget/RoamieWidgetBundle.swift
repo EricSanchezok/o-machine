@@ -48,12 +48,14 @@ struct ProgressFace: View {
     let size: CGFloat
 
     var body: some View {
-        Circle().fill(.black).overlay {
+        Circle().fill(.primary).overlay {
             HStack(spacing: size * 0.18) {
                 Capsule().fill(.white).frame(width: size * 0.12, height: size * 0.28)
                 Capsule().fill(.white).frame(width: size * 0.12, height: size * 0.28)
             }
+            .blendMode(.destinationOut)
         }
+        .compositingGroup()
         .frame(width: size, height: size)
         .accessibilityHidden(true)
     }

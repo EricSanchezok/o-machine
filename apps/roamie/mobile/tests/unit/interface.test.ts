@@ -3,7 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { URL } from 'node:url';
+import config from '../../app.config';
 import { palettes, size, typography } from '../../src/design/tokens';
 import { formatBytes, selectLanguage, translator } from '../../src/i18n/locale';
 
@@ -32,6 +35,8 @@ test('the same readable color pairs and touch sizes apply in both themes', () =>
   for (const palette of Object.values(palettes)) {
     const pairs = [
       [palette.primary, palette.onPrimary],
+      [palette.sphere, palette.eyes],
+      [palette.canvas, palette.sphere],
       [palette.liveSurface, palette.live],
       [palette.dangerSurface, palette.danger],
     ];
@@ -46,6 +51,44 @@ test('the same readable color pairs and touch sizes apply in both themes', () =>
         (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 4.5,
         [background, text].join(' / '),
       );
+    }
+  }
+});
+
+test('launcher, splash and widget resources use the conversation identity', () => {
+  const ios = config.ios?.icon;
+  assert.ok(ios && typeof ios === 'object');
+  assert.equal(config.icon, ios.light);
+  const android = config.android?.adaptiveIcon;
+  assert.equal(android?.backgroundColor, palettes.light.canvas);
+  assert.equal(config.primaryColor, palettes.light.live);
+  const icons = [ios.light, ios.dark, ios.tinted];
+  const layers = [
+    android?.foregroundImage,
+    android?.monochromeImage,
+    './assets/foreground-dark.png',
+  ];
+  const images = new Set([...icons, ...layers]);
+  assert.equal(images.size, 6);
+  for (const path of images) {
+    assert.ok(path);
+    const png = readFileSync(new URL(`../../${path}`, import.meta.url));
+    assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert.equal(png.readUInt32BE(16), 1024);
+    assert.equal(png.readUInt32BE(20), 1024);
+    // RGB for opaque system icons, RGBA for maskable foreground layers.
+    assert.equal(png[25], icons.includes(path) ? 2 : 6);
+  }
+  const colors = readFileSync(
+    new URL(
+      '../../modules/roamie-core-bridge/android/src/main/res/values/widget_colors.xml',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  for (const theme of ['light', 'dark'] as const) {
+    for (const role of ['surface', 'ink', 'secondary'] as const) {
+      assert.ok(colors.includes(`name="roamie_${role}_${theme}">${palettes[theme][role]}</color>`));
     }
   }
 });

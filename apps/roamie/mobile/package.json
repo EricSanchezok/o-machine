@@ -27,6 +27,7 @@
     "expo-haptics": "~56.0.3",
     "expo-localization": "~56.0.6",
     "expo-navigation-bar": "56.0.3",
+    "expo-splash-screen": "~56.0.16",
     "expo-status-bar": "~56.0.4",
     "expo-system-ui": "~56.0.5",
     "lucide-react-native": "^0.577.0",

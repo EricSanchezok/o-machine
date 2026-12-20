@@ -63,11 +63,12 @@ internal object ProgressSurfaces {
             working -> R.string.roamie_progress_running
             else -> R.string.roamie_progress_idle
         })
-        val detail = if (card == null) strings.getString(R.string.roamie_widget_open)
-        else strings.getString(R.string.roamie_progress_observed, DateFormat.getTimeFormat(strings).format(Date(observed)))
+        val observedTime = card?.let { DateFormat.getTimeFormat(strings).format(Date(it.observedAtMs)) }
+        val detail = if (observedTime == null) strings.getString(R.string.roamie_widget_open)
+        else strings.getString(R.string.roamie_progress_observed, observedTime)
         // An unavailable launcher or denied alert must not terminate the runtime subscription.
         runCatching {
-            RoamieWidget.render(context, card, title, detail, if (working) freshUntil else card?.expiresAtMs)
+            RoamieWidget.render(context, card?.reference, title, detail, observedTime, if (working) freshUntil else card?.expiresAtMs)
         }
         runCatching {
             val manager = context.getSystemService(NotificationManager::class.java)

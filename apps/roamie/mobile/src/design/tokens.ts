@@ -3,12 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import type { TextStyle } from 'react-native';
+import identity from './identity.json';
 
 export type Appearance = 'system' | 'light' | 'dark';
 export type Palette = Readonly<Record<keyof typeof light, string>>;
 
 const light = {
-  canvas: '#FBFBFA',
+  ...identity.light,
   surface: '#FFFFFF',
   raised: '#F0F1F0',
   pressed: '#E4E6E5',
@@ -18,7 +19,6 @@ const light = {
   divider: '#DDE0DF',
   primary: '#121414',
   onPrimary: '#FFFFFF',
-  live: '#086E5B',
   liveSurface: '#E0F2EB',
   danger: '#B12D35',
   dangerSurface: '#FDEBEC',
@@ -27,7 +27,7 @@ const light = {
 } as const;
 
 const dark: Palette = {
-  canvas: '#121415',
+  ...identity.dark,
   surface: '#1E2122',
   raised: '#292D2E',
   pressed: '#373D3E',
@@ -37,7 +37,6 @@ const dark: Palette = {
   divider: '#3F4748',
   primary: '#F3F4F3',
   onPrimary: '#101213',
-  live: '#80DFC4',
   liveSurface: '#153E36',
   danger: '#FFA7AB',
   dangerSurface: '#491F27',
