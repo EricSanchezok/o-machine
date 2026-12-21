@@ -83,14 +83,17 @@ final class DeviceLifecycle: NSObject {
         }
     }
 
-    /// UIKit captures the task preview immediately after backgrounding. Include
-    /// modal content and support both scene-based and app-delegate windows.
+    /// Cover before the switcher becomes visible. Reconcile new scene or modal
+    /// windows during backgrounding without installing duplicate covers.
     private func coverTaskPreview() {
-        guard snapshotCovers.isEmpty else { return }
         let app = UIApplication.shared
         var windows = app.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
         if let main = app.delegate?.window ?? nil, !windows.contains(main) { windows.append(main) }
         for window in windows where !window.isHidden && window.windowLevel == .normal {
+            if let cover = snapshotCovers.first(where: { $0.superview === window }) {
+                window.bringSubviewToFront(cover)
+                continue
+            }
             let cover = UIView(frame: window.bounds)
             cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             cover.backgroundColor = .systemBackground
@@ -111,11 +114,15 @@ final class DeviceLifecycle: NSObject {
         case UIApplication.didBecomeActiveNotification:
             uncoverTaskPreview()
             application = .foreground
+        case UIApplication.willResignActiveNotification:
+            coverTaskPreview()
+            application = .inactive
         case UIApplication.didEnterBackgroundNotification:
             coverTaskPreview()
             backgroundCount += 1
             application = .background
         case UIApplication.protectedDataWillBecomeUnavailableNotification:
+            coverTaskPreview()
             voice.suspendAudio()
             return
         default: application = .inactive

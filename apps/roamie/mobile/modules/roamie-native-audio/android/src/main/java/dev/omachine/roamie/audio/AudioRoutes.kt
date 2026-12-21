@@ -86,10 +86,10 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit, private val 
             .setOnAudioFocusChangeListener({ reason ->
                 if (focus === request && reason < 0) onLoss()
             }, handler).build()
-        check(manager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
-        focus = request
         previousMode = manager.mode
         previousSpeaker = manager.isSpeakerphoneOn
+        check(manager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+        focus = request
         try {
             manager.mode = AudioManager.MODE_IN_COMMUNICATION
             manager.registerAudioDeviceCallback(changes, handler)
@@ -109,9 +109,9 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit, private val 
         runCatching {
             if (Build.VERSION.SDK_INT >= 31) manager.clearCommunicationDevice()
             else manager.isSpeakerphoneOn = previousSpeaker
-            manager.mode = previousMode
         }
-        manager.abandonAudioFocusRequest(request)
+        runCatching { manager.mode = previousMode }
+        runCatching { manager.abandonAudioFocusRequest(request) }
     }
 
     fun reset() {

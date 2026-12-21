@@ -195,8 +195,12 @@ internal class VoiceCoordinator(
             }
             is VoiceEffect.FinishCapture -> {
                 val turn = active?.takeIf { it.operation == effect.operationId } ?: return
-                checkNotNull(turn.microphone).close()
+                val microphone = checkNotNull(turn.microphone)
                 turn.microphone = null
+                if (!microphone.stopAndAwait()) {
+                    fail(turn, "audio_failure")
+                    return
+                }
                 val capture = checkNotNull(turn.capture)
                 turn.capture = null
                 val data = try {
@@ -267,6 +271,7 @@ internal class VoiceCoordinator(
         turn.microphone = Microphone.start(onFrame = { pcm, echoControlled ->
             if (turn !== active) return@start false
             val observation = capture.acceptFrame(pcm, echoControlled)
+            if (turn !== active) return@start false
             if (++frames % 3 == 0 && turn.output == null) updateLevel(observation.level)
             val signal = observation.signal
             if (mode == CaptureMode.BARGE_IN && signal == SpeechSignal.START) {
@@ -333,9 +338,9 @@ internal class VoiceCoordinator(
         val turn = active
         active = null
         turn?.silence()
-        turn?.microphone?.close()
-        turn?.capture?.close()
-        turn?.output?.close()
+        runCatching { turn?.microphone?.close() }
+        runCatching { turn?.capture?.close() }
+        runCatching { turn?.output?.close() }
         routes.release()
         level = 0.0
         sendState()

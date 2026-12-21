@@ -20,8 +20,14 @@ const Presentation = createContext<Present | undefined>(undefined);
 
 // A menu, a sheet and a viewer can nest. Keep them in the same application
 // window so opening one never takes focus from the active Android session.
-// A new window is reserved for system-level dialogs and confirmations.
-export function OverlayHost({ children }: { children: ReactNode }) {
+// Confirmations always sit above the stack, even if another sheet mounts.
+export function OverlayHost({
+  children,
+  confirmation,
+}: {
+  children: ReactNode;
+  confirmation?: Layer;
+}) {
   const [layers, setLayers] = useState(() => new Map<string, Layer>());
   const present = useCallback<Present>((key, layer) => {
     setLayers((previous) => {
@@ -32,6 +38,7 @@ export function OverlayHost({ children }: { children: ReactNode }) {
     });
   }, []);
   const ordered = Array.from(layers);
+  if (confirmation) ordered.push(['confirmation', confirmation]);
   const top = ordered.at(-1)?.[1];
   useEffect(() => {
     if (!top) return;

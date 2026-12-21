@@ -22,6 +22,28 @@ struct RuntimeProbe {
         }
     }
 
+    private static func interruptedStartup(root: URL, state: HostState, audio: SilentAudio) async throws {
+        for _ in 0..<5 {
+            let directory = root.appendingPathComponent(UUID().uuidString)
+            let paths = try StorageLocation.runtime(support: directory, caches: directory)
+            let host = RuntimeHost(state: state)
+            var changes = 0
+            host.onChange = { changes += 1 }
+            let startup = Task { try await host.initialize(directories: paths, vault: TestVault(), audio: audio) }
+            await Task.yield()
+            try await host.update { $0.application = .inactive }
+            await host.shutdown()
+            let atShutdown = changes
+            _ = await startup.result
+            await Task.yield()
+            precondition(changes == atShutdown)
+            do {
+                _ = try host.current()
+                preconditionFailure("A stopped runtime became available")
+            } catch HostFailure.closed {}
+        }
+    }
+
     static func run() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -39,7 +61,16 @@ struct RuntimeProbe {
         precondition(runtime.currentSession() == nil)
         try await host.update { $0.application = .background }
         try await host.update { $0.application = .foreground }
-        print("Host initialized and resumed")
+        let changes = (0..<24).map { index in
+            Task { @MainActor in
+                try await host.update { $0.application = index.isMultiple(of: 2) ? .inactive : .foreground }
+            }
+        }
+        for change in changes { try await change.value }
+        try await host.update { $0.application = .foreground }
+        precondition(host.state.application == .foreground)
+        try await interruptedStartup(root: root, state: state, audio: audio)
+        print("Host initialized, resumed and closed during startup")
 
         guard CommandLine.arguments.contains("--pairing-stdin") else {
             await host.shutdown()

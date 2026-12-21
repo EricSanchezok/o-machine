@@ -29,32 +29,36 @@ class SpeechOutput(private val onMeter: (Double) -> Unit) : AutoCloseable {
     private var closed = false
 
     suspend fun play(wave: ByteArray) {
-        val data = ByteBuffer.wrap(wave).order(ByteOrder.LITTLE_ENDIAN)
-        require(wave.size > 44 && data.getInt(24) == OUTPUT_RATE && data.getInt(40) == wave.size - 44)
-        data.position(44)
-        val samples = data.asShortBuffer()
         val frame = ShortArray(OUTPUT_RATE / 50)
-        var frames = 0
-        synchronized(this) {
-            if (stopped) return
-            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
-        }
         try {
+            val data = ByteBuffer.wrap(wave).order(ByteOrder.LITTLE_ENDIAN)
+            require(wave.size > 44 && data.getInt(24) == OUTPUT_RATE && data.getInt(40) == wave.size - 44)
+            data.position(44)
+            val samples = data.asShortBuffer()
+            var frames = 0
+            synchronized(this) {
+                if (stopped) return
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
+            }
             while (samples.hasRemaining() && !stopped) {
                 currentCoroutineContext().ensureActive()
                 val count = minOf(samples.remaining(), frame.size)
                 samples.get(frame, 0, count)
                 var position = 0
-                while (position < count && !stopped) {
-                    val written = track.write(frame, position, count - position, AudioTrack.WRITE_NON_BLOCKING)
-                    if (written < 0 && !stopped) error("Playback unavailable")
-                    if (written == 0) delay(4)
-                    if (written > 0) {
-                        position += written
-                        submitted += written
+                while (position < count) {
+                    // One non-blocking write per lock. Never delay, call the meter or
+                    // wait for playback while holding the lock needed for barge-in.
+                    val written = synchronized(this) {
+                        if (stopped) return
+                        val size = track.write(frame, position, count - position, AudioTrack.WRITE_NON_BLOCKING)
+                        check(size >= 0) { "Playback unavailable" }
+                        submitted += size
+                        size
                     }
+                    if (written == 0) delay(4)
+                    position += written
                 }
-                if (++frames % 3 == 0) onMeter(playbackLevel(frame, count))
+                if (++frames % 3 == 0 && !stopped) onMeter(playbackLevel(frame, count))
             }
         } finally {
             frame.fill(0)
@@ -64,7 +68,7 @@ class SpeechOutput(private val onMeter: (Double) -> Unit) : AutoCloseable {
 
     suspend fun drain() {
         val until = SystemClock.elapsedRealtime() + 2_000
-        while (!stopped && track.playbackHeadPosition < submitted) {
+        while (synchronized(this) { !stopped && track.playbackHeadPosition < submitted }) {
             check(SystemClock.elapsedRealtime() < until)
             delay(8)
         }
@@ -81,8 +85,8 @@ class SpeechOutput(private val onMeter: (Double) -> Unit) : AutoCloseable {
     @Synchronized override fun close() {
         if (closed) return
         stop()
-        track.release()
         closed = true
+        track.release()
     }
 }
 

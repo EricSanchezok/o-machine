@@ -18,7 +18,7 @@ import type {
   SavePreference,
   Service,
 } from '../bridge/types';
-import { useDialog } from '../design/primitives/Dialog';
+import { DialogContext, useDialogHost } from '../design/primitives/Dialog';
 import { OverlayHost } from '../design/primitives/Overlay';
 import { BotsScreen } from '../features/bots/BotsScreen';
 import { ActivityScreen } from '../features/chat/ActivityScreen';
@@ -56,7 +56,7 @@ export function RootNavigator(props: NavigatorProps) {
   const canChoose = home.machines.some((machine) => machine.blocked_outbox_count == null);
   const offered = useRef<string | null>(null);
   const { t } = useLanguage();
-  const showDialog = useDialog();
+  const { showDialog, confirmation } = useDialogHost();
   const [adding, setAdding] = useState(false);
   const report = useCallback(
     (error: unknown) => {
@@ -141,32 +141,34 @@ export function RootNavigator(props: NavigatorProps) {
   }
 
   return (
-    <ReportFailure.Provider value={report}>
-      <OverlayHost>
-        {active ? (
-          <ConversationNavigator {...props} home={active} key={active.active} />
-        ) : !home.machines.length ||
-          (adding && entry?.kind !== 'share') ||
-          entry?.kind === 'pair' ? (
-          <OnboardingScreen
-            visible={visible}
-            link={entry?.kind === 'pair' ? entry.id : null}
-            consumeLink={consumeEntry}
-            back={home.machines.length ? finishPairing : undefined}
-            paired={finishPairing}
-          />
-        ) : (
-          <MachinesScreen
-            home={home}
-            add={() => setAdding(true)}
-            selected={finishPairing}
-            cancelShare={
-              entry?.kind === 'share' ? () => void discardShare(entry.id, false) : undefined
-            }
-          />
-        )}
-      </OverlayHost>
-    </ReportFailure.Provider>
+    <DialogContext.Provider value={showDialog}>
+      <ReportFailure.Provider value={report}>
+        <OverlayHost confirmation={confirmation}>
+          {active ? (
+            <ConversationNavigator {...props} home={active} key={active.active} />
+          ) : !home.machines.length ||
+            (adding && entry?.kind !== 'share') ||
+            entry?.kind === 'pair' ? (
+            <OnboardingScreen
+              visible={visible}
+              link={entry?.kind === 'pair' ? entry.id : null}
+              consumeLink={consumeEntry}
+              back={home.machines.length ? finishPairing : undefined}
+              paired={finishPairing}
+            />
+          ) : (
+            <MachinesScreen
+              home={home}
+              add={() => setAdding(true)}
+              selected={finishPairing}
+              cancelShare={
+                entry?.kind === 'share' ? () => void discardShare(entry.id, false) : undefined
+              }
+            />
+          )}
+        </OverlayHost>
+      </ReportFailure.Provider>
+    </DialogContext.Provider>
   );
 }
 

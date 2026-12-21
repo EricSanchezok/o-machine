@@ -12,7 +12,6 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.NoiseSuppressor
 import android.os.Process
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /** The caller owns permission and foreground checks. All samples remain on this worker. */
@@ -22,49 +21,66 @@ class Microphone private constructor(
     private val onFrame: (pcm: ByteArray, echoControlled: Boolean) -> Boolean,
     private val onFailure: () -> Unit,
 ) : AutoCloseable {
-    private val active = AtomicBoolean(true)
-    private val closed = AtomicBoolean(false)
+    @Volatile private var active = true
     private val echoControlled = effects.any { it is AcousticEchoCanceler && it.enabled }
     private val reader = thread(start = false, name = "Roamie microphone") {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         val input = InputFrame()
         val frame = input.samples
         try {
-            while (active.get()) {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            while (active) {
                 var position = 0
-                while (position < frame.size && active.get()) {
+                while (position < frame.size && active) {
                     val count = recorder.read(frame, position, frame.size - position, AudioRecord.READ_BLOCKING)
                     if (count <= 0) {
-                        if (active.get()) onFailure()
+                        if (active) onFailure()
                         return@thread
                     }
                     position += count
                 }
-                if (!active.get()) break
+                if (!active) break
                 if (!onFrame(input.encoded(), echoControlled)) break
             }
         } catch (_: Exception) {
-            if (active.get()) onFailure()
+            if (active) onFailure()
         } finally {
             input.clear()
+            // Only this thread releases the hardware once read() and onFrame have
+            // returned. A slow callback cannot race release or hold audio focus.
+            silence()
+            releaseHardware(recorder, effects)
         }
     }
 
-    fun silence() {
-        if (active.compareAndSet(true, false)) runCatching { recorder.stop() }
+    @Synchronized fun silence() {
+        if (!active) return
+        active = false
+        runCatching { recorder.stop() }
+    }
+
+    /** A caller that will consume a captured wave must first observe the last frame. */
+    fun stopAndAwait(): Boolean {
+        silence()
+        if (Thread.currentThread() === reader) return false
+        return try {
+            reader.join(750)
+            !reader.isAlive
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
     }
 
     override fun close() {
-        silence()
-        if (closed.compareAndSet(false, true)) {
-            reader.join(750)
-            effects.forEach { it.release() }
-            recorder.release()
-            check(!reader.isAlive)
-        }
+        stopAndAwait()
     }
 
     companion object {
+        private fun releaseHardware(recorder: AudioRecord, effects: List<AudioEffect>) {
+            effects.forEach { effect -> runCatching { effect.release() } }
+            runCatching { recorder.release() }
+        }
+
         @SuppressLint("MissingPermission")
         fun start(onFrame: (ByteArray, Boolean) -> Boolean, onFailure: () -> Unit): Microphone {
             val minimum = AudioRecord.getMinBufferSize(INPUT_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -90,8 +106,7 @@ class Microphone private constructor(
                 check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
                 return Microphone(recorder, effects, onFrame, onFailure).also { it.reader.start() }
             } catch (error: Exception) {
-                effects.forEach { it.release() }
-                recorder.release()
+                releaseHardware(recorder, effects)
                 throw error
             }
         }

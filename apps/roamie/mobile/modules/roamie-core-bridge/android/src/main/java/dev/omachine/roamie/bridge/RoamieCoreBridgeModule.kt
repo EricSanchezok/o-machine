@@ -37,7 +37,7 @@ class RoamieCoreBridgeModule : Module() {
         ?: throw HostFailure("unavailable")
     private val preferences get() = application.devicePreferences
     private val media get() = Incoming.files(application)
-    private val input by lazy { DeviceInput(media) { appContext.currentActivity ?: throw HostFailure("unavailable") } }
+    private lateinit var input: DeviceInput
     private val bots = BotFocus { update -> emit("process", update) }
     private lateinit var host: RuntimeHost
     private lateinit var speech: VoiceCoordinator
@@ -104,6 +104,7 @@ class RoamieCoreBridgeModule : Module() {
         }
 
         OnCreate {
+            input = DeviceInput(media) { appContext.currentActivity ?: throw HostFailure("unavailable") }
             speech = VoiceCoordinator(application, { host }) { emit("audio", it) }
             host = RuntimeHost(application, speech) { emit("changed", emptyMap<String, Any>()) }
             notifications = NotificationCoordinator(application, host) { emit("notifications", emptyMap<String, Any>()) }

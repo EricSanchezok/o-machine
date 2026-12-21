@@ -131,6 +131,15 @@ om --json pair create --planes full --ttl-secs 90 --label 'Speech check' |
   python3 tests/e2e/android_speech.py --serial "$serial"
 ```
 
+The [audio lifetime checks](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/AudioLifetimeTest.kt) interrupt real playback while writes are pending, then hold a recording callback beyond the close deadline. Run them only on a muted emulator. Grant permission to the test APK separately from the app.
+
+```sh
+adb -s "$serial" emu avd hostmicoff
+adb -s "$serial" shell pm grant dev.omachine.roamie.bridge.test android.permission.RECORD_AUDIO
+adb -s "$serial" shell am instrument -w -e isolatedAudio 1 -e class dev.omachine.roamie.bridge.AudioLifetimeTest dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
+adb -s "$serial" shell pm revoke dev.omachine.roamie.bridge.test android.permission.RECORD_AUDIO
+```
+
 The same test APK can exercise the installed application. Use a muted Android emulator (`adb -s "$serial" emu avd hostmicoff`) with a disposable full pairing and Speech enabled. Grant microphone permission and open the main conversation with an empty composer. If you granted permission externally while the app was active, return to Home and resume Roamie to refresh its permission state. The test checks Android cancellation, slide to cancel, tap to record, disabled send on silence and microphone release on a direct switch to Overview. It returns to the application and checks that recording stays closed. It reads AppOps or the emulator's audio input count on Oreo. It never taps send.
 
 ```sh

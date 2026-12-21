@@ -13,6 +13,7 @@ final class RuntimeHost {
     private var subscription: StatusSubscription?
     private var observation: Task<Void, Never>?
     private var startup: Task<Void, Error>?
+    private var pendingHostUpdate: Task<Void, Error>?
     private var closed = false
     private var selecting = false
     private var lastConnected: String?
@@ -40,12 +41,17 @@ final class RuntimeHost {
                 throw HostFailure.closed
             }
             worker = runtime
-            if state != initial { try await runtime.updateHost(host: state) }
+            if state != initial { try await submitHostState(runtime) }
+            // Every suspension above can let shutdown retire the worker. Do
+            // not install an observer or activate a pairing after that point.
+            guard !closed else { throw HostFailure.closed }
             observe(runtime.subscribe())
             if let pairing = try await runtime.launchPairing() {
+                guard !closed else { throw HostFailure.closed }
                 do { _ = try await runtime.activate(pairing: pairing) }
-                catch { onChange?() }
+                catch { if !closed { onChange?() } }
             }
+            guard !closed else { throw HostFailure.closed }
         }
         startup = task
         defer { startup = nil }
@@ -103,14 +109,26 @@ final class RuntimeHost {
     }
 
     func update(_ change: (inout HostState) -> Void) async throws {
+        guard !closed else { throw HostFailure.closed }
         let previous = state
         change(&state)
-        guard let worker, !closed, previous != state else { return }
-        let submitted = state
-        try await worker.updateHost(host: submitted)
-        // An actor can re-enter while a native call is suspended. The latest
-        // permission and lifecycle facts must win even after a rapid transition.
-        if submitted != state { try await worker.updateHost(host: state) }
+        guard let worker, previous != state else { return }
+        try await submitHostState(worker)
+    }
+
+    /// Serialize snapshots in arrival order, including changes during startup.
+    /// MainActor alone permits a second update while the first FFI call awaits.
+    private func submitHostState(_ runtime: RoamieRuntimeHandle) async throws {
+        let previous = pendingHostUpdate
+        let snapshot = state
+        let task = Task {
+            _ = await previous?.result
+            guard !closed, worker === runtime else { throw HostFailure.closed }
+            try await runtime.updateHost(host: snapshot)
+        }
+        pendingHostUpdate = task
+        defer { if pendingHostUpdate == task { pendingHostUpdate = nil } }
+        try await task.value
     }
 
     private func observe(_ cursor: StatusSubscription) {
@@ -154,6 +172,8 @@ final class RuntimeHost {
         stopObserving()
         let runtime = worker
         worker = nil
+        _ = await pendingHostUpdate?.result
         try? await runtime?.shutdown()
+        _ = await startup?.result
     }
 }

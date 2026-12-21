@@ -12,7 +12,6 @@ import android.view.WindowManager.LayoutParams
 import android.view.inspector.WindowInspector
 import android.widget.ImageView
 import androidx.activity.ComponentActivity
-import androidx.annotation.RequiresApi
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -34,7 +33,7 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
     private val observed = mutableSetOf<View>()
     private val covers = mutableMapOf<ViewGroup, View>()
     private val refreshAfterFocusChange = Runnable {
-        if (Build.VERSION.SDK_INT >= 29 && resumed) activity?.let(::refreshFocus)
+        if (resumed) activity?.let(::refreshFocus)
     }
     private val focus = ViewTreeObserver.OnWindowFocusChangeListener {
         val root = activity?.window?.decorView ?: return@OnWindowFocusChangeListener
@@ -67,7 +66,7 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
 
     override fun onResume(owner: LifecycleOwner) {
         resumed = true
-        if (Build.VERSION.SDK_INT >= 29) refreshAfterFocusChange.run() else enterForeground()
+        refreshAfterFocusChange.run()
     }
 
     override fun onPause(owner: LifecycleOwner) {
@@ -82,12 +81,16 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
 
     override fun onDestroy(owner: LifecycleOwner) = detach()
 
-    @RequiresApi(29)
     private fun refreshFocus(owner: ComponentActivity) {
         val main = owner.window.decorView
-        val token = (main.layoutParams as? LayoutParams)?.token
-        val current = WindowInspector.getGlobalWindowViews().filterTo(mutableSetOf(main)) { root ->
-            token != null && (root.layoutParams as? LayoutParams)?.token == token
+        val current = mutableSetOf(main)
+        // The activity window supports focus listeners on every supported API.
+        // Only discovery of extra windows requires WindowInspector.
+        if (Build.VERSION.SDK_INT >= 29) {
+            val token = (main.layoutParams as? LayoutParams)?.token
+            WindowInspector.getGlobalWindowViews().filterTo(current) { root ->
+                token != null && (root.layoutParams as? LayoutParams)?.token == token
+            }
         }
         for (root in observed - current) root.viewTreeObserver.removeOnWindowFocusChangeListener(focus)
         for (root in current - observed) root.viewTreeObserver.addOnWindowFocusChangeListener(focus)
