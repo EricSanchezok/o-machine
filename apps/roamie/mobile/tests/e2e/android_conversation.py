@@ -160,6 +160,18 @@ class Device:
         self.wait("main conversation", home, timeout=50)
         self.capture("02-paired")
 
+    def has_docked_keyboard(self):
+        # Handwriting toolbars report mInputShown even when their inset has
+        # zero height. Back would close the conversation in that case.
+        displays = self.adb("shell", "dumpsys", "window", "displays")
+        frame = re.search(rb"\btype=ime frame=\[-?\d+,(-?\d+)\]\[-?\d+,(-?\d+)\]"
+                          rb"[^\n]*?\bvisible=(true|false)", displays)
+        if frame:
+            top, bottom, visible = frame.groups()
+            return visible == b"true" and int(bottom) > int(top)
+        # Older emulators do not expose the keyboard's inset source.
+        return b"mInputShown=true" in self.adb("shell", "dumpsys", "input_method")
+
     def send(self, marker):
         ui = self.wait("ready composer", lambda ui: enabled(named(ui, "composer")))
         field = named(ui, "composer")
@@ -173,7 +185,7 @@ class Device:
             lambda ui: enabled(named(ui, "send")) and (named(ui, "composer") or {}).get("text") == prompt,
         )
         self.tap(named(ui, "send"))
-        if b"mInputShown=true" in self.adb("shell", "dumpsys", "input_method"):
+        if self.has_docked_keyboard():
             self.adb("shell", "input", "keyevent", "KEYCODE_BACK")
         return self.wait("a matching model reply", lambda ui: named(ui, marker) is not None, timeout=70)
 

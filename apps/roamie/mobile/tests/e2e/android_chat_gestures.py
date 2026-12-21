@@ -69,7 +69,8 @@ def exercise(device, machine, message, photo):
     device.tap(named(ui, "composer"))
     ui = device.wait("focused composer", lambda nodes:
                      (named(nodes, "composer") or {}).get("focused") == "true")
-    soft_keyboard = b"mInputShown=true" in device.adb("shell", "dumpsys", "input_method")
+    soft_keyboard = device.has_docked_keyboard()
+    print("Docked keyboard:", soft_keyboard, flush=True)
     if soft_keyboard:
         device.adb("shell", "input", "keyevent", "BACK")
         ui = device.wait("conversation after keyboard dismissal", empty)
@@ -91,7 +92,7 @@ def exercise(device, machine, message, photo):
     if soft_keyboard:
         device.wait("reply reopens the keyboard", lambda nodes:
                     enabled(named(nodes, "cancel-reply"))
-                    and b"mInputShown=true" in device.adb("shell", "dumpsys", "input_method"))
+                    and device.has_docked_keyboard())
     ui = verify_quote(device, message)
     device.tap(target(ui, message), hold_ms=550)
     ui = device.wait("text menu", lambda nodes: enabled(named(nodes, *REPLY))
