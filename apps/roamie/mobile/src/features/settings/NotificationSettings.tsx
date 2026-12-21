@@ -27,10 +27,9 @@ export function NotificationSettings({ home, back }: { home: ActiveHome; back: (
   const { run, busy } = useCommand();
   const preferences = directory?.device.preferences;
   const disabled = loading || busy || directory?.offline;
-  const bots = botDisplayNames(home.bots);
-  for (const id of preferences?.followed_bots ?? []) {
-    if (!bots.has(id)) bots.set(id, t('notificationBotGone', { suffix: id.slice(-6) }));
-  }
+  const bots = botDisplayNames(home.bots, {
+    references: { ids: preferences?.followed_bots ?? [], label: t('unlistedBot') },
+  });
   function update(changes: Partial<NotificationPreferences>) {
     return run(async () => {
       if (preferences) await save({ ...preferences, ...changes });

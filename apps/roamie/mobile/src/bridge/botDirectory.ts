@@ -2,19 +2,26 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { directoryLabels } from './directoryLabels';
 import type { Bot } from './types';
 
-// A name is sufficient in a list unless two recipients share it. Calls
-// and stored selections always use the original ID, including after a rename.
-export function botDisplayNames(bots: readonly Bot[], reservedName?: string) {
-  const labels = new Map(bots.map((bot) => [bot.bot_id, bot.name]));
-  const counts = new Map<string, number>();
-  if (reservedName) counts.set(reservedName, 1);
-  for (const name of labels.values()) counts.set(name, (counts.get(name) ?? 0) + 1);
-  for (const [id, name] of labels) {
-    if (!name || counts.get(name) !== 1) labels.set(id, name ? [name, id].join(' · ') : id);
+// Only display IDs when a name is ambiguous or missing. References can outlive
+// a bounded roster. They still identify individual Bots in tasks and settings.
+export function botDisplayNames(
+  bots: readonly Bot[],
+  {
+    reservedName,
+    references,
+  }: {
+    reservedName?: string;
+    references?: { ids: readonly string[]; label: string };
+  } = {},
+) {
+  const names = new Map(bots.map((bot) => [bot.bot_id, bot.name]));
+  for (const id of references?.ids ?? []) {
+    if (!names.has(id)) names.set(id, '');
   }
-  return labels;
+  return directoryLabels(names, { reserved: reservedName, fallback: references?.label });
 }
 
 // A bounded roster can refresh known rows. It cannot define query membership

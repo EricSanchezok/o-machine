@@ -4,7 +4,8 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { serviceDirectoryRows, serviceKind } from '../../src/bridge/services';
+import { directoryLabels } from '../../src/bridge/directoryLabels';
+import { serviceDirectoryRows, serviceKind, todoFieldValue } from '../../src/bridge/services';
 import type { Service } from '../../src/bridge/types';
 
 function service(contract: string, ...actions: string[]): Service {
@@ -36,6 +37,27 @@ test('partial contracts and future major versions have no implicit write surface
     assert.equal(serviceKind(entry), null);
 });
 
+test('wrapped to-do fields compare and save the same single line as the service', () => {
+  assert.equal(todoFieldValue('   Walk\r\n past\t  the library  '), 'Walk past the library');
+  assert.equal(todoFieldValue('带上\u3000雨伞\n'), '带上 雨伞');
+  assert.equal(todoFieldValue(' \r\n\t'), '');
+});
+
+test('a default device ID stays compact while duplicate display names stay distinct', () => {
+  const fallbackId = 'my-greenhouse-station-471235';
+  const devices = directoryLabels(
+    new Map([
+      [fallbackId, fallbackId],
+      ['first-012345', 'Desk'],
+      ['second-432100', 'Desk'],
+    ]),
+    { fallback: 'Device' },
+  );
+  assert.equal(devices.get(fallbackId), 'Device · 471235');
+  assert.equal(devices.get('first-012345'), 'Desk · 012345');
+  assert.equal(devices.get('second-432100'), 'Desk · 432100');
+});
+
 test('instance labels collapse only the unique conventional namespace', () => {
   const personal = service('todo@1.0', 'list');
   const standard = { ...personal, namespace: 'todo' };
@@ -44,5 +66,5 @@ test('instance labels collapse only the unique conventional namespace', () => {
     serviceDirectoryRows(services).map((row) => row.detail);
   assert.deepEqual(labels(standard), [undefined]);
   assert.deepEqual(labels(personal), ['personal']);
-  assert.deepEqual(labels(standard, personal, unknown), ['todo', 'personal', 'daily@1.0']);
+  assert.deepEqual(labels(standard, personal, unknown), ['todo', 'personal', undefined]);
 });

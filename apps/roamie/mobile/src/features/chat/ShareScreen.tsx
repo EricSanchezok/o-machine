@@ -203,7 +203,7 @@ function BotRecipients({
   const { bots, hasMore, loadMore, loadingMore, loading, error, refresh } = useBotDirectory(home);
   if (error) return <Action label={t('retry')} onPress={refresh} />;
   if (loading && !bots.length) return <Text tone="secondary">{t('loading')}</Text>;
-  const names = botDisplayNames([...home.bots, ...bots], t('main'));
+  const names = botDisplayNames([...home.bots, ...bots], { reservedName: t('main') });
   return (
     <View style={{ gap: space.tiny }}>
       {bots.map((bot) => {

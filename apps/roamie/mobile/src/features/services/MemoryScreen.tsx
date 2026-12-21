@@ -27,6 +27,7 @@ const kinds = {
 export function MemoryScreen({ generation, target, back }: ServiceProps) {
   const { t, language } = useLanguage();
   const { namespace } = target;
+  const canInspect = target.actions.includes('inspect');
   const [input, setInput] = useState('');
   const [query, setQuery] = useState('');
   const { busy, run } = useCommand();
@@ -76,13 +77,18 @@ export function MemoryScreen({ generation, target, back }: ServiceProps) {
             key={item.id}
             title={item.content}
             detail={description(item)}
-            disabled={busy || !target.actions.includes('inspect')}
-            onPress={() =>
-              run(async () =>
-                setEntry(
-                  await service(generation, namespace, 'read_memory', { memory_id: item.id }),
-                ),
-              )
+            titleLines={canInspect ? 3 : undefined}
+            disabled={busy}
+            disclosure={canInspect}
+            onPress={
+              canInspect
+                ? () =>
+                    run(async () =>
+                      setEntry(
+                        await service(generation, namespace, 'read_memory', { memory_id: item.id }),
+                      ),
+                    )
+                : undefined
             }
           />
         ))}

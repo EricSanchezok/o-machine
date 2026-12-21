@@ -7,9 +7,16 @@ import CircleCheck from 'lucide-react-native/icons/circle-check';
 import CircleAlert from 'lucide-react-native/icons/circle-exclamation-point';
 import { useCallback, useState } from 'react';
 import { View } from 'react-native';
+import { botDisplayNames } from '../../bridge/botDirectory';
 import { service } from '../../bridge/client';
 import { useResource } from '../../bridge/operations';
-import type { TodoItem, TodoList, TodoStatus } from '../../bridge/services';
+import {
+  type TodoItem,
+  type TodoList,
+  type TodoStatus,
+  todoFieldValue,
+} from '../../bridge/services';
+import type { Bot } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { Field } from '../../design/primitives/Field';
 import { Group } from '../../design/primitives/Page';
@@ -37,8 +44,8 @@ export function TodoScreen({
   generation,
   target,
   back,
-  botNames,
-}: ServiceProps & { botNames: ReadonlyMap<string, string> }) {
+  bots,
+}: ServiceProps & { bots: readonly Bot[] }) {
   const { t } = useLanguage();
   const { namespace } = target;
   const [selection, setSelection] = useState<Selection>();
@@ -50,6 +57,10 @@ export function TodoScreen({
     ),
   );
   const editable = target.actions.includes('update');
+  const lists = source.value?.lists ?? [];
+  const botNames = botDisplayNames(bots, {
+    references: { ids: lists.map((list) => list.bot_id), label: t('unlistedBot') },
+  });
   return (
     <>
       <ServicePage
@@ -59,8 +70,8 @@ export function TodoScreen({
         back={back}
         emptyMessage={!source.value?.lists.length && !page.cursor ? t('noTodoLists') : undefined}
       >
-        {source.value?.lists.map((list) => {
-          const bot = botNames.get(list.bot_id) ?? list.bot_id;
+        {lists.map((list) => {
+          const bot = botNames.get(list.bot_id) ?? t('unlistedBot');
           return (
             <Group key={list.bot_id} title={list.goal ?? t('todoGoal', { bot })}>
               <View style={{ padding: space.regular, gap: space.tiny }}>
@@ -73,6 +84,7 @@ export function TodoScreen({
                 <Row
                   key={item.id}
                   title={item.title}
+                  disclosure={editable}
                   detail={[t(labels[item.status]), item.note].filter(Boolean).join(' · ')}
                   icon={
                     item.status === 'done'
@@ -140,17 +152,18 @@ function EditTodo({
   const [failed, setFailed] = useState(false);
   const current = lists?.find((entry) => entry.bot_id === list.bot_id);
   const saved = current?.items.find((entry) => entry.id === item.id);
+  const edit = { id: item.id, title: todoFieldValue(title), note: todoFieldValue(note), status };
   const matches = (value: TodoItem) =>
-    title === value.title && note === (value.note ?? '') && status === value.status;
+    edit.title === value.title && edit.note === (value.note ?? '') && edit.status === value.status;
   const recovered = saved && matches(saved);
   const changed = list.revision !== current?.revision;
   const canEdit = !saving && (!failed || (!loading && !!saved && !changed));
   async function submit() {
-    if (!canEdit || !title.trim() || matches(item)) return;
+    if (!canEdit || !edit.title || matches(item)) return;
     setFailed(false);
     setSaving(true);
     try {
-      await save({ id: item.id, title, note, status });
+      await save(edit);
       dismiss();
     } catch {
       setFailed(true);
@@ -163,6 +176,10 @@ function EditTodo({
       <Field
         label={t('todoTitle')}
         editable={!saving}
+        multiline
+        submitBehavior="blurAndSubmit"
+        returnKeyType="done"
+        scrollEnabled={false}
         value={title}
         onChangeText={setTitle}
         maxLength={160}
@@ -170,6 +187,10 @@ function EditTodo({
       <Field
         label={t('todoNote')}
         editable={!saving}
+        multiline
+        submitBehavior="blurAndSubmit"
+        returnKeyType="done"
+        scrollEnabled={false}
         value={note}
         onChangeText={setNote}
         maxLength={400}
@@ -214,7 +235,7 @@ function EditTodo({
           label={t('save')}
           tone="primary"
           busy={saving}
-          disabled={!title.trim() || matches(item)}
+          disabled={!edit.title || matches(item)}
           onPress={submit}
         />
       )}

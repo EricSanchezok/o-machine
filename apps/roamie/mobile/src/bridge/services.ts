@@ -61,6 +61,12 @@ export type BodySession = {
   total_steps: string;
 };
 
+// Match the to-do contract for paste, save and read-back after an uncertain result.
+// The editor can wrap without storing line breaks in a task title or note.
+export function todoFieldValue(text: string) {
+  return text.match(/\P{White_Space}+/gu)?.join(' ') ?? '';
+}
+
 type Cursor = { cursor: string | null };
 export type ServiceOperations = {
   list_todos: [Cursor, { lists: TodoList[]; next_cursor: string | null }];
@@ -109,11 +115,8 @@ export function serviceDirectoryRows(services: readonly Service[]) {
     return { service, kind };
   });
   return entries.map(({ service, kind }) => {
-    const detail = !kind
-      ? service.interface
-      : kind === service.namespace && counts.get(kind) === 1
-        ? undefined
-        : service.namespace;
+    const showInstance = kind && (kind !== service.namespace || counts.get(kind) !== 1);
+    const detail = showInstance ? service.namespace : undefined;
     return { service, kind, detail };
   });
 }

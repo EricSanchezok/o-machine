@@ -35,7 +35,9 @@ The QR and paste flows present the same review. If camera permission is denied, 
 - Tap the phone at the top to open hands-free mode. Keep the transcript, selected route, mute and end controls accessible throughout. Speaking over a reply stops local playback. The server may still be working.
 - In a service, select the instance before an operation. Show intended and current values, machine name and shared impact for settings. Read current values again before applying changes. On conflict, show the new value. On an uncertain response, check the result before proposing another write.
 
-The directory resolves extensions and remote services from live Control metadata. The bridge accepts a closed set of typed operations and checks the selected namespace, contract and action on every call. An unknown contract has a read-only details page. A Data-only pairing cannot open management operations.
+The directory resolves extensions and remote services from live Control metadata. The bridge accepts a closed set of typed operations and checks the selected namespace, contract and action on every call. An unknown contract opens a read-only page. Its declared actions are available on request when present. A Data-only pairing cannot open management operations. An individual service refusal leaves other permissions and the pairing intact.
+
+Device and Bot directories keep unique names short. Missing or repeated names carry the last six characters of the ID. A collision falls back to the full ID. Selection, device inspection and notification preferences always use the complete ID. Use Copy device ID in session details to get the original identifier. To-do fields wrap on small screens and use the extension's single-line whitespace rules for comparison and saving.
 
 | Area | Available actions | Write protection |
 | --- | --- | --- |

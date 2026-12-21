@@ -332,6 +332,11 @@ test('a failed compare-and-save never authorizes a stale send', async () => {
   edit.update({ text: 'confirmed', replyTo: null });
   assert.equal(await edit.flush(), '50');
 });
+test('an operation refusal does not claim this is a conversation-only or expired pairing', () => {
+  assert.equal(failureTitle({ code: 'ERR_PERMISSION_DENIED', message: 'private' }), 'accessDenied');
+  assert.equal(failureTitle('authentication_expired'), 'expired');
+});
+
 test('the alert displays public categories, never a raw native message', () => {
   assert.equal(failureTitle({ code: 'ERR_ALREADY_PAIRED' }), 'alreadyPaired');
   assert.equal(failureTitle({ code: 'ERR_INVALID_PAIRING_TICKET' }), 'badTicket');

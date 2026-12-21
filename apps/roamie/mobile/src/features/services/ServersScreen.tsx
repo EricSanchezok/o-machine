@@ -28,6 +28,7 @@ const labels = {
 
 export function ServersScreen({ generation, target, back }: ServiceProps) {
   const { namespace } = target;
+  const canInspect = target.actions.includes('get');
   const { t } = useLanguage();
   const { run, busy } = useCommand();
   const source = useResource(
@@ -51,15 +52,18 @@ export function ServersScreen({ generation, target, back }: ServiceProps) {
             key={server.name}
             title={server.name}
             disabled={busy}
+            disclosure={canInspect}
             detail={[
               t(labels[server.state]),
-              t('serverTools', {
-                mounted: server.tools_count,
-                filtered: server.filtered_tools_count,
-              }),
-            ].join(' · ')}
+              t('serverTools', { count: server.tools_count }),
+              server.filtered_tools_count > 0
+                ? t('serverFiltered', { count: server.filtered_tools_count })
+                : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
             onPress={
-              target.actions.includes('get')
+              canInspect
                 ? () =>
                     run(async () => {
                       const tools = await service(generation, namespace, 'list_tools', {

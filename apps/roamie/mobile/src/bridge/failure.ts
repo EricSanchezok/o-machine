@@ -33,7 +33,7 @@ export function failureTitle(error: unknown) {
     case 'vault_locked':
       return 'locked';
     case 'permission_denied':
-      return 'noControl';
+      return 'accessDenied';
     case 'permission_required':
       return 'permissionRequired';
     case 'stale_session':
