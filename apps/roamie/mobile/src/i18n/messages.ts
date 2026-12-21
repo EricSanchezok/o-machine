@@ -81,7 +81,7 @@ export const messages = {
   ],
   scan: ['Scan code', '扫描配对码'],
   paste: ['Paste pairing link', '粘贴配对链接'],
-  newMachine: ['Add a machine', '添加机器'],
+  pairMachine: ['Pair a machine', '配对机器'],
   verify: ['Check this machine', '核对机器'],
   verifyHint: [
     'Compare this ID with the machine that created the code. It hasn’t been verified yet.',
@@ -93,10 +93,11 @@ export const messages = {
     'This code is invalid or may have been used. Create a new code on your machine.',
     '配对码无效或可能已使用，请在机器上重新生成。',
   ],
-  disconnect: ['Remove pairing', '移除配对'],
+  removePairing: ['Remove pairing with {name}', '移除与 {name} 的配对'],
+  removeClosedPairing: ['Remove expired pairing with {name}', '移除与 {name} 的失效配对'],
   removeConfirmation: [
-    'Remove {name} and its drafts from this phone? This won’t delete cloud history.',
-    '从这部手机移除「{name}」及其草稿？云端记录会保留。',
+    'Remove this pairing and its drafts from this phone? Other pairings and cloud history will stay intact.',
+    '从这部手机移除这条配对及其草稿？其他配对和云端记录会保留。',
   ],
   resolvePending: [
     'Send or discard pending messages before removing this machine.',
@@ -719,10 +720,7 @@ export const messages = {
   cacheUsage: ['Media cached for this pairing · {size}', '此配对的媒体缓存 · {size}'],
 
   // Closed connections
-  closedConnection: [
-    'Pair again with a new code to regain access.',
-    '此连接已失效，需要使用新配对码重新连接。',
-  ],
+  closedConnection: ['Pair again with a new code.', '配对已失效，请用新配对码连接。'],
   abandonBlocked: ['Discard local queue ({count})', '放弃本机待发记录（{count}）'],
   confirmAbandon: [
     'Discard the local queue and its attachments for {name}? This cannot be undone. Some messages may already have arrived and will not be recalled.',

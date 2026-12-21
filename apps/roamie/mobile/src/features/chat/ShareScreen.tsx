@@ -9,6 +9,7 @@ import { useCallback, useState } from 'react';
 import { View } from 'react-native';
 import { botDisplayNames } from '../../bridge/botDirectory';
 import { native } from '../../bridge/client';
+import { isSelectableMachine } from '../../bridge/home';
 import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, Bot, ExternalEntry } from '../../bridge/types';
 import { useBotDirectory } from '../../bridge/useBotDirectory';
@@ -145,22 +146,20 @@ export function ShareScreen({ home, share, close }: ShareProps) {
         )}
         {sheet === 'machine' && (
           <Sheet title={t('machines')} dismiss={dismiss}>
-            {home.machines
-              .filter((item) => item.blocked_outbox_count == null)
-              .map((item) => (
-                <Row
-                  key={item.instance_id}
-                  title={item.label}
-                  detail={t(item.control ? 'full' : 'limited')}
-                  icon={Monitor}
-                  checked={item.instance_id === home.active}
-                  onPress={() => {
-                    dismiss();
-                    if (item.instance_id !== home.active)
-                      void run(() => native.activate(item.instance_id));
-                  }}
-                />
-              ))}
+            {home.machines.filter(isSelectableMachine).map((item) => (
+              <Row
+                key={item.instance_id}
+                title={item.label}
+                detail={t(item.control ? 'full' : 'limited')}
+                icon={Monitor}
+                checked={item.instance_id === home.active}
+                onPress={() => {
+                  dismiss();
+                  if (item.instance_id !== home.active)
+                    void run(() => native.activate(item.instance_id));
+                }}
+              />
+            ))}
           </Sheet>
         )}
         {sheet === 'recipient' && (

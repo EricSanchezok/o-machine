@@ -6,7 +6,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Editor } from '../../src/bridge/editor';
 import { failureTitle } from '../../src/bridge/failure';
-import { connectedHome, HomeReader, labelMachines } from '../../src/bridge/home';
+import {
+  connectedHome,
+  HomeReader,
+  isSelectableMachine,
+  labelMachines,
+} from '../../src/bridge/home';
 import type { Draft, Home, Session } from '../../src/bridge/types';
 
 function unexpected(): never {
@@ -70,6 +75,25 @@ test('name collisions reveal the channel and machine without renumbering on reor
   assert.equal(labelMachines([phone, remote])[1].label, 'Atelier · abc123');
 });
 
+test('an expired connection cannot rename a new pairing to the same machine', () => {
+  const phone = home('5', 0).machines[0];
+  const old = { ...phone, instance_id: 'past', source_id: 'first', blocked_outbox_count: 0 };
+  const waiting = { ...old, instance_id: 'other', source_id: 'second', blocked_outbox_count: 1 };
+  assert.deepEqual(
+    labelMachines([old, phone]).map((item) => item.label),
+    ['Atelier', 'Atelier'],
+  );
+  const labeled = labelMachines([old, waiting, phone]);
+  assert.deepEqual(
+    labeled.map((item) => item.label),
+    ['Atelier · first', 'Atelier · second', 'Atelier'],
+  );
+  assert.deepEqual(
+    labeled.filter(isSelectableMachine).map((item) => item.instance_id),
+    [phone.instance_id],
+  );
+});
+
 test('unnamed machines keep their copyable identity outside the conversation title', () => {
   const base = home('5', 0).machines[0];
   const id = 'om1_synthetic000001';
@@ -101,6 +125,13 @@ test('home matches a pairing instance, never a reused display name or a removed 
     const machines = view.machines.map((item) => ({ ...item, blocked_outbox_count: count }));
     assert.equal(connectedHome({ ...view, machines }), null);
   }
+});
+
+test('closed pairings stay out of machine choices and share recipients even with an empty queue', () => {
+  const available = home('5', 0).machines[0];
+  const closed = [0, 3].map((count) => ({ ...available, blocked_outbox_count: count }));
+  assert.equal(closed.some(isSelectableMachine), false);
+  assert.deepEqual([...closed, available].filter(isSelectableMachine), [available]);
 });
 
 test('early foreground events wait for initialization and cannot restart a retired reader', async () => {

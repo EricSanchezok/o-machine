@@ -115,7 +115,7 @@ export function OnboardingScreen({
     });
   }
   return (
-    <Page title={back ? t('newMachine') : undefined} back={back} scroll={false}>
+    <Page title={back ? t('pairMachine') : undefined} back={back} scroll={false}>
       <ScrollView
         contentContainerStyle={{
           paddingHorizontal: space.wide,

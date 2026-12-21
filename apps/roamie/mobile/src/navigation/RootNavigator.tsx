@@ -7,7 +7,7 @@ import { Dimensions, Keyboard, Platform, View } from 'react-native';
 import { publishAudio } from '../bridge/audio';
 import { native } from '../bridge/client';
 import { failureCode, failureTitle } from '../bridge/failure';
-import { connectedHome } from '../bridge/home';
+import { connectedHome, isSelectableMachine } from '../bridge/home';
 import { ReportFailure, useCommand } from '../bridge/operations';
 import { serviceKind } from '../bridge/services';
 import type { ActiveHome, Bot, DevicePreferences, Home, SavePreference } from '../bridge/types';
@@ -55,7 +55,7 @@ export function RootNavigator(props: NavigatorProps) {
   useLayoutEffect(() => {
     if (!hasActiveSession) lastWindow = undefined;
   }, [hasActiveSession]);
-  const canChoose = home.machines.some((machine) => machine.blocked_outbox_count == null);
+  const canChoose = home.machines.some(isSelectableMachine);
   const offered = useRef<string | null>(null);
   const { t } = useLanguage();
   const { showDialog, confirmation } = useDialogHost();
@@ -167,8 +167,10 @@ function PairingNavigator({
   const link = entry?.kind === 'pair' ? entry.id : null;
   const hasMachines = home.machines.length > 0;
   const cancelShare =
-    entry?.kind === 'share' ? () => void discardShare(entry.id, false) : undefined;
-  const showSettings = !hasMachines && !link && route === 'settings';
+    entry?.kind === 'share' && home.machines.some(isSelectableMachine)
+      ? () => void discardShare(entry.id, false)
+      : undefined;
+  const showSettings = !link && !cancelShare && route === 'settings';
   const showPairing = !!link || !hasMachines || (route === 'pair' && !cancelShare);
 
   function back() {
@@ -197,6 +199,7 @@ function PairingNavigator({
       home={home}
       add={() => setRoute('pair')}
       selected={back}
+      settings={cancelShare ? undefined : () => setRoute('settings')}
       cancelShare={cancelShare}
     />
   );

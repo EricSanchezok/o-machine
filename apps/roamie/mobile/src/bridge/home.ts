@@ -5,6 +5,11 @@
 import { failureCode } from './failure';
 import type { ActiveHome, Home, Machine, Pairing } from './types';
 
+// A closed pairing remains visible for cleanup even with zero waiting messages.
+export function isSelectableMachine(pairing: Pairing) {
+  return pairing.blocked_outbox_count == null;
+}
+
 // Compare human names for display only. Every operation still targets the pairing instance.
 export function labelMachines(pairings: readonly Pairing[]): Machine[] {
   const byName = new Map<string, Pairing[]>();
@@ -23,7 +28,15 @@ export function labelMachines(pairings: readonly Pairing[]): Machine[] {
     const { name, key } = names[index];
     const peers = byName.get(key) ?? [];
     let label = name;
-    if (peers.some((peer) => peer !== pairing && peer.machine_id === pairing.machine_id)) {
+    // The status and removal prompt distinguish old connections from live ones.
+    // A new pairing should not inherit a channel suffix solely because an old one remains.
+    const needsChannelLabel = peers.some(
+      (peer) =>
+        peer !== pairing &&
+        peer.machine_id === pairing.machine_id &&
+        isSelectableMachine(peer) === isSelectableMachine(pairing),
+    );
+    if (needsChannelLabel) {
       label += ` · ${pairing.source_id}`;
     }
     const others = peers.filter((peer) => peer.machine_id !== pairing.machine_id);
@@ -38,8 +51,7 @@ export function labelMachines(pairings: readonly Pairing[]): Machine[] {
 
 export function connectedHome(home: Home): ActiveHome | null {
   const machine = home.machines.find((entry) => entry.instance_id === home.active);
-  if (!machine || machine.blocked_outbox_count != null || !home.active || !home.session)
-    return null;
+  if (!machine || !isSelectableMachine(machine) || !home.active || !home.session) return null;
   return { ...home, active: home.active, session: home.session, machine };
 }
 
