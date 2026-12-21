@@ -115,11 +115,9 @@ export function NotificationRegistration({
                   key={item.namespace}
                   title={item.namespace}
                   detail={item.trusted_origin ?? undefined}
-                  accessibilityRole="radio"
-                  accessibilityState={{ checked: selected }}
+                  checked={selected}
                   disabled={waiting}
                   onPress={() => setSelectedNamespace(item.namespace)}
-                  trailing={selected ? check : undefined}
                 />
               );
             })}
@@ -148,11 +146,9 @@ export function NotificationRegistration({
                         })
                   }
                   detail={id ?? undefined}
-                  accessibilityRole="radio"
-                  accessibilityState={{ checked: selected }}
+                  checked={selected}
                   disabled={waiting}
                   onPress={() => setSelectedChannel(id)}
-                  trailing={selected ? check : undefined}
                 />
               );
             })

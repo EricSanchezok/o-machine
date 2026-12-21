@@ -46,7 +46,7 @@ export function DevicesScreen({
       back={back}
       target={target}
       source={source}
-      empty={!source.value?.length}
+      emptyMessage={!source.value?.length ? t('noDevices') : undefined}
     >
       <Group>
         {source.value?.map((item) => (

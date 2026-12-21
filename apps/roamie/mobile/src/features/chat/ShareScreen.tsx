@@ -2,7 +2,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import Check from 'lucide-react-native/icons/check';
 import Monitor from 'lucide-react-native/icons/monitor';
 import Send from 'lucide-react-native/icons/send';
 import X from 'lucide-react-native/icons/x';
@@ -153,7 +152,8 @@ export function ShareScreen({ home, share, close }: ShareProps) {
                   key={item.instance_id}
                   title={item.label}
                   detail={t(item.control ? 'full' : 'limited')}
-                  icon={item.instance_id === home.active ? Check : Monitor}
+                  icon={Monitor}
+                  checked={item.instance_id === home.active}
                   onPress={() => {
                     dismiss();
                     if (item.instance_id !== home.active)
@@ -167,7 +167,8 @@ export function ShareScreen({ home, share, close }: ShareProps) {
           <Sheet title={t('chooseDestination')} dismiss={dismiss}>
             <Row
               title={t('main')}
-              icon={bot ? ConversationIcon : Check}
+              icon={ConversationIcon}
+              checked={!bot}
               onPress={() => {
                 setTarget(undefined);
                 dismiss();
@@ -212,7 +213,8 @@ function BotRecipients({
           <Row
             key={bot.bot_id}
             title={label}
-            icon={selected === bot.bot_id ? Check : BotsIcon}
+            icon={BotsIcon}
+            checked={selected === bot.bot_id}
             onPress={() => choose({ bot, label })}
           />
         );

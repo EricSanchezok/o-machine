@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import Check from 'lucide-react-native/icons/check';
 import ChevronRight from 'lucide-react-native/icons/chevron-right';
 import { type ReactNode, useRef, useState } from 'react';
 import {
@@ -167,6 +168,7 @@ export function Row({
   icon: Icon,
   trailing,
   disclosure,
+  checked,
   destructive,
   ...props
 }: {
@@ -177,6 +179,7 @@ export function Row({
   icon?: Glyph;
   trailing?: ReactNode;
   disclosure?: boolean;
+  checked?: boolean;
   destructive?: boolean;
 } & Omit<ActionProps, 'label' | 'children' | 'tone'>) {
   const { colors } = useTheme();
@@ -212,7 +215,14 @@ export function Row({
           </Text>
         )}
       </View>
-      {trailing ?? (disclosure && <ChevronRight size={size.smallIcon} color={colors.secondary} />)}
+      {checked !== undefined ? (
+        <View style={{ width: size.icon }}>
+          {checked && <Check size={size.icon} color={colors.live} />}
+        </View>
+      ) : (
+        (trailing ??
+        (disclosure && <ChevronRight size={size.smallIcon} color={colors.secondary} />))
+      )}
     </>
   );
   if (!props.onPress && !props.onLongPress && !props.disabled && !props.busy) {
@@ -223,7 +233,15 @@ export function Row({
     );
   }
   return (
-    <Action label={label} {...props} style={style}>
+    <Action
+      label={label}
+      {...props}
+      accessibilityRole={checked === undefined ? props.accessibilityRole : 'radio'}
+      accessibilityState={
+        checked === undefined ? props.accessibilityState : { ...props.accessibilityState, checked }
+      }
+      style={style}
+    >
       {content}
     </Action>
   );

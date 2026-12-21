@@ -68,7 +68,7 @@ export function MemoryScreen({ generation, target, back }: ServiceProps) {
       source={source}
       back={back}
       search={field}
-      empty={!source.value?.length}
+      emptyMessage={!source.value?.length ? t(query ? 'noMatchingMemory' : 'noMemory') : undefined}
     >
       <Group title={query ? t('memoryMatching', { query }) : t('memoryRecent')}>
         {source.value?.map((item) => (

@@ -3,7 +3,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import Bell from 'lucide-react-native/icons/bell';
-import Check from 'lucide-react-native/icons/check';
 import Info from 'lucide-react-native/icons/info';
 import Languages from 'lucide-react-native/icons/languages';
 import Mic from 'lucide-react-native/icons/mic';
@@ -18,8 +17,7 @@ import { Action, Row } from '../../design/primitives/Action';
 import { Group, Page } from '../../design/primitives/Page';
 import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
-import { useTheme } from '../../design/Theme';
-import { size, space } from '../../design/tokens';
+import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import type { MessageKey } from '../../i18n/locale';
 
@@ -43,7 +41,6 @@ export function PreferencesScreen({
   notifications: () => void;
 }) {
   const { t } = useLanguage();
-  const { colors } = useTheme();
   const [openPanel, setOpenPanel] = useState<keyof DevicePreferences | 'licenses'>();
   const { run, busy } = useCommand();
   return (
@@ -101,10 +98,8 @@ export function PreferencesScreen({
                 <Row
                   key={value}
                   title={t(label)}
-                  accessibilityRole="radio"
-                  accessibilityState={{ checked: active }}
+                  checked={active}
                   disabled={busy}
-                  trailing={active ? <Check size={size.icon} color={colors.live} /> : undefined}
                   onPress={() =>
                     void run(async () => {
                       await save(openPanel, value as DevicePreferences[typeof openPanel]);

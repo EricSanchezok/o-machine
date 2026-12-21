@@ -42,7 +42,7 @@ export function ServersScreen({ generation, target, back }: ServiceProps) {
       title={t('mcp')}
       back={back}
       target={target}
-      empty={!source.value?.length}
+      emptyMessage={!source.value?.length ? t('noServers') : undefined}
       source={source}
     >
       <Group>

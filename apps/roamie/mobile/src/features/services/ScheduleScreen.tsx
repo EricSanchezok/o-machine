@@ -18,6 +18,13 @@ import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
 import { PageControls, ServicePage, type ServiceProps, usePageCursor } from './ServicePage';
 
+const statusLabels = {
+  active: 'listActive',
+  paused: 'listPaused',
+  completed: 'listCompleted',
+  cancelled: 'jobCancelled',
+} as const;
+
 export function ScheduleScreen({ generation, target, back, machineName }: ServiceProps) {
   const { t, language } = useLanguage();
   const { run, busy } = useCommand();
@@ -59,14 +66,14 @@ export function ScheduleScreen({ generation, target, back, machineName }: Servic
       target={target}
       source={source}
       back={back}
-      empty={!source.value?.jobs.length && !page.cursor}
+      emptyMessage={!source.value?.jobs.length && !page.cursor ? t('noJobs') : undefined}
     >
       {source.value?.jobs.map((job) => (
         <Group key={job.id}>
           <View style={{ gap: space.small, padding: space.regular }}>
             <Text variant="action">{job.title}</Text>
             <Text tone="secondary" variant="detail">
-              {t(job.status === 'active' ? 'listActive' : 'listPaused')}
+              {t(statusLabels[job.status])}
             </Text>
             {!!job.next_fire_at_ms && (
               <Text variant="detail">
@@ -83,7 +90,8 @@ export function ScheduleScreen({ generation, target, back, machineName }: Servic
                 {t('managedJob')}
               </Text>
             ) : (
-              editable && (
+              editable &&
+              (job.status === 'active' || job.status === 'paused') && (
                 <Action
                   tone="surface"
                   label={t(job.status === 'paused' ? 'resumeJob' : 'pauseJob')}

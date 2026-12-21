@@ -29,7 +29,7 @@ export function ServicePage({
   target,
   back,
   source,
-  empty,
+  emptyMessage,
   children,
   search,
 }: {
@@ -37,7 +37,7 @@ export function ServicePage({
   target: Service;
   back: () => void;
   source: ResourceState;
-  empty: boolean;
+  emptyMessage?: string;
   children: ReactNode;
   search?: ReactNode;
 }) {
@@ -66,8 +66,8 @@ export function ServicePage({
         <ActivityIndicator accessibilityLabel={t('loading')} />
       ) : source.error ? (
         <Text tone="danger">{t(failureTitle(source.error))}</Text>
-      ) : empty ? (
-        <EmptyState title={t('empty')} />
+      ) : emptyMessage ? (
+        <EmptyState title={emptyMessage} />
       ) : (
         children
       )}

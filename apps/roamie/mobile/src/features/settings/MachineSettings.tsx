@@ -3,7 +3,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import AudioLines from 'lucide-react-native/icons/audio-lines';
-import Check from 'lucide-react-native/icons/check';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { useCallback, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
@@ -100,6 +99,7 @@ export function MachineSettings({ home, back, speech }: ScreenProps) {
       {settings && (
         <Group>
           <Row
+            disclosure
             icon={ConversationIcon}
             title={field('default')}
             detail={settings.default_model}
@@ -107,6 +107,7 @@ export function MachineSettings({ home, back, speech }: ScreenProps) {
             disabled={busy}
           />
           <Row
+            disclosure
             icon={BotsIcon}
             title={field('bot')}
             detail={settings.bot_model ?? t('inheritModel', { model: settings.default_model })}
@@ -148,7 +149,13 @@ export function MachineSettings({ home, back, speech }: ScreenProps) {
         </View>
       )}
       <Group>
-        <Row icon={AudioLines} title={t('voice')} detail={t('shared')} onPress={speech} />
+        <Row
+          disclosure
+          icon={AudioLines}
+          title={t('voice')}
+          detail={t('shared')}
+          onPress={speech}
+        />
       </Group>
       {picker && settings && (
         <ModelPicker
@@ -189,8 +196,7 @@ function ModelPicker({
       <Row
         key={model ?? 'inherit'}
         title={model ?? t('inheritModel', { model: settings.default_model })}
-        icon={current === model ? Check : undefined}
-        accessibilityState={{ selected: current === model }}
+        checked={current === model}
         onPress={() => choose(model)}
       />
     );

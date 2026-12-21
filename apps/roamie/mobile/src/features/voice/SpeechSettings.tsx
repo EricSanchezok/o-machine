@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import Check from 'lucide-react-native/icons/check';
+import AudioLines from 'lucide-react-native/icons/audio-lines';
 import Play from 'lucide-react-native/icons/play';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import Square from 'lucide-react-native/icons/square';
@@ -14,7 +14,8 @@ import { useCommand, useResource } from '../../bridge/operations';
 import type { ActiveHome, SpeechProfile } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
-import { Group, Page } from '../../design/primitives/Page';
+import { EmptyState, Group, Page } from '../../design/primitives/Page';
+import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
@@ -42,6 +43,7 @@ export function SpeechSettings({
   const [voiceChoice, setVoiceChoice] = useState<{ namespace: string; voice: string }>();
   const [notice, setNotice] = useState<'changed' | 'unknownOutcome'>();
   const [playing, setPlaying] = useState(false);
+  const [details, setDetails] = useState<SpeechProfile>();
   const service = directory.value?.selected;
   const voice =
     voiceChoice &&
@@ -151,12 +153,12 @@ export function SpeechSettings({
                 )
               }
             />
-            {service.saved_revision != null && (
+            {service.saved_revision != null && voice !== service.saved_voice && (
               <Action
                 label={t('save')}
                 tone="primary"
                 busy={busy}
-                disabled={voice === service.saved_voice || directory.loading || !!directory.error}
+                disabled={directory.loading || !!directory.error}
                 onPress={() => confirm(service, voice)}
               />
             )}
@@ -174,7 +176,7 @@ export function SpeechSettings({
         </Text>
       )}
       {!directory.loading && directory.value?.instances.length === 0 && (
-        <Text tone="secondary">{t('noSpeech')}</Text>
+        <EmptyState title={t('noSpeech')} />
       )}
       {directory.value &&
         (directory.value.instances.length > 1 || !service) &&
@@ -184,7 +186,7 @@ export function SpeechSettings({
               <Row
                 key={name}
                 title={name}
-                icon={service?.namespace === name ? Check : undefined}
+                checked={service?.namespace === name}
                 disabled={busy}
                 onPress={() =>
                   void run(async () => {
@@ -202,32 +204,34 @@ export function SpeechSettings({
         )}
       {service && (
         <>
-          <Group title={t('speechProvider')}>
-            <View style={{ padding: space.regular, gap: space.tiny }}>
-              <Text variant="title">{service.provider}</Text>
-              <Text tone="secondary" variant="detail">
-                {[service.recognition_model, service.synthesis_model].join(' · ')}
-              </Text>
-              <Text tone={service.configured ? 'live' : 'secondary'}>
-                {service.configured
-                  ? t('activeVoice', { voice: service.voice })
-                  : t('notConfigured')}
-              </Text>
-              {!!pendingRevision && !!service.saved_voice && (
-                <Text tone="secondary">
-                  {t('savedVoice', { voice: service.saved_voice })} {t('applying')}
-                </Text>
-              )}
-            </View>
+          <Group>
+            <Row
+              icon={AudioLines}
+              title={service.provider}
+              detail={
+                service.configured ? t('activeVoice', { voice: service.voice }) : t('notConfigured')
+              }
+              disclosure
+              onPress={() => setDetails(service)}
+            />
           </Group>
-          <Group title={t('voice')}>
+          {details === service && (
+            <Sheet title={t('speechProvider')} dismiss={() => setDetails(undefined)}>
+              <Row title={t('recognitionModel')} detail={service.recognition_model} />
+              <Row title={t('synthesisModel')} detail={service.synthesis_model} />
+            </Sheet>
+          )}
+          {!!pendingRevision && !!service.saved_voice && (
+            <Text tone="secondary">
+              {t('savedVoice', { voice: service.saved_voice })} {t('applying')}
+            </Text>
+          )}
+          <Group>
             {service.voices.map((option) => (
               <Row
                 key={option}
                 title={option}
-                icon={voice === option ? Check : undefined}
-                accessibilityRole="radio"
-                accessibilityState={{ checked: voice === option }}
+                checked={voice === option}
                 disabled={busy}
                 onPress={() =>
                   void run(async () => {

@@ -2,7 +2,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import Check from 'lucide-react-native/icons/check';
 import Circle from 'lucide-react-native/icons/circle';
 import CircleCheck from 'lucide-react-native/icons/circle-check';
 import CircleAlert from 'lucide-react-native/icons/circle-exclamation-point';
@@ -58,7 +57,7 @@ export function TodoScreen({
         target={target}
         source={source}
         back={back}
-        empty={!source.value?.lists.length && !page.cursor}
+        emptyMessage={!source.value?.lists.length && !page.cursor ? t('noTodoLists') : undefined}
       >
         {source.value?.lists.map((list) => {
           const bot = botNames.get(list.bot_id) ?? list.bot_id;
@@ -179,9 +178,7 @@ function EditTodo({
         <Row
           key={value}
           title={t(labels[value])}
-          icon={status === value ? Check : Circle}
-          accessibilityRole="radio"
-          accessibilityState={{ checked: status === value }}
+          checked={status === value}
           disabled={saving}
           onPress={() => setStatus(value)}
         />
