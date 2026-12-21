@@ -6,7 +6,8 @@ import ClipboardPaste from 'lucide-react-native/icons/clipboard-paste';
 import QrCode from 'lucide-react-native/icons/qr-code';
 import ShieldCheck from 'lucide-react-native/icons/shield-check';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ScrollView, View } from 'react-native';
+import { ScrollView, useWindowDimensions, View } from 'react-native';
+import Animated, { FadeInDown } from 'react-native-reanimated';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { native } from '../../bridge/client';
 import { failureCode } from '../../bridge/failure';
@@ -17,7 +18,7 @@ import { Page } from '../../design/primitives/Page';
 import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
-import { radius, size, space } from '../../design/tokens';
+import { motion, radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
 
@@ -37,6 +38,9 @@ export function OnboardingScreen({
   paired: () => void;
 }) {
   const { t } = useLanguage();
+  const { reduceMotion } = useTheme();
+  const { height, fontScale } = useWindowDimensions();
+  const compact = height / fontScale < 500;
   const [preview, setPreview] = useState<(PairingPreview & { fromLink: boolean }) | null>(null);
   const { busy, run } = useCommand();
   const [reading, setReading] = useState<PairingSource>();
@@ -87,6 +91,7 @@ export function OnboardingScreen({
     [run, link, consumeLink],
   );
   useEffect(() => {
+    if (!link) handled.current = null;
     if (visible && !busy && !preview && link && handled.current !== link) {
       handled.current = link;
       void begin('link');
@@ -110,26 +115,24 @@ export function OnboardingScreen({
     <Page title={back ? t('newMachine') : undefined} back={back} scroll={false}>
       <ScrollView
         contentContainerStyle={{
-          padding: space.wide,
-          paddingBottom: space.wide,
+          paddingHorizontal: space.wide,
+          paddingVertical: compact ? space.small : space.wide,
           flexGrow: 1,
         }}
       >
-        <View
+        <Animated.View
+          entering={reduceMotion ? undefined : FadeInDown.duration(motion.settle)}
           style={{
             flexGrow: 1,
             alignItems: 'center',
             justifyContent: 'center',
-            gap: space.regular,
-            paddingVertical: space.section,
+            gap: compact ? space.tiny : space.medium,
+            paddingVertical: compact ? space.medium : space.wide,
           }}
         >
-          <RoamieAvatar visible={visible && !preview} size={118} />
+          <RoamieAvatar visible={visible && !preview} size={compact ? size.thumbnail : 118} />
           <Text accessibilityRole="header" variant="display" style={{ textAlign: 'center' }}>
             {t('appName')}
-          </Text>
-          <Text variant="title" style={{ marginTop: space.section, textAlign: 'center' }}>
-            {t('connectTitle')}
           </Text>
           <Text
             tone="secondary"
@@ -138,8 +141,18 @@ export function OnboardingScreen({
           >
             {t(cameraDenied ? 'connectWithoutCamera' : 'connectHint')}
           </Text>
-        </View>
-        <View style={{ gap: space.medium, width: '100%', maxWidth: 420, alignSelf: 'center' }}>
+        </Animated.View>
+        <Animated.View
+          entering={
+            reduceMotion ? undefined : FadeInDown.delay(motion.press).duration(motion.reveal)
+          }
+          style={{
+            gap: compact ? space.tiny : space.medium,
+            width: '100%',
+            maxWidth: 420,
+            alignSelf: 'center',
+          }}
+        >
           <Action
             label={t('scan')}
             icon={QrCode}
@@ -173,7 +186,7 @@ export function OnboardingScreen({
               {t('connecting')}
             </Text>
           )}
-        </View>
+        </Animated.View>
       </ScrollView>
       {preview && (
         <PairingReview

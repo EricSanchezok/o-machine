@@ -55,7 +55,7 @@ export function TodoScreen({
     <>
       <ServicePage
         title={t('todo')}
-        instance={namespace}
+        target={target}
         source={source}
         back={back}
         empty={!source.value?.lists.length && !page.cursor}

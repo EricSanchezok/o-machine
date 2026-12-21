@@ -15,7 +15,7 @@ import { useBotDirectory } from '../../bridge/useBotDirectory';
 import { BotsIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
 import { Field } from '../../design/primitives/Field';
-import { Group, Page } from '../../design/primitives/Page';
+import { EmptyState, Group, Page } from '../../design/primitives/Page';
 import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { size, space } from '../../design/tokens';
@@ -89,13 +89,13 @@ export function BotsScreen({
       </View>
       {directory.error ? (
         <Text tone="danger">{t(failureTitle(directory.error))}</Text>
+      ) : !directory.loading && !hasMore && !bots.length ? (
+        <EmptyState
+          title={t(query ? 'noMatchingBots' : closed ? 'noClosedBots' : 'noBots')}
+          detail={query || closed ? undefined : t('newBotHint')}
+        />
       ) : (
         <Group>
-          {!directory.loading && !hasMore && !bots.length && (
-            <Text tone="secondary" style={{ padding: space.regular }}>
-              {t('noBots')}
-            </Text>
-          )}
           {bots.map((bot) => (
             <Row
               key={bot.bot_id}

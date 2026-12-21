@@ -56,7 +56,7 @@ export function ScheduleScreen({ generation, target, back, machineName }: Servic
   return (
     <ServicePage
       title={t('scheduler')}
-      instance={namespace}
+      target={target}
       source={source}
       back={back}
       empty={!source.value?.jobs.length && !page.cursor}

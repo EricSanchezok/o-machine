@@ -19,7 +19,7 @@ import { serviceDirectoryRows, serviceKind } from '../../bridge/services';
 import type { Bot, Service } from '../../bridge/types';
 import { CapabilitiesIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
-import { Group, Page } from '../../design/primitives/Page';
+import { EmptyState, Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { useLanguage } from '../../i18n/Language';
 import { DevicesScreen } from './DevicesScreen';
@@ -58,7 +58,7 @@ export function ServicesScreen({
       {catalog.loading && <ActivityIndicator accessibilityLabel={t('loading')} />}
       {!!catalog.error && <Text tone="danger">{t(failureTitle(catalog.error))}</Text>}
       {!catalog.loading && catalog.value?.length === 0 && (
-        <Text tone="secondary">{t('extensionsEmpty')}</Text>
+        <EmptyState title={t('extensionsEmpty')} />
       )}
       <Group>
         {serviceDirectoryRows(catalog.value ?? []).map(({ service, kind, detail }) => (

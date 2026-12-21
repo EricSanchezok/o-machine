@@ -7,6 +7,7 @@ import Square from 'lucide-react-native/icons/square';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, type GestureResponderEvent, Keyboard, useWindowDimensions } from 'react-native';
 import { native } from '../../../bridge/client';
+import { failureCode } from '../../../bridge/failure';
 import { useCommand } from '../../../bridge/operations';
 import type { DevicePreferences, Session } from '../../../bridge/types';
 import { Action } from '../../../design/primitives/Action';
@@ -122,10 +123,14 @@ export function PushToTalk({
     const turn = recording.current;
     if (!turn) return;
     reset();
-    void turn.started.then(
-      () => native.voice(generation, 'finish_recording', turn.id).catch(report),
-      () => {},
-    );
+    // A release must revoke microphone permission immediately. If setup was
+    // still pending, explain why this deliberate send produced no message.
+    void turn.started
+      .then(() => native.voice(generation, 'finish_recording', turn.id))
+      .catch((error) => {
+        if (AppState.currentState !== 'active' || recording.current) return;
+        report(failureCode(error) === 'operation_cancelled' ? 'recording_not_ready' : error);
+      });
   }
 
   function outside({ nativeEvent }: GestureResponderEvent) {

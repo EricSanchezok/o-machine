@@ -3,19 +3,20 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import Check from 'lucide-react-native/icons/check';
+import Copy from 'lucide-react-native/icons/copy';
 import Plus from 'lucide-react-native/icons/plus';
 import Trash2 from 'lucide-react-native/icons/trash';
-import { View } from 'react-native';
+import { useWindowDimensions, View } from 'react-native';
 import { native } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
-import { useCommand } from '../../bridge/operations';
+import { useCommand, useCopyText } from '../../bridge/operations';
 import type { Home, Machine } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
-import { size, space } from '../../design/tokens';
+import { isNarrowColumn, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 
 export function MachinesScreen({
@@ -23,16 +24,20 @@ export function MachinesScreen({
   back,
   add,
   selected,
+  cancelShare,
 }: {
   home: Home;
   back?: () => void;
   add: () => void;
   selected: () => void;
+  cancelShare?: () => void;
 }) {
   const { t } = useLanguage();
   const showDialog = useDialog();
   const { colors } = useTheme();
   const { run, busy } = useCommand();
+  const { width, fontScale } = useWindowDimensions();
+  const stacked = isNarrowColumn(width, fontScale);
   const failure = home.failure && failureTitle(home.failure);
 
   function abandonQueue(machine: Machine, count: number) {
@@ -68,12 +73,11 @@ export function MachinesScreen({
         if (blockedCount != null) {
           return (
             <Group key={machine.instance_id}>
-              <View style={{ padding: space.regular, gap: space.small }}>
-                <Text variant="action">{machine.label}</Text>
-                <Text variant="detail">{t('closedConnection')}</Text>
-                <Text variant="caption" tone="secondary" selectable>
-                  {machine.machine_id}
-                </Text>
+              <View
+                style={{ flexDirection: 'row', alignItems: 'center', paddingRight: space.small }}
+              >
+                <Row title={machine.label} detail={t('closedConnection')} style={{ flex: 1 }} />
+                <CopyMachineId machine={machine} />
               </View>
               {blockedCount > 0 ? (
                 <Action
@@ -97,10 +101,10 @@ export function MachinesScreen({
         const current = machine.instance_id === home.active && !!home.session;
         return (
           <Group key={machine.instance_id}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', paddingRight: space.small }}>
+            <View style={stacked ? undefined : { flexDirection: 'row', alignItems: 'center' }}>
               <Row
                 title={machine.label}
-                style={{ flex: 1 }}
+                style={stacked ? undefined : { flex: 1 }}
                 disabled={busy}
                 accessibilityState={{ selected: current }}
                 detail={t(machine.control ? 'full' : 'limited')}
@@ -112,27 +116,53 @@ export function MachinesScreen({
                   })
                 }
               />
-              <Action
-                label={t('disconnect')}
-                disabled={busy}
-                iconOnly
-                icon={Trash2}
-                tone="danger"
-                onPress={() => remove(machine)}
-              />
+              <View
+                style={{
+                  flexDirection: 'row',
+                  justifyContent: stacked ? 'space-between' : 'flex-end',
+                  paddingHorizontal: space.small,
+                }}
+              >
+                <CopyMachineId machine={machine} showLabel={stacked} />
+                <Action
+                  label={t('disconnect')}
+                  disabled={busy}
+                  iconOnly
+                  icon={Trash2}
+                  tone="subtle"
+                  onPress={() => remove(machine)}
+                />
+              </View>
             </View>
-            <Text
-              variant="caption"
-              tone="secondary"
-              selectable
-              style={{ paddingHorizontal: space.regular, paddingBottom: space.regular }}
-            >
-              {machine.machine_id}
-            </Text>
           </Group>
         );
       })}
-      <Action label={t('newMachine')} tone="primary" disabled={busy} icon={Plus} onPress={add} />
+      {cancelShare ? (
+        <Action label={t('cancelShare')} onPress={cancelShare} />
+      ) : (
+        <Action label={t('newMachine')} tone="primary" disabled={busy} icon={Plus} onPress={add} />
+      )}
     </Page>
+  );
+}
+
+function CopyMachineId({ machine, showLabel }: { machine: Machine; showLabel?: boolean }) {
+  const { t } = useLanguage();
+  const { copied, copy } = useCopyText(machine.machine_id);
+  return (
+    <Action
+      iconOnly={!showLabel}
+      tone="subtle"
+      icon={copied ? Check : Copy}
+      label={copied ? t('copied') : t('copyMachineId', { name: machine.label })}
+      accessibilityLiveRegion="polite"
+      onPress={copy}
+    >
+      {showLabel ? (
+        <Text variant="detail" tone="secondary">
+          {t(copied ? 'copied' : 'copyId')}
+        </Text>
+      ) : undefined}
+    </Action>
   );
 }

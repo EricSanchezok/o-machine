@@ -2,15 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import CircleStop from 'lucide-react-native/icons/circle-stop';
 import MoreHorizontal from 'lucide-react-native/icons/ellipsis';
 import Pencil from 'lucide-react-native/icons/pencil';
 import Trash2 from 'lucide-react-native/icons/trash';
-import { useEffect, useReducer, useRef, useState } from 'react';
-import { FlatList, View } from 'react-native';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
   type BotConfirmation,
+  BotHistoryCursor,
   botReading,
   initialReading,
   retainBotConfirmation,
@@ -18,7 +17,7 @@ import {
 import { native, observeBot } from '../../bridge/client';
 import { notificationOptions, toggleBot } from '../../bridge/notifications';
 import { useCommand } from '../../bridge/operations';
-import type { ActiveHome, Bot, BotRow } from '../../bridge/types';
+import type { ActiveHome, Bot } from '../../bridge/types';
 import { useNotifications } from '../../bridge/useNotifications';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
@@ -29,13 +28,13 @@ import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { ToggleRow } from '../../design/primitives/ToggleRow';
 import { useTheme } from '../../design/Theme';
-import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import { BotFeed } from './BotFeed';
 import { ClosedBotDraft } from './composer/ClosedBotDraft';
 import { Composer } from './composer/Composer';
 import { useEditor } from './composer/useEditor';
-import { BotTimelineRow } from './progress/BotTimelineRow';
 import { ProgressChoice } from './progress/ProgressChoice';
+import { botItems } from './timeline/botConversation';
 import { useConversationList } from './timeline/useConversationList';
 
 let nextOpening = 0;
@@ -57,6 +56,7 @@ export function BotThreadScreen({
   const { generation } = home.session;
   const id = bot.bot_id;
   const editor = useEditor(home.active, id);
+  const [focusRequest, setFocusRequest] = useState(0);
   const [mode, setMode] = useState<'menu' | 'rename'>();
   const [reading, dispatch] = useReducer(botReading, {
     ...initialReading,
@@ -71,13 +71,11 @@ export function BotThreadScreen({
   const connected = connection === 'connected' && live?.generation === generation;
   const [attempt, setAttempt] = useState(0);
   const timeline = canObserve && live?.generation === generation ? (history ?? live) : undefined;
-  // The header already reports observer startup, retries and connection loss.
-  let emptyHint: string | undefined;
-  if (timeline) emptyHint = t('empty');
-  else if (!canObserve) emptyHint = t(closed ? 'botHistoryOffline' : 'botDraftOffline');
-  const { list, newestFirst, following, anchorDetails, goToLatest, events } =
-    useConversationList<BotRow>(timeline?.rows ?? [], !!history);
-  const { run, busy } = useCommand();
+  const items = useMemo(() => botItems(timeline?.rows ?? []), [timeline]);
+  const list = useConversationList(items, !!history);
+  const cursor = useRef<BotHistoryCursor | undefined>(undefined);
+  const { run, busy, report } = useCommand();
+  const paging = useCommand();
 
   useEffect(() => {
     setMode(undefined);
@@ -85,6 +83,8 @@ export function BotThreadScreen({
     if (!canObserve) return;
     let active = true;
     const opening = `${++nextOpening}/${attempt}`;
+    const pages = new BotHistoryCursor((action) => native.bot(generation, id, action, opening));
+    cursor.current = pages;
     const subscription = observeBot(generation, id, opening, (update) => {
       if (!active) return;
       pending.current = retainBotConfirmation(pending.current, update);
@@ -96,6 +96,8 @@ export function BotThreadScreen({
     });
     return () => {
       active = false;
+      pages.close();
+      cursor.current = undefined;
       pending.current = undefined;
       subscription.remove();
       void native.bot(generation, id, 'leave', opening).catch(() => {});
@@ -138,12 +140,23 @@ export function BotThreadScreen({
       },
     ]);
   }
+  function loadEarlier() {
+    const pages = cursor.current;
+    if (!pages) return;
+    void paging.run(async () => {
+      const page = await pages.earlier();
+      if (page) dispatch({ kind: 'earlier', page, viewport });
+    });
+  }
+
   function returnToLatest() {
-    if (history) {
-      dispatch({ kind: 'latest' });
-      void run(() => native.bot(generation, id, 'latest', ''));
-    }
-    goToLatest(!history && !reduceMotion);
+    dispatch({ kind: 'latest' });
+    list.goToLatest(!history && !reduceMotion);
+    void cursor.current?.latest().catch((error) => {
+      // Reopen both cursors if the native snapshot could not be reset.
+      report(error);
+      setAttempt((previous) => previous + 1);
+    });
   }
 
   return (
@@ -174,63 +187,27 @@ export function BotThreadScreen({
             </Text>
           )
         ))}
-      <FlatList
-        style={{ display: constrained ? 'none' : 'flex' }}
-        ref={list}
-        inverted
-        data={newestFirst}
-        keyExtractor={(row, index) =>
-          row.kind === 'message'
-            ? `message-${row.event_id}`
-            : `process-${row.first_event_id ?? index}`
-        }
-        {...events}
-        keyboardDismissMode="on-drag"
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{
-          gap: space.small,
-          padding: space.regular,
-          flexGrow: 1,
-          justifyContent: 'flex-end',
-        }}
-        ListEmptyComponent={emptyHint ? <Text tone="secondary">{emptyHint}</Text> : null}
-        ListFooterComponent={
-          connected && timeline?.next_before ? (
-            <Action
-              label={t('earlier')}
-              busy={busy}
-              onPress={() =>
-                run(async () => {
-                  const page = await native.bot(generation, id, 'earlier', '');
-                  if (page) dispatch({ kind: 'earlier', page: JSON.parse(page), viewport });
-                })
+      <BotFeed
+        key={`${generation}/${attempt}`}
+        generation={generation}
+        viewport={list}
+        reuseText={
+          !closed && editor.ready && !editor.locked && !editor.saveFailed && !editor.text
+            ? (text) => {
+                editor.change(text);
+                setFocusRequest((value) => value + 1);
               }
-            />
-          ) : null
+            : undefined
         }
-        renderItem={({ item }) => (
-          <BotTimelineRow row={item} generation={generation} onToggle={anchorDetails} />
-        )}
-        ListHeaderComponent={
-          timeline?.preview &&
-          (timeline.preview.text || timeline.preview.truncated || timeline.preview.failed) ? (
-            <View style={{ gap: space.tiny }}>
-              <Text tone="secondary" variant="caption">
-                {t(timeline.preview.truncated ? 'previewPartial' : 'preview')}
-              </Text>
-              {!!timeline.preview.text && <Text>{timeline.preview.text}</Text>}
-              {timeline.preview.failed && (
-                <Text tone="danger" variant="caption">
-                  {t('previewFailed')}
-                </Text>
-              )}
-            </View>
-          ) : null
-        }
+        timeline={timeline}
+        connected={connected}
+        running={reading.status === 'running' && !history}
+        emptyHint={!canObserve ? t(closed ? 'botHistoryOffline' : 'botDraftOffline') : undefined}
+        constrained={constrained}
+        paging={paging.busy}
+        loadEarlier={loadEarlier}
+        returnToLatest={returnToLatest}
       />
-      {!following && !constrained && (
-        <Action label={t('latest')} icon={ChevronDown} onPress={returnToLatest} />
-      )}
       {closed ? (
         <ClosedBotDraft draft={editor} generation={generation} bot={id} connected={connected} />
       ) : (
@@ -240,7 +217,9 @@ export function BotThreadScreen({
           bot={id}
           control
           submitted={returnToLatest}
-          placeholder={t('botFollowup')}
+          focusRequest={focusRequest}
+          placeholder={t('botFollowup', { name: currentName })}
+          stopBot={connected && reading.status === 'running' ? () => confirm('stop') : undefined}
           canSubmit={connected}
         />
       )}
@@ -267,12 +246,14 @@ export function BotThreadScreen({
                 disabled={busy}
                 onPress={() => setMode('rename')}
               />
-              <Row
-                title={t('stop')}
-                icon={CircleStop}
-                disabled={busy || reading.status !== 'running'}
-                onPress={() => confirm('stop')}
-              />
+              {reading.status === 'running' && (
+                <Row
+                  title={t('stop')}
+                  icon={CircleStop}
+                  disabled={busy}
+                  onPress={() => confirm('stop')}
+                />
+              )}
               <Row
                 title={t('closeBot')}
                 icon={Trash2}

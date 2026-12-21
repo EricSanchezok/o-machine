@@ -74,10 +74,9 @@ export const messages = {
   full: ['Conversation & management', '对话与管理'],
 
   // Pairing
-  connectTitle: ['Connect your O-Machine', '连接你的 O-Machine'],
   connectHint: [
-    'Create a pairing code on your machine, then scan it here.',
-    '在你的机器上生成配对码，然后用手机扫码连接。',
+    'Scan the code from your O-Machine or paste a pairing link to connect.',
+    '扫描 O-Machine 的配对码，或粘贴配对链接开始连接。',
   ],
   scan: ['Scan code', '扫描配对码'],
   paste: ['Paste pairing link', '粘贴配对链接'],
@@ -106,7 +105,7 @@ export const messages = {
   selected: ['Selected', '已选中'],
   noMachine: ['No machine selected', '未选择机器'],
   connectWithoutCamera: [
-    'Scanning needs camera access. You can also copy the pairing link and paste it here.',
+    'Paste a pairing link or allow camera access to scan a code.',
     '扫码需要相机权限。你也可以复制配对链接，在这里粘贴。',
   ],
   expiredTicket: [
@@ -206,13 +205,27 @@ export const messages = {
   ],
   viewClosed: ['Show closed Bots', '查看已关闭的 Bot'],
   viewActive: ['Show active Bots', '查看可用的 Bot'],
+  noMatchingBots: ['No matching Bots', '没有匹配的 Bot'],
+  noClosedBots: ['No closed Bots', '还没有已关闭的 Bot'],
+  newBotHint: ['Tap + to create your first Bot.', '轻点右上角的 + 创建第一个 Bot。'],
   noBots: ['No Bots yet', '暂无 Bot'],
-  taskProgress: ['Execution details', '执行过程'],
+  taskProgress: ['Activity', '执行过程'],
+  thoughts: ['Thoughts', '思考完毕'],
+  actionCount: ['{count} actions', '{count} 项操作'],
+  failedActions: ['{count} failed', '{count} 项失败'],
+  repeatedAction: ['{name} × {count}', '{name} × {count}'],
+  botWorking: ['Working', '正在处理'],
+  botStart: ['Send an instruction to get started.', '发条消息，开始对话吧。'],
+  reuseMessage: ['Use text in a new instruction', '用这段文字起草新指令'],
+  shareMessage: ['Share text', '分享文字'],
+  copied: ['Copied', '已复制'],
+  copyId: ['Copy ID', '复制 ID'],
+  copyMachineId: ['Copy machine ID for {name}', '复制 {name} 的机器 ID'],
   preparingReply: ['Preparing a reply', '正在回复'],
   replyProgress: ['View reply progress', '查看回复进度'],
   replyFailed: ['Couldn’t finish the reply', '未能完成回复'],
   stepCount: ['Steps · {count}', '执行步骤 · {count}'],
-  botFollowup: ['Send an instruction', '补充指令'],
+  botFollowup: ['Message {name}', '发消息给 {name}'],
   unconfirmed: [
     'No receipt yet. Retry the same instruction or discard the local retry.',
     '尚未收到回执。可以重试原指令，或放弃本机重试。',
@@ -420,6 +433,11 @@ export const messages = {
     'Couldn’t confirm delivery. Check the destination before sharing again.',
     '未能确认是否送达。请先检查接收方的记录，再决定是否重新分享。',
   ],
+  shareNeedsPairing: [
+    'Pair a machine first, then share again from the original app.',
+    '请先配对机器，再从原应用重新分享。',
+  ],
+  cancelShare: ['Cancel sharing', '取消分享'],
   entryUnavailable: [
     'This item can’t be opened. Try sharing it again from the source.',
     '无法打开此内容，请从原应用重新分享。',
@@ -619,6 +637,10 @@ export const messages = {
   ],
 
   // Recording and attachment errors
+  recordingNotReady: [
+    'Recording hadn’t started. Hold a little longer and try again.',
+    '录音还没开始，请再按住久一点。',
+  ],
   audioEmpty: ['No speech detected. Try recording again.', '没有检测到说话声，请重新录音。'],
   invalidMedia: ['Check the file size and format, then try again.', '请检查文件大小和格式后重试。'],
   mediaTooLarge: [
@@ -662,11 +684,10 @@ export const messages = {
   ],
 
   // Conversation reading
-  botInstruction: ['Task instructions', '任务指令'],
-  botInputMain: ['From the main chat', '来自主对话'],
-  botInputBot: ['From another Bot', '来自其他 Bot'],
-  botInputOther: ['From another source', '来自其他来源'],
-  botInputExtension: ['Extension input', '扩展输入'],
+  botInputMain: ['Main chat', '主对话'],
+  botInputBot: ['Another Bot', '其他 Bot'],
+  botInputOther: ['Other source', '其他来源'],
+  botInputExtension: ['Extension', '扩展'],
   messageHint: ['Message', '发消息'],
   selectedFiles: ['Attachments · {count}', '附件 · {count}'],
   botHistoryOffline: [
@@ -743,8 +764,6 @@ export const messages = {
   stepListWakes: ['Check wake-ups', '查看唤醒安排'],
   stepCancelWake: ['Cancel a wake-up', '取消唤醒'],
   unnamedStep: ['Tool call', '工具调用'],
-  viewToolNames: ['View tool names', '查看工具名称'],
-  toolNames: ['Tool names', '工具名称'],
   previewPartial: ['Partial preview', '预览内容不完整'],
   previewFailed: ['Preview ended with an error', '预览中断，执行出错'],
 

@@ -67,7 +67,7 @@ export function ShareScreen({ home, share, close }: ShareProps) {
   }, [sheet, cancel, dismiss]);
 
   function confirm() {
-    showDialog(t('shareWith', { name: recipient, machine: machine.label }), machine.machine_id, [
+    showDialog(t('shareWith', { name: recipient, machine: machine.label }), undefined, [
       { text: t('cancel'), style: 'cancel' },
       {
         text: t('send'),
@@ -107,7 +107,7 @@ export function ShareScreen({ home, share, close }: ShareProps) {
         <Row
           title={machine.label}
           icon={Monitor}
-          detail={machine.machine_id}
+          detail={t(machine.control ? 'full' : 'limited')}
           onPress={() => setSheet('machine')}
         />
         <Row
@@ -146,7 +146,7 @@ export function ShareScreen({ home, share, close }: ShareProps) {
               <Row
                 key={item.instance_id}
                 title={item.label}
-                detail={item.machine_id}
+                detail={t(item.control ? 'full' : 'limited')}
                 icon={item.instance_id === home.active ? Check : Monitor}
                 onPress={() => {
                   dismiss();

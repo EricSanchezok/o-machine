@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useCallback, useState } from 'react';
+import { useCallback } from 'react';
 import { service } from '../../bridge/client';
 import { useCommand, useResource } from '../../bridge/operations';
 import type { BodySession, DevicePhase } from '../../bridge/services';
@@ -12,7 +12,7 @@ import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment, type MessageKey } from '../../i18n/locale';
-import { ServicePage, type ServiceProps } from './ServicePage';
+import { ServicePage, type ServiceProps, useServiceDetail } from './ServicePage';
 
 const labels = {
   detached: 'deviceDetached',
@@ -33,10 +33,10 @@ export function DevicesScreen({
   const { t, language } = useLanguage();
   const { namespace } = target;
   const { run, busy } = useCommand();
-  const [selectedSession, setSelectedSession] = useState<BodySession>();
   const source = useResource(
     useCallback(() => service(generation, namespace, 'list_devices'), [generation, namespace]),
   );
+  const [selectedSession, setSelectedSession] = useServiceDetail<BodySession>(source);
   function summary(item: BodySession) {
     return [t(item.online ? 'deviceOnline' : 'offline'), t(labels[item.state])].join(' · ');
   }
@@ -44,7 +44,7 @@ export function DevicesScreen({
     <ServicePage
       title={t('embodied')}
       back={back}
-      instance={namespace}
+      target={target}
       source={source}
       empty={!source.value?.length}
     >

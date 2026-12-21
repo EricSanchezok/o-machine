@@ -15,7 +15,7 @@ import { Keyboard, useWindowDimensions, View } from 'react-native';
 import Animated, { FadeIn, ZoomIn } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { native } from '../../../bridge/client';
-import type { Editor } from '../../../bridge/editor';
+import { draftTextLimit, type Editor } from '../../../bridge/editor';
 import { useCommand } from '../../../bridge/operations';
 import type { Draft, InputSource, LocalFile } from '../../../bridge/types';
 import { Action, Row } from '../../../design/primitives/Action';
@@ -26,7 +26,14 @@ import { useKeyboardLayout } from '../../../design/primitives/keyboard';
 import { Sheet } from '../../../design/primitives/Sheet';
 import { Text } from '../../../design/primitives/Text';
 import { useTheme } from '../../../design/Theme';
-import { floatingSurface, motion, radius, size, space } from '../../../design/tokens';
+import {
+  floatingSurface,
+  isNarrowColumn,
+  motion,
+  radius,
+  size,
+  space,
+} from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
 import { PhotoViewer, type SelectedPhoto } from '../media/PhotoViewer';
 import { QuotePill } from '../messages/QuotePill';
@@ -54,6 +61,7 @@ type ComposerProps = {
   locateQuote?: () => void;
   focusRequest?: number;
   playing?: boolean;
+  stopBot?: () => void;
 };
 
 export function Composer(props: ComposerProps) {
@@ -62,7 +70,7 @@ export function Composer(props: ComposerProps) {
   const insets = useSafeAreaInsets();
   const { width, fontScale } = useWindowDimensions();
   const { compact, constrained } = useKeyboardLayout();
-  const shortHint = width / fontScale < 340 || props.placeholder.length > 30;
+  const shortHint = isNarrowColumn(width, fontScale) || props.placeholder.length > 30;
   const { t } = useLanguage();
   const showDialog = useDialog();
   const { busy, run } = useCommand();
@@ -119,29 +127,38 @@ export function Composer(props: ComposerProps) {
   }
 
   function remove(file: LocalFile) {
+    if (!owned.delete(file.id)) return;
     native.releaseFile(file.id);
-    owned.delete(file.id);
     setFiles((previous) => previous.filter((item) => item.id !== file.id));
   }
 
   function submit() {
     void run(async () => {
-      const revision = await editor.flush();
+      // Transfer ownership synchronously, before even flushing the editor.
+      // Unmount may release unsent files but must not race native staging.
+      const ids = locked ? [] : files.map((file) => file.id);
+      for (const id of ids) owned.delete(id);
+      let consumed = false;
       try {
-        await native.submit(
-          generation,
-          bot,
-          revision,
-          locked ? [] : files.map((file) => file.id),
-          original,
-        );
-        props.submitted();
+        const revision = await editor.flush();
+        try {
+          await native.submit(generation, bot, revision, ids, original);
+          consumed = true;
+          if (mounted.current) props.submitted();
+        } finally {
+          if (mounted.current) {
+            // A reserved instruction owns the uploads even if its receipt was lost.
+            const draft = await props.reload();
+            if (draft && (draft.awaitingReceipt || draft.revision !== revision)) consumed = true;
+          }
+        }
       } finally {
-        // A reserved Bot instruction already owns the uploaded parts, even
-        // when its receipt was lost. A retry must reuse those exact parts.
-        const current = await props.reload();
-        if (current && (current.awaitingReceipt || current.revision !== revision)) {
-          files.forEach(remove);
+        if (consumed || !mounted.current) {
+          for (const id of ids) native.releaseFile(id);
+          if (mounted.current)
+            setFiles((current) => current.filter((file) => !ids.includes(file.id)));
+        } else {
+          for (const id of ids) owned.add(id);
         }
       }
     });
@@ -181,11 +198,14 @@ export function Composer(props: ComposerProps) {
     </>
   );
   const showSelection = !constrained && !!selection && (!compact || !files.length);
+  // Let a Bot instruction use the entire first line. Keep the same native
+  // text field mounted when a keyboard or a narrow window collapses the bar.
+  const stacked = !!bot && !compact && !locked;
   const showSend = hasMessage || locked || (!recordingOptions && !props.playing);
   return (
     <View
       style={{
-        paddingHorizontal: space.regular,
+        paddingHorizontal: stacked ? space.small : space.regular,
         paddingVertical: constrained ? space.tiny : space.small,
       }}
     >
@@ -245,7 +265,9 @@ export function Composer(props: ComposerProps) {
           {t(recordingState)}
         </Text>
       )}
-      <View style={[floatingSurface(colors), { borderRadius: radius.sheet }]}>
+      <View
+        style={[floatingSurface(colors), { borderRadius: stacked ? radius.bubble : radius.sheet }]}
+      >
         {showSelection && (
           <Animated.View
             entering={reduceMotion ? undefined : FadeIn.duration(motion.fade)}
@@ -255,7 +277,11 @@ export function Composer(props: ComposerProps) {
           </Animated.View>
         )}
         <View
-          style={{ flexDirection: 'row', alignItems: 'flex-end', paddingHorizontal: space.hair }}
+          style={{
+            flexDirection: stacked ? 'column' : 'row',
+            alignItems: 'flex-end',
+            paddingHorizontal: space.hair,
+          }}
         >
           {!showSelection && selection ? (
             <Action
@@ -286,6 +312,7 @@ export function Composer(props: ComposerProps) {
                 disabled={disabled}
                 busy={picking}
                 testID="add-attachment"
+                style={stacked ? { position: 'absolute', bottom: 0, left: space.hair } : undefined}
                 onPress={() => {
                   Keyboard.dismiss();
                   setSheet('add');
@@ -302,17 +329,29 @@ export function Composer(props: ComposerProps) {
             multiline
             testID="composer"
             focusRequest={props.focusRequest}
-            maxLength={60000}
+            maxLength={draftTextLimit}
             editable={!disabled && !locked}
             style={{
-              flex: 1,
+              flex: stacked ? undefined : 1,
+              alignSelf: stacked ? 'stretch' : undefined,
               minHeight: size.action,
               maxHeight: size.action * (constrained ? 1 : compact ? 1.75 : 3),
               paddingVertical: space.small,
-              paddingLeft: control && !locked ? 0 : space.regular,
+              paddingLeft: !stacked && control && !locked ? 0 : space.regular,
+              paddingRight: stacked ? space.regular : space.tiny,
             }}
           />
-          {showSend ? (
+          {props.stopBot && !hasMessage && !locked ? (
+            <Action
+              iconOnly
+              insetIcon
+              icon={Square}
+              tone="primary"
+              label={t('stop')}
+              disabled={busy}
+              onPress={props.stopBot}
+            />
+          ) : showSend ? (
             <Animated.View entering={reduceMotion ? undefined : ZoomIn.duration(motion.fade)}>
               <Action
                 label={t(locked ? 'retry' : 'send')}

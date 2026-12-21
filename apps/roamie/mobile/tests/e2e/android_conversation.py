@@ -23,10 +23,7 @@ from pathlib import Path
 PACKAGE = "dev.omachine.roamie"
 BOTS = ("Bots", "Bot")
 REPLY = ("Reply", "引用回复")
-PROGRESS = ("Execution details, ", "执行过程, ")
-INSTRUCTIONS = ("Send an instruction", "补充指令")
-VIEW_TOOL_NAMES = ("View tool names", "查看工具名称")
-TOOL_NAMES = ("Tool names", "工具名称")
+PROCESS_SHEET = ("Activity", "执行过程")
 
 
 def labels(node):
@@ -119,7 +116,7 @@ class Device:
             "-c", "android.intent.category.LAUNCHER", "-n", PACKAGE + "/.MainActivity",
         )
 
-    def find_timeline_action(self, ui, prefixes, *, toward_history):
+    def find_process(self, ui):
         # An inverted list can report buttons behind the composer. Check the
         # actual viewport after every gesture, including the final one.
         remaining_swipes = 24
@@ -128,7 +125,9 @@ class Device:
             if not timeline:
                 break
             left, top, right, bottom = bounds(timeline)
-            for action in rows(ui, *prefixes):
+            for action in ui:
+                if action.get("resource-id") != "bot-process":
+                    continue
                 if not enabled(action) or action.get("clickable") != "true":
                     continue
                 x, y, end, lower = bounds(action)
@@ -140,10 +139,8 @@ class Device:
             center = (left + right) // 2
             inset = (bottom - top) // 4
             start, stop = top + inset, bottom - inset
-            if not toward_history:
-                start, stop = stop, start
             self.adb("shell", "input", "swipe", center, start, center, stop, 680)
-            ui = self.wait("Bot timeline", lambda nodes: enabled(named(nodes, *INSTRUCTIONS)))
+            ui = self.wait("Bot timeline", lambda nodes: enabled(named(nodes, "composer")))
         raise RuntimeError("Could not reach the requested action in the Bot timeline")
 
     def pair(self, machine_id):
@@ -185,14 +182,6 @@ def home(ui):
     return enabled(named(ui, "menu")) and enabled(named(ui, "composer"))
 
 
-def expanded_steps(ui):
-    return any(
-        text in ("Thinking", "思考中")
-        or re.search(r" · (Completed|已完成|Failed|执行失败|Running|执行中)( · |$)", text)
-        for node in ui for text in labels(node)
-    )
-
-
 def exercise(device, bot, require_tool_names):
     # Separate markers distinguish these replies from previous Bot history.
     suffix = str(1000 + secrets.randbelow(9000))
@@ -227,26 +216,27 @@ def exercise(device, bot, require_tool_names):
 def inspect_execution(device, bot, require_tool_names):
     timeline = device.wait(
         "Bot timeline",
-        lambda ui: enabled(named(ui, *INSTRUCTIONS)) and named(ui, bot) is not None
-        and (rows(ui, *PROGRESS) or any(n.get("scrollable") == "true" for n in ui)),
+        lambda ui: enabled(named(ui, "composer")) and named(ui, bot) is not None
+        and (named(ui, "bot-process") or any(n.get("scrollable") == "true" for n in ui)),
     )
-    heading = device.find_timeline_action(timeline, PROGRESS, toward_history=True)
-    label = heading["content-desc"]
+    heading = device.find_process(timeline)
     device.tap(heading)
-    details = device.wait("expanded steps with their heading", lambda ui: expanded_steps(ui)
-                          and enabled(named(ui, label)))
+    details = device.wait("activity sheet", lambda ui: named(ui, *PROCESS_SHEET) is not None)
     device.capture("05-execution")
-    names = named(details, *VIEW_TOOL_NAMES)
-    if require_tool_names or enabled(names):
-        device.tap(device.find_timeline_action(details, VIEW_TOOL_NAMES, toward_history=False))
-        device.wait("original tool names", lambda ui: named(ui, *TOOL_NAMES) is not None
-                    and any(re.fullmatch(r"spawn|patch_bot|stop|close|send|talk|query_bots|read_blob|read_skill|ext_\w+", item) for node in ui for item in labels(node)))
+    tool = named(details, "bot-tool")
+    if require_tool_names or enabled(tool):
+        device.tap(tool)
+        device.wait("original tool name", lambda ui: any(
+            re.fullmatch(r"spawn|patch_bot|stop|close|send|talk|query_bots|read_blob|read_skill|ext_\w+", item)
+            for node in ui for item in labels(node)
+        ))
         device.capture("05-tool-names")
-        device.adb("shell", "input", "keyevent", "KEYCODE_BACK")
-        details = device.wait("Bot timeline after tool names", lambda ui: enabled(named(ui, *INSTRUCTIONS))
-                              and named(ui, *TOOL_NAMES) is None)
-    device.tap(device.find_timeline_action(details, (label,), toward_history=True))
-    device.wait("collapsed steps", lambda ui: enabled(named(ui, label)) and not expanded_steps(ui))
+    device.adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    restored = device.wait("Bot timeline after dismissal", lambda ui:
+                           enabled(named(ui, "composer")) and named(ui, *PROCESS_SHEET) is None
+                           and named(ui, heading["content-desc"]) is not None)
+    if abs(bounds(named(restored, heading["content-desc"]))[1] - bounds(heading)[1]) > 8:
+        raise RuntimeError("Inspecting an activity moved the conversation")
 
 
 def main():

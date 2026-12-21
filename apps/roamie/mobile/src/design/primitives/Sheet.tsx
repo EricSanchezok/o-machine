@@ -96,7 +96,7 @@ export function Sheet({
           style={{
             flexDirection: 'row',
             alignItems: 'center',
-            paddingLeft: space.small,
+            paddingLeft: side ? space.small : size.action,
             marginBottom: space.small,
           }}
         >
@@ -106,7 +106,7 @@ export function Sheet({
             numberOfLines={2}
             ellipsizeMode="tail"
             variant={side ? 'heading' : 'title'}
-            style={{ flex: 1 }}
+            style={{ flex: 1, textAlign: side ? 'left' : 'center' }}
           >
             {title}
           </Text>

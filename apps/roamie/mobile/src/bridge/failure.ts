@@ -59,6 +59,8 @@ export function failureTitle(error: unknown) {
       return 'audioInterrupted';
     case 'audio_timeout':
       return 'audioTimeout';
+    case 'recording_not_ready':
+      return 'recordingNotReady';
     case 'audio_empty':
       return 'audioEmpty';
     case 'invalid_attachment':

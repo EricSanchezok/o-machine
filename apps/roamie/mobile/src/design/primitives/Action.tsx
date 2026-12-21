@@ -17,7 +17,7 @@ import { useTheme } from '../Theme';
 import { floatingSurface, radius, size, space } from '../tokens';
 import { Text } from './Text';
 
-type Tone = 'plain' | 'surface' | 'floating' | 'primary' | 'danger' | 'viewer';
+type Tone = 'plain' | 'subtle' | 'surface' | 'floating' | 'primary' | 'danger' | 'viewer';
 export type ActionAlternatives = Pick<
   PressableProps,
   'accessibilityActions' | 'onAccessibilityAction'
@@ -50,7 +50,15 @@ export function Action({
   const touching = useRef(false);
   const solid = tone === 'primary';
   const foreground =
-    tone === 'viewer' ? 'viewerInk' : solid ? 'onPrimary' : tone === 'danger' ? 'danger' : 'ink';
+    tone === 'subtle'
+      ? 'secondary'
+      : tone === 'viewer'
+        ? 'viewerInk'
+        : solid
+          ? 'onPrimary'
+          : tone === 'danger'
+            ? 'danger'
+            : 'ink';
   const background =
     tone === 'viewer'
       ? colors.viewerAction
@@ -64,7 +72,7 @@ export function Action({
   ) : (
     Icon && (
       <Icon
-        size={insetIcon ? size.smallIcon : size.icon}
+        size={insetIcon || tone === 'subtle' ? size.smallIcon : size.icon}
         strokeWidth={2}
         color={colors[foreground]}
       />

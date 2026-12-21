@@ -6,6 +6,8 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 
 export const ReportFailure = createContext<(error: unknown) => void>(() => {});
 
+import { native } from './client';
+
 // Serialize gestures such as confirmation and submit until the receipt arrives.
 export function useCommand() {
   const report = useContext(ReportFailure);
@@ -28,6 +30,24 @@ export function useCommand() {
     [report],
   );
   return { run, busy, report };
+}
+
+export function useCopyText(value: string) {
+  const [copied, setCopied] = useState(false);
+  const { run } = useCommand();
+  useEffect(() => {
+    if (!copied) return;
+    const timeout = setTimeout(() => setCopied(false), 1400);
+    return () => clearTimeout(timeout);
+  }, [copied]);
+  return {
+    copied,
+    copy: () =>
+      run(async () => {
+        await native.copyText(value);
+        setCopied(true);
+      }),
+  };
 }
 
 // Read-only pages can refresh without reapplying an old result after navigation.

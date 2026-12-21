@@ -23,12 +23,16 @@ import type { DisplayPart } from '../timeline/outbox';
 import { MessageGesture, type MessageInteraction } from './MessageGesture';
 import { QuotePill } from './QuotePill';
 
+type InputMenu = { expanded: boolean; toggle: (held: boolean) => void };
+
 export function MessagePart({
   generation,
   part,
   user,
   plain = user,
+  conversation = 'main',
   interaction,
+  inputMenu,
   preview = false,
   lifted,
   openPhoto,
@@ -37,7 +41,9 @@ export function MessagePart({
   part: DisplayPart;
   user: boolean;
   plain?: boolean;
+  conversation?: 'main' | 'bot';
   interaction?: MessageInteraction;
+  inputMenu?: InputMenu;
   preview?: boolean;
   lifted?: boolean;
   openPhoto?: (origin?: PhotoAnchor) => void;
@@ -55,6 +61,7 @@ export function MessagePart({
     part.kind === 'staged' ||
     (part.kind === 'blob' && fileTypeLabel(part.blob.mime) !== 'fileImage');
   const selectable = !interaction && !preview;
+  const bot = conversation === 'bot';
   const highlighted = interaction?.highlighted;
 
   if (interaction && part.kind !== 'staged') {
@@ -70,7 +77,8 @@ export function MessagePart({
     );
   }
   if (preview) return content();
-  return <View style={{ maxWidth: '88%', width: wide ? '88%' : undefined }}>{content()}</View>;
+  const maximum = bot ? (user ? '82%' : '100%') : '88%';
+  return <View style={{ maxWidth: maximum, width: wide ? maximum : undefined }}>{content()}</View>;
 
   function content(alternatives?: ActionAlternatives) {
     if (part.kind === 'unsupported') return <Text tone="secondary">{t('unsupported')}</Text>;
@@ -109,25 +117,57 @@ export function MessagePart({
         </View>
       );
     }
+    if (inputMenu) {
+      return (
+        <Action
+          testID="bot-input"
+          label={part.text}
+          accessibilityHint={t('messageOptions')}
+          accessibilityState={{ expanded: inputMenu.expanded }}
+          style={{
+            paddingHorizontal: space.inset,
+            paddingVertical: space.small,
+            borderRadius: radius.message,
+            borderBottomRightRadius: radius.small,
+            backgroundColor: colors.incoming,
+          }}
+          onPress={() => inputMenu.toggle(false)}
+          onLongPress={() => inputMenu.toggle(true)}
+        >
+          <Text variant="message" style={{ flexShrink: 1 }}>
+            {part.text}
+          </Text>
+        </Action>
+      );
+    }
     return (
       <View
         style={{
           width: wide ? '100%' : undefined,
           maxWidth: '100%',
-          paddingHorizontal: space.inset,
-          paddingVertical: space.small,
-          backgroundColor: user
-            ? highlighted
-              ? colors.outgoingFocus
-              : colors.outgoing
-            : highlighted
-              ? colors.messageFocus
-              : colors.incoming,
+          paddingHorizontal: bot && !user ? 0 : space.inset,
+          paddingVertical: bot && !user ? 0 : space.small,
+          backgroundColor: bot
+            ? user
+              ? colors.incoming
+              : undefined
+            : user
+              ? highlighted
+                ? colors.outgoingFocus
+                : colors.outgoing
+              : highlighted
+                ? colors.messageFocus
+                : colors.incoming,
           borderRadius: radius.message,
+          borderBottomRightRadius: bot && user ? radius.small : radius.message,
         }}
       >
         {!tokens ? (
-          <Text variant="message" selectable={selectable} tone={user ? 'outgoingText' : 'ink'}>
+          <Text
+            variant="message"
+            selectable={selectable}
+            tone={user && !bot ? 'outgoingText' : 'ink'}
+          >
             {part.text}
           </Text>
         ) : (
@@ -143,19 +183,23 @@ export function MessageBody({
   generation,
   user = false,
   plain = user,
+  conversation = 'main',
   interrupted,
   quote,
   locateQuote,
   interaction,
+  inputMenu,
 }: {
   parts: DisplayPart[];
   generation: string;
   user?: boolean;
   plain?: boolean;
+  conversation?: 'main' | 'bot';
   interrupted?: boolean;
   quote?: QuotePreview;
   locateQuote?: () => void;
   interaction?: MessageInteraction;
+  inputMenu?: InputMenu;
 }) {
   const { t } = useLanguage();
   const [expanded, setExpanded] = useState(false);
@@ -171,7 +215,9 @@ export function MessageBody({
           part={part}
           user={user}
           plain={plain}
+          conversation={conversation}
           interaction={interaction}
+          inputMenu={inputMenu}
           lifted={!!photo && photo.index === interaction?.liftedPhoto}
           openPhoto={
             photo

@@ -39,6 +39,50 @@ export function retainBotConfirmation(
   return pending;
 }
 
+// Paging belongs to one native opening. A jump supersedes older pages but
+// must still run after any in-flight page that advances the native cursor.
+export class BotHistoryCursor {
+  private tail: Promise<unknown> = Promise.resolve();
+  private version = 0;
+  private closed = false;
+  private atLatest = true;
+
+  constructor(private command: (action: 'earlier' | 'latest') => Promise<string | null>) {}
+
+  async earlier(): Promise<Timeline | undefined> {
+    if (this.closed) return;
+    this.atLatest = false;
+    const version = this.version;
+    const page = this.tail.then(() =>
+      this.closed || version !== this.version ? null : this.command('earlier'),
+    );
+    this.tail = page.catch(() => null);
+    try {
+      const text = await page;
+      if (text && !this.closed && version === this.version) return JSON.parse(text);
+    } catch (error) {
+      if (!this.closed && version === this.version) throw error;
+    }
+  }
+
+  async latest() {
+    if (this.closed || this.atLatest) return;
+    this.atLatest = true;
+    this.version++;
+    const reset = this.tail.then(() => (this.closed ? null : this.command('latest')));
+    this.tail = reset.catch(() => null);
+    try {
+      await reset;
+    } catch (error) {
+      if (!this.closed) throw error;
+    }
+  }
+
+  close() {
+    this.closed = true;
+  }
+}
+
 type Reading = {
   connection: Connection;
   name?: string;

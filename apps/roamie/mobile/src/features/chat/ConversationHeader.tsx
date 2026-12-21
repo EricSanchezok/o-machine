@@ -7,14 +7,14 @@ import Mic from 'lucide-react-native/icons/mic';
 import MicOff from 'lucide-react-native/icons/mic-off';
 import Phone from 'lucide-react-native/icons/phone';
 import PhoneOff from 'lucide-react-native/icons/phone-off';
-import { View } from 'react-native';
+import { useWindowDimensions, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, Session } from '../../bridge/types';
 import { Action } from '../../design/primitives/Action';
 import { Text } from '../../design/primitives/Text';
-import { size, space } from '../../design/tokens';
+import { isNarrowColumn, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 
 export function conversationStatus({ environment, history }: Session) {
@@ -44,6 +44,8 @@ export function ConversationHeader({
   const { machine, session } = home;
   const status = conversationStatus(session);
   const label = machine.label;
+  const { width, fontScale } = useWindowDimensions();
+  const compact = isNarrowColumn(width, fontScale);
   return (
     <View
       pointerEvents="box-none"
@@ -52,11 +54,11 @@ export function ConversationHeader({
         top: 0,
         left: 0,
         right: 0,
-        paddingHorizontal: space.regular,
+        paddingHorizontal: compact ? space.small : space.regular,
         paddingVertical: space.small,
         flexDirection: 'row',
         alignItems: 'center',
-        gap: space.small,
+        gap: compact ? space.tiny : space.small,
       }}
       onLayout={(event) => measured(event.nativeEvent.layout.height)}
     >
@@ -81,7 +83,12 @@ export function ConversationHeader({
             {label}
           </Text>
           {status !== 'connected' && (
-            <Text tone="secondary" variant="caption" accessibilityLiveRegion="polite">
+            <Text
+              tone="secondary"
+              variant="caption"
+              numberOfLines={1}
+              accessibilityLiveRegion="polite"
+            >
               {t(status)}
             </Text>
           )}

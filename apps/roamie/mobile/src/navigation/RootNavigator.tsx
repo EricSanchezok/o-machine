@@ -51,7 +51,9 @@ interface NavigatorProps extends ReturnType<typeof useExternalEntry> {
 }
 
 export function RootNavigator(props: NavigatorProps) {
-  const { home, visible, entry, consumeEntry, resolveDestination } = props;
+  const { home, visible, entry, consumeEntry, resolveDestination, discardShare } = props;
+  const active = connectedHome(home);
+  const canChoose = home.machines.some((machine) => machine.blocked_outbox_count == null);
   const offered = useRef<string | null>(null);
   const { t } = useLanguage();
   const showDialog = useDialog();
@@ -83,7 +85,9 @@ export function RootNavigator(props: NavigatorProps) {
 
   useEffect(() => {
     if (!visible || !entry) return;
-    if (entry.kind === 'unavailable' || entry.kind === 'failed') {
+    if (entry.kind === 'share' && !canChoose) {
+      void discardShare(entry.id, true);
+    } else if (entry.kind === 'unavailable' || entry.kind === 'failed') {
       consumeEntry();
       showDialog(t(entry.kind === 'failed' ? entry.message : 'entryUnavailable'));
     } else if (
@@ -122,6 +126,8 @@ export function RootNavigator(props: NavigatorProps) {
   }, [
     entry,
     visible,
+    canChoose,
+    discardShare,
     home.session?.voice.mode,
     home.session?.generation,
     resolveDestination,
@@ -129,7 +135,6 @@ export function RootNavigator(props: NavigatorProps) {
     t,
     showDialog,
   ]);
-  const active = connectedHome(home);
   function finishPairing() {
     setAdding(false);
     if (entry?.kind === 'pair') consumeEntry();
@@ -140,7 +145,9 @@ export function RootNavigator(props: NavigatorProps) {
       <OverlayHost>
         {active ? (
           <ConversationNavigator {...props} home={active} key={active.active} />
-        ) : !home.machines.length || adding || entry?.kind === 'pair' ? (
+        ) : !home.machines.length ||
+          (adding && entry?.kind !== 'share') ||
+          entry?.kind === 'pair' ? (
           <OnboardingScreen
             visible={visible}
             link={entry?.kind === 'pair' ? entry.id : null}
@@ -149,7 +156,14 @@ export function RootNavigator(props: NavigatorProps) {
             paired={finishPairing}
           />
         ) : (
-          <MachinesScreen home={home} add={() => setAdding(true)} selected={finishPairing} />
+          <MachinesScreen
+            home={home}
+            add={() => setAdding(true)}
+            selected={finishPairing}
+            cancelShare={
+              entry?.kind === 'share' ? () => void discardShare(entry.id, false) : undefined
+            }
+          />
         )}
       </OverlayHost>
     </ReportFailure.Provider>

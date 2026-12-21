@@ -183,7 +183,9 @@ export function NotificationRegistration({
           />
         </>
       )}
-      {!permitted && <Action label={t('openSettings')} onPress={() => native.openSettings()} />}
+      {!permitted && (!unavailable || bound) && (
+        <Action label={t('openSettings')} onPress={() => native.openSettings()} />
+      )}
       {bound && (
         <Action tone="danger" label={t('notificationDisable')} onPress={turnOff} disabled={busy} />
       )}

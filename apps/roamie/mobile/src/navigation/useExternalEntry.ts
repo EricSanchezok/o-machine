@@ -11,7 +11,10 @@ export type NavigationEntry =
   | ExternalEntry
   | { kind: 'checking' }
   | { kind: 'verified'; destination: VerifiedDestination }
-  | { kind: 'failed'; message: 'destinationCheck' | 'destinationUnavailable' };
+  | {
+      kind: 'failed';
+      message: 'destinationCheck' | 'destinationUnavailable' | 'shareNeedsPairing';
+    };
 
 // Resolution can switch machines and remount the conversation. Keep its owner
 // above the keyed dialog scope so no second consumer can redeem the same entry.
@@ -43,6 +46,19 @@ export function useExternalEntry(ready: boolean) {
         message:
           failureTitle(error) === 'networkRequired' ? 'destinationCheck' : 'destinationUnavailable',
       });
+    } finally {
+      checking.current = null;
+    }
+  }, []);
+  const discardShare = useCallback(async (id: string, needsPairing: boolean) => {
+    if (checking.current !== null) return;
+    checking.current = id;
+    setEntry({ kind: 'checking' });
+    try {
+      await native.resolveShare(id, null, null, false);
+      setEntry(needsPairing ? { kind: 'failed', message: 'shareNeedsPairing' } : null);
+    } catch {
+      setEntry({ kind: 'unavailable' });
     } finally {
       checking.current = null;
     }
@@ -81,5 +97,5 @@ export function useExternalEntry(ready: boolean) {
     };
   }, [canReceive]);
 
-  return { entry, consumeEntry, resolveDestination };
+  return { entry, consumeEntry, resolveDestination, discardShare };
 }

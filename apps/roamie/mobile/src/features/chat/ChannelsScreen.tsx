@@ -11,7 +11,7 @@ import { useResource } from '../../bridge/operations';
 import { ConversationIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
 import { Field } from '../../design/primitives/Field';
-import { Page } from '../../design/primitives/Page';
+import { EmptyState, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
@@ -53,14 +53,16 @@ export function ChannelsScreen({ generation, back, open }: Props) {
         keyExtractor={(channel) => channel.source_id}
         contentContainerStyle={{ padding: space.regular, gap: space.small }}
         ListHeaderComponent={
-          <Field
-            label={t('search')}
-            value={search}
-            onChangeText={setSearch}
-            autoCorrect={false}
-            autoCapitalize="none"
-            returnKeyType="search"
-          />
+          directory.value?.length === 0 && !search ? null : (
+            <Field
+              label={t('search')}
+              value={search}
+              onChangeText={setSearch}
+              autoCorrect={false}
+              autoCapitalize="none"
+              returnKeyType="search"
+            />
+          )
         }
         renderItem={({ item }) => {
           const lastEvent = item.last_event_at_ms;
@@ -68,6 +70,7 @@ export function ChannelsScreen({ generation, back, open }: Props) {
           return (
             <Row
               title={item.source_id}
+              titleLines={2}
               detail={
                 lastEvent === null
                   ? status
@@ -89,9 +92,9 @@ export function ChannelsScreen({ generation, back, open }: Props) {
               <Action label={t('retry')} onPress={directory.refresh} />
             </View>
           ) : (
-            <Text tone="secondary">
-              {t(directory.loading ? 'loading' : query ? 'noMatchingChannels' : 'noChannels')}
-            </Text>
+            <EmptyState
+              title={t(directory.loading ? 'loading' : query ? 'noMatchingChannels' : 'noChannels')}
+            />
           )
         }
       />

@@ -2,13 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import ArrowDown from 'lucide-react-native/icons/arrow-down';
 import Copy from 'lucide-react-native/icons/copy';
-import CornerDownLeft from 'lucide-react-native/icons/corner-down-left';
 import Reply from 'lucide-react-native/icons/reply';
 import { memo, useEffect, useMemo, useState } from 'react';
 import { FlatList, Keyboard, View } from 'react-native';
-import Animated, { FadeInDown, FadeOutDown, useSharedValue } from 'react-native-reanimated';
+import Animated, { FadeInDown, useSharedValue } from 'react-native-reanimated';
 import { native, request } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { ActiveHome } from '../../bridge/types';
@@ -22,14 +20,16 @@ import { motion, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { conversationClock } from '../../i18n/locale';
 import { ConversationHeader, conversationStatus } from './ConversationHeader';
+import { JumpToLatest } from './messages/JumpToLatest';
 import { MessageBody } from './messages/MessageBody';
 import type { MessageSelection, SelectedMessagePhoto } from './messages/MessageGesture';
 import { MessageMenu } from './messages/MessageMenu';
 import { TimestampRow } from './messages/MessageTime';
 import { PendingMessage } from './messages/PendingMessage';
 import { ReplyIndicator } from './messages/ReplyIndicator';
-import { arrivingRows, type ConversationRow } from './timeline/conversation';
+import type { ConversationRow } from './timeline/conversation';
 import { messageText, type quoteLookup } from './timeline/messageText';
+import { useArrivals } from './timeline/useArrivals';
 import type { useConversationList } from './timeline/useConversationList';
 import { useMessageTarget } from './timeline/useMessageTarget';
 export type ConversationProps = {
@@ -79,7 +79,7 @@ export const ConversationFeed = memo(function ConversationFeed({
   const status = conversationStatus(session);
   const earlierPage = history.earlier_page;
   const clock = useMemo(() => conversationClock(language), [language]);
-  const { rows, list, newestFirst, following, pause, goToLatest, events } = viewport;
+  const { rows, list, newestFirst, following, showJump, pause, goToLatest, events } = viewport;
   const { referenced, dismiss, highlight, unmeasured } = useMessageTarget(
     generation,
     visible,
@@ -98,14 +98,7 @@ export const ConversationFeed = memo(function ConversationFeed({
 
   const timeOffset = useSharedValue(0);
   const live = visible && !constrained && status === 'connected';
-  const incoming = live && following && !reduceMotion ? rows : undefined;
-  const [tail, setTail] = useState(() => ({ rows: incoming, entering: new Set<string>() }));
-  if (tail.rows !== incoming) {
-    setTail({
-      rows: incoming,
-      entering: incoming ? arrivingRows(tail.rows, incoming) : new Set<string>(),
-    });
-  }
+  const arrivals = useArrivals(live && following && !reduceMotion ? rows : undefined);
 
   function select(value: MessageSelection) {
     Keyboard.dismiss();
@@ -135,7 +128,7 @@ export const ConversationFeed = memo(function ConversationFeed({
   const loadEarlier = <Action label={t('earlier')} busy={busy} onPress={earlier} />;
   function renderRow({ item }: { item: ConversationRow }) {
     const message = item.kind === 'message' ? item.message : undefined;
-    const entering = tail.entering.has(item.key);
+    const entering = arrivals.has(item.key);
     return (
       <Animated.View entering={entering ? FadeInDown.duration(motion.reveal) : undefined}>
         {message && earlierPage?.before === message.event_id && loadEarlier}
@@ -218,7 +211,7 @@ export const ConversationFeed = memo(function ConversationFeed({
             paddingTop: space.regular,
             gap: space.small,
           }}
-          ListHeaderComponent={earlierPage?.before === null ? loadEarlier : null}
+          ListFooterComponent={earlierPage?.before === null ? loadEarlier : null}
           ListEmptyComponent={
             !earlierPage ? (
               <View
@@ -252,21 +245,8 @@ export const ConversationFeed = memo(function ConversationFeed({
           measured={setHeaderHeight}
           visible={visible && !selection && !referenced}
         />
-        {!following && (
-          <Animated.View
-            entering={reduceMotion ? undefined : FadeInDown.duration(motion.reveal)}
-            exiting={reduceMotion ? undefined : FadeOutDown.duration(motion.fade)}
-            style={{ position: 'absolute', bottom: space.small, right: space.regular }}
-          >
-            <Action
-              label={t(canReturn ? 'returnToReply' : 'latest')}
-              icon={canReturn ? CornerDownLeft : ArrowDown}
-              testID={canReturn ? 'return-to-reply' : 'latest'}
-              iconOnly
-              tone="floating"
-              onPress={resumeReading}
-            />
-          </Animated.View>
+        {(showJump || canReturn) && (
+          <JumpToLatest returnToReply={!!canReturn} onPress={resumeReading} />
         )}
       </View>
       {visible && referenced && (

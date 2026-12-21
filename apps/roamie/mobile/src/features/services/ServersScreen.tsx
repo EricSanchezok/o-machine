@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useCallback, useState } from 'react';
+import { useCallback } from 'react';
 import { View } from 'react-native';
 import { service } from '../../bridge/client';
 import { useCommand, useResource } from '../../bridge/operations';
@@ -14,7 +14,7 @@ import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import type { MessageKey } from '../../i18n/locale';
-import { ServicePage, type ServiceProps } from './ServicePage';
+import { ServicePage, type ServiceProps, useServiceDetail } from './ServicePage';
 
 const labels = {
   disabled: 'serverDisabled',
@@ -30,18 +30,18 @@ export function ServersScreen({ generation, target, back }: ServiceProps) {
   const { namespace } = target;
   const { t } = useLanguage();
   const { run, busy } = useCommand();
-  const [detail, setDetail] = useState<{
-    name: string;
-    tools: ServiceOperations['list_tools'][1];
-  }>();
   const source = useResource(
     useCallback(() => service(generation, namespace, 'list_servers'), [generation, namespace]),
   );
+  const [detail, setDetail] = useServiceDetail<{
+    name: string;
+    tools: ServiceOperations['list_tools'][1];
+  }>(source);
   return (
     <ServicePage
       title={t('mcp')}
       back={back}
-      instance={namespace}
+      target={target}
       empty={!source.value?.length}
       source={source}
     >

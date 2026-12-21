@@ -3,77 +3,67 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { useCallback, useMemo, useRef, useState } from 'react';
-import type { FlatList, NativeScrollEvent, NativeSyntheticEvent, View } from 'react-native';
-import { size } from '../../../design/tokens';
+import type { FlatList, NativeScrollEvent, NativeSyntheticEvent } from 'react-native';
+import { size, space } from '../../../design/tokens';
 
-export type AnchorDetails = (row: View) => () => void;
+type ReadingPosition = 'latest' | 'near' | 'away';
 
-type VerticalBounds = { top: number; height: number };
-
-// Preserve the heading's position if the expanded content fits below it.
-// Taller disclosures start at the top so the first step stays reachable.
-export function detailsScrollOffset(
-  before: VerticalBounds,
-  after: VerticalBounds,
-  frame: VerticalBounds,
-  currentOffset: number,
-) {
-  let target = before.top;
-  if (after.height > before.height) {
-    const availableTop = frame.top + frame.height - after.height;
-    target = Math.max(frame.top, Math.min(before.top, availableTop));
-  }
-  // The native list is inverted. Increasing the offset moves the row down.
-  return Math.max(0, currentOffset + target - after.top);
+// In an inverted list zero is the newest message. Ignore overscroll, tiny
+// drags and viewport changes that do not hide a meaningful amount of text.
+// Keep the button steady until the reader is within a single line of the end.
+export function readingPosition(
+  previous: ReadingPosition,
+  offset: number,
+  height: number,
+  content: number,
+): ReadingPosition {
+  const distance = Math.min(offset, content - height);
+  if (height <= 0 || distance <= space.wide) return 'latest';
+  const threshold = Math.min(size.bar * 2 + space.regular, Math.max(size.action * 2, height / 4));
+  return previous === 'away' || distance >= threshold ? 'away' : 'near';
 }
 
-// Keep domain snapshots chronological. In the inverted native viewport offset
-// zero is the latest message, even before variable-height rows are measured.
 export function useConversationList<Item>(rows: readonly Item[], browsingHistory = false) {
   const list = useRef<FlatList<Item>>(null);
   const newestFirst = useMemo(() => rows.slice().reverse(), [rows]);
-  const [following, setFollowing] = useState(true);
-  const followEnd = following && !browsingHistory;
+  const [position, setPosition] = useState<ReadingPosition>('latest');
+  const returning = useRef(false);
+  const following = position === 'latest' && !browsingHistory;
   const goToLatest = useCallback((animated = false) => {
-    setFollowing(true);
+    returning.current = animated;
+    setPosition('latest');
     list.current?.scrollToOffset({ animated, offset: 0 });
   }, []);
-  const pause = useCallback(() => setFollowing(false), []);
-  // An inverted list grows upward. Capture the heading before toggling
-  // and restore it once the native view can scroll across its new height.
-  const anchorDetails = useCallback<AnchorDetails>((row) => {
-    setFollowing(false);
-    const before = row.getBoundingClientRect();
-    return () => {
-      const viewport = list.current?.getNativeScrollRef();
-      if (!viewport || !('scrollTop' in viewport) || !row.isConnected) return;
-      const after = row.getBoundingClientRect();
-      const frame = viewport.getBoundingClientRect();
-      list.current?.scrollToOffset({
-        animated: false,
-        offset: detailsScrollOffset(before, after, frame, viewport.scrollTop),
-      });
-    };
+  const pause = useCallback(() => {
+    returning.current = false;
+    setPosition((previous) => (previous === 'latest' ? 'near' : previous));
   }, []);
-  const finishScroll = useCallback(({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) => {
-    setFollowing(nativeEvent.contentOffset.y < size.bar);
+  const measure = useCallback(({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, layoutMeasurement, contentSize } = nativeEvent;
+    if (returning.current && contentOffset.y > space.wide) return;
+    returning.current = false;
+    setPosition((previous) =>
+      readingPosition(previous, contentOffset.y, layoutMeasurement.height, contentSize.height),
+    );
   }, []);
   return useMemo(
     () => ({
       rows,
       list,
       newestFirst,
-      following: followEnd,
+      following,
+      showJump: position === 'away' || browsingHistory,
       pause,
-      anchorDetails,
       goToLatest,
       events: {
         onScrollBeginDrag: pause,
-        onScrollEndDrag: finishScroll,
-        onMomentumScrollEnd: finishScroll,
-        maintainVisibleContentPosition: followEnd ? undefined : { minIndexForVisible: 0 },
+        onScroll: measure,
+        scrollEventThrottle: 32,
+        onScrollEndDrag: measure,
+        onMomentumScrollEnd: measure,
+        maintainVisibleContentPosition: following ? undefined : { minIndexForVisible: 0 },
       },
     }),
-    [rows, newestFirst, followEnd, pause, anchorDetails, goToLatest, finishScroll],
+    [rows, newestFirst, following, position, browsingHistory, pause, goToLatest, measure],
   );
 }

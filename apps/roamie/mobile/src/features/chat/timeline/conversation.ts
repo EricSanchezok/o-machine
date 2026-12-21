@@ -73,8 +73,8 @@ export function conversationRows(
 // Only animate the live tail. Paging back, reconnecting, receiving an ACK,
 // and reopening a window must not make a history of old messages fly in.
 export function arrivingRows(
-  previous: readonly ConversationRow[] | undefined,
-  rows: readonly ConversationRow[],
+  previous: readonly { key: string }[] | undefined,
+  rows: readonly { key: string }[],
 ) {
   const arrivals = new Set<string>();
   if (!previous || previous === rows) return arrivals;

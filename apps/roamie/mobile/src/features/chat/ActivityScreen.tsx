@@ -5,8 +5,7 @@
 import type { ActiveHome, Bot } from '../../bridge/types';
 import { BotsIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
-import { Group, Page } from '../../design/primitives/Page';
-import { Text } from '../../design/primitives/Text';
+import { EmptyState, Group, Page } from '../../design/primitives/Page';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
 import { TurnDetails } from './progress/TurnDetails';
@@ -52,6 +51,8 @@ export function ActivityScreen({
               disclosure
               icon={BotsIcon}
               title={bot.name}
+              titleLines={2}
+              detailLines={2}
               detail={[t(bot.status), bot.status_note, formatMoment(bot.updated_at_ms, language)]
                 .filter(Boolean)
                 .join(' · ')}
@@ -60,9 +61,7 @@ export function ActivityScreen({
           ))}
         </Group>
       )}
-      {turns.length === 0 && home.bots.length === 0 && (
-        <Text tone="secondary">{t('emptyActivity')}</Text>
-      )}
+      {turns.length === 0 && home.bots.length === 0 && <EmptyState title={t('emptyActivity')} />}
       {home.machine.control && <Action label={t('allBots')} tone="surface" onPress={manage} />}
     </Page>
   );

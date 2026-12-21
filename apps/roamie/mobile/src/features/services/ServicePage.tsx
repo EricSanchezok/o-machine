@@ -8,9 +8,10 @@ import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { type ReactNode, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
 import { failureTitle } from '../../bridge/failure';
+import { serviceKind } from '../../bridge/services';
 import type { Service } from '../../bridge/types';
 import { Action } from '../../design/primitives/Action';
-import { Page } from '../../design/primitives/Page';
+import { EmptyState, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
@@ -25,7 +26,7 @@ export interface ServiceProps {
 type ResourceState = { loading: boolean; error?: unknown; refresh: () => void };
 export function ServicePage({
   title,
-  instance,
+  target,
   back,
   source,
   empty,
@@ -33,7 +34,7 @@ export function ServicePage({
   search,
 }: {
   title: string;
-  instance: string;
+  target: Service;
   back: () => void;
   source: ResourceState;
   empty: boolean;
@@ -55,21 +56,34 @@ export function ServicePage({
         />
       }
     >
-      <Text variant="detail" tone="secondary">
-        {t('serviceInstance', { name: instance })}
-      </Text>
+      {serviceKind(target) !== target.namespace && (
+        <Text variant="detail" tone="secondary">
+          {t('serviceInstance', { name: target.namespace })}
+        </Text>
+      )}
       {search}
       {source.loading ? (
         <ActivityIndicator accessibilityLabel={t('loading')} />
       ) : source.error ? (
         <Text tone="danger">{t(failureTitle(source.error))}</Text>
       ) : empty ? (
-        <Text tone="secondary">{t('empty')}</Text>
+        <EmptyState title={t('empty')} />
       ) : (
         children
       )}
     </Page>
   );
+}
+
+// A detail request belongs to exactly one list result. An old request can
+// finish after a refresh, reconnect or query change and must stay dismissed.
+export function useServiceDetail<T>(page: { value?: unknown; loading: boolean }) {
+  const [selection, setSelection] = useState<{ owner: unknown; value: T }>();
+  const current = !page.loading && selection?.owner === page.value ? selection?.value : undefined;
+  function show(value?: T) {
+    setSelection(value === undefined ? undefined : { owner: page.value, value });
+  }
+  return [current, show] as const;
 }
 
 export function usePageCursor() {

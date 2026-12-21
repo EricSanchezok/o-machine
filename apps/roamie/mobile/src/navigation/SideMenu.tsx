@@ -5,7 +5,6 @@
 import ChevronRight from 'lucide-react-native/icons/chevron-right';
 import Storage from 'lucide-react-native/icons/hard-drive';
 import MonitorCog from 'lucide-react-native/icons/monitor-cog';
-import { View } from 'react-native';
 import { RoamieAvatar } from '../avatar/RoamieAvatar';
 import type { ActiveHome } from '../bridge/types';
 import {
@@ -45,21 +44,17 @@ export function SideMenu({
         style={{
           justifyContent: 'flex-start',
           gap: space.medium,
-          padding: space.medium,
+          paddingHorizontal: space.medium,
+          paddingVertical: space.small,
           borderRadius: radius.bubble,
           backgroundColor: colors.surface,
         }}
         onPress={() => open('machines')}
       >
         <RoamieAvatar visible={visible} size={size.action} />
-        <View style={{ flex: 1, gap: space.hair }}>
-          <Text variant="title" numberOfLines={2}>
-            {machine.label}
-          </Text>
-          <Text variant="detail" tone="secondary">
-            {t('machines')}
-          </Text>
-        </View>
+        <Text variant="title" numberOfLines={2} style={{ flex: 1 }}>
+          {machine.label}
+        </Text>
         <ChevronRight color={colors.secondary} size={size.smallIcon} />
       </Action>
       <Group>

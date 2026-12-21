@@ -101,6 +101,11 @@ export const size = {
   menu: 238,
   miniPhoto: 30,
 } as const;
+// Compare the actual reading column against the space taken by scaled text.
+export function isNarrowColumn(windowWidth: number, fontScale: number) {
+  return Math.min(size.column, windowWidth) / fontScale < 340;
+}
+
 export const motion = {
   press: 105,
   fade: 150,

@@ -5,6 +5,8 @@
 import type { native } from './client';
 import type { Draft } from './types';
 
+export const draftTextLimit = 60_000;
+
 type DraftStore = Pick<typeof native, 'openDraft' | 'saveDraft'>;
 type Edit = { text: string; replyTo: string | null };
 

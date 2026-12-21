@@ -14,6 +14,28 @@ import { Action } from './Action';
 import { useKeyboardLayout } from './keyboard';
 import { Text } from './Text';
 
+export function EmptyState({ title, detail }: { title: string; detail?: string }) {
+  return (
+    <View
+      style={{
+        alignItems: 'center',
+        gap: space.small,
+        paddingVertical: space.hero,
+        paddingHorizontal: space.regular,
+      }}
+    >
+      <Text variant="row" tone={detail ? 'ink' : 'secondary'} style={{ textAlign: 'center' }}>
+        {title}
+      </Text>
+      {!!detail && (
+        <Text variant="detail" tone="secondary" style={{ textAlign: 'center' }}>
+          {detail}
+        </Text>
+      )}
+    </View>
+  );
+}
+
 export function Page({
   title,
   back,

@@ -16,7 +16,7 @@ import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
-import { ServicePage, type ServiceProps } from './ServicePage';
+import { ServicePage, type ServiceProps, useServiceDetail } from './ServicePage';
 
 const kinds = {
   observation: 'memoryObservation',
@@ -29,7 +29,6 @@ export function MemoryScreen({ generation, target, back }: ServiceProps) {
   const { namespace } = target;
   const [input, setInput] = useState('');
   const [query, setQuery] = useState('');
-  const [entry, setEntry] = useState<MemoryEntry>();
   const { busy, run } = useCommand();
   const source = useResource(
     useCallback(
@@ -37,6 +36,7 @@ export function MemoryScreen({ generation, target, back }: ServiceProps) {
       [generation, namespace, query],
     ),
   );
+  const [entry, setEntry] = useServiceDetail<MemoryEntry>(source);
   function search() {
     Keyboard.dismiss();
     if (query === input.trim()) source.refresh();
@@ -64,7 +64,7 @@ export function MemoryScreen({ generation, target, back }: ServiceProps) {
   return (
     <ServicePage
       title={t('memory')}
-      instance={namespace}
+      target={target}
       source={source}
       back={back}
       search={field}
