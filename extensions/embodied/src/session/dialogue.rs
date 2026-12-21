@@ -8,10 +8,12 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use proto::BotId;
 use proto::event::Part;
 use proto::time::format_utc_rfc3339;
 use sdk::CancelToken;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -36,6 +38,23 @@ pub(super) struct DialogueDelivery {
     pub(super) batch_id: String,
     pub(super) max_seq: u64,
     pub(super) text: String,
+}
+
+impl DialogueDelivery {
+    fn inbox_key(&self) -> String {
+        // Keep replay identity for every key the inbox could previously accept.
+        // Two valid 64-byte identifiers plus the lease can exceed its limit.
+        const MAX_INBOX_KEY_BYTES: usize = 128;
+        let key = format!(
+            "embodied:dialogue:{}:{}:{}",
+            self.body_id, self.lease_epoch, self.batch_id
+        );
+        if key.len() <= MAX_INBOX_KEY_BYTES {
+            return key;
+        }
+        let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(key.as_bytes()));
+        format!("embodied:dialogue:{digest}")
+    }
 }
 
 pub(super) struct DialogueWorkerHandle {
@@ -284,10 +303,7 @@ fn spawn_dialogue_worker(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(Some(delivery)) = cancel.run_until_cancelled(rx.recv()).await {
-            let key = format!(
-                "embodied:dialogue:{}:{}:{}",
-                delivery.body_id, delivery.lease_epoch, delivery.batch_id
-            );
+            let key = delivery.inbox_key();
             let mut delivered = false;
             for attempt in 0..3_u64 {
                 let still_same_lease = coordinator

@@ -6,10 +6,7 @@
 //!
 //! Atomically advances `directive_revision` before issuing `body.control`, clears persisted
 //! `work:<body_id>` on halting escalations, enforces `operator_safety_locked` on `Urgent`
-//! escalations when `effective_require_safety_unlock` applies, and uses a monotonic sequence
-//! in idempotency keys to avoid sub-second collisions.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! escalations when `effective_require_safety_unlock` applies, and identifies each admitted notice.
 
 use proto::event::Part;
 use sdk::CancelToken;
@@ -24,8 +21,6 @@ use crate::contract::{
 use crate::host_port::emit_typed_signal;
 use crate::session::SessionCoordinator;
 use crate::session::escalation::EscalationDecision;
-
-static NEXT_ESCALATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn format_stage_expiry_reason(ttl_secs: Option<u64>, intent: Option<&str>) -> String {
     match (ttl_secs, intent) {
@@ -370,15 +365,13 @@ impl SessionCoordinator {
             }
         }
 
-        let esc_seq = NEXT_ESCALATION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let idem_key = format!("embodied:esc:{body_id}:{}:{rev}:{esc_seq}", decision.code);
         if let Err(err) = self
             .host
             .bot_talk(
                 &bot_id,
                 parts,
                 decision.urgency.to_priority(),
-                Some(idem_key),
+                Some(super::new_notice_key()),
             )
             .await
         {

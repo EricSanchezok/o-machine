@@ -9,4 +9,5 @@
 //! acceptance scenarios.
 
 mod harness;
+mod notifications;
 mod scenarios;

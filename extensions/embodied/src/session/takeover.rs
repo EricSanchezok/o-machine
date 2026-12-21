@@ -465,7 +465,7 @@ impl SessionCoordinator {
                         &bot_id,
                         vec![Part::text(msg)],
                         EscalationUrgency::Urgent.to_priority(),
-                        Some(format!("embodied:opstop:{body_id}:{rev}")),
+                        Some(super::new_notice_key()),
                     )
                     .await;
             }

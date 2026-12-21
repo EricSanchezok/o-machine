@@ -59,6 +59,12 @@ use crate::session::steady_state::{
     CommittedDecision, ContinuationFingerprints, SteadyStateAction,
 };
 
+/// Each admitted notice gets one inbox identity. A timeline outlives both
+/// directive revisions and process counters. Keep sensor text out of the key.
+fn new_notice_key() -> String {
+    format!("embodied:notice:{:032x}", rand::random::<u128>())
+}
+
 /// Outcome of `set_directive`: either applied normally or intercepted pre-commit by newer
 /// relevant dialogue / pending dialogue tail.
 pub(crate) enum DirectiveOutcome {
