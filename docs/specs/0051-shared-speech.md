@@ -27,6 +27,8 @@ Exercise real extension discovery, invalid inputs, credential redaction, interru
 
 ## Evidence
 
+- [Reading sequence tests](../../extensions/speech/tests/unit/readings.rs) cover dropped synthesis, overlapping, malformed and replayed parts, late completions, and capacity isolation after 64 abandoned readings by one actor. The [opt-in provider test](../../extensions/speech/tests/integration/main.rs) also verifies a final part with a changed active voice and revision in both readings.
+
 - [Speech](../../extensions/speech/README.md) passed manifest, access, bounds and WAV normalization checks. The opt-in provider test synthesized and recognized the expected weekday in Mandarin and English using different voices.
 - Two separately paired Control clients of an isolated OMS observed the same updated voice. Preview left the configuration intact and a service restart preserved the saved selection. An in-flight two-part reading kept its original voice during an edit. Another actor and a repeated final part were rejected.
 - Two installed Android clients selected different candidates at the same revision. Preview did not change the service. After one saved Ethan, the stale form displayed the new active voice and retained Serena as the local candidate. Reopening confirmation showed Ethan as the previous value. A separate Control client verified that the rejected attempt did not advance the revision and that restoring Cherry succeeded. The existing patch API does not provide atomic compare-and-set.

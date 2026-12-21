@@ -29,17 +29,21 @@ async fn mandarin_and_english_round_trip() -> TestResult {
     ] {
         config.revision += 1;
         config.values.insert("voice".into(), json!(voice));
+        let revision = config.revision;
+        let reading_id = format!("{revision:032x}");
         let started = std::time::Instant::now();
         let audio = service
             .handle_control(
                 "spoken",
                 "synthesize",
-                json!({"text":phrase,"revision":config.revision}),
+                json!({"text":phrase,"revision":revision,
+                    "reading":{"id":reading_id,"index":0,"count":2}}),
                 Some(&actor),
                 &config,
             )
             .await
             .map_err(|e| e.message)?;
+        assert_eq!(audio["voice"], voice);
         let bytes = STANDARD.decode(audio["wave_base64"].as_str().ok_or("no WAVE data")?)?;
         wave::check_playback(&bytes)?;
         let elapsed = started.elapsed();
@@ -60,10 +64,33 @@ async fn mandarin_and_english_round_trip() -> TestResult {
             text.to_lowercase().contains(keyword),
             "expected keyword missing"
         );
+        let recognition_time = recognition.elapsed();
+        // A different current voice must not change this reading's last part.
+        config.revision += 1;
+        config.values.insert(
+            "voice".into(),
+            json!(if voice == "Ethan" { "Cherry" } else { "Ethan" }),
+        );
+        let last = service
+            .handle_control(
+                "spoken",
+                "synthesize",
+                json!({"text":"Thank you.","revision":revision,
+                    "reading":{"id":reading_id,"index":1,"count":2}}),
+                Some(&actor),
+                &config,
+            )
+            .await
+            .map_err(|e| e.message)?;
+        assert_eq!(last["voice"], voice);
+        assert_eq!(last["revision"], revision);
+        wave::check_playback(
+            &STANDARD.decode(last["wave_base64"].as_str().ok_or("no last part")?)?,
+        )?;
         eprintln!(
             "{voice} validated, PCM bytes {}, synthesis {elapsed:?}, recognition {:?}",
             bytes.len() - 44,
-            recognition.elapsed()
+            recognition_time
         );
     }
     Ok(())

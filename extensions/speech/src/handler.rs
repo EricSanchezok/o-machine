@@ -155,9 +155,9 @@ impl SpeechService {
                 )?;
                 let bytes = self
                     .provider
-                    .synthesize(key, &selected, &request.text)
+                    .synthesize(key, &selected.voice, &request.text)
                     .await?;
-                (bytes, selected, request.revision)
+                (bytes, selected.complete()?, request.revision)
             }
             PREVIEW => {
                 let request: PreviewRequest = decode(payload)?;
