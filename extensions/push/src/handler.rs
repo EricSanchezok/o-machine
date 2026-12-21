@@ -163,6 +163,11 @@ impl PushService {
             contract::PRESENCE => {
                 let request: Presence = decode(payload)?;
                 let mut device = lookup(&request.proof)?;
+                // A late heartbeat must not recreate a removed device if the
+                // store committed the deletion but lost its acknowledgement.
+                if device.state(now) != RegistrationState::Active {
+                    return encode(device.summary(now));
+                }
                 device.set_presence(request.sequence, request.foreground, now);
                 let summary = device.summary(now);
                 registry.save(device).await?;

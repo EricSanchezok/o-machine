@@ -85,7 +85,11 @@ fn valid<T>(body: Body<T>) -> Result<T, StatusCode> {
         .map_err(|rejection| rejection.status())
 }
 
-async fn challenge(State(service): State<Service>, body: Body<ChallengeRequest>) -> Reply {
+async fn challenge(
+    State(service): State<Service>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Body<ChallengeRequest>,
+) -> Reply {
     let request = valid(body)?;
     if request.administrator == request.sender {
         return Ok(Json(Response::new(Outcome::Rejected)));
@@ -98,7 +102,7 @@ async fn challenge(State(service): State<Service>, body: Body<ChallengeRequest>)
     let now = now_ms();
     let outcome = service
         .store
-        .begin(&request, &challenge, now)
+        .begin(&request, &challenge, peer.ip(), now)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if outcome != Outcome::Accepted {

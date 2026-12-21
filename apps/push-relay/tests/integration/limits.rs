@@ -40,26 +40,65 @@ async fn refused_challenges_do_not_consume_other_recipients_or_future_windows() 
     let relay = Relay::open(&path, &Secret::generate()).await?;
     Phone::new().start(&relay).await?;
     let db = Connection::open(&path)?;
-    for (full, untouched, limit) in [
-        ("address.*", "enrollment", 4),
-        ("enrollment", "address.*", 180),
-    ] {
+    let quotas = [
+        ("address.*", 4),
+        ("enrollment-peer.*", 30),
+        ("enrollment", 180),
+    ];
+    for (full, limit) in quotas {
         saturate(&db, full, limit)?;
-        let response = relay
-            .post(relay::CHALLENGE_PATH, &Phone::new().request())
+        let response: relay::Response = relay
+            .loopback
+            .post(format!("{}{}", relay.origin, relay::CHALLENGE_PATH))
+            .header("X-Forwarded-For", "192.0.2.7")
+            .json(&Phone::new().request())
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
             .await?;
         assert_eq!(response.outcome, Outcome::Retryable);
-        assert_eq!(used(&db, untouched)?, 1, "{untouched}");
+        for (scope, capacity) in quotas {
+            assert_eq!(
+                used(&db, scope)?,
+                if scope == full { capacity } else { 1 },
+                "{scope}"
+            );
+        }
+        assert!(relay.sender.received.lock().await.is_empty());
     }
     Ok(())
 }
 
+#[tokio::test]
+async fn conflicting_registration_does_not_spend_another_challenge() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("relay.db");
+    let relay = Relay::open(&path, &Secret::generate()).await?;
+    let phone = Phone::new();
+    let confirm = phone.start(&relay).await?;
+    let response = relay.post(relay::CHALLENGE_PATH, &phone.request()).await?;
+    assert_eq!(response.outcome, Outcome::Denied);
+    assert!(relay.sender.received.lock().await.is_empty());
+    let db = Connection::open(&path)?;
+    for scope in ["address.*", "enrollment", "enrollment-peer.*"] {
+        assert_eq!(used(&db, scope)?, 1, "{scope}");
+    }
+    assert_eq!(used(&db, "peer.*")?, 2);
+    assert_eq!(
+        relay.post(relay::CONFIRM_PATH, &confirm).await?.outcome,
+        Outcome::Accepted
+    );
+    Ok(())
+}
+
 fn saturate(db: &Connection, scope: &str, limit: i64) -> rusqlite::Result<()> {
+    db.execute("UPDATE limits SET used=1", [])?;
     let changed = db.execute(
-        "UPDATE limits SET used=CASE WHEN scope GLOB ?1 THEN ?2 ELSE 1 END",
+        "UPDATE limits SET used=?2 WHERE scope GLOB ?1",
         rusqlite::params![scope, limit],
     )?;
-    assert_eq!(changed, 4);
+    assert_eq!(changed, 1);
     Ok(())
 }
 

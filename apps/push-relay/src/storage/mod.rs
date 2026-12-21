@@ -65,20 +65,22 @@ impl Store {
     pub(crate) async fn admit(&self, peer: std::net::IpAddr, now: i64) -> DbResult<bool> {
         self.transaction(move |db, key| {
             db.execute("DELETE FROM limits WHERE resets_at_ms<=?1", [now])?;
-            let scope = format!("peer.{}", key.rate_key(&peer.to_string())?);
-            charge_pair(
+            let scope = format!("peer.{}", key.peer_key(peer)?);
+            charge_limits(
                 db,
                 now,
-                Limit {
-                    scope: &scope,
-                    window_ms: 60_000,
-                    capacity: 360,
-                },
-                Limit {
-                    scope: "global",
-                    window_ms: 60_000,
-                    capacity: 3000,
-                },
+                &[
+                    Limit {
+                        scope: &scope,
+                        window_ms: 60_000,
+                        capacity: 360,
+                    },
+                    Limit {
+                        scope: "global",
+                        window_ms: 60_000,
+                        capacity: 3000,
+                    },
+                ],
             )
         })
         .await
@@ -138,16 +140,15 @@ struct Limit<'a> {
     capacity: i64,
 }
 
-// The enclosing transaction commits normal refusals. Reserve both counters
-// together so neither a saturated local scope nor a full pool charges the other.
-fn charge_pair(
+// Normal refusals commit the outer transaction. Roll back the whole reservation
+// if any one budget is exhausted, regardless of the order of the checks.
+fn charge_limits(
     transaction: &mut Transaction<'_>,
     now: i64,
-    local: Limit<'_>,
-    shared: Limit<'_>,
+    limits: &[Limit<'_>],
 ) -> DbResult<bool> {
     let mut reservation = transaction.savepoint()?;
-    for limit in [local, shared] {
+    for limit in limits {
         if !charge(
             &reservation,
             limit.scope,

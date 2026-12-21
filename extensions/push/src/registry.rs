@@ -254,19 +254,23 @@ impl Registry {
     }
 
     pub(crate) async fn remove(&mut self, device: &Device) -> Result<()> {
-        self.generation = self.generation.wrapping_add(1);
         let key = device_key(device.installation);
-        if self
+        let current = self
             .devices
-            .get(&key)
-            .is_none_or(|current| current.registration != device.registration)
-        {
-            return Err(unauthorized());
-        }
-        self.devices.remove(&key);
-        let deleted = self.client.state().delete(&key).await;
+            .get_mut(&key)
+            .filter(|current| current.registration == device.registration)
+            .ok_or_else(unauthorized)?;
+        // Stop delivery immediately. Keep the proof matchable until both
+        // idempotent deletes succeed, even if either acknowledgement is lost.
+        current.suspend();
+        self.generation = self.generation.wrapping_add(1);
+        self.client
+            .state()
+            .delete(&key)
+            .await
+            .map_err(|_| storage_error())?;
         self.retire_secret(device.registration).await?;
-        deleted.map_err(|_| storage_error())?;
+        self.devices.remove(&key);
         Ok(())
     }
 

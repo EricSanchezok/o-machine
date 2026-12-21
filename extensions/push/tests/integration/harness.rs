@@ -64,6 +64,7 @@ impl Oracle for NoInference {
 pub(super) struct Harness {
     pub kernel: Arc<Kernel>,
     pub service: Arc<PushService>,
+    pub driver: OMachineClient,
     pub phone: OMachineClient,
     pub other: OMachineClient,
     pub sibling: OMachineClient,
@@ -190,8 +191,8 @@ impl Harness {
         config
             .values
             .insert("relay_origin".into(), origin.clone().into());
-        let extension =
-            ExtensionClient::connect(driver, service.registration()).with_initial_config(config);
+        let extension = ExtensionClient::connect(driver.clone(), service.registration())
+            .with_initial_config(config);
         let stop = CancelToken::new();
         let cancel = stop.clone();
         let runner = service.clone();
@@ -212,6 +213,7 @@ impl Harness {
         Ok(Self {
             kernel,
             service,
+            driver,
             phone,
             sibling,
             other,

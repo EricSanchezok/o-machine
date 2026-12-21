@@ -57,6 +57,10 @@ impl Sealer {
         XChaCha20Poly1305::new((&*self.address_key).into())
     }
 
+    pub(super) fn peer_key(&self, peer: std::net::IpAddr) -> DbResult<String> {
+        self.rate_key(&peer.to_canonical().to_string())
+    }
+
     pub(super) fn rate_key(&self, value: &str) -> DbResult<String> {
         let mut mac = Hmac::<Sha256>::new_from_slice(&*self.rate_key).map_err(|_| StoreError)?;
         mac.update(value.as_bytes());

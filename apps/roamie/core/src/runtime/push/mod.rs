@@ -38,10 +38,18 @@ pub(super) struct Coordination {
 }
 
 impl Coordination {
-    // A user change takes precedence over background lease renewal.
     pub(super) async fn begin_change(&self) -> MutexGuard<'_, ()> {
-        self.interrupt_renewal.notify_waiters();
-        self.changes.lock().await
+        // Queue the change before interrupting. Otherwise another thread can
+        // start renewal between the broadcast and the first poll of lock().
+        let mut change = std::pin::pin!(self.changes.lock());
+        std::future::poll_fn(|cx| {
+            let result = change.as_mut().poll(cx);
+            if result.is_pending() {
+                self.interrupt_renewal.notify_waiters();
+            }
+            result
+        })
+        .await
     }
 }
 

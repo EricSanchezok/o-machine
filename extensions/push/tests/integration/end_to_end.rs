@@ -8,6 +8,7 @@ use om_ext_push::{
     contract::{Destination, Preferences, Presence, Proof, Register, RegistrationState, Resolve},
     crypto::{Hint, OpaqueId, Receipt, Secret},
     relay::Grant,
+    state::Device,
 };
 use proto::{
     SourceId,
@@ -38,7 +39,7 @@ pub(super) fn request(origin: &str, foreground: bool) -> Register {
     }
 }
 
-fn proof(request: &Register) -> Proof {
+pub(super) fn proof(request: &Register) -> Proof {
     Proof {
         registration: request.grant.registration,
         installation: request.installation.clone(),
@@ -119,6 +120,48 @@ async fn retry_rechecks_the_wall_deadline_after_an_early_timer_wakeup() -> TestR
         .ok_or("missing retry")?;
     assert_eq!(first.delivery, retry.delivery);
     assert!(app.received.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removing_a_device_during_backoff_prevents_the_queued_retry() -> TestResult {
+    let mut app = Harness::start().await?;
+    let phone = PushClient::new(&app.phone, "push")?;
+    let device = request(&app.origin, false);
+    phone.register(&device).await?;
+    app.refuse_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    publish_channel_events(&app)?;
+    let first = timeout(Duration::from_secs(4), app.received.recv())
+        .await?
+        .ok_or("first submission")?;
+    let key = format!("devices.v1.{}", device.installation.fingerprint().encoded());
+    let retry_at = timeout(Duration::from_secs(4), async {
+        loop {
+            let row = app
+                .driver
+                .state()
+                .get(&key)
+                .await?
+                .ok_or("missing device")?;
+            if let Some(due) = serde_json::from_value::<Device>(row)?.due_at(first.delivery) {
+                return TestResult::Ok(due);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    phone.remove(&proof(&device)).await?;
+    let until_retry = Duration::from_millis(u64::try_from((retry_at - now()).max(0))?);
+    assert!(
+        timeout(
+            until_retry + Duration::from_millis(300),
+            app.received.recv()
+        )
+        .await
+        .is_err()
+    );
+    assert!(app.driver.state().get(&key).await?.is_none());
     Ok(())
 }
 

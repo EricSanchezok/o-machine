@@ -21,6 +21,11 @@ async fn prepare(connected: &Connected) -> TestResult {
     connected
         .vault
         .install_push_route(&instance, owner, "http://127.0.0.1:1")?;
+    queue_directory(connected)
+}
+
+fn queue_directory(connected: &Connected) -> TestResult {
+    let owner = connected.session.id().channel.source_id.as_str();
     let actions = om_ext_push::contract::ACTIONS
         .iter()
         .map(|name| json!({"name":name}))
@@ -51,6 +56,30 @@ async fn local_opt_out_does_not_wait_for_a_stalled_presence_request() -> TestRes
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn local_opt_out_interrupts_a_stalled_renewal_without_restoring_the_route() -> TestResult {
+    with_responses(async |connected| {
+        prepare(&connected).await?;
+        // A paused presence requires a fresh token check, directory lookup
+        // and register call. Stall just the final call while the lock is held.
+        connected.next_reply(PATH_CONTROL, Reply::Control(json!({
+            "ok":true, "payload":{"id":"A".repeat(22),"state":"paused","expires_at_ms":0,"sequence":0}
+        })))?;
+        connected.next_reply(PATH_CONTROL, Reply::Forward)?;
+        queue_directory(&connected)?;
+        let stalled = connected.hold_reply(PATH_CONTROL, Reply::Forward)?;
+        let mut foreground = host();
+        foreground.device.notifications_permitted = true;
+        connected.runtime.update_host(foreground).await?;
+        timeout(Duration::from_secs(3), stalled.arrived).await??;
+        let result = timeout(Duration::from_secs(2), connected.session.disable_push()).await;
+        let _ = stalled.release.send(());
+        assert!(!result??);
+        assert_eq!(connected.session.push_snapshot().await?.registration, PushRegistrationState::Unregistered);
+        Ok(())
+    }).await
 }
 
 #[tokio::test]

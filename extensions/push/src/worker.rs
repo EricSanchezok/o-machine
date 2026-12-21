@@ -29,7 +29,7 @@ pub(crate) struct Worker {
 }
 
 enum Attempt {
-    Wait(Duration),
+    WaitUntil(i64),
     Submit {
         origin: String,
         request: SendRequest,
@@ -40,7 +40,14 @@ impl Worker {
     pub(crate) async fn deliver(&self, registration: OpaqueId, delivery: OpaqueId) {
         let lifetime = Duration::from_millis(MAX_SEND_LIFETIME_MS.unsigned_abs());
         let expires = Instant::now() + lifetime;
+        let mut due_at_ms = now_ms();
         loop {
+            // Wait before joining the network queue. The device may change
+            // while we sleep or wait for a slot, so prepare rechecks it.
+            let delay = delay_until(due_at_ms, now_ms());
+            if !delay.is_zero() {
+                sleep(delay.min(expires.saturating_duration_since(Instant::now()))).await;
+            }
             let Ok(permit) = self.permits.acquire().await else {
                 return;
             };
@@ -48,9 +55,8 @@ impl Worker {
                 return;
             };
             let (origin, request) = match attempt {
-                Attempt::Wait(delay) => {
-                    drop(permit);
-                    sleep(delay).await;
+                Attempt::WaitUntil(deadline) => {
+                    due_at_ms = deadline;
                     continue;
                 }
                 Attempt::Submit { origin, request } => (origin, request),
@@ -64,10 +70,14 @@ impl Worker {
             if !device.finish(registration, delivery, result.outcome, now_ms()) {
                 return;
             }
-            let retry = device.due_at(delivery).is_some();
-            if registry.save(device).await.is_err() || !retry {
+            let retry_at_ms = device.due_at(delivery);
+            if registry.save(device).await.is_err() {
                 return;
             }
+            let Some(retry_at_ms) = retry_at_ms else {
+                return;
+            };
+            due_at_ms = retry_at_ms;
         }
     }
 
@@ -84,14 +94,14 @@ impl Worker {
         // before the stored deadline after clock correction. Recheck on each
         // wake without retaining a network permit or extending the lifetime.
         let now = now_ms();
-        let delay = Duration::from_millis(u64::try_from(due.saturating_sub(now)).unwrap_or(0));
+        let delay = delay_until(due, now);
         if delay >= expires.saturating_duration_since(Instant::now()) {
             device.suppress_waiting(delivery);
             registry.save(device).await.ok()?;
             return None;
         }
         if !delay.is_zero() {
-            return Some(Attempt::Wait(delay));
+            return Some(Attempt::WaitUntil(due));
         }
         let Ok(credentials) = registry.credentials(registration).await else {
             registry.suspend(Some(&device.source));
@@ -102,4 +112,8 @@ impl Worker {
         registry.save(device).await.ok()?;
         request.map(|request| Attempt::Submit { origin, request })
     }
+}
+
+fn delay_until(due_at_ms: i64, now_ms: i64) -> Duration {
+    Duration::from_millis(u64::try_from(due_at_ms.saturating_sub(now_ms)).unwrap_or(0))
 }

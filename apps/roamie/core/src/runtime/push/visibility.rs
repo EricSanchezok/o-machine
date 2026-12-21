@@ -200,6 +200,8 @@ impl Lease {
 
         // Only a mutation needs the enrollment lock. Never commit the snapshot
         // from before the request over a new address, preferences or opt-out.
+        // notify_waiters observes this future from creation, including the
+        // local snapshot read before select! first polls it.
         let interrupted = runtime.notifications.interrupt_renewal.notified();
         let Ok(_change) = runtime.notifications.changes.try_lock() else {
             return Ok(true);

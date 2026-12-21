@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
-use super::{account::Account, read_response};
+use super::{access::Access, account::Account, read_response};
 use crate::now_ms;
 
 const GOOGLE_TOKEN: &str = "https://oauth2.googleapis.com/token";
@@ -20,20 +20,6 @@ const HUAWEI_TOKEN: &str = "https://oauth-login.cloud.huawei.com/oauth2/v3/token
 const HONOR_TOKEN: &str = "https://iam.developer.honor.com/auth/token";
 const OPPO_TOKEN: &str = "https://api.push.oppomobile.com/server/v1/auth";
 const VIVO_TOKEN: &str = "https://api-push.vivo.com.cn/message/auth";
-
-pub(super) struct Access {
-    pub value: Zeroizing<String>,
-    pub refresh_at_ms: i64,
-}
-
-impl Access {
-    fn new(value: String, now: i64, seconds: i64) -> Self {
-        Self {
-            value: Zeroizing::new(value),
-            refresh_at_ms: now.saturating_add(seconds.saturating_mul(1000)),
-        }
-    }
-}
 
 pub(super) async fn authorize(client: &Client, account: &Account) -> Result<Access, Outcome> {
     let now = now_ms();

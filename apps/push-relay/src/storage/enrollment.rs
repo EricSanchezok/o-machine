@@ -5,7 +5,7 @@
 //! Proof of possession requires both the pending administrator secret and the
 //! unpredictable challenge delivered to the platform address.
 
-use super::{DbResult, Limit, Store, active_until, charge_pair, verifies};
+use super::{DbResult, Limit, Store, active_until, charge_limits, verifies};
 use om_ext_push::{
     crypto::{Fingerprint, OpaqueId, Secret},
     relay::{
@@ -20,10 +20,12 @@ impl Store {
         &self,
         request: &ChallengeRequest,
         challenge: &Secret,
+        peer: std::net::IpAddr,
         now: i64,
     ) -> DbResult<Outcome> {
         let address = self.sealer.seal(request.registration, &request.address)?;
         let recipient = self.sealer.rate_key(&request.address.token)?;
+        let peer_key = self.sealer.peer_key(peer)?;
         let administrator = request.administrator.encoded();
         let sender = request.sender.encoded();
         let challenge = challenge.fingerprint().encoded();
@@ -34,26 +36,42 @@ impl Store {
         };
         let expires_at = now.saturating_add(CHALLENGE_LIFETIME_MS);
         self.transaction(move |db, _| {
-            if !charge_pair(
+            // An immediate transaction keeps this check valid through insertion.
+            let registered: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM routes WHERE registration=?1)",
+                [&registration],
+                |row| row.get(0),
+            )?;
+            if registered {
+                return Ok(Outcome::Denied);
+            }
+            if !charge_limits(
                 db,
                 now,
-                Limit {
-                    scope: &format!("address.{recipient}"),
-                    window_ms: 900_000,
-                    capacity: 4,
-                },
-                Limit {
-                    scope: "enrollment",
-                    window_ms: 60_000,
-                    capacity: 180,
-                },
+                &[
+                    Limit {
+                        scope: &format!("address.{recipient}"),
+                        window_ms: 900_000,
+                        capacity: 4,
+                    },
+                    Limit {
+                        scope: &format!("enrollment-peer.{peer_key}"),
+                        window_ms: 60_000,
+                        capacity: 30,
+                    },
+                    Limit {
+                        scope: "enrollment",
+                        window_ms: 60_000,
+                        capacity: 180,
+                    },
+                ],
             )? {
                 return Ok(Outcome::Retryable);
             }
-            let inserted = db.execute(
+            db.execute(
                 "INSERT INTO routes(registration, administrator, sender, challenge,
                     address, language, expires_at_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(registration) DO NOTHING",
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     registration,
                     administrator,
@@ -64,11 +82,7 @@ impl Store {
                     expires_at
                 ],
             )?;
-            Ok(if inserted == 1 {
-                Outcome::Accepted
-            } else {
-                Outcome::Denied
-            })
+            Ok(Outcome::Accepted)
         })
         .await
     }
