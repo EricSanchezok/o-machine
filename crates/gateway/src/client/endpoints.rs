@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use proto::{ConnectionTransport, MachineId};
+use proto::{ConnectionTransport, EndpointTransport, MachineId, classify_endpoint_transport};
 use tokio::task::JoinSet;
 
 use super::HealthStatus;
@@ -86,7 +86,14 @@ impl EndpointPool {
 
     pub(super) fn active_transport(&self) -> Option<ConnectionTransport> {
         let active = self.active_endpoint();
-        self.transport.connection_transport(&active)
+        match classify_endpoint_transport(&active)? {
+            EndpointTransport::DirectHttps => Some(ConnectionTransport::DirectHttps),
+            EndpointTransport::DirectHttp => Some(ConnectionTransport::DirectHttp),
+            #[cfg(feature = "iroh-client")]
+            EndpointTransport::Iroh => self.transport.active_iroh_path(&active),
+            #[cfg(not(feature = "iroh-client"))]
+            EndpointTransport::Iroh => None,
+        }
     }
 
     /// Merges newly advertised valid endpoints from a verified `SignedIdentityProfile` without duplicates,

@@ -24,6 +24,25 @@ use crate::harness::{
     timeout_op,
 };
 
+#[cfg(not(feature = "iroh-client"))]
+#[tokio::test]
+async fn direct_only_client_rejects_iroh_before_opening_http_or_websocket() -> TestResult {
+    use gateway::{ClientConfig, GatewayError, OMachineClient};
+
+    let endpoint = format!("iroh://{}", "ab".repeat(32));
+    let client = OMachineClient::new(ClientConfig::new(endpoint, TOKEN_DATA))?;
+    assert_eq!(client.active_transport(), None);
+    assert!(matches!(
+        client.healthz().await,
+        Err(GatewayError::InvalidArgument(message)) if message.contains("gateway/iroh-client")
+    ));
+    assert!(matches!(
+        client.connect_data("cli").await,
+        Err(GatewayError::InvalidArgument(message)) if message.contains("gateway/iroh-client")
+    ));
+    Ok(())
+}
+
 fn fast_reconnect() -> ReconnectPolicy {
     ReconnectPolicy {
         initial_delay: Duration::from_millis(25),

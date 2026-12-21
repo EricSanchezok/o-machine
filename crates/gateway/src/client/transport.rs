@@ -13,10 +13,7 @@ use bytes::Bytes;
 use futures_util::stream;
 use http::header::CONTENT_LENGTH;
 use http::{HeaderMap, Method, StatusCode};
-use proto::{
-    ConnectionTransport, EndpointTransport, IrohRelayMode, classify_endpoint_transport,
-    is_iroh_endpoint,
-};
+use proto::{ConnectionTransport, IrohRelayMode, is_iroh_endpoint};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{
@@ -116,14 +113,26 @@ pub(super) enum ClientWsStream {
 /// The exact socket selected at upgrade, independent of later HTTP endpoint elections.
 #[derive(Clone)]
 pub(super) enum WebSocketPath {
+    Disconnected,
     Direct(ConnectionTransport),
     #[cfg(feature = "iroh-client")]
     Iroh(iroh::endpoint::Connection),
 }
 
 impl WebSocketPath {
+    pub(super) fn from_tcp(socket: &MaybeTlsStream<TcpStream>) -> Result<Self> {
+        match socket {
+            MaybeTlsStream::Plain(_) => Ok(Self::Direct(ConnectionTransport::DirectHttp)),
+            MaybeTlsStream::Rustls(_) => Ok(Self::Direct(ConnectionTransport::DirectHttps)),
+            _ => Err(GatewayError::InvalidArgument(
+                "unsupported WebSocket transport".to_owned(),
+            )),
+        }
+    }
+
     pub(super) fn sample(&self) -> Option<ConnectionTransport> {
         match self {
+            Self::Disconnected => None,
             Self::Direct(kind) => Some(*kind),
             #[cfg(feature = "iroh-client")]
             Self::Iroh(connection) => super::iroh::selected_path(connection),
@@ -216,6 +225,9 @@ impl ClientTransport {
         spec: HttpRequestSpec,
     ) -> Result<HttpResponseData> {
         if is_iroh_endpoint(base_endpoint) {
+            #[cfg(not(feature = "iroh-client"))]
+            return Err(iroh_client_disabled(base_endpoint));
+            #[cfg(feature = "iroh-client")]
             return Box::pin(self.send_http_iroh(base_endpoint, spec)).await;
         }
         Box::pin(self.send_http_reqwest(base_endpoint, spec)).await
@@ -264,18 +276,6 @@ impl ClientTransport {
             .await
     }
 
-    #[cfg(not(feature = "iroh-client"))]
-    #[allow(clippy::unused_async)]
-    async fn send_http_iroh(
-        &self,
-        base_endpoint: &str,
-        _spec: HttpRequestSpec,
-    ) -> Result<HttpResponseData> {
-        Err(GatewayError::InvalidArgument(format!(
-            "cannot dial '{base_endpoint}': Iroh client transport is disabled in this build (enable gateway/iroh-client)"
-        )))
-    }
-
     pub(super) async fn connect_ws(
         &self,
         base_endpoint: &str,
@@ -284,6 +284,9 @@ impl ClientTransport {
         path_for_error: &str,
     ) -> Result<(ClientWsStream, tungstenite::http::Response<Option<Vec<u8>>>)> {
         if is_iroh_endpoint(base_endpoint) {
+            #[cfg(not(feature = "iroh-client"))]
+            return Err(iroh_client_disabled(base_endpoint));
+            #[cfg(feature = "iroh-client")]
             return Box::pin(self.connect_ws_iroh(base_endpoint, req, ws_cfg, path_for_error))
                 .await;
         }
@@ -325,32 +328,18 @@ impl ClientTransport {
             })?
     }
 
-    #[cfg(not(feature = "iroh-client"))]
-    #[allow(clippy::unused_async)]
-    async fn connect_ws_iroh(
-        &self,
-        base_endpoint: &str,
-        _req: tungstenite::http::Request<()>,
-        _ws_cfg: WebSocketConfig,
-        _path_for_error: &str,
-    ) -> Result<(ClientWsStream, tungstenite::http::Response<Option<Vec<u8>>>)> {
-        Err(GatewayError::InvalidArgument(format!(
-            "cannot dial WebSocket over '{base_endpoint}': Iroh client transport is disabled in this build (enable gateway/iroh-client)"
-        )))
+    #[cfg(feature = "iroh-client")]
+    pub(super) fn active_iroh_path(&self, endpoint: &str) -> Option<ConnectionTransport> {
+        self.iroh
+            .active_path_kind(&proto::IrohEndpointUri::parse(endpoint).ok()?)
     }
+}
 
-    pub(super) fn connection_transport(&self, base_endpoint: &str) -> Option<ConnectionTransport> {
-        match classify_endpoint_transport(base_endpoint)? {
-            EndpointTransport::DirectHttps => Some(ConnectionTransport::DirectHttps),
-            EndpointTransport::DirectHttp => Some(ConnectionTransport::DirectHttp),
-            #[cfg(feature = "iroh-client")]
-            EndpointTransport::Iroh => self
-                .iroh
-                .active_path_kind(&proto::IrohEndpointUri::parse(base_endpoint).ok()?),
-            #[cfg(not(feature = "iroh-client"))]
-            EndpointTransport::Iroh => None,
-        }
-    }
+#[cfg(not(feature = "iroh-client"))]
+fn iroh_client_disabled(endpoint: &str) -> GatewayError {
+    GatewayError::InvalidArgument(format!(
+        "cannot dial '{endpoint}': Iroh client transport is disabled in this build (enable gateway/iroh-client)"
+    ))
 }
 
 fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>> {

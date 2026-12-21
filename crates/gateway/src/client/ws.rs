@@ -155,12 +155,11 @@ where
 
         let path = match ws_stream {
             ClientWsStream::TcpTls(stream) => {
+                let path = WebSocketPath::from_tcp(stream.get_ref())?;
                 let (ws_tx, ws_rx) = stream.split();
                 spawn_client_writer(ws_tx, out_rx, in_tx.clone(), writer_cfg);
                 spawn_client_reader(ws_rx, in_tx, reader_cfg);
-                WebSocketPath::Direct(transport.connection_transport(endpoint).ok_or_else(
-                    || GatewayError::InvalidArgument("missing TCP endpoint protocol".to_owned()),
-                )?)
+                path
             }
             #[cfg(feature = "iroh-client")]
             ClientWsStream::Iroh(stream, connection) => {

@@ -106,25 +106,6 @@ pub fn build_iroh_relay_mode(
     }
 }
 
-/// Converts a validated [`IrohEndpointUri`] into an [`iroh::EndpointAddr`] carrying its `EndpointId`
-/// and any embedded relay hints.
-pub(crate) fn parse_iroh_endpoint_addr(uri: &IrohEndpointUri) -> Result<iroh::EndpointAddr> {
-    let endpoint_id = iroh::EndpointId::from_str(&uri.endpoint_id).map_err(|err| {
-        GatewayError::InvalidArgument(format!(
-            "invalid Iroh endpoint ID '{}': {err}",
-            uri.endpoint_id
-        ))
-    })?;
-    let mut addr = iroh::EndpointAddr::new(endpoint_id);
-    for relay in &uri.relay_urls {
-        let relay_url = iroh::RelayUrl::from_str(relay).map_err(|err| {
-            GatewayError::InvalidArgument(format!("invalid Iroh relay URL '{relay}': {err}"))
-        })?;
-        addr = addr.with_relay_url(relay_url);
-    }
-    Ok(addr)
-}
-
 /// Formats a canonical `iroh://<endpoint_id>[?relay=...]` URI from an [`iroh::EndpointId`] and
 /// optional relay hint URLs.
 pub fn format_iroh_endpoint_uri(
