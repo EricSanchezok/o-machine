@@ -7,7 +7,6 @@ import { type ReactNode, useEffect } from 'react';
 import {
   KeyboardAvoidingView,
   Platform,
-  Pressable,
   ScrollView,
   StyleSheet,
   useWindowDimensions,
@@ -27,7 +26,7 @@ import { useTheme } from '../Theme';
 import { motion, radius, size, space } from '../tokens';
 import { Action } from './Action';
 import { useKeyboardLayout } from './keyboard';
-import { Overlay } from './Overlay';
+import { Overlay, OverlayBackdrop } from './Overlay';
 import { Text } from './Text';
 
 export function Sheet({
@@ -131,13 +130,7 @@ export function Sheet({
         style={{ flex: 1, justifyContent: 'flex-end' }}
         behavior={Platform.OS === 'ios' || keyboard ? 'padding' : undefined}
       >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={t('close')}
-          onPress={dismiss}
-          disabled={!canDismiss}
-          style={StyleSheet.absoluteFill}
-        />
+        <OverlayBackdrop dismiss={dismiss} />
         <Animated.View
           onLayout={({ nativeEvent: { layout } }) => {
             extent.value = side ? layout.width : layout.height;

@@ -3,14 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import type { ReactNode } from 'react';
-import { Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useLanguage } from '../../i18n/Language';
 import { useTheme } from '../Theme';
 import { floatingSurface, motion, radius, size, space } from '../tokens';
 
-import { Overlay } from './Overlay';
+import { Overlay, OverlayBackdrop } from './Overlay';
 
 type Anchor = { top: number; side: 'left' | 'right'; preview: ReactNode } | { bottom: number };
 
@@ -28,7 +27,6 @@ export function AnchoredMenu({
   const { height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { colors, reduceMotion } = useTheme();
-  const { t } = useLanguage();
   const surface = floatingSurface(colors);
   const lifted = 'top' in anchor;
   const minTop = insets.top + space.small;
@@ -42,12 +40,7 @@ export function AnchoredMenu({
           style={[StyleSheet.absoluteFill, { backgroundColor: colors.veil }]}
         />
       )}
-      <Pressable
-        style={StyleSheet.absoluteFill}
-        accessibilityRole="button"
-        accessibilityLabel={t('close')}
-        onPress={dismiss}
-      />
+      <OverlayBackdrop dismiss={dismiss} />
       <View
         pointerEvents="box-none"
         style={{

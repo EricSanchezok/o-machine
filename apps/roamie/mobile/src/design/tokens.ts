@@ -34,6 +34,7 @@ const light = {
   viewer: '#000000',
   viewerInk: '#FFFFFF',
   viewerAction: 'rgba(45,45,47,0.88)',
+  viewerFocus: '#3B5652',
 } as const;
 
 const dark: Palette = {
@@ -62,6 +63,7 @@ const dark: Palette = {
   viewer: '#000000',
   viewerInk: '#FFFFFF',
   viewerAction: 'rgba(45,45,47,0.88)',
+  viewerFocus: '#3B5652',
 };
 
 export const palettes = { light, dark } as const;

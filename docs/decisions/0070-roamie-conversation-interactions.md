@@ -28,7 +28,7 @@ Choose option 3. The [conversation screen](../../apps/roamie/mobile/src/features
 
 Each image and caption has its own menu and time reveal. Copying or saving applies to the selected part. Replying and locating refer to the channel event, including its other parts. A horizontal drag exposes times for the list in one direction and arms a reply for the touched part in the other. Commit on release. Keep equivalent menu and accessibility actions.
 
-Menus, sheets and photos share an [overlay host](../../apps/roamie/mobile/src/design/primitives/Overlay.tsx) inside the application window. This keeps the Android window focused during a gesture and leaves Overview protection intact. Only the top layer handles Back and receives touch or accessibility input. A photo measures its return target again when closing. Rebind display identities through the current row or draft. Only an explicit open permits fetching the selected original. Neighbors use cache previews. Native code keeps ownership of private files, decoding and export.
+Menus, sheets and photos share an [overlay host](../../apps/roamie/mobile/src/navigation/OverlayHost.tsx) inside the application window. This keeps the Android window focused during a gesture and leaves Overview protection intact. Only the top layer handles Back and receives touch, keyboard or accessibility input. A photo measures its return target again when closing. Rebind display identities through the current row or draft. Only an explicit open permits fetching the selected original. Neighbors use cache previews. Native code keeps ownership of private files, decoding and export.
 
 ## Pros and Cons of the Options
 

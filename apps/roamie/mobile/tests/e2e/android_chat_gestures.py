@@ -52,6 +52,18 @@ def verify_quote(device, text):
     return device.wait("empty composer after cancel", empty)
 
 
+def check_overlay_focus(device, *actions):
+    # Touch and accessibility hiding are independent from keyboard navigation.
+    # A covered target can still consume Tab without appearing in the compressed tree.
+    device.adb("shell", "input", "keyevent", "KEYCODE_TAB")
+    ui = device.screen()
+    focused = next((node for node in ui if node.get("focused") == "true"), None)
+    if not focused or not named([focused], *actions):
+        raise RuntimeError("Keyboard focus escaped the visible overlay actions")
+    if device.has_docked_keyboard():
+        raise RuntimeError("Tab reopened the keyboard under the photo viewer")
+
+
 def exercise(device, machine, message, photo):
     ui = device.wait("main conversation", home)
     if machine not in labels(named(ui, "conversation-details") or {}) or not empty(ui):
@@ -113,9 +125,11 @@ def exercise(device, machine, message, photo):
                      and enabled(named(nodes, "reply-to-photo"))
                      and not named(nodes, "composer"))
     device.capture("viewer")
+    check_overlay_focus(device, "close-photo", "zoom-photo", "photo-options", "reply-to-photo")
     device.tap(named(ui, "photo-options"))
     device.wait("photo actions", lambda nodes: enabled(named(nodes, *SAVE_IMAGE))
                 and enabled(named(nodes, *COPY_IMAGE)))
+    check_overlay_focus(device, *SAVE_IMAGE, *COPY_IMAGE, "Open with another app", "用其他应用打开")
     device.adb("shell", "input", "keyevent", "BACK")
     ui = device.wait("back closes only photo actions", lambda nodes:
                      enabled(named(nodes, "close-photo")) and not named(nodes, *SAVE_IMAGE))

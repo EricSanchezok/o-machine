@@ -62,7 +62,6 @@ export function MessagePart({
     (part.kind === 'blob' && fileTypeLabel(part.blob.mime) !== 'fileImage');
   const selectable = !interaction && !preview;
   const bot = conversation === 'bot';
-  const highlighted = interaction?.highlighted;
 
   if (interaction && part.kind !== 'staged') {
     return (
@@ -80,7 +79,8 @@ export function MessagePart({
   const maximum = bot ? (user ? '82%' : '100%') : '88%';
   return <View style={{ maxWidth: maximum, width: wide ? maximum : undefined }}>{content()}</View>;
 
-  function content(alternatives?: ActionAlternatives) {
+  function content(alternatives?: ActionAlternatives, focused = false) {
+    const highlighted = focused || interaction?.highlighted;
     if (part.kind === 'unsupported') return <Text tone="secondary">{t('unsupported')}</Text>;
     if (part.kind === 'staged')
       return (

@@ -8,7 +8,7 @@ import Reply from 'lucide-react-native/icons/reply';
 import Scan from 'lucide-react-native/icons/scan';
 import X from 'lucide-react-native/icons/x';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   Easing,
@@ -200,8 +200,9 @@ function PhotoPage({
         <View
           collapsable={false}
           style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}
-          accessible
-          aria-hidden={options}
+          accessible={Platform.OS === 'ios' || !controls}
+          importantForAccessibility="yes"
+          onFocus={() => setControls(true)}
           accessibilityRole="image"
           accessibilityLabel={name}
           testID="photo-viewer"
@@ -247,7 +248,6 @@ function PhotoPage({
         <Animated.View
           entering={reduceMotion ? undefined : FadeIn.duration(motion.fade)}
           exiting={reduceMotion ? undefined : FadeOut.duration(motion.fade)}
-          aria-hidden={options}
           style={[
             StyleSheet.absoluteFill,
             gestures.chrome,
@@ -321,7 +321,11 @@ function PhotoPage({
           </View>
         </Animated.View>
       )}
-      {options && <PhotoActions photo={photo} loaded={loaded} dismiss={close} />}
+      {options && (
+        <Overlay dismiss={close}>
+          <PhotoActions photo={photo} loaded={loaded} dismiss={close} />
+        </Overlay>
+      )}
     </View>
   );
 }

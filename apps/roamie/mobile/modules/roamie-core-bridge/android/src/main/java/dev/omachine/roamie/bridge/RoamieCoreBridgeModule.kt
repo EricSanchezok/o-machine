@@ -103,6 +103,11 @@ class RoamieCoreBridgeModule : Module() {
             OnViewDestroys { view: NativePhotoView -> view.bind() }
         }
 
+        View(OverlaySurface::class) {
+            Name("OverlaySurface")
+            Prop("covered") { view: OverlaySurface, covered: Boolean -> view.setCovered(covered) }
+        }
+
         OnCreate {
             input = DeviceInput(media) { appContext.currentActivity ?: throw HostFailure("unavailable") }
             speech = VoiceCoordinator(application, { host }) { emit("audio", it) }

@@ -14,6 +14,7 @@ import { native } from '../../../bridge/client';
 import { useCommand } from '../../../bridge/operations';
 import type { Photo } from '../../../bridge/photo';
 import { Action } from '../../../design/primitives/Action';
+import { OverlayBackdrop } from '../../../design/primitives/Overlay';
 import { useTheme } from '../../../design/Theme';
 import { motion, radius, size, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
@@ -117,7 +118,7 @@ export function PhotoActions({
       accessibilityViewIsModal
       onAccessibilityEscape={dismiss}
     >
-      <Action label={t('close')} iconOnly onPress={dismiss} style={StyleSheet.absoluteFill} />
+      <OverlayBackdrop dismiss={dismiss} />
       <Animated.View
         entering={reduceMotion ? undefined : FadeInDown.duration(motion.fade)}
         style={{

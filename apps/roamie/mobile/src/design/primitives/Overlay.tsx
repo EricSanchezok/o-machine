@@ -2,80 +2,28 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import {
-  createContext,
-  type ReactNode,
-  useCallback,
-  useContext,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useState,
-} from 'react';
-import { BackHandler, StyleSheet, View } from 'react-native';
+import { createContext, type ReactNode, useContext, useId, useLayoutEffect } from 'react';
+import { Pressable, StyleSheet } from 'react-native';
 
-type Layer = { children: ReactNode; dismiss?: () => void };
-type Present = (key: string, layer?: Layer) => void;
-const Presentation = createContext<Present | undefined>(undefined);
+export type OverlayLayer = { children: ReactNode; dismiss?: () => void };
+export type PresentOverlay = (key: string, layer?: OverlayLayer) => void;
+export const OverlayContext = createContext<PresentOverlay | undefined>(undefined);
 
-// A menu, a sheet and a viewer can nest. Keep them in the same application
-// window so opening one never takes focus from the active Android session.
-// Confirmations always sit above the stack, even if another sheet mounts.
-export function OverlayHost({
-  children,
-  confirmation,
-}: {
-  children: ReactNode;
-  confirmation?: Layer;
-}) {
-  const [layers, setLayers] = useState(() => new Map<string, Layer>());
-  const present = useCallback<Present>((key, layer) => {
-    setLayers((previous) => {
-      const next = new Map(previous);
-      if (layer) next.set(key, layer);
-      else next.delete(key);
-      return next;
-    });
-  }, []);
-  const ordered = Array.from(layers);
-  if (confirmation) ordered.push(['confirmation', confirmation]);
-  const top = ordered.at(-1)?.[1];
-  useEffect(() => {
-    if (!top) return;
-    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-      // A sheet with a pending confirmation can intentionally block Back.
-      top.dismiss?.();
-      return true;
-    });
-    return () => subscription.remove();
-  }, [top]);
+// Outside taps dismiss the overlay. Only visible controls receive Tab.
+export function OverlayBackdrop({ dismiss }: { dismiss?: () => void }) {
   return (
-    <Presentation.Provider value={present}>
-      <View
-        style={{ flex: 1 }}
-        collapsable={false}
-        aria-hidden={!!top}
-        pointerEvents={top ? 'none' : 'auto'}
-      >
-        {children}
-      </View>
-      {ordered.map(([key, layer]) => (
-        <View
-          key={key}
-          style={StyleSheet.absoluteFill}
-          accessibilityViewIsModal={layer === top}
-          aria-hidden={layer !== top}
-          pointerEvents={layer === top ? 'auto' : 'none'}
-        >
-          {layer.children}
-        </View>
-      ))}
-    </Presentation.Provider>
+    <Pressable
+      accessible={false}
+      focusable={false}
+      disabled={!dismiss}
+      onPress={dismiss}
+      style={StyleSheet.absoluteFill}
+    />
   );
 }
 
-export function Overlay({ children, dismiss }: Layer) {
-  const present = useContext(Presentation);
+export function Overlay({ children, dismiss }: OverlayLayer) {
+  const present = useContext(OverlayContext);
   const key = useId();
   if (!present) throw new Error('Overlay requires an OverlayHost');
   // Updating an existing entry preserves its order. Only unmount removes

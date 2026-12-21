@@ -64,6 +64,7 @@ android {
 }
 
 dependencies {
+  implementation 'com.facebook.react:react-android'
   implementation project(':roamie-native-audio')
   implementation project(':roamie-native-notifications')
   implementation 'net.java.dev.jna:jna:5.17.0@aar'

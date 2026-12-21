@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import ImageIcon from 'lucide-react-native/icons/image';
+import ZoomIn from 'lucide-react-native/icons/zoom-in';
 import { useMemo, useRef, useState } from 'react';
 import { Dimensions, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, withTiming } from 'react-native-reanimated';
@@ -35,6 +36,7 @@ export function PhotoTile({
   const source = useMemo(() => ({ generation, kind, id }), [generation, kind, id]);
   const tileRef = useRef<View>(null);
   const [ratio, setRatio] = useState<number>();
+  const [focused, setFocused] = useState(false);
   const shape = square ? 1 : Math.max(0.62, Math.min(2.4, ratio || 1.55));
   const width = square ?? Math.min(size.picture, size.attachmentPreview * shape);
   // Fade only the exact lifted tile. The layout and the loaded thumbnail
@@ -92,13 +94,34 @@ export function PhotoTile({
           setRatio(nativeEvent.height > 0 ? nativeEvent.width / nativeEvent.height : 0);
         }}
       />
-      {highlighted && <View style={[StyleSheet.absoluteFill, { backgroundColor: colors.scrim }]} />}
+      {(highlighted || focused) && (
+        <View
+          style={[
+            StyleSheet.absoluteFill,
+            { backgroundColor: colors.scrim, alignItems: 'center', justifyContent: 'center' },
+          ]}
+        >
+          {focused && (
+            <View
+              style={{
+                borderRadius: radius.round,
+                padding: space.small,
+                backgroundColor: colors.viewerAction,
+              }}
+            >
+              <ZoomIn size={size.smallIcon} color={colors.viewerInk} />
+            </View>
+          )}
+        </View>
+      )}
     </Animated.View>
   );
   return open ? (
     <Action
       {...alternatives}
       label={t('openFile', { name })}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
       onPress={() => {
         const initial = ratio ? measure() : undefined;
         open(initial && { initial, measure });

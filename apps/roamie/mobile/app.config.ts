@@ -55,6 +55,7 @@ const config: ExpoConfig = {
         dark: { image: './assets/foreground-dark.png', backgroundColor: identity.dark.canvas },
       },
     ],
+    './plugins/android-theme.cjs',
     './plugins/notifications/index.cjs',
     './plugins/ios/index.cjs',
     ['expo-navigation-bar', { enforceContrast: false }],

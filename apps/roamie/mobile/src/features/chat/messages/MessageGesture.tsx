@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import Reply from 'lucide-react-native/icons/reply';
-import { type ReactNode, useRef } from 'react';
+import { type ReactNode, useRef, useState } from 'react';
 import { View } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
@@ -65,12 +65,13 @@ export function MessageGesture({
   part: Part;
   wide: boolean;
   scrollable: boolean;
-  children: (alternatives?: ActionAlternatives) => ReactNode;
+  children: (alternatives?: ActionAlternatives, focused?: boolean) => ReactNode;
 }) {
   const { message, timeOffset, reply, select } = interaction;
   const { colors, reduceMotion } = useTheme();
   const { t } = useLanguage();
   const frame = useRef<View>(null);
+  const [focused, setFocused] = useState(false);
   const downX = useSharedValue(0);
   const direction = useSharedValue(0);
   const armed = useSharedValue(false);
@@ -201,6 +202,8 @@ export function MessageGesture({
           ref={frame}
           collapsable={false}
           accessible={!!label}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
           accessibilityLabel={label}
           {...(part.kind === 'blob' ? undefined : alternatives)}
           style={[
@@ -215,7 +218,7 @@ export function MessageGesture({
             shift,
           ]}
         >
-          {children(part.kind === 'blob' ? alternatives : undefined)}
+          {children(part.kind === 'blob' ? alternatives : undefined, focused)}
         </Animated.View>
       </GestureDetector>
     </View>

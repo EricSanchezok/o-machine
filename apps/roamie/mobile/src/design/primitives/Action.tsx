@@ -50,6 +50,10 @@ export function Action({
   const [focused, setFocused] = useState(false);
   const touching = useRef(false);
   const solid = tone === 'primary';
+  const inactive = !!(disabled || busy);
+  const showFocus = focused && !inactive;
+  const filled = solid || tone === 'viewer';
+  const focusColor = solid ? colors.live : tone === 'viewer' ? colors.viewerFocus : colors.focus;
   const foreground =
     tone === 'subtle'
       ? 'secondary'
@@ -75,11 +79,10 @@ export function Action({
       <Icon
         size={insetIcon || tone === 'subtle' ? size.smallIcon : size.icon}
         strokeWidth={2}
-        color={colors[foreground]}
+        color={showFocus && !filled && tone !== 'danger' ? colors.live : colors[foreground]}
       />
     )
   );
-  const inactive = !!(disabled || busy);
   return (
     <Pressable
       {...props}
@@ -122,15 +125,10 @@ export function Action({
         style,
         {
           ...(!reduceMotion && iconOnly && pressed ? { transform: [{ scale: 0.94 }] } : null),
-          opacity: inactive ? 0.48 : (solid || tone === 'viewer') && (pressed || focused) ? 0.8 : 1,
-          ...(solid || tone === 'viewer'
-            ? {}
-            : pressed
-              ? { backgroundColor: colors.pressed }
-              : focused
-                ? { backgroundColor: colors.focus }
-                : {}),
+          opacity: inactive ? 0.48 : pressed && (filled || insetIcon) ? 0.8 : 1,
         },
+        !insetIcon && !filled && pressed && { backgroundColor: colors.pressed },
+        !insetIcon && showFocus && { backgroundColor: focusColor },
       ]}
     >
       {insetIcon ? (
@@ -140,7 +138,7 @@ export function Action({
             width: size.buttonFace,
             height: size.buttonFace,
             borderRadius: radius.round,
-            backgroundColor: background,
+            backgroundColor: showFocus ? focusColor : background,
             alignItems: 'center',
             justifyContent: 'center',
           }}
