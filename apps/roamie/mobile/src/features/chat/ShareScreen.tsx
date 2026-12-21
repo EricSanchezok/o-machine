@@ -3,7 +3,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import Check from 'lucide-react-native/icons/check';
-import MessagesSquare from 'lucide-react-native/icons/messages-square';
 import Monitor from 'lucide-react-native/icons/monitor';
 import Send from 'lucide-react-native/icons/send';
 import X from 'lucide-react-native/icons/x';
@@ -13,15 +12,17 @@ import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, Bot, ExternalEntry } from '../../bridge/types';
 import { useBotDirectory } from '../../bridge/useBotDirectory';
+import { ConversationIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
-import { Page, Sheet } from '../../design/primitives/Page';
+import { Page } from '../../design/primitives/Page';
+import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { ToggleRow } from '../../design/primitives/ToggleRow';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatBytes } from '../../i18n/locale';
-import { Attachment } from './Attachment';
+import { Attachment } from './media/Attachment';
 
 interface ShareProps {
   home: ActiveHome;
@@ -111,7 +112,7 @@ export function ShareScreen({ home, share, close }: ShareProps) {
         />
         <Row
           title={recipient}
-          icon={MessagesSquare}
+          icon={ConversationIcon}
           detail={bot?.bot_id}
           onPress={() => setSheet('recipient')}
         />
@@ -160,7 +161,7 @@ export function ShareScreen({ home, share, close }: ShareProps) {
         <Sheet title={t('chooseDestination')} dismiss={dismiss}>
           <Row
             title={t('main')}
-            icon={MessagesSquare}
+            icon={ConversationIcon}
             onPress={() => {
               setBot(null);
               dismiss();

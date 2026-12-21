@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Pending, Upload } from '../../src/bridge/types';
-import { outboxRows } from '../../src/features/chat/outbox';
+import { outboxRows } from '../../src/features/chat/timeline/outbox';
 
 const attachment = '340282366920938463463374607431768211455';
 const first = '9007199254740992';

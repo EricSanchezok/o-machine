@@ -3,8 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import AudioLines from 'lucide-react-native/icons/audio-lines';
-import Boxes from 'lucide-react-native/icons/boxes';
-import Brain from 'lucide-react-native/icons/brain';
+import BookOpen from 'lucide-react-native/icons/book-open';
 import CalendarClock from 'lucide-react-native/icons/calendar-clock';
 import ListChecks from 'lucide-react-native/icons/list-checks';
 import Monitor from 'lucide-react-native/icons/monitor';
@@ -12,11 +11,13 @@ import Network from 'lucide-react-native/icons/network';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { useCallback } from 'react';
 import { ActivityIndicator } from 'react-native';
+import { botDisplayNames } from '../../bridge/botDirectory';
 import { request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
 import { useResource } from '../../bridge/operations';
-import { serviceKind } from '../../bridge/services';
-import type { Service } from '../../bridge/types';
+import { serviceDirectoryRows, serviceKind } from '../../bridge/services';
+import type { Bot, Service } from '../../bridge/types';
+import { CapabilitiesIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
 import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
@@ -32,7 +33,7 @@ const icons = {
   speech: AudioLines,
   todo: ListChecks,
   scheduler: CalendarClock,
-  memory: Brain,
+  memory: BookOpen,
   mcp: Network,
   embodied: Monitor,
 };
@@ -60,35 +61,33 @@ export function ServicesScreen({
         <Text tone="secondary">{t('extensionsEmpty')}</Text>
       )}
       <Group>
-        {catalog.value?.map((service) => {
-          const kind = serviceKind(service);
-          return (
-            <Row
-              key={service.namespace}
-              title={kind ? t(kind) : service.namespace}
-              detail={kind ? service.namespace : service.interface}
-              icon={kind ? icons[kind] : Boxes}
-              onPress={() => open(service)}
-            />
-          );
-        })}
+        {serviceDirectoryRows(catalog.value ?? []).map(({ service, kind, detail }) => (
+          <Row
+            key={service.namespace}
+            disclosure
+            title={kind ? t(kind) : service.namespace}
+            detail={detail}
+            icon={kind ? icons[kind] : CapabilitiesIcon}
+            onPress={() => open(service)}
+          />
+        ))}
       </Group>
     </Page>
   );
 }
 
-export function ServiceScreen(props: ServiceProps) {
+export function ServiceScreen({ bots, ...props }: ServiceProps & { bots: readonly Bot[] }) {
   const { t } = useLanguage();
   const { target, back } = props;
   switch (serviceKind(target)) {
     case 'todo':
-      return <TodoScreen {...props} />;
+      return <TodoScreen {...props} botNames={botDisplayNames(bots)} />;
     case 'scheduler':
       return <ScheduleScreen {...props} />;
     case 'memory':
       return <MemoryScreen {...props} />;
     case 'embodied':
-      return <DevicesScreen {...props} />;
+      return <DevicesScreen {...props} botNames={botDisplayNames(bots)} />;
     case 'mcp':
       return <ServersScreen {...props} />;
     default:

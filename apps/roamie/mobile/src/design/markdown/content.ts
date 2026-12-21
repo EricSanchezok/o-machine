@@ -19,6 +19,15 @@ export function parseMarkdown(text: string) {
   }
 }
 
+// Tables and code need their own horizontal pan. Other block elements
+// use the column width. A regular reply hugs its text.
+export function markdownLayout(tokens: readonly Token[] | null) {
+  if (!tokens) return 'compact';
+  if (tokens.some((token) => token.type === 'table' || token.type === 'code')) return 'scrollable';
+  if (tokens.some((token) => ['list', 'blockquote', 'hr'].includes(token.type))) return 'column';
+  return 'compact';
+}
+
 // Preserve code literals and link labels. A quote never needs the destination
 // of an inline link or the URL of an image.
 function visibleText(tokens: Token[], depth = 0): string {

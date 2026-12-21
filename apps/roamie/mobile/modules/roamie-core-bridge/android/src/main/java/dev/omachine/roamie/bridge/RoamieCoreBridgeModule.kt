@@ -10,10 +10,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import uniffi.o_machine_roamie_ffi.ApplicationState
 import expo.modules.kotlin.functions.Coroutine
@@ -68,27 +70,37 @@ class RoamieCoreBridgeModule : Module() {
         Name("RoamieCoreBridge")
         Events("changed", "entry", "process", "audio", "notifications")
 
-        View(PhotoThumbnailView::class) {
-            Events("onThumbnail")
-            Prop("source") { view: PhotoThumbnailView, source: Map<String, String>? ->
+        View(NativePhotoView::class) {
+            Events("onPhotoLoad")
+            Prop("source") { view: NativePhotoView, source: Map<String, String>? ->
                 val generation = source?.get("generation")
                 val id = source?.get("id")
                 val kind = source?.get("kind")
+                val purpose = source?.get("purpose")
+                val mime = source?.get("mime")
+                val name = source?.get("name")
                 if (generation == null || id == null || kind == null) {
-                    view.bind(null)
+                    view.bind()
+                } else if (purpose == "viewer" && mime != null && name != null) {
+                    view.bind(fit = true) {
+                        host.withSession(generation) { session ->
+                            val image = media.photo(session, kind, id, mime, name)
+                            try { image.decode() } finally { image.file.delete() }
+                        }
+                    }
                 } else {
-                    view.bind {
+                    view.bind(fit = purpose == "gallery") {
                         host.withSession(generation) { session ->
                             when (kind) {
                                 "local" -> media.thumbnail(id)
                                 "blob" -> session.cachedPhotoThumbnail(id)
                                 else -> null
-                            }
+                            }?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
                         }
                     }
                 }
             }
-            OnViewDestroys { view: PhotoThumbnailView -> view.bind(null) }
+            OnViewDestroys { view: NativePhotoView -> view.bind() }
         }
 
         OnCreate {
@@ -267,6 +279,31 @@ class RoamieCoreBridgeModule : Module() {
         AsyncFunction("openFile") Coroutine { generation: String, kind: String, id: String, mime: String, name: String ->
             deviceOperation { host.withSession(generation) { media.open(it, kind, id, mime, name) } }
         }
+        AsyncFunction("exportPhoto") Coroutine { generation: String, kind: String, id: String, mime: String, name: String, action: String ->
+            deviceOperation {
+                var temporary: PreviewFile? = null
+                try {
+                    val photo = host.withSession(generation) {
+                        media.photo(it, kind, id, mime, name).also { file -> temporary = file }
+                    }
+                    when (action) {
+                        "copy" -> {
+                            photo.copy(application, media.uri(photo.file))
+                            // The OS needs the grant until paste. Use the same
+                            // expiring preview directory as an external viewer.
+                            temporary = null
+                        }
+                        "save" -> {
+                            val destination = input.saveImage(photo.mime, "Roamie.${photo.file.extension}")
+                            if (destination != null) {
+                                host.withSession(generation) { photo.save(application, destination) }
+                            }
+                        }
+                        else -> throw HostFailure("invalid_attachment")
+                    }
+                } finally { temporary?.file?.delete() }
+            }
+        }
         AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, files: List<String>, original: Boolean ->
             deviceOperation {
                 host.withSession(generation) { session ->
@@ -286,6 +323,21 @@ class RoamieCoreBridgeModule : Module() {
                 requirePermission(Manifest.permission.RECORD_AUDIO)
                 host.refreshPermissions()
             }
+        }
+        Function("touchFeedback") { kind: String ->
+            main.post {
+                val view = appContext.currentActivity?.window?.decorView
+                if (!closed && view?.hasWindowFocus() == true) {
+                    // The platform respects the user's touch feedback setting.
+                    val effect = when (kind) {
+                        "hold" -> HapticFeedbackConstants.LONG_PRESS
+                        "threshold" -> HapticFeedbackConstants.VIRTUAL_KEY
+                        else -> return@post
+                    }
+                    view.performHapticFeedback(effect)
+                }
+            }
+            Unit
         }
         Function("updateRecordingIntent") { id: String, active: Boolean -> speech.recordingIntent.update(id, active) }
         AsyncFunction("voice") Coroutine { generation: String, command: String, argument: String ->

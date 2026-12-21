@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { stepDescription } from '../../src/features/chat/stepDescriptions';
+import { stepDescription } from '../../src/features/chat/timeline/stepDescriptions';
 import { translator } from '../../src/i18n/locale';
 
 test('only exact names receive local tool descriptions', () => {
@@ -22,5 +22,21 @@ test('only exact names receive local tool descriptions', () => {
     '__proto__',
   ]) {
     assert.equal(stepDescription(name), undefined);
+  }
+});
+
+test('built-in actions are translated without matching similarly named third-party tools', () => {
+  const en = translator('en');
+  const zh = translator('zh-Hans');
+  for (const [tool, description] of [
+    ['read_skill', '查看技能说明'],
+    ['query_bots', '查找 Bot'],
+    ['read_blob', '读取附件'],
+  ] as const) {
+    const key = stepDescription(tool);
+    assert.ok(key);
+    assert.equal(zh(key), description);
+    assert.notEqual(en(key), tool);
+    assert.equal(stepDescription(`ext_demo__${tool}`), undefined);
   }
 });

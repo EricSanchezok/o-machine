@@ -8,6 +8,35 @@ import { verifySources } from '../../../scripts/verify-ui.mjs';
 
 const cases = [
   [
+    'illegal chat dependency',
+    {
+      'features/chat/timeline/events.ts': "import type { Card } from '../messages/Card';",
+      'features/chat/messages/Card.tsx': '',
+    },
+  ],
+  [
+    'illegal chat dependency',
+    {
+      'features/chat/media/Image.tsx': "export * from '@/features/chat/ChatScreen';",
+      'features/chat/ChatScreen.tsx': '',
+    },
+  ],
+  [
+    'illegal chat dependency',
+    {
+      'features/chat/progress/Run.tsx': "import '../composer/Editor';",
+      'features/chat/composer/Editor.tsx': '',
+    },
+  ],
+  [
+    'navigate to a chat screen',
+    {
+      'navigation/Root.tsx': "import 'src/features/chat/composer/Editor';",
+      'features/chat/composer/Editor.tsx': '',
+    },
+  ],
+  ['unknown chat directory', { 'features/chat/misc/Helpers.ts': '' }],
+  [
     'name the state setter setNameDraft',
     { 'features/chat/r.tsx': "const [nameDraft, rename] = useState('');" },
   ],
@@ -59,6 +88,10 @@ const cases = [
   [
     'use a shared primitive',
     { 'features/chat/r.tsx': "import { Pressable as P } from 'react-native';" },
+  ],
+  [
+    'use a shared overlay',
+    { 'features/chat/Popup.tsx': "import { Modal as Popup } from 'react-native';" },
   ],
   [
     'use the shared Field',

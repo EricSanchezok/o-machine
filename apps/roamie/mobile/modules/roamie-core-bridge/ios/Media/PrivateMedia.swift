@@ -162,6 +162,20 @@ actor PrivateMedia {
         return uploads
     }
 
+    func photo(session: SessionHandle, kind: String, id: String, mime: String) async throws -> PreviewPhoto {
+        let type = mime.split(separator: ";", maxSplits: 1).first.map(String.init) ?? ""
+        let file = try await preview(session: session, kind: kind, id: id, mime: type)
+        do {
+            let image = try PreviewPhoto(file: file)
+            guard let actual = UTType(filenameExtension: file.pathExtension),
+                  actual == image.type else { throw HostFailure.invalidAttachment }
+            return image
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+    }
+
     func preview(session: SessionHandle, kind: String, id: String, mime: String) async throws -> URL {
         let file = files[id]
         let sourceType = kind == "local" ? file?.mime : mime

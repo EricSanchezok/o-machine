@@ -2,20 +2,25 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import Activity from 'lucide-react-native/icons/activity';
-import Bot from 'lucide-react-native/icons/bot';
-import Boxes from 'lucide-react-native/icons/boxes';
 import ChevronRight from 'lucide-react-native/icons/chevron-right';
-import MessagesSquare from 'lucide-react-native/icons/messages-square';
-import MonitorSmartphone from 'lucide-react-native/icons/monitor-smartphone';
-import Settings from 'lucide-react-native/icons/settings';
-import SlidersHorizontal from 'lucide-react-native/icons/sliders-horizontal';
-import Stethoscope from 'lucide-react-native/icons/stethoscope';
+import Storage from 'lucide-react-native/icons/hard-drive';
+import MonitorCog from 'lucide-react-native/icons/monitor-cog';
+import { View } from 'react-native';
+import { RoamieAvatar } from '../avatar/RoamieAvatar';
 import type { ActiveHome } from '../bridge/types';
-import { Row } from '../design/primitives/Action';
-import { Group, Sheet } from '../design/primitives/Page';
+import {
+  ActivityIcon,
+  BotsIcon,
+  CapabilitiesIcon,
+  ConversationIcon,
+  PreferencesIcon,
+} from '../design/glyphs';
+import { Action, Row } from '../design/primitives/Action';
+import { Group } from '../design/primitives/Page';
+import { Sheet } from '../design/primitives/Sheet';
+import { Text } from '../design/primitives/Text';
 import { useTheme } from '../design/Theme';
-import { size } from '../design/tokens';
+import { radius, size, space } from '../design/tokens';
 import { useLanguage } from '../i18n/Language';
 import type { Destination } from './routes';
 
@@ -23,32 +28,47 @@ export function SideMenu({
   home,
   open,
   dismiss,
+  visible,
 }: {
   home: ActiveHome;
   open: (route: Destination) => void;
   dismiss: () => void;
+  visible: boolean;
 }) {
   const { t } = useLanguage();
   const { colors } = useTheme();
   const { machine } = home;
   return (
     <Sheet side title={t('appName')} dismiss={dismiss}>
+      <Action
+        label={[machine.label, t('machines')].join(', ')}
+        style={{
+          justifyContent: 'flex-start',
+          gap: space.medium,
+          padding: space.medium,
+          borderRadius: radius.bubble,
+          backgroundColor: colors.surface,
+        }}
+        onPress={() => open('machines')}
+      >
+        <RoamieAvatar visible={visible} size={size.action} />
+        <View style={{ flex: 1, gap: space.hair }}>
+          <Text variant="title" numberOfLines={2}>
+            {machine.label}
+          </Text>
+          <Text variant="detail" tone="secondary">
+            {t('machines')}
+          </Text>
+        </View>
+        <ChevronRight color={colors.secondary} size={size.smallIcon} />
+      </Action>
       <Group>
-        <Row
-          icon={MonitorSmartphone}
-          title={machine.label}
-          detail={t('machines')}
-          trailing={<ChevronRight color={colors.secondary} size={size.smallIcon} />}
-          onPress={() => open('machines')}
-        />
-      </Group>
-      <Group>
-        <Row title={t('activity')} icon={Activity} onPress={() => open('activity')} />
+        <Row title={t('activity')} icon={ActivityIcon} onPress={() => open('activity')} />
         {machine.control && (
           <>
-            <Row title={t('bots')} icon={Bot} onPress={() => open('bots')} />
-            <Row title={t('channels')} icon={MessagesSquare} onPress={() => open('channels')} />
-            <Row title={t('services')} icon={Boxes} onPress={() => open('services')} />
+            <Row title={t('bots')} icon={BotsIcon} onPress={() => open('bots')} />
+            <Row title={t('channels')} icon={ConversationIcon} onPress={() => open('channels')} />
+            <Row title={t('services')} icon={CapabilitiesIcon} onPress={() => open('services')} />
           </>
         )}
       </Group>
@@ -56,12 +76,12 @@ export function SideMenu({
         {machine.control && (
           <Row
             title={t('machineSettings')}
-            icon={SlidersHorizontal}
+            icon={MonitorCog}
             onPress={() => open('machineSettings')}
           />
         )}
-        <Row title={t('diagnostics')} icon={Stethoscope} onPress={() => open('diagnostics')} />
-        <Row title={t('settings')} icon={Settings} onPress={() => open('settings')} />
+        <Row title={t('diagnostics')} icon={Storage} onPress={() => open('diagnostics')} />
+        <Row title={t('settings')} icon={PreferencesIcon} onPress={() => open('settings')} />
       </Group>
     </Sheet>
   );

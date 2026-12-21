@@ -2,15 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import BotIcon from 'lucide-react-native/icons/bot';
 import type { ActiveHome, Bot } from '../../bridge/types';
+import { BotsIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
 import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
-import { TurnDetails } from './TurnDetails';
-import { placeTurns } from './turns';
+import { TurnDetails } from './progress/TurnDetails';
+import { quoteLookup } from './timeline/messageText';
+import { placeTurns } from './timeline/turns';
 
 export function ActivityScreen({
   home,
@@ -27,6 +28,7 @@ export function ActivityScreen({
 }) {
   const { t, language } = useLanguage();
   const turns = placeTurns(home.session);
+  const quote = quoteLookup(home.session.messages, t);
   return (
     <Page title={t('activity')} back={back}>
       {turns.length > 0 && (
@@ -35,6 +37,7 @@ export function ActivityScreen({
             <TurnDetails
               key={placement.turn.turn_id}
               placement={placement}
+              message={quote(placement.anchor ?? null)?.text}
               generation={home.session.generation}
               showMessage={showMessage}
             />
@@ -46,7 +49,8 @@ export function ActivityScreen({
           {home.bots.map((bot) => (
             <Row
               key={bot.bot_id}
-              icon={BotIcon}
+              disclosure
+              icon={BotsIcon}
               title={bot.name}
               detail={[t(bot.status), bot.status_note, formatMoment(bot.updated_at_ms, language)]
                 .filter(Boolean)

@@ -23,17 +23,20 @@ import { useNotifications } from '../../bridge/useNotifications';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Field } from '../../design/primitives/Field';
-import { Page, Sheet, useKeyboardLayout } from '../../design/primitives/Page';
+import { useKeyboardLayout } from '../../design/primitives/keyboard';
+import { Page } from '../../design/primitives/Page';
+import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { ToggleRow } from '../../design/primitives/ToggleRow';
+import { useTheme } from '../../design/Theme';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
-import { BotTimelineRow } from './BotTimelineRow';
-import { ClosedBotDraft } from './ClosedBotDraft';
-import { Composer } from './Composer';
-import { ProgressChoice } from './ProgressChoice';
-import { useConversationList } from './useConversationList';
-import { useEditor } from './useEditor';
+import { ClosedBotDraft } from './composer/ClosedBotDraft';
+import { Composer } from './composer/Composer';
+import { useEditor } from './composer/useEditor';
+import { BotTimelineRow } from './progress/BotTimelineRow';
+import { ProgressChoice } from './progress/ProgressChoice';
+import { useConversationList } from './timeline/useConversationList';
 
 let nextOpening = 0;
 
@@ -47,6 +50,7 @@ export function BotThreadScreen({
   back: () => void;
 }) {
   const { t } = useLanguage();
+  const { reduceMotion } = useTheme();
   const { constrained } = useKeyboardLayout();
   const showDialog = useDialog();
   const pending = useRef<BotConfirmation | undefined>(undefined);
@@ -139,7 +143,7 @@ export function BotThreadScreen({
       dispatch({ kind: 'latest' });
       void run(() => native.bot(generation, id, 'latest', ''));
     }
-    goToLatest();
+    goToLatest(!history && !reduceMotion);
   }
 
   return (
@@ -154,6 +158,7 @@ export function BotThreadScreen({
             label={t('more')}
             iconOnly
             icon={MoreHorizontal}
+            tone="floating"
             onPress={() => setMode('menu')}
           />
         )
@@ -183,7 +188,7 @@ export function BotThreadScreen({
         keyboardDismissMode="on-drag"
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{
-          gap: space.medium,
+          gap: space.small,
           padding: space.regular,
           flexGrow: 1,
           justifyContent: 'flex-end',

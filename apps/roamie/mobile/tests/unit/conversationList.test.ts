@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { detailsScrollOffset } from '../../src/features/chat/useConversationList';
+import { detailsScrollOffset } from '../../src/features/chat/timeline/useConversationList';
 
 const frame = { top: 80, height: 650 };
 const heading = { top: 220, height: 60 };

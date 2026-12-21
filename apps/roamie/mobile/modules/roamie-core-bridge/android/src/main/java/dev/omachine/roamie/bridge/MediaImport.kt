@@ -40,7 +40,11 @@ internal fun previewSuffix(name: String, mime: String): String {
  * Normalize Android's optional user prefix before checking the provider owner.
  */
 @Suppress("DEPRECATION")
-internal fun requireDocumentGrant(context: Context, source: Uri) {
+internal fun requireDocumentGrant(
+    context: Context,
+    source: Uri,
+    access: Int = Intent.FLAG_GRANT_READ_URI_PERMISSION,
+) {
     if (source.scheme != "content") throw HostFailure("invalid_attachment")
     val authority = source.authority?.substringAfterLast('@')?.takeIf { it.isNotBlank() }
         ?: throw HostFailure("invalid_attachment")
@@ -51,7 +55,7 @@ internal fun requireDocumentGrant(context: Context, source: Uri) {
         throw HostFailure("invalid_attachment")
     }
     val permission = context.checkUriPermission(
-        source, Process.myPid(), uid, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+        source, Process.myPid(), uid, access,
     )
     if (permission != PackageManager.PERMISSION_GRANTED) throw HostFailure("permission_required")
 }

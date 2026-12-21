@@ -3,6 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import o_machine_roamie_ffi
 
 @main
@@ -17,6 +19,8 @@ struct MediaProbe {
         let source = root.appendingPathComponent("sample.txt")
         let content = Data("A temporary, synthetic attachment".utf8)
         try content.write(to: source)
+        try expectRejected { _ = try PreviewPhoto(file: source) }
+        try await checkPreviewImage(in: root)
         defer { try? manager.removeItem(at: source) }
 
         let work = try queue.begin()
@@ -117,6 +121,25 @@ struct MediaProbe {
         try partial.write(offset: 0, totalBytes: total, bytes: content.prefix(3))
         try expectRejected { try partial.finish() }
         print("Streaming upload and complete, out-of-order and truncated previews passed")
+    }
+
+    static func checkPreviewImage(in root: URL) async throws {
+        let file = root.appendingPathComponent("panorama.png")
+        guard let context = CGContext(
+            data: nil, width: 4_096, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let source = context.makeImage(),
+           let output = CGImageDestinationCreateWithURL(file as CFURL, UTType.png.identifier as CFString, 1, nil)
+        else { fatalError("Unable to create a test photo") }
+        CGImageDestinationAddImage(output, source, nil)
+        precondition(CGImageDestinationFinalize(output))
+        let preview = try PreviewPhoto(file: file)
+        let decoded = try await preview.decode()
+        precondition(decoded.width == 2_048 && decoded.height == 16)
+        let copied = try await preview.copyData()
+        let original = try Data(contentsOf: file)
+        precondition(preview.type == .png && copied == original)
+        print("Bounded photo preview and original export passed")
     }
 
     static func expectRejected(_ body: () throws -> Void) throws {

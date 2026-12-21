@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Turn } from '../../src/bridge/types';
-import { placeTurns } from '../../src/features/chat/turns';
+import { placeTurns } from '../../src/features/chat/timeline/turns';
 
 const first = '9007199254740992';
 const next = '9007199254740993';

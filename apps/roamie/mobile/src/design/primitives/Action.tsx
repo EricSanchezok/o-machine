@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import type { LucideIcon } from 'lucide-react-native';
+import ChevronRight from 'lucide-react-native/icons/chevron-right';
 import { type ReactNode, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -12,17 +12,23 @@ import {
   View,
   type ViewStyle,
 } from 'react-native';
+import type { Glyph } from '../glyphs';
 import { useTheme } from '../Theme';
-import { radius, size, space } from '../tokens';
+import { floatingSurface, radius, size, space } from '../tokens';
 import { Text } from './Text';
 
-type Tone = 'plain' | 'surface' | 'primary' | 'danger';
+type Tone = 'plain' | 'surface' | 'floating' | 'primary' | 'danger' | 'viewer';
+export type ActionAlternatives = Pick<
+  PressableProps,
+  'accessibilityActions' | 'onAccessibilityAction'
+>;
 type ActionProps = Omit<PressableProps, 'style' | 'children' | 'accessibilityLabel'> & {
   label: string;
-  icon?: LucideIcon;
+  icon?: Glyph;
   tone?: Tone;
   busy?: boolean;
   iconOnly?: boolean;
+  insetIcon?: boolean;
   style?: StyleProp<ViewStyle>;
   children?: ReactNode;
 };
@@ -34,16 +40,36 @@ export function Action({
   disabled,
   busy,
   iconOnly,
+  insetIcon,
   children,
   style,
   ...props
 }: ActionProps) {
-  const { colors } = useTheme();
+  const { colors, reduceMotion } = useTheme();
   const [focused, setFocused] = useState(false);
   const touching = useRef(false);
   const solid = tone === 'primary';
-  const foreground = solid ? 'onPrimary' : tone === 'danger' ? 'danger' : 'ink';
-  const background = solid ? colors.primary : tone === 'surface' ? colors.raised : undefined;
+  const foreground =
+    tone === 'viewer' ? 'viewerInk' : solid ? 'onPrimary' : tone === 'danger' ? 'danger' : 'ink';
+  const background =
+    tone === 'viewer'
+      ? colors.viewerAction
+      : solid
+        ? colors.primary
+        : tone === 'surface'
+          ? colors.raised
+          : undefined;
+  const glyph = busy ? (
+    <ActivityIndicator color={colors[foreground]} />
+  ) : (
+    Icon && (
+      <Icon
+        size={insetIcon ? size.smallIcon : size.icon}
+        strokeWidth={2}
+        color={colors[foreground]}
+      />
+    )
+  );
   const inactive = !!(disabled || busy);
   return (
     <Pressable
@@ -81,12 +107,14 @@ export function Action({
           minWidth: size.action,
           paddingHorizontal: iconOnly || children ? 0 : space.regular,
           paddingVertical: iconOnly || children ? 0 : space.medium,
-          backgroundColor: background,
+          backgroundColor: insetIcon ? undefined : background,
         },
+        tone === 'floating' && floatingSurface(colors),
         style,
         {
-          opacity: inactive ? 0.48 : solid && (pressed || focused) ? 0.8 : 1,
-          ...(solid
+          ...(!reduceMotion && iconOnly && pressed ? { transform: [{ scale: 0.94 }] } : null),
+          opacity: inactive ? 0.48 : (solid || tone === 'viewer') && (pressed || focused) ? 0.8 : 1,
+          ...(solid || tone === 'viewer'
             ? {}
             : pressed
               ? { backgroundColor: colors.pressed }
@@ -96,10 +124,22 @@ export function Action({
         },
       ]}
     >
-      {busy ? (
-        <ActivityIndicator color={colors[foreground]} />
+      {insetIcon ? (
+        <View
+          pointerEvents="none"
+          style={{
+            width: size.buttonFace,
+            height: size.buttonFace,
+            borderRadius: radius.round,
+            backgroundColor: background,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          {glyph}
+        </View>
       ) : (
-        Icon && <Icon size={size.icon} strokeWidth={1.95} color={colors[foreground]} />
+        glyph
       )}
       {children ??
         (!iconOnly && (
@@ -118,6 +158,7 @@ export function Row({
   detailLines,
   icon: Icon,
   trailing,
+  disclosure,
   destructive,
   ...props
 }: {
@@ -125,8 +166,9 @@ export function Row({
   titleLines?: number;
   detail?: string;
   detailLines?: number;
-  icon?: LucideIcon;
+  icon?: Glyph;
   trailing?: ReactNode;
+  disclosure?: boolean;
   destructive?: boolean;
 } & Omit<ActionProps, 'label' | 'children' | 'tone'>) {
   const { colors } = useTheme();
@@ -135,7 +177,7 @@ export function Row({
     {
       flexDirection: 'row',
       alignItems: 'center',
-      minHeight: size.bar,
+      minHeight: size.field,
       paddingHorizontal: space.regular,
       paddingVertical: space.medium,
       gap: space.medium,
@@ -149,7 +191,11 @@ export function Row({
         <Icon color={destructive ? colors.danger : colors.ink} size={size.icon} strokeWidth={1.8} />
       )}
       <View style={{ flex: 1, gap: space.hair }}>
-        <Text tone={destructive ? 'danger' : 'ink'} variant="action" numberOfLines={titleLines}>
+        <Text
+          tone={destructive ? 'danger' : 'ink'}
+          variant={detail ? 'row' : 'body'}
+          numberOfLines={titleLines}
+        >
           {title}
         </Text>
         {!!detail && (
@@ -158,7 +204,7 @@ export function Row({
           </Text>
         )}
       </View>
-      {trailing}
+      {trailing ?? (disclosure && <ChevronRight size={size.smallIcon} color={colors.secondary} />)}
     </>
   );
   if (!props.onPress && !props.onLongPress && !props.disabled && !props.busy) {

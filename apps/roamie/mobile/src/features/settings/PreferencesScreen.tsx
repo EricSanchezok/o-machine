@@ -4,19 +4,19 @@
 
 import Bell from 'lucide-react-native/icons/bell';
 import Check from 'lucide-react-native/icons/check';
-import ChevronRight from 'lucide-react-native/icons/chevron-right';
 import Info from 'lucide-react-native/icons/info';
 import Languages from 'lucide-react-native/icons/languages';
 import Mic from 'lucide-react-native/icons/mic';
 import Moon from 'lucide-react-native/icons/moon';
-import Settings2 from 'lucide-react-native/icons/settings-2';
 import { useState } from 'react';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { DevicePreferences, SavePreference } from '../../bridge/types';
 import { artworkLicenses } from '../../design/artworkLicenses';
+import { PreferencesIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
-import { Group, Page, Sheet } from '../../design/primitives/Page';
+import { Group, Page } from '../../design/primitives/Page';
+import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
 import { size, space } from '../../design/tokens';
@@ -46,7 +46,6 @@ export function PreferencesScreen({
   const { colors } = useTheme();
   const [openPanel, setOpenPanel] = useState<keyof DevicePreferences | 'licenses'>();
   const { run, busy } = useCommand();
-  const next = <ChevronRight size={size.smallIcon} color={colors.secondary} />;
   return (
     <Page title={t('settings')} back={back}>
       <Group title={t('localOnly')}>
@@ -55,29 +54,29 @@ export function PreferencesScreen({
           title={t('language')}
           detail={t(choices.language[preferences.language])}
           onPress={() => setOpenPanel('language')}
-          trailing={next}
+          disclosure
         />
         <Row
           icon={Moon}
           title={t('theme')}
           detail={t(choices.appearance[preferences.appearance])}
           onPress={() => setOpenPanel('appearance')}
-          trailing={next}
+          disclosure
         />
         <Row
           icon={Mic}
           title={t('voiceMode')}
           detail={t(choices.voiceInput[preferences.voiceInput])}
           onPress={() => setOpenPanel('voiceInput')}
-          trailing={next}
+          disclosure
         />
-        <Row icon={Bell} title={t('notifications')} onPress={notifications} trailing={next} />
+        <Row icon={Bell} title={t('notifications')} onPress={notifications} disclosure />
       </Group>
       <Text variant="detail" tone="secondary">
         {t(preferences.voiceInput === 'dictation' ? 'speechConsent' : 'recordOnly')}
       </Text>
       <Action
-        icon={Settings2}
+        icon={PreferencesIcon}
         label={t('permissionAccess')}
         tone="surface"
         onPress={() => native.openSettings()}

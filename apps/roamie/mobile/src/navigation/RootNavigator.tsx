@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BackHandler, View } from 'react-native';
+import { BackHandler, Keyboard, View } from 'react-native';
 import { publishAudio } from '../bridge/audio';
 import { native } from '../bridge/client';
 import { failureCode, failureTitle } from '../bridge/failure';
@@ -19,13 +19,15 @@ import type {
   Service,
 } from '../bridge/types';
 import { useDialog } from '../design/primitives/Dialog';
+import { OverlayHost } from '../design/primitives/Overlay';
 import { BotsScreen } from '../features/bots/BotsScreen';
 import { ActivityScreen } from '../features/chat/ActivityScreen';
 import { BotThreadScreen } from '../features/chat/BotThreadScreen';
 import { ChannelHistoryScreen } from '../features/chat/ChannelHistoryScreen';
 import { ChannelsScreen } from '../features/chat/ChannelsScreen';
 import { ChatScreen } from '../features/chat/ChatScreen';
-import { ConversationDetailsScreen } from '../features/chat/ConversationDetailsScreen';
+import { ConnectionStorageScreen } from '../features/chat/ConnectionStorageScreen';
+import { ConversationProfileScreen } from '../features/chat/ConversationProfileScreen';
 import { ShareScreen } from '../features/chat/ShareScreen';
 import { MachinesScreen } from '../features/machines/MachinesScreen';
 import { OnboardingScreen } from '../features/onboarding/OnboardingScreen';
@@ -135,19 +137,21 @@ export function RootNavigator(props: NavigatorProps) {
 
   return (
     <ReportFailure.Provider value={report}>
-      {active ? (
-        <ConversationNavigator {...props} home={active} key={active.active} />
-      ) : !home.machines.length || adding || entry?.kind === 'pair' ? (
-        <OnboardingScreen
-          visible={visible}
-          link={entry?.kind === 'pair' ? entry.id : null}
-          consumeLink={consumeEntry}
-          back={home.machines.length ? finishPairing : undefined}
-          paired={finishPairing}
-        />
-      ) : (
-        <MachinesScreen home={home} add={() => setAdding(true)} selected={finishPairing} />
-      )}
+      <OverlayHost>
+        {active ? (
+          <ConversationNavigator {...props} home={active} key={active.active} />
+        ) : !home.machines.length || adding || entry?.kind === 'pair' ? (
+          <OnboardingScreen
+            visible={visible}
+            link={entry?.kind === 'pair' ? entry.id : null}
+            consumeLink={consumeEntry}
+            back={home.machines.length ? finishPairing : undefined}
+            paired={finishPairing}
+          />
+        ) : (
+          <MachinesScreen home={home} add={() => setAdding(true)} selected={finishPairing} />
+        )}
+      </OverlayHost>
     </ReportFailure.Provider>
   );
 }
@@ -169,6 +173,7 @@ function ConversationNavigator({
   const route = stack.at(-1);
   const sharing = entry?.kind === 'share';
   const open = useCallback((next: Route) => {
+    Keyboard.dismiss();
     setMenu(false);
     setStack((previous) => (previous.at(-1) === next ? previous : [...previous, next]));
   }, []);
@@ -255,8 +260,23 @@ function ConversationNavigator({
             }}
           />
         );
+      case 'profile':
+        return (
+          <ConversationProfileScreen
+            home={home}
+            visible={visible}
+            back={back}
+            activity={() => open('activity')}
+            bots={() => open('bots')}
+            services={() => open('services')}
+            speech={() => open('speech')}
+            notifications={() => open('notifications')}
+            machineSettings={() => open('machineSettings')}
+            diagnostics={() => open('diagnostics')}
+          />
+        );
       case 'diagnostics':
-        return <ConversationDetailsScreen home={home} back={back} />;
+        return <ConnectionStorageScreen home={home} back={back} />;
       case 'machineSettings':
         return <MachineSettings home={home} back={back} speech={() => open('speech')} />;
       case 'notifications':
@@ -309,6 +329,7 @@ function ConversationNavigator({
             <ServiceScreen
               generation={generation}
               target={route.service}
+              bots={home.bots}
               machineName={home.machine.label}
               back={back}
             />
@@ -325,10 +346,14 @@ function ConversationNavigator({
           home={home}
           visible={visible && !route && !menu && !sharing}
           target={messageTarget}
+          locate={setMessageTarget}
           targetHandled={clearTarget}
           preferences={preferences}
-          menu={() => setMenu(true)}
-          details={() => open('diagnostics')}
+          menu={() => {
+            Keyboard.dismiss();
+            setMenu(true);
+          }}
+          details={() => open('profile')}
           activity={() => open('activity')}
           voice={() => open('voice')}
         />
@@ -364,7 +389,9 @@ function ConversationNavigator({
       ) : (
         screen()
       )}
-      {menu && <SideMenu home={home} open={open} dismiss={() => setMenu(false)} />}
+      {menu && (
+        <SideMenu visible={visible} home={home} open={open} dismiss={() => setMenu(false)} />
+      )}
     </>
   );
 }

@@ -7,6 +7,7 @@ import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, AppState, Platform, View } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { native, readHome } from '../bridge/client';
 import { failureTitle } from '../bridge/failure';
@@ -38,13 +39,15 @@ export function RootApp() {
     [],
   );
   return (
-    <SafeAreaProvider>
-      <ThemeProvider preference={preferences.appearance}>
-        <LanguageProvider preference={preferences.language}>
-          <Application preferences={preferences} restore={setPreferences} save={savePreference} />
-        </LanguageProvider>
-      </ThemeProvider>
-    </SafeAreaProvider>
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <SafeAreaProvider>
+        <ThemeProvider preference={preferences.appearance}>
+          <LanguageProvider preference={preferences.language}>
+            <Application preferences={preferences} restore={setPreferences} save={savePreference} />
+          </LanguageProvider>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }
 

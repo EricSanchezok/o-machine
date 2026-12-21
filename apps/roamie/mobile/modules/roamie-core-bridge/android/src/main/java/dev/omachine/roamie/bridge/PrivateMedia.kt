@@ -160,14 +160,19 @@ internal class PrivateMedia(private val context: Context) {
         }
     }
 
-    suspend fun open(session: SessionHandle, kind: String, id: String, mime: String, name: String) {
+    private suspend fun preview(
+        session: SessionHandle, kind: String, id: String, mime: String, name: String,
+    ): PreviewFile {
         val local = if (kind == "local") entries[id] ?: throw HostFailure("invalid_attachment") else null
         val type = local?.mime ?: mediaType(mime)
         val suffix = previewSuffix(local?.name ?: name, type)
         val target = File(preview, UUID.randomUUID().toString() + "." + suffix)
         try {
             when {
-                local != null -> local.file.copyTo(target)
+                local != null -> {
+                    if (local.file.length() != local.bytes) throw HostFailure("invalid_attachment")
+                    local.file.copyTo(target)
+                }
                 kind == "blob" -> MediaCancellation().use { token ->
                     PreviewWriter(target).use { writer ->
                         session.streamPreview(id, writer, token)
@@ -176,6 +181,26 @@ internal class PrivateMedia(private val context: Context) {
                 }
                 else -> throw HostFailure("invalid_attachment")
             }
+            return PreviewFile(target, type)
+        } catch (failure: Exception) {
+            target.delete()
+            throw failure
+        }
+    }
+
+    suspend fun photo(session: SessionHandle, kind: String, id: String, mime: String, name: String): PreviewFile {
+        val source = preview(session, kind, id, mime, name)
+        return try {
+            source.verifyImage()
+        } catch (failure: Exception) {
+            source.file.delete()
+            throw failure
+        }
+    }
+
+    suspend fun open(session: SessionHandle, kind: String, id: String, mime: String, name: String) {
+        val (target, type) = preview(session, kind, id, mime, name)
+        try {
             val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri(target), type)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)

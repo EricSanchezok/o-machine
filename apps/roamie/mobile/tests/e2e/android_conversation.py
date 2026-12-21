@@ -50,11 +50,12 @@ def bounds(node):
 
 
 class Device:
-    def __init__(self, serial, artifacts):
+    def __init__(self, serial, artifacts, *, accessible_only=False):
         if not re.fullmatch(r"emulator-[0-9]{4,5}", serial):
             raise ValueError("Select a local Android emulator")
         self.serial = serial
         self.artifacts = artifacts
+        self.accessible_only = accessible_only
         if self.adb("shell", "getprop", "ro.kernel.qemu").strip() != b"1":
             raise RuntimeError("This test requires an emulator")
         if artifacts:
@@ -71,7 +72,9 @@ class Device:
         return result.stdout
 
     def screen(self):
-        xml = self.adb("exec-out", "uiautomator", "dump", "/dev/tty")
+        # The full tree also exposes the layout behind aria-hidden overlays.
+        query = ("--compressed",) if self.accessible_only else ()
+        xml = self.adb("exec-out", "uiautomator", "dump", *query, "/dev/tty")
         start = xml.find(b"<hierarchy")
         end = xml.find(b"</hierarchy>")
         if start < 0 or end < 0:
@@ -97,13 +100,17 @@ class Device:
         if self.artifacts:
             (self.artifacts / (stage + ".png")).write_bytes(self.adb("exec-out", "screencap", "-p"))
 
-    def tap(self, node):
+    def tap(self, node, *, hold_ms=0):
         if not enabled(node):
             raise RuntimeError("Expected a ready control")
         x, y, right, bottom = bounds(node)
         if x >= right or y >= bottom:
             raise RuntimeError("Control is outside the visible viewport")
-        self.adb("shell", "input", "tap", (x + right) // 2, (y + bottom) // 2)
+        center = ((x + right) // 2, (y + bottom) // 2)
+        if hold_ms:
+            self.adb("shell", "input", "swipe", *center, *center, hold_ms)
+        else:
+            self.adb("shell", "input", "tap", *center)
         time.sleep(0.35)
 
     def launch(self):
@@ -192,10 +199,14 @@ def exercise(device, bot, require_tool_names):
     first, second, followup = ("Harbor" + suffix, "Pine" + suffix, "Orchid" + suffix)
     print("Synthetic turn suffix", suffix, flush=True)
     ui = device.send(first)
-    device.tap(named(ui, first))
+    device.tap(named(ui, first), hold_ms=550)
     ui = device.wait("reply action", lambda ui: enabled(named(ui, *REPLY)))
     device.tap(named(ui, *REPLY))
-    device.wait("selected quote", lambda ui: home(ui) and sum(first in labels(n) for n in ui) >= 2)
+    device.wait(
+        "selected quote",
+        lambda ui: home(ui) and enabled(named(ui, "cancel-reply"))
+        and first in (named(ui, "locate-draft-quote") or {}).get("content-desc", ""),
+    )
     device.capture("03-quote")
     ui = device.send(second)
     device.capture("04-replied")
@@ -229,7 +240,7 @@ def inspect_execution(device, bot, require_tool_names):
     if require_tool_names or enabled(names):
         device.tap(device.find_timeline_action(details, VIEW_TOOL_NAMES, toward_history=False))
         device.wait("original tool names", lambda ui: named(ui, *TOOL_NAMES) is not None
-                    and any(re.fullmatch(r"talk|ext_\w+", item) for node in ui for item in labels(node)))
+                    and any(re.fullmatch(r"spawn|patch_bot|stop|close|send|talk|query_bots|read_blob|read_skill|ext_\w+", item) for node in ui for item in labels(node)))
         device.capture("05-tool-names")
         device.adb("shell", "input", "keyevent", "KEYCODE_BACK")
         details = device.wait("Bot timeline after tool names", lambda ui: enabled(named(ui, *INSTRUCTIONS))

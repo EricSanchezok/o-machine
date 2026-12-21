@@ -73,3 +73,37 @@ export function formatMoment(epochMs: number, language: Language): string {
     minute: '2-digit',
   }).format(epochMs);
 }
+
+// Compare calendar dates in the phone's time zone. Subtracting 24 hours
+// instead would skip or duplicate a date at daylight-saving transitions.
+export function conversationClock(language: Language) {
+  const t = translator(language);
+  const clock = new Intl.DateTimeFormat(language, { hour: 'numeric', minute: '2-digit' });
+  const date = new Intl.DateTimeFormat(language, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+  const full = new Intl.DateTimeFormat(language, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+  return {
+    time: (epochMs: number) => clock.format(epochMs),
+    group(epochMs: number, now = Date.now()) {
+      const message = new Date(epochMs);
+      const today = new Date(now);
+      const yesterday = new Date(now);
+      yesterday.setDate(today.getDate() - 1);
+      if (message.toDateString() === today.toDateString())
+        return t('todayAt', { time: clock.format(epochMs) });
+      if (message.toDateString() === yesterday.toDateString())
+        return t('yesterdayAt', { time: clock.format(epochMs) });
+      return (message.getFullYear() === today.getFullYear() ? date : full).format(epochMs);
+    },
+  };
+}

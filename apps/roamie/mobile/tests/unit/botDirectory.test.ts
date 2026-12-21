@@ -4,7 +4,11 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { botDirectoryRows, rosterMembershipChanged } from '../../src/bridge/botDirectory';
+import {
+  botDirectoryRows,
+  botDisplayNames,
+  rosterMembershipChanged,
+} from '../../src/bridge/botDirectory';
 import type { Bot } from '../../src/bridge/types';
 
 const atlas: Bot = {
@@ -16,6 +20,15 @@ const atlas: Bot = {
 };
 const river: Bot = { ...atlas, bot_id: 'river', name: 'River' };
 const idle: Bot = { ...atlas, updated_at_ms: 3, status: 'idle', status_note: 'Finished' };
+
+test('unique names stay readable and duplicate names remain distinguishable', () => {
+  const labels = botDisplayNames([atlas, river, { ...atlas, bot_id: 'second' }]);
+  assert.equal(labels.get('river'), 'River');
+  assert.equal(labels.get('atlas'), 'Atlas · atlas');
+  assert.equal(labels.get('second'), 'Atlas · second');
+  assert.equal(labels.get('absent'), undefined);
+  assert.equal(botDisplayNames([atlas]).get('atlas'), 'Atlas');
+});
 
 test('apply newer roster activity in place without changing page membership', () => {
   const distant = { ...river, bot_id: 'distant' };

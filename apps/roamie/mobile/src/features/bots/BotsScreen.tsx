@@ -3,7 +3,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import Archive from 'lucide-react-native/icons/archive';
-import ChevronRight from 'lucide-react-native/icons/chevron-right';
 import Plus from 'lucide-react-native/icons/plus';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { useEffect, useState } from 'react';
@@ -13,11 +12,12 @@ import { failureTitle } from '../../bridge/failure';
 import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, Bot } from '../../bridge/types';
 import { useBotDirectory } from '../../bridge/useBotDirectory';
+import { BotsIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
 import { Field } from '../../design/primitives/Field';
-import { Group, Page, Sheet } from '../../design/primitives/Page';
+import { Group, Page } from '../../design/primitives/Page';
+import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
-import { useTheme } from '../../design/Theme';
 import { size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
@@ -33,7 +33,6 @@ export function BotsScreen({
 }) {
   const { generation } = home.session;
   const { t, language } = useLanguage();
-  const { colors } = useTheme();
   const { width, fontScale } = useWindowDimensions();
   const [creationOpen, setCreationOpen] = useState(false);
   const [name, setName] = useState('');
@@ -107,7 +106,8 @@ export function BotsScreen({
               detail={[t(bot.status), formatMoment(bot.updated_at_ms, language), bot.status_note]
                 .filter(Boolean)
                 .join(' · ')}
-              trailing={<ChevronRight size={size.smallIcon} color={colors.secondary} />}
+              icon={BotsIcon}
+              disclosure
             />
           ))}
         </Group>

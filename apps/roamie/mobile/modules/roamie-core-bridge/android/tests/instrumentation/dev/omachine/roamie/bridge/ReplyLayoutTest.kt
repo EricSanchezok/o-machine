@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.Build
+import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlin.math.abs
 import org.junit.Assert.assertTrue
@@ -25,7 +26,8 @@ class ReplyLayoutTest {
         check(root.packageName?.toString() == "dev.omachine.roamie")
         val reply = root.findAccessibilityNodeInfosByText("1. ").singleOrNull { node ->
             val label = node.contentDescription?.toString().orEmpty()
-            node.isVisibleToUser && node.isClickable && label.startsWith("1. ") &&
+            val hasMenu = node.actionList.any { it.id == AccessibilityAction.ACTION_LONG_CLICK.id }
+            node.isVisibleToUser && hasMenu && label.startsWith("1. ") &&
                 label.contains("\n2. ") && label.contains("\n3. ")
         }
         checkNotNull(reply) { "Open one three-item numbered reply without an introductory paragraph" }

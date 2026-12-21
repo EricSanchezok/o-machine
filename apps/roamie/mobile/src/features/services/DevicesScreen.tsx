@@ -7,7 +7,8 @@ import { service } from '../../bridge/client';
 import { useCommand, useResource } from '../../bridge/operations';
 import type { BodySession, DevicePhase } from '../../bridge/services';
 import { Row } from '../../design/primitives/Action';
-import { Group, Sheet } from '../../design/primitives/Page';
+import { Group } from '../../design/primitives/Page';
+import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment, type MessageKey } from '../../i18n/locale';
@@ -23,7 +24,12 @@ const labels = {
   paused_by_human: 'deviceManual',
 } as const satisfies Record<DevicePhase, MessageKey>;
 
-export function DevicesScreen({ generation, target, back }: ServiceProps) {
+export function DevicesScreen({
+  generation,
+  target,
+  back,
+  botNames,
+}: ServiceProps & { botNames: ReadonlyMap<string, string> }) {
   const { t, language } = useLanguage();
   const { namespace } = target;
   const { run, busy } = useCommand();
@@ -75,7 +81,11 @@ export function DevicesScreen({ generation, target, back }: ServiceProps) {
             <Text tone="danger">{t('deviceSafetyLocked')}</Text>
           )}
           {selectedSession.bound_bot_id && (
-            <Text>{t('deviceBot', { bot: selectedSession.bound_bot_id })}</Text>
+            <Text>
+              {t('deviceBot', {
+                bot: botNames.get(selectedSession.bound_bot_id) ?? selectedSession.bound_bot_id,
+              })}
+            </Text>
           )}
           <Text>{t('deviceSteps', { count: selectedSession.total_steps })}</Text>
           {!!selectedSession.last_perception_at_ms && (

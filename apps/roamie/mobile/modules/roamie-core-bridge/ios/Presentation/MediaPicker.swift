@@ -11,6 +11,7 @@ final class MediaPicker: NSObject, UINavigationControllerDelegate, UIImagePicker
                          UIDocumentPickerDelegate, PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
     private var pending: CheckedContinuation<ImportBatch?, Error>?
     private weak var current: UIViewController?
+    private weak var exporting: UIDocumentPickerViewController?
 
     func pick(source: String, from presenter: UIViewController) async throws -> ImportBatch? {
         let controller: UIViewController
@@ -39,6 +40,19 @@ final class MediaPicker: NSObject, UINavigationControllerDelegate, UIImagePicker
             controller = camera
         default: throw HostFailure.unavailable
         }
+        return try await present(controller, from: presenter)
+    }
+
+    func save(_ file: URL, from presenter: UIViewController) async throws {
+        guard pending == nil else { throw HostFailure.unavailable }
+        let documents = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
+        exporting = documents
+        defer { exporting = nil }
+        documents.delegate = self
+        _ = try await present(documents, from: presenter)
+    }
+
+    private func present(_ controller: UIViewController, from presenter: UIViewController) async throws -> ImportBatch? {
         guard pending == nil, presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else {
             throw HostFailure.unavailable
         }
@@ -58,7 +72,7 @@ final class MediaPicker: NSObject, UINavigationControllerDelegate, UIImagePicker
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        guard !urls.isEmpty else { cancel(controller); return }
+        guard controller !== exporting, !urls.isEmpty else { cancel(controller); return }
         receive(controller) { directory in
             try await Self.importDocuments(urls, directory: directory)
         }

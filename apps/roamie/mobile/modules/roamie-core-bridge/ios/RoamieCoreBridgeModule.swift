@@ -15,22 +15,33 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
     public func definition() -> ModuleDefinition {
         Name("RoamieCoreBridge")
         Events("changed", "entry", "process", "audio", "notifications")
-        View(PhotoThumbnailView.self) { [weak self] in
-            Events("onThumbnail")
-            Prop("source") { (view: PhotoThumbnailView, source: [String: String]?) in
+        View(NativePhotoView.self) { [weak self] in
+            Events("onPhotoLoad")
+            Prop("source") { (view: NativePhotoView, source: [String: String]?) in
                 guard let generation = source?["generation"], let kind = source?["kind"],
                       let id = source?["id"] else {
                     view.bind(nil)
                     return
                 }
-                view.bind { [weak self] in
+                let purpose = source?["purpose"]
+                let mime = source?["mime"]
+                let name = source?["name"]
+                view.bind(fit: purpose == "viewer" || purpose == "gallery") { [weak self] in
                     guard let device = self?.device else { return nil }
                     return try await device.runtime.withSession(generation) { session in
+                        if purpose == "viewer", let mime, name != nil {
+                            let photo = try await device.media.photo(session: session, kind: kind, id: id, mime: mime)
+                            defer { try? FileManager.default.removeItem(at: photo.file) }
+                            let image = try await photo.decode()
+                            return UIImage(cgImage: image)
+                        }
+                        let data: Data?
                         switch kind {
-                        case "local": return try await device.media.thumbnail(id)
-                        case "blob": return try await session.cachedPhotoThumbnail(blobId: id)
+                        case "local": data = try await device.media.thumbnail(id)
+                        case "blob": data = try await session.cachedPhotoThumbnail(blobId: id)
                         default: return nil
                         }
+                        return data.flatMap { UIImage(data: $0) }
                     }
                 }
             }
@@ -176,6 +187,26 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 return nil
             }
         }
+        AsyncFunction("exportPhoto") { (generation: String, kind: String, id: String, mime: String,
+                                       name: String, action: String, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.runtime.withSession(generation) { session in
+                    let photo = try await device.media.photo(session: session, kind: kind, id: id, mime: mime)
+                    defer { try? FileManager.default.removeItem(at: photo.file) }
+                    switch action {
+                    case "copy":
+                        let data = try await photo.copyData()
+                        _ = try device.runtime.session(generation)
+                        UIPasteboard.general.setData(data, forPasteboardType: photo.type.identifier)
+                    case "save":
+                        _ = try device.runtime.session(generation)
+                        try await device.picker.save(photo.file, from: self.presenter())
+                    default: throw HostFailure.invalidAttachment
+                    }
+                }
+                return nil
+            }
+        }
         AsyncFunction("resolveShare") { (id: String, generation: String?, bot: String?,
                                          original: Bool, promise: Promise) in
             self.perform(promise) {
@@ -188,6 +219,16 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             self.perform(promise) { device in
                 try await device.lifecycle.requireMicrophone()
                 return nil
+            }
+        }
+        Function("touchFeedback") { (kind: String) in
+            Task { @MainActor in
+                guard UIApplication.shared.applicationState == .active else { return }
+                switch kind {
+                case "hold": UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                case "threshold": UISelectionFeedbackGenerator().selectionChanged()
+                default: break
+                }
             }
         }
         Function("updateRecordingIntent") { (id: String, active: Bool) in self.recordingIntent.update(id, active: active) }

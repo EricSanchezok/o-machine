@@ -98,3 +98,22 @@ export function serviceKind({ interface: contract, actions }: Service): ServiceK
   const kind = name as ServiceKind;
   return required[kind].every((action) => actions.includes(action)) ? kind : null;
 }
+
+// Distinguish every custom instance and every ambiguous choice. The default
+// namespace adds no information when it is also the only service of its kind.
+export function serviceDirectoryRows(services: readonly Service[]) {
+  const counts = new Map<ServiceKind, number>();
+  const entries = services.map((service) => {
+    const kind = serviceKind(service);
+    if (kind) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    return { service, kind };
+  });
+  return entries.map(({ service, kind }) => {
+    const detail = !kind
+      ? service.interface
+      : kind === service.namespace && counts.get(kind) === 1
+        ? undefined
+        : service.namespace;
+    return { service, kind, detail };
+  });
+}

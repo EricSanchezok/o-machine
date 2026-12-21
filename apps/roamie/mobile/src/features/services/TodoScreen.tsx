@@ -13,7 +13,8 @@ import { useResource } from '../../bridge/operations';
 import type { TodoItem, TodoList, TodoStatus } from '../../bridge/services';
 import { Action, Row } from '../../design/primitives/Action';
 import { Field } from '../../design/primitives/Field';
-import { Group, Sheet } from '../../design/primitives/Page';
+import { Group } from '../../design/primitives/Page';
+import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
@@ -33,7 +34,12 @@ const listLabels = {
 } as const;
 type Selection = { list: TodoList; item: TodoItem };
 
-export function TodoScreen({ generation, target, back }: ServiceProps) {
+export function TodoScreen({
+  generation,
+  target,
+  back,
+  botNames,
+}: ServiceProps & { botNames: ReadonlyMap<string, string> }) {
   const { t } = useLanguage();
   const { namespace } = target;
   const [selection, setSelection] = useState<Selection>();
@@ -54,31 +60,34 @@ export function TodoScreen({ generation, target, back }: ServiceProps) {
         back={back}
         empty={!source.value?.lists.length && !page.cursor}
       >
-        {source.value?.lists.map((list) => (
-          <Group key={list.bot_id} title={list.goal ?? t('todoGoal', { bot: list.bot_id })}>
-            <View style={{ padding: space.regular, gap: space.tiny }}>
-              <Text variant="action">{t('todoCount', list.progress)}</Text>
-              <Text tone="secondary" variant="caption">
-                {[list.bot_id, t(listLabels[list.state])].join(' · ')}
-              </Text>
-            </View>
-            {list.items.map((item) => (
-              <Row
-                key={item.id}
-                title={item.title}
-                detail={[t(labels[item.status]), item.note].filter(Boolean).join(' · ')}
-                icon={
-                  item.status === 'done'
-                    ? CircleCheck
-                    : item.status === 'blocked'
-                      ? CircleAlert
-                      : Circle
-                }
-                onPress={editable ? () => setSelection({ list, item }) : undefined}
-              />
-            ))}
-          </Group>
-        ))}
+        {source.value?.lists.map((list) => {
+          const bot = botNames.get(list.bot_id) ?? list.bot_id;
+          return (
+            <Group key={list.bot_id} title={list.goal ?? t('todoGoal', { bot })}>
+              <View style={{ padding: space.regular, gap: space.tiny }}>
+                <Text variant="action">{t('todoCount', list.progress)}</Text>
+                <Text tone="secondary" variant="caption">
+                  {[list.goal && bot, t(listLabels[list.state])].filter(Boolean).join(' · ')}
+                </Text>
+              </View>
+              {list.items.map((item) => (
+                <Row
+                  key={item.id}
+                  title={item.title}
+                  detail={[t(labels[item.status]), item.note].filter(Boolean).join(' · ')}
+                  icon={
+                    item.status === 'done'
+                      ? CircleCheck
+                      : item.status === 'blocked'
+                        ? CircleAlert
+                        : Circle
+                  }
+                  onPress={editable ? () => setSelection({ list, item }) : undefined}
+                />
+              ))}
+            </Group>
+          );
+        })}
         <PageControls page={page} next={source.value?.next_cursor ?? null} />
       </ServicePage>
       {selection && (
@@ -151,12 +160,7 @@ function EditTodo({
     }
   }
   return (
-    <Sheet
-      title={t('todoEdit')}
-      dismiss={() => {
-        if (!saving) dismiss();
-      }}
-    >
+    <Sheet title={t('todoEdit')} dismiss={saving ? undefined : dismiss}>
       <Field
         label={t('todoTitle')}
         editable={!saving}

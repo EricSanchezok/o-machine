@@ -4,6 +4,18 @@
 
 import type { Bot } from './types';
 
+// A name is sufficient in a list unless two recipients share it. Calls
+// and stored selections always use the original ID, including after a rename.
+export function botDisplayNames(bots: readonly Bot[]) {
+  const labels = new Map(bots.map((bot) => [bot.bot_id, bot.name]));
+  const counts = new Map<string, number>();
+  for (const name of labels.values()) counts.set(name, (counts.get(name) ?? 0) + 1);
+  for (const [id, name] of labels) {
+    if (!name || counts.get(name) !== 1) labels.set(id, name ? [name, id].join(' · ') : id);
+  }
+  return labels;
+}
+
 // A bounded roster can refresh known rows. It cannot define query membership
 // or prove that a Bot missing from this particular update has been closed.
 export function botDirectoryRows(items: readonly Bot[], roster: readonly Bot[]): Bot[] {

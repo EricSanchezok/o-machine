@@ -2,11 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import AudioLines from 'lucide-react-native/icons/audio-lines';
 import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import Headphones from 'lucide-react-native/icons/headphones';
 import Mic from 'lucide-react-native/icons/mic';
 import MicOff from 'lucide-react-native/icons/mic-off';
+import Phone from 'lucide-react-native/icons/phone';
 import PhoneOff from 'lucide-react-native/icons/phone-off';
 import { useState } from 'react';
 import { ScrollView, useWindowDimensions, View } from 'react-native';
@@ -16,9 +16,10 @@ import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, VoiceCommand } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
-import { Page, Sheet } from '../../design/primitives/Page';
+import { Page } from '../../design/primitives/Page';
+import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
-import { space } from '../../design/tokens';
+import { size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 
 export function VoiceScreen({
@@ -93,10 +94,12 @@ export function VoiceScreen({
         </View>
       ) : (
         <Action
+          style={{ alignSelf: 'center', minHeight: size.bar, paddingHorizontal: space.section }}
           tone="primary"
+          testID="start-call"
           label={t('startListening')}
           busy={busy}
-          icon={AudioLines}
+          icon={Phone}
           onPress={() => command('hands_free')}
         />
       )}
@@ -108,7 +111,15 @@ export function VoiceScreen({
       title={home.machine.label}
       scroll={false}
       footer={controls}
-      action={<Action iconOnly icon={ChevronDown} label={t('collapse')} onPress={minimize} />}
+      action={
+        <Action
+          iconOnly
+          tone="floating"
+          icon={ChevronDown}
+          label={t('collapse')}
+          onPress={minimize}
+        />
+      }
     >
       <ScrollView
         contentContainerStyle={{
@@ -123,7 +134,7 @@ export function VoiceScreen({
           state={session.avatar}
           level={audio.level}
           visible={visible && !routesOpen}
-          size={Math.min(width * 0.47, height * 0.32, 224)}
+          size={Math.min(width * 0.42, height * 0.3, size.thumbnail * 2)}
         />
         <Text variant="heading" accessibilityLiveRegion="polite" style={{ textAlign: 'center' }}>
           {t(state === 'idle' ? 'handsFree' : state)}

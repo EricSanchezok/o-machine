@@ -92,6 +92,14 @@ declare class CoreBridge extends NativeModule<Events> {
     mime: string,
     name: string,
   ): Promise<void>;
+  exportPhoto(
+    generation: string,
+    kind: 'blob' | 'local',
+    id: string,
+    mime: string,
+    name: string,
+    action: 'copy' | 'save',
+  ): Promise<void>;
   requestMicrophonePermission(): Promise<void>;
   updateRecordingIntent(id: string, active: boolean): void;
   voice(generation: string, command: VoiceCommand, argument: string): Promise<void>;
@@ -103,6 +111,7 @@ declare class CoreBridge extends NativeModule<Events> {
     voice: string,
     chinese: boolean,
   ): Promise<void>;
+  touchFeedback(kind: 'hold' | 'threshold'): void;
   copyText(text: string): Promise<void>;
   shareDiagnostics(generation: string): Promise<void>;
   openSettings(): void;

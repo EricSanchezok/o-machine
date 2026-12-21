@@ -3,9 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import AudioLines from 'lucide-react-native/icons/audio-lines';
-import Bot from 'lucide-react-native/icons/bot';
 import Check from 'lucide-react-native/icons/check';
-import MessagesSquare from 'lucide-react-native/icons/messages-square';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { useCallback, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
@@ -13,10 +11,12 @@ import { request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
 import { useCommand, useResource } from '../../bridge/operations';
 import type { ActiveHome, ModelSettings, ModelSlot } from '../../bridge/types';
+import { BotsIcon, ConversationIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Field } from '../../design/primitives/Field';
-import { Group, Page, Sheet } from '../../design/primitives/Page';
+import { Group, Page } from '../../design/primitives/Page';
+import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
@@ -100,14 +100,14 @@ export function MachineSettings({ home, back, speech }: ScreenProps) {
       {settings && (
         <Group>
           <Row
-            icon={MessagesSquare}
+            icon={ConversationIcon}
             title={field('default')}
             detail={settings.default_model}
             onPress={() => setPicker('default')}
             disabled={busy}
           />
           <Row
-            icon={Bot}
+            icon={BotsIcon}
             title={field('bot')}
             detail={settings.bot_model ?? t('inheritModel', { model: settings.default_model })}
             onPress={() => setPicker('bot')}

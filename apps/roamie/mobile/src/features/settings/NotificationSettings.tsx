@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
+import { botDisplayNames } from '../../bridge/botDirectory';
 import {
   type NotificationPreferences,
   notificationOptions,
@@ -26,7 +27,7 @@ export function NotificationSettings({ home, back }: { home: ActiveHome; back: (
   const { run, busy } = useCommand();
   const preferences = directory?.device.preferences;
   const disabled = loading || busy || directory?.offline;
-  const bots = new Map(home.bots.map((bot) => [bot.bot_id, bot.name]));
+  const bots = botDisplayNames(home.bots);
   for (const id of preferences?.followed_bots ?? []) {
     if (!bots.has(id)) bots.set(id, t('notificationBotGone', { suffix: id.slice(-6) }));
   }

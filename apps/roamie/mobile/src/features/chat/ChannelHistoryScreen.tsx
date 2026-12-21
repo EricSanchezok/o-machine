@@ -13,12 +13,13 @@ import type { Message } from '../../bridge/types';
 import { Action } from '../../design/primitives/Action';
 import { Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
+import { useTheme } from '../../design/Theme';
 import { size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
-import { MessageBody } from './MessageBody';
-import { quoteLookup } from './messageText';
-import { useConversationList } from './useConversationList';
+import { MessageBody } from './messages/MessageBody';
+import { quoteLookup } from './timeline/messageText';
+import { useConversationList } from './timeline/useConversationList';
 
 type Props = {
   generation: string;
@@ -31,6 +32,7 @@ const empty: LoadedHistory = { before: null, messages: [] };
 
 export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
   const { t, language } = useLanguage();
+  const { reduceMotion } = useTheme();
   const [history, setHistory] = useState(empty);
   const page = useResource(
     useCallback(
@@ -42,7 +44,7 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
     () => (page.value ? page.value.messages.concat(history.messages) : history.messages),
     [page.value, history.messages],
   );
-  const quote = useMemo(() => quoteLookup(messages, t('missingQuote')), [messages, t]);
+  const quote = useMemo(() => quoteLookup(messages, t), [messages, t]);
   const { list, newestFirst, events, following, pause, goToLatest } = useConversationList(messages);
 
   function refresh() {
@@ -144,7 +146,9 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
           </View>
         )}
       />
-      {!following && <Action icon={ArrowDown} label={t('latest')} onPress={goToLatest} />}
+      {!following && (
+        <Action icon={ArrowDown} label={t('latest')} onPress={() => goToLatest(!reduceMotion)} />
+      )}
     </Page>
   );
 }

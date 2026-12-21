@@ -1,0 +1,311 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import ArrowDown from 'lucide-react-native/icons/arrow-down';
+import Copy from 'lucide-react-native/icons/copy';
+import CornerDownLeft from 'lucide-react-native/icons/corner-down-left';
+import Reply from 'lucide-react-native/icons/reply';
+import { memo, useEffect, useMemo, useState } from 'react';
+import { FlatList, Keyboard, View } from 'react-native';
+import Animated, { FadeInDown, FadeOutDown, useSharedValue } from 'react-native-reanimated';
+import { native, request } from '../../bridge/client';
+import { useCommand } from '../../bridge/operations';
+import type { ActiveHome } from '../../bridge/types';
+import { Action } from '../../design/primitives/Action';
+import { EdgeFade } from '../../design/primitives/EdgeFade';
+import { useKeyboardLayout } from '../../design/primitives/keyboard';
+import { Sheet } from '../../design/primitives/Sheet';
+import { Text } from '../../design/primitives/Text';
+import { useTheme } from '../../design/Theme';
+import { motion, size, space } from '../../design/tokens';
+import { useLanguage } from '../../i18n/Language';
+import { conversationClock } from '../../i18n/locale';
+import { ConversationHeader, conversationStatus } from './ConversationHeader';
+import { MessageBody } from './messages/MessageBody';
+import type { MessageSelection, SelectedMessagePhoto } from './messages/MessageGesture';
+import { MessageMenu } from './messages/MessageMenu';
+import { TimestampRow } from './messages/MessageTime';
+import { PendingMessage } from './messages/PendingMessage';
+import { ReplyIndicator } from './messages/ReplyIndicator';
+import { arrivingRows, type ConversationRow } from './timeline/conversation';
+import { messageText, type quoteLookup } from './timeline/messageText';
+import type { useConversationList } from './timeline/useConversationList';
+import { useMessageTarget } from './timeline/useMessageTarget';
+export type ConversationProps = {
+  home: ActiveHome;
+  visible: boolean;
+  target?: string;
+  locate: (eventId: string) => void;
+  targetHandled: () => void;
+  menu: () => void;
+  details: () => void;
+  activity: () => void;
+  voice: () => void;
+};
+
+type FeedProps = ConversationProps & {
+  openPhoto: (selection: SelectedMessagePhoto) => void;
+  preview?: SelectedMessagePhoto;
+  viewport: ReturnType<typeof useConversationList<ConversationRow>>;
+  quote: ReturnType<typeof quoteLookup>;
+  reply?: (eventId: string) => void;
+};
+
+// Keep typing local to the editor. A keypress cannot recreate detectors,
+// parse Markdown again or interrupt a drag on an unchanged conversation.
+export const ConversationFeed = memo(function ConversationFeed({
+  home,
+  visible,
+  target,
+  locate,
+  targetHandled,
+  menu,
+  details,
+  activity,
+  voice,
+  viewport,
+  openPhoto,
+  preview,
+  quote,
+  reply,
+}: FeedProps) {
+  const { session, machine } = home;
+  const { generation, history } = session;
+  const { t, language } = useLanguage();
+  const { reduceMotion } = useTheme();
+  const { constrained } = useKeyboardLayout();
+  const { run, busy } = useCommand();
+  const status = conversationStatus(session);
+  const earlierPage = history.earlier_page;
+  const clock = useMemo(() => conversationClock(language), [language]);
+  const { rows, list, newestFirst, following, pause, goToLatest, events } = viewport;
+  const { referenced, dismiss, highlight, unmeasured } = useMessageTarget(
+    generation,
+    visible,
+    target,
+    targetHandled,
+    viewport,
+  );
+  const [headerHeight, setHeaderHeight] = useState<number>(size.action + space.regular);
+  const [selection, setSelection] = useState<MessageSelection>();
+  const [returnEvent, setReturnEvent] = useState<string>();
+  useEffect(() => {
+    if (following || !visible) setReturnEvent(undefined);
+  }, [following, visible]);
+  const canReturn =
+    returnEvent && session.messages.some((message) => message.event_id === returnEvent);
+
+  const timeOffset = useSharedValue(0);
+  const live = visible && !constrained && status === 'connected';
+  const incoming = live && following && !reduceMotion ? rows : undefined;
+  const [tail, setTail] = useState(() => ({ rows: incoming, entering: new Set<string>() }));
+  if (tail.rows !== incoming) {
+    setTail({
+      rows: incoming,
+      entering: incoming ? arrivingRows(tail.rows, incoming) : new Set<string>(),
+    });
+  }
+
+  function select(value: MessageSelection) {
+    Keyboard.dismiss();
+    setSelection(value);
+  }
+  function locateQuote(eventId: string | null, origin?: string) {
+    if (!eventId) return undefined;
+    return () => {
+      // When reading older pages, offer a way back to the reply. Looking up
+      // an unloaded event opens a sheet and leaves the reading position alone.
+      const loaded = session.messages.some((message) => message.event_id === eventId);
+      setReturnEvent(!following && loaded ? origin : undefined);
+      locate(eventId);
+    };
+  }
+  function resumeReading() {
+    if (canReturn) locate(returnEvent);
+    else goToLatest(!reduceMotion);
+    setReturnEvent(undefined);
+  }
+  function earlier() {
+    if (!earlierPage) return;
+    pause();
+    void run(() => request(generation, 'earlier_messages', earlierPage));
+  }
+
+  const loadEarlier = <Action label={t('earlier')} busy={busy} onPress={earlier} />;
+  function renderRow({ item }: { item: ConversationRow }) {
+    const message = item.kind === 'message' ? item.message : undefined;
+    const entering = tail.entering.has(item.key);
+    return (
+      <Animated.View entering={entering ? FadeInDown.duration(motion.reveal) : undefined}>
+        {message && earlierPage?.before === message.event_id && loadEarlier}
+        {item.kind === 'message' && item.showDate && (
+          <Text
+            tone="secondary"
+            variant="caption"
+            style={{ alignSelf: 'center', marginVertical: space.small }}
+          >
+            {clock.group(item.message.created_at_ms)}
+          </Text>
+        )}
+        <TimestampRow offset={timeOffset}>
+          {item.kind === 'pending' ? (
+            <PendingMessage
+              generation={generation}
+              row={item.pending}
+              quote={quote(item.pending.replyTo)}
+              locateQuote={locateQuote(item.pending.replyTo)}
+            />
+          ) : (
+            <View>
+              <MessageBody
+                generation={generation}
+                user={item.message.role === 'user'}
+                parts={item.message.parts}
+                interrupted={item.message.interrupted}
+                quote={quote(item.quoteId)}
+                locateQuote={locateQuote(item.quoteId, item.message.event_id)}
+                interaction={{
+                  message: item.message,
+                  reply,
+                  select,
+                  timeOffset,
+                  openPhoto,
+                  liftedPhoto:
+                    preview?.origin && preview.eventId === item.message.event_id
+                      ? preview.index
+                      : undefined,
+                  time: clock.time(item.message.created_at_ms),
+                  highlighted: highlight === item.message.event_id,
+                }}
+              />
+              {item.reply && status === 'connected' && (
+                <ReplyIndicator
+                  active={live && !selection && !referenced}
+                  failed={item.reply === 'failed'}
+                  open={activity}
+                />
+              )}
+            </View>
+          )}
+        </TimestampRow>
+      </Animated.View>
+    );
+  }
+  return (
+    <>
+      <View style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
+        <FlatList
+          ref={list}
+          inverted
+          data={newestFirst}
+          keyExtractor={(item) => item.key}
+          renderItem={renderRow}
+          onScrollToIndexFailed={({ index }) => unmeasured(index)}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          showsVerticalScrollIndicator={false}
+          {...events}
+          onScrollBeginDrag={() => {
+            setReturnEvent(undefined);
+            pause();
+          }}
+          contentContainerStyle={{
+            flexGrow: 1,
+            justifyContent: 'flex-end',
+            paddingHorizontal: space.regular,
+            paddingBottom: headerHeight + space.small,
+            paddingTop: space.regular,
+            gap: space.small,
+          }}
+          ListHeaderComponent={earlierPage?.before === null ? loadEarlier : null}
+          ListEmptyComponent={
+            !earlierPage ? (
+              <View
+                style={{
+                  justifyContent: 'center',
+                  flex: 1,
+                  alignItems: 'center',
+                  paddingBottom: space.hero,
+                }}
+              >
+                <Text variant="heading" tone="secondary" style={{ textAlign: 'center' }}>
+                  {t(
+                    status === 'connected'
+                      ? 'sayHello'
+                      : status === 'offline'
+                        ? 'offlineNote'
+                        : 'connectingNote',
+                  )}
+                </Text>
+              </View>
+            ) : null
+          }
+        />
+        <EdgeFade edge="top" height={headerHeight + space.medium} />
+        <EdgeFade edge="bottom" height={space.section} />
+        <ConversationHeader
+          home={home}
+          menu={menu}
+          details={details}
+          voice={voice}
+          measured={setHeaderHeight}
+          visible={visible && !selection && !referenced}
+        />
+        {!following && (
+          <Animated.View
+            entering={reduceMotion ? undefined : FadeInDown.duration(motion.reveal)}
+            exiting={reduceMotion ? undefined : FadeOutDown.duration(motion.fade)}
+            style={{ position: 'absolute', bottom: space.small, right: space.regular }}
+          >
+            <Action
+              label={t(canReturn ? 'returnToReply' : 'latest')}
+              icon={canReturn ? CornerDownLeft : ArrowDown}
+              testID={canReturn ? 'return-to-reply' : 'latest'}
+              iconOnly
+              tone="floating"
+              onPress={resumeReading}
+            />
+          </Animated.View>
+        )}
+      </View>
+      {visible && referenced && (
+        <Sheet title={t('quote')} dismiss={dismiss}>
+          <MessageBody
+            generation={generation}
+            user={referenced.role === 'user'}
+            parts={referenced.parts}
+            interrupted={referenced.interrupted}
+          />
+          {reply && (
+            <Action
+              label={t('reply')}
+              icon={Reply}
+              tone="primary"
+              onPress={() => {
+                reply(referenced.event_id);
+                dismiss();
+              }}
+            />
+          )}
+          {!!messageText(referenced.parts) && (
+            <Action
+              label={t('copyMessage')}
+              icon={Copy}
+              onPress={() => run(() => native.copyText(messageText(referenced.parts)))}
+            />
+          )}
+        </Sheet>
+      )}
+      {visible && selection && (
+        <MessageMenu
+          selection={selection}
+          generation={generation}
+          control={machine.control}
+          reply={reply}
+          dismiss={() => setSelection(undefined)}
+        />
+      )}
+    </>
+  );
+});

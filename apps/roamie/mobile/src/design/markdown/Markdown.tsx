@@ -3,12 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import type { Token, Tokens } from 'marked';
-import { memo, type ReactNode, useMemo } from 'react';
+import { memo, type ReactNode } from 'react';
 import { Linking, ScrollView, View } from 'react-native';
 import { Text } from '../primitives/Text';
 import { useTheme } from '../Theme';
 import { radius, space, typography } from '../tokens';
-import { listMarker, maxMarkdownDepth, parseMarkdown } from './content';
+import { listMarker, maxMarkdownDepth } from './content';
 
 // Never load remote images, execute HTML or hand an arbitrary URI to the OS.
 function inline(tokens: Token[] = [], depth = 0): ReactNode {
@@ -72,10 +72,14 @@ function inline(tokens: Token[] = [], depth = 0): ReactNode {
   });
 }
 
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+export const Markdown = memo(function Markdown({
+  tokens,
+  selectable = true,
+}: {
+  tokens: Token[];
+  selectable?: boolean;
+}) {
   const { colors } = useTheme();
-  const tokens = useMemo(() => parseMarkdown(text), [text]);
-  if (!tokens) return <Text selectable>{text}</Text>;
   return (
     <View style={{ gap: space.small }}>
       {tokens.map((token, index) => {
@@ -90,7 +94,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
                 horizontal
                 style={{ backgroundColor: colors.raised, borderRadius: radius.small }}
               >
-                <Text selectable variant="code" style={{ padding: space.medium }}>
+                <Text selectable={selectable} variant="code" style={{ padding: space.medium }}>
                   {token.text}
                 </Text>
               </ScrollView>
@@ -102,7 +106,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
               <Text
                 key={key}
                 accessibilityRole="header"
-                selectable
+                selectable={selectable}
                 variant={token.depth < 3 ? 'heading' : 'title'}
               >
                 {inline(token.tokens)}
@@ -118,8 +122,10 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
                     key={`${index}-${item.type}`}
                     style={{ flexDirection: 'row', gap: space.small }}
                   >
-                    <Text tone="secondary">{listMarker(list, index)}</Text>
-                    <Text selectable style={{ flex: 1 }}>
+                    <Text variant="message" tone="secondary">
+                      {listMarker(list, index)}
+                    </Text>
+                    <Text variant="message" selectable={selectable} style={{ flex: 1 }}>
                       {inline(item.tokens)}
                     </Text>
                   </View>
@@ -129,21 +135,27 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
           }
           case 'blockquote':
             return (
-              <Text selectable key={key} tone="secondary" style={{ paddingLeft: space.medium }}>
+              <Text
+                variant="message"
+                selectable={selectable}
+                key={key}
+                tone="secondary"
+                style={{ paddingLeft: space.medium }}
+              >
                 {inline(token.tokens)}
               </Text>
             );
           case 'table':
             return (
               <ScrollView horizontal key={key}>
-                <Text selectable style={typography.code}>
+                <Text selectable={selectable} style={typography.code}>
                   {token.raw.trim()}
                 </Text>
               </ScrollView>
             );
           default:
             return (
-              <Text selectable key={key}>
+              <Text variant="message" selectable={selectable} key={key}>
                 {'tokens' in token && token.tokens ? inline(token.tokens) : token.raw}
               </Text>
             );

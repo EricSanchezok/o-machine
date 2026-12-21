@@ -2,19 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import ChevronRight from 'lucide-react-native/icons/chevron-right';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { useCallback, useState } from 'react';
 import { FlatList, Keyboard, View } from 'react-native';
 import { request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
 import { useResource } from '../../bridge/operations';
+import { ConversationIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
 import { Field } from '../../design/primitives/Field';
 import { Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
-import { useTheme } from '../../design/Theme';
-import { size, space } from '../../design/tokens';
+import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
 
@@ -26,7 +25,6 @@ type Props = {
 
 export function ChannelsScreen({ generation, back, open }: Props) {
   const { t, language } = useLanguage();
-  const { colors } = useTheme();
   const directory = useResource(useCallback(() => request(generation, 'channels'), [generation]));
   const [search, setSearch] = useState('');
   const query = search.trim().toLowerCase();
@@ -75,7 +73,8 @@ export function ChannelsScreen({ generation, back, open }: Props) {
                   ? status
                   : [status, formatMoment(lastEvent, language)].join(' · ')
               }
-              trailing={<ChevronRight size={size.smallIcon} color={colors.secondary} />}
+              icon={ConversationIcon}
+              disclosure
               onPress={() => {
                 Keyboard.dismiss();
                 open(item.source_id);

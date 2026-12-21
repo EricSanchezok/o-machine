@@ -66,6 +66,7 @@ export const messages = {
   details: ['Details', '详情'],
   earlier: ['Load earlier messages', '加载更早的消息'],
   latest: ['Jump to latest', '回到最新消息'],
+  returnToReply: ['Back to reply', '回到引用处'],
   lastUpdated: ['Updated {time}', '更新于 {time}'],
   offlineNote: ['Messages will send when you reconnect.', '恢复连接后会继续发送。'],
   connectingNote: ['Waiting for your machine…', '正在等待机器连接…'],
@@ -150,6 +151,22 @@ export const messages = {
   readOnly: ['Read only · Messages belong to another channel', '只读 · 消息来自其他频道'],
   noChannels: ['No other channels', '暂无其他频道'],
   copyMessage: ['Copy text', '复制文字'],
+  copyPhoto: ['Copy image', '复制图片'],
+  savePhoto: ['Save image', '保存图片'],
+  openIn: ['Open with another app', '用其他应用打开'],
+  previousPhoto: ['Previous image', '上一张图片'],
+  nextPhoto: ['Next image', '下一张图片'],
+  photoPosition: ['{index} of {total}', '第 {index} 张，共 {total} 张'],
+  photoUnavailable: ['Unable to display this image.', '无法显示这张图片。'],
+  replyToPhoto: ['Reply to this photo', '回复这张图片'],
+  zoomPhoto: ['Zoom image', '缩放图片'],
+  selectText: ['Select text', '选择文字'],
+  messageOptions: ['Message options', '消息选项'],
+  cancelReply: ['Cancel reply', '取消引用'],
+  jumpToQuote: ['Go to quoted message · {message}', '查看原消息 · {message}'],
+  voiceChat: ['Voice chat', '语音通话'],
+  todayAt: ['Today {time}', '今天 {time}'],
+  yesterdayAt: ['Yesterday {time}', '昨天 {time}'],
   readAloud: ['Read aloud', '朗读'],
   unsupported: ['Unsupported content', '暂不支持此内容'],
   outbox: ['Outbox', '发件箱'],
@@ -172,7 +189,7 @@ export const messages = {
   unknownStep: ['No result yet', '暂无结果'],
   preview: ['Live preview', '实时预览'],
   stop: ['Stop', '停止'],
-  stopTurn: ['Stop turn {id}?', '停止第 {id} 轮执行？'],
+  stopReply: ['Stop this reply?', '停止这条回复？'],
   stopBot: [
     'Stop the work {name} is doing when the request arrives? You can send another instruction later.',
     '停止「{name}」收到请求时正在执行的工作？稍后仍可发送新指令。',
@@ -191,9 +208,10 @@ export const messages = {
   viewActive: ['Show active Bots', '查看可用的 Bot'],
   noBots: ['No Bots yet', '暂无 Bot'],
   taskProgress: ['Execution details', '执行过程'],
-  turn: ['Turn {id}', '第 {id} 轮'],
+  preparingReply: ['Preparing a reply', '正在回复'],
+  replyProgress: ['View reply progress', '查看回复进度'],
+  replyFailed: ['Couldn’t finish the reply', '未能完成回复'],
   stepCount: ['Steps · {count}', '执行步骤 · {count}'],
-  activeCount: ['Active · {count}', '进行中 · {count}'],
   botFollowup: ['Send an instruction', '补充指令'],
   unconfirmed: [
     'No receipt yet. Retry the same instruction or discard the local retry.',
@@ -223,8 +241,8 @@ export const messages = {
   ],
   sharedTurn: ['Shared across channels', '涉及其他频道'],
   sharedTurnNotice: [
-    'This turn also has input from another source. You can’t inspect or stop it from this chat.',
-    '这一轮还包含其他来源的输入，无法在此对话查看执行细节或停止。',
+    'This work includes messages from another source. Details and stop controls are unavailable here.',
+    '这项工作还涉及其他来源的消息，无法在此对话查看详情或停止。',
   ],
   visibleStepCount: ['Visible steps · {count}', '已显示步骤 · {count}'],
   stepPhase: ['{number}. {phase}', '{number}. {phase}'],
@@ -232,8 +250,8 @@ export const messages = {
   noReportedSteps: ['No steps to show yet.', '暂时没有可显示的步骤。'],
   viewInput: ['View message', '查看原消息'],
   turnUnavailable: [
-    'This turn ended or can no longer be stopped here. Check Activity for current work.',
-    '这一轮已结束，或已无法在此停止。请到「动态」查看最新进度。',
+    'This work ended or can no longer be stopped here. Check Activity for current work.',
+    '这项工作已结束，或已无法在此停止。请到「动态」查看最新进度。',
   ],
 
   // Speech
@@ -609,6 +627,7 @@ export const messages = {
   ],
 
   // Conversation progress
+  recentPhotos: ['Recent photos', '近期图片'],
   conversationDetails: ['Conversation details', '对话详情'],
   destinationCheck: [
     'Connect to the machine to verify this conversation.',
@@ -643,6 +662,7 @@ export const messages = {
   ],
 
   // Conversation reading
+  botInstruction: ['Task instructions', '任务指令'],
   botInputMain: ['From the main chat', '来自主对话'],
   botInputBot: ['From another Bot', '来自其他 Bot'],
   botInputOther: ['From another source', '来自其他来源'],
@@ -696,6 +716,7 @@ export const messages = {
   viewClosedReceipt: ['View unconfirmed instruction', '查看未确认的指令'],
 
   // Attachment descriptions
+  pictureCount: ['{count} images', '{count} 张图片'],
   fileImage: ['Image', '图片'],
   fileText: ['Text document', '文本文档'],
   fileVideo: ['Video', '视频'],
@@ -704,6 +725,14 @@ export const messages = {
   fileOther: ['File', '文件'],
 
   // Execution details
+  stepCreateBot: ['Create a Bot', '创建 Bot'],
+  stepUpdateBot: ['Update a Bot', '更新 Bot'],
+  stepStopBot: ['Stop a Bot', '停止 Bot'],
+  stepCloseBot: ['Close a Bot', '关闭 Bot'],
+  stepSendReply: ['Send a reply', '发送回复'],
+  stepFindBots: ['Find Bots', '查找 Bot'],
+  stepReadFile: ['Read an attachment', '读取附件'],
+  stepReadSkill: ['Read skill instructions', '查看技能说明'],
   stepMessage: ['Send an internal message', '传递内部消息'],
   stepSetTasks: ['Set the task list', '设置待办清单'],
   stepUpdateTasks: ['Update tasks', '更新待办事项'],

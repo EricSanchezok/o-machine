@@ -24,6 +24,21 @@ const allowed = {
   i18n: ['i18n'],
 };
 
+// Chat screens compose the feature. Keep each supporting directory usable
+// without importing a screen or reaching across into a sibling workflow.
+const chatDependencies = {
+  timeline: ['timeline'],
+  media: ['media'],
+  messages: ['messages', 'timeline', 'media'],
+  composer: ['composer', 'timeline', 'media', 'messages'],
+  progress: ['progress', 'timeline', 'messages'],
+};
+
+function chatDirectory(path) {
+  const [area, feature, directory, file] = path.split('/');
+  return area === 'features' && feature === 'chat' && file ? directory : undefined;
+}
+
 function translationProblems(file, report) {
   const seen = new Set();
   const parameters = (s) =>
@@ -169,6 +184,7 @@ function checkControl(node, { isField, file, report }) {
 function inspectFile(path, files, imports, errors) {
   const file = ts.createSourceFile(path, files.get(path), ts.ScriptTarget.Latest, true);
   const [area, feature] = path.split('/');
+  const chat = chatDirectory(path);
   const report = (node, message) =>
     errors.push(
       path +
@@ -180,6 +196,7 @@ function inspectFile(path, files, imports, errors) {
   const isField = path === 'design/primitives/Field.tsx';
   const context = { area, isField, file, report };
   if (!allowed[area]) report(file, 'unknown directory');
+  if (chat && !Object.hasOwn(chatDependencies, chat)) report(file, 'unknown chat directory');
   if (path === 'i18n/messages.ts') translationProblems(file, report);
 
   function dependency(node, target) {
@@ -193,6 +210,16 @@ function inspectFile(path, files, imports, errors) {
         (area === 'features' && next === area && feature !== other)
       ) {
         report(node, 'illegal dependency ' + resolved);
+      } else if (resolved.startsWith('features/chat/')) {
+        const targetDirectory = chatDirectory(resolved);
+        if (area === 'navigation' && targetDirectory)
+          report(node, 'navigate to a chat screen instead of ' + resolved);
+        if (
+          chat &&
+          Object.hasOwn(chatDependencies, chat) &&
+          !chatDependencies[chat].includes(targetDirectory)
+        )
+          report(node, 'illegal chat dependency ' + resolved);
       }
       return;
     }
@@ -264,6 +291,8 @@ function inspectFile(path, files, imports, errors) {
       if (specifiers && ts.isNamedImports(specifiers))
         for (const binding of specifiers.elements) {
           const original = (binding.propertyName ?? binding.name).text;
+          if (original === 'Modal' && path !== 'design/primitives/Dialog.tsx')
+            report(binding, 'use a shared overlay to preserve window focus');
           if (original === 'TextInput' && (!isField || binding.name.text !== original))
             report(binding, 'use the shared Field');
           if (

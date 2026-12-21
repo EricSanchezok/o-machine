@@ -52,6 +52,9 @@ test('the same readable color pairs and touch sizes apply in both themes', () =>
   for (const palette of Object.values(palettes)) {
     const pairs = [
       [palette.primary, palette.onPrimary],
+      [palette.outgoing, palette.outgoingText],
+      [palette.outgoingFocus, palette.outgoingText],
+      [palette.viewer, palette.viewerInk],
       [palette.sphere, palette.eyes],
       [palette.canvas, palette.sphere],
       [palette.liveSurface, palette.live],
@@ -59,6 +62,9 @@ test('the same readable color pairs and touch sizes apply in both themes', () =>
     ];
     for (const background of [
       palette.canvas,
+      palette.panel,
+      palette.incoming,
+      palette.messageFocus,
       palette.surface,
       palette.raised,
       palette.pressed,

@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { serviceKind } from '../../src/bridge/services';
+import { serviceDirectoryRows, serviceKind } from '../../src/bridge/services';
 import type { Service } from '../../src/bridge/types';
 
 function service(contract: string, ...actions: string[]): Service {
@@ -34,4 +34,15 @@ test('partial contracts and future major versions have no implicit write surface
     { ...service('other@1.0', 'list'), namespace: 'todo' },
   ])
     assert.equal(serviceKind(entry), null);
+});
+
+test('instance labels collapse only the unique conventional namespace', () => {
+  const personal = service('todo@1.0', 'list');
+  const standard = { ...personal, namespace: 'todo' };
+  const unknown = { ...service('daily@1.0', 'list'), namespace: 'daily' };
+  const labels = (...services: Service[]) =>
+    serviceDirectoryRows(services).map((row) => row.detail);
+  assert.deepEqual(labels(standard), [undefined]);
+  assert.deepEqual(labels(personal), ['personal']);
+  assert.deepEqual(labels(standard, personal, unknown), ['todo', 'personal', 'daily@1.0']);
 });
