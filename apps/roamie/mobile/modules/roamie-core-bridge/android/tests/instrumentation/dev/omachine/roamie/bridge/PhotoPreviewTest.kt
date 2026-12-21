@@ -5,8 +5,9 @@
 package dev.omachine.roamie.bridge
 
 import android.graphics.Bitmap
-import android.media.ExifInterface
+import android.graphics.Color
 import android.net.Uri
+import androidx.exifinterface.media.ExifInterface
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.util.UUID
@@ -69,6 +70,36 @@ class PhotoPreviewTest {
         val image = PreviewFile(source, "image/jpeg").verifyImage().decode()
         assertEquals(48, image.width)
         assertEquals(16, image.height)
+    }
+
+    @Test fun reflectedCameraImagePreservesCornerOrderAndExportBytes() {
+        val source = File(root, "mirrored.jpg")
+        val bitmap = Bitmap.createBitmap(32, 64, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.eraseColor(Color.BLACK)
+            for (y in 0 until 32) {
+                for (x in 0 until 16) bitmap.setPixel(x, y, Color.WHITE)
+            }
+            source.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it)) }
+        } finally {
+            bitmap.recycle()
+        }
+        ExifInterface(source.path).apply {
+            setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_TRANSVERSE.toString())
+            saveAttributes()
+        }
+        val original = source.readBytes()
+        val preview = PreviewFile(source, "image/jpeg").verifyImage()
+        val image = preview.decode()
+        try {
+            assertEquals(64, image.width)
+            assertEquals(32, image.height)
+            assertTrue(Color.red(image.getPixel(48, 24)) > 230)
+            assertTrue(Color.red(image.getPixel(16, 8)) < 25)
+            assertArrayEquals(original, preview.file.readBytes())
+        } finally {
+            image.recycle()
+        }
     }
 
     @Test fun malformedAndOversizedInputsCannotBecomePreviewImages() {

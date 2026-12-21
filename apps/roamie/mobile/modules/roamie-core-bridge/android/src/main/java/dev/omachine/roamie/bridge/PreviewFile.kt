@@ -12,10 +12,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
-import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.webkit.MimeTypeMap
+import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -70,16 +70,12 @@ internal data class PreviewFile(val file: File, val mime: String) {
         val image = BitmapFactory.decodeFile(file.path, options) ?: throw HostFailure("invalid_attachment")
         if (mime != "image/jpeg") return image
         val exif = ExifInterface(file.path)
-        val matrix = Matrix()
-        when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
-            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
-            ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.setScale(1f, -1f); matrix.postRotate(90f) }
-            ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.setScale(-1f, 1f); matrix.postRotate(90f) }
-            else -> return image
+        // AndroidX defines rotation after a horizontal reflection. Older
+        // framework decoders can miss the orientation even on a valid JPEG.
+        if (!exif.isFlipped && exif.rotationDegrees == 0) return image
+        val matrix = Matrix().apply {
+            if (exif.isFlipped) setScale(-1f, 1f)
+            postRotate(exif.rotationDegrees.toFloat())
         }
         return Bitmap.createBitmap(image, 0, 0, image.width, image.height, matrix, true)
     }
