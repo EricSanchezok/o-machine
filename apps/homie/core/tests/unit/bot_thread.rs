@@ -12,7 +12,9 @@ use o_machine_homie_core::runtime::{
     project_bot_timeline, strip_bot_attribution,
 };
 use proto::capability::CapabilityCall;
-use proto::event::{AssistantTurn, Event, EventKind, EventStream, Part, ReasoningBlock, Source};
+use proto::event::{
+    AssistantTurn, Event, EventKind, EventStream, Part, ReasoningBlock, Source, StreamFrame,
+};
 use proto::{BotId, SourceId};
 use serde_json::json;
 
@@ -868,6 +870,352 @@ fn compute_bot_policy_patch_strips_offline_previous_workspace_node_group() -> Te
             "ext_workspace_ws".to_owned(),
             "ext_todo_todo".to_owned(),
         ])
+    );
+    Ok(())
+}
+
+#[test]
+fn open_running_bot_anchors_live_clock_on_current_turn_not_yesterday_reply() -> TestResult {
+    const DAY_MS: i64 = 86_400_000;
+    let t_yesterday: i64 = 1_700_000_000_000;
+    let t_today: i64 = t_yesterday + DAY_MS;
+
+    let mut detail = sample_bot_detail(BotRunState::Running);
+    detail.updated_at_ms = t_today + 3_000;
+    let mut thread = BotThreadState::new(detail, "control:homie-mac".to_owned());
+
+    // Live frame arrives during `events_before` await before historical page returns.
+    assert!(thread.apply_stream_frame(
+        42,
+        &StreamFrame::CapabilityCall {
+            call_id: "c-live".to_owned(),
+            name: "ext_mcp__notion-query-data-sources".to_owned(),
+            args: json!({ "query": "work" }),
+        },
+    ));
+
+    let page = vec![
+        bot_event(
+            10,
+            None,
+            EventKind::User {
+                parts: vec![Part::text("昨日巡检")],
+            },
+            t_yesterday,
+        )?,
+        bot_event(
+            11,
+            None,
+            EventKind::Assistant(AssistantTurn {
+                reasoning: vec![],
+                parts: vec![Part::text("昨日总结完毕")],
+                calls: vec![],
+            }),
+            t_yesterday + 10_000,
+        )?,
+        bot_event(
+            12,
+            None,
+            EventKind::User {
+                parts: vec![Part::text("今日巡检")],
+            },
+            t_today,
+        )?,
+        bot_event(
+            13,
+            None,
+            EventKind::Assistant(AssistantTurn {
+                reasoning: vec![reasoning("querying notion")],
+                parts: vec![],
+                calls: vec![call("c-1", "ext_mcp__notion-search", "工作记录")],
+            }),
+            t_today + 1_500,
+        )?,
+        cap_ok(14, "c-1", "ok", t_today + 2_200)?,
+    ];
+    let _ = thread.ingest_events(&page, Some(true));
+
+    let snap = thread.snapshot();
+    let live = snap
+        .live_process
+        .as_ref()
+        .ok_or("expected active merged live process block")?;
+    assert_eq!(
+        live.started_at_ms,
+        Some(t_today),
+        "live clock must anchor on today's User event, never yesterday's visible reply"
+    );
+    assert_eq!(live.items.len(), 3);
+
+    // Scrolling up to load an even older history page while streaming must never touch
+    // `live_text` or rewind `live_process.started_at_ms`.
+    assert!(thread.apply_stream_frame(
+        42,
+        &StreamFrame::Text {
+            text: "正在汇总今日工作记录".to_owned(),
+        },
+    ));
+    let older_page = vec![
+        bot_event(
+            1,
+            None,
+            EventKind::User {
+                parts: vec![Part::text("上周巡检")],
+            },
+            t_yesterday - 7 * DAY_MS,
+        )?,
+        bot_event(
+            2,
+            None,
+            EventKind::Assistant(AssistantTurn {
+                reasoning: vec![],
+                parts: vec![Part::text("上周总结完毕")],
+                calls: vec![],
+            }),
+            t_yesterday - 7 * DAY_MS + 5_000,
+        )?,
+    ];
+    let _ = thread.ingest_events(&older_page, Some(false));
+
+    let after_scroll = thread.snapshot();
+    assert_eq!(after_scroll.live_text, "正在汇总今日工作记录");
+    assert_eq!(
+        after_scroll.live_process.and_then(|b| b.started_at_ms),
+        Some(t_today),
+        "older history pagination must not clobber live clock"
+    );
+    Ok(())
+}
+
+#[test]
+fn idle_bot_history_does_not_leak_yesterday_reply_clock_into_next_day_wake() -> TestResult {
+    const DAY_MS: i64 = 86_400_000;
+    let t_yesterday: i64 = 1_700_000_000_000;
+    let t_today: i64 = t_yesterday + DAY_MS;
+
+    let mut idle_detail = sample_bot_detail(BotRunState::Idle);
+    idle_detail.updated_at_ms = t_yesterday + 10_000;
+    let mut thread = BotThreadState::new(idle_detail, "control:homie-mac".to_owned());
+    let _ = thread.ingest_events(
+        &[
+            bot_event(
+                10,
+                None,
+                EventKind::User {
+                    parts: vec![Part::text("昨日任务")],
+                },
+                t_yesterday,
+            )?,
+            bot_event(
+                11,
+                None,
+                EventKind::Assistant(AssistantTurn {
+                    reasoning: vec![],
+                    parts: vec![Part::text("昨日已完成")],
+                    calls: vec![],
+                }),
+                t_yesterday + 10_000,
+            )?,
+        ],
+        Some(false),
+    );
+
+    thread.update_live_summary(None, None, BotRunState::Running, None, t_today);
+    assert!(thread.apply_stream_frame(
+        9,
+        &StreamFrame::Reasoning {
+            text: "starting today's task".to_owned(),
+        },
+    ));
+    let before_user = thread
+        .snapshot()
+        .live_process
+        .and_then(|b| b.started_at_ms)
+        .ok_or("expected live start timestamp")?;
+    assert!(
+        before_user > t_yesterday + 60_000,
+        "woken idle Bot must never inherit yesterday's reply timestamp ({before_user})"
+    );
+
+    let _ = thread.ingest_live_event(&bot_event(
+        12,
+        None,
+        EventKind::User {
+            parts: vec![Part::text("今日定时任务")],
+        },
+        t_today,
+    )?);
+    assert_eq!(
+        thread.snapshot().live_process.and_then(|b| b.started_at_ms),
+        Some(t_today),
+        "live User event must anchor the newly woken turn cleanly"
+    );
+    Ok(())
+}
+
+#[test]
+fn idle_bot_history_does_not_merge_yesterday_orphan_into_next_day_live_block() -> TestResult {
+    const DAY_MS: i64 = 86_400_000;
+    let t_yesterday: i64 = 1_700_000_000_000;
+    let t_today: i64 = t_yesterday + DAY_MS;
+
+    let mut orphan_detail = sample_bot_detail(BotRunState::Idle);
+    orphan_detail.updated_at_ms = t_yesterday + 5_000;
+    let mut thread = BotThreadState::new(orphan_detail, "control:homie-mac".to_owned());
+    let _ = thread.ingest_events(
+        &[
+            bot_event(
+                20,
+                None,
+                EventKind::User {
+                    parts: vec![Part::text("昨日纯工具汇报")],
+                },
+                t_yesterday,
+            )?,
+            bot_event(
+                21,
+                None,
+                EventKind::Assistant(AssistantTurn {
+                    reasoning: vec![],
+                    parts: vec![],
+                    calls: vec![call("c-old", "talk", "foreground")],
+                }),
+                t_yesterday + 2_000,
+            )?,
+            cap_ok(22, "c-old", "delivered", t_yesterday + 2_100)?,
+        ],
+        Some(false),
+    );
+
+    thread.update_live_summary(None, None, BotRunState::Running, None, t_today);
+    assert!(thread.apply_stream_frame(
+        10,
+        &StreamFrame::Reasoning {
+            text: "today's fresh turn".to_owned(),
+        },
+    ));
+    let snap = thread.snapshot();
+    assert_eq!(
+        snap.messages.len(),
+        2,
+        "yesterday's completed tool-only orphan must remain in history instead of merging into today's live block"
+    );
+    let live = snap.live_process.ok_or("expected today's live block")?;
+    assert_eq!(live.items.len(), 1);
+    assert!(
+        live.started_at_ms
+            .is_some_and(|ts| ts > t_yesterday + 60_000),
+        "today's live block must not inherit yesterday's orphan started_at_ms ({:?})",
+        live.started_at_ms
+    );
+    Ok(())
+}
+
+#[test]
+fn live_intermediate_beat_advances_clock_and_terminal_reply_clears_anchor() -> TestResult {
+    let mut thread = BotThreadState::new(
+        sample_bot_detail(BotRunState::Running),
+        "control:homie-mac".to_owned(),
+    );
+    let _ = thread.ingest_live_event(&bot_event(
+        1,
+        None,
+        EventKind::User {
+            parts: vec![Part::text("查一下状态")],
+        },
+        10_000,
+    )?);
+    assert!(thread.apply_stream_frame(
+        5,
+        &StreamFrame::Reasoning {
+            text: "beat 1 thinking".to_owned(),
+        },
+    ));
+    assert_eq!(
+        thread.snapshot().live_process.and_then(|b| b.started_at_ms),
+        Some(10_000)
+    );
+
+    // Intermediate visible beat WITH calls advances Beat 2's clock anchor to 15_000.
+    let _ = thread.ingest_live_event(&bot_event(
+        2,
+        None,
+        EventKind::Assistant(AssistantTurn {
+            reasoning: vec![reasoning("beat 1 thinking")],
+            parts: vec![Part::text("我先调用工具核对一下")],
+            calls: vec![call("c1", "ext_ws__exec", "status")],
+        }),
+        15_000,
+    )?);
+    assert_eq!(
+        thread.snapshot().live_process.and_then(|b| b.started_at_ms),
+        Some(15_000)
+    );
+
+    // Terminal no-call final reply clears live block and leaves no stale anchor.
+    let _ = thread.ingest_live_event(&cap_ok(3, "c1", "ok", 16_000)?);
+    let _ = thread.ingest_live_event(&bot_event(
+        4,
+        None,
+        EventKind::Assistant(AssistantTurn {
+            reasoning: vec![],
+            parts: vec![Part::text("状态全部正常")],
+            calls: vec![],
+        }),
+        25_000,
+    )?);
+    assert!(thread.snapshot().live_process.is_none());
+    Ok(())
+}
+
+#[test]
+fn project_bot_timeline_does_not_bleed_terminal_assistant_timestamp_into_subsequent_turn()
+-> TestResult {
+    const DAY_MS: i64 = 86_400_000;
+    let t_yesterday: i64 = 1_700_000_000_000;
+    let t_today: i64 = t_yesterday + DAY_MS;
+
+    let events = vec![
+        bot_event(
+            1,
+            None,
+            EventKind::User {
+                parts: vec![Part::text("昨日")],
+            },
+            t_yesterday,
+        )?,
+        bot_event(
+            2,
+            None,
+            EventKind::Assistant(AssistantTurn {
+                reasoning: vec![],
+                parts: vec![Part::text("昨日完毕")],
+                calls: vec![],
+            }),
+            t_yesterday + 5_000,
+        )?,
+        // Even if a subsequent Assistant event appears without an intervening User event,
+        // yesterday's terminal reply timestamp must not bleed into its duration.
+        bot_event(
+            3,
+            None,
+            EventKind::Assistant(AssistantTurn {
+                reasoning: vec![reasoning("fresh step")],
+                parts: vec![Part::text("今日汇报")],
+                calls: vec![],
+            }),
+            t_today,
+        )?,
+    ];
+
+    let msgs = project_bot_timeline(&events, Some("control:homie"), |_| None);
+    let today_block = msgs[2]
+        .process
+        .as_ref()
+        .ok_or("expected reasoning block on today's message")?;
+    assert_eq!(
+        today_block.duration_ms, None,
+        "terminal assistant timestamp from prior turn must never produce a multi-hour duration"
     );
     Ok(())
 }

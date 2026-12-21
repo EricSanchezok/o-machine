@@ -55,6 +55,9 @@ pub struct BotThreadState {
     live_reasoning_seq: u64,
     live_text: String,
     has_more_history: bool,
+    /// Highest committed event ID observed while this Bot was NOT `Running`, preventing a
+    /// previous completed turn's trailing tool-only orphan from merging into a newly woken turn.
+    idle_watermark_event_id: Option<u64>,
 }
 
 impl BotThreadState {
@@ -77,6 +80,7 @@ impl BotThreadState {
             live_reasoning_seq: 0,
             live_text: String::new(),
             has_more_history: false,
+            idle_watermark_event_id: None,
         }
     }
 
@@ -209,31 +213,32 @@ impl BotThreadState {
             });
     }
 
-    /// Ingests persisted `Timeline::Bot` events (history page or live `EventAppended`) and returns
-    /// any uncached or soon-expiring `BlobId`s requiring `blob.presign` hydration.
+    /// Ingests a historical, initial-open, or reconnect `events_before` page of `Timeline::Bot`
+    /// events without allowing historical assistant timestamps to overwrite the live turn clock.
     pub fn ingest_events(&mut self, events: &[Event], has_more: Option<bool>) -> Vec<BlobId> {
-        let mut saw_user = false;
-        let mut saw_assistant = false;
-        let mut committed_call_ids = HashSet::new();
-        let mut latest_visible_assistant_ts: Option<i64> = None;
+        let prev_max_id = self.committed.keys().next_back().copied();
+        let mut tail_saw_user = false;
+        let mut tail_saw_assistant = false;
+        let mut tail_saw_visible_assistant = false;
+        let mut tail_committed_call_ids = HashSet::new();
 
         for ev in events {
-            match &ev.kind {
-                EventKind::User { .. } => saw_user = true,
-                EventKind::Assistant(turn) => {
-                    saw_assistant = true;
-                    for call in &turn.calls {
-                        committed_call_ids.insert(call.call_id.clone());
+            let is_tail = prev_max_id.is_none_or(|max_id| ev.id > max_id);
+            if is_tail {
+                match &ev.kind {
+                    EventKind::User { .. } => tail_saw_user = true,
+                    EventKind::Assistant(turn) => {
+                        tail_saw_assistant = true;
+                        if turn.parts.iter().any(is_visible_part) {
+                            tail_saw_visible_assistant = true;
+                        }
+                        for call in &turn.calls {
+                            tail_committed_call_ids.insert(call.call_id.clone());
+                        }
                     }
-                    if turn.parts.iter().any(is_visible_part) {
-                        latest_visible_assistant_ts = Some(
-                            latest_visible_assistant_ts
-                                .map_or(ev.created_at, |prev| prev.max(ev.created_at)),
-                        );
+                    EventKind::CapabilityResult { call_id, .. } => {
+                        tail_committed_call_ids.insert(call_id.clone());
                     }
-                }
-                EventKind::CapabilityResult { call_id, .. } => {
-                    committed_call_ids.insert(call_id.clone());
                 }
             }
             self.committed.insert(ev.id, ev.clone());
@@ -242,20 +247,38 @@ impl BotThreadState {
         if let Some(more) = has_more {
             self.has_more_history = more;
         }
-        if saw_user {
+        if tail_saw_user {
             self.optimistic_user = None;
         }
-        if saw_assistant || !committed_call_ids.is_empty() {
-            self.prune_committed_live_items(saw_assistant, &committed_call_ids);
+        if tail_saw_assistant || !tail_committed_call_ids.is_empty() {
+            self.prune_committed_live_items(tail_saw_assistant, &tail_committed_call_ids);
         }
-        if let Some(ts) = latest_visible_assistant_ts {
-            self.live_text.clear();
-            self.live_reasoning_started = None;
-            // Advance the live clock anchor to the just-committed narrative text beat so the
-            // next work block counts cleanly from 0s instead of reusing the prior beat's start.
-            self.live_turn_started_at_ms = Some(ts);
-            if let Some(ref mut block) = self.live_process {
-                block.started_at_ms = Some(ts);
+
+        if self.detail.status != BotRunState::Running {
+            self.idle_watermark_event_id = self.committed.keys().next_back().copied();
+            self.live_turn_started_at_ms = None;
+        } else if prev_max_id.is_none() || tail_saw_user || tail_saw_assistant {
+            if prev_max_id.is_some() && tail_saw_visible_assistant {
+                self.live_text.clear();
+                self.live_reasoning_started = None;
+            }
+            if let Some(anchor) = self.active_turn_clock_anchor_ms() {
+                self.live_turn_started_at_ms = Some(anchor);
+                if let Some(ref mut block) = self.live_process {
+                    block.started_at_ms = Some(anchor);
+                }
+            } else if prev_max_id.is_some()
+                && tail_saw_assistant
+                && self.latest_event_is_terminal_assistant()
+            {
+                self.live_turn_started_at_ms = None;
+                if self
+                    .live_process
+                    .as_ref()
+                    .is_some_and(|block| block.last_error.is_none())
+                {
+                    self.live_process = None;
+                }
             }
         }
 
@@ -263,9 +286,68 @@ impl BotThreadState {
         self.collect_uncached_blobs(events)
     }
 
+    /// Ingests one live `Signal::EventAppended` for this Bot, resetting or advancing the active
+    /// work-block clock strictly from the newly committed causal boundary.
+    pub fn ingest_live_event(&mut self, event: &Event) -> Vec<BlobId> {
+        self.committed.insert(event.id, event.clone());
+        let is_user = matches!(event.kind, EventKind::User { .. });
+
+        match &event.kind {
+            EventKind::User { .. } => {
+                self.optimistic_user = None;
+                self.live_turn_started_at_ms = Some(event.created_at);
+                if let Some(ref mut block) = self.live_process {
+                    block.started_at_ms = Some(event.created_at);
+                }
+            }
+            EventKind::Assistant(turn) => {
+                let committed_call_ids: HashSet<String> =
+                    turn.calls.iter().map(|c| c.call_id.clone()).collect();
+                self.prune_committed_live_items(true, &committed_call_ids);
+                if turn.parts.iter().any(is_visible_part) {
+                    self.live_text.clear();
+                    self.live_reasoning_started = None;
+                    if turn.calls.is_empty() {
+                        // Terminal assistant reply: never carry its timestamp into a future turn.
+                        self.live_turn_started_at_ms = None;
+                        if self
+                            .live_process
+                            .as_ref()
+                            .is_some_and(|block| block.last_error.is_none())
+                        {
+                            self.live_process = None;
+                        }
+                    } else {
+                        // Intermediate narrative beat with continuing tool calls: advance the
+                        // next work block's clock anchor cleanly to this beat.
+                        self.live_turn_started_at_ms = Some(event.created_at);
+                        if let Some(ref mut block) = self.live_process {
+                            block.started_at_ms = Some(event.created_at);
+                        }
+                    }
+                }
+            }
+            EventKind::CapabilityResult { call_id, .. } => {
+                let committed_call_ids = HashSet::from([call_id.clone()]);
+                self.prune_committed_live_items(false, &committed_call_ids);
+            }
+        }
+
+        if !is_user && self.detail.status != BotRunState::Running {
+            self.idle_watermark_event_id = self.committed.keys().next_back().copied();
+            self.live_turn_started_at_ms = None;
+        }
+
+        self.rebuild_projected_committed();
+        self.collect_uncached_blobs(std::slice::from_ref(event))
+    }
+
     /// Applies one live `Signal::Stream` frame for this Bot and returns `true` when visible state changed.
     pub fn apply_stream_frame(&mut self, turn_id: u64, frame: &StreamFrame) -> bool {
-        if turn_id > 0 && self.live_turn_id != Some(turn_id) {
+        if turn_id > 0
+            && self.live_turn_id != Some(turn_id)
+            && !matches!(frame, StreamFrame::End { .. })
+        {
             let now_ms = now_epoch_ms();
             self.live_turn_id = Some(turn_id);
             let started_at_ms = self.live_turn_started_at_ms.unwrap_or(now_ms);
@@ -347,8 +429,18 @@ impl BotThreadState {
         let is_active = self.detail.status == BotRunState::Running
             || self.live_process.is_some()
             || !self.live_text.is_empty();
+        let can_merge_orphan = self.idle_watermark_event_id.is_none_or(|wm| {
+            messages
+                .last()
+                .and_then(|msg| msg.event_id)
+                .is_some_and(|id| id > wm)
+        });
         let mut live_process = if is_active {
-            merge_orphan_process_into_live(&mut messages, self.live_process.clone())
+            if can_merge_orphan {
+                merge_orphan_process_into_live(&mut messages, self.live_process.clone())
+            } else {
+                self.live_process.clone()
+            }
         } else {
             None
         };
@@ -385,6 +477,40 @@ impl BotThreadState {
             && self.committed.values().next_back().is_some_and(
                 |ev| matches!(&ev.kind, EventKind::Assistant(turn) if turn.calls.is_empty()),
             )
+    }
+
+    /// Derives the start timestamp of the currently active work block strictly from the active
+    /// turn's committed tail (never crossing back before the latest `User` event, a terminal
+    /// no-call `Assistant` reply, or `idle_watermark_event_id`).
+    fn active_turn_clock_anchor_ms(&self) -> Option<i64> {
+        let watermark = self.idle_watermark_event_id;
+        let tail: Vec<&Event> = self
+            .committed
+            .values()
+            .filter(|ev| watermark.is_none_or(|wm| ev.id > wm))
+            .collect();
+        let last = *tail.last()?;
+        if matches!(&last.kind, EventKind::Assistant(turn) if turn.calls.is_empty()) {
+            return None;
+        }
+
+        let start_idx = tail
+            .iter()
+            .rposition(|ev| matches!(ev.kind, EventKind::User { .. }))
+            .unwrap_or(0);
+        let turn_slice = &tail[start_idx..];
+
+        for ev in turn_slice.iter().rev() {
+            if let EventKind::Assistant(turn) = &ev.kind
+                && turn.parts.iter().any(is_visible_part)
+            {
+                if turn.calls.is_empty() {
+                    return None;
+                }
+                return Some(ev.created_at);
+            }
+        }
+        turn_slice.first().map(|ev| ev.created_at)
     }
 
     pub(crate) fn committed_events(&self) -> Vec<Event> {
@@ -527,6 +653,7 @@ impl BotThreadState {
         self.live_turn_started_at_ms = None;
         self.live_step_started.clear();
         self.live_reasoning_started = None;
+        self.idle_watermark_event_id = self.committed.keys().next_back().copied();
         if let Some(ref mut block) = self.live_process {
             if block.last_error.is_none() {
                 self.live_process = None;
@@ -822,7 +949,11 @@ pub fn project_bot_timeline(
                 }
 
                 pending.push_calls(ev.id, &turn.calls, ev.created_at);
-                prev_event_ts_ms = Some(ev.created_at);
+                prev_event_ts_ms = if turn.calls.is_empty() {
+                    None
+                } else {
+                    Some(ev.created_at)
+                };
             }
             EventKind::CapabilityResult {
                 call_id,
