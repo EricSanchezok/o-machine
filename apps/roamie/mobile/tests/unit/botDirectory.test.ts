@@ -30,6 +30,12 @@ test('unique names stay readable and duplicate names remain distinguishable', ()
   assert.equal(botDisplayNames([atlas]).get('atlas'), 'Atlas');
 });
 
+test('the main conversation cannot be confused with a Bot of the same name', () => {
+  const names = botDisplayNames([river, { ...atlas, name: '主对话' }], '主对话');
+  assert.equal(names.get('river'), 'River');
+  assert.equal(names.get('atlas'), '主对话 · atlas');
+});
+
 test('apply newer roster activity in place without changing page membership', () => {
   const distant = { ...river, bot_id: 'distant' };
   assert.deepEqual(botDirectoryRows([river, atlas], [idle, distant]), [river, idle]);

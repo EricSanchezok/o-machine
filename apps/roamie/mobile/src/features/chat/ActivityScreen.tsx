@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { botDisplayNames } from '../../bridge/botDirectory';
 import type { ActiveHome, Bot } from '../../bridge/types';
 import { BotsIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
@@ -26,6 +27,7 @@ export function ActivityScreen({
   showMessage: (eventId: string) => void;
 }) {
   const { t, language } = useLanguage();
+  const names = botDisplayNames(home.bots);
   const turns = placeTurns(home.session);
   const quote = quoteLookup(home.session.messages, t);
   return (
@@ -50,7 +52,7 @@ export function ActivityScreen({
               key={bot.bot_id}
               disclosure
               icon={BotsIcon}
-              title={bot.name}
+              title={names.get(bot.bot_id) ?? bot.name}
               titleLines={2}
               detailLines={2}
               detail={[t(bot.status), bot.status_note, formatMoment(bot.updated_at_ms, language)]

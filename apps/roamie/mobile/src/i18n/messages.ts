@@ -145,6 +145,7 @@ export const messages = {
   uploadFailed: ['Attachment upload failed', '附件上传失败'],
   retryUpload: ['Retry upload', '重试上传'],
   progress: ['Uploading {percent}%', '正在上传 {percent}%'],
+  discardSelection: ['Leave and remove unsent attachments?', '离开并移除未发送的附件？'],
   discardMessage: ['Discard this unsent message and its attachments?', '放弃这条待发消息和附件？'],
   interrupted: ['Interrupted', '已中断'],
   readOnly: ['Read only · Messages belong to another channel', '只读 · 消息来自其他频道'],

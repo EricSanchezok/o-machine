@@ -6,6 +6,8 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'r
 import { native } from '../../../bridge/client';
 import { Editor } from '../../../bridge/editor';
 import { ReportFailure } from '../../../bridge/operations';
+import type { LocalFile } from '../../../bridge/types';
+import { DraftFiles } from './draftFiles';
 
 export function useEditor(instance: string, bot: string | null) {
   const report = useContext(ReportFailure);
@@ -13,6 +15,9 @@ export function useEditor(instance: string, bot: string | null) {
   useEffect(() => {
     reportRef.current = report;
   }, [report]);
+  const [files, setFiles] = useState<LocalFile[]>([]);
+  const [attachments] = useState(() => new DraftFiles((id) => native.releaseFile(id), setFiles));
+  useEffect(() => attachments.mount(), [attachments]);
   const [saveFailed, setSaveFailed] = useState(false);
   const editor = useMemo(
     () => new Editor(native, instance, bot, () => setSaveFailed(true)),
@@ -61,16 +66,44 @@ export function useEditor(instance: string, bot: string | null) {
   }, [reload]);
   const update = useCallback(
     (fields: { text?: string; replyTo?: string | null }) => {
-      if (latest.current.locked || !latest.current.ready) return;
+      if (!latest.current.ready || latest.current.locked || attachments.inFlight) return;
       const next = { ...latest.current, ...fields };
+      if (!editor.update({ text: next.text, replyTo: next.replyTo })) return;
       latest.current = next;
       setValue(next);
-      editor.update({ text: next.text, replyTo: next.replyTo });
     },
-    [editor],
+    [editor, attachments],
   );
   const reply = useCallback((replyTo: string) => update({ replyTo }), [update]);
+  async function send(generation: string, original: boolean, onSent: () => void) {
+    const ids = attachments.beginSend();
+    let sentRevision: string | undefined;
+    let consumed = false;
+    try {
+      await editor.submit((revision) => {
+        sentRevision = revision;
+        return native.submit(generation, bot, revision, latest.current.locked ? [] : ids, original);
+      });
+      consumed = true;
+      if (attachments.mounted) onSent();
+    } finally {
+      // A lost receipt can still mean the native editor has reserved the
+      // submitted instruction. Never attach those files to a different send.
+      try {
+        if (sentRevision && attachments.mounted) {
+          const draft = await reload();
+          if (draft && (draft.awaitingReceipt || draft.revision !== sentRevision)) consumed = true;
+        }
+      } finally {
+        attachments.finishSend(consumed);
+      }
+    }
+  }
+
   return {
+    attachments,
+    files,
+    send,
     editor,
     reload,
     text: value.text,

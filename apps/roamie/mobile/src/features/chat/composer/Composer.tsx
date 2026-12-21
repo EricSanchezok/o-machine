@@ -10,14 +10,14 @@ import Paperclip from 'lucide-react-native/icons/paperclip';
 import Plus from 'lucide-react-native/icons/plus';
 import Reply from 'lucide-react-native/icons/reply';
 import Square from 'lucide-react-native/icons/square';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Keyboard, useWindowDimensions, View } from 'react-native';
 import Animated, { FadeIn, ZoomIn } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { native } from '../../../bridge/client';
-import { draftTextLimit, type Editor } from '../../../bridge/editor';
+import { draftTextLimit } from '../../../bridge/editor';
 import { useCommand } from '../../../bridge/operations';
-import type { Draft, InputSource, LocalFile } from '../../../bridge/types';
+import type { InputSource } from '../../../bridge/types';
 import { Action, Row } from '../../../design/primitives/Action';
 import { AnchoredMenu } from '../../../design/primitives/AnchoredMenu';
 import { useDialog } from '../../../design/primitives/Dialog';
@@ -41,22 +41,16 @@ import type { QuotePreview } from '../timeline/messageText';
 import { DraftAttachments, draftPhotos } from './DraftAttachments';
 import { PushToTalk, type RecordingOptions, type RecordingState } from './PushToTalk';
 
-type ComposerProps = {
+import type { useEditor } from './useEditor';
+
+type ComposerProps = ReturnType<typeof useEditor> & {
   generation: string;
   bot: string | null;
-  editor: Editor;
   placeholder: string;
   submitted: () => void;
   control: boolean;
-  text: string;
-  change: (text: string) => void;
   quote?: QuotePreview;
-  unquote: () => void;
-  reload: () => Promise<Draft | undefined>;
   canSubmit: boolean;
-  ready: boolean;
-  saveFailed: boolean;
-  locked: boolean;
   recordingOptions?: RecordingOptions;
   locateQuote?: () => void;
   focusRequest?: number;
@@ -74,7 +68,7 @@ export function Composer(props: ComposerProps) {
   const { t } = useLanguage();
   const showDialog = useDialog();
   const { busy, run } = useCommand();
-  const [files, setFiles] = useState<LocalFile[]>([]);
+  const { files, attachments } = props;
   // The strip moves into a review sheet in compact layouts. Its selected
   // image must survive that move and rebind to the current generation.
   const [viewer, setViewer] = useState<SelectedPhoto>();
@@ -84,16 +78,6 @@ export function Composer(props: ComposerProps) {
   const [picking, setPicking] = useState(false);
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
   const recording = recordingState !== 'idle';
-  const owned = useMemo(() => new Set<string>(), []);
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      for (const id of owned) native.releaseFile(id);
-      owned.clear();
-    };
-  }, [owned]);
   const selection = [
     quote && t('reply'),
     files.length > 0 && t('selectedFiles', { count: files.length }),
@@ -115,57 +99,16 @@ export function Composer(props: ComposerProps) {
     setSheet(undefined);
     void run(async () => {
       setPicking(true);
-      const received = await native.pick(source).finally(() => {
-        if (mounted.current) setPicking(false);
-      });
-      for (const file of received) {
-        if (mounted.current) owned.add(file.id);
-        else native.releaseFile(file.id);
+      try {
+        attachments.add(await native.pick(source));
+      } finally {
+        setPicking(false);
       }
-      if (mounted.current) setFiles((previous) => previous.concat(received));
     });
-  }
-
-  function remove(file: LocalFile) {
-    if (!owned.delete(file.id)) return;
-    native.releaseFile(file.id);
-    setFiles((previous) => previous.filter((item) => item.id !== file.id));
   }
 
   function submit() {
-    void run(async () => {
-      // Transfer ownership synchronously, before even flushing the editor.
-      // Unmount may release unsent files but must not race native staging.
-      const ids = locked ? [] : files.map((file) => file.id);
-      for (const id of ids) owned.delete(id);
-      let consumed = false;
-      let submittedRevision: string | undefined;
-      try {
-        try {
-          await editor.submit((revision) => {
-            submittedRevision = revision;
-            return native.submit(generation, bot, revision, ids, original);
-          });
-          consumed = true;
-          if (mounted.current) props.submitted();
-        } finally {
-          if (submittedRevision && mounted.current) {
-            // A reserved instruction owns the uploads even if its receipt was lost.
-            const draft = await props.reload();
-            if (draft && (draft.awaitingReceipt || draft.revision !== submittedRevision))
-              consumed = true;
-          }
-        }
-      } finally {
-        if (consumed || !mounted.current) {
-          for (const id of ids) native.releaseFile(id);
-          if (mounted.current)
-            setFiles((current) => current.filter((file) => !ids.includes(file.id)));
-        } else {
-          for (const id of ids) owned.add(id);
-        }
-      }
-    });
+    void run(() => props.send(generation, original, props.submitted));
   }
 
   function reviewSelection() {
@@ -195,7 +138,7 @@ export function Composer(props: ComposerProps) {
           }}
           original={original}
           changeOriginal={setOriginal}
-          remove={remove}
+          remove={(file) => attachments.remove(file)}
           disabled={disabled}
         />
       )}

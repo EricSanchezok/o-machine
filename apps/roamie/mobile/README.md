@@ -68,7 +68,7 @@ Use the system text scale and keep 48 logical units available for each adjacent 
 
 Device preferences control English or Simplified Chinese and light or dark presentation. Follow the system by default. Localize dates, durations, amounts and all user-facing system entries. Keep received messages, server names and identifiers intact.
 
-A confirmed Bot send keeps its recipient while you navigate. A system share leaves the Bot editor and current timeline intact. Reopening an editor waits for that recipient's previous submission to finish. A missing receipt leaves a retryable draft. [The delivery decision](../../../docs/decisions/0072-roamie-confirmed-bot-delivery.md) explains which operations end when a page closes.
+A confirmed Bot send keeps its recipient while you navigate. A system share opens over the current conversation. Cancelling it preserves the unsent selection. Back asks before discarding selected Bot attachments. Once a send starts, its private files stay available until the delivery settles. Reopening an editor waits for that recipient's previous submission to finish. A missing receipt leaves a retryable draft. [The delivery decision](../../../docs/decisions/0072-roamie-confirmed-bot-delivery.md) explains which operations end when a page closes.
 
 ## Notifications
 
@@ -176,6 +176,13 @@ Run the [gesture test](tests/e2e/android_chat_gestures.py) from a paired, portra
 ```sh
 python3 tests/e2e/android_chat_gestures.py --serial "$serial" --machine "$display_name" \
   --message "$short_answer" --photo "$image_filename" --artifacts "$capture_directory"
+```
+
+Run the [Bot attachment test](tests/e2e/android_bot_attachments.py) with a paired test machine. Open an idle Bot from its directory and select a synthetic photo with no accompanying text. The test cancels a system share, checks both Back actions, then sends the photo and immediately leaves. It verifies the picture and the matching reply after reopening the Bot.
+
+```sh
+python3 tests/e2e/android_bot_attachments.py --serial "$serial" --bot "$bot_name" \
+  --photo "$image_filename" --artifacts "$capture_directory"
 ```
 
 Run the [read-only channel test](tests/e2e/android_channels.py) from the paired main screen in portrait. Use a second source with 51–100 short, unique synthetic messages. Its last message should quote the first. Supply that source, the first text in the newest 50 messages and the quoted text. The test checks the missing reference, reading position during pagination, resolved quote and both return paths.

@@ -6,9 +6,10 @@ import type { Bot } from './types';
 
 // A name is sufficient in a list unless two recipients share it. Calls
 // and stored selections always use the original ID, including after a rename.
-export function botDisplayNames(bots: readonly Bot[]) {
+export function botDisplayNames(bots: readonly Bot[], reservedName?: string) {
   const labels = new Map(bots.map((bot) => [bot.bot_id, bot.name]));
   const counts = new Map<string, number>();
+  if (reservedName) counts.set(reservedName, 1);
   for (const name of labels.values()) counts.set(name, (counts.get(name) ?? 0) + 1);
   for (const [id, name] of labels) {
     if (!name || counts.get(name) !== 1) labels.set(id, name ? [name, id].join(' · ') : id);

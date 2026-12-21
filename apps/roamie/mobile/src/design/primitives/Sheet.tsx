@@ -16,9 +16,6 @@ import {
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   Easing,
-  FadeIn,
-  SlideInDown,
-  SlideInLeft,
   useAnimatedStyle,
   useSharedValue,
   withTiming,
@@ -51,6 +48,15 @@ export function Sheet({
   const { width, height } = useWindowDimensions();
   const distance = useSharedValue(0);
   const travel = side ? Math.min(width * 0.86, 400) : height;
+  // Animate relative to the live layout. A directory or preview can change
+  // the sheet's height while it enters, before its safe-area padding settles.
+  const extent = useSharedValue(travel);
+  const entrance = useSharedValue(reduceMotion ? 1 : 0);
+  useEffect(() => {
+    entrance.value = reduceMotion
+      ? 1
+      : withTiming(1, { duration: motion.settle, easing: Easing.out(Easing.cubic) });
+  }, [entrance, reduceMotion]);
   const canDismiss = !!dismiss;
   useEffect(() => {
     if (!canDismiss) distance.value = 0;
@@ -74,10 +80,13 @@ export function Sheet({
         },
       );
     });
-  const slide = useAnimatedStyle(() => ({
-    transform: side ? [{ translateX: -distance.value }] : [{ translateY: distance.value }],
+  const slide = useAnimatedStyle(() => {
+    const offset = distance.value + (1 - entrance.value) * extent.value;
+    return { transform: side ? [{ translateX: -offset }] : [{ translateY: offset }] };
+  });
+  const shade = useAnimatedStyle(() => ({
+    opacity: entrance.value * Math.max(0, 1 - distance.value / travel),
   }));
-  const shade = useAnimatedStyle(() => ({ opacity: Math.max(0, 1 - distance.value / travel) }));
   const header = (
     <GestureDetector gesture={drag}>
       <View collapsable={false}>
@@ -115,13 +124,9 @@ export function Sheet({
       </View>
     </GestureDetector>
   );
-  const enter = side ? SlideInLeft : SlideInDown;
   return (
     <Overlay dismiss={dismiss}>
-      <Animated.View
-        entering={reduceMotion ? undefined : FadeIn.duration(motion.fade)}
-        style={[StyleSheet.absoluteFill, { backgroundColor: colors.scrim }, shade]}
-      />
+      <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: colors.scrim }, shade]} />
       <KeyboardAvoidingView
         style={{ flex: 1, justifyContent: 'flex-end' }}
         behavior={Platform.OS === 'ios' || keyboard ? 'padding' : undefined}
@@ -134,11 +139,9 @@ export function Sheet({
           style={StyleSheet.absoluteFill}
         />
         <Animated.View
-          entering={
-            reduceMotion
-              ? undefined
-              : enter.duration(motion.settle).easing(Easing.out(Easing.cubic))
-          }
+          onLayout={({ nativeEvent: { layout } }) => {
+            extent.value = side ? layout.width : layout.height;
+          }}
           accessibilityViewIsModal
           style={[
             {

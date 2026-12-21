@@ -7,6 +7,7 @@ import Plus from 'lucide-react-native/icons/plus';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { useEffect, useState } from 'react';
 import { useWindowDimensions, View } from 'react-native';
+import { botDisplayNames } from '../../bridge/botDirectory';
 import { request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
 import { useCommand } from '../../bridge/operations';
@@ -50,6 +51,7 @@ export function BotsScreen({
 
   const directory = useBotDirectory(home, closed, query);
   const { bots, hasMore, loadingMore, loadMore } = directory;
+  const names = botDisplayNames([...home.bots, ...bots]);
   return (
     <Page
       title={t('bots')}
@@ -99,7 +101,7 @@ export function BotsScreen({
           {bots.map((bot) => (
             <Row
               key={bot.bot_id}
-              title={bot.name}
+              title={names.get(bot.bot_id) ?? bot.name}
               titleLines={2}
               detailLines={2}
               onPress={() => open(bot)}

@@ -3,8 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import ChevronLeft from 'lucide-react-native/icons/chevron-left';
-import type { ReactNode } from 'react';
-import { KeyboardAvoidingView, Platform, ScrollView, View } from 'react-native';
+import { type ReactNode, useEffect, useEffectEvent } from 'react';
+import { BackHandler, KeyboardAvoidingView, Platform, ScrollView, View } from 'react-native';
 import Animated, { FadeIn } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLanguage } from '../../i18n/Language';
@@ -13,6 +13,21 @@ import { motion, radius, size, space } from '../tokens';
 import { Action } from './Action';
 import { useKeyboardLayout } from './keyboard';
 import { Text } from './Text';
+
+// Keep the page's listener below any open overlay even when an editor
+// changes. Only the foremost page handles the Android Back gesture.
+export function usePageBack(back?: () => void) {
+  const onBack = useEffectEvent(() => back?.());
+  const enabled = !!back;
+  useEffect(() => {
+    if (!enabled) return;
+    const listener = BackHandler.addEventListener('hardwareBackPress', () => {
+      onBack();
+      return true;
+    });
+    return () => listener.remove();
+  }, [enabled]);
+}
 
 export function EmptyState({ title, detail }: { title: string; detail?: string }) {
   return (

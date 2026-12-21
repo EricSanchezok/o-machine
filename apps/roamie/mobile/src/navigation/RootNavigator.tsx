@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BackHandler, Keyboard, View } from 'react-native';
+import { Keyboard, View } from 'react-native';
 import { publishAudio } from '../bridge/audio';
 import { native } from '../bridge/client';
 import { failureCode, failureTitle } from '../bridge/failure';
@@ -20,6 +20,7 @@ import type {
 } from '../bridge/types';
 import { DialogContext, useDialogHost } from '../design/primitives/Dialog';
 import { OverlayHost } from '../design/primitives/Overlay';
+import { usePageBack } from '../design/primitives/Page';
 import { BotsScreen } from '../features/bots/BotsScreen';
 import { ActivityScreen } from '../features/chat/ActivityScreen';
 import { BotThreadScreen } from '../features/chat/BotThreadScreen';
@@ -211,7 +212,10 @@ function ConversationNavigator({
 
   useEffect(() => {
     if (entry?.kind === 'pair') open('pair');
-    if (entry?.kind === 'share') setMenu(false);
+    if (entry?.kind === 'share') {
+      Keyboard.dismiss();
+      setMenu(false);
+    }
     if (entry?.kind !== 'verified' || !visible) return;
     const destination = entry.destination;
     if (
@@ -235,15 +239,8 @@ function ConversationNavigator({
     consumeEntry,
   ]);
 
-  useEffect(() => {
-    if (sharing) return;
-    const listener = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (!route) return false;
-      back();
-      return true;
-    });
-    return () => listener.remove();
-  }, [route, back, sharing]);
+  const inBot = typeof route === 'object' && 'bot' in route;
+  usePageBack(route && !inBot ? back : undefined);
 
   function screen() {
     switch (route) {
@@ -257,7 +254,7 @@ function ConversationNavigator({
         return (
           <OnboardingScreen
             back={back}
-            visible={visible}
+            visible={visible && !sharing}
             link={entry?.kind === 'pair' ? entry.id : null}
             consumeLink={consumeEntry}
             paired={main}
@@ -280,7 +277,7 @@ function ConversationNavigator({
         return (
           <ConversationProfileScreen
             home={home}
-            visible={visible}
+            visible={visible && !sharing}
             back={back}
             activity={() => open('activity')}
             bots={() => open('bots')}
@@ -320,7 +317,7 @@ function ConversationNavigator({
         return (
           <VoiceScreen
             home={home}
-            visible={visible}
+            visible={visible && !sharing}
             minimize={back}
             end={() => {
               void run(() => native.voice(generation, 'stop', '').then(main));
@@ -357,7 +354,7 @@ function ConversationNavigator({
 
   return (
     <>
-      <View style={{ flex: 1, display: route || sharing ? 'none' : 'flex' }}>
+      <View style={{ flex: 1, display: route ? 'none' : 'flex' }}>
         <ChatScreen
           home={home}
           visible={visible && !route && !menu && !sharing}
@@ -375,12 +372,12 @@ function ConversationNavigator({
         />
       </View>
       {/* Keep a directory search, pages and scroll position while inspecting a Bot. */}
-      {!sharing && stack.includes('bots') && (
+      {stack.includes('bots') && (
         <View style={{ flex: 1, display: route === 'bots' ? 'flex' : 'none' }}>
           <BotsScreen home={home} back={back} open={thread} />
         </View>
       )}
-      {!sharing && stack.includes('channels') && (
+      {stack.includes('channels') && (
         <View style={{ flex: 1, display: route === 'channels' ? 'flex' : 'none' }}>
           <ChannelsScreen
             generation={generation}
@@ -389,21 +386,21 @@ function ConversationNavigator({
           />
         </View>
       )}
-      {sharing ? (
+      {/* Keep the open conversation and staged attachments alive until the share resolves. */}
+      {screen()}
+      {sharing && (
         <ShareScreen
           key={entry.id}
           home={home}
           share={entry}
           close={(sent) => {
             consumeEntry();
-            if (sent !== undefined) {
-              main();
-              if (sent) thread(sent);
-            }
+            if (sent === undefined) return;
+            if (sent && inBot && sent.bot_id === route.bot.bot_id) return;
+            main();
+            if (sent) thread(sent);
           }}
         />
-      ) : (
-        screen()
       )}
       {menu && (
         <SideMenu visible={visible} home={home} open={open} dismiss={() => setMenu(false)} />

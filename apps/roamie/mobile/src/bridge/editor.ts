@@ -39,11 +39,14 @@ export class Editor {
     return draft;
   }
 
-  update(edit: Edit) {
+  update(edit: Edit): boolean {
+    // A late input or quote event must not replace the delivery barrier.
+    if (this.submitting) return false;
     this.pending = edit;
-    if (this.writing || this.failure || !this.revision) return;
+    if (this.writing || this.failure || !this.revision) return true;
     this.writing = Promise.resolve().then(() => this.drain());
     writes.set(this.key, this.writing);
+    return true;
   }
 
   private async drain() {

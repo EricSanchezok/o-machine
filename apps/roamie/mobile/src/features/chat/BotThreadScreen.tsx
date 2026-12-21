@@ -23,7 +23,7 @@ import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { Field } from '../../design/primitives/Field';
 import { useKeyboardLayout } from '../../design/primitives/keyboard';
-import { Page } from '../../design/primitives/Page';
+import { Page, usePageBack } from '../../design/primitives/Page';
 import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { ToggleRow } from '../../design/primitives/ToggleRow';
@@ -103,6 +103,18 @@ export function BotThreadScreen({
       void native.bot(generation, id, 'leave', opening).catch(() => {});
     };
   }, [canObserve, generation, id, attempt]);
+  function leave() {
+    if (!editor.attachments.hasUnsent) {
+      back();
+      return;
+    }
+    showDialog(t('discardSelection'), undefined, [
+      { text: t('cancel'), style: 'cancel' },
+      { text: t('discard'), style: 'destructive', onPress: back },
+    ]);
+  }
+  usePageBack(leave);
+
   function confirm(action: BotConfirmation['action']) {
     if (
       !connected ||
@@ -162,7 +174,7 @@ export function BotThreadScreen({
   return (
     <Page
       title={currentName}
-      back={back}
+      back={leave}
       scroll={false}
       action={
         connected &&

@@ -238,6 +238,7 @@ test('a reopened recipient waits for delivery and recovers an uncertain receipt'
       stored = failure ? { ...draft(), awaitingReceipt: true } : draft('50');
       if (failure) throw new Error('missing receipt');
     });
+    assert.equal(first.update({ text: 'late input', replyTo: null }), false);
     const reopened = new Editor(store, '12', 'recipient', unexpected).open();
     const unrelated = await new Editor(store, '12', 'other', unexpected).open();
     assert.equal(unrelated.revision, version);
