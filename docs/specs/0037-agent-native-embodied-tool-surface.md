@@ -10,6 +10,7 @@ Eliminate cognitive friction and Agent-Native surface violations across the univ
 ## Contract
 
 1. **Zero-Friction Single-Body Auto-Attach & Zero Internal Jargon**:
+   - Repeating `attach` for an online Body already owned by the caller returns its current session and capabilities. The extension can repair the ownership label. The retry sends no control or assignment and emits no new ownership transition. Initial acquisition, safety changes and transport reconnection retain their independent synchronization.
    - Calling `attach({})` with `body_id` omitted automatically selects the sole online available Body (unleased or already owned by the calling Bot). When multiple Bodies are available, returns a clear list of online IDs; when none are online, returns an actionable wait error. Internal label keys (`ext:embodied:body`) and internal runtime labels (`supported_action_modes`, `circuit open`, `remote cerebellum`) are never leaked into Bot-facing tool outputs or escalations.
 2. **Link-Time Symbolic References & Actionable Base Tool Metadata**:
    - `base_capability_group()` instructions and tool descriptions reference sibling tools exclusively via `{{tool:...}}` link-time templates, clarify async background continuation vs synchronous direct calls, and remove `supported_action_modes` from `list_bodies`.

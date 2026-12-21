@@ -89,7 +89,7 @@ flowchart LR
 
 ## Extension points
 
-The embodied extension owns [turn reservations and their release](decisions/0052-embodied-directive-resumption.md). A Body can ask to resume its current directive through a fresh projection after a physical tool settles. The controller remains subject to the usual holds and execution checks.
+The embodied extension owns [lease acquisition](decisions/0053-embodied-lease-retries.md) and [turn reservations and their release](decisions/0052-embodied-directive-resumption.md). An owner checking the same binding receives a snapshot without a control command. A Body can ask to resume its current directive through a fresh projection after a physical tool settles. The controller remains subject to the usual holds and execution checks.
 
 - **`Capability`, `CapabilityOutput` & `CapabilityGroupMeta` (`kernel::capability`)**: Universal execution seam for local plugins, MCP `2025-11-25`/`2026` servers, and remote device nodes under Stage-1 `AgentExposure` (`Foreground | Bot | Both`), inheriting kernel precompiled JSON Schema validation and lossless multimodal error pass-through automatically.
 - **`Hook` & `HookRegistry` (`kernel::hook`)**: Hot-pluggable synchronous boundary interception across the four immutable topological crossings (`BeforeInput`, `BeforeInfer`, `BeforeCapability`, `AfterCapability`) with deterministic `(priority, owner, hook_id)` ordering, `FailOpen`/`FailClosed` policy, `Heartbeat` approval support, and `Zone 3A` byte quotas alongside static `StaticSlot` (`Zone 0C` / `Zone B0D`) in `kernel::runtime`.

@@ -422,7 +422,7 @@ impl SessionCoordinator {
         let require_unlock = self.effective_require_safety_unlock(&body_spec, &handshake);
         self.ensure_session_loop(body_id).await;
 
-        let (is_new_lease, started_default, slot) = {
+        let acquisition = {
             let mut sessions = self
                 .sessions
                 .write()
@@ -431,18 +431,17 @@ impl SessionCoordinator {
                 EmbodiedError::Internal("session missing after ensure".to_owned())
             })?;
 
-            if let Some(ref existing_bot) = session.bound_bot_id
-                && existing_bot != bot_id
-            {
-                return Err(EmbodiedError::Conflict(format!(
-                    "body '{body_id}' is already leased exclusively by bot '{existing_bot}'"
-                )));
-            }
-
-            let is_new_lease = session.bound_bot_id.is_none();
-            session.bound_bot_id = Some(bot_id.clone());
-            let mut started_default = false;
-            if is_new_lease {
+            if let Some(owner) = &session.bound_bot_id {
+                if owner != bot_id {
+                    return Err(EmbodiedError::Conflict(format!(
+                        "body '{body_id}' is already leased exclusively by bot '{owner}'"
+                    )));
+                }
+                // Release is a control boundary. Replaying it can revoke the
+                // very directive the owner is checking, even at the same revision.
+                None
+            } else {
+                session.bound_bot_id = Some(bot_id.clone());
                 session.lease_epoch = session.lease_epoch.saturating_add(1);
                 session.operator_safety_locked = session.operator_safety_locked || require_unlock;
                 session.state = session.idle_or_locked_state();
@@ -454,56 +453,57 @@ impl SessionCoordinator {
                 session.dialogue.reset_for_new_lease();
                 session.bot_turn_active = None;
                 session.remote_session_id = format!("sess_{body_id}_{}", self.now_ms());
+                let mut wake_default = None;
                 if let Some(activity) = handshake.default_activity.as_deref()
-                    && default_resolved.is_some()
+                    && let Some(resolved) = default_resolved
+                    && session.start_default_activity(activity, self.now_ms())
                 {
-                    started_default = session.start_default_activity(activity, self.now_ms());
-                    if started_default {
-                        session.last_used_cerebellum_id =
-                            default_resolved.as_ref().map(|r| r.spec.id.clone());
-                    }
+                    session.last_used_cerebellum_id = Some(resolved.spec.id.clone());
+                    wake_default = Some(Arc::clone(&session.perception_slot));
                 }
+                Some((session.lease_epoch, wake_default))
             }
-            (
-                is_new_lease,
-                started_default,
-                Arc::clone(&session.perception_slot),
-            )
         };
 
-        // Roll back newly acquired lease cleanly if transport sync fails to avoid split-brain.
-        if let Err(err) = async {
-            self.sync_control_hold(body_id).await?;
-            self.publish_projection_context(body_id).await?;
-            Ok::<(), EmbodiedError>(())
+        if let Some((epoch, wake_default)) = &acquisition {
+            self.sync_new_lease(body_id, bot_id, *epoch).await?;
+            if let Some(slot) = wake_default {
+                slot.wake();
+            }
         }
-        .await
-        {
+        self.sync_bot_body_label(bot_id, KnownLabel::Observed(label_body_id))
+            .await;
+        if acquisition.is_some() {
+            self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Attached)
+                .await;
+            info!(bot_id = %bot_id, body_id = %body_id, require_safety_unlock = require_unlock, "Bot attached to Body");
+        }
+        Ok(self.snapshot_for_body(body_id))
+    }
+
+    async fn sync_new_lease(&self, body_id: &str, bot_id: &BotId, epoch: u64) -> Result<()> {
+        let sync = async {
+            self.sync_control_hold(body_id).await?;
+            self.publish_projection_context(body_id).await
+        }
+        .await;
+        // A delayed failure must not roll back a replacement owner or lease.
+        if sync.is_err() {
             let mut sessions = self
                 .sessions
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(session) = sessions.get_mut(body_id)
-                && is_new_lease
+                && session.lease_epoch == epoch
+                && session.bound_bot_id.as_ref() == Some(bot_id)
             {
                 session.halt_actuation(SessionState::Detached, true, true, None);
                 session.bound_bot_id = None;
                 session.bot_turn_active = None;
                 session.lease_epoch = session.lease_epoch.saturating_add(1);
             }
-            return Err(err);
         }
-
-        if started_default {
-            slot.wake();
-        }
-        self.sync_bot_body_label(bot_id, KnownLabel::Observed(label_body_id))
-            .await;
-        self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Attached)
-            .await;
-
-        info!(bot_id = %bot_id, body_id = %body_id, require_safety_unlock = require_unlock, "Bot attached to Body");
-        Ok(self.snapshot_for_body(body_id))
+        sync
     }
 
     /// Detaches `caller_bot` (or operator force-detach when `caller_bot == None`) from a Body.

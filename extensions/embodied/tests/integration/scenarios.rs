@@ -7841,7 +7841,11 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
 
     // 1. Attach must emit `BodyControlMode::Release` when unlocked.
     harness.oracle.push_turn(vec![
-        CapabilityCall::new("s21_attach", cap_attach, json!({ "body_id": "coord_bot" })),
+        CapabilityCall::new(
+            "s21_attach",
+            cap_attach.clone(),
+            json!({ "body_id": "coord_bot" }),
+        ),
         CapabilityCall::new(
             "s21_dir",
             cap_dir.clone(),
@@ -7928,6 +7932,52 @@ async fn scenario_21_turn_scoped_yield_emergency_release_non_actuating_and_singl
             .any(|e| e.selected_option_id.as_deref() == Some("only_hold") && e.latency_ms == 0),
         "all-single-option short-circuit trace must record latency_ms=0"
     );
+
+    // Checking an existing lease must not cancel a running actuator. A Body
+    // can revoke work through the revision of any received control command.
+    let controls = body.controls.lock().await.len();
+    let projections = body.projection_contexts.lock().await.len();
+    assert!(projections > 0);
+    for (call_id, tool, args) in [
+        (
+            "s21_same_body",
+            &cap_attach,
+            json!({ "body_id": "coord_bot" }),
+        ),
+        ("s21_same_owner", &cap_attach, json!({})),
+        ("s21_read_after_attach", &cap_inspect, json!({})),
+    ] {
+        harness
+            .oracle
+            .push_turn(vec![CapabilityCall::new(call_id, tool.clone(), args)]);
+        harness
+            .admin
+            .bots()
+            .talk(&proto::control::BotTalkRequest {
+                bot_id: bot.id.clone(),
+                parts: vec![Part::text("Check the connection during the patrol.")],
+                priority: proto::event::Priority::Normal,
+                idempotency_key: None,
+            })
+            .await?;
+        let events = harness.wait_bot_call_idle(&bot.id, call_id).await?;
+        assert!(events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::CapabilityResult { call_id: id, is_error: false, .. } if id == call_id
+        )));
+    }
+    // A completed read is a wire barrier. Check again after the Body has
+    // consumed all messages ordered before it, independent of socket latency.
+    assert_eq!(
+        body.controls.lock().await.len(),
+        controls,
+        "retrying attach as the owner must not send another control command"
+    );
+    assert_eq!(body.projection_contexts.lock().await.len(), projections);
+    let current = harness.admin.embodied_body_get("coord_bot").await?.session;
+    assert_eq!(current.directive_revision, active_rev);
+    assert_eq!(current.state, SessionState::CerebellumActive);
+    assert_eq!(current.bound_bot_id.as_ref(), Some(&bot.id));
 
     // 2b. Mixed per-question short-circuit against strict OpenRouter HTTP 422 validation:
     //     1 action (`only_hold`) + 1-choice `locked_axis` + 2-choice `speed_mode` axis.
