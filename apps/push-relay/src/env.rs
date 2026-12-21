@@ -3,4 +3,4 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Service configuration is supplied by file. No environment inputs.
-pub const ENV_SPECS:&[&str]=&[];
+pub const ENV_SPECS: &[&str] = &[];

@@ -7,6 +7,33 @@ use roamie_push_relay::provider::classify;
 use serde_json::json;
 
 #[test]
+fn expired_access_is_distinct_from_a_bad_address_or_ambiguous_delivery() {
+    for (platform, body) in [
+        (Provider::Huawei, json!({"code":"80200003"})),
+        (Provider::Huawei, json!({"error":{"code":80_200_001}})),
+        (Provider::Honor, json!({"code":"80200001"})),
+        (Provider::Honor, json!({"code":80_200_003})),
+        (Provider::Oppo, json!({"code":11})),
+        (Provider::Vivo, json!({"result":"10000"})),
+    ] {
+        assert_eq!(
+            classify(platform, 200, &body),
+            Outcome::Unavailable,
+            "{platform:?}"
+        );
+        assert_eq!(classify(platform, 502, &body), Outcome::Unknown);
+    }
+    assert_eq!(
+        classify(Provider::Oppo, 200, &json!({"code":10000})),
+        Outcome::InvalidAddress
+    );
+    assert_eq!(
+        classify(Provider::Honor, 403, &json!({})),
+        Outcome::Unavailable
+    );
+}
+
+#[test]
 fn verify_transport_and_business_outcomes_independently() {
     for (provider, status, body, expected) in [
         (Provider::Apns, 200, json!(null), Outcome::Accepted),

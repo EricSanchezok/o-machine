@@ -182,6 +182,16 @@ impl Device {
             .find_map(|entry| entry.due_at(delivery))
     }
 
+    pub(crate) fn suppress_waiting(&mut self, delivery: OpaqueId) {
+        if let Some(entry) = self
+            .deliveries
+            .iter_mut()
+            .find(|entry| entry.id() == delivery)
+        {
+            entry.suppress();
+        }
+    }
+
     pub fn prepare(
         &mut self,
         delivery: OpaqueId,
@@ -228,7 +238,8 @@ impl Device {
                 self.suspend();
                 self.invalid_address = true;
             }
-            Outcome::Denied | Outcome::Unavailable => self.suspend(),
+            // A provider outage says nothing about this registration.
+            Outcome::Denied => self.suspend(),
             _ => {}
         }
         true

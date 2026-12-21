@@ -97,6 +97,14 @@ impl Registry {
         }
     }
 
+    pub(crate) fn suspend_outside(&mut self, origin: Option<&str>) {
+        for device in self.devices.values_mut() {
+            if Some(device.origin.as_str()) != origin {
+                device.suspend();
+            }
+        }
+    }
+
     pub(crate) async fn install(
         &mut self,
         mut device: Device,
@@ -123,10 +131,6 @@ impl Registry {
         let replaced = previous
             .map(|d| d.registration)
             .filter(|id| *id != device.registration);
-        let credentials = Credentials {
-            grant: request.grant.clone(),
-            hint_key: request.hint_key.clone(),
-        };
         if let Some(existing) = self.find(device.registration) {
             if existing.installation != device.installation
                 || existing.origin != device.origin
@@ -134,33 +138,90 @@ impl Registry {
             {
                 return Err(unauthorized());
             }
-            let old = self.credentials(device.registration).await?;
-            if !credentials
-                .grant
-                .sender
-                .matches(&old.grant.sender.fingerprint())
-                || !credentials.hint_key.matches(&old.hint_key.fingerprint())
-            {
-                return Err(unauthorized());
-            }
+            self.check_credentials(request).await?;
+            self.save(device.clone()).await?;
         } else {
-            let data =
-                Zeroizing::new(serde_json::to_string(&credentials).map_err(|_| storage_error())?);
-            let inserted = self
-                .client
-                .secrets()
-                .compare_and_set(None, &secret_key(device.registration), None, Some(&data))
-                .await
-                .map_err(|_| storage_error())?;
-            if !inserted {
-                return Err(unauthorized());
-            }
+            self.install_route(&device, request).await?;
         }
-        self.save(device.clone()).await?;
         if let Some(old) = replaced {
             self.retire_secret(old).await?;
         }
         Ok(device)
+    }
+
+    async fn check_credentials(&self, request: &Register) -> Result<()> {
+        let old = self.credentials(request.grant.registration).await?;
+        if !request
+            .grant
+            .sender
+            .matches(&old.grant.sender.fingerprint())
+            || !request.hint_key.matches(&old.hint_key.fingerprint())
+        {
+            return Err(unauthorized());
+        }
+        Ok(())
+    }
+
+    async fn install_route(&mut self, device: &Device, request: &Register) -> Result<()> {
+        let credentials = Credentials {
+            grant: request.grant.clone(),
+            hint_key: request.hint_key.clone(),
+        };
+        let data =
+            Zeroizing::new(serde_json::to_string(&credentials).map_err(|_| storage_error())?);
+        let key = secret_key(device.registration);
+        let inserted = self
+            .client
+            .secrets()
+            .compare_and_set(None, &key, None, Some(&data))
+            .await
+            .map_err(|_| storage_error())?;
+        if !inserted {
+            // A previous vault or state write may have lost its acknowledgment.
+            // Only the same verified route can finish a partial installation.
+            self.check_credentials(request).await?;
+            let stored = self
+                .client
+                .state()
+                .scan_all(PREFIX)
+                .await
+                .map_err(|_| storage_error())?;
+            for entry in stored {
+                let owner: Device =
+                    serde_json::from_value(entry.value).map_err(|_| storage_error())?;
+                if owner.registration == device.registration
+                    && (owner.source != device.source
+                        || owner.installation != device.installation
+                        || owner.origin != device.origin
+                        || entry.key != device_key(device.installation))
+                {
+                    return Err(unauthorized());
+                }
+            }
+        }
+        if let Err(error) = self.save(device.clone()).await {
+            // Never tear down a committed route on an ambiguous state write.
+            // Cleanup is conditional on both a successful read and this exact
+            // secret. A failed read leaves the next verified retry in charge.
+            let stored = self
+                .client
+                .state()
+                .get(&device_key(device.installation))
+                .await
+                .map_err(|_| storage_error())?
+                .map(serde_json::from_value::<Device>)
+                .transpose()
+                .map_err(|_| storage_error())?;
+            if inserted && stored.is_none_or(|row| row.registration != device.registration) {
+                self.client
+                    .secrets()
+                    .compare_and_set(None, &key, Some(&data), None)
+                    .await
+                    .map_err(|_| storage_error())?;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(crate) async fn credentials(&self, id: OpaqueId) -> Result<Credentials> {

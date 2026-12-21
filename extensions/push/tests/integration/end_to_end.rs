@@ -22,7 +22,7 @@ fn now() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
-fn request(origin: &str, foreground: bool) -> Register {
+pub(super) fn request(origin: &str, foreground: bool) -> Register {
     Register {
         installation: Secret::generate(),
         grant: Grant {
@@ -92,6 +92,33 @@ fn publish_channel_events(app: &Harness) -> TestResult {
     bus.publish(committed.clone());
     bus.publish(committed);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_rechecks_the_wall_deadline_after_an_early_timer_wakeup() -> TestResult {
+    let mut app = Harness::start().await?;
+    let phone = PushClient::new(&app.phone, "push")?;
+    let device = request(&app.origin, false);
+    phone.register(&device).await?;
+    app.refuse_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    publish_channel_events(&app)?;
+    let first = timeout(Duration::from_secs(4), app.received.recv())
+        .await?
+        .ok_or("first submission")?;
+
+    // Let the explicit refusal travel back over loopback. Jump only Tokio's
+    // timers ahead of the UTC deadline, as when wall time goes backwards.
+    sleep(Duration::from_millis(150)).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(2100)).await;
+    tokio::time::resume();
+    let retry = timeout(Duration::from_secs(5), app.received.recv())
+        .await?
+        .ok_or("missing retry")?;
+    assert_eq!(first.delivery, retry.delivery);
+    assert!(app.received.try_recv().is_err());
     Ok(())
 }
 

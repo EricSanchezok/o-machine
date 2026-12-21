@@ -36,6 +36,8 @@ The extension's secret vault holds a route grant and a fresh encryption key. Sco
 
 The Control actor identifies a source. It cannot distinguish tokens sharing that source. Access requires a random installation proof private to a pairing instance. On revocation all registrations for the source pause. Loss of the fact stream or reconnection suspends delivery until a live authenticated client re-registers. The registration lease is at most seven days and must be shortened to the client's authorization and relay expiry. Foreground leases last 55 seconds.
 
+After a failed registration write, a verified client can complete the same route without restarting the broker. Reloading configuration pauses registrations for other relay origins. A temporary provider outage leaves the registration available for future notifications. Only a retryable refusal schedules another attempt for the same delivery. The worker checks the stored UTC deadline after each wake and limits total waiting with a monotonic clock.
+
 Only committed, visible replies for the original channel and activity for explicitly followed Bots are eligible. A turn ending does not prove a successful task. Quiet hours use local wall time with an inclusive start and exclusive end. No history scan generates a push. Explicit transient refusal gets at most three retries. An uncertain submission remains eligible for receipt resolution without resending. A new route rejects late responses for its predecessor.
 
 Run `cargo test -p om-ext-push --all-features` for policy, message authentication, delivery transitions and a loopback OMS test with two tokens on the same source. See the [notification specification](../../docs/specs/0052-mobile-notifications.md) for platform acceptance.

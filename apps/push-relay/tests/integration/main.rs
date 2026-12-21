@@ -4,5 +4,6 @@
 
 mod enrollment;
 mod harness;
+mod limits;
 mod submission;
 mod unified;

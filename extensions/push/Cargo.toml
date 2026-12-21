@@ -61,7 +61,7 @@ jiff = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "signal"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 toml.workspace = true
 axum.workspace = true
 gateway = { workspace = true, features = ["server"] }

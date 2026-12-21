@@ -46,6 +46,17 @@ pub fn classify(provider: Provider, http_status: u16, body: &Value) -> Outcome {
     if matches!(provider, Provider::Huawei | Provider::Honor) && code == Some(80_300_007) {
         return Outcome::InvalidAddress;
     }
+    // Some services return a successful HTTP envelope for a rejected token.
+    // OPPO and vivo assign different meanings to the same numeric value.
+    let denied = match provider {
+        Provider::Huawei | Provider::Honor => matches!(code, Some(80_200_001 | 80_200_003)),
+        Provider::Oppo => code == Some(11),
+        Provider::Vivo => number(&body["result"]) == Some(10_000),
+        _ => false,
+    };
+    if denied {
+        return Outcome::Unavailable;
+    }
     if !(200..300).contains(&http_status) {
         return Outcome::Rejected;
     }
@@ -61,7 +72,6 @@ pub fn classify(provider: Provider, http_status: u16, body: &Value) -> Outcome {
         Provider::Huawei => match code {
             Some(80_000_000) => Outcome::Accepted,
             Some(80_100_000) => Outcome::Unknown,
-            Some(80_200_001) => Outcome::Unavailable,
             _ => negative(code),
         },
         Provider::Honor => match code {

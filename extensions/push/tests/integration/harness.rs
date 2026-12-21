@@ -16,13 +16,21 @@ use kernel::{
 use om_ext_push::{
     PushService,
     client::PushClient,
+    contract::Register,
     relay::{self, Grant, Outcome, Response, SendRequest},
+    state::Device,
 };
 use proto::{
     ExtensionConfigSnapshot, ExtensionManifest, PlaneAccess, SourceId, TokenPolicy, event::Source,
 };
 use sdk::{ClientConfig, ExtensionClient, OMachineClient};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use storage::StorageBundle;
 use tokio::{
     net::TcpListener,
@@ -55,12 +63,14 @@ impl Oracle for NoInference {
 
 pub(super) struct Harness {
     pub kernel: Arc<Kernel>,
+    pub service: Arc<PushService>,
     pub phone: OMachineClient,
     pub other: OMachineClient,
     pub sibling: OMachineClient,
     pub source: SourceId,
     pub origin: String,
     pub received: mpsc::Receiver<SendRequest>,
+    pub refuse_next: Arc<AtomicBool>,
     stop: CancelToken,
     server: GatewayServer,
     tasks: Vec<JoinHandle<()>>,
@@ -69,16 +79,24 @@ pub(super) struct Harness {
 const SIBLING: &str = "fixture-sibling";
 
 async fn record(
-    State(tx): State<mpsc::Sender<SendRequest>>,
+    State((tx, refuse_next)): State<(mpsc::Sender<SendRequest>, Arc<AtomicBool>)>,
     Json(request): Json<SendRequest>,
 ) -> Json<Response> {
     if tx.send(request).await.is_err() {
         return Json(Response::new(Outcome::Unknown));
     }
-    Json(Response::new(Outcome::Accepted))
+    Json(Response::new(
+        if refuse_next.swap(false, Ordering::SeqCst) {
+            Outcome::Retryable
+        } else {
+            Outcome::Accepted
+        },
+    ))
 }
 
-async fn start_relay() -> TestResult<(String, mpsc::Receiver<SendRequest>, JoinHandle<()>)> {
+async fn start_relay(
+    refuse_next: Arc<AtomicBool>,
+) -> TestResult<(String, mpsc::Receiver<SendRequest>, JoinHandle<()>)> {
     let (tx, received) = mpsc::channel(16);
     let relay = Router::new()
         .route(
@@ -90,7 +108,7 @@ async fn start_relay() -> TestResult<(String, mpsc::Receiver<SendRequest>, JoinH
             }),
         )
         .route(relay::SEND_PATH, post(record))
-        .with_state(tx);
+        .with_state((tx, refuse_next));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let relay_task = tokio::spawn(async move {
@@ -101,13 +119,21 @@ async fn start_relay() -> TestResult<(String, mpsc::Receiver<SendRequest>, JoinH
 
 impl Harness {
     pub(super) async fn start() -> TestResult<Self> {
-        let (origin, received, relay_task) = start_relay().await?;
+        Self::with_storage(StorageBundle::in_memory(), None).await
+    }
+
+    pub(super) async fn with_storage(
+        storage: StorageBundle,
+        old: Option<Register>,
+    ) -> TestResult<Self> {
+        let refuse_next = Arc::new(AtomicBool::new(false));
+        let (origin, received, relay_task) = start_relay(refuse_next.clone()).await?;
         let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
         let id = manifest.default_extension_id()?;
         let kernel = Arc::new(Kernel::with_clock(
             KernelConfig::default(),
             SystemClock::shared(),
-            StorageBundle::in_memory().into_kernel_deps(Arc::new(NoInference)),
+            storage.into_kernel_deps(Arc::new(NoInference)),
         ));
         let gateway = kernel.gateway();
         gateway.init_ephemeral_identity(None, None, vec![]).await?;
@@ -143,6 +169,16 @@ impl Harness {
         let sibling = client(SIBLING)?;
         let other = client("fixture-other")?;
         let driver = client("fixture-broker")?;
+        if let Some(old) = old {
+            let now = jiff::Timestamp::now().as_millisecond();
+            let device = Device::enroll(source.clone(), &old, old.expires_at_ms, now)
+                .ok_or("invalid old registration")?;
+            let key = format!("devices.v1.{}", old.installation.fingerprint().encoded());
+            driver
+                .state()
+                .set(&key, serde_json::to_value(device)?)
+                .await?;
+        }
         let service = Arc::new(
             PushService::open(Source::new(id.source_id(), "extension"), driver.clone())
                 .await
@@ -158,8 +194,9 @@ impl Harness {
             ExtensionClient::connect(driver, service.registration()).with_initial_config(config);
         let stop = CancelToken::new();
         let cancel = stop.clone();
+        let runner = service.clone();
         let task = tokio::spawn(async move {
-            extension.run(service, cancel).await;
+            extension.run(runner, cancel).await;
         });
         let api = PushClient::new(&phone, "push")?;
         timeout(Duration::from_secs(5), async {
@@ -174,12 +211,14 @@ impl Harness {
         .await?;
         Ok(Self {
             kernel,
+            service,
             phone,
             sibling,
             other,
             source,
             origin,
             received,
+            refuse_next,
             stop,
             server,
             tasks: vec![relay_task, server_task, task],

@@ -108,7 +108,7 @@ pub fn oppo(
         "title":alert.language.title(),"content":alert.language.body(),
         "channel_id":channel,"click_action_type":5,
         "click_action_url":format!("roamie://notification/{}",alert.hint),
-        "off_line":true,"off_line_ttl":ttl*1000,
+        "off_line":true,"off_line_ttl":ttl,
     });
     if let Some(category) = category {
         notification["category"] = category.into();

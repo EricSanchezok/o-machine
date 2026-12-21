@@ -21,7 +21,6 @@ const HONOR_TOKEN: &str = "https://iam.developer.honor.com/auth/token";
 const OPPO_TOKEN: &str = "https://api.push.oppomobile.com/server/v1/auth";
 const VIVO_TOKEN: &str = "https://api-push.vivo.com.cn/message/auth";
 
-#[derive(Clone)]
 pub(super) struct Access {
     pub value: Zeroizing<String>,
     pub refresh_at_ms: i64,

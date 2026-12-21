@@ -5,7 +5,7 @@
 //! Proof of possession requires both the pending administrator secret and the
 //! unpredictable challenge delivered to the platform address.
 
-use super::{DbResult, Store, active_until, charge, verifies};
+use super::{DbResult, Limit, Store, active_until, charge_pair, verifies};
 use om_ext_push::{
     crypto::{Fingerprint, OpaqueId, Secret},
     relay::{
@@ -34,9 +34,20 @@ impl Store {
         };
         let expires_at = now.saturating_add(CHALLENGE_LIFETIME_MS);
         self.transaction(move |db, _| {
-            if !charge(db, "enrollment", now, 60_000, 180)?
-                || !charge(db, &format!("address.{recipient}"), now, 900_000, 4)?
-            {
+            if !charge_pair(
+                db,
+                now,
+                Limit {
+                    scope: &format!("address.{recipient}"),
+                    window_ms: 900_000,
+                    capacity: 4,
+                },
+                Limit {
+                    scope: "enrollment",
+                    window_ms: 60_000,
+                    capacity: 180,
+                },
+            )? {
                 return Ok(Outcome::Retryable);
             }
             let inserted = db.execute(

@@ -114,7 +114,7 @@ fn oem_messages_bind_single_target_click_and_provider_specific_ttl_units() {
         oppo["notification"]["click_action_url"],
         format!("roamie://notification/{}", alert.hint)
     );
-    assert_eq!(oppo["notification"]["off_line_ttl"], 90000);
+    assert_eq!(oppo["notification"]["off_line_ttl"], 90);
     assert_eq!(oppo["notification"]["category"], "TEST");
     assert_eq!(vivo["regId"], address.token);
     assert_eq!(vivo["skipContent"], intent);

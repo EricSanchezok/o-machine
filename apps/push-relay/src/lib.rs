@@ -6,6 +6,7 @@
 //! conversation data is accepted by this service.
 
 pub mod config;
+pub mod env;
 mod http;
 pub mod provider;
 mod storage;

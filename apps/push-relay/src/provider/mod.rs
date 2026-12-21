@@ -24,7 +24,7 @@ use om_ext_push::{
 };
 use reqwest::{Client, redirect::Policy};
 use serde_json::Value;
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 use account::Account;
@@ -40,7 +40,7 @@ pub struct Platforms {
 
 struct Route {
     account: Account,
-    token: Mutex<Option<Access>>,
+    token: Mutex<Option<Arc<Access>>>,
 }
 
 impl Platforms {
@@ -80,14 +80,25 @@ impl Platforms {
 }
 
 impl Route {
-    async fn access(&self, client: &Client) -> Result<Access, Outcome> {
+    async fn access(&self, client: &Client) -> Result<Arc<Access>, Outcome> {
         let mut slot = self.token.lock().await;
         if let Some(access) = slot.as_ref().filter(|entry| entry.refresh_at_ms > now_ms()) {
             return Ok(access.clone());
         }
-        let refreshed = auth::authorize(client, &self.account).await?;
+        let refreshed = Arc::new(auth::authorize(client, &self.account).await?);
         *slot = Some(refreshed.clone());
         Ok(refreshed)
+    }
+
+    async fn invalidate(&self, rejected: &Arc<Access>) {
+        let mut current = self.token.lock().await;
+        // Another sender may have renewed between dispatch and rejection.
+        if current
+            .as_ref()
+            .is_some_and(|token| Arc::ptr_eq(token, rejected))
+        {
+            *current = None;
+        }
     }
 }
 
@@ -137,41 +148,65 @@ impl Sender for Platforms {
         let Some(route) = self.routes.get(&address.provider) else {
             return Outcome::Unavailable;
         };
-        let access = match route.access(&self.client).await {
-            Ok(value) => value,
-            Err(outcome) => return outcome,
-        };
-        let request =
-            match request::build(&self.client, &route.account, &access.value, address, alert) {
+        let mut renewed = false;
+        loop {
+            let access = match route.access(&self.client).await {
                 Ok(value) => value,
                 Err(outcome) => return outcome,
             };
-        // Only allowlisted numeric loopback subscriptions may use plain HTTP.
-        // Never forward their private subscription URL to a system proxy.
-        let delivery =
-            if address.provider == Provider::UnifiedPush && request.url().scheme() == "http" {
-                &self.loopback
-            } else {
-                &self.client
+            let request =
+                match request::build(&self.client, &route.account, &access.value, address, alert) {
+                    Ok(value) => value,
+                    Err(outcome) => return outcome,
+                };
+            // Keep allowlisted HTTP loopback subscriptions off system proxies.
+            let transport =
+                if address.provider == Provider::UnifiedPush && request.url().scheme() == "http" {
+                    &self.loopback
+                } else {
+                    &self.client
+                };
+            let response = match transport.execute(request).await {
+                Ok(response) => response,
+                Err(error) if error.is_connect() => return Outcome::Retryable,
+                Err(_) => return Outcome::Unknown,
             };
-        let result = match delivery.execute(request).await {
-            Ok(response) => response,
-            Err(error) if error.is_connect() => return Outcome::Retryable,
-            Err(_) => return Outcome::Unknown,
-        };
-        let status = result.status().as_u16();
-        let body = read_response(result).await.unwrap_or(Value::Null);
-        let outcome = classify(address.provider, status, &body);
-        if outcome == Outcome::Unavailable {
-            let mut token = route.token.lock().await;
-            if token
-                .as_ref()
-                .is_some_and(|entry| entry.refresh_at_ms == access.refresh_at_ms)
-            {
-                *token = None;
+            let status = response.status().as_u16();
+            let body = read_response(response).await.unwrap_or(Value::Null);
+            let outcome = classify(address.provider, status, &body);
+            if outcome != Outcome::Unavailable || !can_renew(address.provider, status, &body) {
+                return outcome;
             }
+            route.invalidate(&access).await;
+            if renewed {
+                return outcome;
+            }
+            renewed = true;
         }
-        outcome
+    }
+}
+
+// Only retry a proven credential refusal. A static key, a mismatched sender
+// or an ambiguous submission cannot be repaired by minting another token.
+fn can_renew(provider: Provider, status: u16, body: &Value) -> bool {
+    match provider {
+        Provider::Xiaomi | Provider::UnifiedPush => false,
+        Provider::Apns => body["reason"] == "ExpiredProviderToken",
+        Provider::Fcm => {
+            status == 401
+                && !body
+                    .pointer("/error/details")
+                    .and_then(Value::as_array)
+                    .is_some_and(|details| {
+                        details
+                            .iter()
+                            .any(|item| item["errorCode"] == "THIRD_PARTY_AUTH_ERROR")
+                    })
+                && body
+                    .pointer("/error/status")
+                    .is_some_and(|value| value == "UNAUTHENTICATED")
+        }
+        Provider::Huawei | Provider::Honor | Provider::Oppo | Provider::Vivo => true,
     }
 }
 

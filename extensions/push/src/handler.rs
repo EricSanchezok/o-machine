@@ -218,13 +218,11 @@ impl ExtensionHandler for PushService {
 
     async fn on_config_changed(&self, config: Arc<ExtensionConfigSnapshot>) {
         let origin = relay_origin(&config);
-        let mut registry = self.worker.registry.lock().await;
-        if registry
-            .all()
-            .any(|device| Some(&device.origin) != origin.as_ref())
-        {
-            registry.suspend(None);
-        }
+        self.worker
+            .registry
+            .lock()
+            .await
+            .suspend_outside(origin.as_deref());
     }
 
     async fn on_signal_lagged(&self, channel: SignalChannel, _skipped: u64) {

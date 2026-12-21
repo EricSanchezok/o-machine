@@ -89,6 +89,29 @@ fn late_transition_and_late_failure_cannot_unmute_or_disable_the_wrong_route() -
 }
 
 #[test]
+fn a_provider_outage_does_not_revoke_the_installation() -> TestResult {
+    let (mut device, request, mut activity) = fixture()?;
+    let id = device.enqueue(&activity, 16).ok_or("missing send")?;
+    device
+        .prepare(id, request.grant.clone(), &request.hint_key, 16)
+        .ok_or("not ready")?;
+    assert!(device.finish(request.grant.registration, id, Outcome::Unavailable, 17));
+    assert_eq!(device.state(18), RegistrationState::Active);
+    activity.key = "reply/8".into();
+    activity.destination = Destination::Reply { event_id: 8 };
+    activity.occurred_at_ms = 30_000;
+    let second = device
+        .enqueue(&activity, 30_001)
+        .ok_or("next notification was lost")?;
+    device
+        .prepare(second, request.grant.clone(), &request.hint_key, 30_002)
+        .ok_or("not ready")?;
+    assert!(device.finish(request.grant.registration, second, Outcome::Denied, 30_003));
+    assert_eq!(device.state(30_004), RegistrationState::Paused);
+    Ok(())
+}
+
+#[test]
 fn retry_budget_is_bounded_and_submission_is_not_implied_by_a_timeout() -> TestResult {
     let (mut device, request, activity) = fixture()?;
     let id = device.enqueue(&activity, 16).ok_or("missing send")?;
