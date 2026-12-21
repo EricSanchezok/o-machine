@@ -69,11 +69,18 @@ function configureManifest(manifest, app, channels) {
     connect('service', 'HonorService', ['com.hihonor.push.action.MESSAGING_EVENT']);
   }
   if (channels.xiaomi) {
-    connect('receiver', 'XiaomiReceiver', [
-      'com.xiaomi.mipush.RECEIVE_MESSAGE',
-      'com.xiaomi.mipush.MESSAGE_ARRIVED',
-      'com.xiaomi.mipush.ERROR',
-    ]);
+    // The Mi Push AAR requires a discoverable receiver. Only signed
+    // distributions that select Xiaomi install this entry point.
+    connect(
+      'receiver',
+      'XiaomiReceiver',
+      [
+        'com.xiaomi.mipush.RECEIVE_MESSAGE',
+        'com.xiaomi.mipush.MESSAGE_ARRIVED',
+        'com.xiaomi.mipush.ERROR',
+      ],
+      true,
+    );
   }
   if (channels.vivo) {
     set('com.vivo.push.app_id', channels.vivo.appId);

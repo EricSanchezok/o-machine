@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { verifyAndroidPermissions } from "./android-permissions.mjs";
 import { capture, libraryName, run, withTemporaryDirectory, workspace } from "./native-tools.mjs";
 import build from "../mobile/plugins/android-build.json" with { type: "json" };
 
@@ -61,18 +62,10 @@ function checkManifest() {
   if (Number(minimum?.[1]) !== build.minSdkVersion) {
     throw new Error("Expected Android API " + build.minSdkVersion + " as the minimum");
   }
-  const requested = new Set(Array.from(
-    manifest.matchAll(/^uses-permission(?:-sdk-\d+)?: name='([^']+)'/gm),
-    (match) => match[1],
-  ));
-  for (const permission of build.permissions) {
-    if (!requested.has(permission)) throw new Error("APK missing " + permission);
-  }
-  for (const permission of build.blockedPermissions) {
-    // The Expo debug source set can retain developer overlays.
-    if (values.debug && permission === "android.permission.SYSTEM_ALERT_WINDOW") continue;
-    if (requested.has(permission)) throw new Error("Unexpected APK permission " + permission);
-  }
+  const catalog = join(workspace, "mobile/android/roamie-notifications/providers.json");
+  const providers = JSON.parse(readFileSync(catalog, "utf8"));
+  const permissions = capture(join(sdkTools, "aapt2"), ["dump", "permissions", apk]);
+  verifyAndroidPermissions(permissions, providers, Boolean(values.debug));
 }
 
 function checkContents(scratch) {

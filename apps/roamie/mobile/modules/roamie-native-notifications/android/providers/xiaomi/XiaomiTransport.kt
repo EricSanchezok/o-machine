@@ -30,8 +30,15 @@ internal class XiaomiTransport(
 class XiaomiReceiver : PushMessageReceiver() {
     override fun onReceiveRegisterResult(context: Context, command: MiPushCommandMessage) {
         if (command.command != MiPushClient.COMMAND_REGISTER) return
-        val token = command.commandArguments?.firstOrNull().takeIf { command.resultCode == 0L }
-        PlatformEvents.address(context, "xiaomi", token)
+        // This receiver is exported. The callback alone cannot supply a new
+        // address or invalidate an existing registration on this installation.
+        val local = MiPushClient.getRegId(context)
+        if (command.resultCode != 0L) {
+            if (local.isNullOrBlank()) PlatformEvents.report(context, "xiaomi", PlatformEvents.FAILED)
+            return
+        }
+        if (local.isNullOrBlank() || command.commandArguments?.firstOrNull() != local) return
+        PlatformEvents.address(context, "xiaomi", local)
     }
 
     override fun onReceivePassThroughMessage(context: Context, message: MiPushMessage) {

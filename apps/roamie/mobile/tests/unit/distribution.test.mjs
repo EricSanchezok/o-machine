@@ -57,6 +57,19 @@ test('repeated prebuild preserves unrelated entries and drops removed SDK hooks'
   for (let attempt = 0; attempt < 2; attempt++) configureManifest(manifest, app, fixture);
   assert.equal(app.service.length, 3);
   assert.equal(app.receiver.length, 2);
+  const exported = app.receiver.filter((entry) => entry.$['android:exported'] === 'true');
+  assert.deepEqual(
+    exported.map((entry) => entry.$['android:name']),
+    ['dev.omachine.roamie.notifications.XiaomiReceiver'],
+  );
+  assert.deepEqual(
+    exported[0]['intent-filter'][0].action.map((entry) => entry.$['android:name']),
+    [
+      'com.xiaomi.mipush.RECEIVE_MESSAGE',
+      'com.xiaomi.mipush.MESSAGE_ARRIVED',
+      'com.xiaomi.mipush.ERROR',
+    ],
+  );
   assert.equal(app.provider.length, 3);
   assert.ok(app.provider.every(({ $: item }) => item['tools:node'] === 'remove'));
   assert.ok(
