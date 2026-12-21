@@ -1,3 +1,4 @@
 <resources>
     <string name="roamie_resume">Return to Roamie</string>
+    <bool name="roamie_skip_legacy_preview">true</bool>
 </resources>

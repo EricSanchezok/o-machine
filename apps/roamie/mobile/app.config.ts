@@ -46,6 +46,8 @@ const config: ExpoConfig = {
     blockedPermissions: androidBuild.blockedPermissions,
   },
   plugins: [
+    // Style mods execute in reverse order. Apply our overrides to the generated splash theme.
+    './plugins/android-theme.cjs',
     [
       'expo-splash-screen',
       {
@@ -55,7 +57,6 @@ const config: ExpoConfig = {
         dark: { image: './assets/foreground-dark.png', backgroundColor: identity.dark.canvas },
       },
     ],
-    './plugins/android-theme.cjs',
     './plugins/notifications/index.cjs',
     './plugins/ios/index.cjs',
     ['expo-navigation-bar', { enforceContrast: false }],

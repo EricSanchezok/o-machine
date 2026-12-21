@@ -4,11 +4,26 @@
 
 package dev.omachine.roamie.bridge
 
+import android.app.UiModeManager
 import android.content.Context
 import android.content.res.Configuration
+import android.os.Build
 import java.util.Locale
 
 internal val Context.devicePreferences get() = getSharedPreferences("roamie.preferences", Context.MODE_PRIVATE)
+
+// Android draws the starting window before our process can read preferences.
+// On Android 12+ the system remembers a per-package choice for the next launch.
+internal fun Context.syncLaunchAppearance() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+    val mode = when (devicePreferences.getString("appearance", null)) {
+        "dark" -> UiModeManager.MODE_NIGHT_YES
+        "light" -> UiModeManager.MODE_NIGHT_NO
+        "system" -> UiModeManager.MODE_NIGHT_AUTO // Clears the per-app override.
+        else -> return
+    }
+    getSystemService(UiModeManager::class.java)?.setApplicationNightMode(mode)
+}
 
 internal fun Context.useSimplifiedChinese(): Boolean {
     val locales = resources.configuration.locales

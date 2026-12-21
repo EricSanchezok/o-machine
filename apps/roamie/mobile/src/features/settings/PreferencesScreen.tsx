@@ -33,12 +33,12 @@ export function PreferencesScreen({
   preferences,
   save,
   back,
-  notifications,
+  connected,
 }: {
   preferences: DevicePreferences;
   save: SavePreference;
   back: () => void;
-  notifications: () => void;
+  connected?: { openNotifications: () => void };
 }) {
   const { t } = useLanguage();
   const [openPanel, setOpenPanel] = useState<keyof DevicePreferences | 'licenses'>();
@@ -60,18 +60,29 @@ export function PreferencesScreen({
           onPress={() => setOpenPanel('appearance')}
           disclosure
         />
-        <Row
-          icon={Mic}
-          title={t('voiceMode')}
-          detail={t(choices.voiceInput[preferences.voiceInput])}
-          onPress={() => setOpenPanel('voiceInput')}
-          disclosure
-        />
-        <Row icon={Bell} title={t('notifications')} onPress={notifications} disclosure />
+        {connected && (
+          <>
+            <Row
+              icon={Mic}
+              title={t('voiceMode')}
+              detail={t(choices.voiceInput[preferences.voiceInput])}
+              onPress={() => setOpenPanel('voiceInput')}
+              disclosure
+            />
+            <Row
+              icon={Bell}
+              title={t('notifications')}
+              onPress={connected.openNotifications}
+              disclosure
+            />
+          </>
+        )}
       </Group>
-      <Text variant="detail" tone="secondary">
-        {t(preferences.voiceInput === 'dictation' ? 'speechConsent' : 'recordOnly')}
-      </Text>
+      {connected && (
+        <Text variant="detail" tone="secondary">
+          {t(preferences.voiceInput === 'dictation' ? 'speechConsent' : 'recordOnly')}
+        </Text>
+      )}
       <Action
         icon={PreferencesIcon}
         label={t('permissionAccess')}

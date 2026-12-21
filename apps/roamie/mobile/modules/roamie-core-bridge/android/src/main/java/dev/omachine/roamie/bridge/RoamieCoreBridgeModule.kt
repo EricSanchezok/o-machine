@@ -134,7 +134,10 @@ class RoamieCoreBridgeModule : Module() {
 
         AsyncFunction("initialize") Coroutine { ->
             deviceOperation {
-                withContext(Dispatchers.Main.immediate) { observeWindow() }
+                withContext(Dispatchers.Main.immediate) {
+                    application.syncLaunchAppearance()
+                    observeWindow()
+                }
                 host.initialize()
                 mapOf("appearance" to preferences.getString("appearance", "system"),
                     "language" to preferences.getString("language", "system"),
@@ -165,6 +168,7 @@ class RoamieCoreBridgeModule : Module() {
             }
             if (!valid) throw HostFailure("unavailable")
             preferences.edit().putString(key, value).apply()
+            if (key == "appearance") application.syncLaunchAppearance()
             if (key == "language") notifications.refresh()
             if (key != "voiceInput") ProgressSurfaces.refresh(application)
         }

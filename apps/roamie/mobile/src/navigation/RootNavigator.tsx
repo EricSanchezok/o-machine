@@ -59,7 +59,6 @@ export function RootNavigator(props: NavigatorProps) {
   const offered = useRef<string | null>(null);
   const { t } = useLanguage();
   const { showDialog, confirmation } = useDialogHost();
-  const [adding, setAdding] = useState(false);
   const report = useCallback(
     (error: unknown) => {
       if (failureCode(error) === 'operation_cancelled') return;
@@ -137,10 +136,6 @@ export function RootNavigator(props: NavigatorProps) {
     t,
     showDialog,
   ]);
-  function finishPairing() {
-    setAdding(false);
-    if (entry?.kind === 'pair') consumeEntry();
-  }
 
   return (
     <DialogContext.Provider value={showDialog}>
@@ -148,29 +143,62 @@ export function RootNavigator(props: NavigatorProps) {
         <OverlayHost confirmation={confirmation}>
           {active ? (
             <ConversationNavigator {...props} home={active} key={active.active} />
-          ) : !home.machines.length ||
-            (adding && entry?.kind !== 'share') ||
-            entry?.kind === 'pair' ? (
-            <OnboardingScreen
-              visible={visible}
-              link={entry?.kind === 'pair' ? entry.id : null}
-              consumeLink={consumeEntry}
-              back={home.machines.length ? finishPairing : undefined}
-              paired={finishPairing}
-            />
           ) : (
-            <MachinesScreen
-              home={home}
-              add={() => setAdding(true)}
-              selected={finishPairing}
-              cancelShare={
-                entry?.kind === 'share' ? () => void discardShare(entry.id, false) : undefined
-              }
-            />
+            <PairingNavigator {...props} />
           )}
         </OverlayHost>
       </ReportFailure.Provider>
     </DialogContext.Provider>
+  );
+}
+
+// Mount only while there is no active session. An invitation takes priority
+// over settings, and a pending share must still offer a recipient.
+function PairingNavigator({
+  home,
+  entry,
+  consumeEntry,
+  discardShare,
+  visible,
+  preferences,
+  savePreference,
+}: NavigatorProps) {
+  const [route, setRoute] = useState<'pair' | 'settings'>();
+  const link = entry?.kind === 'pair' ? entry.id : null;
+  const hasMachines = home.machines.length > 0;
+  const cancelShare =
+    entry?.kind === 'share' ? () => void discardShare(entry.id, false) : undefined;
+  const showSettings = !hasMachines && !link && route === 'settings';
+  const showPairing = !!link || !hasMachines || (route === 'pair' && !cancelShare);
+
+  function back() {
+    setRoute(undefined);
+    if (link) consumeEntry();
+  }
+  usePageBack(showSettings || (showPairing && hasMachines) ? back : cancelShare);
+
+  if (showSettings) {
+    return <PreferencesScreen preferences={preferences} save={savePreference} back={back} />;
+  }
+  if (showPairing) {
+    return (
+      <OnboardingScreen
+        visible={visible}
+        link={link}
+        consumeLink={consumeEntry}
+        back={hasMachines ? back : undefined}
+        settings={!hasMachines && !link ? () => setRoute('settings') : undefined}
+        paired={() => setRoute(undefined)}
+      />
+    );
+  }
+  return (
+    <MachinesScreen
+      home={home}
+      add={() => setRoute('pair')}
+      selected={back}
+      cancelShare={cancelShare}
+    />
   );
 }
 
@@ -307,7 +335,7 @@ function ConversationNavigator({
             preferences={preferences}
             back={back}
             save={savePreference}
-            notifications={() => open('notifications')}
+            connected={{ openNotifications: () => open('notifications') }}
           />
         );
       case 'services':

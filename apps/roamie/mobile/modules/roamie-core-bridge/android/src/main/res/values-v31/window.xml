@@ -1,0 +1,3 @@
+<resources>
+    <bool name="roamie_skip_legacy_preview">false</bool>
+</resources>

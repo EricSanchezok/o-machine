@@ -13,6 +13,7 @@ import { native } from '../../bridge/client';
 import { failureCode } from '../../bridge/failure';
 import { useCommand } from '../../bridge/operations';
 import type { PairingPreview } from '../../bridge/types';
+import { PreferencesIcon } from '../../design/glyphs';
 import { Action } from '../../design/primitives/Action';
 import { Page } from '../../design/primitives/Page';
 import { Sheet } from '../../design/primitives/Sheet';
@@ -26,12 +27,14 @@ type PairingSource = 'scan' | 'paste' | 'link';
 
 export function OnboardingScreen({
   back,
+  settings,
   visible,
   link,
   consumeLink,
   paired,
 }: {
   back?: () => void;
+  settings?: () => void;
   visible: boolean;
   link: string | null;
   consumeLink: () => void;
@@ -116,10 +119,21 @@ export function OnboardingScreen({
       <ScrollView
         contentContainerStyle={{
           paddingHorizontal: space.wide,
-          paddingVertical: compact ? space.small : space.wide,
+          paddingTop: compact || settings ? space.small : space.wide,
+          paddingBottom: compact ? space.small : space.wide,
           flexGrow: 1,
         }}
       >
+        {settings && (
+          <Action
+            label={t('settings')}
+            icon={PreferencesIcon}
+            iconOnly
+            disabled={busy}
+            onPress={settings}
+            style={{ alignSelf: 'flex-end' }}
+          />
+        )}
         <Animated.View
           entering={reduceMotion ? undefined : FadeInDown.duration(motion.settle)}
           style={{
