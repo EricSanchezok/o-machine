@@ -74,8 +74,8 @@ Prevent "change A, B silently misses it" drift across binaries and crates:
   relay_mode = "custom"
   relay_urls = ["https://relay.your-domain.example"]
   ```
-  (or `OMACHINE_IROH_RELAY_MODE=custom` + `OMACHINE_IROH_RELAY_URLS=https://relay.your-domain.example`). Because `oms` embeds `?relay=...` directly inside its signed `iroh://` endpoint URI, paired clients (`om`, `Homie`, and SDK-based extensions) inherit the custom relay automatically with zero client-side configuration; CLI users may also override client relay behavior via `OMACHINE_IROH_RELAY_MODE` and `OMACHINE_IROH_RELAY_URLS`.
-- **Direct HTTPS priority**: Whenever a server also advertises a public `https://` endpoint, `EndpointPool` prefers direct HTTPS first and falls back transparently to `iroh://` (which upgrades automatically from encrypted relay to direct UDP P2P via QUIC multipath). Inspect live transport paths with `om status` (`Transport: Direct HTTPS | Direct HTTP | P2P Direct (Iroh) | Encrypted Relay (Iroh)`) or the Homie `Machines` view.
+  (or `OMACHINE_IROH_RELAY_MODE=custom` + `OMACHINE_IROH_RELAY_URLS=https://relay.your-domain.example`). Because `oms` embeds `?relay=...` directly inside its signed `iroh://` endpoint URI, paired clients (`om`, `Homie`, and SDK-based extensions) inherit the custom relay automatically with zero client-side configuration; CLI users may also override client relay behavior via `OMACHINE_IROH_RELAY_MODE` and `OMACHINE_IROH_RELAY_URLS`. Supply a non-empty list of distinct relay origins only in `custom` mode. A relay origin has no subpath. Oracle provider base URLs accept HTTP(S) only.
+- **Endpoint choice**. The first configured candidate is initially active. Failover probes select the fastest healthy match, with identity checks for pinned machines. Selection stays sticky until re-election. Inspect the selected endpoint with `om status`. Iroh can migrate between a relay and direct UDP without reconnecting. An unobserved path is shown as unknown. See [control retry semantics](decisions/0056-control-request-replay.md).
 
 ## Extension authoring & ecosystem invariants
 

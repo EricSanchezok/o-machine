@@ -24,7 +24,7 @@ use host::extension::{
     OMACHINE_CLI_ENV_TOKEN,
 };
 use host::theme::{ColorMode, detect_color_mode_from};
-use proto::{IrohRelayMode, MAX_IROH_RELAY_URLS, validate_iroh_relay_url};
+use proto::IrohRelayMode;
 
 use crate::error::{CliError, Result};
 
@@ -187,36 +187,18 @@ pub fn resolve_iroh_relay_from(
             .map_err(|err| CliError::Config(format!("{OMACHINE_IROH_RELAY_MODE}: {err}")))?,
         _ => IrohRelayMode::Default,
     };
-    let mut urls = Vec::new();
-    if let Some(raw_urls) = lookup(OMACHINE_IROH_RELAY_URLS) {
-        for part in raw_urls.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let normalized = validate_iroh_relay_url(trimmed)
-                .map_err(|err| CliError::Config(format!("{OMACHINE_IROH_RELAY_URLS}: {err}")))?;
-            if !urls.contains(&normalized) {
-                urls.push(normalized);
-            }
-        }
-    }
-    if urls.len() > MAX_IROH_RELAY_URLS {
-        return Err(CliError::Config(format!(
-            "{OMACHINE_IROH_RELAY_URLS} has {} entries (maximum is {MAX_IROH_RELAY_URLS})",
-            urls.len()
-        )));
-    }
-    if mode == IrohRelayMode::Custom && urls.is_empty() {
-        return Err(CliError::Config(format!(
-            "{OMACHINE_IROH_RELAY_MODE}=custom requires at least one URL in {OMACHINE_IROH_RELAY_URLS}"
-        )));
-    }
-    if mode == IrohRelayMode::Disabled && !urls.is_empty() {
-        return Err(CliError::Config(format!(
-            "{OMACHINE_IROH_RELAY_URLS} must be unset when {OMACHINE_IROH_RELAY_MODE}=disabled"
-        )));
-    }
+    let raw = lookup(OMACHINE_IROH_RELAY_URLS).unwrap_or_default();
+    let urls = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let urls = mode.normalize_urls(&urls).map_err(|err| {
+        CliError::Config(format!(
+            "{OMACHINE_IROH_RELAY_MODE} / {OMACHINE_IROH_RELAY_URLS}: {err}"
+        ))
+    })?;
     Ok((mode, urls))
 }
 

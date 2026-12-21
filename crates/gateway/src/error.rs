@@ -80,6 +80,14 @@ pub enum GatewayError {
         retryable: bool,
     },
 
+    /// The transport failed before an HTTP request could be submitted.
+    #[error("connection setup failed: {0}")]
+    Connect(String),
+
+    /// The server may have committed the operation despite a lost or incomplete response.
+    #[error("operation outcome unknown, check server state before retrying: {0}")]
+    OutcomeUnknown(String),
+
     /// Upstream HTTP endpoint returned an unexpected status code or transport error.
     #[error("http error ({status}): {message}")]
     Http {
@@ -135,6 +143,8 @@ impl GatewayError {
             Self::InsecureEndpoint(_) => "insecure_endpoint",
             Self::Codec(_) => "codec_error",
             Self::Control { code, .. } => code.as_str(),
+            Self::Connect(_) => "connect_error",
+            Self::OutcomeUnknown(_) => "outcome_unknown",
             Self::Http { .. } => "http_error",
             Self::WebSocket(_) => "websocket_error",
             Self::Timeout(_) => "timeout",
@@ -149,10 +159,15 @@ impl GatewayError {
     #[inline]
     pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::WebSocket(_) | Self::Timeout(_) | Self::Io(_) | Self::RateLimited { .. } => true,
+            Self::Connect(_)
+            | Self::WebSocket(_)
+            | Self::Timeout(_)
+            | Self::Io(_)
+            | Self::RateLimited { .. } => true,
             Self::Control { retryable, .. } => *retryable,
             Self::Http { status, .. } => *status == 0 || *status == 429 || *status >= 500,
-            Self::Unauthorized(_)
+            Self::OutcomeUnknown(_)
+            | Self::Unauthorized(_)
             | Self::Forbidden(_)
             | Self::InvalidArgument(_)
             | Self::NotFound(_)

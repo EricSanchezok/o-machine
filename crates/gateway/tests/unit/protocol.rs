@@ -82,6 +82,15 @@ fn byte_range_parsing_covers_rfc9110_cases() -> TestResult {
         ByteRange { start: 0, end: 99 }
     );
 
+    let limit = std::num::NonZeroU64::new(4).ok_or("nonzero")?;
+    for (spec, end) in [("bYtes=5-", 8), ("bytes=5-12", 12), ("bytes=-10", 99)] {
+        assert_eq!(
+            ByteRange::parse_with_open_end_limit(spec, 100, limit)?.end,
+            end
+        );
+    }
+    assert_eq!(ByteRange::parse("bytes=5-", u64::MAX)?.end, u64::MAX - 1);
+
     // Overshooting end clamps to `total - 1`.
     assert_eq!(
         ByteRange::parse("bytes=50-9999", 100)?,

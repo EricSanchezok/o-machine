@@ -227,13 +227,13 @@ fn handle_data_event(
             tracing::info!(
                 reconnected,
                 source_id,
-                transport = %live_transport,
+                transport = ?live_transport,
                 "oms data plane connected"
             );
             let (machine_snap, avatar_snap) = {
                 let mut guard = shared.write_state();
                 guard.connection = ConnectionState::Connected;
-                guard.transport = Some(live_transport.into());
+                guard.transport = live_transport.map(Into::into);
                 guard.last_machine_error = None;
                 if reconnected {
                     shared.record_cue(&mut guard, AvatarCueKind::Reconnected);

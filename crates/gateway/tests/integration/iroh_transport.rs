@@ -233,7 +233,7 @@ async fn iroh_pairing_control_and_blob_streaming_roundtrip() -> TestResult {
     assert_eq!(paired.client.active_endpoint(), rig.iroh_uri);
     assert!(matches!(
         paired.client.active_transport(),
-        ConnectionTransport::IrohDirect | ConnectionTransport::IrohRelayed
+        Some(ConnectionTransport::IrohDirect | ConnectionTransport::IrohRelayed)
     ));
 
     // Control Plane RPC over Iroh.
@@ -338,6 +338,7 @@ async fn iroh_all_three_websocket_planes_operate_end_to_end() -> TestResult {
 
     // 1. Signal Plane (`WS /v1/signal`) over Iroh.
     let full_client = rig.client(TOKEN_FULL)?;
+    assert_eq!(full_client.active_transport(), None);
     let mut signal_conn = full_client.connect_signals(SignalFilter::all()).await?;
 
     // 2. Data Plane (`WS /v1/data`) over Iroh with streaming chunks + persisted reply event.
@@ -433,7 +434,7 @@ async fn iroh_happy_eyeballs_fails_over_from_unreachable_tcp_endpoint() -> TestR
 #[tokio::test]
 async fn iroh_per_peer_rate_limit_isolates_peers_and_ignores_xff() -> TestResult {
     let cfg = ServerConfig {
-        trusted_proxies: vec![parse_ip_net("127.0.0.1/32")?],
+        trusted_proxies: vec![parse_ip_net("fd6f::/16")?],
         rate_limit: RateLimitConfig {
             enabled: true,
             identity_per_min: 2,
@@ -443,19 +444,30 @@ async fn iroh_per_peer_rate_limit_isolates_peers_and_ignores_xff() -> TestResult
     };
     let rig = IrohGatewayRig::start_with_config(cfg).await?;
 
-    let peer_a = rig.client(TOKEN_FULL)?;
-    let _ = peer_a.identity().fetch(false).await?;
-    let _ = peer_a.identity().fetch(false).await?;
-    let rate_err = peer_a
-        .identity()
-        .fetch(false)
-        .await
-        .err()
-        .ok_or("expected 3rd /v1/identity call from same Iroh peer to be rate-limited")?;
-    assert!(
-        matches!(rate_err, GatewayError::RateLimited { .. }),
-        "expected RateLimited, got {rate_err:?}"
-    );
+    let endpoint = iroh::Endpoint::builder(presets::Minimal)
+        .relay_mode(build_iroh_relay_mode(
+            IrohRelayMode::Custom,
+            std::slice::from_ref(&rig.relay_url),
+        )?)
+        .bind()
+        .await?;
+    let server_id = proto::IrohEndpointUri::parse(&rig.iroh_uri)?
+        .endpoint_id
+        .parse()?;
+    let address = iroh::EndpointAddr::new(server_id).with_relay_url(rig.relay_url.parse()?);
+    let peer = timeout_op("Iroh peer", endpoint.connect(address, IROH_ALPN)).await??;
+    for (suffix, status) in [(1, 200), (2, 200), (3, 429)] {
+        let (mut send, mut recv) = peer.open_bi().await?;
+        let request = format!(
+            "GET /v1/identity HTTP/1.1\r\nHost: iroh.invalid\r\nX-Forwarded-For: 192.0.2.{suffix}\r\nConnection: close\r\n\r\n"
+        );
+        send.write_all(request.as_bytes()).await?;
+        let response = timeout_op("identity response", recv.read_to_end(64 * 1024)).await??;
+        assert!(
+            response.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+            "expected {status}"
+        );
+    }
 
     // A separate client instance uses a distinct Iroh EndpointId -> distinct ULA /64 bucket.
     let peer_b = rig.client(TOKEN_FULL)?;
@@ -463,4 +475,46 @@ async fn iroh_per_peer_rate_limit_isolates_peers_and_ignores_xff() -> TestResult
     assert_eq!(snap.machine_id, rig.machine_id);
 
     rig.shutdown().await
+}
+
+#[tokio::test]
+async fn iroh_http_and_websocket_deadlines_include_stream_credit_wait() -> TestResult {
+    let relay = OfflineRelay::start().await?;
+    let server = iroh::Endpoint::builder(presets::Minimal)
+        .alpns(vec![IROH_ALPN.to_vec()])
+        .relay_mode(build_iroh_relay_mode(
+            IrohRelayMode::Custom,
+            std::slice::from_ref(&relay.url),
+        )?)
+        .transport_config(
+            iroh::endpoint::QuicTransportConfig::builder()
+                .max_concurrent_bidi_streams(0_u32.into())
+                .build(),
+        )
+        .bind()
+        .await?;
+    timeout_op("relay ready", server.online()).await?;
+    let uri = format_iroh_endpoint_uri(&server.id(), std::slice::from_ref(&relay.url))?;
+    let mut config = ClientConfig::new(uri, TOKEN_DATA);
+    config.iroh_relay_mode = IrohRelayMode::Custom;
+    config.iroh_relay_urls = vec![relay.url.clone()];
+    config.connect_timeout = Duration::from_secs(1);
+    config.request_timeout = Duration::from_secs(1);
+    let client = OMachineClient::new(config)?;
+    let accept = async {
+        let incoming = server.accept().await.ok_or("missing Iroh connection")?;
+        Ok::<_, Box<dyn std::error::Error>>(incoming.await?)
+    };
+    let (peer, result) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(accept, client.healthz())
+    })
+    .await?;
+    let peer = peer?;
+    assert!(peer.close_reason().is_none());
+    assert!(matches!(result, Err(GatewayError::Connect(_))));
+    let ws = tokio::time::timeout(Duration::from_secs(3), client.connect_data("cli")).await?;
+    assert!(matches!(ws, Err(GatewayError::Timeout(_))));
+    assert!(peer.close_reason().is_none());
+    server.close().await;
+    Ok(())
 }

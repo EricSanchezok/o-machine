@@ -460,6 +460,13 @@ fn iroh_relay_env_resolution_and_secure_credential_endpoint_policy() -> TestResu
     assert_eq!(default_mode, proto::IrohRelayMode::Default);
     assert!(default_urls.is_empty());
 
+    assert!(
+        resolve_iroh_relay_from(
+            |key| (key == OMACHINE_IROH_RELAY_URLS).then(|| "https://relay.example.com".to_owned())
+        )
+        .is_err()
+    );
+
     let (custom_mode, custom_urls) = resolve_iroh_relay_from(|k| match k {
         OMACHINE_IROH_RELAY_MODE => Some("custom".to_owned()),
         OMACHINE_IROH_RELAY_URLS => {

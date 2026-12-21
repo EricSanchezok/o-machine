@@ -32,9 +32,26 @@ use crate::error::{GatewayError, Result};
 use crate::iroh_io::IrohBiStream;
 use crate::protocol::is_loopback_endpoint;
 
-pub(super) const UPLOAD_PROGRESS_CHUNK_BYTES: usize = 64 * 1024;
+const UPLOAD_PROGRESS_CHUNK_BYTES: usize = 64 * 1024;
 
 pub(super) type ProgressCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// Report bytes as each zero-copy chunk is consumed, including a single initial zero.
+pub(super) fn upload_chunks(
+    mut bytes: Bytes,
+    on_progress: ProgressCallback,
+) -> impl futures_util::Stream<Item = std::result::Result<Bytes, Infallible>> + Send + Sync {
+    let total = bytes.len() as u64;
+    on_progress(0, total);
+    stream::iter(std::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
+        }
+        let chunk = bytes.split_to(bytes.len().min(UPLOAD_PROGRESS_CHUNK_BYTES));
+        on_progress(total - bytes.len() as u64, total);
+        Some(Ok(chunk))
+    }))
+}
 
 pub(super) enum HttpRequestBody {
     Empty,
@@ -90,7 +107,28 @@ pub(super) struct HttpResponseData {
 pub(super) enum ClientWsStream {
     TcpTls(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
     #[cfg(feature = "iroh-client")]
-    Iroh(Box<WebSocketStream<IrohBiStream>>),
+    Iroh(
+        Box<WebSocketStream<IrohBiStream>>,
+        iroh::endpoint::Connection,
+    ),
+}
+
+/// The exact socket selected at upgrade, independent of later HTTP endpoint elections.
+#[derive(Clone)]
+pub(super) enum WebSocketPath {
+    Direct(ConnectionTransport),
+    #[cfg(feature = "iroh-client")]
+    Iroh(iroh::endpoint::Connection),
+}
+
+impl WebSocketPath {
+    pub(super) fn sample(&self) -> Option<ConnectionTransport> {
+        match self {
+            Self::Direct(kind) => Some(*kind),
+            #[cfg(feature = "iroh-client")]
+            Self::Iroh(connection) => super::iroh::selected_path(connection),
+        }
+    }
 }
 
 pub(super) struct ClientTransport {
@@ -194,31 +232,12 @@ impl ClientTransport {
         req = match spec.body {
             HttpRequestBody::Empty => req,
             HttpRequestBody::Bytes(raw) => req.body(raw),
-            HttpRequestBody::BytesWithProgress { bytes, on_progress } => {
-                let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                on_progress(0, total);
-                if bytes.is_empty() {
-                    req.header(CONTENT_LENGTH, "0").body(bytes)
-                } else {
-                    let body_stream = stream::unfold(
-                        (bytes, 0_usize, total, on_progress),
-                        |(buf, offset, total_bytes, cb)| async move {
-                            if offset >= buf.len() {
-                                return None;
-                            }
-                            let end = offset
-                                .saturating_add(UPLOAD_PROGRESS_CHUNK_BYTES)
-                                .min(buf.len());
-                            let chunk = buf.slice(offset..end);
-                            let sent = u64::try_from(end).unwrap_or(total_bytes);
-                            cb(sent, total_bytes);
-                            Some((Ok::<Bytes, Infallible>(chunk), (buf, end, total_bytes, cb)))
-                        },
-                    );
-                    req.header(CONTENT_LENGTH, total.to_string())
-                        .body(reqwest::Body::wrap_stream(body_stream))
-                }
-            }
+            HttpRequestBody::BytesWithProgress { bytes, on_progress } => req
+                .header(CONTENT_LENGTH, bytes.len())
+                .body(reqwest::Body::wrap_stream(upload_chunks(
+                    bytes,
+                    on_progress,
+                ))),
         };
 
         let resp = req.send().await.map_err(|err| map_reqwest_err(&err))?;
@@ -289,15 +308,21 @@ impl ClientTransport {
     ) -> Result<(ClientWsStream, tungstenite::http::Response<Option<Vec<u8>>>)> {
         let uri = proto::IrohEndpointUri::parse(base_endpoint)
             .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
-        let bi_stream = self.iroh.open_bi_stream(&uri, self.connect_timeout).await?;
-        let upgrade_fut = tokio_tungstenite::client_async_with_config(req, bi_stream, Some(ws_cfg));
-        match tokio::time::timeout(self.connect_timeout, upgrade_fut).await {
-            Ok(Ok((ws_stream, resp))) => Ok((ClientWsStream::Iroh(Box::new(ws_stream)), resp)),
-            Ok(Err(err)) => Err(map_tungstenite_error(err)),
-            Err(_) => Err(GatewayError::Timeout(format!(
-                "Iroh WebSocket connect to '{path_for_error}' timed out"
-            ))),
-        }
+        let connect = async {
+            let (stream, connection) = self.iroh.open_bi_stream(&uri).await?;
+            let (ws, response) =
+                tokio_tungstenite::client_async_with_config(req, stream, Some(ws_cfg))
+                    .await
+                    .map_err(map_tungstenite_error)?;
+            Ok((ClientWsStream::Iroh(Box::new(ws), connection), response))
+        };
+        tokio::time::timeout(self.connect_timeout, connect)
+            .await
+            .map_err(|_| {
+                GatewayError::Timeout(format!(
+                    "Iroh WebSocket connect to '{path_for_error}' timed out"
+                ))
+            })?
     }
 
     #[cfg(not(feature = "iroh-client"))]
@@ -314,25 +339,17 @@ impl ClientTransport {
         )))
     }
 
-    pub(super) fn connection_transport(&self, base_endpoint: &str) -> ConnectionTransport {
-        match classify_endpoint_transport(base_endpoint) {
-            Some(EndpointTransport::DirectHttps) => ConnectionTransport::DirectHttps,
-            Some(EndpointTransport::DirectHttp) | None => ConnectionTransport::DirectHttp,
-            Some(EndpointTransport::Iroh) => self.iroh_connection_transport(base_endpoint),
+    pub(super) fn connection_transport(&self, base_endpoint: &str) -> Option<ConnectionTransport> {
+        match classify_endpoint_transport(base_endpoint)? {
+            EndpointTransport::DirectHttps => Some(ConnectionTransport::DirectHttps),
+            EndpointTransport::DirectHttp => Some(ConnectionTransport::DirectHttp),
+            #[cfg(feature = "iroh-client")]
+            EndpointTransport::Iroh => self
+                .iroh
+                .active_path_kind(&proto::IrohEndpointUri::parse(base_endpoint).ok()?),
+            #[cfg(not(feature = "iroh-client"))]
+            EndpointTransport::Iroh => None,
         }
-    }
-
-    #[cfg(feature = "iroh-client")]
-    fn iroh_connection_transport(&self, base_endpoint: &str) -> ConnectionTransport {
-        match proto::IrohEndpointUri::parse(base_endpoint) {
-            Ok(uri) => self.iroh.active_path_kind(&uri),
-            Err(_) => ConnectionTransport::IrohRelayed,
-        }
-    }
-
-    #[cfg(not(feature = "iroh-client"))]
-    fn iroh_connection_transport(&self, _base_endpoint: &str) -> ConnectionTransport {
-        ConnectionTransport::IrohRelayed
     }
 }
 

@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::str::FromStr as _;
 use std::task::{Context, Poll};
 
-use proto::{IrohEndpointUri, IrohRelayMode, validate_iroh_relay_url};
+use proto::{IrohEndpointUri, IrohRelayMode};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::error::{GatewayError, Result};
@@ -20,15 +20,35 @@ use crate::error::{GatewayError, Result};
 pub(crate) struct IrohBiStream {
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
+    #[cfg(feature = "iroh-server")]
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl IrohBiStream {
-    #[inline]
+    #[cfg(feature = "iroh-server")]
+    pub(crate) fn accepted(
+        send: iroh::endpoint::SendStream,
+        recv: iroh::endpoint::RecvStream,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            send,
+            recv,
+            _permit: Some(permit),
+        }
+    }
+
+    #[cfg(feature = "iroh-client")]
     pub(crate) const fn new(
         send: iroh::endpoint::SendStream,
         recv: iroh::endpoint::RecvStream,
     ) -> Self {
-        Self { send, recv }
+        Self {
+            send,
+            recv,
+            #[cfg(feature = "iroh-server")]
+            _permit: None,
+        }
     }
 }
 
@@ -65,21 +85,19 @@ pub fn build_iroh_relay_mode(
     mode: IrohRelayMode,
     relay_urls: &[String],
 ) -> Result<iroh::RelayMode> {
+    let urls = mode
+        .normalize_urls(relay_urls)
+        .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
     match mode {
         IrohRelayMode::Disabled => Ok(iroh::RelayMode::Disabled),
         IrohRelayMode::Default => Ok(iroh::RelayMode::Default),
         IrohRelayMode::Custom => {
-            if relay_urls.is_empty() {
-                return Err(GatewayError::InvalidArgument(
-                    "iroh relay_mode 'custom' requires at least one relay URL".to_owned(),
-                ));
-            }
-            let mut parsed = Vec::with_capacity(relay_urls.len());
-            for raw in relay_urls {
-                let normalized = validate_iroh_relay_url(raw)
-                    .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
+            let mut parsed = Vec::with_capacity(urls.len());
+            for normalized in urls {
                 let relay_url = iroh::RelayUrl::from_str(&normalized).map_err(|err| {
-                    GatewayError::InvalidArgument(format!("invalid Iroh relay URL '{raw}': {err}"))
+                    GatewayError::InvalidArgument(format!(
+                        "invalid Iroh relay URL '{normalized}': {err}"
+                    ))
                 })?;
                 parsed.push(relay_url);
             }

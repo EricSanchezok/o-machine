@@ -299,6 +299,24 @@ impl fmt::Debug for OMachineClient {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HttpPolicy {
+    PublicRead,
+    AuthenticatedIdempotent,
+    BeforeSendOnly,
+}
+
+impl HttpPolicy {
+    fn may_fail_over(self, err: &GatewayError, identity_error: bool) -> bool {
+        match self {
+            Self::BeforeSendOnly => matches!(err, GatewayError::Connect(_)),
+            Self::AuthenticatedIdempotent | Self::PublicRead => {
+                identity_error || err.is_retryable()
+            }
+        }
+    }
+}
+
 impl OMachineClient {
     /// Constructs an [`OMachineClient`] with dual loopback/remote pooled HTTP clients and lazy
     /// Iroh QUIC dialer support.
@@ -455,7 +473,8 @@ impl OMachineClient {
     }
 
     /// Returns the live transport path currently backing [`Self::active_endpoint`].
-    pub fn active_transport(&self) -> ConnectionTransport {
+    /// Returns None until an Iroh path has been selected or after the connection closes.
+    pub fn active_transport(&self) -> Option<ConnectionTransport> {
         self.endpoints.active_transport()
     }
 
@@ -481,7 +500,7 @@ impl OMachineClient {
             .map_err(|err| GatewayError::Codec(format!("decode /healthz response failed: {err}")))
     }
 
-    /// Invokes a Control Plane structured RPC (`POST /v1/control`) with automatic endpoint failover.
+    /// Invokes a Control Plane structured RPC (`POST /v1/control`) with failover only before submission.
     pub async fn control(&self, op: impl Into<String>, payload: Value) -> Result<ControlResponse> {
         self.control_inner(op, payload, ControlCallMeta::default(), true)
             .await
@@ -539,7 +558,7 @@ impl OMachineClient {
         let expected_mid = self.config.expected_machine_id.clone();
 
         let (bytes, advertised_ver) = self
-            .run_authenticated_http(false, move |transport, base| {
+            .run_http(HttpPolicy::BeforeSendOnly, move |transport, base| {
                 let body = body.clone();
                 let auth_header = auth_header.clone();
                 let expected_mid = expected_mid.clone();
@@ -548,10 +567,13 @@ impl OMachineClient {
                     req.headers.insert(AUTHORIZATION, auth_header);
                     req.headers
                         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    let resp = transport.send_http(&base, req).await?;
+                    let resp = transport
+                        .send_http(&base, req)
+                        .await
+                        .map_err(control_failure)?;
                     verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
                     let ver = parse_profile_version_header(&resp.headers);
-                    let resp = check_http_response(resp)?;
+                    let resp = check_http_response(resp).map_err(control_failure)?;
                     Ok((resp.body, ver))
                 }
             })
@@ -559,8 +581,9 @@ impl OMachineClient {
         if auto_sync_identity {
             self.sync_identity_if_stale(advertised_ver).await;
         }
-        serde_json::from_slice(&bytes)
-            .map_err(|err| GatewayError::Codec(format!("decode ControlResponse failed: {err}")))
+        serde_json::from_slice(&bytes).map_err(|err| {
+            GatewayError::OutcomeUnknown(format!("decode ControlResponse failed: {err}"))
+        })
     }
 
     /// Opens a direct single-session Data Plane WebSocket connection (`WS /v1/data`).
@@ -635,7 +658,7 @@ impl OMachineClient {
 
     pub(super) async fn get_public_bytes(&self, path: &str) -> Result<Bytes> {
         let path_owned = path.to_owned();
-        self.run_http_with_failover(move |transport, base| {
+        self.run_http(HttpPolicy::PublicRead, move |transport, base| {
             let path_owned = path_owned.clone();
             async move {
                 let resp = transport
@@ -648,38 +671,13 @@ impl OMachineClient {
         .await
     }
 
-    pub(in crate::client) async fn run_http_with_failover<T, F, Fut>(&self, op: F) -> Result<T>
+    async fn run_http<T, F, Fut>(&self, policy: HttpPolicy, op: F) -> Result<T>
     where
         F: Fn(Arc<ClientTransport>, String) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        self.run_http_with_failover_policy(false, true, op).await
-    }
-
-    pub(in crate::client) async fn run_authenticated_http<T, F, Fut>(
-        &self,
-        retry_on_timeout: bool,
-        op: F,
-    ) -> Result<T>
-    where
-        F: Fn(Arc<ClientTransport>, String) -> Fut,
-        Fut: std::future::Future<Output = Result<T>>,
-    {
-        self.run_http_with_failover_policy(true, retry_on_timeout, op)
-            .await
-    }
-
-    async fn run_http_with_failover_policy<T, F, Fut>(
-        &self,
-        verify_before_send: bool,
-        retry_on_timeout: bool,
-        op: F,
-    ) -> Result<T>
-    where
-        F: Fn(Arc<ClientTransport>, String) -> Fut,
-        Fut: std::future::Future<Output = Result<T>>,
-    {
-        let active = if verify_before_send {
+        let authenticated = policy != HttpPolicy::PublicRead;
+        let active = if authenticated {
             let ep = self
                 .endpoints
                 .ensure_verified_active(
@@ -703,10 +701,8 @@ impl OMachineClient {
                 if is_identity_err {
                     self.endpoints.invalidate_verified();
                 }
-                let can_failover = self.endpoints.len() > 1
-                    && (is_identity_err
-                        || (err.is_retryable()
-                            && (retry_on_timeout || !matches!(err, GatewayError::Timeout(_)))));
+                let can_failover =
+                    self.endpoints.len() > 1 && policy.may_fail_over(&err, is_identity_err);
                 if can_failover {
                     let best = self
                         .endpoints
@@ -715,7 +711,7 @@ impl OMachineClient {
                             self.config.connect_timeout,
                         )
                         .await?;
-                    if verify_before_send {
+                    if authenticated {
                         ensure_endpoint_transport_allowed(&best, self.config.allow_insecure_http)?;
                     }
                     let retry_transport = Arc::clone(self.endpoints.transport());
@@ -790,6 +786,18 @@ pub(super) fn header_str<K: http::header::AsHeaderName>(
     headers.get(key).and_then(|v| v.to_str().ok())
 }
 
+fn control_failure(err: GatewayError) -> GatewayError {
+    match err {
+        GatewayError::Timeout(_)
+        | GatewayError::Io(_)
+        | GatewayError::Http {
+            status: 0 | 500..=599,
+            ..
+        } => GatewayError::OutcomeUnknown(err.to_string()),
+        other => other,
+    }
+}
+
 pub(super) fn map_reqwest_err(err: &reqwest::Error) -> GatewayError {
     let mut detail = err.to_string();
     let mut cur: Option<&dyn std::error::Error> = std::error::Error::source(err);
@@ -797,6 +805,9 @@ pub(super) fn map_reqwest_err(err: &reqwest::Error) -> GatewayError {
         detail.push_str(": ");
         detail.push_str(&src.to_string());
         cur = src.source();
+    }
+    if err.is_connect() {
+        return GatewayError::Connect(detail);
     }
     if err.is_timeout() {
         return GatewayError::Timeout(detail);

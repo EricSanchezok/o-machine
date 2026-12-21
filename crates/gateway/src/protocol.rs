@@ -159,10 +159,20 @@ impl ByteRange {
     /// Supports `bytes=start-end`, open-ended `bytes=start-`, and suffix `bytes=-suffix`.
     /// Multi-range specs (`bytes=0-1, 4-5`) return `Err(InvalidArgument)`.
     pub fn parse(header: &str, total_bytes: u64) -> Result<Self> {
+        Self::parse_with_open_end_limit(header, total_bytes, std::num::NonZeroU64::MAX)
+    }
+
+    /// Resolves one byte range, capping only an open end (bytes=start-) for streaming clients.
+    pub fn parse_with_open_end_limit(
+        header: &str,
+        total_bytes: u64,
+        limit: std::num::NonZeroU64,
+    ) -> Result<Self> {
         let trimmed = header.trim();
         let spec = trimmed
-            .strip_prefix("bytes=")
-            .or_else(|| trimmed.strip_prefix("BYTES="))
+            .split_once('=')
+            .filter(|(unit, _)| unit.eq_ignore_ascii_case("bytes"))
+            .map(|(_, range)| range)
             .ok_or_else(|| {
                 GatewayError::InvalidArgument(format!("unsupported Range unit '{trimmed}'"))
             })?
@@ -206,7 +216,7 @@ impl ByteRange {
         }
 
         let end = if end_str.is_empty() {
-            total_bytes - 1
+            start.saturating_add(limit.get() - 1).min(total_bytes - 1)
         } else {
             let parsed_end: u64 = end_str.parse().map_err(|_| {
                 GatewayError::InvalidArgument(format!("invalid range end '{trimmed}'"))
@@ -417,6 +427,20 @@ fn is_valid_host_port(host_port: &str) -> bool {
         }
         None => true,
     }
+}
+
+/// Validates a base URL for HTTP services that cannot dial Gateway transports or `WebSockets`.
+pub fn normalize_http_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if !trimmed.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(GatewayError::InvalidArgument(
+            "base_url must be an http:// or https:// URL without whitespace".to_owned(),
+        ));
+    }
+    normalize_endpoint_url(trimmed)
 }
 
 /// Normalizes an HTTP/HTTPS/WS/WSS or `iroh://` base URL into its canonical endpoint form.

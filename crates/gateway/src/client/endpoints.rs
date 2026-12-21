@@ -84,7 +84,7 @@ impl EndpointPool {
         &self.transport
     }
 
-    pub(super) fn active_transport(&self) -> ConnectionTransport {
+    pub(super) fn active_transport(&self) -> Option<ConnectionTransport> {
         let active = self.active_endpoint();
         self.transport.connection_transport(&active)
     }

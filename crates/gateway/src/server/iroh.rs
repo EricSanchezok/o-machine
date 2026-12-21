@@ -24,6 +24,7 @@ use proto::IROH_ALPN;
 use proto::cancel::CancelToken;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tower_service::Service;
 
 use super::{GatewayServer, PeerSocketAddr};
@@ -31,10 +32,10 @@ use crate::error::Result;
 use crate::iroh_io::IrohBiStream;
 
 const DEFAULT_MAX_IROH_CONNECTIONS: usize = 512;
-const DEFAULT_MAX_STREAMS_PER_IROH_CONN: usize = 64;
+const DEFAULT_MAX_STREAMS_PER_IROH_CONN: u32 = 64;
 const IROH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const IROH_STREAM_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
-const IROH_PEER_ULA_PREFIX: [u8; 2] = [0xfd, 0x6f];
+const IROH_PEER_ULA_PREFIX: [u8; 4] = [0xfd, 0x6f, 0x6d, 0x69];
 const IROH_PEER_IP_DOMAIN: &[u8] = b"omachine:iroh:peer:";
 
 impl GatewayServer {
@@ -43,29 +44,34 @@ impl GatewayServer {
     pub async fn serve_iroh(&self, endpoint: iroh::Endpoint) -> Result<()> {
         let router = self.router();
         let shutdown = self.state.shutdown.clone();
-        let conn_permits = Arc::new(Semaphore::new(DEFAULT_MAX_IROH_CONNECTIONS));
+        let mut connections = JoinSet::new();
 
         loop {
-            let maybe_incoming = shutdown.run_until_cancelled(endpoint.accept()).await;
-            let Some(Some(incoming)) = maybe_incoming else {
-                break;
+            let incoming = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                _ = connections.join_next(), if !connections.is_empty() => continue,
+                incoming = endpoint.accept() => match incoming {
+                    Some(incoming) => incoming,
+                    None => break,
+                },
             };
-            let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+            if connections.len() >= DEFAULT_MAX_IROH_CONNECTIONS {
                 tracing::warn!(
                     max_connections = DEFAULT_MAX_IROH_CONNECTIONS,
                     "rejecting incoming Iroh QUIC connection: concurrency limit reached"
                 );
                 incoming.refuse();
                 continue;
-            };
-            let router = router.clone();
-            let conn_shutdown = shutdown.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                serve_iroh_connection(incoming, router, conn_shutdown).await;
-            });
+            }
+            connections.spawn(serve_iroh_connection(
+                incoming,
+                router.clone(),
+                shutdown.clone(),
+            ));
         }
 
+        while connections.join_next().await.is_some() {}
         endpoint.close().await;
         Ok(())
     }
@@ -105,15 +111,17 @@ async fn serve_iroh_connection(
 
     let remote_id = conn.remote_id();
     let peer_addr = PeerSocketAddr(SocketAddr::new(peer_ip_for_endpoint_id(&remote_id), 0));
-    let stream_permits = Arc::new(Semaphore::new(DEFAULT_MAX_STREAMS_PER_IROH_CONN));
+    let stream_permits = Arc::new(Semaphore::new(DEFAULT_MAX_STREAMS_PER_IROH_CONN as usize));
 
     tracing::debug!(peer = %remote_id, "accepted Iroh QUIC connection");
 
+    let mut streams = JoinSet::new();
     loop {
-        let maybe_stream = shutdown.run_until_cancelled(conn.accept_bi()).await;
-        let Some(accepted) = maybe_stream else {
-            conn.close(0_u32.into(), b"server shutting down");
-            break;
+        let accepted = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            _ = streams.join_next(), if !streams.is_empty() => continue,
+            stream = conn.accept_bi() => stream,
         };
         let (send, recv) = match accepted {
             Ok(pair) => pair,
@@ -129,23 +137,35 @@ async fn serve_iroh_connection(
             break;
         };
 
-        let stream_router = router.clone();
-        let stream_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            let _stream_permit = stream_permit;
-            serve_iroh_http_stream(send, recv, stream_router, peer_addr, stream_shutdown).await;
-        });
+        let stream = IrohBiStream::accepted(send, recv, stream_permit);
+        streams.spawn(serve_iroh_http_stream(
+            stream,
+            router.clone(),
+            peer_addr,
+            shutdown.clone(),
+        ));
+    }
+
+    // Upgraded sockets outlive Hyper's HTTP task. Their stream permits follow the I/O.
+    if shutdown.is_cancelled() {
+        let _ = tokio::time::timeout(IROH_STREAM_SHUTDOWN_GRACE, async {
+            while streams.join_next().await.is_some() {}
+            let _drained = stream_permits
+                .acquire_many(DEFAULT_MAX_STREAMS_PER_IROH_CONN)
+                .await;
+        })
+        .await;
+        conn.close(0_u32.into(), b"server shutting down");
     }
 }
 
 async fn serve_iroh_http_stream(
-    send: iroh::endpoint::SendStream,
-    recv: iroh::endpoint::RecvStream,
+    stream: IrohBiStream,
     router: Router,
     peer_addr: PeerSocketAddr,
     shutdown: CancelToken,
 ) {
-    let io = TokioIo::new(IrohBiStream::new(send, recv));
+    let io = TokioIo::new(stream);
     let service = TowerToHyperService::new(IrohPeerService {
         inner: router,
         peer: peer_addr,
@@ -164,12 +184,12 @@ async fn serve_iroh_http_stream(
         }
         () = shutdown.cancelled() => {
             http_conn.as_mut().graceful_shutdown();
-            let _ = tokio::time::timeout(IROH_STREAM_SHUTDOWN_GRACE, http_conn).await;
+            let _ = http_conn.await;
         }
     }
 }
 
-/// Derives a deterministic, unforgeable RFC 4193 IPv6 ULA (`fd6f::/16`) per Iroh peer with 48 bits
+/// Derives a deterministic, unforgeable RFC 4193 IPv6 ULA (`fd6f:6d69::/32`) per Iroh peer with 32 bits
 /// of SHA-256 entropy inside the `/64` rate-limit bucket prefix so existing IP-keyed gateway rate
 /// limiters isolate each peer independently without trusting `X-Forwarded-For`.
 fn peer_ip_for_endpoint_id(endpoint_id: &iroh::EndpointId) -> IpAddr {
@@ -179,8 +199,8 @@ fn peer_ip_for_endpoint_id(endpoint_id: &iroh::EndpointId) -> IpAddr {
     let digest = hasher.finalize();
 
     let mut octets = [0_u8; 16];
-    octets[..2].copy_from_slice(&IROH_PEER_ULA_PREFIX);
-    octets[2..16].copy_from_slice(&digest[..14]);
+    octets[..4].copy_from_slice(&IROH_PEER_ULA_PREFIX);
+    octets[4..].copy_from_slice(&digest[..12]);
     IpAddr::V6(Ipv6Addr::from(octets))
 }
 
@@ -201,6 +221,8 @@ impl Service<Request<hyper::body::Incoming>> for IrohPeerService {
 
     fn call(&mut self, req: Request<hyper::body::Incoming>) -> Self::Future {
         let mut req = req.map(Body::new);
+        // TCP proxy trust never applies to an authenticated QUIC peer.
+        req.headers_mut().remove("x-forwarded-for");
         req.extensions_mut().insert(ConnectInfo(self.peer));
         <Router as Service<Request<Body>>>::call(&mut self.inner, req)
     }

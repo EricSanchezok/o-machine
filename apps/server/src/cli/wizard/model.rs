@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
-use gateway::protocol::normalize_endpoint_url;
+use gateway::protocol::normalize_http_base_url;
 use host::theme::{ColorMode, accent};
 use indicatif::{ProgressBar, ProgressStyle};
 use oracle::{
@@ -338,9 +338,9 @@ fn configure_custom_provider() -> Result<ModelSelection> {
 
     let base_url: String = cliclack::input("Provider base URL")
         .placeholder("http://127.0.0.1:11434/v1")
-        .validate(|raw: &String| normalize_endpoint_url(raw.trim()).map(|_| ()))
+        .validate(|raw: &String| normalize_http_base_url(raw.trim()).map(|_| ()))
         .interact()?;
-    let base_url = normalize_endpoint_url(base_url.trim())
+    let base_url = normalize_http_base_url(base_url.trim())
         .map_err(|err| ServerError::Validation(err.to_string()))?;
 
     let env_var = custom_provider_env_var(&provider_id);

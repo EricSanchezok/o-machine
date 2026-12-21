@@ -65,7 +65,7 @@ impl std::error::Error for TransportUriError {}
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IrohRelayMode {
-    /// Use upstream n0 default global relay servers (plus any explicit `relay_urls` hints).
+    /// Use upstream n0 default global relay servers.
     #[default]
     Default,
     /// Use strictly the operator-configured `relay_urls` (recommended for regional/private relays).
@@ -75,6 +75,37 @@ pub enum IrohRelayMode {
 }
 
 impl IrohRelayMode {
+    /// Checks local relay configuration. Peer hints in endpoint URIs are independent.
+    pub fn normalize_urls(self, urls: &[String]) -> Result<Vec<String>, TransportUriError> {
+        match (self, urls.is_empty()) {
+            (Self::Custom, true) => {
+                return Err(TransportUriError::InvalidRelayUrl(
+                    "custom mode requires at least one relay URL".to_owned(),
+                ));
+            }
+            (Self::Default | Self::Disabled, false) => {
+                return Err(TransportUriError::InvalidRelayUrl(
+                    "set relay mode to custom to configure relay URLs".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        if urls.len() > MAX_IROH_RELAY_URLS {
+            return Err(TransportUriError::TooManyRelays(urls.len()));
+        }
+        let mut normalized = Vec::with_capacity(urls.len());
+        for url in urls {
+            let relay = validate_iroh_relay_url(url)?;
+            if normalized.contains(&relay) {
+                return Err(TransportUriError::InvalidRelayUrl(format!(
+                    "duplicate relay URL '{relay}'"
+                )));
+            }
+            normalized.push(relay);
+        }
+        Ok(normalized)
+    }
+
     /// Returns the canonical snake-case string representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -321,7 +352,8 @@ pub fn classify_endpoint_transport(raw: &str) -> Option<EndpointTransport> {
 
 /// Validates and normalizes an Iroh relay URL (`https://...`, or loopback `http://...` for local tests).
 pub fn validate_iroh_relay_url(raw: &str) -> Result<String, TransportUriError> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
     if trimmed.is_empty() || trimmed.len() > MAX_IROH_RELAY_URL_BYTES {
         return Err(TransportUriError::InvalidRelayUrl(format!(
             "relay URL must be 1..={MAX_IROH_RELAY_URL_BYTES} bytes"
@@ -355,12 +387,11 @@ pub fn validate_iroh_relay_url(raw: &str) -> Result<String, TransportUriError> {
     let rest = &after_scheme[auth_end..];
     if authority.is_empty()
         || authority.contains('@')
-        || rest.starts_with('\\')
-        || rest.contains(['?', '#'])
+        || !rest.is_empty()
         || !is_valid_relay_authority(authority)
     {
         return Err(TransportUriError::InvalidRelayUrl(format!(
-            "relay URL '{raw}' has an invalid host, port, or forbidden query/fragment"
+            "relay URL '{raw}' has an invalid host, port, or forbidden path, query or fragment"
         )));
     }
     if is_http && !is_loopback_authority(authority) {
@@ -369,10 +400,7 @@ pub fn validate_iroh_relay_url(raw: &str) -> Result<String, TransportUriError> {
         )));
     }
     let scheme = if is_https { "https" } else { "http" };
-    Ok(format!(
-        "{scheme}://{}{rest}",
-        authority.to_ascii_lowercase()
-    ))
+    Ok(format!("{scheme}://{}", authority.to_ascii_lowercase()))
 }
 
 fn normalize_iroh_endpoint_id(raw: &str) -> Result<String, TransportUriError> {

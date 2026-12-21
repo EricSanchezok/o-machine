@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketCon
 
 use super::ClientConfig;
 use super::endpoints::ensure_endpoint_transport_allowed;
-use super::transport::{ClientTransport, ClientWsStream};
+use super::transport::{ClientTransport, ClientWsStream, WebSocketPath};
 use crate::codec::{CodecKind, WirePayload};
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
@@ -61,6 +61,7 @@ impl<Out: Serialize> ClientWsSender<Out> {
 pub(super) struct ClientWsSession<Out, In> {
     outbound_tx: mpsc::Sender<ClientOutCmd>,
     inbound_rx: mpsc::Receiver<Result<In>>,
+    pub(super) path: WebSocketPath,
     codec: CodecKind,
     server_profile_version: Option<u64>,
     max_frame_bytes: usize,
@@ -152,21 +153,26 @@ where
             cancel: cancel.clone(),
         };
 
-        match ws_stream {
+        let path = match ws_stream {
             ClientWsStream::TcpTls(stream) => {
                 let (ws_tx, ws_rx) = stream.split();
                 spawn_client_writer(ws_tx, out_rx, in_tx.clone(), writer_cfg);
                 spawn_client_reader(ws_rx, in_tx, reader_cfg);
+                WebSocketPath::Direct(transport.connection_transport(endpoint).ok_or_else(
+                    || GatewayError::InvalidArgument("missing TCP endpoint protocol".to_owned()),
+                )?)
             }
             #[cfg(feature = "iroh-client")]
-            ClientWsStream::Iroh(stream) => {
+            ClientWsStream::Iroh(stream, connection) => {
                 let (ws_tx, ws_rx) = stream.split();
                 spawn_client_writer(ws_tx, out_rx, in_tx.clone(), writer_cfg);
                 spawn_client_reader(ws_rx, in_tx, reader_cfg);
+                WebSocketPath::Iroh(connection)
             }
-        }
+        };
 
         Ok(Self {
+            path,
             outbound_tx: out_tx,
             inbound_rx: in_rx,
             codec: negotiated_codec,

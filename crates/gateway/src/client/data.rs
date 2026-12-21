@@ -8,11 +8,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::transport::WebSocketPath;
 use proto::Map;
 use proto::cancel::CancelToken;
 use proto::event::{Part, Priority};
 use proto::wire::{DataClientFrame, DataServerFrame};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::endpoints::EndpointPool;
 use super::resilient::{
@@ -136,6 +137,7 @@ pub enum DataEvent {
 pub struct ResilientDataConnection {
     outbound_tx: mpsc::Sender<DataClientFrame>,
     events_rx: mpsc::Receiver<DataEvent>,
+    path: watch::Receiver<Option<WebSocketPath>>,
     last_seen_id: Arc<AtomicU64>,
     shutdown: CancelToken,
 }
@@ -151,11 +153,13 @@ impl ResilientDataConnection {
         let last_seen_id = Arc::new(AtomicU64::new(initial_since_id));
         let shutdown = CancelToken::new();
 
+        let (path_tx, path) = watch::channel(None);
         tokio::spawn(run_data_reconnect_loop(
             client,
             source_kind,
             outbound_rx,
             events_tx,
+            path_tx,
             Arc::clone(&last_seen_id),
             shutdown.clone(),
         ));
@@ -163,9 +167,19 @@ impl ResilientDataConnection {
         Self {
             outbound_tx,
             events_rx,
+            path,
             last_seen_id,
             shutdown,
         }
+    }
+
+    /// Samples the live Data socket, including path migrations within an Iroh connection.
+    /// Returns None while disconnected or when no transport path is selected.
+    pub fn transport(&self) -> Option<proto::ConnectionTransport> {
+        if self.shutdown.is_cancelled() || self.path.has_changed().is_err() {
+            return None;
+        }
+        self.path.borrow().as_ref()?.sample()
     }
 
     /// Returns the highest persisted channel `Event::id` observed so far by this client.
@@ -257,6 +271,7 @@ async fn run_data_reconnect_loop(
     source_kind: String,
     mut outbound_rx: mpsc::Receiver<DataClientFrame>,
     events_tx: mpsc::Sender<DataEvent>,
+    path: watch::Sender<Option<WebSocketPath>>,
     cursor: Arc<AtomicU64>,
     shutdown: CancelToken,
 ) {
@@ -310,6 +325,7 @@ async fn run_data_reconnect_loop(
             .sync_identity_if_stale(conn.server_profile_version())
             .await;
 
+        path.send_replace(Some(conn.ws.path.clone()));
         let reconnected = ever_connected;
         ever_connected = true;
         let connected_at = tokio::time::Instant::now();
@@ -333,6 +349,7 @@ async fn run_data_reconnect_loop(
         )
         .await;
 
+        path.send_replace(None);
         if shutdown.is_cancelled() {
             conn.close().await;
             break;

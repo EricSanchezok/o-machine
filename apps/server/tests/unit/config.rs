@@ -75,6 +75,13 @@ provider = "local"
 model = "qwen3:32b"
 "#;
 
+    for url in [
+        format!("iroh://{}", "a".repeat(64)),
+        "wss://example.com".to_owned(),
+    ] {
+        let invalid = DaemonConfig::parse_toml(&raw.replace("http://127.0.0.1:11434/v1", &url))?;
+        assert!(invalid.validate().is_err(), "Oracle accepted {url}");
+    }
     let cfg = DaemonConfig::parse_toml(raw)?;
     cfg.validate()?;
     assert_eq!(cfg.storage, StorageSection::InMemory {});
@@ -919,6 +926,9 @@ publish_discovery = true
         custom_empty.validate(),
         Err(ServerError::Validation(_))
     ));
+    let ignored =
+        DaemonConfig::parse_toml("[server.iroh]\nrelay_urls = [\"https://r.example.com\"]\n")?;
+    assert!(ignored.validate().is_err());
     let disabled_with_urls = DaemonConfig::parse_toml(
         "[server.iroh]\nrelay_mode = \"disabled\"\nrelay_urls = [\"https://r.example.com\"]\n",
     )?;

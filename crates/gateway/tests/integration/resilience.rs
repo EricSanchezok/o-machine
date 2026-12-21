@@ -53,6 +53,10 @@ async fn resilient_data_client_reconnects_and_auto_syncs_missed_events() -> Test
     // 1. Initial connection succeeds.
     let first = timeout_op("initial Connected", resilient.recv()).await?;
     assert_eq!(first, Some(DataEvent::Connected { reconnected: false }));
+    assert_eq!(
+        resilient.transport(),
+        Some(gateway::ConnectionTransport::DirectHttp)
+    );
 
     resilient
         .send(
@@ -96,6 +100,8 @@ async fn resilient_data_client_reconnects_and_auto_syncs_missed_events() -> Test
             break;
         }
     }
+
+    assert_eq!(resilient.transport(), None);
 
     // 3. Produce a persisted channel event while the client is offline!
     inject_offline_outbound_reply(&rig, "missed-while-offline").await?;

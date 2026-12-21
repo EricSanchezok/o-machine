@@ -60,6 +60,8 @@ fn iroh_endpoint_uri_rejects_malformed_ids_paths_unknown_params_and_insecure_rel
         &format!("iroh://{SAMPLE_ID}#frag"),
         &format!("iroh://{SAMPLE_ID}?"),
         &format!("iroh://{SAMPLE_ID}?foo=bar"),
+        &format!("iroh://{SAMPLE_ID}?relay=https://relay.example.com/path"),
+        &format!("iroh://{SAMPLE_ID}?relay=https://relay.example.com%2Fpath"),
         &format!("iroh://{SAMPLE_ID}?relay=http://relay.example.com"),
         &format!("iroh://{SAMPLE_ID}?relay=https://relay.example.com?x=1"),
         &format!(

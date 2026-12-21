@@ -654,7 +654,7 @@ async fn iroh_transport_daemon_lifecycle_pairing_profile_sync_and_doctor() -> Te
     assert_eq!(paired.machine_id, *daemon1.machine_id());
     assert!(matches!(
         paired.client.active_transport(),
-        ConnectionTransport::IrohDirect | ConnectionTransport::IrohRelayed
+        Some(ConnectionTransport::IrohDirect | ConnectionTransport::IrohRelayed)
     ));
     let doctor = paired.client.host().doctor().await?;
     let iroh_check = doctor

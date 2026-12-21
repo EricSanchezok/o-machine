@@ -24,7 +24,7 @@ pub use proto;
 pub use proto::CapabilityOutput;
 
 #[cfg(feature = "client")]
-pub use gateway::protocol::normalize_endpoint_url;
+pub use gateway::protocol::{ByteRange, normalize_endpoint_url, normalize_http_base_url};
 #[cfg(feature = "client")]
 pub use gateway::{
     AgentExposure, BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport,

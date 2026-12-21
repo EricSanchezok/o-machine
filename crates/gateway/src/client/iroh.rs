@@ -7,16 +7,15 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::TryStreamExt as _;
 use http::header::{CONNECTION, CONTENT_LENGTH, HOST};
 use http::{HeaderValue, Request};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt as _, Full, StreamBody};
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Frame;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -24,10 +23,9 @@ use iroh::address_lookup::{DnsAddressLookup, PkarrResolver};
 use iroh::endpoint::presets;
 use proto::{ConnectionTransport, IROH_ALPN, IrohEndpointUri, IrohRelayMode};
 use tokio::sync::OnceCell;
+use tokio::time::{Instant, timeout_at};
 
-use super::transport::{
-    HttpRequestBody, HttpRequestSpec, HttpResponseData, UPLOAD_PROGRESS_CHUNK_BYTES,
-};
+use super::transport::{HttpRequestBody, HttpRequestSpec, HttpResponseData, upload_chunks};
 use crate::error::{GatewayError, Result};
 use crate::iroh_io::{IrohBiStream, build_iroh_relay_mode, parse_iroh_endpoint_addr};
 
@@ -61,19 +59,14 @@ impl IrohClientDialer {
                         .address_lookup(PkarrResolver::n0_dns())
                         .address_lookup(DnsAddressLookup::n0_dns());
                 }
-                builder.bind().await.map_err(|err| GatewayError::Http {
-                    status: 0,
-                    message: format!("bind Iroh client endpoint failed: {err}"),
+                builder.bind().await.map_err(|err| {
+                    GatewayError::Connect(format!("bind Iroh client endpoint failed: {err}"))
                 })
             })
             .await
     }
 
-    async fn get_or_connect(
-        &self,
-        uri: &IrohEndpointUri,
-        connect_timeout: Duration,
-    ) -> Result<iroh::endpoint::Connection> {
+    async fn get_or_connect(&self, uri: &IrohEndpointUri) -> Result<iroh::endpoint::Connection> {
         let addr = parse_iroh_endpoint_addr(uri)?;
         let peer_id = addr.id;
 
@@ -82,23 +75,12 @@ impl IrohClientDialer {
         }
 
         let endpoint = self.ensure_endpoint().await?;
-        let conn = match tokio::time::timeout(connect_timeout, endpoint.connect(addr, IROH_ALPN))
-            .await
-        {
-            Ok(Ok(conn)) => conn,
-            Ok(Err(err)) => {
-                return Err(GatewayError::Http {
-                    status: 0,
-                    message: format!("Iroh QUIC connect to '{}' failed: {err}", uri.endpoint_id),
-                });
-            }
-            Err(_) => {
-                return Err(GatewayError::Timeout(format!(
-                    "Iroh QUIC connect to '{}' timed out",
-                    uri.endpoint_id
-                )));
-            }
-        };
+        let conn = endpoint.connect(addr, IROH_ALPN).await.map_err(|err| {
+            GatewayError::Connect(format!(
+                "Iroh QUIC connect to '{}' failed: {err}",
+                uri.endpoint_id
+            ))
+        })?;
 
         let mut guard = self
             .connections
@@ -125,32 +107,21 @@ impl IrohClientDialer {
         None
     }
 
-    fn evict_connection(&self, peer_id: &iroh::EndpointId) {
-        let mut guard = self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(peer_id);
-    }
-
     pub(super) async fn open_bi_stream(
         &self,
         uri: &IrohEndpointUri,
-        connect_timeout: Duration,
-    ) -> Result<IrohBiStream> {
-        let conn = self.get_or_connect(uri, connect_timeout).await?;
-        if let Ok((send, recv)) = conn.open_bi().await {
-            Ok(IrohBiStream::new(send, recv))
+    ) -> Result<(IrohBiStream, iroh::endpoint::Connection)> {
+        let mut connection = self.get_or_connect(uri).await?;
+        let (send, recv) = if let Ok(pair) = connection.open_bi().await {
+            pair
         } else {
-            let peer_id = conn.remote_id();
-            self.evict_connection(&peer_id);
-            let fresh = self.get_or_connect(uri, connect_timeout).await?;
-            let (send, recv) = fresh.open_bi().await.map_err(|err| GatewayError::Http {
-                status: 0,
-                message: format!("open Iroh QUIC stream failed: {err}"),
-            })?;
-            Ok(IrohBiStream::new(send, recv))
-        }
+            // Only evict a closed connection. A concurrent dial may already have replaced it.
+            connection = self.get_or_connect(uri).await?;
+            connection.open_bi().await.map_err(|err| {
+                GatewayError::Connect(format!("open Iroh QUIC stream failed: {err}"))
+            })?
+        };
+        Ok((IrohBiStream::new(send, recv), connection))
     }
 
     pub(super) async fn send_http(
@@ -160,30 +131,25 @@ impl IrohClientDialer {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<HttpResponseData> {
-        let stream = self.open_bi_stream(uri, connect_timeout).await?;
-        let (mut sender, conn) =
-            match tokio::time::timeout(connect_timeout, http1::handshake(TokioIo::new(stream)))
-                .await
-            {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(err)) => {
-                    return Err(GatewayError::Http {
-                        status: 0,
-                        message: format!("Iroh HTTP/1.1 handshake failed: {err}"),
-                    });
-                }
-                Err(_) => {
-                    return Err(GatewayError::Timeout(
-                        "Iroh HTTP/1.1 handshake timed out".to_owned(),
-                    ));
-                }
-            };
+        let start = Instant::now();
+        let deadline = start + request_timeout;
+        let setup = async {
+            let (stream, _) = self.open_bi_stream(uri).await?;
+            http1::handshake(TokioIo::new(stream)).await.map_err(|err| {
+                GatewayError::Connect(format!("Iroh HTTP/1.1 handshake failed: {err}"))
+            })
+        };
+        let (mut sender, conn) = timeout_at(deadline.min(start + connect_timeout), setup)
+            .await
+            .map_err(|_| {
+                GatewayError::Connect("Iroh HTTP connection setup timed out".to_owned())
+            })??;
         tokio::spawn(async move {
             let _ = conn.await;
         });
 
         let http_req = build_hyper_request(spec)?;
-        let resp = match tokio::time::timeout(request_timeout, async {
+        timeout_at(deadline, async {
             let resp = sender
                 .send_request(http_req)
                 .await
@@ -209,38 +175,29 @@ impl IrohClientDialer {
             })
         })
         .await
-        {
-            Ok(result) => result?,
-            Err(_) => {
-                return Err(GatewayError::Timeout(
-                    "Iroh HTTP request timed out".to_owned(),
-                ));
-            }
-        };
-        Ok(resp)
+        .map_err(|_| GatewayError::Timeout("Iroh HTTP request timed out".to_owned()))?
     }
 
-    pub(super) fn active_path_kind(&self, uri: &IrohEndpointUri) -> ConnectionTransport {
-        let Ok(addr) = parse_iroh_endpoint_addr(uri) else {
-            return ConnectionTransport::IrohRelayed;
-        };
-        let Some(conn) = self.cached_live_connection(&addr.id) else {
-            return ConnectionTransport::IrohRelayed;
-        };
-        let paths = conn.paths();
-        if let Some(selected) = paths.iter().find(iroh::endpoint::Path::is_selected) {
-            if selected.is_ip() {
-                return ConnectionTransport::IrohDirect;
-            }
-            if selected.is_relay() {
-                return ConnectionTransport::IrohRelayed;
-            }
-        }
-        if paths.iter().any(|p| p.is_ip()) {
-            ConnectionTransport::IrohDirect
-        } else {
-            ConnectionTransport::IrohRelayed
-        }
+    pub(super) fn active_path_kind(&self, uri: &IrohEndpointUri) -> Option<ConnectionTransport> {
+        let addr = parse_iroh_endpoint_addr(uri).ok()?;
+        selected_path(&self.cached_live_connection(&addr.id)?)
+    }
+}
+
+pub(super) fn selected_path(
+    connection: &iroh::endpoint::Connection,
+) -> Option<ConnectionTransport> {
+    if connection.close_reason().is_some() {
+        return None;
+    }
+    let paths = connection.paths();
+    let selected = paths.iter().find(iroh::endpoint::Path::is_selected)?;
+    if selected.is_ip() {
+        Some(ConnectionTransport::IrohDirect)
+    } else if selected.is_relay() {
+        Some(ConnectionTransport::IrohRelayed)
+    } else {
+        None
     }
 }
 
@@ -266,42 +223,11 @@ fn build_hyper_request(spec: HttpRequestSpec) -> Result<Request<OutgoingBody>> {
             Full::new(raw).boxed()
         }
         HttpRequestBody::BytesWithProgress { bytes, on_progress } => {
-            let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            on_progress(0, total);
             if !spec.headers.contains_key(CONTENT_LENGTH) {
-                builder = builder.header(CONTENT_LENGTH, total.to_string());
+                builder = builder.header(CONTENT_LENGTH, bytes.len());
             }
-            if bytes.is_empty() {
-                Full::new(bytes).boxed()
-            } else {
-                let chunks = stream::unfold(
-                    (bytes, 0_usize, total, on_progress),
-                    |(buf, offset, total_bytes, cb)| async move {
-                        if offset >= buf.len() {
-                            return None;
-                        }
-                        let end = offset
-                            .saturating_add(UPLOAD_PROGRESS_CHUNK_BYTES)
-                            .min(buf.len());
-                        let chunk = buf.slice(offset..end);
-                        let sent = u64::try_from(end).unwrap_or(total_bytes);
-                        cb(sent, total_bytes);
-                        Some((
-                            Ok::<Frame<Bytes>, Infallible>(Frame::data(chunk)),
-                            (buf, end, total_bytes, cb),
-                        ))
-                    },
-                );
-                let pinned: Pin<
-                    Box<
-                        dyn futures_util::Stream<
-                                Item = std::result::Result<Frame<Bytes>, Infallible>,
-                            > + Send
-                            + Sync,
-                    >,
-                > = Box::pin(chunks);
-                StreamBody::new(pinned).boxed()
-            }
+            let frames = upload_chunks(bytes, on_progress).map_ok(Frame::data);
+            BodyExt::boxed(StreamBody::new(frames))
         }
     };
 
