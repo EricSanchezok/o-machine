@@ -10,7 +10,7 @@ import Paperclip from 'lucide-react-native/icons/paperclip';
 import Plus from 'lucide-react-native/icons/plus';
 import Reply from 'lucide-react-native/icons/reply';
 import Square from 'lucide-react-native/icons/square';
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import { Keyboard, useWindowDimensions, View } from 'react-native';
 import Animated, { FadeIn, ZoomIn } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -23,6 +23,7 @@ import { AnchoredMenu } from '../../../design/primitives/AnchoredMenu';
 import { useDialog } from '../../../design/primitives/Dialog';
 import { Field } from '../../../design/primitives/Field';
 import { useKeyboardLayout } from '../../../design/primitives/keyboard';
+import { RouteActive } from '../../../design/primitives/Overlay';
 import { Sheet } from '../../../design/primitives/Sheet';
 import { Text } from '../../../design/primitives/Text';
 import { useTheme } from '../../../design/Theme';
@@ -71,6 +72,7 @@ export function Composer(props: ComposerProps) {
   const { files, attachments } = props;
   // The strip moves into a review sheet in compact layouts. Its selected
   // image must survive that move and rebind to the current generation.
+  const routeActive = useContext(RouteActive);
   const [viewer, setViewer] = useState<SelectedPhoto>();
   const photos = useMemo(() => draftPhotos(files, generation), [files, generation]);
   const [sheet, setSheet] = useState<'add' | 'review'>();
@@ -92,8 +94,9 @@ export function Composer(props: ComposerProps) {
   const disabled = busy || !props.ready || recording;
 
   useEffect(() => {
-    if (sheet === 'review' && !selection) setSheet(undefined);
-  }, [selection, sheet]);
+    if (!routeActive) setViewer(undefined);
+    if (!routeActive || (sheet === 'review' && !selection)) setSheet(undefined);
+  }, [routeActive, selection, sheet]);
 
   function pick(source: InputSource) {
     setSheet(undefined);
@@ -136,8 +139,7 @@ export function Composer(props: ComposerProps) {
             Keyboard.dismiss();
             setViewer(photo);
           }}
-          original={original}
-          changeOriginal={setOriginal}
+          quality={{ original, change: setOriginal }}
           remove={(file) => attachments.remove(file)}
           disabled={disabled}
         />
@@ -325,6 +327,7 @@ export function Composer(props: ComposerProps) {
               onPress={() => run(() => native.voice(generation, 'cancel', ''))}
             />
           ) : (
+            routeActive &&
             recordingOptions && (
               <PushToTalk
                 generation={generation}

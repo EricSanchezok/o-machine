@@ -69,6 +69,9 @@ export function BotThreadScreen({
   const canObserve = home.session.environment.data === 'connected';
   const connection = canObserve ? reading.connection : 'reconnecting';
   const connected = connection === 'connected' && live?.generation === generation;
+  let emptyHint: string | undefined;
+  if (!canObserve) emptyHint = t(closed ? 'botHistoryOffline' : 'botDraftOffline');
+  else if (connected && !closed) emptyHint = t('botStart');
   const [attempt, setAttempt] = useState(0);
   const timeline = canObserve && live?.generation === generation ? (history ?? live) : undefined;
   const items = useMemo(() => botItems(timeline?.rows ?? []), [timeline]);
@@ -165,6 +168,7 @@ export function BotThreadScreen({
     const pages = cursor.current;
     if (!pages) return;
     void paging.run(async () => {
+      list.pause();
       const page = await pages.earlier();
       if (page) dispatch({ kind: 'earlier', page, viewport });
     });
@@ -223,7 +227,7 @@ export function BotThreadScreen({
         timeline={timeline}
         connected={connected}
         running={reading.status === 'running' && !history}
-        emptyHint={!canObserve ? t(closed ? 'botHistoryOffline' : 'botDraftOffline') : undefined}
+        emptyHint={emptyHint}
         constrained={constrained}
         paging={paging.busy}
         loadEarlier={loadEarlier}

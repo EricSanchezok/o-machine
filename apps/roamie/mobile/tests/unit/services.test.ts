@@ -7,6 +7,22 @@ import test from 'node:test';
 import { directoryLabels } from '../../src/bridge/directoryLabels';
 import { serviceDirectoryRows, serviceKind, todoFieldValue } from '../../src/bridge/services';
 import type { Service } from '../../src/bridge/types';
+import { visibleServiceDetail } from '../../src/features/services/useServiceDetail';
+
+test('service details follow one list snapshot even when a late result has the same row ID', () => {
+  const rows = [{ id: 'one' }];
+  const original = { value: rows, loading: false };
+  const selection = { rows, detail: { name: 'Original' } };
+  assert.equal(visibleServiceDetail(original, selection), selection.detail);
+  assert.equal(visibleServiceDetail(original), undefined);
+  assert.equal(visibleServiceDetail({ ...original, loading: true }, selection), undefined);
+  assert.equal(visibleServiceDetail({ loading: false }, selection), undefined);
+
+  const refreshed = { value: [...rows], loading: false };
+  assert.equal(visibleServiceDetail(refreshed, selection), undefined);
+  const current = { rows: refreshed.value, detail: { name: 'Current' } };
+  assert.equal(visibleServiceDetail(refreshed, current), current.detail);
+});
 
 function service(contract: string, ...actions: string[]): Service {
   return { namespace: 'personal', interface: contract, actions };

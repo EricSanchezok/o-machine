@@ -17,7 +17,8 @@ import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment, type MessageKey } from '../../i18n/locale';
-import { ServicePage, type ServiceProps, useServiceDetail } from './ServicePage';
+import { ServicePage, type ServiceProps } from './ServicePage';
+import { useServiceDetail } from './useServiceDetail';
 
 const labels = {
   detached: 'deviceDetached',

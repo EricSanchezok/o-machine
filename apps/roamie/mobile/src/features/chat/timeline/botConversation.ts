@@ -52,16 +52,17 @@ export function botDisplayParts(message: BotMessage, t: Translate, expanded: boo
   );
   return parts.map((part) => {
     if (part.kind !== 'text') return part;
-    const body = part.text.trim();
     const text = part.text.replace(
       /([（(])blob(?: ID[:：][ \t]*|[ \t]+)(sha256:[a-f0-9]{64})([)）])/g,
       (original, left: string, id: string, right: string) => {
         if ((left === '(') !== (right === ')')) return original;
-        if (pictures.has(id) && original !== body) return '';
+        if (pictures.has(id)) return '';
         return t('attachmentReference');
       },
     );
-    return text.trim() && text !== part.text ? { ...part, text } : part;
+    if (text === part.text) return part;
+    // Keep one expandable caption even when every reference has a picture.
+    return { ...part, text: text.trim() ? text : t('attachmentReference') };
   });
 }
 

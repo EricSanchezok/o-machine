@@ -16,7 +16,8 @@ import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
-import { ServicePage, type ServiceProps, useServiceDetail } from './ServicePage';
+import { ServicePage, type ServiceProps } from './ServicePage';
+import { useServiceDetail } from './useServiceDetail';
 
 const kinds = {
   observation: 'memoryObservation',

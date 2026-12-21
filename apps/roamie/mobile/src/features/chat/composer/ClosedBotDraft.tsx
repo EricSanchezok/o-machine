@@ -4,7 +4,7 @@
 
 import Copy from 'lucide-react-native/icons/copy';
 import FileText from 'lucide-react-native/icons/file-text';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { native } from '../../../bridge/client';
 import { useCommand } from '../../../bridge/operations';
 import { Action, Row } from '../../../design/primitives/Action';
@@ -13,6 +13,8 @@ import { Sheet } from '../../../design/primitives/Sheet';
 import { Text } from '../../../design/primitives/Text';
 import { space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
+import { PhotoViewer, type SelectedPhoto } from '../media/PhotoViewer';
+import { DraftAttachments, draftPhotos } from './DraftAttachments';
 import type { useEditor } from './useEditor';
 
 interface Props {
@@ -29,12 +31,19 @@ export function ClosedBotDraft({ draft, generation, bot, connected }: Props) {
   const [open, setOpen] = useState(false);
   const showDialog = useDialog();
   const { run, busy } = useCommand();
-  const { text, locked, editor, reload, saveFailed } = draft;
+  const { text, locked, editor, reload, saveFailed, files, attachments, hasUnsentFiles } = draft;
+  const [viewer, setViewer] = useState<SelectedPhoto>();
+  const photos = useMemo(() => draftPhotos(files, generation), [files, generation]);
   const title = t(locked ? 'viewClosedReceipt' : 'viewLocalDraft');
+  const detail = hasUnsentFiles
+    ? t(files.length === 1 ? 'closedWithAttachment' : 'closedWithAttachments', {
+        count: files.length,
+      })
+    : t('closed');
 
   function discard() {
     setOpen(false);
-    showDialog(t(locked ? 'deleteRetry' : 'deleteClosedText'), undefined, [
+    showDialog(t(locked ? 'deleteRetry' : 'deleteClosedDraft'), undefined, [
       { text: t('cancel'), style: 'cancel' },
       {
         text: t('discard'),
@@ -43,16 +52,17 @@ export function ClosedBotDraft({ draft, generation, bot, connected }: Props) {
           run(async () => {
             if (locked) {
               await native.bot(generation, bot, 'release', await editor.flush());
-            } else {
+            } else if (text) {
               editor.update({ text: '', replyTo: null });
               await editor.flush();
             }
+            attachments.discardUnsent();
             await reload();
           }),
       },
     ]);
   }
-  if (!text && !locked)
+  if (!text && !locked && !hasUnsentFiles)
     return (
       <Text tone="secondary" style={{ padding: space.section }}>
         {t('closed')}
@@ -63,7 +73,7 @@ export function ClosedBotDraft({ draft, generation, bot, connected }: Props) {
     <>
       <Row
         title={title}
-        detail={t('closed')}
+        detail={detail}
         icon={FileText}
         onPress={() => setOpen(true)}
         disabled={busy}
@@ -71,8 +81,26 @@ export function ClosedBotDraft({ draft, generation, bot, connected }: Props) {
       {open && (
         <Sheet title={title} dismiss={() => setOpen(false)}>
           <Text variant="detail" tone="secondary">
-            {t(locked ? 'closedDelivery' : 'localDraftOnly')}
+            {t(locked ? 'closedDelivery' : hasUnsentFiles ? 'closedDraftFiles' : 'localDraftOnly')}
           </Text>
+          {hasUnsentFiles && (
+            <DraftAttachments
+              generation={generation}
+              files={files}
+              photos={photos}
+              openPhoto={setViewer}
+              remove={(file) => attachments.remove(file)}
+              disabled={busy}
+            />
+          )}
+          {viewer && (
+            <PhotoViewer
+              photos={photos}
+              selection={viewer}
+              onSelect={setViewer}
+              dismiss={() => setViewer(undefined)}
+            />
+          )}
           {!!text && (
             <>
               <Text selectable>{text}</Text>
@@ -90,7 +118,7 @@ export function ClosedBotDraft({ draft, generation, bot, connected }: Props) {
               />
             </>
           )}
-          {!saveFailed && (!locked || connected) && (
+          {!saveFailed && !attachments.inFlight && (!locked || connected) && (
             <Action
               label={t(locked ? 'discardRetry' : 'deleteLocalDraft')}
               tone="danger"

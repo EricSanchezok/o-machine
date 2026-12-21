@@ -2,12 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { type ReactNode, useCallback, useEffect, useState } from 'react';
+import { type ReactNode, useCallback, useEffectEvent, useLayoutEffect, useState } from 'react';
 import { BackHandler, StyleSheet } from 'react-native';
 import { OverlaySurface } from '../bridge/overlay';
 import {
   OverlayContext,
   type OverlayLayer,
+  PageCovered,
   type PresentOverlay,
 } from '../design/primitives/Overlay';
 
@@ -33,19 +34,21 @@ export function OverlayHost({
   const ordered = Array.from(layers);
   if (confirmation) ordered.push(['confirmation', confirmation]);
   const top = ordered.at(-1)?.[1];
-  useEffect(() => {
-    if (!top) return;
+  const covered = !!top;
+  const dismissTop = useEffectEvent(() => top?.dismiss?.());
+  useLayoutEffect(() => {
+    if (!covered) return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
       // A sheet with a pending confirmation can intentionally block Back.
-      top.dismiss?.();
+      dismissTop();
       return true;
     });
     return () => subscription.remove();
-  }, [top]);
+  }, [covered]);
   return (
     <OverlayContext.Provider value={present}>
-      <OverlaySurface style={{ flex: 1 }} covered={!!top}>
-        {children}
+      <OverlaySurface style={{ flex: 1 }} covered={covered}>
+        <PageCovered.Provider value={covered}>{children}</PageCovered.Provider>
       </OverlaySurface>
       {ordered.map(([key, layer]) => (
         <OverlaySurface

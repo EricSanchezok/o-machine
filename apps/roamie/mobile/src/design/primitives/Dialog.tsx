@@ -33,29 +33,39 @@ export function useDialogHost() {
   const { colors, reduceMotion } = useTheme();
   const [queue, setQueue] = useState<Dialog[]>([]);
   const [current] = queue;
-  const handled = useRef<Dialog | undefined>(undefined);
-  const showDialog = useCallback<Present>((title, body, choices) => {
-    Keyboard.dismiss();
-    const request = { title, body, choices };
-    setQueue((previous) => {
-      if (
-        !choices &&
-        previous.some((dialog) => !dialog.choices && dialog.title === title && dialog.body === body)
-      )
-        return previous;
-      return [...previous, request];
-    });
-    return () => setQueue((queue) => queue.filter((entry) => entry !== request));
-  }, []);
-  function select(choice?: Choice) {
-    if (!current || current === handled.current) return;
-    handled.current = current;
-    setQueue((previous) => previous.slice(1));
+  const settled = useRef(new WeakSet<Dialog>());
+  const finish = useCallback((request: Dialog, choice?: Choice) => {
+    // Withdrawal and a queued press can arrive in the same React batch.
+    if (settled.current.has(request)) return;
+    settled.current.add(request);
+    setQueue((previous) => previous.filter((entry) => entry !== request));
     choice?.onPress?.();
-  }
+  }, []);
+  const showDialog = useCallback<Present>(
+    (title, body, choices) => {
+      Keyboard.dismiss();
+      const request = { title, body, choices };
+      setQueue((previous) => {
+        if (
+          !choices &&
+          previous.some(
+            (dialog) => !dialog.choices && dialog.title === title && dialog.body === body,
+          )
+        )
+          return previous;
+        return [...previous, request];
+      });
+      return () => finish(request);
+    },
+    [finish],
+  );
   if (!current) return { showDialog, confirmation: undefined };
   const confirmation = {
-    dismiss: () => select(current.choices?.find((item) => item.style === 'cancel')),
+    dismiss: () =>
+      finish(
+        current,
+        current.choices?.find((item) => item.style === 'cancel'),
+      ),
     children: (
       <Animated.View
         entering={reduceMotion ? undefined : FadeIn.duration(motion.fade)}
@@ -98,7 +108,7 @@ export function useDialogHost() {
                         ? 'danger'
                         : 'primary'
                   }
-                  onPress={() => select(choice)}
+                  onPress={() => finish(current, choice)}
                 />
               ))}
             </View>

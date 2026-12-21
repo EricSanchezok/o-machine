@@ -94,6 +94,10 @@ const cases = [
     { 'features/chat/Popup.tsx': "import { Modal as Popup } from 'react-native';" },
   ],
   [
+    'use a shared overlay',
+    { 'design/primitives/Dialog.tsx': "import { Modal } from 'react-native';" },
+  ],
+  [
     'use the shared Field',
     { 'design/Other.tsx': "import { TextInput as Edit } from 'react-native';" },
   ],

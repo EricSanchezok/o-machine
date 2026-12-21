@@ -21,8 +21,7 @@ type Props = {
   files: LocalFile[];
   photos: Photo[];
   openPhoto: (selection: SelectedPhoto) => void;
-  original: boolean;
-  changeOriginal: (enabled: boolean) => void;
+  quality?: { original: boolean; change: (enabled: boolean) => void };
   remove: (file: LocalFile) => void;
   disabled: boolean;
 };
@@ -38,8 +37,7 @@ export function DraftAttachments({
   files,
   photos,
   openPhoto,
-  original,
-  changeOriginal,
+  quality,
   remove,
   disabled,
 }: Props) {
@@ -105,11 +103,11 @@ export function DraftAttachments({
           );
         })}
       </ScrollView>
-      {files.some((file) => file.photo) && (
+      {quality && files.some((file) => file.photo) && (
         <ToggleRow
           title={t('original')}
-          checked={original}
-          change={changeOriginal}
+          checked={quality.original}
+          change={quality.change}
           disabled={disabled}
         />
       )}

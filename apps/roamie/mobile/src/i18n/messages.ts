@@ -745,6 +745,12 @@ export const messages = {
 
   // Closed Bot drafts
   viewLocalDraft: ['View local draft', '查看本机草稿'],
+  closedWithAttachment: ['Closed · {count} unsent attachment', '已关闭 · {count} 个未发送的附件'],
+  closedWithAttachments: ['Closed · {count} unsent attachments', '已关闭 · {count} 个未发送的附件'],
+  closedDraftFiles: [
+    'Unsent attachments are removed when you leave this conversation.',
+    '离开此对话后，未发送的附件会被移除。',
+  ],
   localDraftOnly: [
     'This Bot is closed. You can still copy the unsent text.',
     '这个 Bot 已关闭。你仍可以复制未发出的文字。',
@@ -754,7 +760,7 @@ export const messages = {
     '这个 Bot 已关闭。上一条指令可能已经送达，目前无法重试。',
   ],
   deleteLocalDraft: ['Discard local draft', '放弃本机草稿'],
-  deleteClosedText: [
+  deleteClosedDraft: [
     'Discard this draft from this device? This can’t be undone.',
     '放弃这部手机上的草稿？此操作无法撤销。',
   ],

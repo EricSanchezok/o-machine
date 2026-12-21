@@ -78,7 +78,7 @@ After changing the [brand master](../../../docs/assets/o-machine-master.png), ru
 
 ```sh
 uv run --with pillow --with numpy python3 ../../../scripts/generate-icons.py --roamie
-uv run --with pillow --with numpy python3 ../../../scripts/generate-icons.py --roamie --check
+npm run verify:brand
 ```
 
 Check the Android launcher with themed icons both on and off. Verify the small notification silhouette at each density. Inspect the default, dark and tinted iOS app icons in the generated asset catalog. Cold-start an unpaired device and a paired device in both appearances. The first opens the welcome screen. The second goes directly to the conversation.
@@ -118,13 +118,12 @@ Use Java 17, SDK 36 and NDK 27.1.12297006. The native script resolves Android to
 npm ci
 npm run ffi:build -- android
 npm run generate -- --platform android
-npm run typecheck
-npm run lint
-npm run lint:design
-npm test
+npm run verify:mobile
 cd android
 ./gradlew :roamie-core-bridge:testDebugUnitTest :roamie-native-audio:testDebugUnitTest :app:assembleDebug
 ```
+
+`npm run verify:mobile` runs TypeScript, UI boundaries, lint, unit tests and the pixel check against the brand master. The pixel check uses `uv` with Pillow and NumPy.
 
 Use `adb reverse tcp:8081 tcp:8081` for a localhost Metro session. Only the debug build adds localhost and the emulator host alias to Android's cleartext network policy. To run without a JS server, assemble a release variant with an embedded bundle. The local development signature is unsuitable for distribution.
 
@@ -210,6 +209,18 @@ Use the [display scale test](tests/e2e/android_display_scale.py) on a dedicated 
 ```sh
 python3 -B tests/e2e/android_display_scale.py --serial "$serial" \
   --bot Atlas --message 'What should I bring?' --draft 'Proofnote26'
+```
+
+Run the [overlay navigation test](tests/e2e/android_overlay_routes.py) from an empty composer on a paired emulator with management access. It interrupts attachments, recording controls and Bot creation with a system share and an invalid link. It checks Back navigation and form retention without submitting anything.
+
+```sh
+python3 tests/e2e/android_overlay_routes.py --serial "$serial"
+```
+
+For the [closed draft test](tests/e2e/android_closed_bot_draft.py), open an empty disposable Bot, attach one synthetic photo without sending it and close the Bot from a second client. The test previews the attachment and cancels the discard prompt. The selection remains available.
+
+```sh
+python3 tests/e2e/android_closed_bot_draft.py --serial "$serial" --bot Atlas --photo "$image_filename"
 ```
 
 Run the [Bot attachment test](tests/e2e/android_bot_attachments.py) with a paired test machine. Open an idle Bot from its directory and select a synthetic photo with no accompanying text. The test cancels a system share, checks both Back actions, then sends the photo and immediately leaves. It verifies the picture and the matching reply after reopening the Bot.

@@ -2,7 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import { Dimensions, Keyboard, Platform, View } from 'react-native';
 import { publishAudio } from '../bridge/audio';
 import { native } from '../bridge/client';
@@ -12,6 +20,7 @@ import { ReportFailure, useCommand } from '../bridge/operations';
 import { serviceKind } from '../bridge/services';
 import type { ActiveHome, Bot, DevicePreferences, Home, SavePreference } from '../bridge/types';
 import { DialogContext, useDialogHost } from '../design/primitives/Dialog';
+import { RouteActive } from '../design/primitives/Overlay';
 import { usePageBack } from '../design/primitives/Page';
 import { BotsScreen } from '../features/bots/BotsScreen';
 import { ActivityScreen } from '../features/chat/ActivityScreen';
@@ -205,6 +214,17 @@ function PairingNavigator({
   );
 }
 
+// The native view retains scroll position and drafts. Its overlays render in
+// another tree, so tie their visibility to the same selection.
+function RetainedPage({ selected, children }: { selected: boolean; children: ReactNode }) {
+  const active = useContext(RouteActive);
+  return (
+    <RouteActive.Provider value={selected && active}>
+      <View style={{ flex: 1, display: selected ? 'flex' : 'none' }}>{children}</View>
+    </RouteActive.Provider>
+  );
+}
+
 function ConversationNavigator({
   home,
   preferences,
@@ -392,40 +412,42 @@ function ConversationNavigator({
 
   return (
     <>
-      <View style={{ flex: 1, display: route ? 'none' : 'flex' }}>
-        <ChatScreen
-          home={home}
-          visible={visible && !route && !menu && !sharing}
-          target={messageTarget}
-          locate={setMessageTarget}
-          targetHandled={clearTarget}
-          preferences={preferences}
-          menu={() => {
-            Keyboard.dismiss();
-            setMenu(true);
-          }}
-          details={() => open('profile')}
-          activity={() => open('activity')}
-          voice={() => open('voice')}
-        />
-      </View>
-      {/* Keep a directory search, pages and scroll position while inspecting a Bot. */}
-      {stack.includes('bots') && (
-        <View style={{ flex: 1, display: route === 'bots' ? 'flex' : 'none' }}>
-          <BotsScreen home={home} back={back} open={thread} />
-        </View>
-      )}
-      {stack.includes('channels') && (
-        <View style={{ flex: 1, display: route === 'channels' ? 'flex' : 'none' }}>
-          <ChannelsScreen
-            generation={generation}
-            back={back}
-            open={(channel) => open({ channel })}
+      <RouteActive.Provider value={!sharing && !menu}>
+        <RetainedPage selected={!route}>
+          <ChatScreen
+            home={home}
+            visible={visible && !route && !menu && !sharing}
+            target={messageTarget}
+            locate={setMessageTarget}
+            targetHandled={clearTarget}
+            preferences={preferences}
+            menu={() => {
+              Keyboard.dismiss();
+              setMenu(true);
+            }}
+            details={() => open('profile')}
+            activity={() => open('activity')}
+            voice={() => open('voice')}
           />
-        </View>
-      )}
-      {/* Keep the open conversation and staged attachments alive until the share resolves. */}
-      {screen()}
+        </RetainedPage>
+        {/* Keep a directory search, pages and scroll position while inspecting a Bot. */}
+        {stack.includes('bots') && (
+          <RetainedPage selected={route === 'bots'}>
+            <BotsScreen home={home} back={back} open={thread} />
+          </RetainedPage>
+        )}
+        {stack.includes('channels') && (
+          <RetainedPage selected={route === 'channels'}>
+            <ChannelsScreen
+              generation={generation}
+              back={back}
+              open={(channel) => open({ channel })}
+            />
+          </RetainedPage>
+        )}
+        {/* Keep the open conversation and staged attachments alive until the share resolves. */}
+        {screen()}
+      </RouteActive.Provider>
       {sharing && (
         <ShareScreen
           key={entry.id}
@@ -440,7 +462,7 @@ function ConversationNavigator({
           }}
         />
       )}
-      {menu && (
+      {menu && !sharing && (
         <SideMenu visible={visible} home={home} open={open} dismiss={() => setMenu(false)} />
       )}
     </>

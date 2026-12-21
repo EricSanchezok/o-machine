@@ -346,5 +346,6 @@ test('the alert displays public categories, never a raw native message', () => {
   assert.equal(failureTitle({ code: 'ERR_CANCELLATION_UNAVAILABLE' }), 'turnUnavailable');
   assert.equal(failureTitle({ code: 'ERR_MEDIA_TOO_LARGE' }), 'mediaTooLarge');
   assert.equal(failureTitle('invalid_attachment'), 'invalidMedia');
+  assert.equal(failureTitle('recording_not_ready'), 'recordingNotReady');
   assert.equal(failureTitle(new Error('private')), 'actionFailed');
 });

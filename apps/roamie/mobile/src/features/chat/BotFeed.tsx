@@ -60,7 +60,6 @@ export function BotFeed({
   const answer = preview && (preview.text || preview.truncated || preview.failed);
   const last = newestFirst[0]?.row;
   const working = connected && running && !answer;
-  const hint = emptyHint ?? (connected && !working && !answer ? t('botStart') : undefined);
   function inspect(key: string) {
     Keyboard.dismiss();
     setSelection(key);
@@ -86,12 +85,12 @@ export function BotFeed({
             justifyContent: 'flex-end',
           }}
           ListEmptyComponent={
-            hint ? (
+            emptyHint && !working && !answer ? (
               <Text
                 tone="secondary"
                 style={{ textAlign: 'center', paddingVertical: space.section }}
               >
-                {hint}
+                {emptyHint}
               </Text>
             ) : null
           }

@@ -5,7 +5,7 @@
 import Archive from 'lucide-react-native/icons/archive';
 import Plus from 'lucide-react-native/icons/plus';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
-import { useEffect, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import { botDisplayNames } from '../../bridge/botDirectory';
 import { request } from '../../bridge/client';
@@ -16,6 +16,7 @@ import { useBotDirectory } from '../../bridge/useBotDirectory';
 import { BotsIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
 import { Field } from '../../design/primitives/Field';
+import { RouteActive } from '../../design/primitives/Overlay';
 import { EmptyState, Group, Page } from '../../design/primitives/Page';
 import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
@@ -36,6 +37,10 @@ export function BotsScreen({
   const { t, language } = useLanguage();
   const { width, fontScale } = useWindowDimensions();
   const [creationOpen, setCreationOpen] = useState(false);
+  const routeActive = useContext(RouteActive);
+  useEffect(() => {
+    if (!routeActive) setCreationOpen(false);
+  }, [routeActive]);
   const [name, setName] = useState('');
   const [role, setRole] = useState('');
   const [search, setSearch] = useState('');

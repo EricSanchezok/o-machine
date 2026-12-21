@@ -75,17 +75,6 @@ export function ServicePage({
   );
 }
 
-// A detail request belongs to exactly one list result. An old request can
-// finish after a refresh, reconnect or query change and must stay dismissed.
-export function useServiceDetail<T>(page: { value?: unknown; loading: boolean }) {
-  const [selection, setSelection] = useState<{ owner: unknown; value: T }>();
-  const current = !page.loading && selection?.owner === page.value ? selection?.value : undefined;
-  function show(value?: T) {
-    setSelection(value === undefined ? undefined : { owner: page.value, value });
-  }
-  return [current, show] as const;
-}
-
 export function usePageCursor() {
   const [history, setHistory] = useState<string[]>([]);
   return {

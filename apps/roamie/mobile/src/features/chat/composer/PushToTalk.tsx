@@ -125,12 +125,16 @@ export function PushToTalk({
     reset();
     // A release must revoke microphone permission immediately. If setup was
     // still pending, explain why this deliberate send produced no message.
-    void turn.started
-      .then(() => native.voice(generation, 'finish_recording', turn.id))
-      .catch((error) => {
-        if (AppState.currentState !== 'active' || recording.current) return;
-        report(failureCode(error) === 'operation_cancelled' ? 'recording_not_ready' : error);
-      });
+    const reportIfCurrent = (error: unknown) => {
+      if (AppState.currentState === 'active' && !recording.current) report(error);
+    };
+    void turn.started.then(
+      () => native.voice(generation, 'finish_recording', turn.id).catch(reportIfCurrent),
+      (error) =>
+        reportIfCurrent(
+          failureCode(error) === 'operation_cancelled' ? 'recording_not_ready' : error,
+        ),
+    );
   }
 
   function outside({ nativeEvent }: GestureResponderEvent) {

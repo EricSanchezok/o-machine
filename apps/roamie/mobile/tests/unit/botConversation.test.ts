@@ -79,6 +79,34 @@ test('a matching delegated picture replaces only its redundant inline annotation
   }
 });
 
+test('a caption made only of matched picture references remains expandable without showing hashes', () => {
+  const ids = ['a', 'b'].map((digit) => `sha256:${digit.repeat(64)}`);
+  const photos = ids.map(
+    (blob_id): Part => ({
+      kind: 'blob',
+      blob: { blob_id, name: 'reference.jpg', mime: 'image/jpeg' },
+    }),
+  );
+  for (const text of [`(blob ${ids[0]})`, ` （blob ID：${ids[0]}）\n(blob ${ids[1]}) `]) {
+    const message: BotRow = {
+      kind: 'message',
+      origin: 'other_bot',
+      event_id: '76',
+      created_at_ms: 1,
+      interrupted: false,
+      parts: [{ kind: 'text', text }, ...photos],
+    };
+    for (const translate of [en, zh]) {
+      assert.deepEqual(botDisplayParts(message, translate, false), [
+        { kind: 'text', text: translate('attachmentReference') },
+        ...photos,
+      ]);
+      assert.equal(botDisplayParts(message, translate, true), message.parts);
+      assert.deepEqual(message.parts[0], { kind: 'text', text });
+    }
+  }
+});
+
 test('a delegated reference without its picture stays discoverable and expands losslessly', () => {
   const id = `sha256:${'a'.repeat(64)}`;
   const text = `核对这张图（blob ${id}），保持原文。`;

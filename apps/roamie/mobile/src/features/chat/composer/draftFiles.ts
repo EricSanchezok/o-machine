@@ -22,7 +22,7 @@ export class DraftFiles {
     this.attached = true;
     return () => {
       this.attached = false;
-      if (!this.sending) this.clear();
+      this.discardUnsent();
     };
   }
 
@@ -63,12 +63,12 @@ export class DraftFiles {
 
   finishSend(consumed: boolean) {
     this.sending = false;
-    if (consumed || !this.attached) this.clear();
+    if (consumed || !this.attached) this.discardUnsent();
     else if (this.selected.length) this.publish();
   }
 
-  private clear() {
-    if (!this.selected.length) return;
+  discardUnsent() {
+    if (!this.hasUnsent) return;
     for (const file of this.selected) this.release(file.id);
     this.selected = [];
     if (this.attached) this.publish();

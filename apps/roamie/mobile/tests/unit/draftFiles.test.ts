@@ -55,6 +55,22 @@ test('leaving during draft flush or upload retains private files until delivery 
   }
 });
 
+test('discarding a closed Bot draft releases unsent files exactly once and never takes an in-flight file', () => {
+  const { files, leave, released, changes } = editor();
+  files.add([second]);
+  files.beginSend();
+  files.discardUnsent();
+  assert.deepEqual(released, []);
+  files.finishSend(false);
+  files.remove(photo);
+  assert.equal(files.hasUnsent, true);
+  files.discardUnsent();
+  assert.equal(files.hasUnsent, false);
+  assert.deepEqual(changes.at(-1), [[], false]);
+  leave();
+  assert.deepEqual(released, ['one', 'two']);
+});
+
 test('a failed upload keeps the selection but a reserved revision owns its files', () => {
   const { files, leave, released, changes } = editor();
   files.beginSend();

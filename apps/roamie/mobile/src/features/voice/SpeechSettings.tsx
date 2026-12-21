@@ -6,7 +6,7 @@ import AudioLines from 'lucide-react-native/icons/audio-lines';
 import Play from 'lucide-react-native/icons/play';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import Square from 'lucide-react-native/icons/square';
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
 import { usePreviewOwner } from '../../bridge/audio';
 import { native, request } from '../../bridge/client';
@@ -62,7 +62,7 @@ export function SpeechSettings({
     [generation, owner],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     activeGeneration.current = generation;
     return () => {
       activeGeneration.current = undefined;
@@ -71,11 +71,24 @@ export function SpeechSettings({
   }, [generation, stop]);
 
   async function togglePreview() {
-    if (previewActive) return stop();
-    if (!service || !voice) return;
-    await native.previewVoice(generation, owner, service.namespace, voice, language === 'zh-Hans');
-    // The previous screen may have closed before the native start was queued.
-    if (activeGeneration.current !== generation) await stop().catch(() => {});
+    try {
+      if (previewActive) {
+        await stop();
+        return;
+      }
+      if (!service || !voice) return;
+      await native.previewVoice(
+        generation,
+        owner,
+        service.namespace,
+        voice,
+        language === 'zh-Hans',
+      );
+      // The previous screen may have closed before native playback started.
+      if (activeGeneration.current !== generation) await stop();
+    } catch (error) {
+      if (activeGeneration.current === generation) throw error;
+    }
   }
 
   useEffect(() => {

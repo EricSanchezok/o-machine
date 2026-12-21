@@ -292,7 +292,7 @@ function inspectFile(path, files, imports, errors) {
       if (specifiers && ts.isNamedImports(specifiers))
         for (const binding of specifiers.elements) {
           const original = (binding.propertyName ?? binding.name).text;
-          if (original === 'Modal' && path !== 'design/primitives/Dialog.tsx')
+          if (original === 'Modal')
             report(binding, 'use a shared overlay to preserve window focus');
           if (original === 'TextInput' && (!isField || binding.name.text !== original))
             report(binding, 'use the shared Field');
