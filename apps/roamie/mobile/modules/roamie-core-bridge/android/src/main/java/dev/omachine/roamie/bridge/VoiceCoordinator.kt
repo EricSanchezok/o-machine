@@ -69,6 +69,12 @@ internal class VoiceCoordinator(
             serialized { interrupt(id, command == "mute") }
             return
         }
+        if (command == "stop_preview") {
+            serialized {
+                if (generation == id && active?.previewOwner == argument) stopLocal()
+            }
+            return
+        }
         if (command == "route") {
             serialized { if (generation == id) routes.select(argument) else throw HostFailure("stale_session") }
             return
@@ -139,13 +145,19 @@ internal class VoiceCoordinator(
         return channel.machineId + "/" + channel.sourceId
     }
 
-    suspend fun preview(id: String, namespace: String, voice: String, chinese: Boolean) = serialized {
+    suspend fun preview(id: String, owner: String, namespace: String, voice: String, chinese: Boolean) = serialized {
         if (!host().isForeground() || active?.preview == false) throw HostFailure("audio_failure")
+        host().withSession(id) { session ->
+            if (session.voiceSnapshot().mode != null) throw HostFailure("audio_failure")
+        }
+        if (!host().isForeground()) throw HostFailure("operation_cancelled")
         stopLocal()
         activeRecordingId = null
         generation = id
-        val turn = AudioTurn(id, null, preview = true)
+        val turn = AudioTurn(id, null, previewOwner = owner)
         active = turn
+        // Stop must be available while the provider is still synthesizing.
+        sendState()
         perform(turn) { session ->
             val wave = session.previewVoice(namespace, voice, chinese)
             val output = prepareOutput(turn, false)
@@ -391,8 +403,9 @@ internal class VoiceCoordinator(
 
     private fun sendState(error: String? = null, interruptedRecording: String? = null) {
         val state = mutableMapOf<String, Any>("level" to level, "muted" to muted,
-            "route" to route, "preview" to (active?.preview == true),
+            "route" to route,
             "routes" to availableRoutes)
+        active?.previewOwner?.let { state["previewOwner"] = it }
         if (error != null) state["error"] = error
         if (interruptedRecording != null) state["interruptedRecording"] = interruptedRecording
         notify(state)

@@ -6,8 +6,9 @@ import AudioLines from 'lucide-react-native/icons/audio-lines';
 import Play from 'lucide-react-native/icons/play';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import Square from 'lucide-react-native/icons/square';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
+import { usePreviewOwner } from '../../bridge/audio';
 import { native, request } from '../../bridge/client';
 import { failureCode, failureTitle } from '../../bridge/failure';
 import { useCommand, useResource } from '../../bridge/operations';
@@ -42,7 +43,9 @@ export function SpeechSettings({
   );
   const [voiceChoice, setVoiceChoice] = useState<{ namespace: string; voice: string }>();
   const [notice, setNotice] = useState<'changed' | 'unknownOutcome'>();
-  const [playing, setPlaying] = useState(false);
+  const owner = useId();
+  const previewActive = usePreviewOwner() === owner;
+  const activeGeneration = useRef<string | undefined>(undefined);
   const [details, setDetails] = useState<SpeechProfile>();
   const service = directory.value?.selected;
   const voice =
@@ -51,21 +54,30 @@ export function SpeechSettings({
     service.voices.includes(voiceChoice.voice)
       ? voiceChoice.voice
       : (service?.saved_voice ?? service?.voice);
+  const previewLabel = previewActive ? t('stopPreview') : voice && t('testCandidate', { voice });
   const pendingRevision =
     service?.saved_revision !== service?.revision ? service?.saved_revision : null;
-  const stop = useCallback(() => native.voice(generation, 'stop', ''), [generation]);
+  const stop = useCallback(
+    () => native.voice(generation, 'stop_preview', owner),
+    [generation, owner],
+  );
 
   useEffect(() => {
-    let preview = false;
-    const subscription = native.addListener('audio', (event) => {
-      preview = event.preview;
-      setPlaying(preview);
-    });
+    activeGeneration.current = generation;
     return () => {
-      subscription.remove();
-      if (preview) void stop().catch(() => {});
+      activeGeneration.current = undefined;
+      void stop().catch(() => {});
     };
-  }, [stop]);
+  }, [generation, stop]);
+
+  async function togglePreview() {
+    if (previewActive) return stop();
+    if (!service || !voice) return;
+    await native.previewVoice(generation, owner, service.namespace, voice, language === 'zh-Hans');
+    // The previous screen may have closed before the native start was queued.
+    if (activeGeneration.current !== generation) await stop().catch(() => {});
+  }
+
   useEffect(() => {
     // Give a newly saved revision one automatic recheck. If the service stays
     // behind, show both values until the user explicitly refreshes.
@@ -91,7 +103,7 @@ export function SpeechSettings({
           text: t('save'),
           onPress: () =>
             void run(async () => {
-              if (playing) await stop();
+              if (previewActive) await stop();
               setNotice(undefined);
               try {
                 await request(generation, 'change_shared_voice', {
@@ -129,31 +141,19 @@ export function SpeechSettings({
         />
       }
       footer={
-        service &&
-        voice && (
+        previewLabel && (
           <View style={{ gap: space.small }}>
             <Action
-              label={playing ? t('stopPlayback') : t('testCandidate', { voice })}
+              label={previewLabel}
               tone="surface"
-              icon={playing ? Square : Play}
+              icon={previewActive ? Square : Play}
               disabled={
                 busy ||
-                (!playing && (!service.configured || directory.loading || !!directory.error))
+                (!previewActive && (!service?.configured || directory.loading || !!directory.error))
               }
-              onPress={() =>
-                void run(() =>
-                  playing
-                    ? stop()
-                    : native.previewVoice(
-                        generation,
-                        service.namespace,
-                        voice,
-                        language === 'zh-Hans',
-                      ),
-                )
-              }
+              onPress={() => void run(togglePreview)}
             />
-            {service.saved_revision != null && voice !== service.saved_voice && (
+            {service?.saved_revision != null && voice && voice !== service.saved_voice && (
               <Action
                 label={t('save')}
                 tone="primary"
@@ -190,7 +190,7 @@ export function SpeechSettings({
                 disabled={busy}
                 onPress={() =>
                   void run(async () => {
-                    if (playing) await stop();
+                    if (previewActive) await stop();
                     await native.selectSpeech(generation, name);
                     setRequested(undefined);
                     setVoiceChoice(undefined);
@@ -235,7 +235,7 @@ export function SpeechSettings({
                 disabled={busy}
                 onPress={() =>
                   void run(async () => {
-                    if (playing) await stop();
+                    if (previewActive) await stop();
                     setVoiceChoice({ namespace: service.namespace, voice: option });
                     setNotice(undefined);
                   })

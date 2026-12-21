@@ -17,8 +17,9 @@ import uniffi.o_machine_roamie_ffi.VoiceAction
 internal class AudioTurn(
     val generation: String,
     operation: String?,
-    val preview: Boolean = false,
+    val previewOwner: String? = null,
 ) {
+    val preview: Boolean get() = previewOwner != null
     val playbackClaimed = AtomicBoolean()
     var operation = operation
         private set

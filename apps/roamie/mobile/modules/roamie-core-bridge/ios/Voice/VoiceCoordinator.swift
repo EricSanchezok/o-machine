@@ -73,6 +73,10 @@ final class VoiceCoordinator {
                 stopLocal(resetRoute: !muted)
                 try await session.voice(action: .interrupt)
             }
+        case "stop_preview":
+            try await inbox.submit { [self] in
+                if generation == id, active?.previewOwner == argument { stopLocal() }
+            }
         case "route":
             guard generation == id else { throw HostFailure.staleSession }
             try device.select(argument)
@@ -141,7 +145,7 @@ final class VoiceCoordinator {
         _ = try host.session(session.id().generation)
     }
 
-    func preview(_ session: SessionHandle, namespace: String, voice: String, chinese: Bool) async throws {
+    func preview(_ session: SessionHandle, owner: String, namespace: String, voice: String, chinese: Bool) async throws {
         let attempt = UUID()
         epoch = attempt
         try await inbox.submit { [self] in
@@ -153,7 +157,7 @@ final class VoiceCoordinator {
             stopLocal()
             activeRecordingId = nil
             generation = session.id().generation
-            let turn = VoiceTurn(session: session, operation: nil)
+            let turn = VoiceTurn(session: session, operation: nil, previewOwner: owner)
             active = turn
             sendState()
             perform(turn) { [self] in
@@ -394,10 +398,11 @@ final class VoiceCoordinator {
 
     private func sendState(_ error: Error? = nil, interruptedRecording: String? = nil) {
         var state: [String: Any] = [
-            "level": level, "muted": muted, "preview": active?.preview == true,
+            "level": level, "muted": muted,
             "route": device.currentRoute,
             "routes": device.availableRoutes.map { ["id": $0.id, "name": $0.name] }
         ]
+        if let owner = active?.previewOwner { state["previewOwner"] = owner }
         if let error { state["error"] = HostFailure.code(for: error) }
         if let interruptedRecording { state["interruptedRecording"] = interruptedRecording }
         publish?(state)

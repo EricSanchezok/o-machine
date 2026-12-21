@@ -347,7 +347,7 @@ export const messages = {
   ],
   uploads: ['Uploads', '上传'],
   status: ['Status', '状态'],
-  shared: ['Shared with other clients', '其他客户端也会生效'],
+  shared: ['Applies across devices', '所有设备生效'],
   defaultModel: ['Main model', '主对话模型'],
   botModel: ['Bot model', 'Bot 模型'],
   voice: ['Voice', '音色'],
@@ -387,6 +387,7 @@ export const messages = {
     '保存后，使用这项服务的所有设备都会换成这个音色。',
   ],
   testCandidate: ['Preview {voice}', '试听 {voice}'],
+  stopPreview: ['Stop preview', '停止试听'],
   bluetooth: ['Bluetooth', '蓝牙设备'],
   wired: ['Wired headset', '有线耳机'],
   readiness: ['Ready', '就绪'],
@@ -452,10 +453,7 @@ export const messages = {
   ],
 
   // Shared model settings
-  configImpact: [
-    'Changes to {name} apply to every connected client.',
-    '更改「{name}」的设置会影响所有已连接的客户端。',
-  ],
+  configImpact: ['Settings for {name} apply across devices.', '「{name}」的设置对所有设备生效。'],
   inheritModel: ['Use main model · {model}', '跟随主对话 · {model}'],
   modelRoutes: ['Model routes', '模型路由'],
   modelChoices: ['Provider models', '服务商模型'],

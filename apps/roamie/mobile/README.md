@@ -229,7 +229,7 @@ For live tests, pipe short-lived invitations from an isolated OMS directly to th
 | Option | Required input | Observable result |
 | --- | --- | --- |
 | `--pairing-stdin runtime` | Full and Data-only links, in that order | Restore the selected pairing and its private draft after restarting. With an existing Bot, a delayed leave cannot close a newer observation. |
-| `--pairing-stdin voice` | One full link with Speech and a working model | Run a synthetic two-turn conversation using provider quota. End an interruption before the new operation arrives. Deliver a late playback completion, mute, simulate device loss, then read a reply without recording. |
+| `--pairing-stdin voice` | One full link with Speech and a working model | Stop a pending voice preview from its own screen. Try a late stop during a synthetic two-turn conversation using provider quota. End an interruption before the new operation arrives. Deliver a late playback completion, mute, simulate device loss, then read a reply without recording. |
 
 The live voice probe substitutes the audio device only. Validate actual microphone access, routing, speaker echo, permissions and system interruption on physical phones. A Catalyst API check does not build or sign an iPhone app.
 
@@ -248,5 +248,17 @@ The live voice probe substitutes the audio device only. Validate actual micropho
 The [conversation screen](src/features/chat/ChatScreen.tsx) composes five directories. [Timeline](src/features/chat/timeline/conversation.ts) projects history and delivery observations. [Media](src/features/chat/media/PhotoViewer.tsx) owns preview and file actions. [Messages](src/features/chat/messages/MessageBody.tsx) renders parts and gestures. [Composer](src/features/chat/composer/Composer.tsx) owns editing and capture controls. [Progress](src/features/chat/progress/TurnDetails.tsx) explains work and the scope of a stop request. Timeline and media are independent. Messages can use both. Composer and progress can consume messages. The [design check](../scripts/verify-ui.mjs) enforces the import directions.
 
 Run `npm run lint:design` when adding a page. The check follows local imports, re-exports, dynamic imports with literal paths, and type references. It rejects cycles, cross-feature shortcuts and direct use of native controls in features. Use the shared primitives, tokens and message catalog. Exercise new layouts with the keyboard open, large text and both languages.
+
+### Native lifecycle checks
+
+Use the same interruption on both platforms when changing a bridge operation.
+
+| Exercise | Android | iOS | Expected behavior |
+| --- | --- | --- | --- |
+| Cover the app during capture | [WindowPresence](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/WindowPresence.kt) | [DeviceLifecycle](modules/roamie-core-bridge/ios/System/DeviceLifecycle.swift) | Conceal the screen and stop capture. Regaining focus alone cannot reopen the microphone. |
+| Exit while a voice sample loads | [VoiceCoordinator](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/VoiceCoordinator.kt) | [VoiceCoordinator](modules/roamie-core-bridge/ios/Voice/VoiceCoordinator.swift) | Show Stop as soon as the request starts. Only the screen that requested the sample can stop it. A delayed cleanup leaves newer audio alone. |
+| Leave a Bot while loading history and reopen it | [BotFocus](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/BotFocus.kt) | [BotFocus](modules/roamie-core-bridge/ios/Runtime/BotFocus.swift) | A late page or dismissal cannot replace or close the new view. |
+| Dismiss a download or leave after sending a file | [MediaTransfer](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/MediaTransfer.kt) | [MediaStreams](modules/roamie-core-bridge/ios/Media/MediaStreams.swift) | Cancel an unwanted read. Let confirmed delivery finish. |
+| Close a host during startup | [RuntimeHost](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/RuntimeHost.kt) | [RuntimeHost](modules/roamie-core-bridge/ios/Runtime/RuntimeHost.swift) | Dispose of late resources and detach observers before reopening. |
 
 Keep platform scene and process state separate. A foreground view releases its own observers on exit. Only the native runtime owns the transport. See the [binding guide](../ffi/README.md) for command ownership, callbacks and cancellation.

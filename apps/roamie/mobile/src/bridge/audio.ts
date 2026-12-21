@@ -7,7 +7,7 @@ import type { AudioState } from './types';
 
 // The navigation host owns the native listener. Screens can mount mid-call.
 const observers = new Set<() => void>();
-let latest: AudioState = { muted: false, preview: false, level: 0, route: '', routes: [] };
+let latest: AudioState = { muted: false, level: 0, route: '', routes: [] };
 
 function observe(changed: () => void) {
   observers.add(changed);
@@ -23,6 +23,10 @@ export function publishAudio(next: AudioState) {
 
 export function useAudio() {
   return useSyncExternalStore(observe, () => latest);
+}
+
+export function usePreviewOwner() {
+  return useSyncExternalStore(observe, () => latest.previewOwner);
 }
 
 export function useMuted() {

@@ -14,10 +14,12 @@ final class VoiceTurn {
     var task: Task<Void, Never>?
     var interrupted = false
     var endedBeforeAdoption = false
-    var preview: Bool { operation == nil }
+    let previewOwner: String?
+    var preview: Bool { previewOwner != nil }
 
-    init(session: SessionHandle, operation: String?) {
+    init(session: SessionHandle, operation: String?, previewOwner: String? = nil) {
         self.session = session
         self.operation = operation
+        self.previewOwner = previewOwner
     }
 }

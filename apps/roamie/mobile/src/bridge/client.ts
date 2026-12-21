@@ -107,6 +107,7 @@ declare class CoreBridge extends NativeModule<Events> {
   selectSpeech(generation: string, namespace: string | null): Promise<void>;
   previewVoice(
     generation: string,
+    owner: string,
     namespace: string,
     voice: string,
     chinese: boolean,

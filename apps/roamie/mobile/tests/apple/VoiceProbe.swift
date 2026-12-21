@@ -149,7 +149,11 @@ struct VoiceProbe {
         let id = session.id().generation
         let namespace = try await session.resolveSpeech(preferred: nil)
         var failure: String?
-        voice.publish = { if let code = $0["error"] as? String { failure = code } }
+        var previewOwner: String?
+        voice.publish = { state in
+            previewOwner = state["previewOwner"] as? String
+            if let code = state["error"] as? String { failure = code }
+        }
         func waitUntil(_ ready: () -> Bool) async throws {
             for _ in 0..<600 {
                 if let failure {
@@ -170,10 +174,20 @@ struct VoiceProbe {
         } catch HostFailure.cancelled { }
         precondition(device.starts == 0)
 
+        try await voice.preview(session, owner: "current", namespace: namespace, voice: "Cherry", chinese: true)
+        precondition(previewOwner == "current")
+        try await voice.command(generation: id, action: "stop_preview", argument: "previous")
+        precondition(previewOwner == "current")
+        try await voice.command(generation: id, action: "stop_preview", argument: "current")
+        precondition(previewOwner == nil)
+        print("A pending voice sample stopped only for its requesting screen")
+
         let english = try await session.previewVoice(namespace: namespace, voice: "Ethan", chinese: false)
         let chinese = try await session.previewVoice(namespace: namespace, voice: "Cherry", chinese: true)
         try await voice.command(generation: id, action: "hands_free", argument: "")
         try await waitUntil { device.input != nil }
+        try await voice.command(generation: id, action: "stop_preview", argument: "current")
+        precondition(device.input != nil)
         try device.speak(english)
         try await waitUntil { device.outputs == 1 }
         precondition(device.starts == 2)

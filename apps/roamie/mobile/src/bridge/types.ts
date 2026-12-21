@@ -168,7 +168,7 @@ export type DevicePreferences = {
 export type AudioState = {
   level: number;
   muted: boolean;
-  preview: boolean;
+  previewOwner?: string;
   route: string;
   interruptedRecording?: string;
   error?: string;
@@ -198,6 +198,7 @@ export type VoiceCommand =
   | 'audio_message'
   | 'finish_recording'
   | 'cancel_recording'
+  | 'stop_preview'
   | 'cancel'
   | 'mute'
   | 'unmute'
