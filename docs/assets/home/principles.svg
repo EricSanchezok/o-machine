@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 184" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif" text-anchor="middle" fill="none" role="img" aria-labelledby="title">
-  <title id="title">Always Present · Never Blocked · Extensible by Design</title>
+  <title id="title">Always Present · Never Blocked · Distributed by Design</title>
   <style>
     @media (prefers-color-scheme: dark) {
       [stroke="#d1d9e0"] { stroke: #3d444d; }
@@ -39,15 +39,17 @@
     <text x="150" y="118" font-size="18" fill="#59636e">Keep talking while your agent<tspan x="150" dy="25">works. One message can</tspan><tspan x="150" dy="25">redirect several tasks at once.</tspan></text>
   </g>
   <g transform="translate(600 0)">
-    <g transform="translate(110 4)" stroke="#234940" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none">
-      <path d="m13 27 13-7 13 7v15l-13 7-13-7Z" fill="#8dc4a9"/>
-      <path d="m13 27 13 7 13-7m-13 7v15"/>
-      <path d="m43 27 13-7 13 7v15l-13 7-13-7Z" fill="#fffaf0"/>
-      <path d="m43 27 13 7 13-7m-13 7v15"/>
-      <path d="m28 10 13-7 13 7v14l-13 7-13-7Z" fill="#ffc570"/>
-      <path d="m28 10 13 7 13-7m-13 7v14M18 7v9m-4.5-4.5h9m41-4v9M59 12h9"/>
+    <g transform="translate(110 4)" stroke="#234940" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M40 18V36M13 36V31Q13 27 18 27H62Q67 27 67 31V36"/>
+      <rect x="26" y="3" width="28" height="16" rx="4" fill="#ffc570"/>
+      <path d="M31 9h11m-11 5h5m11-5h1m-1 5h1" stroke-width="1.9"/>
+      <rect x="4" y="35" width="18" height="12" rx="2.5" fill="#fffaf0"/>
+      <path d="M13 47v4m-5 0h10M31 41l9-5 9 5v7l-9 5-9-5Z" fill="#8dc4a9"/>
+      <path d="m31 41 9 5 9-5m-9 5v6"/>
+      <rect x="60" y="35" width="14" height="16" rx="2.5" fill="#fffaf0"/>
+      <path d="M64 40h6m-6 4h6m-1 4h1" stroke-width="1.6"/>
     </g>
-    <text x="150" y="87" font-size="21" font-weight="650" letter-spacing="-.45" fill="#1f2328">Extensible by Design</text>
-    <text x="150" y="118" font-size="18" fill="#59636e">Teach your agent a skill,<tspan x="150" dy="25">connect your tools, or let</tspan><tspan x="150" dy="25">a device tell it when to act.</tspan></text>
+    <text x="150" y="87" font-size="21" font-weight="650" letter-spacing="-.45" fill="#1f2328">Distributed by Design</text>
+    <text x="150" y="118" font-size="18" fill="#59636e">Run extensions on different<tspan x="150" dy="25">machines. They all connect</tspan><tspan x="150" dy="25">to the same agent.</tspan></text>
   </g>
 </svg>
