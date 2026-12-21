@@ -17,7 +17,7 @@ import {
 import { native, observeBot } from '../../bridge/client';
 import { notificationOptions, toggleBot } from '../../bridge/notifications';
 import { useCommand } from '../../bridge/operations';
-import type { ActiveHome, Bot } from '../../bridge/types';
+import type { ActiveHome, BotTarget } from '../../bridge/types';
 import { useNotifications } from '../../bridge/useNotifications';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
@@ -45,7 +45,7 @@ export function BotThreadScreen({
   back,
 }: {
   home: ActiveHome;
-  bot: Bot;
+  bot: BotTarget;
   back: () => void;
 }) {
   const { t } = useLanguage();

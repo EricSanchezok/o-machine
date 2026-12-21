@@ -62,6 +62,8 @@ Let assistant messages use the reading column, including replies with only a lis
 
 Read the [history cursor](../README.md#deliver-and-observe) from the same snapshot as the rows. Main, Bot and read-only channel conversations invert the native viewport to start at the newest row. Only the presentation array is reversed. Reading older messages pauses following. A floating arrow appears after a substantial scroll or when reading a separate history page. All three share [scroll thresholds](src/features/chat/timeline/useConversationList.ts) and a [history boundary](src/features/chat/messages/HistoryBoundary.tsx). Reserve the height of the paging action when the final page arrives. Keep the main conversation's first date with that outer boundary. Retained messages older than a gap still need an inline paging action at the cursor. On an [Android trim request](https://developer.android.com/reference/android/content/ComponentCallbacks2) at background pressure or legacy running-critical levels, or an [Apple memory warning](https://developer.apple.com/documentation/uikit/uiapplication/didreceivememorywarningnotification), keep the newest 24 rows plus protected speech, delivery and unsynchronized rows. Simply hiding the app does not trigger a trim.
 
+When Android recreates the window after a font or display size change, restore the [navigation path](src/navigation/routes.ts) only in the same running app and pairing. Reopen the Bot with a fresh reader. Reopen the catalog for an extension and the machine list for a new pairing so previous actions and invitations cannot carry over. A cold launch still opens the main conversation.
+
 The shared canvas, sphere, eyes and accent live in [identity.json](src/design/identity.json). The Expo configuration, Luce and the theme read this palette. After changing it, run `node ../scripts/render-icons.mjs` with librsvg installed and check in the PNGs. Normal builds read the images directly. The Android widget uses the same surface and text colors. It measures each instance with the current font scale, retaining the action and time when space is tight.
 
 Use the system text scale and keep 48 logical units available for each adjacent action. Let controls wrap or stack before shortening a label. Insets and the keyboard determine the lower edge of the composer. On short screens, review files and replies together in a scrollable sheet. Keep its heading and close action visible while scrolling unless the keyboard leaves less than four touch rows. In that case, preserve the recipient, editable text, selection and send controls. Keep Android fullscreen editing and the native underline disabled in `Field`. Keyboard focus changes the surface tint without a border or glow. Reduced motion, backgrounding and hidden routes suspend decorative movement.
@@ -176,6 +178,13 @@ Run the [gesture test](tests/e2e/android_chat_gestures.py) from a paired, portra
 ```sh
 python3 tests/e2e/android_chat_gestures.py --serial "$serial" --machine "$display_name" \
   --message "$short_answer" --photo "$image_filename" --artifacts "$capture_directory"
+```
+
+Use the [display scale test](tests/e2e/android_display_scale.py) on a dedicated emulator at default text size. Open a synthetic Bot with a short message in view and a saved text draft. It changes the system font scale, checks the visible text and draft, restores the original setting and cold starts the app.
+
+```sh
+python3 -B tests/e2e/android_display_scale.py --serial "$serial" \
+  --bot Atlas --message 'What should I bring?' --draft 'Proofnote26'
 ```
 
 Run the [Bot attachment test](tests/e2e/android_bot_attachments.py) with a paired test machine. Open an idle Bot from its directory and select a synthetic photo with no accompanying text. The test cancels a system share, checks both Back actions, then sends the photo and immediately leaves. It verifies the picture and the matching reply after reopening the Bot.

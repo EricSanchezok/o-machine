@@ -2,22 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Keyboard, View } from 'react-native';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Dimensions, Keyboard, Platform, View } from 'react-native';
 import { publishAudio } from '../bridge/audio';
 import { native } from '../bridge/client';
 import { failureCode, failureTitle } from '../bridge/failure';
 import { connectedHome } from '../bridge/home';
 import { ReportFailure, useCommand } from '../bridge/operations';
 import { serviceKind } from '../bridge/services';
-import type {
-  ActiveHome,
-  Bot,
-  DevicePreferences,
-  Home,
-  SavePreference,
-  Service,
-} from '../bridge/types';
+import type { ActiveHome, Bot, DevicePreferences, Home, SavePreference } from '../bridge/types';
 import { DialogContext, useDialogHost } from '../design/primitives/Dialog';
 import { OverlayHost } from '../design/primitives/Overlay';
 import { usePageBack } from '../design/primitives/Page';
@@ -39,11 +32,15 @@ import { PreferencesScreen } from '../features/settings/PreferencesScreen';
 import { SpeechSettings } from '../features/voice/SpeechSettings';
 import { VoiceScreen } from '../features/voice/VoiceScreen';
 import { useLanguage } from '../i18n/Language';
-import type { Destination } from './routes';
+import { type Route, type RouteSnapshot, rememberRoutes, restoreRoutes } from './routes';
 import { SideMenu } from './SideMenu';
 import type { useExternalEntry } from './useExternalEntry';
 
-type Route = Destination | { bot: Bot } | { service: Service } | { channel: string };
+// Android can recreate its Activity without restarting the JavaScript runtime.
+// Only navigation survives a display change. No dialog, entry or editor payload
+// is replayed, and a process launch always starts at the main conversation.
+let lastWindow: RouteSnapshot | undefined;
+
 interface NavigatorProps extends ReturnType<typeof useExternalEntry> {
   home: Home;
   visible: boolean;
@@ -54,6 +51,10 @@ interface NavigatorProps extends ReturnType<typeof useExternalEntry> {
 export function RootNavigator(props: NavigatorProps) {
   const { home, visible, entry, consumeEntry, resolveDestination, discardShare } = props;
   const active = connectedHome(home);
+  const hasActiveSession = !!active;
+  useLayoutEffect(() => {
+    if (!hasActiveSession) lastWindow = undefined;
+  }, [hasActiveSession]);
   const canChoose = home.machines.some((machine) => machine.blocked_outbox_count == null);
   const offered = useRef<string | null>(null);
   const { t } = useLanguage();
@@ -182,11 +183,17 @@ function ConversationNavigator({
   consumeEntry,
 }: NavigatorProps & { home: ActiveHome }) {
   const { report, run } = useCommand();
-  const [stack, setStack] = useState<Route[]>([]);
+  const { generation } = home.session;
+  const [stack, setStack] = useState<Route[]>(() =>
+    restoreRoutes(lastWindow, home.active, Dimensions.get('window')),
+  );
+  useLayoutEffect(() => {
+    if (Platform.OS !== 'android') return;
+    lastWindow = rememberRoutes(home.active, Dimensions.get('window'), stack);
+  }, [home.active, stack]);
   const [menu, setMenu] = useState(false);
   const [messageTarget, setMessageTarget] = useState<string>();
   const clearTarget = useCallback(() => setMessageTarget(undefined), []);
-  const { generation } = home.session;
   const route = stack.at(-1);
   const sharing = entry?.kind === 'share';
   const open = useCallback((next: Route) => {
