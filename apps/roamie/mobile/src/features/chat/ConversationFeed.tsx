@@ -20,6 +20,7 @@ import { motion, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { conversationClock } from '../../i18n/locale';
 import { ConversationHeader, conversationStatus } from './ConversationHeader';
+import { HistoryBoundary } from './messages/HistoryBoundary';
 import { JumpToLatest } from './messages/JumpToLatest';
 import { MessageBody } from './messages/MessageBody';
 import type { MessageSelection, SelectedMessagePhoto } from './messages/MessageGesture';
@@ -78,6 +79,8 @@ export const ConversationFeed = memo(function ConversationFeed({
   const { run, busy } = useCommand();
   const status = conversationStatus(session);
   const earlierPage = history.earlier_page;
+  const first = session.messages[0];
+  const [requestedHistory, setRequestedHistory] = useState(false);
   const clock = useMemo(() => conversationClock(language), [language]);
   const { rows, list, newestFirst, following, showJump, pause, goToLatest, events } = viewport;
   const { referenced, dismiss, highlight, unmeasured } = useMessageTarget(
@@ -122,25 +125,40 @@ export const ConversationFeed = memo(function ConversationFeed({
   function earlier() {
     if (!earlierPage) return;
     pause();
+    setRequestedHistory(true);
     void run(() => request(generation, 'earlier_messages', earlierPage));
   }
 
-  const loadEarlier = <Action label={t('earlier')} busy={busy} onPress={earlier} />;
+  // Keep the outer cursor and its date together. Removing either from the
+  // first cell can clamp the inverted viewport before older cells mount.
+  // After eviction a pinned voice reply or echo can also precede a real gap.
+  const gap =
+    earlierPage?.before && earlierPage.before !== first?.event_id ? earlierPage.before : null;
+  const boundary =
+    earlierPage || requestedHistory ? (
+      <HistoryBoundary atStart={!earlierPage} loading={busy} loadEarlier={earlier} />
+    ) : null;
+  function dateLabel(timestamp: number) {
+    return (
+      <Text
+        tone="secondary"
+        variant="caption"
+        style={{ alignSelf: 'center', marginVertical: space.small }}
+      >
+        {clock.group(timestamp)}
+      </Text>
+    );
+  }
   function renderRow({ item }: { item: ConversationRow }) {
     const message = item.kind === 'message' ? item.message : undefined;
     const entering = arrivals.has(item.key);
     return (
       <Animated.View entering={entering ? FadeInDown.duration(motion.reveal) : undefined}>
-        {message && earlierPage?.before === message.event_id && loadEarlier}
-        {item.kind === 'message' && item.showDate && (
-          <Text
-            tone="secondary"
-            variant="caption"
-            style={{ alignSelf: 'center', marginVertical: space.small }}
-          >
-            {clock.group(item.message.created_at_ms)}
-          </Text>
-        )}
+        {message && gap === message.event_id && boundary}
+        {item.kind === 'message' &&
+          item.showDate &&
+          item.message !== first &&
+          dateLabel(item.message.created_at_ms)}
         <TimestampRow offset={timeOffset}>
           {item.kind === 'pending' ? (
             <PendingMessage
@@ -211,7 +229,14 @@ export const ConversationFeed = memo(function ConversationFeed({
             paddingTop: space.regular,
             gap: space.small,
           }}
-          ListFooterComponent={earlierPage?.before === null ? loadEarlier : null}
+          ListFooterComponent={
+            first || earlierPage ? (
+              <View>
+                {!gap && boundary}
+                {first && dateLabel(first.created_at_ms)}
+              </View>
+            ) : null
+          }
           ListEmptyComponent={
             !earlierPage ? (
               <View

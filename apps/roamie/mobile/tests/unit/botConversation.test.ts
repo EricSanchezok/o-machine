@@ -45,7 +45,7 @@ test('the Bot speaks on the left and all outside input uses a light right bubble
   assert.deepEqual(botMessageStyle('assistant'), { incoming: true, label: undefined });
 });
 
-test('only a matching delegated picture can replace its inline annotation', () => {
+test('a matching delegated picture replaces only its redundant inline annotation', () => {
   const id = `sha256:${'b'.repeat(64)}`;
   const original = `看图（blob ID: ${id}）用中文回答`;
   const message: BotRow = {
@@ -59,19 +59,51 @@ test('only a matching delegated picture can replace its inline annotation', () =
       { kind: 'blob', blob: { blob_id: id, name: 'colors.png', mime: 'image/png' } },
     ],
   };
-  assert.deepEqual(botDisplayParts(message)[0], { kind: 'text', text: '看图用中文回答' });
+  assert.deepEqual(botDisplayParts(message, zh, false)[0], {
+    kind: 'text',
+    text: '看图用中文回答',
+  });
   assert.deepEqual(message.parts[0], { kind: 'text', text: original });
   for (const origin of ['assistant', 'this_device', 'other_source', 'extension'] as const) {
-    assert.equal(botDisplayParts({ ...message, origin }), message.parts);
+    assert.equal(botDisplayParts({ ...message, origin }, zh, false), message.parts);
   }
+  assert.equal(botDisplayParts(message, zh, true), message.parts);
   for (const text of [
-    original.replace('sha256:b', 'sha256:c'),
-    `（blob ID: ${id}）`,
     `Use ${id}`,
+    `（blob ID: ${id})`,
+    `(blob ${id}0)`,
+    `(blob ${id} or others)`,
   ]) {
     const parts: Part[] = [{ kind: 'text', text }, message.parts[1]];
-    assert.deepEqual(botDisplayParts({ ...message, parts }), parts);
+    assert.deepEqual(botDisplayParts({ ...message, parts }, zh, false), parts);
   }
+});
+
+test('a delegated reference without its picture stays discoverable and expands losslessly', () => {
+  const id = `sha256:${'a'.repeat(64)}`;
+  const text = `核对这张图（blob ${id}），保持原文。`;
+  const message: BotRow = {
+    kind: 'message',
+    origin: 'foreground',
+    event_id: '74',
+    created_at_ms: 1,
+    interrupted: false,
+    parts: [{ kind: 'text', text }],
+  };
+  assert.deepEqual(botDisplayParts(message, zh, false), [
+    { kind: 'text', text: '核对这张图（附件引用），保持原文。' },
+  ]);
+  assert.equal(botDisplayParts(message, zh, true), message.parts);
+  assert.deepEqual(message.parts[0], { kind: 'text', text });
+  const another: Part = {
+    kind: 'blob',
+    blob: { blob_id: `sha256:${'c'.repeat(64)}`, name: 'other.png', mime: 'image/png' },
+  };
+  const parts: Part[] = [{ kind: 'text', text: `Check (blob ID: ${id})` }, another];
+  assert.deepEqual(botDisplayParts({ ...message, origin: 'other_bot', parts }, en, false), [
+    { kind: 'text', text: 'Check (attachment reference)' },
+    another,
+  ]);
 });
 
 test('the open process follows its preceding event while a live tool call commits', () => {

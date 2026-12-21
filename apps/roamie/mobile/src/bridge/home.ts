@@ -9,15 +9,20 @@ import type { ActiveHome, Home, Machine, Pairing } from './types';
 export function labelMachines(pairings: readonly Pairing[]): Machine[] {
   const byName = new Map<string, Pairing[]>();
   const names = pairings.map((pairing) => {
-    const key = pairing.display_name.trim().normalize('NFKC').toLowerCase();
+    // A profile without a display name stores its full identifier locally.
+    // Use the product name for display and disambiguate it like any other name.
+    const displayName = pairing.display_name.trim();
+    const name = !displayName || displayName === pairing.machine_id ? 'O-Machine' : displayName;
+    const key = name.normalize('NFKC').toLowerCase();
     const matches = byName.get(key);
     if (matches) matches.push(pairing);
     else byName.set(key, [pairing]);
-    return key;
+    return { name, key };
   });
   return pairings.map((pairing, index) => {
-    const peers = byName.get(names[index]) ?? [];
-    let label = pairing.display_name;
+    const { name, key } = names[index];
+    const peers = byName.get(key) ?? [];
+    let label = name;
     if (peers.some((peer) => peer !== pairing && peer.machine_id === pairing.machine_id)) {
       label += ` · ${pairing.source_id}`;
     }

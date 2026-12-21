@@ -65,6 +65,7 @@ export const messages = {
   empty: ['Nothing here yet', '暂无内容'],
   details: ['Details', '详情'],
   earlier: ['Load earlier messages', '加载更早的消息'],
+  historyStart: ['Start of conversation', '已到最早的消息'],
   latest: ['Jump to latest', '回到最新消息'],
   returnToReply: ['Back to reply', '回到引用处'],
   lastUpdated: ['Updated {time}', '更新于 {time}'],
@@ -128,6 +129,7 @@ export const messages = {
   original: ['Send original photos', '发送原图'],
   attachments: ['Attachments', '附件'],
   attachment: ['Attachment', '附件'],
+  attachmentReference: ['(attachment reference)', '（附件引用）'],
   removeFile: ['Remove {name}', '移除 {name}'],
   openFile: ['Preview {name}', '预览 {name}'],
   shareReview: ['Review before sending', '发送前预览'],
@@ -777,5 +779,4 @@ export const messages = {
 
   // Other channels
   noMatchingChannels: ['No matching channels', '没有匹配的频道'],
-  channelStart: ['Start of channel', '已到频道开头'],
 } as const satisfies Record<string, readonly [string, string]>;

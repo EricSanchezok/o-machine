@@ -2,7 +2,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import ArrowDown from 'lucide-react-native/icons/arrow-down';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { useCallback, useMemo, useState } from 'react';
 import { FlatList, View } from 'react-native';
@@ -11,12 +10,15 @@ import { failureTitle } from '../../bridge/failure';
 import { useResource } from '../../bridge/operations';
 import type { Message } from '../../bridge/types';
 import { Action } from '../../design/primitives/Action';
+import { EdgeFade } from '../../design/primitives/EdgeFade';
 import { Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
-import { size, space } from '../../design/tokens';
+import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
-import { formatMoment } from '../../i18n/locale';
+import { conversationClock } from '../../i18n/locale';
+import { HistoryBoundary } from './messages/HistoryBoundary';
+import { JumpToLatest } from './messages/JumpToLatest';
 import { MessageBody } from './messages/MessageBody';
 import { quoteLookup } from './timeline/messageText';
 import { useConversationList } from './timeline/useConversationList';
@@ -45,7 +47,8 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
     [page.value, history.messages],
   );
   const quote = useMemo(() => quoteLookup(messages, t), [messages, t]);
-  const { list, newestFirst, events, following, pause, goToLatest } = useConversationList(messages);
+  const clock = useMemo(() => conversationClock(language), [language]);
+  const { list, newestFirst, events, showJump, pause, goToLatest } = useConversationList(messages);
 
   function refresh() {
     goToLatest();
@@ -65,24 +68,14 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
     if (!messages.length) {
       return <Text tone="secondary">{t(page.loading ? 'loading' : 'empty')}</Text>;
     }
-    // Keep the paging action in place until the next rows are ready. A shorter
-    // loading label would clamp the viewport and shift the oldest visible row.
     const before = page.value?.next_before;
-    if (!before && !page.loading) {
-      if (history.before === null) return null;
-      return (
-        <View style={{ minHeight: size.action, justifyContent: 'center' }}>
-          <Text tone="secondary" variant="detail" style={{ textAlign: 'center' }}>
-            {t('channelStart')}
-          </Text>
-        </View>
-      );
-    }
+    const atStart = !before && !page.loading;
+    if (atStart && history.before === null) return null;
     return (
-      <Action
-        label={t('earlier')}
-        busy={page.loading}
-        onPress={() => {
+      <HistoryBoundary
+        atStart={atStart}
+        loading={page.loading}
+        loadEarlier={() => {
           if (!before) return;
           pause();
           setHistory({ before, messages });
@@ -113,42 +106,55 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
       >
         {t('readOnly')}
       </Text>
-      <FlatList
-        ref={list}
-        inverted
-        data={newestFirst}
-        keyExtractor={(message) => message.event_id}
-        {...events}
-        contentContainerStyle={{
-          paddingHorizontal: space.large,
-          paddingVertical: space.regular,
-          flexGrow: 1,
-          justifyContent: 'flex-end',
-          gap: space.medium,
-        }}
-        ListFooterComponent={historyStart()}
-        renderItem={({ item }) => (
-          <View style={{ gap: space.tiny }}>
-            <MessageBody
-              parts={item.parts}
-              generation={generation}
-              user={item.role === 'user'}
-              interrupted={item.interrupted}
-              quote={quote(item.reply_to)}
-            />
-            <Text
-              variant="caption"
-              tone="secondary"
-              style={{ textAlign: item.role === 'user' ? 'right' : 'left' }}
-            >
-              {formatMoment(item.created_at_ms, language)}
-            </Text>
-          </View>
-        )}
-      />
-      {!following && (
-        <Action icon={ArrowDown} label={t('latest')} onPress={() => goToLatest(!reduceMotion)} />
-      )}
+      <View style={{ flex: 1 }}>
+        <FlatList
+          showsVerticalScrollIndicator={false}
+          ref={list}
+          inverted
+          data={newestFirst}
+          keyExtractor={(message) => message.event_id}
+          {...events}
+          contentContainerStyle={{
+            paddingHorizontal: space.regular,
+            paddingVertical: space.regular,
+            flexGrow: 1,
+            justifyContent: 'flex-end',
+            gap: space.small,
+          }}
+          ListFooterComponent={historyStart()}
+          renderItem={({ item, index }) => {
+            // A minute ends on the newer side of the row. Prepending history
+            // can then never remove a time label from the current anchor.
+            const next = newestFirst[index - 1];
+            const showTime =
+              !next ||
+              Math.floor(next.created_at_ms / 60_000) !== Math.floor(item.created_at_ms / 60_000);
+            return (
+              <View>
+                <MessageBody
+                  parts={item.parts}
+                  generation={generation}
+                  user={item.role === 'user'}
+                  interrupted={item.interrupted}
+                  quote={quote(item.reply_to)}
+                />
+                {showTime && (
+                  <Text
+                    tone="secondary"
+                    variant="caption"
+                    style={{ alignSelf: 'center', marginVertical: space.small }}
+                  >
+                    {clock.group(item.created_at_ms)}
+                  </Text>
+                )}
+              </View>
+            );
+          }}
+        />
+        <EdgeFade edge="top" height={space.small} />
+        <EdgeFade edge="bottom" height={space.medium} />
+        {showJump && <JumpToLatest onPress={() => goToLatest(!reduceMotion)} />}
+      </View>
     </Page>
   );
 }

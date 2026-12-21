@@ -52,6 +52,7 @@ export function useConversationList<Item>(rows: readonly Item[], browsingHistory
       list,
       newestFirst,
       following,
+      browsingHistory,
       showJump: position === 'away' || browsingHistory,
       pause,
       goToLatest,

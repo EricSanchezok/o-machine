@@ -257,7 +257,7 @@ def main():
     parser.add_argument("--machine-id", required=True, help="Expected independent machine identifier")
     parser.add_argument("--bot", required=True, help="Unique name of an idle, disposable Bot")
     parser.add_argument("--require-tool-names", action="store_true",
-                        help="Scroll through a long process and require a known tool")
+                        help="Require an inspectable tool in the visible part of the activity sheet")
     parser.add_argument("--artifacts", type=Path, help="New directory for synthetic screenshots")
     args = parser.parse_args()
     device = Device(args.serial, args.artifacts)

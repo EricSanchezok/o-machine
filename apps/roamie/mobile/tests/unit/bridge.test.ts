@@ -70,6 +70,27 @@ test('name collisions reveal the channel and machine without renumbering on reor
   assert.equal(labelMachines([phone, remote])[1].label, 'Atelier · abc123');
 });
 
+test('unnamed machines keep their copyable identity outside the conversation title', () => {
+  const base = home('5', 0).machines[0];
+  const id = 'om1_synthetic000001';
+  const unnamed = { ...base, machine_id: id, display_name: id };
+  const named = {
+    ...base,
+    machine_id: 'om1_other000002',
+    instance_id: 'two',
+    display_name: 'O-Machine',
+  };
+  const [solo] = labelMachines([unnamed]);
+  assert.equal(solo.label, 'O-Machine');
+  assert.equal(solo.machine_id, id);
+  assert.equal(solo.display_name, id);
+  assert.equal(labelMachines([{ ...unnamed, display_name: '  ' }])[0].label, solo.label);
+  assert.deepEqual(
+    labelMachines([unnamed, named]).map((item) => item.label),
+    ['O-Machine · 000001', 'O-Machine · 000002'],
+  );
+});
+
 test('home matches a pairing instance, never a reused display name or a removed channel', () => {
   const view = home('5', 0);
   assert.equal(connectedHome(view)?.machine.machine_id, 'A');

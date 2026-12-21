@@ -39,22 +39,27 @@ export function botMessageStyle(origin: BotMessage['origin']) {
   };
 }
 
-// Delegated instructions may include a machine annotation next to a picture.
-// Only elide a reference proved redundant by a picture on the same message.
-export function botDisplayParts(message: BotMessage) {
+// Only fold the two explicit forms of a delegated attachment reference.
+// Expansion and copying always read the source. A hash elsewhere in prose,
+// code or a person's own message is ordinary text.
+export function botDisplayParts(message: BotMessage, t: Translate, expanded: boolean) {
   const { origin, parts } = message;
-  if (origin !== 'foreground' && origin !== 'other_bot') return parts;
+  if (expanded || (origin !== 'foreground' && origin !== 'other_bot')) return parts;
   const pictures = new Set(
     parts.flatMap((part) =>
       part.kind === 'blob' && part.blob.mime.startsWith('image/') ? [part.blob.blob_id] : [],
     ),
   );
-  if (!pictures.size) return parts;
   return parts.map((part) => {
     if (part.kind !== 'text') return part;
+    const body = part.text.trim();
     const text = part.text.replace(
-      /[（(]blob ID[:：][ \t]*(sha256:[a-f0-9]{64})[)）]/g,
-      (annotation, id: string) => (pictures.has(id) ? '' : annotation),
+      /([（(])blob(?: ID[:：][ \t]*|[ \t]+)(sha256:[a-f0-9]{64})([)）])/g,
+      (original, left: string, id: string, right: string) => {
+        if ((left === '(') !== (right === ')')) return original;
+        if (pictures.has(id) && original !== body) return '';
+        return t('attachmentReference');
+      },
     );
     return text.trim() && text !== part.text ? { ...part, text } : part;
   });

@@ -6,12 +6,12 @@ import { useEffect, useState } from 'react';
 import { FlatList, Keyboard, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
 import type { Timeline } from '../../bridge/types';
-import { Action } from '../../design/primitives/Action';
 import { EdgeFade } from '../../design/primitives/EdgeFade';
 import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
 import { motion, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import { HistoryBoundary } from './messages/HistoryBoundary';
 import { JumpToLatest } from './messages/JumpToLatest';
 import { BotTimelineRow } from './progress/BotTimelineRow';
 import { ProcessSheet } from './progress/ProcessSheet';
@@ -96,8 +96,12 @@ export function BotFeed({
             ) : null
           }
           ListFooterComponent={
-            connected && timeline?.next_before ? (
-              <Action label={t('earlier')} busy={paging} onPress={loadEarlier} />
+            connected && timeline && (timeline.next_before || viewport.browsingHistory) ? (
+              <HistoryBoundary
+                atStart={!timeline.next_before}
+                loading={paging}
+                loadEarlier={loadEarlier}
+              />
             ) : null
           }
           renderItem={({ item }) => (
@@ -138,6 +142,7 @@ export function BotFeed({
             ) : null
           }
         />
+        <EdgeFade edge="top" height={space.small} />
         <EdgeFade edge="bottom" height={space.medium} />
         {showJump && <JumpToLatest onPress={returnToLatest} />}
       </View>

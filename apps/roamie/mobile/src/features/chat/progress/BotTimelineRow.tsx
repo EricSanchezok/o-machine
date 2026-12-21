@@ -66,7 +66,7 @@ export function BotTimelineRow({
       )}
       <MessageBody
         conversation="bot"
-        parts={botDisplayParts(row)}
+        parts={botDisplayParts(row, t, expanded)}
         inputMenu={incoming ? undefined : { expanded, toggle }}
         user={!incoming}
         generation={generation}
