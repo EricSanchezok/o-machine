@@ -6,8 +6,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'r
 import { native } from '../../../bridge/client';
 import { Editor } from '../../../bridge/editor';
 import { ReportFailure } from '../../../bridge/operations';
-import type { LocalFile } from '../../../bridge/types';
-import { DraftFiles } from './draftFiles';
+import { DraftFiles, type FileSelection } from './draftFiles';
 
 export function useEditor(instance: string, bot: string | null) {
   const report = useContext(ReportFailure);
@@ -15,8 +14,10 @@ export function useEditor(instance: string, bot: string | null) {
   useEffect(() => {
     reportRef.current = report;
   }, [report]);
-  const [files, setFiles] = useState<LocalFile[]>([]);
-  const [attachments] = useState(() => new DraftFiles((id) => native.releaseFile(id), setFiles));
+  const [selection, setSelection] = useState<FileSelection>({ files: [], hasUnsentFiles: false });
+  const [attachments] = useState(
+    () => new DraftFiles((id) => native.releaseFile(id), setSelection),
+  );
   useEffect(() => attachments.mount(), [attachments]);
   const [saveFailed, setSaveFailed] = useState(false);
   const editor = useMemo(
@@ -102,7 +103,7 @@ export function useEditor(instance: string, bot: string | null) {
 
   return {
     attachments,
-    files,
+    ...selection,
     send,
     editor,
     reload,

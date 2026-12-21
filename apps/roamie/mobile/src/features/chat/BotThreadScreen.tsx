@@ -103,17 +103,26 @@ export function BotThreadScreen({
       void native.bot(generation, id, 'leave', opening).catch(() => {});
     };
   }, [canObserve, generation, id, attempt]);
+  // Android can deliver Back before the preceding touch release reaches JS.
+  // Keep a discard prompt only while the selection is actually unsent.
+  const [leaving, setLeaving] = useState(false);
   function leave() {
-    if (!editor.attachments.hasUnsent) {
+    if (editor.attachments.hasUnsent) setLeaving(true);
+    else back();
+  }
+  usePageBack(leave);
+
+  useEffect(() => {
+    if (!leaving) return;
+    if (!editor.hasUnsentFiles) {
       back();
       return;
     }
-    showDialog(t('discardSelection'), undefined, [
-      { text: t('cancel'), style: 'cancel' },
+    return showDialog(t('discardSelection'), undefined, [
+      { text: t('cancel'), style: 'cancel', onPress: () => setLeaving(false) },
       { text: t('discard'), style: 'destructive', onPress: back },
     ]);
-  }
-  usePageBack(leave);
+  }, [leaving, editor.hasUnsentFiles, back, showDialog, t]);
 
   function confirm(action: BotConfirmation['action']) {
     if (

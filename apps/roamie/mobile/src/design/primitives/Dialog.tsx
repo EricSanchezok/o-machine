@@ -14,7 +14,9 @@ import { Text } from './Text';
 
 type Choice = { text: string; style?: 'cancel' | 'destructive'; onPress?: () => void };
 type Dialog = { title: string; body?: string; choices?: Choice[] };
-type Present = (title: string, body?: string, choices?: Choice[]) => void;
+// Withdrawal belongs to this request only. It never runs a choice or closes
+// an unrelated confirmation that happened to arrive next.
+type Present = (title: string, body?: string, choices?: Choice[]) => () => void;
 export const DialogContext = createContext<Present | undefined>(undefined);
 
 export function useDialog() {
@@ -34,14 +36,16 @@ export function useDialogHost() {
   const handled = useRef<Dialog | undefined>(undefined);
   const showDialog = useCallback<Present>((title, body, choices) => {
     Keyboard.dismiss();
+    const request = { title, body, choices };
     setQueue((previous) => {
       if (
         !choices &&
         previous.some((dialog) => !dialog.choices && dialog.title === title && dialog.body === body)
       )
         return previous;
-      return [...previous, { title, body, choices }];
+      return [...previous, request];
     });
+    return () => setQueue((queue) => queue.filter((entry) => entry !== request));
   }, []);
   function select(choice?: Choice) {
     if (!current || current === handled.current) return;

@@ -12,10 +12,10 @@ const second = { ...photo, id: 'two' };
 
 function editor() {
   const released: string[] = [];
-  const changes: string[][] = [];
+  const changes: [string[], boolean][] = [];
   const files = new DraftFiles(
     (id) => released.push(id),
-    (selected) => changes.push(selected.map((file) => file.id)),
+    ({ files, hasUnsentFiles }) => changes.push([files.map((file) => file.id), hasUnsentFiles]),
   );
   const leave = files.mount();
   files.add([photo]);
@@ -31,7 +31,10 @@ test('Back protects unsent selections and releases late picker results once', ()
   leave();
   files.add([second]);
   assert.deepEqual(released, ['one', 'two']);
-  assert.deepEqual(changes, [['one'], []]);
+  assert.deepEqual(changes, [
+    [['one'], true],
+    [[], false],
+  ]);
 });
 
 test('leaving during draft flush or upload retains private files until delivery settles', () => {
@@ -45,7 +48,10 @@ test('leaving during draft flush or upload retains private files until delivery 
     assert.deepEqual(released, []);
     files.finishSend(delivered);
     assert.deepEqual(released, ['one']);
-    assert.deepEqual(changes, [['one']]);
+    assert.deepEqual(changes, [
+      [['one'], true],
+      [['one'], false],
+    ]);
   }
 });
 
@@ -58,7 +64,13 @@ test('a failed upload keeps the selection but a reserved revision owns its files
   assert.deepEqual(files.beginSend(), ['one']);
   files.finishSend(true);
   assert.equal(files.hasUnsent, false);
-  assert.deepEqual(changes, [['one'], []]);
+  assert.deepEqual(changes, [
+    [['one'], true],
+    [['one'], false],
+    [['one'], true],
+    [['one'], false],
+    [[], false],
+  ]);
   files.add([second]);
   leave();
   assert.deepEqual(released, ['one', 'two']);

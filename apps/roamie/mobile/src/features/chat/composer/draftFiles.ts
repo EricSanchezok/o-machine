@@ -4,6 +4,8 @@
 
 import type { LocalFile } from '../../../bridge/types';
 
+export type FileSelection = { files: LocalFile[]; hasUnsentFiles: boolean };
+
 // A selection belongs to one editor. Keep its private files alive while the
 // confirmed delivery is waiting for a draft save, an upload or a receipt.
 export class DraftFiles {
@@ -13,7 +15,7 @@ export class DraftFiles {
 
   constructor(
     private readonly release: (id: string) => void,
-    private readonly changed: (files: LocalFile[]) => void,
+    private readonly changed: (selection: FileSelection) => void,
   ) {}
 
   mount() {
@@ -34,14 +36,14 @@ export class DraftFiles {
       return;
     }
     this.selected = this.selected.concat(files);
-    this.changed(this.selected);
+    this.publish();
   }
 
   remove(file: LocalFile) {
     if (this.sending || !this.selected.includes(file)) return;
     this.selected = this.selected.filter((item) => item !== file);
     this.release(file.id);
-    this.changed(this.selected);
+    this.publish();
   }
 
   get mounted() {
@@ -55,18 +57,24 @@ export class DraftFiles {
   beginSend(): string[] {
     if (!this.attached || this.sending) throw new Error('Selection unavailable');
     this.sending = true;
+    if (this.selected.length) this.publish();
     return this.selected.map((file) => file.id);
   }
 
   finishSend(consumed: boolean) {
     this.sending = false;
     if (consumed || !this.attached) this.clear();
+    else if (this.selected.length) this.publish();
   }
 
   private clear() {
     if (!this.selected.length) return;
     for (const file of this.selected) this.release(file.id);
     this.selected = [];
-    if (this.attached) this.changed(this.selected);
+    if (this.attached) this.publish();
+  }
+
+  private publish() {
+    this.changed({ files: this.selected, hasUnsentFiles: this.hasUnsent });
   }
 }
