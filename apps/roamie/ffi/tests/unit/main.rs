@@ -6,3 +6,4 @@
 
 mod capture;
 mod ffi_mapping;
+mod uploads;

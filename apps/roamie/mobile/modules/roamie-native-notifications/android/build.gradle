@@ -30,10 +30,11 @@ android {
   sourceSets.main.java.srcDirs += [catalog] + selected.collect { file("providers/${it}") }
   sourceSets.test.java.srcDirs += [file('tests/unit')]
   sourceSets.androidTest {
-    java.srcDirs += [file('tests/distributor')]
+    java.srcDirs += [file('tests/distributor')] + selected.collect { file("tests/providers/${it}") }
     manifest.srcFile 'tests/distributor/AndroidManifest.xml'
   }
   defaultConfig {
+    testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     versionCode 1
     versionName project.version.toString()
     consumerProguardFiles 'consumer-rules.pro'
@@ -44,6 +45,8 @@ dependencies {
   implementation 'androidx.core:core-ktx:1.17.0'
   implementation 'org.unifiedpush.android:connector:3.3.6'
   selected.each { name -> implementation packages[name] }
+  androidTestImplementation 'androidx.test:runner:1.7.0'
+  androidTestImplementation 'androidx.test.ext:junit:1.3.0'
   testImplementation 'junit:junit:4.13.2'
   testImplementation 'org.jetbrains.kotlin:kotlin-test'
 }

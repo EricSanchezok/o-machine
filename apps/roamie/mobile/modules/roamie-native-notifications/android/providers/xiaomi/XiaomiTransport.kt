@@ -27,18 +27,26 @@ internal class XiaomiTransport(
     override fun unregister(context: Context) = MiPushClient.unregisterPush(context)
 }
 
+internal enum class XiaomiRegistration { CONFIRMED, FAILED, IGNORED }
+
+// The exported receiver cannot trust a reported ID or let an old failure
+// invalidate the address that is currently registered with the SDK.
+internal fun MiPushCommandMessage.registrationResult(localId: String?): XiaomiRegistration = when {
+    command != MiPushClient.COMMAND_REGISTER -> XiaomiRegistration.IGNORED
+    resultCode != 0L && localId.isNullOrBlank() -> XiaomiRegistration.FAILED
+    resultCode != 0L || localId.isNullOrBlank() -> XiaomiRegistration.IGNORED
+    commandArguments?.firstOrNull() != localId -> XiaomiRegistration.IGNORED
+    else -> XiaomiRegistration.CONFIRMED
+}
+
 class XiaomiReceiver : PushMessageReceiver() {
     override fun onReceiveRegisterResult(context: Context, command: MiPushCommandMessage) {
-        if (command.command != MiPushClient.COMMAND_REGISTER) return
-        // This receiver is exported. The callback alone cannot supply a new
-        // address or invalidate an existing registration on this installation.
-        val local = MiPushClient.getRegId(context)
-        if (command.resultCode != 0L) {
-            if (local.isNullOrBlank()) PlatformEvents.report(context, "xiaomi", PlatformEvents.FAILED)
-            return
+        val localId = MiPushClient.getRegId(context)
+        when (command.registrationResult(localId)) {
+            XiaomiRegistration.CONFIRMED -> PlatformEvents.address(context, "xiaomi", localId)
+            XiaomiRegistration.FAILED -> PlatformEvents.report(context, "xiaomi", PlatformEvents.FAILED)
+            XiaomiRegistration.IGNORED -> Unit
         }
-        if (local.isNullOrBlank() || command.commandArguments?.firstOrNull() != local) return
-        PlatformEvents.address(context, "xiaomi", local)
     }
 
     override fun onReceivePassThroughMessage(context: Context, message: MiPushMessage) {

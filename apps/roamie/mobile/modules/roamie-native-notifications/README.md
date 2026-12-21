@@ -49,6 +49,16 @@ Changing a relay, even to a second origin the build trusts, does not transfer de
 
 Firebase, Huawei and HONOR use their respective Maven repositories. Xiaomi, OPPO and vivo use vendor libraries repackaged under `com.umeng.umsdk` on Maven Central. No Umeng router or analytics SDK is selected. Confirm provenance, licensing and approved SDK versions with each vendor before redistribution. Versions are pinned in Gradle. A successful joint build does not establish any vendor's ability to deliver.
 
+## Check Xiaomi registration callbacks
+
+The [registration tests](android/tests/providers/xiaomi/XiaomiRegistrationTest.kt) use the pinned SDK on Android. They compare the callback against the local registration and cover a late failure after success. They do not contact Xiaomi. Generate the Android project with Xiaomi selected, set `ANDROID_SERIAL` to a disposable emulator and run from `mobile`.
+
+```sh
+(cd android && ./gradlew :roamie-native-notifications:assembleDebugAndroidTest)
+adb install -r -t modules/roamie-native-notifications/android/build/outputs/apk/androidTest/debug/roamie-native-notifications-debug-androidTest.apk
+adb shell am instrument -w -e class dev.omachine.roamie.notifications.XiaomiRegistrationTest dev.omachine.roamie.notifications.test/androidx.test.runner.AndroidJUnitRunner
+```
+
 ## Reproduce the loopback delivery test
 
 Use disposable API 36 AVDs, a test machine, a debug build with an empty distribution and an isolated relay. The relay must allow the distributor origin `http://127.0.0.1:49374` in its UnifiedPush route. Set the machine's Push instance to `http://127.0.0.1:49373` or the independent test relay on port 49375. Only debug builds with no signed origins accept these two relay addresses.

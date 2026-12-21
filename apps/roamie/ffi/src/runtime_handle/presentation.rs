@@ -7,6 +7,9 @@
 //! This boundary has no SDK operation names, bearer tokens, URLs or paths.
 
 mod actions;
+mod uploads;
+
+use uploads::{Upload, upload_rows};
 
 use super::{BotTimeline, RoamieRuntimeHandle};
 use crate::{BridgeError, Failure, FailureCode, executor::execute, types::cancellable_turn_ids};
@@ -22,7 +25,7 @@ use o_machine_roamie_core::{
         identifiers::{LocalAttachmentId, LocalMessageId},
         voice::VoiceSnapshot,
     },
-    runtime::{ProgressStatus, RuntimeError, RuntimeResult, UploadProgress},
+    runtime::{ProgressStatus, RuntimeError, RuntimeResult},
     storage::{Pairing, StagedAttachmentMetadata},
 };
 use serde::Serialize;
@@ -51,27 +54,6 @@ impl<'a> From<&'a Pairing> for PairedMachine<'a> {
             source_id: pairing.channel().source_id.as_str(),
             control: pairing.profile().planes.control,
             blocked_outbox_count: pairing.blocked_outbox_count(),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct Upload {
-    message: String,
-    attachment: String,
-    bytes: u64,
-    total: u64,
-    error: Option<FailureCode>,
-}
-
-impl From<&UploadProgress> for Upload {
-    fn from(value: &UploadProgress) -> Self {
-        Self {
-            message: value.id.message.into(),
-            attachment: value.id.attachment.into(),
-            bytes: value.bytes_streamed,
-            total: value.total_bytes,
-            error: None,
         }
     }
 }
@@ -224,26 +206,8 @@ impl RoamieRuntimeHandle {
             }
             if pairing.profile().planes.control {
                 view.bots = session.bot_activity().await?;
-                // Progress and failures are observed on adjacent worker ticks. A
-                // later failure supersedes an in-flight row for the same attachment.
-                let mut uploads: BTreeMap<_, _> = status
-                    .upload_progress
-                    .iter()
-                    .map(|progress| (progress.id, Upload::from(progress)))
-                    .collect();
-                for failure in session.upload_failures().await? {
-                    uploads.insert(
-                        failure.id,
-                        Upload {
-                            message: failure.id.message.into(),
-                            attachment: failure.id.attachment.into(),
-                            bytes: 0,
-                            total: 0,
-                            error: Some(Failure::from(failure.error).code),
-                        },
-                    );
-                }
-                view.uploads = uploads.into_values().collect();
+                view.uploads =
+                    upload_rows(&status.upload_progress, session.upload_failures().await?);
             }
             // The generation can survive a terminal denial. Recheck both
             // facts after the last asynchronous read before exposing a chat.

@@ -25,7 +25,7 @@ class OverlaySurface(context: Context) : ReactViewGroup(context) {
         // A blurred editor can keep serving the IME until a non-editor takes
         // focus. Otherwise the first Tab can reopen the keyboard over a photo.
         if (!isInTouchMode || hasFocus() || descendantFocusability == FOCUS_BLOCK_DESCENDANTS) return
-        if (context.getSystemService(InputMethodManager::class.java).isAcceptingText) {
+        if (context.getSystemService(InputMethodManager::class.java)?.isAcceptingText == true) {
             isFocusableInTouchMode = true
             requestFocus()
         }

@@ -198,6 +198,43 @@ async fn drafts_and_cached_media_follow_the_active_pairing_across_transport_reco
 }
 
 #[tokio::test]
+async fn home_binds_a_reenrolled_channel_to_its_new_instance_and_permissions() -> TestResult {
+    use o_machine_roamie_ffi::types::MobilePlatform;
+    use sdk::CreatePairingRequest;
+
+    with_gateway(|client, id| async move {
+        let device = Device::new()?;
+        let (runtime, _) = device.open(NetworkState::Online).await?;
+        let original = enroll(&runtime, &client, &id).await?;
+        let channel = original.profile().channel;
+        let previous = connected(&runtime, original.clone()).await?;
+        let before: Value = serde_json::from_str(&runtime.home_view().await?)?;
+        assert_eq!(before["active"], original.instance_id());
+        assert_eq!(before["machines"][0]["control"], true);
+        runtime.remove_pairing(original).await?;
+
+        let request =
+            CreatePairingRequest::data_only(Some(proto::SourceId::new(channel.source_id.clone())?));
+        let ticket = operator(&client, &id)?.pairing().create(&request).await?;
+        let replacement = runtime.pair(ticket.uri, MobilePlatform::Ios, None).await?;
+        let current = connected(&runtime, replacement.clone()).await?;
+        let after: Value = serde_json::from_str(&runtime.home_view().await?)?;
+        assert_eq!(after["machines"][0]["source_id"], channel.source_id);
+        assert_eq!(after["machines"][0]["machine_id"], channel.machine_id);
+        assert_eq!(after["machines"][0]["control"], false);
+        assert_ne!(before["active"], after["active"]);
+        assert_eq!(after["active"], replacement.instance_id());
+        assert_ne!(previous.id().generation, current.id().generation);
+        assert_eq!(after["session"]["generation"], current.id().generation);
+        assert_eq!(after["bots"], json!([]));
+        assert_eq!(after["uploads"], json!([]));
+        runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn local_data_cannot_follow_another_pairing_or_a_new_enrollment() -> TestResult {
     with_gateway(|client, id| async move {
         let device = Device::new()?;

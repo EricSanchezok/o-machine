@@ -7,8 +7,8 @@
 use super::{enroll, faults::with_responses, host, open, operator, wait_until};
 use crate::{
     bots_and_voice::{OrdinaryReply, test_usage},
-    harness::{TestResult, run_gateway},
-    local_storage::layout,
+    harness::{DeviceVault, TestResult, run_gateway, with_gateway},
+    local_storage::{database_path, layout},
 };
 use async_trait::async_trait;
 use kernel::{
@@ -23,6 +23,7 @@ use o_machine_roamie_core::{
         bot::{BotMessageOrigin, BotRow},
         chat::{ChatPart, MessageDraft},
         connection::ConnectionState,
+        identifiers::LocalMessageId,
     },
     runtime::{BotInstructionReceipt, BotThread, BotThreadSnapshot, MediaUpload, RuntimeError},
 };
@@ -52,6 +53,42 @@ pub(super) async fn until(
 
 pub(super) async fn ready(thread: &mut BotThread) -> TestResult<BotThreadSnapshot> {
     until(thread, |view| view.connection == ConnectionState::Connected).await
+}
+
+#[tokio::test]
+async fn data_only_pairing_cannot_create_a_bot_draft_by_submitting_a_revision() -> TestResult {
+    with_gateway(|client, id| async move {
+        let root = tempfile::tempdir()?;
+        let runtime = open(
+            &layout(root.path())?,
+            Arc::new(DeviceVault::default()),
+            host(),
+        )
+        .await?;
+        let pairing = enroll(
+            &runtime,
+            &operator(&client, &id)?,
+            CreatePairingRequest::data_only(None),
+        )
+        .await?;
+        let session = runtime.activate(&pairing).await?;
+        wait_until(&runtime, |_| true).await?;
+        let bot = BotId::new("bot_elsewhere")?;
+        let result = session
+            .send_bot_composition(&bot, LocalMessageId::new(1)?, Vec::new())
+            .await;
+        let db = rusqlite::Connection::open(database_path(root.path()))?;
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM compositions WHERE recipient <> ''",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 0);
+        assert_eq!(result, Err(RuntimeError::PermissionDenied));
+        runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

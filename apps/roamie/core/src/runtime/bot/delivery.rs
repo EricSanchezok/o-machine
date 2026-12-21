@@ -77,11 +77,11 @@ impl SessionHandle {
         let bot = bot_id.clone();
         let mut draft = self
             .call(move |session, resources| {
-                session
-                    .stored
-                    .chat()?
-                    .environment()
-                    .require_authenticated()?;
+                let environment = session.stored.chat()?.environment();
+                environment.require_authenticated()?;
+                if !environment.planes.control {
+                    return Err(RuntimeError::PermissionDenied);
+                }
                 Ok(resources
                     .store
                     .open_composition(&session.pairing, Some(&bot))?)

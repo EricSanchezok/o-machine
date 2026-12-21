@@ -5,7 +5,9 @@
 package dev.omachine.roamie.bridge
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
 import androidx.test.platform.app.InstrumentationRegistry
@@ -68,8 +70,39 @@ class PhotoPreviewTest {
             saveAttributes()
         }
         val image = PreviewFile(source, "image/jpeg").verifyImage().decode()
-        assertEquals(48, image.width)
-        assertEquals(16, image.height)
+        try {
+            assertEquals(48, image.width)
+            assertEquals(16, image.height)
+        } finally {
+            image.recycle()
+        }
+    }
+
+    @Test fun orientationReleasesOnlyTheIntermediateBitmap() {
+        val camera = picture("camera.jpg", 32, 64, Bitmap.CompressFormat.JPEG)
+        val source = requireNotNull(BitmapFactory.decodeFile(camera.path))
+        val unchanged = orientPreview(source, Matrix())
+        assertFalse(unchanged.isRecycled)
+        assertTrue(unchanged === source)
+        val rotated = orientPreview(unchanged, Matrix().apply { setRotate(90f) })
+        try {
+            assertTrue(source.isRecycled)
+            assertFalse(rotated.isRecycled)
+            assertEquals(64, rotated.width)
+            assertEquals(32, rotated.height)
+        } finally {
+            rotated.recycle()
+        }
+    }
+
+    @Test fun failedOrientationReleasesTheSource() {
+        val source = Bitmap.createBitmap(32, 64, Bitmap.Config.ARGB_8888)
+        try {
+            orientPreview(source, Matrix().apply { setScale(0f, 0f) })
+            fail("A zero-size output should be rejected")
+        } catch (_: IllegalArgumentException) {
+            assertTrue(source.isRecycled)
+        }
     }
 
     @Test fun reflectedCameraImagePreservesCornerOrderAndExportBytes() {

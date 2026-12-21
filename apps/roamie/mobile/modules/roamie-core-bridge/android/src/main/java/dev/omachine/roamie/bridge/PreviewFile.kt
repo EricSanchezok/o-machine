@@ -19,6 +19,7 @@ import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 
 private const val MAX_DISPLAY_EDGE = 2048
@@ -64,20 +65,28 @@ internal data class PreviewFile(val file: File, val mime: String) {
         BitmapFactory.decodeFile(file.path, options)
         options.inJustDecodeBounds = false
         options.inSampleSize = 1
-        while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > MAX_DISPLAY_EDGE) {
+        while (maxOf(options.outWidth, options.outHeight) > MAX_DISPLAY_EDGE * options.inSampleSize) {
             options.inSampleSize *= 2
         }
-        val image = BitmapFactory.decodeFile(file.path, options) ?: throw HostFailure("invalid_attachment")
-        if (mime != "image/jpeg") return image
-        val exif = ExifInterface(file.path)
+        val orientation = if (mime == "image/jpeg") jpegOrientation() else null
+        val source = BitmapFactory.decodeFile(file.path, options) ?: throw HostFailure("invalid_attachment")
+        return if (orientation == null) source else orientPreview(source, orientation)
+    }
+
+    private fun jpegOrientation(): Matrix? {
+        val exif = try {
+            ExifInterface(file.path)
+        } catch (_: IOException) {
+            // Damaged metadata alone need not prevent a valid pixel decode.
+            return null
+        }
         // AndroidX defines rotation after a horizontal reflection. Older
         // framework decoders can miss the orientation even on a valid JPEG.
-        if (!exif.isFlipped && exif.rotationDegrees == 0) return image
-        val matrix = Matrix().apply {
+        if (!exif.isFlipped && exif.rotationDegrees == 0) return null
+        return Matrix().apply {
             if (exif.isFlipped) setScale(-1f, 1f)
             postRotate(exif.rotationDegrees.toFloat())
         }
-        return Bitmap.createBitmap(image, 0, 0, image.width, image.height, matrix, true)
     }
 
     suspend fun copy(context: Context, uri: Uri) = withContext(Dispatchers.Main) {
@@ -91,5 +100,16 @@ internal data class PreviewFile(val file: File, val mime: String) {
         val output = context.contentResolver.openOutputStream(destination, "wt")
             ?: throw HostFailure("unavailable")
         output.use { stream -> file.inputStream().use { it.copyTo(stream) } }
+    }
+}
+
+/** Takes ownership of the decoded source. Only the returned bitmap belongs to the viewer. */
+internal fun orientPreview(source: Bitmap, orientation: Matrix): Bitmap {
+    var result: Bitmap? = null
+    try {
+        result = Bitmap.createBitmap(source, 0, 0, source.width, source.height, orientation, true)
+        return result
+    } finally {
+        if (result !== source) source.recycle()
     }
 }
