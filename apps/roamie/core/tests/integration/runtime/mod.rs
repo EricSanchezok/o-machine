@@ -90,6 +90,7 @@ mod faults;
 mod media;
 mod media_links;
 mod progress;
+mod push_visibility;
 mod recovery;
 mod resilience;
 mod revocation;

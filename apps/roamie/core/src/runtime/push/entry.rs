@@ -80,7 +80,7 @@ impl RoamieRuntime {
         trusted_origins: Vec<String>,
     ) -> RuntimeResult<NotificationEntry> {
         let hint = Hint::parse(encoded).map_err(|_| RuntimeError::Refused)?;
-        let mut visibility = self.notifications.changes.lock().await;
+        let change = self.notifications.begin_change().await;
         let challenge = matches!(hint, Hint::Challenge { .. });
         let recipient = self.recipient(hint.registration(), challenge).await?;
         let device = &recipient.device;
@@ -89,14 +89,25 @@ impl RoamieRuntime {
         }
         let pairing = recipient.pairing.instance_id();
         if let Hint::Challenge { challenge, .. } = hint {
-            self.confirm_push(
-                &recipient.client,
-                &recipient.pairing,
-                recipient.device,
-                challenge,
-            )
-            .await?;
-            visibility.synchronize(self).await;
+            let confirmation = self
+                .confirm_push(
+                    &recipient.client,
+                    &recipient.pairing,
+                    recipient.device,
+                    challenge,
+                )
+                .await;
+            if let Err(error) = confirmation {
+                if error.ends_authentication() {
+                    self.call(move |worker| {
+                        worker.record_pairing_denial(&recipient.pairing, error)
+                    })
+                    .await?;
+                }
+                return Err(error);
+            }
+            drop(change);
+            self.synchronize_visibility().await;
             return Ok(NotificationEntry::Confirmed { pairing });
         }
 

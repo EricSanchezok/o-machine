@@ -198,15 +198,20 @@ impl RoamieRuntimeHandle {
             let Some(session) = runtime.current_session() else {
                 return encode(&view);
             };
+            // An expired session cannot authorize even a read of its instance.
+            // Still return the directory so the user can resolve a blocked queue.
+            if status
+                .environment
+                .is_none_or(|env| env.require_authenticated().is_err())
+            {
+                return encode(&view);
+            }
+            let instance = session.pairing_instance_id().await?;
             let pairing = pairings
                 .iter()
-                .find(|p| p.channel() == &session.id().channel)
+                .find(|p| p.instance_id() == instance)
                 .ok_or(RoamieError::StaleSession)?;
-            if pairing.blocked_outbox_count().is_some()
-                || status
-                    .environment
-                    .is_some_and(|environment| environment.require_authenticated().is_err())
-            {
+            if pairing.blocked_outbox_count().is_some() {
                 return encode(&view);
             }
             let (snapshot, staged) = session.snapshot_with_attachment_metadata().await?;
@@ -219,17 +224,26 @@ impl RoamieRuntimeHandle {
             }
             if pairing.profile().planes.control {
                 view.bots = session.bot_activity().await?;
-                view.uploads
-                    .extend(status.upload_progress.iter().map(Upload::from));
+                // Progress and failures are observed on adjacent worker ticks. A
+                // later failure supersedes an in-flight row for the same attachment.
+                let mut uploads: BTreeMap<_, _> = status
+                    .upload_progress
+                    .iter()
+                    .map(|progress| (progress.id, Upload::from(progress)))
+                    .collect();
                 for failure in session.upload_failures().await? {
-                    view.uploads.push(Upload {
-                        message: failure.id.message.into(),
-                        attachment: failure.id.attachment.into(),
-                        bytes: 0,
-                        total: 0,
-                        error: Some(Failure::from(failure.error).code),
-                    });
+                    uploads.insert(
+                        failure.id,
+                        Upload {
+                            message: failure.id.message.into(),
+                            attachment: failure.id.attachment.into(),
+                            bytes: 0,
+                            total: 0,
+                            error: Some(Failure::from(failure.error).code),
+                        },
+                    );
                 }
+                view.uploads = uploads.into_values().collect();
             }
             // The generation can survive a terminal denial. Recheck both
             // facts after the last asynchronous read before exposing a chat.
@@ -241,7 +255,7 @@ impl RoamieRuntimeHandle {
             {
                 return Err(RoamieError::StaleSession.into());
             }
-            view.active = Some(pairing.instance_id());
+            view.active = Some(instance);
             view.session = Some(Conversation::new(&snapshot, staged));
             encode(&view)
         })

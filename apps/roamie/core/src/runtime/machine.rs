@@ -138,7 +138,7 @@ impl RoamieRuntime {
     }
 
     pub async fn remove_pairing(&self, pairing: &Pairing) -> RuntimeResult<RemovalStatus> {
-        let _change = self.notifications.changes.lock().await;
+        let _change = self.notifications.begin_change().await;
         let pairing = pairing.clone();
         let (status, cleanup) = self
             .call(move |worker| {
@@ -158,6 +158,7 @@ impl RoamieRuntime {
                 Ok((result, cleanup))
             })
             .await?;
+        self.notifications.refresh.notify_one();
         if let Some(cleanup) = cleanup {
             cleanup.revoke().await;
         }

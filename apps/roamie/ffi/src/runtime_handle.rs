@@ -211,11 +211,13 @@ impl RoamieRuntimeHandle {
         &self,
         pairing: Arc<PairingHandle>,
     ) -> Result<RemovalStatus, BridgeError> {
-        Ok(self
-            .runtime
-            .remove_pairing(self.owned_pairing(&pairing)?)
-            .await?
-            .into())
+        let pairing = self.owned_pairing(&pairing)?.clone();
+        let runtime = self.runtime.clone();
+        Ok(
+            execute(async move { runtime.remove_pairing(&pairing).await })
+                .await?
+                .into(),
+        )
     }
 
     pub fn current_session(&self) -> Option<Arc<SessionHandle>> {

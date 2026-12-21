@@ -175,6 +175,34 @@ pub(crate) struct DeviceVault {
 }
 
 impl DeviceVault {
+    /// Seed the same protected slot as a previously registered mobile host.
+    pub(crate) fn install_push_route(
+        &self,
+        instance: &str,
+        owner: &str,
+        origin: &str,
+    ) -> TestResult {
+        use serde_json::json;
+
+        let test_value = "A".repeat(43);
+        let installation = json!({
+            "version": 1, "secret":test_value,
+            "broker":{"namespace":"push","owner":owner,"origin":origin},
+            "preferences":{"replies":true,"followed_bots":[]},
+            "active":{
+                "grant":{"registration":"A".repeat(22),"sender":test_value},
+                "administrator":test_value,"hint_key":test_value,"provider":"fcm",
+                "language":"en","address_fingerprint":vec![0;32],"challenge_until":1,
+                "confirmed_until":i64::MAX,"registered_until":i64::MAX
+            }
+        });
+        self.unlocked()?.insert(
+            format!("roamie-v1-{instance}-push"),
+            serde_json::to_vec(&installation)?,
+        );
+        Ok(())
+    }
+
     pub(crate) fn unlocked(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, BTreeMap<String, Vec<u8>>>, VaultError> {

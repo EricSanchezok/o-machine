@@ -11,7 +11,6 @@ use super::{
 use crate::{
     contract::{lifecycle::ApplicationState, machine::SessionId},
     runtime::{RuntimeStatus, worker::Command},
-    storage::Pairing,
 };
 use om_ext_push::contract::{Presence, Proof, Registration, RegistrationState};
 use sdk::OMachineClient;
@@ -32,6 +31,8 @@ pub(in crate::runtime) struct Visibility {
 }
 
 struct Lease {
+    session: SessionId,
+    renew_after: Option<i64>,
     client: Arc<OMachineClient>,
     broker: Broker,
     proof: Proof,
@@ -67,14 +68,12 @@ async fn observe(
     loop {
         let visible = visible_session(&status.borrow_and_update());
         let enrolled = if let Some(commands) = worker.upgrade() {
-            let mut visibility = notifications.changes.lock().await;
             let runtime = RoamieRuntime {
                 commands,
                 status: status.clone(),
                 notifications: notifications.clone(),
             };
-            visibility.synchronize(&runtime).await;
-            visibility.current.is_some()
+            runtime.synchronize_visibility().await
         } else {
             break;
         };
@@ -86,7 +85,7 @@ async fn observe(
             () = tokio::time::sleep(HEARTBEAT), if enrolled => {}
         }
     }
-    notifications.changes.lock().await.release().await;
+    notifications.visibility.lock().await.release().await;
 }
 
 impl Visibility {
@@ -98,12 +97,12 @@ impl Visibility {
 
     /// Record the foreground report before returning from confirmation, even
     /// if Home or a machine switch occurs before the observer's next poll.
-    pub(super) async fn synchronize(&mut self, runtime: &RoamieRuntime) {
+    async fn synchronize(&mut self, runtime: &RoamieRuntime) {
         let next = match visible_session(&runtime.status()) {
             Some(id) => runtime.visible_lease(id).await.ok().flatten(),
             None => None,
         };
-        let Some((lease, pairing, device)) = next else {
+        let Some(lease) = next else {
             self.release().await;
             return;
         };
@@ -114,23 +113,34 @@ impl Visibility {
         {
             self.release().await;
         }
-        let pulse = lease.heartbeat(runtime, &pairing, device, &mut self.sequence);
-        let _ = timeout(REQUEST_TIMEOUT, pulse).await;
-        self.current = Some(lease);
+        let current = self.current.insert(lease);
+        let pulse = current.heartbeat(runtime, &mut self.sequence);
+        if let Ok(Ok(false)) = timeout(REQUEST_TIMEOUT, pulse).await {
+            self.current = None;
+        }
     }
 }
 
 impl RoamieRuntime {
-    async fn visible_lease(
-        &self,
-        id: SessionId,
-    ) -> RuntimeResult<Option<(Lease, Pairing, Installation)>> {
+    /// Serialize only the presence sequence. Enrollment, removal and opt-out
+    /// do not wait on a slow foreground or background report.
+    pub(super) async fn synchronize_visibility(&self) -> bool {
+        let mut visibility = self.notifications.visibility.lock().await;
+        visibility.synchronize(self).await;
+        visibility.current.is_some()
+    }
+
+    async fn visible_lease(&self, id: SessionId) -> RuntimeResult<Option<Lease>> {
         self.call(move |worker| {
             worker.with_session(&id, |session, resources| {
                 let Some(device) = Installation::read(resources, &session.pairing)? else {
                     return Ok(None);
                 };
-                let Some(route) = device.active.as_ref() else {
+                let Some(route) = device
+                    .active
+                    .as_ref()
+                    .filter(|route| route.registered_until.is_some())
+                else {
                     return Ok(None);
                 };
                 let transport = session
@@ -138,11 +148,13 @@ impl RoamieRuntime {
                     .as_ref()
                     .ok_or(RuntimeError::Interrupted)?;
                 let lease = Lease {
+                    session: id.clone(),
+                    renew_after: route.renew_after,
                     client: transport.client.clone(),
                     broker: device.broker.clone(),
                     proof: device.proof(route),
                 };
-                Ok(Some((lease, session.pairing.clone(), device)))
+                Ok(Some(lease))
             })
         })
         .await
@@ -174,36 +186,62 @@ impl Lease {
         Err(RuntimeError::Refused)
     }
 
-    async fn heartbeat(
-        &self,
-        runtime: &RoamieRuntime,
-        pairing: &Pairing,
-        mut device: Installation,
-        sequence: &mut u64,
-    ) -> RuntimeResult<()> {
+    /// A terminal response clears eligibility until an explicit enrollment.
+    /// Transient errors leave the current lease eligible for the next heartbeat.
+    async fn heartbeat(&self, runtime: &RoamieRuntime, sequence: &mut u64) -> RuntimeResult<bool> {
         let response = self.report(true, sequence).await?;
-        let route = device.active.as_ref().ok_or(RuntimeError::Refused)?;
         let now = now_ms()?;
-        let renewal_at = now.saturating_add(RENEW_BEFORE_MS);
-        let renewed_until = match response.state {
+        if response.state == RegistrationState::Active
+            && (response.expires_at_ms > now.saturating_add(RENEW_BEFORE_MS)
+                || self.renew_after.is_some_and(|next| next > now))
+        {
+            return Ok(true);
+        }
+
+        // Only a mutation needs the enrollment lock. Never commit the snapshot
+        // from before the request over a new address, preferences or opt-out.
+        let interrupted = runtime.notifications.interrupt_renewal.notified();
+        let Ok(_change) = runtime.notifications.changes.try_lock() else {
+            return Ok(true);
+        };
+        let id = self.session.clone();
+        if visible_session(&runtime.status()).as_ref() != Some(&id) {
+            return Ok(true);
+        }
+        let (pairing, device) = runtime
+            .call(move |worker| {
+                worker.with_session(&id, |session, resources| {
+                    Ok((
+                        session.pairing.clone(),
+                        Installation::read(resources, &session.pairing)?,
+                    ))
+                })
+            })
+            .await?;
+        let Some(mut device) = device else {
+            return Ok(false);
+        };
+        let Some(route) = device.active.as_ref().filter(|route| {
+            route.grant.registration == self.proof.registration && route.registered_until.is_some()
+        }) else {
+            return Ok(false);
+        };
+
+        let expires = match response.state {
             RegistrationState::InvalidAddress | RegistrationState::Removed => None,
-            RegistrationState::Active
-                if response.expires_at_ms > renewal_at
-                    || route.renew_after.is_some_and(|next| next > now) =>
-            {
-                return Ok(());
-            }
             _ if route.confirmed_until.is_some_and(|expiry| expiry > now) => {
-                Some(device.register(&self.client, pairing, route, true).await?)
+                tokio::select! {
+                    biased;
+                    () = interrupted => return Ok(true),
+                    result = device.register(&self.client, &pairing, route, true) => Some(result?),
+                }
             }
             _ => None,
         };
-        if route.registered_until != renewed_until || renewed_until.is_some() {
-            let active = device.active.as_mut().ok_or(RuntimeError::Refused)?;
-            active.registered_until = renewed_until;
-            active.renew_after = renewed_until.map(|_| now.saturating_add(RENEW_BEFORE_MS / 2));
-            runtime.save_push(pairing, &device).await?;
-        }
-        Ok(())
+        let active = device.active.as_mut().ok_or(RuntimeError::Refused)?;
+        active.registered_until = expires;
+        active.renew_after = expires.map(|_| now.saturating_add(RENEW_BEFORE_MS / 2));
+        runtime.save_push(&pairing, &device).await?;
+        Ok(expires.is_some())
     }
 }

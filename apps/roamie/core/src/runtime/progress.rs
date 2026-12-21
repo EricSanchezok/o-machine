@@ -72,6 +72,13 @@ fn expiry(pin: &ProgressPin) -> i64 {
     pin.started_at_ms.saturating_add(PIN_LIFETIME_MS)
 }
 
+// A minor correction to wall time does not revoke an explicit choice. The
+// original expiry is fixed, and a significant rollback still fails closed.
+fn pin_is_current(pin: &ProgressPin, now: i64) -> bool {
+    const CLOCK_TOLERANCE_MS: i64 = 5_000;
+    (pin.observed_at_ms.saturating_sub(CLOCK_TOLERANCE_MS)..expiry(pin)).contains(&now)
+}
+
 fn main_activity(session: &super::session::Session) -> RuntimeResult<bool> {
     let chat = session.stored.chat()?;
     chat.environment().require_delivery_connection()?;
@@ -98,7 +105,7 @@ impl Resources {
             return Err(RoamieError::StaleOperation.into());
         };
         if pin.reference() != reference
-            || !(pin.observed_at_ms..expiry(pin)).contains(&now)
+            || !pin_is_current(pin, now)
             || self
                 .store
                 .progress_pin()?
@@ -141,7 +148,7 @@ impl Worker {
             return Ok(());
         };
         let now = now_ms()?;
-        if !(pin.observed_at_ms..expiry(pin)).contains(&now) {
+        if !pin_is_current(pin, now) {
             let result = self.resources.store.unpin_progress(pin);
             self.resources.progress = None;
             result?;

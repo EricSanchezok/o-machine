@@ -16,6 +16,43 @@ use o_machine_roamie_ffi::{
 use std::sync::atomic::Ordering;
 
 #[tokio::test]
+async fn unpairing_with_a_push_route_runs_revocation_on_the_native_executor() -> TestResult {
+    use std::{thread, time::Duration};
+    use tokio::{net::TcpListener, time::timeout};
+
+    with_gateway(|client, id| async move {
+        let device = Device::new()?;
+        let (runtime, _) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        let address = TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", address.local_addr()?);
+        let slot = format!("roamie-v1-{}-push", pairing.instance_id());
+        device.vault.install_push_route(
+            &pairing.instance_id(),
+            &pairing.profile().channel.source_id,
+            &origin,
+        )?;
+        // A UniFFI host poller supplies neither a timer driver nor an I/O reactor.
+        let host = runtime.clone();
+        let removal = thread::spawn(move || {
+            let poller = tokio::runtime::Builder::new_current_thread().build()?;
+            Ok::<_, std::io::Error>(poller.block_on(host.remove_pairing(pairing)))
+        });
+        let (stream, _) = timeout(Duration::from_secs(3), address.accept()).await??;
+        drop(stream);
+        let result = tokio::task::spawn_blocking(move || removal.join())
+            .await?
+            .map_err(|_| "foreign executor panicked")???;
+        assert!(matches!(result, RemovalStatus::Complete));
+        assert!(!device.vault.unlocked()?.contains_key(&slot));
+        assert!(runtime.pairings().await?.is_empty());
+        runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn subscription_cancels_a_pending_read_and_shutdown_wakes_other_observers() -> TestResult {
     let device = Device::new()?;
     let (runtime, _) = device.open(NetworkState::Offline).await?;

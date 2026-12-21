@@ -32,7 +32,7 @@ pub struct PushEnrollment {
 
 impl SessionHandle {
     pub async fn enroll_push(&self, request: PushEnrollment) -> RuntimeResult<()> {
-        let mut visibility = self.runtime.notifications.changes.lock().await;
+        let change = self.runtime.notifications.begin_change().await;
         let (pairing, stored) = self.push_installation().await?;
         self.call(|_, resources| {
             resources.host.require_online()?;
@@ -68,7 +68,8 @@ impl SessionHandle {
                 self.runtime
                     .activate_push(&client, &pairing, device)
                     .await?;
-                visibility.synchronize(&self.runtime).await;
+                drop(change);
+                self.runtime.synchronize_visibility().await;
                 return Ok(());
             }
             return Ok(());
@@ -85,7 +86,8 @@ impl SessionHandle {
             active.registered_until = Some(expiry);
             device.active = Some(active);
             self.runtime.save_push(&pairing, &device).await?;
-            visibility.synchronize(&self.runtime).await;
+            drop(change);
+            self.runtime.synchronize_visibility().await;
             return Ok(());
         }
         let relay = EnrollmentClient::new(&device.broker.origin)?;
@@ -122,7 +124,7 @@ impl SessionHandle {
     /// Erase locally even when the network is unavailable. The return value
     /// indicates whether the relay acknowledged every revoke request.
     pub async fn disable_push(&self) -> RuntimeResult<bool> {
-        let _change = self.runtime.notifications.changes.lock().await;
+        let _change = self.runtime.notifications.begin_change().await;
         let cleanup = self
             .call(|session, resources| {
                 let cleanup = Retirement::prepare(resources, &session.pairing)?;

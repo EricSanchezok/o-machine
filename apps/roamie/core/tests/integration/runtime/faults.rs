@@ -38,6 +38,7 @@ pub(super) enum Reply {
     Forward,
     Reject(StatusCode),
     WrongMachine,
+    Control(serde_json::Value),
     CorruptBody,
 }
 
@@ -79,6 +80,13 @@ impl Responses {
         }
         let (status, machine) = match reply {
             Reply::Forward => return next.run(request).await,
+            Reply::Control(value) => {
+                return Response::builder()
+                    .header(HEADER_MACHINE_ID, id.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(value.to_string()))
+                    .unwrap_or_default();
+            }
             Reply::CorruptBody => {
                 let (parts, body) = next.run(request).await.into_parts();
                 let mut bytes = axum::body::to_bytes(body, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
@@ -112,6 +120,7 @@ pub(super) struct HeldReply {
 pub(super) struct Connected {
     pub runtime: RoamieRuntime,
     pub session: SessionHandle,
+    pub vault: Arc<DeviceVault>,
     pub admin: sdk::OMachineClient,
     kernel: Arc<kernel::Kernel>,
     pub events: Arc<dyn kernel::store::EventStore>,
@@ -243,20 +252,17 @@ pub(super) async fn with_clock(
             },
             ..RuntimeConfig::default()
         };
-        let runtime = RoamieRuntime::open(
-            layout(root.path())?,
-            Arc::new(DeviceVault::default()),
-            host(),
-            config,
-            |_| {},
-        )
-        .await?;
+        let vault = Arc::new(DeviceVault::default());
+        let runtime =
+            RoamieRuntime::open(layout(root.path())?, vault.clone(), host(), config, |_| {})
+                .await?;
         let pairing = enroll(&runtime, &admin, CreatePairingRequest::full(None)).await?;
         let session = runtime.activate(&pairing).await?;
         wait_until(&runtime, |_| true).await?;
         runtime.subscribe().wait_for(|s| s.bot_revision > 0).await?;
         let result = scenario(Connected {
             runtime: runtime.clone(),
+            vault,
             admin,
             session,
             events,

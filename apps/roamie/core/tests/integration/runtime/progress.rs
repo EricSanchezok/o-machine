@@ -161,6 +161,14 @@ async fn expired_progress_disappears_on_boot_before_any_network_request() -> Tes
         session.pin_progress(None, None).await?;
         let reference = current(&runtime)?;
         runtime.shutdown().await?;
+        // Small wall-clock corrections must not erase a live pin on restart.
+        Connection::open(database_path(root.path()))?.execute(
+            "UPDATE progress_pin SET observed_at_ms=observed_at_ms+2000",
+            [],
+        )?;
+        let corrected = open(&directories, vault.clone(), host()).await?;
+        assert_eq!(current(&corrected)?, reference);
+        corrected.shutdown().await?;
         Connection::open(database_path(root.path()))?.execute(
             "UPDATE progress_pin SET started_at_ms=0,observed_at_ms=0",
             [],

@@ -30,6 +30,32 @@ impl Worker {
         }
     }
 
+    /// Only a terminal response from the authenticated OMS connection may
+    /// invalidate a credential. A rejected hint or extension action never does.
+    pub(super) fn record_pairing_denial(
+        &mut self,
+        pairing: &Pairing,
+        error: RuntimeError,
+    ) -> RuntimeResult<()> {
+        let Some(reason) = error.authentication_failure() else {
+            return Ok(());
+        };
+        self.resources.store.check_pairing(pairing)?;
+        if self
+            .selection
+            .active()
+            .is_some_and(|session| session.pairing == *pairing)
+        {
+            self.fail(error);
+        } else {
+            self.resources.deny_access(pairing, reason)?;
+            if self.selection.pairing() == Some(pairing) {
+                self.selection = Selection::Failed(error);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn open_verified<T>(
         &mut self,
         expected: &EntrySelection,
@@ -47,18 +73,7 @@ impl Worker {
         let destination = match verification {
             Ok(value) => value,
             Err(error) => {
-                // Only an authenticated entry can surface a terminal OMS denial.
-                // A rejected hint or stale link cannot invalidate a selection.
-                if let Some(reason) = error.authentication_failure() {
-                    if current.is_some_and(|session| session.pairing == pairing) {
-                        self.fail(error);
-                    } else {
-                        self.resources.deny_access(&pairing, reason)?;
-                        if self.selection.pairing() == Some(&pairing) {
-                            self.selection = Selection::Failed(error);
-                        }
-                    }
-                }
+                self.record_pairing_denial(&pairing, error)?;
                 return Err(error);
             }
         };

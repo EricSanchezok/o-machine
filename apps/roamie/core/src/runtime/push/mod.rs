@@ -20,7 +20,7 @@ use crate::{
 use broker::Broker;
 use installation::{Installation, snapshot};
 use om_ext_push::contract::{Preferences, RegistrationState, Update};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, MutexGuard, Notify};
 
 pub use enrollment::PushEnrollment;
 pub(super) use enrollment::Retirement;
@@ -31,8 +31,18 @@ pub(super) use visibility::observe_visibility;
 /// one-time receipt consumption. Chat and audio never acquire this lock.
 #[derive(Default)]
 pub(super) struct Coordination {
-    pub(super) changes: Mutex<visibility::Visibility>,
-    refresh: Notify,
+    changes: Mutex<()>,
+    visibility: Mutex<visibility::Visibility>,
+    interrupt_renewal: Notify,
+    pub(super) refresh: Notify,
+}
+
+impl Coordination {
+    // A user change takes precedence over background lease renewal.
+    pub(super) async fn begin_change(&self) -> MutexGuard<'_, ()> {
+        self.interrupt_renewal.notify_waiters();
+        self.changes.lock().await
+    }
 }
 
 impl RoamieRuntime {
@@ -97,7 +107,7 @@ impl SessionHandle {
     }
 
     pub async fn update_push_preferences(&self, preferences: Preferences) -> RuntimeResult<()> {
-        let _change = self.runtime.notifications.changes.lock().await;
+        let _change = self.runtime.notifications.begin_change().await;
         let (pairing, device) = self.push_installation().await?;
         let mut device = device.ok_or(RuntimeError::Refused)?;
         let route = device.active.as_ref().ok_or(RuntimeError::Refused)?;

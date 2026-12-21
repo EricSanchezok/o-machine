@@ -112,6 +112,7 @@ impl LocalStore {
         now_ms: i64,
         running: bool,
     ) -> StorageResult<()> {
+        let now_ms = now_ms.max(pin.observed_at_ms);
         // A streaming turn may emit hundreds of callbacks. Persist transitions
         // immediately and refresh the display clock no more than once a minute.
         if pin.running == running && now_ms.saturating_sub(pin.observed_at_ms) < 60_000 {

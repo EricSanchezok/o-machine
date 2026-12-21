@@ -143,6 +143,55 @@ async fn trust_and_platform_permission_precede_address_submission_and_pending_su
 }
 
 #[tokio::test]
+async fn revoked_challenge_only_retires_the_original_pairing() -> TestResult {
+    let mut machine = Machine::start().await?;
+    let root = tempfile::tempdir()?;
+    let runtime = open(&layout(root.path())?, Arc::default(), permitted()).await?;
+    let original = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
+    let session = runtime.activate(&original).await?;
+    wait_until(&runtime, |_| true).await?;
+    session
+        .enroll_push(target(&machine.relay.origin, "original"))
+        .await?;
+    let challenge = machine.relay.receive().await?;
+    let other = enroll(
+        &runtime,
+        &machine.admin,
+        CreatePairingRequest::data_only(None),
+    )
+    .await?;
+    let healthy = runtime.activate(&other).await?;
+    wait_until(&runtime, |_| true).await?;
+    let token = machine
+        .admin
+        .tokens()
+        .list()
+        .await?
+        .into_iter()
+        .find(|token| token.policy.source_id == original.channel().source_id)
+        .ok_or("missing test token")?;
+    assert!(machine.admin.tokens().revoke(&token.id).await?);
+    let result = runtime
+        .accept_notification(&challenge, vec![machine.relay.origin.clone()])
+        .await;
+    assert_eq!(
+        result.err(),
+        Some(o_machine_roamie_core::RoamieError::AuthenticationExpired.into())
+    );
+    let blocked = runtime
+        .pairings()
+        .await?
+        .into_iter()
+        .find(|pairing| pairing.instance_id() == original.instance_id())
+        .ok_or("missing pairing")?;
+    assert_eq!(blocked.blocked_outbox_count(), Some(0));
+    assert!(runtime.launch_pairing().await?.as_ref() == Some(&other));
+    healthy.snapshot().await?;
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn changing_to_another_trusted_relay_requires_an_explicit_new_registration() -> TestResult {
     let mut machine = Machine::start().await?;
     let root = tempfile::tempdir()?;

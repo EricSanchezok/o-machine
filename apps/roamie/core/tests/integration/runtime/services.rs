@@ -13,6 +13,7 @@ use o_machine_roamie_core::{
     runtime::{ModelSlot, RuntimeError, ServiceOperation},
 };
 use sdk::CreatePairingRequest;
+use serde_json::json;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -72,6 +73,45 @@ async fn model_edits_leave_other_slots_intact_and_refuse_an_unlisted_model() -> 
             Some(RuntimeError::PermissionDenied)
         );
         runtime.shutdown().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn device_service_denial_does_not_invalidate_machine_credentials() -> TestResult {
+    use super::faults::{Reply, with_responses};
+    use gateway::protocol::PATH_CONTROL;
+
+    with_responses(async |connected| {
+        let session = &connected.session;
+        let instance = session.pairing_instance_id().await?;
+        for operation in [
+            ServiceOperation::ListDevices {},
+            ServiceOperation::InspectDevice {
+                body_id: "desk".into(),
+            },
+        ] {
+            connected.next_reply(
+                PATH_CONTROL,
+                Reply::Control(json!({
+                    "ok":true, "payload":{"services":[{
+                        "namespace":"devices", "interface":"embodied@1.0",
+                        "actions":[{"name":"session.list"}, {"name":"session.inspect"}]
+                    }]}
+                })),
+            )?;
+            connected.next_reply(
+                PATH_CONTROL,
+                Reply::Control(json!({
+                    "ok":false, "payload":{"code":"unauthorized","message":"device access denied"}
+                })),
+            )?;
+            let response = session.service("devices".into(), operation).await;
+            assert_eq!(response.err(), Some(RuntimeError::PermissionDenied));
+            assert_eq!(session.pairing_instance_id().await?, instance);
+            session.model_settings().await?;
+        }
         Ok(())
     })
     .await

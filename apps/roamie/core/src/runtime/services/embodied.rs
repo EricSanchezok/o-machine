@@ -5,12 +5,9 @@
 //! Read-only device inventory. A specific Body ID is mandatory for inspection.
 //! No actuator, safety control, directive or raw perception crosses this boundary.
 use super::{RuntimeError, RuntimeResult, ServiceView, Target};
-use om_ext_embodied::{
-    client::EmbodiedControlHandle,
-    contract::{
-        CONTROL_SESSION_INSPECT, CONTROL_SESSION_LIST, SessionListRequest, SessionSnapshot,
-        SessionState,
-    },
+use om_ext_embodied::contract::{
+    BodyIdRequest, CONTROL_SESSION_INSPECT, CONTROL_SESSION_LIST, SessionListRequest,
+    SessionListResponse, SessionSnapshot, SessionState,
 };
 use proto::BotId;
 use serde::Serialize;
@@ -47,17 +44,27 @@ impl From<SessionSnapshot> for Device {
 }
 
 pub(super) async fn devices(target: Target<'_>) -> RuntimeResult<ServiceView> {
-    target.require(INTERFACE, CONTROL_SESSION_LIST).await?;
-    let client = EmbodiedControlHandle::new(target.client, target.namespace)?;
-    let list = client.session_list(&SessionListRequest::default()).await?;
+    let list: SessionListResponse = target
+        .call(
+            INTERFACE,
+            CONTROL_SESSION_LIST,
+            SessionListRequest::default(),
+        )
+        .await?;
     Ok(ServiceView::Devices(
         list.sessions.into_iter().map(Device::from).collect(),
     ))
 }
 pub(super) async fn inspect(target: Target<'_>, body_id: String) -> RuntimeResult<ServiceView> {
-    target.require(INTERFACE, CONTROL_SESSION_INSPECT).await?;
-    let client = EmbodiedControlHandle::new(target.client, target.namespace)?;
-    let session = client.session_inspect(&body_id).await?;
+    let session: SessionSnapshot = target
+        .call(
+            INTERFACE,
+            CONTROL_SESSION_INSPECT,
+            BodyIdRequest {
+                body_id: body_id.clone(),
+            },
+        )
+        .await?;
     if session.body_id != body_id {
         return Err(RuntimeError::Protocol);
     }
