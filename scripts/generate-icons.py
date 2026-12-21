@@ -3,7 +3,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
-Deterministic cross-platform icon generator for O-Machine & Homie.
+Deterministic cross-platform icon generator for O-Machine, Homie and Roamie.
 
 Single source of truth:
   docs/assets/o-machine-master.png  (1024x1024 lossless S2 capybara-with-apple master)
@@ -11,6 +11,8 @@ Single source of truth:
 Usage:
   uv run --with pillow --with numpy python3 scripts/generate-icons.py
   uv run --with pillow --with numpy python3 scripts/generate-icons.py --check
+  uv run --with pillow --with numpy python3 scripts/generate-icons.py --roamie
+  uv run --with pillow --with numpy python3 scripts/generate-icons.py --roamie --check
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ MASTER_PATH = REPO_ROOT / "docs" / "assets" / "o-machine-master.png"
 DOCS_ICON_PATH = REPO_ROOT / "docs" / "assets" / "o-machine-icon.png"
 HOMIE_ICONS_DIR = REPO_ROOT / "apps" / "homie" / "desktop" / "icons"
 WEB_PUBLIC_DIR = REPO_ROOT / "apps" / "homie" / "web" / "public"
+MOBILE_DIR = REPO_ROOT / "apps" / "roamie" / "mobile"
 
 IVORY_BG = (249, 246, 236)
 
@@ -144,18 +147,19 @@ def _bilinear_bg_dist(arr: np.ndarray) -> np.ndarray:
     return np.linalg.norm(arr - bg, axis=2)
 
 
-def build_transparent_cutout(src: Image.Image, out_size: int = 256) -> Image.Image:
-    """
-    Transparent-background tight cutout of S2 (head + apple + soft circular bust taper)
-    so 16/32px favicons and Windows/Linux tray icons stay unmistakable on both light & dark UI.
-    """
+def transparent_subject(src: Image.Image, *, clear_below: int, solid_above: int) -> Image.Image:
+    """Use distance from the ivory backdrop to preserve antialiased edges."""
     arr = np.asarray(src.convert("RGB"), dtype=np.float32)
     dist = _bilinear_bg_dist(arr)
-    alpha = np.clip((dist - 14.0) / 22.0, 0.0, 1.0)
-
-    crop_x0, crop_y0, crop_s = 158, 76, 764
+    alpha = np.clip((dist - clear_below) / (solid_above - clear_below), 0.0, 1.0)
     rgba = np.dstack([arr.astype(np.uint8), (alpha * 255).astype(np.uint8)])
-    cropped = Image.fromarray(rgba, mode="RGBA").crop(
+    return Image.fromarray(rgba)
+
+
+def build_transparent_cutout(subject: Image.Image, out_size: int = 256) -> Image.Image:
+    """A tight crop with a round bust for small icons and free-standing marks."""
+    crop_x0, crop_y0, crop_s = 158, 76, 764
+    cropped = subject.crop(
         (crop_x0, crop_y0, crop_x0 + crop_s, crop_y0 + crop_s)
     )
 
@@ -186,12 +190,8 @@ def _circular_dilate(
     return np.clip((blurred - lo) / max(1e-4, hi - lo), 0.0, 1.0)
 
 
-def build_macos_tray_template(src: Image.Image, out_size: int = 44) -> Image.Image:
-    """
-    Derives a 100% silhouette-faithful pure-black monochrome macOS menu-bar template
-    directly from S2's real pixels (44x44px = 22x22pt @2x matching tray-icon's MAX_ICON_HEIGHT,
-    with ~86% active glyph height = ~19pt optical alignment next to Wi-Fi and Battery).
-    """
+def monochrome_subject(src: Image.Image) -> np.ndarray:
+    """Keep the apple and face legible when the OS supplies a single tint."""
     arr = np.asarray(src.convert("RGB"), dtype=np.float32)
     h, w, _ = arr.shape
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -237,8 +237,11 @@ def build_macos_tray_template(src: Image.Image, out_size: int = 44) -> Image.Ima
     mouth_ko = _circular_dilate(mouth_mask, blur_r=4.5, lo=0.24, hi=0.46)
     all_ko = np.maximum.reduce([eye_ko, nostril_ko, mouth_ko])
 
-    final_alpha = np.clip(body_alpha * (1.0 - all_ko) + apple_lifted, 0.0, 1.0)
+    return np.clip(body_alpha * (1.0 - all_ko) + apple_lifted, 0.0, 1.0)
 
+
+def build_monochrome_cutout(final_alpha: np.ndarray, out_size: int) -> Image.Image:
+    """Scale the single-channel template for menu bars, notifications and adaptive icons."""
     crop_x0, crop_y0, crop_s = 164, 58, 764
     cropped_a = final_alpha[crop_y0 : crop_y0 + crop_s, crop_x0 : crop_x0 + crop_s].copy()
 
@@ -260,12 +263,7 @@ def build_macos_tray_template(src: Image.Image, out_size: int = 44) -> Image.Ima
     alpha_out = alpha_pad.resize((out_size, out_size), Image.Resampling.LANCZOS)
     a_arr = np.asarray(alpha_out, dtype=np.float32) / 255.0
     a_arr = np.clip((a_arr - 0.5) * 1.22 + 0.5, 0.0, 1.0)
-    alpha_crisp = Image.fromarray((a_arr * 255).astype(np.uint8), mode="L")
-
-    # Pure black RGB everywhere so macOS NSImage template tinting is 100% clean
-    out = Image.new("RGBA", (out_size, out_size), (0, 0, 0, 255))
-    out.putalpha(alpha_crisp)
-    return out
+    return Image.fromarray((a_arr * 255).astype(np.uint8))
 
 
 def save_icns(macos_1024: Image.Image, out_path: Path) -> None:
@@ -307,7 +305,7 @@ def save_icns(macos_1024: Image.Image, out_path: Path) -> None:
     )
 
 
-def generate_all() -> None:
+def generate_desktop_and_web() -> None:
     if not MASTER_PATH.is_file():
         raise FileNotFoundError(f"missing brand master: {MASTER_PATH}")
 
@@ -321,8 +319,9 @@ def generate_all() -> None:
 
     macos_1024 = build_macos_squircle(src, 1024)
     desktop_1024 = build_desktop_rounded(src, 1024)
-    cutout_256 = build_transparent_cutout(src, 256)
-    tray_template_44 = build_macos_tray_template(src, 44)
+    cutout_256 = build_transparent_cutout(transparent_subject(src, clear_below=14, solid_above=36))
+    tray_template_44 = Image.new("RGBA", (44, 44), "black")
+    tray_template_44.putalpha(build_monochrome_cutout(monochrome_subject(src), 44))
     apple_touch_180 = shift_down(src, 0.025).resize((180, 180), Image.Resampling.LANCZOS)
 
     # 1. Brand docs badge
@@ -360,7 +359,7 @@ def generate_all() -> None:
     apple_touch_180.save(WEB_PUBLIC_DIR / "apple-touch-icon.png", format="PNG", optimize=True)
 
 
-def check_all() -> int:
+def check_desktop_and_web() -> int:
     errors: list[str] = []
     all_paths: list[Path] = [
         MASTER_PATH,
@@ -413,17 +412,97 @@ def check_all() -> int:
     return 0
 
 
+def adaptive_layer(mark: Image.Image, extent_dp: float) -> Image.Image:
+    """Keep the visible bust inside Android's 66 dp safe circle on a 108 dp layer."""
+    layer = Image.new("RGBA", (1024, 1024))
+    side = round(layer.width * extent_dp / 108)
+    inset = (layer.width - side) // 2
+    layer.paste(mark.resize((side, side), Image.Resampling.LANCZOS), (inset, inset))
+    y, x = np.nonzero(np.asarray(layer.getchannel("A")))
+    center = (layer.width - 1) / 2
+    if x.size == 0 or np.hypot(x - center, y - center).max() > layer.width * 33 / 108:
+        raise ValueError("Android foreground must be visible and fit inside the 66 dp safe circle")
+    return layer
+
+
+def roamie_icons(src: Image.Image) -> dict[Path, Image.Image]:
+    assets = MOBILE_DIR / "assets"
+    notifications = MOBILE_DIR / "modules/roamie-native-notifications/android/src/main/res"
+    # Large marks reveal the ivory grain at the silhouette edge on dark themes.
+    subject = transparent_subject(src, clear_below=56, solid_above=132)
+    alpha = monochrome_subject(src)
+    # iOS applies its own icon shape. Align all three appearances with
+    # Homie's touch icon, including the space above the leaf.
+    dark = Image.new("RGBA", src.size)
+    tinted = Image.new("RGB", src.size)
+    offset = (0, round(src.height * 0.025))
+    dark.paste(subject, offset)
+    tinted.paste(Image.fromarray((alpha * 255).astype(np.uint8)), offset)
+
+    mark = build_transparent_cutout(subject, 768)
+    silhouette = build_monochrome_cutout(alpha, 768)
+    white = Image.new("RGBA", silhouette.size, "white")
+    white.putalpha(silhouette)
+    icons = {
+        assets / "icon.png": shift_down(src),
+        assets / "icon-dark.png": dark,
+        assets / "icon-tinted.png": tinted,
+        assets / "capybara.png": mark.resize((512, 512), Image.Resampling.LANCZOS),
+        # The template includes more breathing room than the color mark.
+        assets / "foreground.png": adaptive_layer(mark, 66),
+        assets / "monochrome.png": adaptive_layer(white, 72),
+    }
+    for density, side in [("mdpi", 24), ("hdpi", 36), ("xhdpi", 48), ("xxhdpi", 72), ("xxxhdpi", 96)]:
+        path = notifications / f"drawable-{density}" / "roamie_notification.png"
+        icon = Image.new("RGBA", (side, side), "white")
+        icon.putalpha(build_monochrome_cutout(alpha, side))
+        icons[path] = icon
+    return icons
+
+
+def sync_roamie_icons(*, check_only: bool) -> int:
+    with Image.open(MASTER_PATH) as src:
+        if src.size != (1024, 1024) or src.mode != "RGB":
+            raise ValueError("expected a 1024x1024 RGB brand master")
+        icons = roamie_icons(src)
+    errors = []
+    for path, expected in icons.items():
+        if not check_only:
+            path.parent.mkdir(exist_ok=True, parents=True)
+            expected.save(path, optimize=True)
+        if not path.is_file():
+            errors.append(path)
+            continue
+        with Image.open(path) as actual:
+            # Compare decoded pixels so PNG encoder differences are harmless.
+            if (
+                actual.mode != expected.mode
+                or actual.size != expected.size
+                or actual.tobytes() != expected.tobytes()
+            ):
+                errors.append(path)
+    if errors:
+        for path in errors:
+            print(f"Missing or stale Roamie icon: {path.relative_to(REPO_ROOT)}", file=sys.stderr)
+        return 1
+    print(f"generate-icons: OK ({len(icons)} Roamie assets)")
+    return 0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate O-Machine & Homie icons from master PNG.")
+    parser = argparse.ArgumentParser(description="Generate application icons from the shared brand master.")
+    parser.add_argument("--roamie", action="store_true", help="Target Roamie alone.")
     parser.add_argument(
         "--check",
         action="store_true",
         help="Validate existing generated icon assets without rewriting files.",
     )
     args = parser.parse_args()
+    if args.roamie:
+        return sync_roamie_icons(check_only=args.check)
     if not args.check:
-        generate_all()
-    return check_all()
+        generate_desktop_and_web()
+    return check_desktop_and_web()
 
 
 if __name__ == "__main__":

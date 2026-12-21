@@ -7,4 +7,7 @@ import * as SplashScreen from 'expo-splash-screen';
 import { RootApp } from './RootApp';
 
 void SplashScreen.preventAutoHideAsync();
+// Let the first screen own the transition. A second native fade would leave
+// the centered launch mark over the welcome heading or the conversation.
+SplashScreen.setOptions({ duration: 0 });
 registerRootComponent(RootApp);

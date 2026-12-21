@@ -7,12 +7,19 @@ import QrCode from 'lucide-react-native/icons/qr-code';
 import ShieldCheck from 'lucide-react-native/icons/shield-check';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ScrollView, useWindowDimensions, View } from 'react-native';
-import Animated, { FadeInDown } from 'react-native-reanimated';
-import { RoamieAvatar } from '../../avatar/RoamieAvatar';
+import Animated, {
+  Easing,
+  type EntryAnimationsValues,
+  FadeInDown,
+  withDelay,
+  withTiming,
+} from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { native } from '../../bridge/client';
 import { failureCode } from '../../bridge/failure';
 import { useCommand } from '../../bridge/operations';
 import type { PairingPreview } from '../../bridge/types';
+import { BrandMark } from '../../design/BrandMark';
 import { PreferencesIcon } from '../../design/glyphs';
 import { Action } from '../../design/primitives/Action';
 import { Page } from '../../design/primitives/Page';
@@ -43,6 +50,7 @@ export function OnboardingScreen({
   const { t } = useLanguage();
   const { reduceMotion } = useTheme();
   const { height, fontScale } = useWindowDimensions();
+  const { top } = useSafeAreaInsets();
   const compact = height / fontScale < 500;
   const [preview, setPreview] = useState<(PairingPreview & { fromLink: boolean }) | null>(null);
   const { busy, run } = useCommand();
@@ -101,6 +109,23 @@ export function OnboardingScreen({
     }
   }, [link, begin, busy, preview, visible]);
 
+  const fromSplash = !reduceMotion && !compact && !back && !link;
+  const revealContent = reduceMotion
+    ? undefined
+    : FadeInDown.delay(fromSplash ? motion.reveal : motion.press).duration(motion.reveal);
+
+  // Set the first frame on the UI thread. The final layout already accounts
+  // for localized line wrapping and the height of the actions below it.
+  function enterFromSplash({ targetOriginY, windowHeight }: EntryAnimationsValues) {
+    'worklet';
+    const markCenter = top + targetOriginY + space.wide + size.welcomeMark / 2;
+    const move = withTiming(0, { duration: motion.settle, easing: Easing.inOut(Easing.quad) });
+    return {
+      initialValues: { transform: [{ translateY: windowHeight / 2 - markCenter }] },
+      animations: { transform: [{ translateY: withDelay(motion.press, move) }] },
+    };
+  }
+
   function resolve(accept: boolean) {
     if (!preview) return;
     void run(async () => {
@@ -115,7 +140,7 @@ export function OnboardingScreen({
     });
   }
   return (
-    <Page title={back ? t('pairMachine') : undefined} back={back} scroll={false}>
+    <Page title={back ? t('pairMachine') : undefined} back={back} scroll={false} fadeIn={false}>
       <ScrollView
         contentContainerStyle={{
           paddingHorizontal: space.wide,
@@ -135,31 +160,33 @@ export function OnboardingScreen({
           />
         )}
         <Animated.View
-          entering={reduceMotion ? undefined : FadeInDown.duration(motion.settle)}
+          entering={fromSplash ? enterFromSplash : undefined}
           style={{
-            flexGrow: 1,
+            marginVertical: 'auto',
             alignItems: 'center',
-            justifyContent: 'center',
             gap: compact ? space.tiny : space.medium,
             paddingVertical: compact ? space.medium : space.wide,
           }}
         >
-          <RoamieAvatar visible={visible && !preview} size={compact ? size.thumbnail : 118} />
-          <Text accessibilityRole="header" variant="display" style={{ textAlign: 'center' }}>
-            {t('appName')}
-          </Text>
-          <Text
-            tone="secondary"
-            accessibilityLiveRegion="polite"
-            style={{ textAlign: 'center', maxWidth: 340 }}
+          <BrandMark size={compact ? size.thumbnail : size.welcomeMark} />
+          <Animated.View
+            entering={revealContent}
+            style={{ gap: compact ? space.tiny : space.medium, alignItems: 'center' }}
           >
-            {t(cameraDenied ? 'connectWithoutCamera' : 'connectHint')}
-          </Text>
+            <Text accessibilityRole="header" variant="display" style={{ textAlign: 'center' }}>
+              {t('appName')}
+            </Text>
+            <Text
+              tone="secondary"
+              accessibilityLiveRegion="polite"
+              style={{ textAlign: 'center', maxWidth: 340 }}
+            >
+              {t(cameraDenied ? 'connectWithoutCamera' : 'connectHint')}
+            </Text>
+          </Animated.View>
         </Animated.View>
         <Animated.View
-          entering={
-            reduceMotion ? undefined : FadeInDown.delay(motion.press).duration(motion.reveal)
-          }
+          entering={revealContent}
           style={{
             gap: compact ? space.tiny : space.medium,
             width: '100%',

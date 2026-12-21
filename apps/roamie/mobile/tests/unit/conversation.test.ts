@@ -4,7 +4,8 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { Message, Pending, Turn } from '../../src/bridge/types';
+import type { Message, Pending, Session, Turn, VoiceStage } from '../../src/bridge/types';
+import { recentCallCaptions, voiceCallStatus } from '../../src/bridge/voiceCall';
 import { arrivingRows, conversationRows } from '../../src/features/chat/timeline/conversation';
 import { conversationClock, translator } from '../../src/i18n/locale';
 
@@ -32,6 +33,45 @@ function queued(id: string): Pending {
 function timeline(messages: Message[], pending: Pending[] = [], turns: Turn[] = []) {
   return conversationRows({ messages, pending, turns, cancellable_turn_ids: [] }, []);
 }
+
+test('the voice screen and chat strip distinguish a live call from other audio', () => {
+  function status(mode: Session['voice']['mode'], avatar: VoiceStage, muted = false) {
+    const voice: Session['voice'] = {
+      mode,
+      capture: { state: avatar === 'listening' ? 'listening' : 'idle', speech_detected: false },
+      playback: { state: avatar === 'speaking' ? 'playing' : 'idle' },
+    };
+    return voiceCallStatus({ voice, avatar }, muted);
+  }
+  assert.equal(status(null, 'idle'), null);
+  assert.equal(status(null, 'waiting'), null);
+  assert.equal(status(null, 'speaking'), null);
+  assert.equal(status('push_to_talk', 'listening'), null);
+  assert.equal(status('hands_free', 'idle'), 'inCall');
+  assert.equal(status('hands_free', 'listening', true), 'muted');
+  assert.equal(status(null, 'idle', true), 'muted');
+  for (const stage of ['listening', 'transcribing', 'waiting', 'speaking'] as const) {
+    assert.equal(status('hands_free', stage), stage);
+  }
+});
+
+test('call captions skip pre-call history and keep the latest two readable messages', () => {
+  const history = [
+    message('9007199254740992'),
+    message('9007199254740993', { parts: [{ kind: 'text', text: ' hello ' }] }),
+    message('9007199254740994', { parts: [{ kind: 'unsupported' }] }),
+    message('9007199254740995', { role: 'assistant', parts: [{ kind: 'text', text: '你好' }] }),
+    message('9007199254740996', { parts: [{ kind: 'text', text: ' ' }] }),
+  ];
+  const captions = [
+    { id: '9007199254740993', role: 'user', text: 'hello' },
+    { id: '9007199254740995', role: 'assistant', text: '你好' },
+  ];
+  assert.deepEqual(recentCallCaptions(history), captions);
+  assert.deepEqual(recentCallCaptions(history, '9007199254740992'), captions);
+  assert.deepEqual(recentCallCaptions(history, '9007199254740993'), captions.slice(1));
+  assert.deepEqual(recentCallCaptions(history, '9007199254740995'), []);
+});
 
 test('a local send keeps one cell and one entrance across the overlapping receipt', () => {
   const previous = timeline([message('1')]);

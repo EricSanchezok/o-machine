@@ -173,6 +173,26 @@ test('allows a single icon and shared icon types', () => {
   assert.deepEqual(verifySources(new Map([['features/chat/r.tsx', imports.join('\n')]])), []);
 });
 
+test('only BrandMark can load the in-app artwork, never the OS icons', () => {
+  const source = "const mark = require('../../assets/capybara.png');";
+  assert.deepEqual(verifySources(new Map([['design/BrandMark.tsx', source]])), []);
+  for (const [path, reference] of [
+    ['navigation/Menu.tsx', '../../assets/capybara.png'],
+    ['design/Theme.tsx', '../../assets/capybara.png'],
+    ['design/BrandMark.tsx', '../../assets/icon.png'],
+    ['design/BrandMark.tsx', '../../assets/monochrome.png'],
+    ['design/BrandMark.tsx', '../../assets/missing.png'],
+    ['design/BrandMark.tsx', '../../package.json'],
+    ['design/BrandMark.tsx', '../../../icons/example.png'],
+  ]) {
+    const errors = verifySources(new Map([[path, `const image = require('${reference}');`]]));
+    assert.ok(
+      errors.some((error) => error.includes('import outside source')),
+      reference,
+    );
+  }
+});
+
 test('allows layout and physical dimensions that depend on the screen', () => {
   const sources = new Map([
     [

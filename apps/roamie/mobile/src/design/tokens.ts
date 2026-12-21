@@ -96,6 +96,7 @@ export const size = {
   smallIcon: 18,
   buttonFace: 34,
   thumbnail: 88,
+  welcomeMark: identity.welcomeMarkSize,
   column: 720,
   recording: 68,
   attachmentPreview: 320,

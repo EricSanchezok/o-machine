@@ -86,30 +86,54 @@ test('the same readable color pairs and touch sizes apply in both themes', () =>
   }
 });
 
-test('launcher, splash and widget resources use the conversation identity', () => {
+test('launchers and both splash themes use the shared brand artwork', () => {
   const ios = config.ios?.icon;
   assert.ok(ios && typeof ios === 'object');
   assert.equal(config.icon, ios.light);
   const android = config.android?.adaptiveIcon;
-  assert.equal(android?.backgroundColor, palettes.light.canvas);
+  assert.equal(android?.backgroundColor, palettes.light.iconBackground);
   assert.equal(config.primaryColor, palettes.light.live);
-  const icons = [ios.light, ios.dark, ios.tinted];
-  const layers = [
-    android?.foregroundImage,
-    android?.monochromeImage,
-    './assets/foreground-dark.png',
-  ];
-  const images = new Set([...icons, ...layers]);
+  const splash = config.plugins?.find(
+    (plugin) => Array.isArray(plugin) && plugin[0] === 'expo-splash-screen',
+  );
+  assert.ok(Array.isArray(splash) && splash[1]);
+  const options = splash[1];
+  assert.equal(options.image, './assets/capybara.png');
+  assert.equal(options.dark.image, options.image);
+  assert.equal(options.backgroundColor, palettes.light.canvas);
+  assert.equal(options.dark.backgroundColor, palettes.dark.canvas);
+  assert.equal(options.imageWidth, size.welcomeMark);
+  assert.ok(options.imageWidth > 0 && options.imageWidth <= 192);
+  const images = new Map([
+    [ios.light, [1024, 2]],
+    [ios.dark, [1024, 6]],
+    [ios.tinted, [1024, 2]],
+    [android?.foregroundImage, [1024, 6]],
+    [android?.monochromeImage, [1024, 6]],
+    [options.image, [512, 6]],
+  ]);
   assert.equal(images.size, 6);
-  for (const path of images) {
+  const notifications = 'modules/roamie-native-notifications/android/src/main/res';
+  for (const [density, width] of Object.entries({
+    mdpi: 24,
+    hdpi: 36,
+    xhdpi: 48,
+    xxhdpi: 72,
+    xxxhdpi: 96,
+  })) {
+    images.set(`${notifications}/drawable-${density}/roamie_notification.png`, [width, 6]);
+  }
+  for (const [path, [width, colorType]] of images) {
     assert.ok(path);
     const png = readFileSync(new URL(`../../${path}`, import.meta.url));
     assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
-    assert.equal(png.readUInt32BE(16), 1024);
-    assert.equal(png.readUInt32BE(20), 1024);
-    // RGB for opaque system icons, RGBA for maskable foreground layers.
-    assert.equal(png[25], icons.includes(path) ? 2 : 6);
+    assert.equal(png.readUInt32BE(16), width, path);
+    assert.equal(png.readUInt32BE(20), width, path);
+    assert.equal(png[25], colorType, path);
   }
+});
+
+test('the privacy cover and conversation widget share the interface palette', () => {
   const colors = readFileSync(
     new URL(
       '../../modules/roamie-core-bridge/android/src/main/res/values/surface_colors.xml',
@@ -119,7 +143,7 @@ test('launcher, splash and widget resources use the conversation identity', () =
   );
   assert.ok(colors.includes(`name="roamie_focus_light">${palettes.light.focus}</color>`));
   for (const theme of ['light', 'dark'] as const) {
-    for (const role of ['surface', 'ink', 'secondary'] as const) {
+    for (const role of ['canvas', 'surface', 'ink', 'secondary'] as const) {
       assert.ok(colors.includes(`name="roamie_${role}_${theme}">${palettes[theme][role]}</color>`));
     }
   }

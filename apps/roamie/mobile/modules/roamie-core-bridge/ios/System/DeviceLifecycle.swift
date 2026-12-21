@@ -94,9 +94,16 @@ final class DeviceLifecycle: NSObject {
                 window.bringSubviewToFront(cover)
                 continue
             }
-            let cover = UIView(frame: window.bounds)
+            let cover = UIImageView(frame: window.bounds)
             cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            cover.backgroundColor = .systemBackground
+            switch UserDefaults.standard.string(forKey: "appearance") {
+            case "light": cover.overrideUserInterfaceStyle = .light
+            case "dark": cover.overrideUserInterfaceStyle = .dark
+            default: break
+            }
+            cover.backgroundColor = UIColor(named: "SplashScreenBackground") ?? .systemBackground
+            cover.contentMode = .center
+            cover.image = UIImage(named: "SplashScreenLogo")
             cover.isUserInteractionEnabled = false
             window.addSubview(cover)
             snapshotCovers.append(cover)

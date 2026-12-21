@@ -5,6 +5,7 @@
 const { mkdirSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const plist = require('@expo/plist').default;
+const usage = require('./usage.json');
 
 const core = '../modules/roamie-core-bridge/ios';
 const systemText = `${core}/System/SystemStrings.swift`;
@@ -61,19 +62,6 @@ const extensions = [
     },
   },
 ];
-
-const usage = {
-  en: {
-    NSCameraUsageDescription: 'Scan a pairing code or take a photo to send.',
-    NSMicrophoneUsageDescription: 'Record a message or talk hands-free.',
-    NSLocalNetworkUsageDescription: 'Connect to your O-Machine on this network.',
-  },
-  'zh-Hans': {
-    NSCameraUsageDescription: '扫描配对码或拍摄要发送的照片。',
-    NSMicrophoneUsageDescription: '录制语音消息或进行免提对话。',
-    NSLocalNetworkUsageDescription: '连接同一网络中的 O-Machine。',
-  },
-};
 
 function privacyManifest(name) {
   const app = name === 'Roamie';

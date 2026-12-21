@@ -3,16 +3,19 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import type { ExpoConfig } from 'expo/config';
+import { version } from './package.json';
 import androidBuild from './plugins/android-build.json';
+import usage from './plugins/ios/usage.json';
 import identity from './src/design/identity.json';
 
 const applicationId = 'dev.omachine.roamie';
+const capybara = './assets/capybara.png';
 const config: ExpoConfig = {
   name: 'Roamie',
   slug: 'roamie',
   icon: './assets/icon.png',
   primaryColor: identity.light.live,
-  version: '0.1.1',
+  version,
   userInterfaceStyle: 'automatic',
   orientation: 'default',
   ios: {
@@ -27,9 +30,7 @@ const config: ExpoConfig = {
       'com.apple.security.application-groups': ['group.dev.omachine.roamie'],
     },
     infoPlist: {
-      NSCameraUsageDescription: 'Scan a pairing code or take a photo to send.',
-      NSMicrophoneUsageDescription: 'Record a message or talk hands-free.',
-      NSLocalNetworkUsageDescription: 'Connect to your O-Machine on this network.',
+      ...usage.en,
       CFBundleURLTypes: [{ CFBundleURLSchemes: ['om', 'roamie'] }],
       NSSupportsLiveActivities: true,
     },
@@ -37,7 +38,7 @@ const config: ExpoConfig = {
   android: {
     package: applicationId,
     adaptiveIcon: {
-      backgroundColor: identity.light.canvas,
+      backgroundColor: identity.light.iconBackground,
       foregroundImage: './assets/foreground.png',
       monochromeImage: './assets/monochrome.png',
     },
@@ -51,10 +52,10 @@ const config: ExpoConfig = {
     [
       'expo-splash-screen',
       {
-        image: './assets/foreground.png',
+        image: capybara,
         backgroundColor: identity.light.canvas,
-        imageWidth: 150,
-        dark: { image: './assets/foreground-dark.png', backgroundColor: identity.dark.canvas },
+        imageWidth: identity.welcomeMarkSize,
+        dark: { image: capybara, backgroundColor: identity.dark.canvas },
       },
     ],
     './plugins/notifications/index.cjs',

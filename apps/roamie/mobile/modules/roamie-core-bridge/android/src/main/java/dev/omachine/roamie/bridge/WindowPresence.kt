@@ -5,6 +5,7 @@
 package dev.omachine.roamie.bridge
 
 import android.os.Build
+import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -125,16 +126,15 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
             window.addFlags(LayoutParams.FLAG_SECURE)
             protectedForOverview = true
         }
-        val dark = owner.darkAppearance()
-        val surface = if (dark) R.color.roamie_surface_dark else R.color.roamie_surface_light
-        val ink = if (dark) R.color.roamie_ink_dark else R.color.roamie_ink_light
+        val canvas = if (owner.darkAppearance()) R.color.roamie_canvas_dark else R.color.roamie_canvas_light
+        val mark = TypedValue()
+        owner.theme.resolveAttribute(R.attr.roamieBrandMark, mark, true)
         for (root in observed) {
             if (root !is ViewGroup || !root.isShown || root in covers) continue
             val cover = ImageView(owner).apply {
                 scaleType = ImageView.ScaleType.CENTER
-                setImageResource(R.drawable.roamie_face)
-                setColorFilter(owner.getColor(ink))
-                setBackgroundResource(surface)
+                setBackgroundResource(canvas)
+                if (mark.resourceId != 0) setImageResource(mark.resourceId)
                 contentDescription = owner.localized().getString(R.string.roamie_resume)
                 setOnClickListener { refreshAfterFocusChange.run() }
             }

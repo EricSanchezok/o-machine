@@ -68,6 +68,33 @@ function checkManifest() {
   verifyAndroidPermissions(permissions, providers, Boolean(values.debug));
 }
 
+// Expo generates these resources. Check the merged APK too, since a manifest
+// change or resource shrinker can drop a variant that is present in source.
+function checkArtwork() {
+  const dump = capture(join(sdkTools, "aapt2"), ["dump", "resources", apk]);
+  const resources = new Map();
+  for (const block of dump.split(/^\s*resource 0x[0-9a-f]+ /m).slice(1)) {
+    const [name, ...values] = block.split(/\r?\n/);
+    resources.set(name, new Set(values.map((line) => line.trim().split(" ")[0])));
+  }
+  function requireVariants(name, qualifiers) {
+    for (const qualifier of qualifiers) {
+      if (!resources.get(name)?.has(`(${qualifier})`)) {
+        throw new Error(`APK missing ${name} for ${qualifier || "default"}`);
+      }
+    }
+  }
+  const densities = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+  requireVariants("mipmap/ic_launcher", [...densities, "anydpi"]);
+  requireVariants("mipmap/ic_launcher_round", [...densities, "anydpi"]);
+  requireVariants("mipmap/ic_launcher_foreground", densities);
+  requireVariants("mipmap/ic_launcher_monochrome", densities);
+  requireVariants("drawable/roamie_notification", densities);
+  requireVariants("drawable/splashscreen_logo", densities.flatMap((dpi) => [dpi, "night-" + dpi]));
+  requireVariants("color/iconBackground", ["", "night"]);
+  requireVariants("color/splashscreen_background", ["", "night"]);
+}
+
 function checkContents(scratch) {
   const entries = capture("jar", ["tf", apk]).split(/\r?\n/);
   if (!values.debug && !entries.includes("assets/index.android.bundle")) {
@@ -95,6 +122,7 @@ function checkContents(scratch) {
 run(join(sdkTools, "apksigner"), ["verify", apk]);
 run(join(sdkTools, "zipalign"), ["-c", "-P", "16", "4", apk]);
 checkManifest();
+checkArtwork();
 withTemporaryDirectory(checkContents);
 const digest = createHash("sha256");
 for await (const part of createReadStream(apk)) digest.update(part);

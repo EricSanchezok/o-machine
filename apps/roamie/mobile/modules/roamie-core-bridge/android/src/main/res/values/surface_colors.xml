@@ -1,4 +1,6 @@
 <resources>
+    <color name="roamie_canvas_light">#FBFBFA</color>
+    <color name="roamie_canvas_dark">#121415</color>
     <color name="roamie_surface_light">#FFFFFF</color>
     <color name="roamie_surface_dark">#2C2C2E</color>
     <color name="roamie_ink_light">#0B0B0B</color>

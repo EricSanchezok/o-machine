@@ -11,15 +11,14 @@ import { useState } from 'react';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { DevicePreferences, SavePreference } from '../../bridge/types';
-import { artworkLicenses } from '../../design/artworkLicenses';
 import { PreferencesIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
 import { Group, Page } from '../../design/primitives/Page';
 import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
-import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import type { MessageKey } from '../../i18n/locale';
+import { AboutSheet } from './AboutSheet';
 
 const choices = {
   language: { system: 'system', en: 'english', 'zh-Hans': 'chinese' },
@@ -41,7 +40,7 @@ export function PreferencesScreen({
   connected?: { openNotifications: () => void };
 }) {
   const { t } = useLanguage();
-  const [openPanel, setOpenPanel] = useState<keyof DevicePreferences | 'licenses'>();
+  const [openPanel, setOpenPanel] = useState<keyof DevicePreferences | 'about'>();
   const { run, busy } = useCommand();
   return (
     <Page title={t('settings')} back={back}>
@@ -80,7 +79,7 @@ export function PreferencesScreen({
       </Group>
       {connected && (
         <Text variant="detail" tone="secondary">
-          {t(preferences.voiceInput === 'dictation' ? 'speechConsent' : 'recordOnly')}
+          {t(preferences.voiceInput === 'dictation' ? 'dictationNotice' : 'recordOnly')}
         </Text>
       )}
       <Action
@@ -89,17 +88,9 @@ export function PreferencesScreen({
         tone="surface"
         onPress={() => native.openSettings()}
       />
-      <Action icon={Info} label={t('artworkLicenses')} onPress={() => setOpenPanel('licenses')} />
-      {openPanel === 'licenses' ? (
-        <Sheet title={t('artworkLicenses')} dismiss={() => setOpenPanel(undefined)}>
-          {artworkLicenses.map(({ name, license }) => (
-            <Group key={name} title={name}>
-              <Text variant="detail" style={{ padding: space.medium }}>
-                {license}
-              </Text>
-            </Group>
-          ))}
-        </Sheet>
+      <Action icon={Info} label={t('aboutRoamie')} onPress={() => setOpenPanel('about')} />
+      {openPanel === 'about' ? (
+        <AboutSheet dismiss={() => setOpenPanel(undefined)} />
       ) : (
         openPanel && (
           <Sheet title={t(titles[openPanel])} dismiss={() => setOpenPanel(undefined)}>

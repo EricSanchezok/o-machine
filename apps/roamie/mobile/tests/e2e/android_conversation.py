@@ -194,7 +194,30 @@ def home(ui):
     return enabled(named(ui, "menu")) and enabled(named(ui, "composer"))
 
 
+def check_voice_entry(device):
+    """Opening a call or inspecting privacy must not start recording."""
+    privacy = ("Voice privacy", "语音与隐私")
+    ui = device.wait("voice entry", lambda ui: home(ui) and enabled(named(ui, "voice-chat")))
+    device.tap(named(ui, "voice-chat"))
+    ui = device.wait("ready to talk", lambda ui: enabled(named(ui, "start-call"))
+                     and enabled(named(ui, *privacy)))
+    if named(ui, "Listening", "我在听", "Mute microphone", "静音", "Hands-free", "免提对话"):
+        raise RuntimeError("Unexpected call controls or status before starting a call")
+    device.capture("voice-ready")
+    device.tap(named(ui, *privacy))
+    device.wait("voice privacy information", lambda ui: any(
+        "voice service" in n.get("text", "") or "语音服务" in n.get("text", "") for n in ui
+    ))
+    device.capture("voice-privacy")
+    device.adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    device.wait("ready after dismissal", lambda ui: enabled(named(ui, "start-call"))
+                and not named(ui, "Close", "关闭"))
+    device.adb("shell", "input", "keyevent", "KEYCODE_BACK")
+    device.wait("return to conversation", home)
+
+
 def exercise(device, bot, require_tool_names):
+    check_voice_entry(device)
     # Separate markers distinguish these replies from previous Bot history.
     suffix = str(1000 + secrets.randbelow(9000))
     first, second, followup = ("Harbor" + suffix, "Pine" + suffix, "Orchid" + suffix)

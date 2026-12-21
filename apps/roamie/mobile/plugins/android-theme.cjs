@@ -2,20 +2,37 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-const { AndroidConfig, withAndroidStyles } = require('expo/config-plugins');
+const { AndroidConfig, withAndroidColorsNight, withAndroidStyles } = require('expo/config-plugins');
+const identity = require('../src/design/identity.json');
 
-// Android's fallback highlight covers the whole rectangular touch target.
-// Roamie's controls indicate focus on the visible surface inside it.
 module.exports = function withRoamieTheme(config) {
+  // Expo supplies the default adaptive icon color. The launcher resolves the
+  // night resource independently of the appearance selected inside Roamie.
+  config = withAndroidColorsNight(config, (mod) => {
+    mod.modResults = AndroidConfig.Colors.assignColorValue(mod.modResults, {
+      name: 'iconBackground',
+      value: identity.dark.iconBackground,
+    });
+    return mod;
+  });
   return withAndroidStyles(config, (mod) => {
     const { Styles } = AndroidConfig;
     const splash = { name: 'Theme.App.SplashScreen', parent: 'Theme.SplashScreen' };
+    const launch = Styles.getStylesGroupAsObject(mod.modResults, splash);
     if (
-      Styles.getStylesGroupAsObject(mod.modResults, splash)?.postSplashScreenTheme !==
-      '@style/AppTheme'
+      launch?.postSplashScreenTheme !== '@style/AppTheme' ||
+      !launch.windowSplashScreenAnimatedIcon
     ) {
       throw new Error('Apply the Roamie theme after generating the Expo splash screen.');
     }
+    // Window covers can appear between the system splash and the first focused frame.
+    mod.modResults = Styles.assignStylesValue(mod.modResults, {
+      parent: Styles.getAppThemeGroup(),
+      name: 'roamieBrandMark',
+      value: launch.windowSplashScreenAnimatedIcon,
+      add: true,
+    });
+    // Indicate focus on the visible control rather than its rectangular hit area.
     mod.modResults = Styles.assignStylesValue(mod.modResults, {
       parent: Styles.getAppThemeGroup(),
       name: 'android:defaultFocusHighlightEnabled',

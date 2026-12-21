@@ -7,6 +7,7 @@ import { Keyboard } from 'react-native';
 import { useMuted } from '../../bridge/audio';
 import { blobPhoto } from '../../bridge/photo';
 import type { DevicePreferences } from '../../bridge/types';
+import { voiceCallStatus } from '../../bridge/voiceCall';
 import { useKeyboardLayout } from '../../design/primitives/keyboard';
 import { Page } from '../../design/primitives/Page';
 import { useLanguage } from '../../i18n/Language';
@@ -34,7 +35,7 @@ export function ChatScreen({
   const { constrained } = useKeyboardLayout();
   const editor = useEditor(home.active, null);
   const muted = useMuted();
-  const calling = session.voice.mode === 'hands_free' || muted;
+  const callStatus = voiceCallStatus(session, muted);
   const status = conversationStatus(session);
   const quote = useMemo(() => quoteLookup(messages, t), [messages, t]);
   const rows = useMemo(() => conversationRows(session, uploads), [session, uploads]);
@@ -62,11 +63,7 @@ export function ChatScreen({
   }, [selected, conversation.target]);
   const canReply = editor.ready && !editor.locked && !editor.saveFailed;
   const compactTitle = constrained
-    ? [
-        machine.label,
-        status !== 'connected' && t(status),
-        calling && t(muted ? 'muted' : 'handsFree'),
-      ]
+    ? [machine.label, status !== 'connected' && t(status), callStatus && t(callStatus)]
         .filter(Boolean)
         .join(' · ')
     : undefined;
@@ -81,7 +78,9 @@ export function ChatScreen({
           quote={quote}
           reply={canReply ? reply : undefined}
         />
-        {calling && !constrained && <CallStrip session={session} muted={muted} voice={voice} />}
+        {callStatus && !constrained && (
+          <CallStrip generation={generation} status={callStatus} voice={voice} />
+        )}
         <Composer
           {...editor}
           bot={null}
@@ -93,9 +92,9 @@ export function ChatScreen({
           focusRequest={focusRequest}
           submitted={viewport.goToLatest}
           placeholder={t('ask', { name: machine.label })}
-          playing={!calling && session.voice.playback.state === 'playing'}
+          playing={!callStatus && session.voice.playback.state === 'playing'}
           recordingOptions={
-            machine.control && !calling
+            machine.control && !callStatus
               ? {
                   input: preferences.voiceInput,
                   capture: session.voice.capture,

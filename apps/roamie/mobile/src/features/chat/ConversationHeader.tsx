@@ -12,6 +12,7 @@ import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, Session } from '../../bridge/types';
+import type { CallStatus } from '../../bridge/voiceCall';
 import { Action } from '../../design/primitives/Action';
 import { Text } from '../../design/primitives/Text';
 import { isNarrowColumn, size, space } from '../../design/tokens';
@@ -110,17 +111,17 @@ export function ConversationHeader({
 }
 
 export function CallStrip({
-  session,
-  muted,
+  generation,
+  status,
   voice,
 }: {
-  session: Session;
-  muted: boolean;
+  generation: string;
+  status: CallStatus;
   voice: () => void;
 }) {
   const { t } = useLanguage();
   const { busy, run } = useCommand();
-  const { generation, avatar } = session;
+  const muted = status === 'muted';
   return (
     <View
       style={{
@@ -137,12 +138,7 @@ export function CallStrip({
         disabled={busy}
         onPress={() => run(() => native.voice(generation, muted ? 'unmute' : 'mute', ''))}
       />
-      <Action
-        tone="surface"
-        style={{ flex: 1 }}
-        label={t(muted ? 'muted' : avatar === 'idle' ? 'handsFree' : avatar)}
-        onPress={voice}
-      />
+      <Action tone="surface" style={{ flex: 1 }} label={t(status)} onPress={voice} />
       <Action
         label={t('endCall')}
         iconOnly

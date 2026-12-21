@@ -54,16 +54,20 @@ export function EmptyState({ title, detail }: { title: string; detail?: string }
 export function Page({
   title,
   back,
+  leading,
   action,
   children,
   scroll = true,
+  fadeIn = true,
   footer,
 }: {
   title?: string;
   back?: () => void;
+  leading?: ReactNode;
   action?: ReactNode;
   children: ReactNode;
   scroll?: boolean;
+  fadeIn?: boolean;
   footer?: ReactNode;
 }) {
   const { colors, reduceMotion } = useTheme();
@@ -82,7 +86,7 @@ export function Page({
       behavior={Platform.OS === 'ios' || keyboard ? 'padding' : undefined}
     >
       <Animated.View
-        entering={reduceMotion ? undefined : FadeIn.duration(motion.fade)}
+        entering={fadeIn && !reduceMotion ? FadeIn.duration(motion.fade) : undefined}
         style={{
           flex: 1,
           alignSelf: 'center',
@@ -120,7 +124,7 @@ export function Page({
                 onPress={back}
               />
             ) : (
-              <View style={{ width: size.action }} />
+              (leading ?? <View style={{ width: size.action }} />)
             )}
             <Text
               accessibilityRole="header"

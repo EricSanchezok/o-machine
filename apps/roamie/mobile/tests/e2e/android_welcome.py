@@ -45,6 +45,19 @@ def exercise(device):
     def back():
         device.adb("shell", "input", "keyevent", "KEYCODE_BACK")
 
+    def check_about():
+        device.tap(named(settings(), "About Roamie", "关于 Roamie"))
+        panel = device.wait("offline credits", lambda ui: all(
+            enabled(named(ui, name)) for name in ("Luce", "Lucide")
+        ) and any(n.get("text", "").startswith(("Version ", "版本 ")) for n in ui))
+        device.capture("about")
+        device.tap(named(panel, "Lucide"))
+        device.wait("Lucide license", lambda ui: any(
+            "Copyright" in n.get("text", "") for n in ui
+        ))
+        back()
+        settings()
+
     device.launch()
     open_settings()
     languages = (SYSTEM, ("English",), ("简体中文",))
@@ -55,6 +68,7 @@ def exercise(device):
     visible = settings()
     expected = [rows(visible, *row)[0]["content-desc"] for row in (LANGUAGE, APPEARANCE)]
     device.capture("01-local-settings")
+    check_about()
     back()
     welcome()
     device.adb("shell", "am", "force-stop", PACKAGE)

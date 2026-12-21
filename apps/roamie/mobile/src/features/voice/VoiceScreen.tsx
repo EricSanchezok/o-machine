@@ -8,6 +8,7 @@ import Mic from 'lucide-react-native/icons/mic';
 import MicOff from 'lucide-react-native/icons/mic-off';
 import Phone from 'lucide-react-native/icons/phone';
 import PhoneOff from 'lucide-react-native/icons/phone-off';
+import Shield from 'lucide-react-native/icons/shield';
 import { useState } from 'react';
 import { ScrollView, useWindowDimensions, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
@@ -15,6 +16,7 @@ import { useAudio } from '../../bridge/audio';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, VoiceCommand } from '../../bridge/types';
+import { recentCallCaptions, voiceCallStatus } from '../../bridge/voiceCall';
 import { Action, Row } from '../../design/primitives/Action';
 import { Page } from '../../design/primitives/Page';
 import { Sheet } from '../../design/primitives/Sheet';
@@ -38,16 +40,19 @@ export function VoiceScreen({
   const { session } = home;
   const { run, busy } = useCommand();
   const audio = useAudio();
-  const [routesOpen, setRoutesOpen] = useState(false);
-  const [firstEvent] = useState(() => session.messages.at(-1)?.event_id);
-  const active = session.voice.mode === 'hands_free';
-  const captions = session.messages
-    .filter((message) => !firstEvent || BigInt(message.event_id) > BigInt(firstEvent))
-    .slice(-2);
-  const state = audio.muted ? 'muted' : active ? session.avatar : 'idle';
+  const [openPanel, setOpenPanel] = useState<'privacy' | 'route'>();
+  const [beforeCall, setBeforeCall] = useState(() => session.messages.at(-1)?.event_id);
+  const status = voiceCallStatus(session, audio.muted);
+  const active = status !== null && !audio.muted;
+  const captions = status ? recentCallCaptions(session.messages, beforeCall) : [];
 
   function command(action: VoiceCommand, argument = '') {
     void run(() => native.voice(session.generation, action, argument));
+  }
+
+  function startCall() {
+    setBeforeCall(session.messages.at(-1)?.event_id);
+    command('hands_free');
   }
 
   const routeName = (name: string) =>
@@ -60,7 +65,7 @@ export function VoiceScreen({
 
   const controls = (
     <View style={{ gap: space.medium }}>
-      {active || audio.muted ? (
+      {status ? (
         <View
           style={{
             flexDirection: 'row',
@@ -88,7 +93,7 @@ export function VoiceScreen({
             iconOnly
             icon={Headphones}
             tone="surface"
-            onPress={() => setRoutesOpen(true)}
+            onPress={() => setOpenPanel('route')}
             disabled={!audio.routes.length}
           />
         </View>
@@ -97,10 +102,10 @@ export function VoiceScreen({
           style={{ alignSelf: 'center', minHeight: size.bar, paddingHorizontal: space.section }}
           tone="primary"
           testID="start-call"
-          label={t('startListening')}
+          label={t('startCall')}
           busy={busy}
           icon={Phone}
-          onPress={() => command('hands_free')}
+          onPress={startCall}
         />
       )}
     </View>
@@ -111,6 +116,18 @@ export function VoiceScreen({
       title={home.machine.label}
       scroll={false}
       footer={controls}
+      leading={
+        !status ? (
+          <Action
+            iconOnly
+            tone="floating"
+            icon={Shield}
+            label={t('voicePrivacy')}
+            disabled={busy}
+            onPress={() => setOpenPanel('privacy')}
+          />
+        ) : undefined
+      }
       action={
         <Action
           iconOnly
@@ -131,40 +148,49 @@ export function VoiceScreen({
         }}
       >
         <RoamieAvatar
-          state={session.avatar}
-          level={audio.level}
-          visible={visible && !routesOpen}
+          state={active ? session.avatar : 'idle'}
+          level={active ? audio.level : 0}
+          visible={visible && !openPanel}
           size={Math.min(width * 0.42, height * 0.3, size.thumbnail * 2)}
         />
-        <Text variant="heading" accessibilityLiveRegion="polite" style={{ textAlign: 'center' }}>
-          {t(state === 'idle' ? 'handsFree' : state)}
-        </Text>
-        {!audio.muted && (
-          <Text variant="detail" tone="secondary" style={{ textAlign: 'center' }}>
-            {t(active ? 'interruptHint' : 'speechConsent')}
-          </Text>
-        )}
-        {captions.map((message) => (
+        {status && (
           <Text
-            key={message.event_id}
             variant="body"
-            numberOfLines={5}
-            tone={message.role === 'user' ? 'secondary' : 'ink'}
+            tone="secondary"
+            accessibilityLiveRegion="polite"
             style={{ textAlign: 'center' }}
           >
-            {message.parts.map((item) => (item.kind === 'text' ? item.text : '')).join(' ')}
+            {t(status === 'speaking' ? 'interruptHint' : status)}
+          </Text>
+        )}
+        {captions.map((caption) => (
+          <Text
+            key={caption.id}
+            variant="body"
+            numberOfLines={5}
+            tone={caption.role === 'user' ? 'secondary' : 'ink'}
+            style={{ textAlign: 'center' }}
+          >
+            {caption.text}
           </Text>
         ))}
       </ScrollView>
-      {routesOpen && (
-        <Sheet title={t('route')} dismiss={() => setRoutesOpen(false)}>
+      {openPanel === 'privacy' && (
+        <Sheet title={t('voicePrivacy')} dismiss={() => setOpenPanel(undefined)}>
+          <Text style={{ paddingHorizontal: space.small, paddingBottom: space.medium }}>
+            {t('voicePrivacyDetails', { name: home.machine.label })}
+          </Text>
+        </Sheet>
+      )}
+      {openPanel === 'route' && (
+        <Sheet title={t('route')} dismiss={() => setOpenPanel(undefined)}>
           {audio.routes.map((item) => (
             <Row
               key={item.id}
               title={routeName(item.name)}
               detail={item.id === audio.route ? t('selected') : undefined}
               onPress={() => {
-                setRoutesOpen(false);
+                setOpenPanel(undefined);
                 command('route', item.id);
               }}
             />

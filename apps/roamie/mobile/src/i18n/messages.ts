@@ -273,7 +273,12 @@ export const messages = {
   ],
 
   // Speech
-  handsFree: ['Hands-free', '免提对话'],
+  inCall: ['In call', '通话中'],
+  voicePrivacy: ['Voice privacy', '语音与隐私'],
+  voicePrivacyDetails: [
+    'The voice service for {name} turns your speech into text and reads replies aloud. Only the text appears in your chat history.',
+    '{name} 会把你的语音和需要朗读的回复发给语音服务。聊天记录只保留文字。',
+  ],
   dictate: ['Dictate a message', '语音转文字'],
   voiceNote: ['Voice message', '语音消息'],
   record: ['Start recording', '开始录音'],
@@ -281,12 +286,12 @@ export const messages = {
   release: ['Release to send · Slide up to cancel', '松开发送 · 上滑取消'],
   releaseCancel: ['Release to cancel', '松开取消'],
   voiceMode: ['Voice input', '语音输入'],
-  listening: ['Listening…', '正在聆听…'],
-  speaking: ['Speaking…', '正在说话…'],
-  waiting: ['Waiting for a reply…', '正在等待回复…'],
-  transcribing: ['Transcribing…', '正在转文字…'],
+  listening: ['Listening', '我在听'],
+  speaking: ['Speaking', '正在说话'],
+  waiting: ['Waiting for a reply…', '等待回复…'],
+  transcribing: ['Transcribing…', '正在转写…'],
   stopPlayback: ['Stop playback', '停止朗读'],
-  startListening: ['Start speaking', '开始对话'],
+  startCall: ['Start talking', '开始对话'],
   mute: ['Mute microphone', '静音'],
   unmute: ['Unmute microphone', '取消静音'],
   muted: ['Microphone muted', '麦克风已静音'],
@@ -303,7 +308,7 @@ export const messages = {
     'Audio stopped. Check the microphone and Speech service.',
     '音频已停止，请检查麦克风和 Speech 服务。',
   ],
-  interruptHint: ['Speak to interrupt playback', '直接开口即可打断播报'],
+  interruptHint: ['You can interrupt me', '随时可以打断我'],
   audioLimit: ['Try a shorter message.', '请缩短这条语音。'],
   recordOnly: ['Send original recording', '发送原声消息'],
   useDictation: ['Transcribe and send text', '转成文字后发送'],
@@ -368,6 +373,8 @@ export const messages = {
   ],
   inherited: ['Use default', '使用默认值'],
   notConfigured: ['Not configured', '未配置'],
+  aboutRoamie: ['About Roamie', '关于 Roamie'],
+  appVersion: ['Version {version}', '版本 {version}'],
   artworkLicenses: ['Avatar and icon licenses', '头像与图标许可'],
 
   // Voice controls
@@ -377,9 +384,9 @@ export const messages = {
   ],
   audioTimeout: ['I didn’t hear you. Tap to try again.', '没有听到说话声，轻点可重新开始。'],
   speechProvider: ['Speech service', '语音服务'],
-  speechConsent: [
-    'Speech sends what you say to the provider configured on this machine. The conversation keeps the transcript.',
-    '语音会交给这台机器配置的服务商识别，对话中只保留转写文字。',
+  dictationNotice: [
+    'The voice service transcribes your speech. Only the text is sent to the chat.',
+    '语音服务会把你说的话转成文字，聊天里只发送文字。',
   ],
   voiceSelection: ['Speech service on this device', '本机使用的语音服务'],
   recognitionModel: ['Speech recognition', '语音识别'],
