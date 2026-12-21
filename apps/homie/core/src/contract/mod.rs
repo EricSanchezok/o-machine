@@ -87,9 +87,10 @@ pub use ipc::{
 };
 pub use machine::{
     ConnectionState, CreatePairingTicketInput, DEFAULT_PAIRING_TICKET_TTL_SECS, DirectConnectInput,
-    IssuedPairingTicket, MAX_PAIRING_TICKET_TTL_SECS, MIN_PAIRING_TICKET_TTL_SECS,
-    MachineConnectionTransport, MachinePlaneAccess, MachineSnapshot, MachineSummary,
-    PairMachineInput, PairingAccessPreset, PendingPairingTicket, RenameMachineInput,
+    DirectPairingCode, IssuedPairingTicket, MAX_PAIRING_TICKET_TTL_SECS,
+    MIN_PAIRING_TICKET_TTL_SECS, MachineConnectionTransport, MachinePlaneAccess, MachineSnapshot,
+    MachineSummary, PairMachineInput, PairingAccessPreset, PendingPairingTicket,
+    RenameMachineInput,
 };
 pub use oracle::{
     OracleAvailableModel, OracleCatalogModel, OracleCatalogProvider, OracleCatalogQueryInput,
@@ -234,6 +235,7 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<RenameMachineInput>(&mut out, cfg);
     push_decl::<PairingAccessPreset>(&mut out, cfg);
     push_decl::<CreatePairingTicketInput>(&mut out, cfg);
+    push_decl::<DirectPairingCode>(&mut out, cfg);
     push_decl::<IssuedPairingTicket>(&mut out, cfg);
     push_decl::<PendingPairingTicket>(&mut out, cfg);
 

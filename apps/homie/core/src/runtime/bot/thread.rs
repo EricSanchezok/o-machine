@@ -163,6 +163,18 @@ impl BotThreadState {
         self.optimistic_user = None;
     }
 
+    pub(in crate::runtime) fn clear_local_attachment_urls(&mut self) {
+        self.presign_cache
+            .retain(|_, entry| !crate::runtime::blob::is_local_attachment_url(&entry.url));
+        for message in self
+            .projected_committed
+            .iter_mut()
+            .chain(self.optimistic_user.iter_mut())
+        {
+            crate::runtime::blob::clear_local_attachment_urls(&mut message.parts);
+        }
+    }
+
     pub(crate) fn cached_presigned_url(&self, blob_id: &str) -> Option<(String, i64)> {
         let now_ms = now_epoch_ms();
         self.presign_cache

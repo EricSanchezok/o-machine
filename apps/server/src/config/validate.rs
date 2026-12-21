@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::Component;
 use std::time::Duration;
 
-use gateway::protocol::{normalize_endpoint_url, normalize_http_base_url};
+use gateway::protocol::{normalize_direct_endpoint_url, normalize_http_base_url};
 use gateway::{RateLimitConfig, ServerConfig, parse_ip_net};
 use kernel::KernelConfig;
 use oracle::{
@@ -72,16 +72,11 @@ impl DaemonConfig {
 
         let mut seen = BTreeSet::new();
         for raw in &self.server.advertised_endpoints {
-            let normalized = normalize_endpoint_url(raw).map_err(|err| {
+            let normalized = normalize_direct_endpoint_url(raw).map_err(|err| {
                 ServerError::Validation(format!(
                     "invalid server.advertised_endpoints '{raw}': {err}"
                 ))
             })?;
-            if proto::is_iroh_endpoint(&normalized) {
-                return Err(ServerError::Validation(format!(
-                    "server.advertised_endpoints must not contain manual iroh:// entry '{raw}'; enable [server.iroh] so oms manages its signed iroh:// endpoint automatically"
-                )));
-            }
             if !seen.insert(normalized.clone()) {
                 return Err(ServerError::Validation(format!(
                     "duplicate endpoint '{normalized}' in server.advertised_endpoints"
@@ -94,6 +89,7 @@ impl DaemonConfig {
             .map_err(|err| {
                 ServerError::Validation(format!("invalid server.iroh.relay_urls: {err}"))
             })?;
+        super::validate_pairing_endpoints(&self.server)?;
 
         if let Some(origins) = &self.server.cors_allowed_origins {
             for origin in origins {

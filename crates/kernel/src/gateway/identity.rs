@@ -29,6 +29,16 @@ pub(super) const IDENTITY_PROFILE_STATE_KEY: &str = "kernel:identity:profile";
 /// before publishing them into live memory.
 #[async_trait]
 pub trait IdentitySink: Send + Sync {
+    /// Merges the host's current listener addresses into an operator-supplied or existing
+    /// endpoint list. Runs under the identity mutation lock and must not block or do I/O.
+    fn reconcile_endpoints(
+        &self,
+        _endpoints: &mut Vec<String>,
+        _operator_replacement: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Atomically persists a re-signed [`SignedIdentityProfile`] to the host keystore.
     async fn persist_profile(&self, profile: &SignedIdentityProfile) -> Result<()>;
 
@@ -192,7 +202,7 @@ impl Gateway {
         ))
     }
 
-    /// Updates mutable identity metadata (`display_name`, `handle`, `endpoints`), increments
+    /// When mutable identity metadata (`display_name`, `handle`, `endpoints`) changes, increments
     /// `version`, re-signs with the active hot key, flushes through any installed [`IdentitySink`],
     /// and persists to [`crate::store::StateStore`] under serialized identity mutation ordering.
     pub async fn update_identity_profile(
@@ -200,6 +210,7 @@ impl Gateway {
         patch: IdentityProfilePatch,
     ) -> Result<SignedIdentityProfile> {
         let _op_guard = self.identity_op_lock.lock().await;
+        let sink = self.identity_sink();
         let updated = {
             let guard = self
                 .identity
@@ -213,15 +224,22 @@ impl Gateway {
             let mut next = live.profile.profile.clone();
             apply_string_patch(&mut next.display_name, patch.display_name);
             apply_string_patch(&mut next.handle, patch.handle);
+            let operator_replacement = patch.endpoints.is_some();
             if let Some(endpoints) = patch.endpoints {
                 next.endpoints = clean_endpoints(endpoints);
+            }
+            if let Some(sink) = &sink {
+                sink.reconcile_endpoints(&mut next.endpoints, operator_replacement)?;
+            }
+            if next == live.profile.profile {
+                return Ok(live.profile.clone());
             }
             next.version = next.version.saturating_add(1);
             next.updated_at = self.clock.now_ms();
             sign_profile(&live.signing_key, next)
         };
 
-        if let Some(sink) = self.identity_sink() {
+        if let Some(sink) = sink {
             sink.persist_profile(&updated).await?;
         }
         self.state

@@ -70,7 +70,7 @@ export type MachineSnapshot = {
  */
 connection: ConnectionState,
 /**
- * Live transport path for the active connection, or `None` when disconnected/unpaired.
+ * Live Data connection path, or `None` when disconnected or the path is unknown.
  */
 transport: MachineConnectionTransport | null,
 /**
@@ -156,6 +156,20 @@ ttlSecs: number | null,
  */
 label: string | null, };
 
+export type DirectPairingCode = {
+/**
+ * Same single-use code and expiry as the original ticket, with only direct endpoints.
+ */
+pairingUri: string,
+/**
+ * Side length of the direct-only QR matrix in modules.
+ */
+qrModuleCount: number,
+/**
+ * SVG path for the direct-only QR matrix.
+ */
+qrSvgPath: string, };
+
 export type IssuedPairingTicket = {
 /**
  * Server-assigned ticket identifier usable for revocation prior to redemption.
@@ -173,6 +187,10 @@ qrModuleCount: number,
  * Deterministic SVG `<path d="...">` drawing every dark QR module on `[0..qr_module_count]`.
  */
 qrSvgPath: string,
+/**
+ * Direct-only rendering for older clients, present only for mixed tickets.
+ */
+directOnly: DirectPairingCode | null,
 /**
  * Pinned cryptographic `MachineId` encoded in the ticket.
  */
@@ -2121,7 +2139,11 @@ blobId: string,
 /**
  * When `true`, bypasses any in-memory cached ticket and mints a fresh presigned URL from `oms`.
  */
-forceRefresh: boolean, };
+forceRefresh: boolean,
+/**
+ * On retry of a local URL, require that the handle was issued for this session and blob.
+ */
+previousLocalHandle?: string, };
 
 export type BlobPresignOutput = {
 /**
@@ -2129,7 +2151,7 @@ export type BlobPresignOutput = {
  */
 blobId: string,
 /**
- * Full server URL carrying a short-lived `?ticket=` query token.
+ * Direct server URL with a short-lived ticket, or a session-bound local media URL.
  */
 presignedUrl: string,
 /**

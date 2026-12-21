@@ -27,11 +27,12 @@ use crate::contract::{
     DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES, HomieEvent, MAX_BLOB_TEXT_PREVIEW_BYTES,
 };
 use crate::error::{HomieError, Result};
-use crate::runtime::chat::{
-    DEFAULT_PRESIGN_TTL_SECS, detect_attachment_mime, resolve_presigned_url,
-};
+use crate::runtime::chat::detect_attachment_mime;
 use crate::runtime::image_compress::{is_compressible_raster_mime, optimize_image_for_upload};
 use crate::runtime::{HomieRuntime, RuntimeState, SharedRuntime};
+
+/// Default TTL (`240s`, within server `1..=300s` bounds) requested for `blob.presign`.
+pub const DEFAULT_PRESIGN_TTL_SECS: u64 = 240;
 
 pub(crate) const MAX_CONCURRENT_BLOB_UPLOADS: usize = 4;
 
@@ -44,169 +45,25 @@ const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(50);
 const PROGRESS_EMIT_MIN_DELTA: f32 = 0.03;
 const STREAM_PROGRESS_CEILING: f32 = 0.92;
 const PRESIGN_PROGRESS_MARK: f32 = 0.95;
-const PROTOCOL_BLOB_PATH_PREFIX: &str = "/v1/blobs/";
-const PROTOCOL_OPEN_RANGE_MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
-/// HTTP response payload produced for Homie's local `om-blob` Tauri URI scheme protocol.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProtocolBlobResponse {
-    /// HTTP status code (`200`, `206`, `400`, `403`, `404`, `405`, `416`, `502`, `503`).
-    pub status: u16,
-    /// Canonical MIME `Content-Type` header value.
-    pub content_type: String,
-    /// Optional RFC 9110 `Content-Range` header value (`206` or `416`).
-    pub content_range: Option<String>,
-    /// Optional `Content-Length` header value (for `HEAD`, `200`, and `206`).
-    pub content_length: Option<u64>,
-    /// Whether `Accept-Ranges: bytes` should be emitted.
-    pub accept_ranges: bool,
-    /// Raw response body bytes (empty for `HEAD` and error statuses).
-    pub body: Vec<u8>,
-}
+mod protocol;
 
-impl ProtocolBlobResponse {
-    fn error(status: u16, message: impl Into<String>) -> Self {
-        let body = message.into().into_bytes();
-        let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
-        Self {
-            status,
-            content_type: "text/plain; charset=utf-8".to_owned(),
-            content_range: None,
-            content_length: Some(len),
-            accept_ranges: false,
-            body,
+pub(super) use protocol::is_local_attachment_url;
+pub use protocol::{
+    ProtocolBlobResponse, ProtocolByteRangeOutcome, SessionBlobUrls, parse_protocol_blob_id,
+    parse_protocol_byte_range, resolve_presigned_url,
+};
+
+/// Drop `WebView` handles when retaining message history across a manual reconnect.
+pub(super) fn clear_local_attachment_urls(parts: &mut [ChatPart]) {
+    for part in parts {
+        if let ChatPart::Attachment { presigned_url, .. } = part
+            && presigned_url
+                .as_deref()
+                .is_some_and(is_local_attachment_url)
+        {
+            *presigned_url = None;
         }
-    }
-
-    fn range_not_satisfiable(total_bytes: u64) -> Self {
-        Self {
-            status: 416,
-            content_type: "text/plain; charset=utf-8".to_owned(),
-            content_range: Some(format!("bytes */{total_bytes}")),
-            content_length: Some(0),
-            accept_ranges: true,
-            body: Vec::new(),
-        }
-    }
-}
-
-/// Result of parsing a single RFC 9110 HTTP `Range: bytes=...` header against a known blob size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtocolByteRangeOutcome {
-    /// No valid `bytes=` single-range request (serve full `200 OK`).
-    Full,
-    /// Satisfiable inclusive byte range `[start, end]`.
-    Range {
-        /// Inclusive start byte offset.
-        start: u64,
-        /// Inclusive end byte offset.
-        end: u64,
-    },
-    /// Syntactically valid `bytes=` range that does not overlap `[0, total_bytes)`.
-    Unsatisfiable,
-}
-
-/// Strictly validates a local `om-blob` request path and extracts its content-addressed [`BlobId`].
-///
-/// Only `/v1/blobs/sha256:<64-lowercase-hex>` (or `WebView` percent-encoded `sha256%3A<64-hex>`)
-/// is permitted; any traversal, extra path segments, or non-`sha256` identifiers are rejected.
-pub fn parse_protocol_blob_id(raw_path: &str) -> std::result::Result<BlobId, &'static str> {
-    let path_only = raw_path.split('?').next().unwrap_or(raw_path);
-    let Some(segment) = path_only.strip_prefix(PROTOCOL_BLOB_PATH_PREFIX) else {
-        return Err("invalid blob protocol path");
-    };
-    if segment.is_empty()
-        || segment.contains('/')
-        || segment.contains('\\')
-        || segment.contains("..")
-    {
-        return Err("invalid blob identifier segment");
-    }
-    let digest = segment
-        .strip_prefix("sha256:")
-        .or_else(|| segment.strip_prefix("sha256%3A"))
-        .or_else(|| segment.strip_prefix("sha256%3a"))
-        .ok_or("blob protocol requires sha256 content-addressed id")?;
-    if digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-    {
-        return Err("blob sha256 digest must be 64 lowercase hex characters");
-    }
-    BlobId::new(format!("sha256:{digest}")).map_err(|_| "invalid blob id")
-}
-
-/// Parses an optional HTTP `Range` header against `total_bytes` for progressive media playback.
-#[must_use]
-pub fn parse_protocol_byte_range(
-    range_header: Option<&str>,
-    total_bytes: u64,
-) -> ProtocolByteRangeOutcome {
-    let Some(raw) = range_header.map(str::trim).filter(|s| !s.is_empty()) else {
-        return ProtocolByteRangeOutcome::Full;
-    };
-    let Some(spec) = raw
-        .strip_prefix("bytes=")
-        .or_else(|| raw.strip_prefix("BYTES="))
-    else {
-        return ProtocolByteRangeOutcome::Full;
-    };
-    let spec = spec.trim();
-    if spec.is_empty() || spec.contains(',') {
-        return ProtocolByteRangeOutcome::Full;
-    }
-    let Some((raw_start, raw_end)) = spec.split_once('-') else {
-        return ProtocolByteRangeOutcome::Full;
-    };
-    let start_str = raw_start.trim();
-    let end_str = raw_end.trim();
-
-    if total_bytes == 0 {
-        return ProtocolByteRangeOutcome::Unsatisfiable;
-    }
-    let last_byte = total_bytes - 1;
-
-    if start_str.is_empty() {
-        let Ok(suffix_len) = end_str.parse::<u64>() else {
-            return ProtocolByteRangeOutcome::Full;
-        };
-        if suffix_len == 0 {
-            return ProtocolByteRangeOutcome::Unsatisfiable;
-        }
-        let start = total_bytes.saturating_sub(suffix_len);
-        return ProtocolByteRangeOutcome::Range {
-            start,
-            end: last_byte,
-        };
-    }
-
-    let Ok(start) = start_str.parse::<u64>() else {
-        return ProtocolByteRangeOutcome::Full;
-    };
-    if start >= total_bytes {
-        return ProtocolByteRangeOutcome::Unsatisfiable;
-    }
-
-    if end_str.is_empty() {
-        let capped_end = start
-            .saturating_add(PROTOCOL_OPEN_RANGE_MAX_CHUNK_BYTES - 1)
-            .min(last_byte);
-        return ProtocolByteRangeOutcome::Range {
-            start,
-            end: capped_end,
-        };
-    }
-
-    let Ok(requested_end) = end_str.parse::<u64>() else {
-        return ProtocolByteRangeOutcome::Full;
-    };
-    if requested_end < start {
-        return ProtocolByteRangeOutcome::Unsatisfiable;
-    }
-    ProtocolByteRangeOutcome::Range {
-        start,
-        end: requested_end.min(last_byte),
     }
 }
 
@@ -565,9 +422,20 @@ impl HomieRuntime {
         let blob_id = parse_blob_id(&input.blob_id)?;
         let blob_id_str = blob_id.as_str();
 
+        // Reject delayed WebView retries before consulting the new machine's cache or client.
+        if let Some(handle) = &input.previous_local_handle
+            && !session.blob_urls.issued_for(handle, &blob_id)
+        {
+            return Err(HomieError::InvalidArgument(
+                "attachment handle does not belong to this session and blob".to_owned(),
+            ));
+        }
         if !input.force_refresh {
             let cached = {
                 let guard = self.shared.read_state();
+                if !self.shared.is_current_session(session.generation) {
+                    return Err(HomieError::NotConnected);
+                }
                 guard.chat.cached_presigned_url(blob_id_str).or_else(|| {
                     guard
                         .bots
@@ -575,7 +443,9 @@ impl HomieRuntime {
                         .and_then(|thread| thread.cached_presigned_url(blob_id_str))
                 })
             };
-            if let Some((presigned_url, expires_at_ms)) = cached {
+            if let Some((presigned_url, expires_at_ms)) = cached
+                && session.blob_urls.can_reuse_url(&presigned_url, &blob_id)
+            {
                 return Ok(BlobPresignOutput {
                     blob_id: blob_id_str.to_owned(),
                     presigned_url,
@@ -593,11 +463,13 @@ impl HomieRuntime {
                 BlobDisposition::Inline,
             )
             .await?;
-        let presigned_url =
-            resolve_presigned_url(&session.client.active_endpoint(), &receipt.url_path);
+        let presigned_url = self.shared.attachment_url(session.generation, &receipt)?;
 
-        if self.shared.is_current_session(session.generation) {
+        {
             let mut guard = self.shared.write_state();
+            if !self.shared.is_current_session(session.generation) {
+                return Err(HomieError::NotConnected);
+            }
             guard
                 .chat
                 .record_presigned_url(blob_id_str, &presigned_url, receipt.expires_at_ms);
@@ -611,95 +483,6 @@ impl HomieRuntime {
             presigned_url,
             expires_at_ms: receipt.expires_at_ms,
         })
-    }
-
-    /// Serves a `WebView` `om-blob` custom URI scheme request (`GET` / `HEAD`, including HTTP
-    /// `Range` seeking for `<audio>` / `<video>`) over the active authenticated [`OMachineClient`].
-    pub async fn fetch_protocol_blob(
-        &self,
-        method: &str,
-        raw_path: &str,
-        range_header: Option<&str>,
-    ) -> ProtocolBlobResponse {
-        let is_head = if method.eq_ignore_ascii_case("GET") {
-            false
-        } else if method.eq_ignore_ascii_case("HEAD") {
-            true
-        } else {
-            return ProtocolBlobResponse::error(405, "method not allowed");
-        };
-
-        let blob_id = match parse_protocol_blob_id(raw_path) {
-            Ok(id) => id,
-            Err(msg) => return ProtocolBlobResponse::error(400, msg),
-        };
-        let Ok(session) = self.active_session() else {
-            return ProtocolBlobResponse::error(503, "not connected to an O-Machine server");
-        };
-        let blobs = session.client.blobs();
-
-        if is_head {
-            return match blobs.head(&blob_id).await {
-                Ok(meta) => ProtocolBlobResponse {
-                    status: 200,
-                    content_type: meta.mime,
-                    content_range: None,
-                    content_length: Some(meta.size_bytes),
-                    accept_ranges: true,
-                    body: Vec::new(),
-                },
-                Err(err) => map_protocol_gateway_error(&err),
-            };
-        }
-
-        if range_header.is_some() {
-            let meta = match blobs.head(&blob_id).await {
-                Ok(meta) => meta,
-                Err(err) => return map_protocol_gateway_error(&err),
-            };
-            match parse_protocol_byte_range(range_header, meta.size_bytes) {
-                ProtocolByteRangeOutcome::Unsatisfiable => {
-                    return ProtocolBlobResponse::range_not_satisfiable(meta.size_bytes);
-                }
-                ProtocolByteRangeOutcome::Range { start, end } => {
-                    return match blobs.download_range(&blob_id, start, end).await {
-                        Ok((slice, total_bytes)) => {
-                            let body = slice.to_vec();
-                            let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
-                            let actual_end = start.saturating_add(len).saturating_sub(1);
-                            ProtocolBlobResponse {
-                                status: 206,
-                                content_type: meta.mime,
-                                content_range: Some(format!(
-                                    "bytes {start}-{actual_end}/{total_bytes}"
-                                )),
-                                content_length: Some(len),
-                                accept_ranges: true,
-                                body,
-                            }
-                        }
-                        Err(err) => map_protocol_gateway_error(&err),
-                    };
-                }
-                ProtocolByteRangeOutcome::Full => {}
-            }
-        }
-
-        match blobs.download(&blob_id).await {
-            Ok(blob) => {
-                let body = blob.bytes.to_vec();
-                let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
-                ProtocolBlobResponse {
-                    status: 200,
-                    content_type: blob.mime,
-                    content_range: None,
-                    content_length: Some(len),
-                    accept_ranges: true,
-                    body,
-                }
-            }
-            Err(err) => map_protocol_gateway_error(&err),
-        }
     }
 
     /// Non-destructively validates that every `upload_id` exists in the active session and is in
@@ -1015,10 +798,8 @@ async fn finalize_staged_upload(
         () = job.cancel.cancelled() => return,
         () = job.session_cancel.cancelled() => return,
         res = presign_fut => match res {
-            Ok(ticket) => Some((
-                resolve_presigned_url(&job.client.active_endpoint(), &ticket.url_path),
-                ticket.expires_at_ms,
-            )),
+            Ok(ticket) => shared.attachment_url(job.session_gen, &ticket).ok()
+                .map(|url| (url, ticket.expires_at_ms)),
             Err(err) => {
                 tracing::debug!(error = %err, blob_id = %receipt.id, "staged upload presign skipped");
                 None
@@ -1392,20 +1173,6 @@ pub fn sanitize_download_filename(suggested: Option<&str>, mime: Option<&str>) -
         clamped = format!("_{clamped}");
     }
     clamped
-}
-
-fn map_protocol_gateway_error(err: &GatewayError) -> ProtocolBlobResponse {
-    match err {
-        GatewayError::NotFound(msg) => ProtocolBlobResponse::error(404, msg.clone()),
-        GatewayError::RangeNotSatisfiable { total_bytes } => {
-            ProtocolBlobResponse::range_not_satisfiable(*total_bytes)
-        }
-        GatewayError::Unauthorized(msg) | GatewayError::Forbidden(msg) => {
-            ProtocolBlobResponse::error(403, msg.clone())
-        }
-        GatewayError::InvalidArgument(msg) => ProtocolBlobResponse::error(400, msg.clone()),
-        _ => ProtocolBlobResponse::error(502, err.to_string()),
-    }
 }
 
 fn parse_blob_id(raw: &str) -> Result<BlobId> {

@@ -741,6 +741,26 @@ fn protocol_blob_id_and_range_parsers_validate_strictly() -> TestResult {
         parse_protocol_byte_range(Some("bytes=10-"), 100),
         ProtocolByteRangeOutcome::Range { start: 10, end: 99 }
     );
+    // Bound open-ended video seeks while preserving explicit lengths and WebView fallback.
+    let limit = 4 * 1024 * 1024;
+    assert_eq!(
+        parse_protocol_byte_range(Some("bytes=17-"), 3 * limit),
+        ProtocolByteRangeOutcome::Range {
+            start: 17,
+            end: 16 + limit
+        }
+    );
+    assert_eq!(
+        parse_protocol_byte_range(Some("bytes=0-5000000"), 3 * limit),
+        ProtocolByteRangeOutcome::Range {
+            start: 0,
+            end: 5_000_000
+        }
+    );
+    assert_eq!(
+        parse_protocol_byte_range(Some("bytes=0-1,3-4"), 3 * limit),
+        ProtocolByteRangeOutcome::Full
+    );
     assert_eq!(
         parse_protocol_byte_range(Some("bytes=-25"), 100),
         ProtocolByteRangeOutcome::Range { start: 75, end: 99 }

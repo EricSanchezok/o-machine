@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::id::{MachineId, SourceId};
 use crate::identity::IdentitySnapshot;
 use crate::permissions::{ExtensionPermissions, PlaneAccess};
+use crate::transport::{
+    EndpointTransport, IrohEndpointUri, classify_endpoint_transport, is_iroh_endpoint,
+};
 
 /// Canonical compact URI prefix for QR-encodable single-use pairing tickets (`om://p/<base64url>`).
 pub const PAIRING_URI_PREFIX: &str = "om://p/";
@@ -76,6 +79,20 @@ pub struct PairingTicket {
 }
 
 impl PairingTicket {
+    /// Projects the same single-use code and expiry onto direct endpoints for clients
+    /// that reject unknown schemes. Returns `None` if no direct route was advertised.
+    #[must_use]
+    pub fn direct_only(&self) -> Option<Self> {
+        let mut ticket = self.clone();
+        ticket.endpoints.retain(|endpoint| {
+            matches!(
+                classify_endpoint_transport(endpoint),
+                Some(EndpointTransport::DirectHttp | EndpointTransport::DirectHttps)
+            )
+        });
+        (!ticket.endpoints.is_empty()).then_some(ticket)
+    }
+
     /// Serializes this ticket into a lossless, compact QR-friendly `om://p/<base64url>` URI.
     pub fn to_uri(&self) -> Result<String, PairingUriError> {
         self.validate()?;
@@ -169,6 +186,39 @@ impl PairingTicket {
     }
 }
 
+/// Prepares lossless v1 pairing candidates before an issuer creates any durable state.
+/// An oversized Iroh URI can be represented by several candidates for the same key,
+/// each carrying a relay hint. Lengths include query escaping and v1 scheme compression.
+pub fn prepare_pairing_endpoints(endpoints: &[String]) -> Result<Vec<String>, PairingUriError> {
+    let mut candidates = Vec::new();
+    for endpoint in endpoints {
+        if is_iroh_endpoint(endpoint) && endpoint.len() > usize::from(u8::MAX) {
+            let address = IrohEndpointUri::parse(endpoint)
+                .map_err(|_| PairingUriError::InvalidTicket("invalid Iroh pairing endpoint"))?;
+            if address.relay_urls.is_empty() {
+                candidates.push(address.to_canonical_string());
+            } else {
+                for relay in address.relay_urls {
+                    let candidate = IrohEndpointUri {
+                        endpoint_id: address.endpoint_id.clone(),
+                        relay_urls: vec![relay],
+                    };
+                    candidates.push(candidate.to_canonical_string());
+                }
+            }
+        } else {
+            candidates.push(endpoint.clone());
+        }
+        if candidates.len() > usize::from(u8::MAX) {
+            return Err(PairingUriError::InvalidTicket("too many endpoints"));
+        }
+    }
+    for candidate in &candidates {
+        compact_endpoint_parts(candidate)?;
+    }
+    Ok(candidates)
+}
+
 fn encode_compact_code(code: &str, buf: &mut Vec<u8>) -> Result<(), PairingUriError> {
     if let Some(tail) = code.strip_prefix(COMPACT_CODE_PREFIX)
         && let Ok(raw) = URL_SAFE_NO_PAD.decode(tail)
@@ -213,6 +263,19 @@ fn decode_compact_code(bytes: &[u8], cursor: &mut usize) -> Result<String, Pairi
     }
 }
 
+fn compact_endpoint_parts(endpoint: &str) -> Result<(u8, u8, &str), PairingUriError> {
+    let (tag, rest) = if let Some(rest) = endpoint.strip_prefix("http://") {
+        (SCHEME_TAG_HTTP, rest)
+    } else if let Some(rest) = endpoint.strip_prefix("https://") {
+        (SCHEME_TAG_HTTPS, rest)
+    } else {
+        (SCHEME_TAG_RAW, endpoint)
+    };
+    let len = u8::try_from(rest.len())
+        .map_err(|_| PairingUriError::InvalidTicket("pairing endpoint URL exceeds 255 bytes"))?;
+    Ok((tag, len, rest))
+}
+
 fn encode_compact_endpoints(
     endpoints: &[String],
     buf: &mut Vec<u8>,
@@ -221,16 +284,7 @@ fn encode_compact_endpoints(
         .map_err(|_| PairingUriError::InvalidTicket("too many endpoints"))?;
     buf.push(count);
     for ep in endpoints {
-        let (tag, rest) = if let Some(rest) = ep.strip_prefix("http://") {
-            (SCHEME_TAG_HTTP, rest)
-        } else if let Some(rest) = ep.strip_prefix("https://") {
-            (SCHEME_TAG_HTTPS, rest)
-        } else {
-            (SCHEME_TAG_RAW, ep.as_str())
-        };
-        let len = u8::try_from(rest.len()).map_err(|_| {
-            PairingUriError::InvalidTicket("pairing endpoint URL exceeds 255 bytes")
-        })?;
+        let (tag, len, rest) = compact_endpoint_parts(ep)?;
         buf.push(tag);
         buf.push(len);
         buf.extend_from_slice(rest.as_bytes());

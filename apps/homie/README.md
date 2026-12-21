@@ -38,6 +38,14 @@ The installers include the optional `oms-ext-workspace` sidecar for local execut
 - **Windows (`x86_64`)**: `o-machine-homie-<tag>-windows-x86_64-setup.exe` (per-user NSIS installer, no admin UAC required).
 - **Linux (`x86_64` / `aarch64`)**: `o-machine-homie-<tag>-linux-<arch>.deb` (Debian/Ubuntu) or `o-machine-homie-<tag>-linux-<arch>.AppImage` (`chmod +x` and run).
 
+## Pairing and media
+
+When a ticket contains both Iroh and direct endpoints, the pairing dialog can display a direct-only QR code for older clients. Both codes expire together and redeem the same single-use ticket. The recipient needs network access to a direct endpoint.
+
+The Machines badge reports the live Data connection path. Homie leaves the badge blank while the path is unknown and samples Iroh paths every two seconds, including changes without a reconnect.
+
+Iroh media uses short-lived `om-blob` URLs. Each handle belongs to one session and one blob. After switching machines or replacing a session, reopen the attachment from the current conversation. Media retries carry the previous local handle to prevent delayed requests from reaching another machine. HTTP(S) media continues to use the signed server URL.
+
 ## Commands
 
 Run from repository root:

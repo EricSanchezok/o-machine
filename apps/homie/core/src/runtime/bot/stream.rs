@@ -21,7 +21,7 @@ use tokio::sync::watch;
 
 use crate::contract::HomieEvent;
 use crate::runtime::SharedRuntime;
-use crate::runtime::chat::{DEFAULT_PRESIGN_TTL_SECS, resolve_presigned_url};
+use crate::runtime::blob::DEFAULT_PRESIGN_TTL_SECS;
 
 const RECONNECT_REHYDRATE_LIMIT: usize = 60;
 const BOT_STREAM_COALESCE_INTERVAL: Duration = Duration::from_millis(33);
@@ -341,12 +341,13 @@ pub(crate) fn spawn_bot_blob_hydration(
                         .await
                     {
                         Ok(receipt) => {
+                            let Ok(full_url) = shared.attachment_url(session_gen, &receipt) else {
+                                return;
+                            };
+                            let mut guard = shared.write_state();
                             if !shared.is_current_session(session_gen) {
                                 return;
                             }
-                            let full_url =
-                                resolve_presigned_url(&client.active_endpoint(), &receipt.url_path);
-                            let mut guard = shared.write_state();
                             if let Some(thread) = guard.bots.open_thread_mut(&bot_id) {
                                 thread.record_presigned_url(
                                     blob_id.as_str(),

@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gateway::protocol::normalize_endpoint_url;
+use gateway::protocol::normalize_direct_endpoint_url;
 use host::theme::{ColorMode, accent, render_header, render_kv_borderless, terminal_width};
 use indicatif::{ProgressBar, ProgressStyle};
 use kernel::SystemClock;
@@ -500,7 +500,7 @@ fn parse_endpoints_csv(raw: &str) -> std::result::Result<Vec<String>, String> {
         if trimmed.is_empty() {
             continue;
         }
-        let normalized = normalize_endpoint_url(trimmed).map_err(|err| err.to_string())?;
+        let normalized = normalize_direct_endpoint_url(trimmed).map_err(|err| err.to_string())?;
         if !out.contains(&normalized) {
             out.push(normalized);
         }

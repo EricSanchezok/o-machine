@@ -34,6 +34,24 @@ pub use schema::{
 /// Default configuration filename inside `<data-dir>`.
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
+/// Check v1 ticket capacity before first boot can create a signing key. The endpoint ID
+/// always occupies the same number of ASCII bytes, independent of the transport key.
+fn validate_pairing_endpoints(server: &ServerSection) -> Result<()> {
+    let mut endpoints = server.advertised_endpoints.clone();
+    if endpoints.is_empty() {
+        endpoints.push(format!("http://{}", server.bind));
+    }
+    if server.iroh.enabled {
+        let id = "0".repeat(proto::IROH_ENDPOINT_ID_HEX_LEN);
+        let endpoint = proto::IrohEndpointUri::new(&id, server.iroh.relay_urls.clone())
+            .map_err(|err| ServerError::Validation(err.to_string()))?;
+        endpoints.push(endpoint.to_canonical_string());
+    }
+    proto::pairing::prepare_pairing_endpoints(&endpoints)
+        .map_err(|err| ServerError::Validation(format!("invalid pairing endpoints: {err}")))?;
+    Ok(())
+}
+
 const STARTER_HEADER: &str = "\
 # O-Machine Server configuration (operator-owned; never mutated by the running daemon).\n\
 # Identity profile fields (display_name, handle, endpoints) live exclusively in identity/identity_profile.json.\n\

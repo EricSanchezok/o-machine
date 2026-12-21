@@ -18,6 +18,7 @@ import {
   IconButton,
   Input,
   SegmentedTabs,
+  Switch,
   type TabOption,
 } from '@/design/primitives';
 import { machineTitle } from '@/features/machines/formatMachine';
@@ -149,6 +150,7 @@ export function MachinePairingDialog({
   const [ttlValue, setTtlValue] = useState<TtlOptionValue>('300');
   const [labelDraft, setLabelDraft] = useState('');
   const [issuedTicket, setIssuedTicket] = useState<IssuedPairingTicket | null>(null);
+  const [directOnly, setDirectOnly] = useState(false);
   const [pendingTickets, setPendingTickets] = useState<PendingPairingTicket[]>([]);
   const [loadingPending, setLoadingPending] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -169,6 +171,7 @@ export function MachinePairingDialog({
   useEffect(() => {
     if (!open || machineName === null) {
       setIssuedTicket(null);
+      setDirectOnly(false);
       setPendingTickets([]);
       setLabelDraft('');
       setRevokingId(null);
@@ -277,6 +280,8 @@ export function MachinePairingDialog({
   }
 
   const issuedRemainingMs = issuedTicket ? issuedTicket.expiresAtMs - nowMs : 0;
+  const displayedCode =
+    directOnly && issuedTicket?.directOnly ? issuedTicket.directOnly : issuedTicket;
   const issuedExpired = issuedTicket !== null && issuedRemainingMs <= 0;
   const issuedCountdownTone = issuedExpired ? 'err' : issuedRemainingMs <= 60_000 ? 'warn' : 'ok';
 
@@ -302,12 +307,12 @@ export function MachinePairingDialog({
           </p>
         ) : null}
 
-        {issuedTicket ? (
+        {issuedTicket && displayedCode ? (
           <div className="homie-row-luminous space-y-3.5 rounded-lg p-4">
             <div className="flex flex-col items-center gap-3">
               <QrMatrixGraphic
-                moduleCount={issuedTicket.qrModuleCount}
-                svgPath={issuedTicket.qrSvgPath}
+                moduleCount={displayedCode.qrModuleCount}
+                svgPath={displayedCode.qrSvgPath}
                 expired={issuedExpired}
               />
 
@@ -322,13 +327,29 @@ export function MachinePairingDialog({
               </div>
             </div>
 
+            {issuedTicket.directOnly ? (
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs text-secondary">兼容旧版客户端</p>
+                  <p className="text-2xs text-muted">
+                    仅使用 HTTP(S) 直连地址，设备需能直连主机。两种码共用一次配对机会。
+                  </p>
+                </div>
+                <Switch
+                  label="兼容旧版客户端"
+                  checked={directOnly}
+                  onCheckedChange={setDirectOnly}
+                />
+              </div>
+            ) : null}
+
             <button
               type="button"
-              onClick={() => void copyToClipboard(issuedTicket.pairingUri, '已复制配对码')}
+              onClick={() => void copyToClipboard(displayedCode.pairingUri, '已复制配对码')}
               title="点击复制完整配对码"
               className="block w-full cursor-pointer rounded-md bg-wash px-3 py-2 text-left font-mono text-2xs break-all text-secondary transition-colors hover:bg-wash-hover hover:text-primary"
             >
-              {issuedTicket.pairingUri}
+              {displayedCode.pairingUri}
             </button>
 
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -337,7 +358,7 @@ export function MachinePairingDialog({
                   variant="primary"
                   size="sm"
                   disabled={issuedExpired}
-                  onClick={() => void copyToClipboard(issuedTicket.pairingUri, '已复制配对码')}
+                  onClick={() => void copyToClipboard(displayedCode.pairingUri, '已复制配对码')}
                 >
                   <CopyIcon className="h-3.5 w-3.5" />
                   <span>复制配对码</span>

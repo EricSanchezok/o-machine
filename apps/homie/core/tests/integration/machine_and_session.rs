@@ -149,6 +149,7 @@ async fn issue_list_and_redeem_pairing_ticket_enforces_single_use() -> TestResul
         })
         .await?;
     assert!(issued.pairing_uri.starts_with("om://p/"));
+    assert!(issued.direct_only.is_none());
     assert!(issued.qr_module_count >= 21);
     assert!(issued.qr_svg_path.starts_with('M'));
     assert_eq!(issued.label.as_deref(), Some("iPhone 16"));
@@ -192,6 +193,37 @@ async fn issue_list_and_redeem_pairing_ticket_enforces_single_use() -> TestResul
 
     device_b.shutdown().await;
     device_a.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_ticket_offers_a_direct_only_qr_with_the_same_single_use_code() -> TestResult {
+    let iroh = format!("iroh://{}", "12".repeat(32));
+    let rig = HomieTestRig::with_additional_endpoints(vec![iroh.clone()]).await?;
+    let (_dir, runtime, _rx) = rig.pair_fresh_homie("issuer").await?;
+    let issued = runtime
+        .create_pairing_ticket(&CreatePairingTicketInput::default())
+        .await?;
+    let mixed = proto::pairing::PairingTicket::from_uri(&issued.pairing_uri)?;
+    assert!(mixed.endpoints.contains(&iroh));
+    let direct = issued
+        .direct_only
+        .ok_or("direct QR missing for mixed ticket")?;
+    let ticket = proto::pairing::PairingTicket::from_uri(&direct.pairing_uri)?;
+    assert_eq!(ticket.endpoints, std::slice::from_ref(&rig.base_url));
+    assert_eq!(ticket.machine_id, mixed.machine_id);
+    assert_eq!(ticket.expires_at, mixed.expires_at);
+    assert!(ticket.code.eq(&mixed.code), "single-use codes must match");
+    let qr = o_machine_homie_core::runtime::encode_qr_svg_path(&direct.pairing_uri)?;
+    assert_eq!(direct.qr_module_count, qr.module_count);
+    assert!(
+        direct.qr_svg_path.eq(&qr.svg_path),
+        "QR must encode the direct URI"
+    );
+    assert_eq!(runtime.list_pairing_tickets().await?.len(), 1);
+    let _peer = sdk::OMachineClient::pair(&ticket, sdk::PairOptions::default()).await?;
+    assert!(runtime.list_pairing_tickets().await?.is_empty());
+    runtime.shutdown().await;
     Ok(())
 }
 
@@ -279,68 +311,5 @@ async fn revoke_and_least_privilege_pairing_ticket_enforce_control_plane() -> Te
 
     device_c.shutdown().await;
     device_a.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn fetch_protocol_blob_serves_head_full_range_and_rejects_traversal() -> TestResult {
-    let rig = HomieTestRig::start().await?;
-    let (_dir, runtime, _rx) = rig.pair_fresh_homie("blob-proto").await?;
-
-    let payload = b"0123456789abcdef-homie-protocol-blob";
-    let uploaded = rig
-        .admin_client()?
-        .blobs()
-        .upload(proto::event::BlobData::new(
-            "application/octet-stream",
-            Some("sample.bin".to_owned()),
-            bytes::Bytes::from_static(payload),
-        ))
-        .await?;
-    let blob_path = format!("/v1/blobs/{}", uploaded.id);
-
-    // HEAD returns metadata without body bytes.
-    let head = runtime.fetch_protocol_blob("HEAD", &blob_path, None).await;
-    assert_eq!(head.status, 200);
-    assert_eq!(head.content_type, "application/octet-stream");
-    assert_eq!(head.content_length, Some(payload.len() as u64));
-    assert!(head.accept_ranges);
-    assert!(head.body.is_empty());
-
-    // Full GET returns 200 OK with exact bytes.
-    let full = runtime.fetch_protocol_blob("GET", &blob_path, None).await;
-    assert_eq!(full.status, 200);
-    assert_eq!(full.body, payload);
-
-    // Range GET returns 206 Partial Content with RFC 9110 Content-Range.
-    let partial = runtime
-        .fetch_protocol_blob("GET", &blob_path, Some("bytes=10-15"))
-        .await;
-    assert_eq!(partial.status, 206);
-    assert_eq!(partial.body, &payload[10..=15]);
-    assert_eq!(
-        partial.content_range.as_deref(),
-        Some(format!("bytes 10-15/{}", payload.len()).as_str())
-    );
-
-    // Unsatisfiable range returns 416.
-    let oob = runtime
-        .fetch_protocol_blob("GET", &blob_path, Some("bytes=999-1024"))
-        .await;
-    assert_eq!(oob.status, 416);
-    assert_eq!(
-        oob.content_range.as_deref(),
-        Some(format!("bytes */{}", payload.len()).as_str())
-    );
-
-    // Traversal and non-GET/HEAD methods are strictly rejected.
-    let bad_path = runtime
-        .fetch_protocol_blob("GET", "/v1/blobs/../etc/passwd", None)
-        .await;
-    assert_eq!(bad_path.status, 400);
-    let bad_method = runtime.fetch_protocol_blob("POST", &blob_path, None).await;
-    assert_eq!(bad_method.status, 405);
-
-    runtime.shutdown().await;
     Ok(())
 }

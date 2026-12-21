@@ -227,7 +227,13 @@ impl Keystore {
         apply_string_patch(&mut next.display_name, &patch.display_name);
         apply_string_patch(&mut next.handle, &patch.handle);
         if let Some(endpoints) = &patch.endpoints {
-            next.endpoints = dedup_endpoints(endpoints.clone());
+            let managed_endpoint = next
+                .endpoints
+                .iter()
+                .find(|uri| proto::is_iroh_endpoint(uri));
+            next.endpoints =
+                replacement_profile_endpoints(endpoints, managed_endpoint.map(String::as_str))
+                    .map_err(ServerError::Validation)?;
         }
         next.version = next.version.saturating_add(1);
         next.updated_at = now_ms;
@@ -294,20 +300,8 @@ impl Keystore {
         live_iroh_uri: Option<&str>,
         now_ms: i64,
     ) -> Result<LoadedIdentity> {
-        let mut next_endpoints: Vec<String> = loaded
-            .profile
-            .profile
-            .endpoints
-            .iter()
-            .filter(|ep| !proto::is_iroh_endpoint(ep))
-            .cloned()
-            .collect();
-        if let Some(uri) = live_iroh_uri {
-            let trimmed = uri.trim();
-            if !trimmed.is_empty() && !next_endpoints.iter().any(|ep| ep == trimmed) {
-                next_endpoints.push(trimmed.to_owned());
-            }
-        }
+        let mut next_endpoints = loaded.profile.profile.endpoints.clone();
+        reconcile_iroh_endpoint(&mut next_endpoints, live_iroh_uri);
         if next_endpoints == loaded.profile.profile.endpoints {
             return Ok(loaded);
         }
@@ -440,6 +434,36 @@ fn normalize_optional_string(val: Option<String>) -> Option<String> {
         let trimmed = s.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     })
+}
+
+/// A profile replacement can include the previous managed address. Only direct
+/// addresses are operator-owned. The host supplies its own current transport address.
+pub(crate) fn replacement_profile_endpoints(
+    requested: &[String],
+    managed: Option<&str>,
+) -> std::result::Result<Vec<String>, String> {
+    let mut direct = Vec::new();
+    for endpoint in requested {
+        if proto::is_iroh_endpoint(endpoint) {
+            continue;
+        }
+        let normalized = gateway::protocol::normalize_direct_endpoint_url(endpoint)
+            .map_err(|err| err.to_string())?;
+        if !direct.contains(&normalized) {
+            direct.push(normalized);
+        }
+    }
+    reconcile_iroh_endpoint(&mut direct, managed);
+    proto::pairing::prepare_pairing_endpoints(&direct).map_err(|err| err.to_string())?;
+    Ok(direct)
+}
+
+/// The daemon owns Iroh addresses. Operator changes affect only the other endpoints.
+pub(crate) fn reconcile_iroh_endpoint(endpoints: &mut Vec<String>, live_uri: Option<&str>) {
+    endpoints.retain(|endpoint| !proto::is_iroh_endpoint(endpoint));
+    if let Some(uri) = live_uri.map(str::trim).filter(|uri| !uri.is_empty()) {
+        endpoints.push(uri.to_owned());
+    }
 }
 
 fn dedup_endpoints(endpoints: Vec<String>) -> Vec<String> {

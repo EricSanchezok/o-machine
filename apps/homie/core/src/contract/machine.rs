@@ -107,7 +107,7 @@ pub struct MachineSummary {
 pub struct MachineSnapshot {
     /// Active connection state.
     pub connection: ConnectionState,
-    /// Live transport path for the active connection, or `None` when disconnected/unpaired.
+    /// Live Data connection path, or `None` when disconnected or the path is unknown.
     #[serde(default)]
     pub transport: Option<MachineConnectionTransport>,
     /// Name of the active paired machine profile, if any.
@@ -231,6 +231,28 @@ pub struct CreatePairingTicketInput {
     pub label: Option<String>,
 }
 
+/// Alternate rendering of a mixed ticket for clients that only support HTTP(S).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectPairingCode {
+    /// Same single-use code and expiry as the original ticket, with only direct endpoints.
+    pub pairing_uri: String,
+    /// Side length of the direct-only QR matrix in modules.
+    pub qr_module_count: u32,
+    /// SVG path for the direct-only QR matrix.
+    pub qr_svg_path: String,
+}
+
+impl fmt::Debug for DirectPairingCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectPairingCode")
+            .field("pairing_uri", &"[REDACTED]")
+            .field("qr_module_count", &self.qr_module_count)
+            .field("qr_svg_path", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Newly minted single-use pairing ticket with deterministic SVG QR vector geometry.
 ///
 /// Implements manual redacted [`fmt::Debug`] so neither the `om://p/...` secret URI nor the
@@ -246,6 +268,9 @@ pub struct IssuedPairingTicket {
     pub qr_module_count: u32,
     /// Deterministic SVG `<path d="...">` drawing every dark QR module on `[0..qr_module_count]`.
     pub qr_svg_path: String,
+    /// Direct-only rendering for older clients, present only for mixed tickets.
+    #[serde(default)]
+    pub direct_only: Option<DirectPairingCode>,
     /// Pinned cryptographic `MachineId` encoded in the ticket.
     pub machine_id: String,
     /// Candidate server endpoints embedded in the ticket.
@@ -269,6 +294,7 @@ impl fmt::Debug for IssuedPairingTicket {
             .field("pairing_uri", &"[REDACTED]")
             .field("qr_module_count", &self.qr_module_count)
             .field("qr_svg_path", &"[REDACTED]")
+            .field("direct_only", &self.direct_only)
             .field("machine_id", &self.machine_id)
             .field("endpoints", &self.endpoints)
             .field("planes", &self.planes)

@@ -282,6 +282,7 @@ export function MachinesView() {
 
       {/* Issue & Manage Device Pairing Tickets Modal */}
       <MachinePairingDialog
+        key={activeMachineItem?.name}
         open={pairingOpen}
         onOpenChange={setPairingOpen}
         machine={activeMachineItem}

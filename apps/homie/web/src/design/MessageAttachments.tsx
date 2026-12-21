@@ -1,10 +1,10 @@
 import { Tooltip } from '@base-ui/react/tooltip';
 import { AnimatePresence, motion } from 'motion/react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
-import { homieBridge, isTauriRuntime } from '@/bridge/client';
 import type { BlobUploadItem, ChatPart } from '@/bridge/generated';
 import {
   isTextPreviewableAttachment,
+  refreshPresignedBlobUrl,
   triggerAttachmentDownload,
   triggerAttachmentNativeOpen,
   useAttachmentPreviewStore,
@@ -18,31 +18,6 @@ import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 const TIME_DIVIDER_GAP_MS = 5 * 60 * 1000;
 const RING_RADIUS = 7.2;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
-
-const inFlightPresignRefresh = new Map<string, Promise<string | null>>();
-
-/**
- * Deduplicated one-shot presigned URL refresher for expired inline media (`TTL = 240s`).
- * Concurrent `<img>`/`<video>` elements pointing at the same `blobId` share one IPC call.
- */
-export function refreshPresignedBlobUrl(blobId: string): Promise<string | null> {
-  if (!isTauriRuntime() || !blobId) {
-    return Promise.resolve(null);
-  }
-  const existing = inFlightPresignRefresh.get(blobId);
-  if (existing) {
-    return existing;
-  }
-  const req = homieBridge
-    .presignBlob({ blobId, forceRefresh: true })
-    .then((res) => res.presignedUrl)
-    .catch(() => null)
-    .finally(() => {
-      inFlightPresignRefresh.delete(blobId);
-    });
-  inFlightPresignRefresh.set(blobId, req);
-  return req;
-}
 
 export interface ResilientBlobImageProps {
   blobId: string;
@@ -85,7 +60,7 @@ export function ResilientBlobImage({
     if (src || !blobId || failed || retriedKeyRef.current === sourceKey) return;
     retriedKeyRef.current = sourceKey;
     let cancelled = false;
-    void refreshPresignedBlobUrl(blobId).then((fresh) => {
+    void refreshPresignedBlobUrl(blobId, src).then((fresh) => {
       if (cancelled) return;
       setOverride({ key: sourceKey, src: fresh, failed: !fresh });
       if (fresh) {
@@ -103,7 +78,7 @@ export function ResilientBlobImage({
       return;
     }
     retriedKeyRef.current = sourceKey;
-    void refreshPresignedBlobUrl(blobId).then((fresh) => {
+    void refreshPresignedBlobUrl(blobId, src).then((fresh) => {
       setOverride({ key: sourceKey, src: fresh, failed: !fresh });
       if (fresh) {
         onResolvedRef.current?.(fresh);
@@ -138,7 +113,7 @@ function ResilientBlobVideo({
   function handleError() {
     if (retriedKeyRef.current === sourceKey) return;
     retriedKeyRef.current = sourceKey;
-    void refreshPresignedBlobUrl(blobId).then((fresh) => {
+    void refreshPresignedBlobUrl(blobId, src).then((fresh) => {
       if (fresh) {
         setOverride({ key: sourceKey, src: fresh });
       }

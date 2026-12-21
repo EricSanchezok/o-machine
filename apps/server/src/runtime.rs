@@ -7,27 +7,28 @@
 //! runs [`crate::assembly`] wiring, applies [`StartupPairingPolicy`], and handles `SIGINT`/`SIGTERM`
 //! graceful draining.
 
+mod iroh_listener;
+
+pub(crate) use iroh_listener::IrohListener;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use gateway::{
-    GatewayServer, IROH_ALPN, build_iroh_relay_mode, format_iroh_endpoint_uri,
-    format_iroh_endpoint_uri_from_addr,
-};
+use gateway::GatewayServer;
 use host::process::wait_os_shutdown_signal;
-use iroh::endpoint::presets;
 use kernel::gateway::{ControlNamespace, IdentitySink, PairingPolicy};
 use kernel::identity::{RecoveryKey, SigningKeySecret};
 use kernel::oracle::Oracle;
 use kernel::{Clock, Kernel, KernelError, StoreErrorKind, SystemClock};
-use proto::identity::{FieldPatch, IdentityLog, IdentityProfilePatch, SignedIdentityProfile};
-use proto::pairing::{PairingTicket, PairingTicketSummary};
-use proto::{IrohRelayMode, MachineId, ORACLE_CONTROL_NAMESPACE};
+use proto::identity::{IdentityLog, SignedIdentityProfile};
+use proto::pairing::{PairingTicket, PairingTicketSummary, prepare_pairing_endpoints};
+use proto::{MachineId, ORACLE_CONTROL_NAMESPACE};
 use storage::{FsSecretStore, SecretMasterKey, StorageBundle};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -35,12 +36,12 @@ use crate::assembly::{
     PreflightReport, assemble_oracle, assemble_storage, preflight_for_custom_oracle,
     preflight_from_active_router,
 };
-use crate::config::{DaemonConfig, ExternalExtensionEntry, IrohSection};
+use crate::config::{DaemonConfig, ExternalExtensionEntry};
 use crate::env::{OMACHINE_SECRET_MASTER_KEY, SecretEnvOverlay};
 use crate::error::{Result, ServerError};
 use crate::extensions::{ExtensionHost, ExtensionHostConfig};
 use crate::host_control::HostControlService;
-use crate::keystore::Keystore;
+use crate::keystore::{Keystore, reconcile_iroh_endpoint, replacement_profile_endpoints};
 use crate::layout::{InstanceLock, ServerLayout};
 use crate::oracle_host::OracleHost;
 use crate::self_ops::{PreparedSelfOps, SelfOpsDoctorState, SelfOpsSupervisor};
@@ -58,7 +59,7 @@ pub enum StartupPairingPolicy {
 }
 
 /// Single-use open peer pairing ticket emitted during startup for onboarding a device.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StartupPairing {
     /// Non-secret summary metadata (`ticket_id`, granted planes, expiration).
     pub summary: PairingTicketSummary,
@@ -66,6 +67,16 @@ pub struct StartupPairing {
     pub ticket: PairingTicket,
     /// Compact `om://p/<base64url>` URI ready for terminal QR rendering or copy-paste.
     pub uri: String,
+}
+
+impl std::fmt::Debug for StartupPairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartupPairing")
+            .field("summary", &self.summary)
+            .field("ticket", &self.ticket)
+            .field("uri", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Launch parameters for [`ServerDaemon::start`].
@@ -86,7 +97,7 @@ pub struct ServerDaemon {
     _instance_lock: InstanceLock,
     storage: StorageBundle,
     addr: SocketAddr,
-    iroh_endpoint_uri: Option<String>,
+    published_iroh_uri: watch::Receiver<Option<String>>,
     machine_id: MachineId,
     shutdown_timeout: Duration,
     preflight: PreflightReport,
@@ -122,6 +133,37 @@ impl ServerDaemon {
         instance_lock: InstanceLock,
         explicit_config_path: Option<&Path>,
     ) -> Result<Self> {
+        let mut recovery_key = None;
+        let result = Self::start_services(
+            opts,
+            layout,
+            instance_lock,
+            explicit_config_path,
+            &mut recovery_key,
+        )
+        .await;
+        match result {
+            Ok(mut daemon) => {
+                daemon.generated_recovery_key = recovery_key;
+                Ok(daemon)
+            }
+            Err(source) => match recovery_key {
+                Some(recovery_key) => Err(ServerError::FirstBoot {
+                    source: Box::new(source),
+                    recovery_key,
+                }),
+                None => Err(source),
+            },
+        }
+    }
+
+    async fn start_services(
+        opts: DaemonStartOptions,
+        layout: ServerLayout,
+        instance_lock: InstanceLock,
+        explicit_config_path: Option<&Path>,
+        recovery_key: &mut Option<RecoveryKey>,
+    ) -> Result<Self> {
         opts.config.validate()?;
         layout.ensure_directories(opts.config.logging.file.enabled)?;
         let _migration_report =
@@ -131,17 +173,20 @@ impl ServerDaemon {
             prepare_external_and_self_ops(&opts.config, &layout)?;
         let self_ops_doctor_state = prepared_self_ops.doctor_state();
 
-        let bind_str = opts.config.server.bind.as_str();
-        let listener = TcpListener::bind(bind_str).await.map_err(|err| {
-            ServerError::Config(format!("failed to bind TCP listener '{bind_str}': {err}"))
-        })?;
-        let addr = listener.local_addr()?;
-
         let clock = SystemClock::shared();
         let keystore = Keystore::from_layout(&layout);
-        let prepared_net =
-            prepare_identity_and_iroh(&opts.config, addr, &keystore, clock.now_ms()).await?;
-        let iroh_endpoint_uri = prepared_net.iroh_endpoint_uri;
+        let StartupNetwork {
+            listener,
+            addr,
+            iroh,
+            advertised,
+            identity,
+        } = bind_and_load_identity(&opts.config, &keystore, clock.as_ref(), recovery_key).await?;
+        let uri = advertised
+            .iter()
+            .find(|ep| proto::is_iroh_endpoint(ep))
+            .cloned();
+        let (address_updates, published_iroh_uri) = watch::channel(uri);
 
         let (storage, secret_store) =
             open_storage_and_secrets(&opts.config, &layout, &clock).await?;
@@ -160,7 +205,7 @@ impl ServerDaemon {
             storage.clone().into_kernel_deps(oracle_impl),
         ));
         let machine_id =
-            install_identity_and_recover(&kernel, keystore, prepared_net.identity).await?;
+            install_identity_and_recover(&kernel, keystore, identity, iroh.clone()).await?;
         mount_oracle_host(&kernel, oracle_host.as_ref())?;
         mount_host_control(
             &kernel,
@@ -169,7 +214,7 @@ impl ServerDaemon {
             oracle_host.as_ref(),
             &opts.config.extensions.external,
             self_ops_doctor_state,
-            iroh_endpoint_uri.clone(),
+            iroh.clone(),
         )?;
         let extensions = mount_extension_host(
             &kernel,
@@ -180,27 +225,24 @@ impl ServerDaemon {
             clock,
             reserved_external_ids,
         )?;
-        let startup_pairing = maybe_mint_startup_pairing(
-            &kernel,
-            opts.startup_pairing,
-            prepared_net.pairing_endpoints,
-        )
-        .await?;
-        // Register pre-validated external sidecar extension tokens STRICTLY AFTER
-        // `maybe_mint_startup_pairing` so first-boot `AutoIfNoTokens` peer pairing QR is never
-        // suppressed by pre-wired sidecars, and BEFORE the TCP listener begins serving requests.
+        // Check for paired devices before installing sidecar tokens, but wait until
+        // recovery has succeeded to start the ticket's lifetime and persist its code.
+        let issue_pairing = match opts.startup_pairing {
+            StartupPairingPolicy::Always => true,
+            StartupPairingPolicy::Never => false,
+            StartupPairingPolicy::AutoIfNoTokens => kernel.gateway().token_count() == 0,
+        };
         register_external_extensions(&kernel, loaded_external_extensions)?;
 
         let gateway_server =
             GatewayServer::new(Arc::clone(&kernel), opts.config.to_gateway_server_config());
-        let tasks =
-            spawn_service_tasks(&kernel, &gateway_server, listener, prepared_net.iroh_bound);
-        let daemon = Self {
+        let tasks = spawn_service_tasks(&kernel, &gateway_server, listener, iroh, address_updates);
+        let mut daemon = Self {
             layout,
             _instance_lock: instance_lock,
             storage,
             addr,
-            iroh_endpoint_uri,
+            published_iroh_uri,
             machine_id,
             shutdown_timeout: Duration::from_secs(opts.config.server.shutdown_timeout_secs),
             preflight,
@@ -208,52 +250,49 @@ impl ServerDaemon {
             extensions,
             self_ops: None,
             gateway_server,
-            startup_pairing,
-            generated_recovery_key: prepared_net.recovery_key,
+            startup_pairing: None,
+            generated_recovery_key: None,
             kernel_task: Some(tasks.kernel),
             server_task: Some(tasks.tcp_server),
             iroh_server_task: tasks.iroh_server,
         };
-        // Recover local extensions AFTER the gateway listener is accepting `/v1/extension` sockets;
-        // cleanly tear down spawned tasks and storage if recovery or self-ops startup fails.
-        let daemon = daemon
-            .activate_runtime_extensions(prepared_self_ops)
-            .await?;
-
-        info!(
-            %addr,
-            iroh = daemon.iroh_endpoint_uri.as_deref().unwrap_or("disabled"),
-            machine_id = %daemon.machine_id,
-            storage = daemon.preflight.storage_backend,
-            workspace = %daemon.layout.workspace_dir().display(),
-            "o-machine-server listening"
-        );
-
+        if let Err(err) = daemon
+            .finish_startup(prepared_self_ops, issue_pairing.then_some(advertised))
+            .await
+        {
+            let _ = daemon.shutdown().await;
+            return Err(err);
+        }
         Ok(daemon)
     }
 
-    async fn activate_runtime_extensions(
-        mut self,
-        prepared_self_ops: crate::self_ops::PreparedSelfOps,
-    ) -> Result<Self> {
-        if let Err(err) = self.extensions.recover().await {
-            let _ = self.shutdown().await;
-            return Err(err);
-        }
-        match prepared_self_ops.start(
+    async fn finish_startup(
+        &mut self,
+        prepared_self_ops: PreparedSelfOps,
+        pairing_endpoints: Option<Vec<String>>,
+    ) -> Result<()> {
+        // Extension recovery needs a running gateway accepting /v1/extension sockets.
+        self.extensions.recover().await?;
+        self.self_ops = prepared_self_ops.start(
             &self.kernel,
             resolve_loopback_endpoint(self.addr),
             crate::env::build_extension_host_env(),
-        ) {
-            Ok(self_ops) => {
-                self.self_ops = self_ops;
-                Ok(self)
-            }
-            Err(err) => {
-                let _ = self.shutdown().await;
-                Err(err)
-            }
+        )?;
+        if let Some(mut endpoints) = pairing_endpoints {
+            let address = self.published_iroh_uri.borrow_and_update().clone();
+            reconcile_iroh_endpoint(&mut endpoints, address.as_deref());
+            self.startup_pairing = Some(mint_startup_pairing(&self.kernel, endpoints).await?);
+            self.refresh_startup_pairing()?;
         }
+        info!(
+            addr = %self.addr,
+            iroh = self.iroh_endpoint_uri().as_deref().unwrap_or("not advertised"),
+            machine_id = %self.machine_id,
+            storage = self.preflight.storage_backend,
+            workspace = %self.layout.workspace_dir().display(),
+            "o-machine-server listening"
+        );
+        Ok(())
     }
 
     /// Returns the partitioned host [`ServerLayout`] (including isolated `workspace_dir()`).
@@ -269,11 +308,11 @@ impl ServerDaemon {
         format!("http://{}", self.addr)
     }
 
-    /// Returns the active canonical `iroh://<endpoint_id>[?relay=...]` URI when `[server.iroh]` is enabled.
+    /// Returns the current signed Iroh address when routable through a relay or discovery.
     #[inline]
     #[must_use]
-    pub fn iroh_endpoint_uri(&self) -> Option<&str> {
-        self.iroh_endpoint_uri.as_deref()
+    pub fn iroh_endpoint_uri(&self) -> Option<String> {
+        self.published_iroh_uri.borrow().clone()
     }
 
     /// Returns the server's immutable cryptographic [`MachineId`].
@@ -302,6 +341,47 @@ impl ServerDaemon {
     #[must_use]
     pub const fn startup_pairing(&self) -> Option<&StartupPairing> {
         self.startup_pairing.as_ref()
+    }
+
+    /// Refreshes the endpoint hints of the original, still-redeemable ticket when the
+    /// listener publishes a new route. No new secret is issued and the expiry is unchanged.
+    pub async fn next_startup_pairing(&mut self) -> Result<Option<&StartupPairing>> {
+        while self.startup_pairing.is_some() && self.published_iroh_uri.changed().await.is_ok() {
+            if self.refresh_startup_pairing()? {
+                return Ok(self.startup_pairing());
+            }
+        }
+        Ok(None)
+    }
+
+    fn refresh_startup_pairing(&mut self) -> Result<bool> {
+        let Some(pairing) = self.startup_pairing.as_mut() else {
+            return Ok(false);
+        };
+        if !self
+            .kernel
+            .gateway()
+            .list_pairing_tickets()
+            .iter()
+            .any(|ticket| ticket.ticket_id == pairing.summary.ticket_id)
+        {
+            self.startup_pairing = None;
+            return Ok(false);
+        }
+        let mut endpoints = pairing.ticket.endpoints.clone();
+        let address = self.published_iroh_uri.borrow_and_update();
+        reconcile_iroh_endpoint(&mut endpoints, address.as_deref());
+        let endpoints = prepare_pairing_endpoints(&endpoints)
+            .map_err(|err| ServerError::Validation(err.to_string()))?;
+        if endpoints == pairing.ticket.endpoints {
+            return Ok(false);
+        }
+        pairing.ticket.endpoints = endpoints;
+        pairing.uri = pairing
+            .ticket
+            .to_uri()
+            .map_err(|err| ServerError::Validation(err.to_string()))?;
+        Ok(true)
     }
 
     /// Takes the one-time offline [`RecoveryKey`] if a fresh identity was generated during startup.
@@ -399,10 +479,33 @@ impl ServerDaemon {
 
 struct KeystoreIdentitySink {
     keystore: Keystore,
+    iroh: Option<IrohListener>,
 }
 
 #[async_trait]
 impl IdentitySink for KeystoreIdentitySink {
+    fn reconcile_endpoints(
+        &self,
+        endpoints: &mut Vec<String>,
+        operator_replacement: bool,
+    ) -> kernel::Result<()> {
+        let uri = self
+            .iroh
+            .as_ref()
+            .map(IrohListener::pairing_uri)
+            .transpose()
+            .map_err(|err| KernelError::InvalidArgument(err.to_string()))?
+            .flatten();
+        if operator_replacement {
+            *endpoints = replacement_profile_endpoints(endpoints, uri.as_deref())
+                .map_err(KernelError::InvalidArgument)?;
+        } else {
+            // Legacy manual addresses must not prevent publishing the listener's live route.
+            reconcile_iroh_endpoint(endpoints, uri.as_deref());
+        }
+        Ok(())
+    }
+
     async fn persist_profile(&self, profile: &SignedIdentityProfile) -> kernel::Result<()> {
         let keystore = self.keystore.clone();
         let profile = profile.clone();
@@ -465,9 +568,52 @@ impl Drop for ServerDaemon {
     }
 }
 
+struct StartupNetwork {
+    listener: TcpListener,
+    addr: SocketAddr,
+    iroh: Option<IrohListener>,
+    advertised: Vec<String>,
+    identity: crate::keystore::LoadedIdentity,
+}
+
+async fn bind_and_load_identity(
+    config: &DaemonConfig,
+    keystore: &Keystore,
+    clock: &dyn Clock,
+    recovery_key: &mut Option<RecoveryKey>,
+) -> Result<StartupNetwork> {
+    let bind_str = config.server.bind.as_str();
+    let listener = TcpListener::bind(bind_str).await.map_err(|err| {
+        ServerError::Config(format!("failed to bind TCP listener '{bind_str}': {err}"))
+    })?;
+    let addr = listener.local_addr()?;
+
+    let iroh = Box::pin(IrohListener::bind(&config.server.iroh, keystore)).await?;
+    let uri = iroh
+        .as_ref()
+        .map(IrohListener::pairing_uri)
+        .transpose()?
+        .flatten();
+    let mut advertised = resolve_advertised_endpoints(config, addr);
+    reconcile_iroh_endpoint(&mut advertised, uri.as_deref());
+    prepare_pairing_endpoints(&advertised)
+        .map_err(|err| ServerError::Validation(err.to_string()))?;
+    let outcome = keystore.load_or_init(clock.now_ms(), advertised.clone())?;
+    *recovery_key = outcome.recovery_key;
+    let identity = keystore.sync_iroh_endpoint(outcome.identity, uri.as_deref(), clock.now_ms())?;
+
+    Ok(StartupNetwork {
+        listener,
+        addr,
+        iroh,
+        advertised,
+        identity,
+    })
+}
+
 fn resolve_advertised_endpoints(config: &DaemonConfig, addr: SocketAddr) -> Vec<String> {
     if config.server.advertised_endpoints.is_empty() {
-        vec![format!("http://{addr}")]
+        vec![resolve_loopback_endpoint(addr)]
     } else {
         config.server.advertised_endpoints.clone()
     }
@@ -530,19 +676,7 @@ async fn resolve_oracle_and_host(
     Ok((assembled.router, Some(host), preflight))
 }
 
-async fn maybe_mint_startup_pairing(
-    kernel: &Kernel,
-    policy: StartupPairingPolicy,
-    advertised: Vec<String>,
-) -> Result<Option<StartupPairing>> {
-    let should_mint = match policy {
-        StartupPairingPolicy::Always => true,
-        StartupPairingPolicy::Never => false,
-        StartupPairingPolicy::AutoIfNoTokens => kernel.gateway().token_count() == 0,
-    };
-    if !should_mint {
-        return Ok(None);
-    }
+async fn mint_startup_pairing(kernel: &Kernel, advertised: Vec<String>) -> Result<StartupPairing> {
     let (summary, ticket) = kernel
         .gateway()
         .create_pairing_ticket(PairingPolicy::full_peer(), None, None, Some(advertised))
@@ -550,11 +684,11 @@ async fn maybe_mint_startup_pairing(
     let uri = ticket
         .to_uri()
         .map_err(|err| ServerError::InvalidArgument(err.to_string()))?;
-    Ok(Some(StartupPairing {
+    Ok(StartupPairing {
         summary,
         ticket,
         uri,
-    }))
+    })
 }
 
 fn mount_oracle_host(kernel: &Arc<Kernel>, oracle_host: Option<&Arc<OracleHost>>) -> Result<()> {
@@ -575,13 +709,13 @@ fn mount_host_control(
     oracle_host: Option<&Arc<OracleHost>>,
     external_extensions: &[ExternalExtensionEntry],
     self_ops_state: SelfOpsDoctorState,
-    iroh_endpoint_uri: Option<String>,
+    iroh: Option<IrohListener>,
 ) -> Result<()> {
     let live = crate::cli::ops::LiveDoctorContext {
         router: oracle_host.map(|host| host.router()),
         external_extensions: external_extensions.to_vec(),
         self_ops_state: Some(self_ops_state),
-        iroh_endpoint_uri,
+        iroh,
     };
     let svc: Arc<dyn ControlNamespace> = Arc::new(
         HostControlService::new(
@@ -702,10 +836,11 @@ async fn install_identity_and_recover(
     kernel: &Kernel,
     keystore: Keystore,
     identity: crate::keystore::LoadedIdentity,
+    iroh: Option<IrohListener>,
 ) -> Result<MachineId> {
     kernel
         .gateway()
-        .set_identity_sink(Arc::new(KeystoreIdentitySink { keystore }));
+        .set_identity_sink(Arc::new(KeystoreIdentitySink { keystore, iroh }));
     let machine_id = kernel
         .gateway()
         .install_identity(identity.log, identity.profile, identity.signing_key)
@@ -777,44 +912,6 @@ fn load_external_extensions(
     Ok((loaded, seen_ids))
 }
 
-const IROH_ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
-
-struct PreparedIdentityAndIroh {
-    identity: crate::keystore::LoadedIdentity,
-    recovery_key: Option<RecoveryKey>,
-    pairing_endpoints: Vec<String>,
-    iroh_endpoint_uri: Option<String>,
-    iroh_bound: Option<(iroh::Endpoint, String, bool)>,
-}
-
-async fn prepare_identity_and_iroh(
-    config: &DaemonConfig,
-    addr: SocketAddr,
-    keystore: &Keystore,
-    now_ms: i64,
-) -> Result<PreparedIdentityAndIroh> {
-    let iroh_bound = if config.server.iroh.enabled {
-        Some(Box::pin(bind_iroh_endpoint(&config.server.iroh, keystore)).await?)
-    } else {
-        None
-    };
-    let iroh_endpoint_uri = iroh_bound.as_ref().map(|(_, uri, _)| uri.clone());
-    let mut advertised = resolve_advertised_endpoints(config, addr);
-    if let Some(uri) = &iroh_endpoint_uri {
-        advertised.push(uri.clone());
-    }
-    let outcome = keystore.load_or_init(now_ms, advertised.clone())?;
-    let identity =
-        keystore.sync_iroh_endpoint(outcome.identity, iroh_endpoint_uri.as_deref(), now_ms)?;
-    Ok(PreparedIdentityAndIroh {
-        identity,
-        recovery_key: outcome.recovery_key,
-        pairing_endpoints: advertised,
-        iroh_endpoint_uri,
-        iroh_bound,
-    })
-}
-
 struct SpawnedServiceTasks {
     kernel: JoinHandle<kernel::Result<()>>,
     tcp_server: JoinHandle<gateway::Result<()>>,
@@ -825,7 +922,8 @@ fn spawn_service_tasks(
     kernel: &Arc<Kernel>,
     gateway_server: &GatewayServer,
     listener: TcpListener,
-    iroh_bound: Option<(iroh::Endpoint, String, bool)>,
+    iroh: Option<IrohListener>,
+    address_updates: watch::Sender<Option<String>>,
 ) -> SpawnedServiceTasks {
     let kernel_task = {
         let runner = Arc::clone(kernel);
@@ -835,125 +933,14 @@ fn spawn_service_tasks(
         let handle = gateway_server.clone();
         tokio::spawn(async move { handle.serve_listener(listener).await })
     };
-    let iroh_server_task = iroh_bound.map(|(endpoint, initial_uri, needs_relay_sync)| {
-        if needs_relay_sync {
-            spawn_iroh_relay_profile_watcher(
-                endpoint.watch_addr(),
-                Arc::clone(kernel),
-                gateway_server.shutdown_token(),
-                initial_uri,
-            );
-        }
-        let handle = gateway_server.clone();
-        tokio::spawn(async move { handle.serve_iroh(endpoint).await })
+    let iroh_server_task = iroh.map(|listener| {
+        tokio::spawn(listener.serve(gateway_server.clone(), Arc::clone(kernel), address_updates))
     });
     SpawnedServiceTasks {
         kernel: kernel_task,
         tcp_server: server_task,
         iroh_server: iroh_server_task,
     }
-}
-
-async fn bind_iroh_endpoint(
-    cfg: &IrohSection,
-    keystore: &Keystore,
-) -> Result<(iroh::Endpoint, String, bool)> {
-    let raw_key = keystore.load_or_init_iroh_key()?;
-    let secret_key = iroh::SecretKey::from_bytes(&raw_key);
-    let relay_mode = build_iroh_relay_mode(cfg.relay_mode, &cfg.relay_urls)?;
-
-    let builder = if cfg.publish_discovery {
-        iroh::Endpoint::builder(presets::N0)
-    } else {
-        iroh::Endpoint::builder(presets::Minimal)
-    };
-    let endpoint = builder
-        .secret_key(secret_key)
-        .alpns(vec![IROH_ALPN.to_vec()])
-        .relay_mode(relay_mode)
-        .bind()
-        .await
-        .map_err(|err| ServerError::Config(format!("failed to bind Iroh QUIC endpoint: {err}")))?;
-
-    if cfg.relay_mode != IrohRelayMode::Disabled
-        && tokio::time::timeout(IROH_ONLINE_WAIT_TIMEOUT, endpoint.online())
-            .await
-            .is_err()
-    {
-        warn!(
-            timeout_secs = IROH_ONLINE_WAIT_TIMEOUT.as_secs(),
-            relay_mode = %cfg.relay_mode,
-            "Iroh home relay did not complete handshake before startup timeout; continuing asynchronously"
-        );
-    }
-
-    let (canonical_uri, needs_relay_sync) = match cfg.relay_mode {
-        IrohRelayMode::Disabled => (format_iroh_endpoint_uri(&endpoint.id(), &[])?, false),
-        IrohRelayMode::Custom => {
-            let live_addr = endpoint.addr();
-            if live_addr.relay_urls().next().is_some() {
-                (format_iroh_endpoint_uri_from_addr(&live_addr)?, false)
-            } else {
-                (
-                    format_iroh_endpoint_uri(&endpoint.id(), &cfg.relay_urls)?,
-                    false,
-                )
-            }
-        }
-        IrohRelayMode::Default => {
-            let live_addr = endpoint.addr();
-            let has_relay = live_addr.relay_urls().next().is_some();
-            (format_iroh_endpoint_uri_from_addr(&live_addr)?, !has_relay)
-        }
-    };
-
-    Ok((endpoint, canonical_uri, needs_relay_sync))
-}
-
-fn spawn_iroh_relay_profile_watcher(
-    mut watcher: impl iroh::Watcher<Value = iroh::EndpointAddr> + Send + 'static,
-    kernel: Arc<Kernel>,
-    shutdown: gateway::CancelToken,
-    initial_uri: String,
-) {
-    tokio::spawn(async move {
-        while let Some(Ok(addr)) = shutdown.run_until_cancelled(watcher.updated()).await {
-            if addr.relay_urls().next().is_none() {
-                continue;
-            }
-            let Ok(next_uri) = format_iroh_endpoint_uri_from_addr(&addr) else {
-                continue;
-            };
-            if next_uri == initial_uri {
-                continue;
-            }
-            let Ok(snapshot) = kernel.gateway().identity_snapshot(None) else {
-                break;
-            };
-            let mut endpoints: Vec<String> = snapshot
-                .profile
-                .profile
-                .endpoints
-                .into_iter()
-                .filter(|ep| !proto::is_iroh_endpoint(ep))
-                .collect();
-            endpoints.push(next_uri.clone());
-            let patch = IdentityProfilePatch {
-                display_name: FieldPatch::Unchanged,
-                handle: FieldPatch::Unchanged,
-                endpoints: Some(endpoints),
-            };
-            match kernel.gateway().update_identity_profile(patch).await {
-                Ok(_) => {
-                    info!(iroh_uri = %next_uri, "updated signed identity profile with resolved Iroh home relay");
-                    break;
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to update identity profile with resolved Iroh relay");
-                }
-            }
-        }
-    });
 }
 
 fn register_external_extensions(

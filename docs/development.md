@@ -66,7 +66,8 @@ Prevent "change A, B silently misses it" drift across binaries and crates:
 
 `oms` supports optional end-to-end encrypted QUIC NAT traversal (`iroh://`, [ADR 0055](decisions/0055-iroh-quic-transport-layer.md), [Spec 0043](specs/0043-iroh-nat-traversal-transport.md)) so personal servers behind home or office NAT can accept authenticated connections from `om`, `Homie`, and remote extensions without a public IP or external VPN:
 
-- **Opt-in server config (`[server.iroh]`)**: Disabled by default (`enabled = false`, `relay_mode = "default"`, `relay_urls = []`, `publish_discovery = false`). Enable via `config.toml`, `oms init`, or `OMACHINE_IROH_ENABLED=true`. When enabled, `oms` persists a dedicated `0600` transport key at `<data-dir>/identity/iroh.key` (disjoint from KERI `signing.key`) and automatically reconciles its canonical `iroh://<endpoint_id>[?relay=...]` URI into the KERI-signed `SignedIdentityProfile.endpoints` (stripping it automatically if disabled later).
+- **Opt-in server config**. Enable `[server.iroh]` in `config.toml`, `oms init` or with `OMACHINE_IROH_ENABLED=true`. Public discovery is off by default. A private listener needs a connected relay for remote pairing. If it connects late, use the refreshed startup QR. `om identity update` manages the manual addresses. The daemon manages the Iroh address.
+- **Older clients**. With a mixed ticket, use the direct-only QR in `oms`, `om` or Homie for v0.1.2. Both views spend the same code. A loopback URL works only on the server machine. To verify compatibility, redeem this view using the previous Gateway client, check the pinned machine and an authenticated control call, and confirm that the mixed view cannot be redeemed again.
 - **Self-hosted regional `iroh-relay` (e.g. mainland China or private networks)**: Deploy the lightweight stateless upstream `iroh-relay` binary behind HTTPS on any low-latency VPS, then set:
   ```toml
   [server.iroh]

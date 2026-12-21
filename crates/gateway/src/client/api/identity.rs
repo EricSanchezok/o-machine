@@ -81,7 +81,7 @@ impl PairOptions {
 }
 
 /// Ticket bundle returned to an authenticated device for local QR code rendering or sharing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedPairingTicket {
     /// Non-secret ticket metadata (`ticket_id`, optional `source_id`, granted planes, expiration).
     pub summary: PairingTicketSummary,
@@ -89,6 +89,16 @@ pub struct CreatedPairingTicket {
     pub ticket: PairingTicket,
     /// Compact `om://p/<base64url>` URI ready to encode into a QR code.
     pub uri: String,
+}
+
+impl fmt::Debug for CreatedPairingTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedPairingTicket")
+            .field("summary", &self.summary)
+            .field("ticket", &self.ticket)
+            .field("uri", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Verified outcome returned to the joining device after redeeming a single-use pairing ticket.

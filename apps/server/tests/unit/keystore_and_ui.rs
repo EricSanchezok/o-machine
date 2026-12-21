@@ -279,3 +279,28 @@ fn keystore_iroh_key_0600_persistence_and_profile_sync_invariants() -> TestResul
     );
     Ok(())
 }
+
+#[test]
+fn offline_identity_edits_preserve_the_managed_route_and_the_v1_budget() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ks = Keystore::new(tmp.path().join("identity"));
+    let managed = format!("iroh://{}?relay=https://relay.example.com", "a".repeat(64));
+    ks.init(1_000, None, None, vec![managed.clone()], false)?;
+    let mut patch = IdentityProfilePatch {
+        endpoints: Some(vec![
+            "wss://node.example.com/".to_owned(),
+            "https://node.example.com".to_owned(),
+            format!("iroh://{}", "b".repeat(64)),
+        ]),
+        ..Default::default()
+    };
+    let updated = ks.update_profile_offline(&patch, 2_000)?;
+    assert_eq!(
+        updated.profile.endpoints,
+        ["https://node.example.com".to_owned(), managed]
+    );
+    patch.endpoints = Some(vec![format!("https://{}", "a".repeat(256))]);
+    assert!(ks.update_profile_offline(&patch, 3_000).is_err());
+    assert_eq!(ks.load_public()?.1, updated);
+    Ok(())
+}

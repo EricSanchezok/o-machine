@@ -1,6 +1,6 @@
 import { toast } from 'sonner';
 import { create } from 'zustand';
-import { formatBridgeError, homieBridge } from '@/bridge/client';
+import { formatBridgeError, homieBridge, isTauriRuntime } from '@/bridge/client';
 import { resolveFileMeta } from '@/design/fileMeta';
 
 export type AttachmentPreviewKind = 'text' | 'image';
@@ -29,6 +29,40 @@ export const useAttachmentPreviewStore = create<AttachmentPreviewState>((set) =>
   openPreview: (target) => set({ active: target }),
   closePreview: () => set({ active: null }),
 }));
+
+const inFlightRefreshes = new Map<string, Promise<string | null>>();
+
+/** Drop any visible preview and invalidate outstanding IPC replies on a machine change. */
+export function clearAttachmentSession(): void {
+  inFlightRefreshes.clear();
+  useAttachmentPreviewStore.getState().closePreview();
+}
+
+/** Deduplicate one-shot media retries while keeping local grants from different sessions apart. */
+export function refreshPresignedBlobUrl(
+  blobId: string,
+  src?: string | null,
+): Promise<string | null> {
+  if (!isTauriRuntime() || !blobId) return Promise.resolve(null);
+  let previousLocalHandle: string | undefined;
+  if (src?.startsWith('om-blob://') || src?.startsWith('http://om-blob.localhost/')) {
+    previousLocalHandle = new URL(src).searchParams.get('handle') ?? undefined;
+    if (!previousLocalHandle) return Promise.resolve(null);
+  }
+  const key = `${blobId}:${previousLocalHandle ?? ''}`;
+  const existing = inFlightRefreshes.get(key);
+  if (existing) return existing;
+
+  const request: Promise<string | null> = homieBridge
+    .presignBlob({ blobId, forceRefresh: true, previousLocalHandle })
+    .then((res) => (inFlightRefreshes.get(key) === request ? res.presignedUrl : null))
+    .catch(() => null)
+    .finally(() => {
+      if (inFlightRefreshes.get(key) === request) inFlightRefreshes.delete(key);
+    });
+  inFlightRefreshes.set(key, request);
+  return request;
+}
 
 /** Returns `true` when an attachment can render cleanly inside Homie's in-app document/code reader. */
 export function isTextPreviewableAttachment(name: string, mime?: string | null): boolean {

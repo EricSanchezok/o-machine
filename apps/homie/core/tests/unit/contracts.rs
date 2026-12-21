@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 
 use o_machine_homie_core::HomieError;
 use o_machine_homie_core::contract::{
-    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarInteraction, BlobPresignOutput, BlobUploadItem,
-    BlobUploadStage, BotMountedScope, BotProcessItem, ChatDeliveryState, DirectConnectInput,
-    ExtensionConfigPatchInput, IssuedPairingTicket, MachineConnectionTransport, MachinePlaneAccess,
-    OAuthLoopbackCallback, OracleEffortOverridePatch, OracleModelOverridePatch, OracleProbeInput,
-    OracleProviderPutInput, OracleReasoningEffort, OracleWireProtocol, PairMachineInput,
-    PairingAccessPreset,
+    ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarInteraction, BlobPresignInput, BlobPresignOutput,
+    BlobUploadItem, BlobUploadStage, BotMountedScope, BotProcessItem, ChatDeliveryState,
+    DirectConnectInput, ExtensionConfigPatchInput, IssuedPairingTicket, MachineConnectionTransport,
+    MachinePlaneAccess, OAuthLoopbackCallback, OracleEffortOverridePatch, OracleModelOverridePatch,
+    OracleProbeInput, OracleProviderPutInput, OracleReasoningEffort, OracleWireProtocol,
+    PairMachineInput, PairingAccessPreset,
 };
 use o_machine_homie_core::runtime::encode_qr_svg_path;
 use proto::{ConnectionTransport, PlaneAccess};
@@ -53,6 +53,17 @@ fn ipc_command_and_event_names_are_unique_and_prefixed() {
             "duplicate IPC event name '{name}'"
         );
     }
+}
+
+#[test]
+fn presign_input_accepts_existing_clients_and_redacts_local_retry_handles() -> TestResult {
+    let old = json!({"blobId":"b_1", "forceRefresh":true});
+    let mut input: BlobPresignInput = serde_json::from_value(old.clone())?;
+    assert_eq!(input.previous_local_handle, None);
+    assert_eq!(serde_json::to_value(&input)?, old);
+    input.previous_local_handle = Some("local_grant_value".to_owned());
+    assert!(!format!("{input:?}").contains("local_grant_value"));
+    Ok(())
 }
 
 #[test]
@@ -154,6 +165,11 @@ fn issued_pairing_ticket_redacts_uri_and_qr_path_in_debug() {
         pairing_uri: "om://p/secret_single_use_payload_999".to_owned(),
         qr_module_count: 33,
         qr_svg_path: "M0 0h7v1h-7zM10 0h3v1h-3z".to_owned(),
+        direct_only: Some(o_machine_homie_core::contract::DirectPairingCode {
+            pairing_uri: "om://p/secret_direct_only_payload".to_owned(),
+            qr_module_count: 21,
+            qr_svg_path: "M0 0h5v1h-5z".to_owned(),
+        }),
         machine_id: "om1_public_machine_id".to_owned(),
         endpoints: vec!["https://machine.example.com".to_owned()],
         planes: MachinePlaneAccess {
@@ -168,6 +184,8 @@ fn issued_pairing_ticket_redacts_uri_and_qr_path_in_debug() {
     let issued_dbg = format!("{issued_ticket:?}");
     assert!(!issued_dbg.contains("secret_single_use_payload_999"));
     assert!(!issued_dbg.contains("M0 0h7v1h-7z"));
+    assert!(!issued_dbg.contains("secret_direct_only_payload"));
+    assert!(!issued_dbg.contains("M0 0h5v1h-5z"));
     assert!(issued_dbg.contains("[REDACTED]"));
     assert!(issued_dbg.contains("pt_123"));
     assert!(issued_dbg.contains("om1_public_machine_id"));

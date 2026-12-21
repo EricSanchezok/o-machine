@@ -40,9 +40,9 @@ use crate::layout::HomieLayout;
 use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorkspacePrefs};
 
 pub use blob::{
-    ProtocolBlobResponse, ProtocolByteRangeOutcome, is_macos_package_bundle,
+    ProtocolBlobResponse, ProtocolByteRangeOutcome, SessionBlobUrls, is_macos_package_bundle,
     is_safe_native_open_extension, parse_protocol_blob_id, parse_protocol_byte_range,
-    prune_blob_cache_dir, sanitize_download_filename,
+    prune_blob_cache_dir, resolve_presigned_url, sanitize_download_filename,
 };
 pub use bot::{
     BotThreadState, LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, compute_bot_policy_patch,
@@ -51,7 +51,7 @@ pub use bot::{
 };
 pub use chat::{
     ChatState, classify_message_origin, detect_attachment_mime, extract_bubble_preview,
-    generate_idempotency_key, resolve_presigned_url,
+    generate_idempotency_key,
 };
 pub use image_compress::{
     MAX_CLIENT_IMAGE_EDGE_PX, PASSTHROUGH_IMAGE_BYTES, PreparedBlobPayload,
@@ -648,6 +648,11 @@ impl HomieRuntime {
 
         let (machine_snap, avatar_snap) = {
             let mut guard = self.shared.write_state();
+            // A manual reconnect retains history but replaces the WebView grant table.
+            guard.chat.clear_local_attachment_urls();
+            if let Some(thread) = guard.bots.active_open_thread_mut() {
+                thread.clear_local_attachment_urls();
+            }
             guard.active_machine = active;
             guard.machines = machines;
             guard.connection = ConnectionState::Reconnecting;

@@ -41,7 +41,7 @@ const SECRET_KV_KEYS: &[&str] = &[
     "secret",
     "token",
 ];
-const SECRET_QUERY_ONLY_KEYS: &[&str] = &["code", "state"];
+const SECRET_QUERY_ONLY_KEYS: &[&str] = &["code", "state", "handle"];
 const SECRET_TOKEN_PREFIXES: &[&str] = &["omt_", "omp_", "om://p/", "om_pair_"];
 
 /// RAII flush guard keeping the background non-blocking log writer alive until process shutdown.
@@ -346,7 +346,7 @@ fn match_kv_secret(input: &str, start: usize) -> Option<(usize, usize)> {
         }
     }
 
-    // 2. Ambiguous OAuth query keys (`code=`, `state=`): redact strictly inside URL query strings
+    // 2. Ambiguous query keys (`code=`, `state=`, `handle=`): redact strictly inside URL query strings
     //    so benign structured log fields like `code=404` or `state="idle"` stay readable.
     if in_query {
         for key in SECRET_QUERY_ONLY_KEYS {

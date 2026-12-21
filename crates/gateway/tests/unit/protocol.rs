@@ -128,6 +128,25 @@ fn byte_range_parsing_covers_rfc9110_cases() -> TestResult {
 }
 
 #[test]
+fn manual_endpoints_keep_ws_aliases_but_http_services_require_http() -> TestResult {
+    use gateway::protocol::{normalize_direct_endpoint_url, normalize_http_base_url};
+    assert_eq!(
+        normalize_direct_endpoint_url("wss://host.test/")?,
+        "https://host.test"
+    );
+    assert!(normalize_http_base_url("wss://host.test/").is_err());
+    let managed = format!("iroh://{}", "a".repeat(64));
+    assert!(normalize_direct_endpoint_url(&managed).is_err());
+    assert!(normalize_http_base_url(&managed).is_err());
+    assert_eq!(normalize_endpoint_url(&managed)?, managed);
+    assert_eq!(
+        normalize_http_base_url("https://host.test/v1/")?,
+        "https://host.test/v1"
+    );
+    Ok(())
+}
+
+#[test]
 fn url_normalization_and_header_filename_sanitization() -> TestResult {
     assert_eq!(
         normalize_endpoint_url("http://127.0.0.1:8080/")?,

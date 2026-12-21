@@ -440,7 +440,7 @@ pub fn normalize_http_base_url(raw: &str) -> Result<String> {
             "base_url must be an http:// or https:// URL without whitespace".to_owned(),
         ));
     }
-    normalize_endpoint_url(trimmed)
+    normalize_direct_endpoint_url(trimmed)
 }
 
 /// Normalizes an HTTP/HTTPS/WS/WSS or `iroh://` base URL into its canonical endpoint form.
@@ -450,10 +450,16 @@ pub fn normalize_endpoint_url(raw: &str) -> Result<String> {
             .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
         return Ok(parsed.to_canonical_string());
     }
+    normalize_direct_endpoint_url(raw)
+}
+
+/// Normalizes operator-managed HTTP(S) addresses, including historical WS(S) aliases.
+/// Host-managed transport addresses are supplied by the listener separately.
+pub fn normalize_direct_endpoint_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let Some((scheme, authority, rest)) = parse_endpoint_parts(trimmed) else {
         return Err(GatewayError::InvalidArgument(format!(
-            "base_url must be a valid http://, https://, ws://, wss://, or iroh:// endpoint (got '{raw}')"
+            "base_url must be a valid http://, https://, ws:// or wss:// endpoint (got '{raw}')"
         )));
     };
     Ok(format!("{scheme}://{authority}{rest}"))

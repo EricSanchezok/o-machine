@@ -60,7 +60,12 @@ pub fn print_serve_dashboard(daemon: &ServerDaemon, config: &DaemonConfig) {
     };
     let mut rows = vec![("Endpoint", daemon.local_http_url())];
     if let Some(iroh_uri) = daemon.iroh_endpoint_uri() {
-        rows.push(("Iroh Endpoint", iroh_uri.to_owned()));
+        rows.push(("Iroh Endpoint", iroh_uri));
+    } else if config.server.iroh.enabled {
+        rows.push((
+            "Iroh Endpoint",
+            "Listening, no remote pairing route yet".to_owned(),
+        ));
     }
     rows.extend([
         ("MachineId", daemon.machine_id().to_string()),
@@ -181,12 +186,40 @@ pub fn print_startup_pairing_banner(pairing: &StartupPairing) {
     let ttl_ms = pairing
         .summary
         .expires_at
-        .saturating_sub(pairing.summary.created_at);
+        .saturating_sub(kernel::SystemClock::new().now_ms());
     let graphics = detect_terminal_graphics(is_stdout_tty());
+    let title = if pairing
+        .ticket
+        .endpoints
+        .iter()
+        .all(|ep| gateway::protocol::is_loopback_endpoint(ep))
+    {
+        "Pair on this computer only"
+    } else {
+        "Pair a device"
+    };
     println!(
         "{}",
-        render_pairing_qr_block("Pair a device", ttl_ms, &pairing.uri, mode, graphics)
+        render_pairing_qr_block(title, ttl_ms, &pairing.uri, mode, graphics)
     );
+    if let Some(direct) = pairing.ticket.direct_only()
+        && direct.endpoints.len() < pairing.ticket.endpoints.len()
+        && let Ok(uri) = direct.to_uri()
+    {
+        let title = if direct
+            .endpoints
+            .iter()
+            .all(|ep| gateway::protocol::is_loopback_endpoint(ep))
+        {
+            "Older clients on this computer only (same code)"
+        } else {
+            "Older clients via direct connection (same code)"
+        };
+        println!(
+            "{}",
+            render_pairing_qr_block(title, ttl_ms, &uri, mode, graphics)
+        );
+    }
 }
 
 /// Prints the unambiguous closing status line confirming the autonomous engine is running.

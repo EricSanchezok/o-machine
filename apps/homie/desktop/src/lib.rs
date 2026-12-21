@@ -161,9 +161,8 @@ fn build_protocol_blob_http_response(resp: ProtocolBlobResponse) -> tauri::http:
     if let Some(content_length) = resp.content_length {
         builder = builder.header(CONTENT_LENGTH, content_length.to_string());
     }
-    if matches!(resp.status, 200 | 206) {
-        builder = builder.header(CACHE_CONTROL, "private, max-age=31536000, immutable");
-    }
+    // Every local request must revalidate its handle against the current paired session.
+    builder = builder.header(CACHE_CONTROL, "no-store");
     builder
         .body(resp.body)
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))

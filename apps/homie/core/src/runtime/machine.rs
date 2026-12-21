@@ -10,8 +10,9 @@ use sdk::{ClientConfig, OMachineClient, PairOptions};
 
 use crate::contract::{
     ConnectionState, CreatePairingTicketInput, DEFAULT_PAIRING_TICKET_TTL_SECS, DirectConnectInput,
-    HomieEvent, IssuedPairingTicket, MAX_PAIRING_TICKET_TTL_SECS, MIN_PAIRING_TICKET_TTL_SECS,
-    MachineSnapshot, PairMachineInput, PendingPairingTicket, RenameMachineInput,
+    DirectPairingCode, HomieEvent, IssuedPairingTicket, MAX_PAIRING_TICKET_TTL_SECS,
+    MIN_PAIRING_TICKET_TTL_SECS, MachineSnapshot, PairMachineInput, PendingPairingTicket,
+    RenameMachineInput,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::{HomieRuntime, chat, encode_qr_svg_path};
@@ -287,12 +288,28 @@ impl HomieRuntime {
         };
         let created = session.client.pairing().create(&req).await?;
         let qr = encode_qr_svg_path(&created.uri)?;
+        let direct_only = if let Some(ticket) = created.ticket.direct_only()
+            && ticket.endpoints != created.ticket.endpoints
+        {
+            let pairing_uri = ticket
+                .to_uri()
+                .map_err(|err| HomieError::InvalidArgument(err.to_string()))?;
+            let direct_qr = encode_qr_svg_path(&pairing_uri)?;
+            Some(DirectPairingCode {
+                pairing_uri,
+                qr_module_count: direct_qr.module_count,
+                qr_svg_path: direct_qr.svg_path,
+            })
+        } else {
+            None
+        };
 
         Ok(IssuedPairingTicket {
             ticket_id: created.summary.ticket_id,
             pairing_uri: created.uri,
             qr_module_count: qr.module_count,
             qr_svg_path: qr.svg_path,
+            direct_only,
             machine_id: created.ticket.machine_id.as_str().to_owned(),
             endpoints: created.ticket.endpoints,
             planes: created.summary.planes.into(),
