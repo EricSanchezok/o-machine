@@ -139,17 +139,21 @@ export function Composer(props: ComposerProps) {
       const ids = locked ? [] : files.map((file) => file.id);
       for (const id of ids) owned.delete(id);
       let consumed = false;
+      let submittedRevision: string | undefined;
       try {
-        const revision = await editor.flush();
         try {
-          await native.submit(generation, bot, revision, ids, original);
+          await editor.submit((revision) => {
+            submittedRevision = revision;
+            return native.submit(generation, bot, revision, ids, original);
+          });
           consumed = true;
           if (mounted.current) props.submitted();
         } finally {
-          if (mounted.current) {
+          if (submittedRevision && mounted.current) {
             // A reserved instruction owns the uploads even if its receipt was lost.
             const draft = await props.reload();
-            if (draft && (draft.awaitingReceipt || draft.revision !== revision)) consumed = true;
+            if (draft && (draft.awaitingReceipt || draft.revision !== submittedRevision))
+              consumed = true;
           }
         }
       } finally {

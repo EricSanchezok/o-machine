@@ -312,8 +312,7 @@ class RoamieCoreBridgeModule : Module() {
                     if (bot == null) {
                         session.enqueueComposition(revision, staged)
                     } else {
-                        val thread = bots.thread(generation, bot)
-                        thread.sendComposition(revision, media.upload(thread, staged))
+                        session.sendBotComposition(bot, revision, media.upload(session, staged))
                     }
                     Unit
                 }

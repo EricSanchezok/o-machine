@@ -222,6 +222,36 @@ test('a reopened bot waits for the previous editor, other recipients can load', 
     ['11', 'A'],
   ]);
 });
+test('a reopened recipient waits for delivery and recovers an uncertain receipt', async () => {
+  for (const failure of [false, true]) {
+    let stored = draft();
+    const store = {
+      openDraft: async () => stored,
+      saveDraft: async () => '40',
+    };
+    const first = new Editor(store, '12', 'recipient', unexpected);
+    await first.open();
+    const receipt = deferred<void>();
+    const pending = first.submit(async (revision) => {
+      assert.equal(revision, version);
+      await receipt.promise;
+      stored = failure ? { ...draft(), awaitingReceipt: true } : draft('50');
+      if (failure) throw new Error('missing receipt');
+    });
+    const reopened = new Editor(store, '12', 'recipient', unexpected).open();
+    const unrelated = await new Editor(store, '12', 'other', unexpected).open();
+    assert.equal(unrelated.revision, version);
+    await assert.rejects(
+      first.submit(async () => {}),
+      /in progress/,
+    );
+    receipt.publish();
+    if (failure) await assert.rejects(pending, /missing receipt/);
+    else await pending;
+    assert.deepEqual(await reopened, stored);
+  }
+});
+
 test('a failed compare-and-save never authorizes a stale send', async () => {
   let saves = 0;
   const errors: unknown[] = [];

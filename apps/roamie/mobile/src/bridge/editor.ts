@@ -10,7 +10,7 @@ export const draftTextLimit = 60_000;
 type DraftStore = Pick<typeof native, 'openDraft' | 'saveDraft'>;
 type Edit = { text: string; replyTo: string | null };
 
-// A new screen for the same recipient must see the previous screen's last write.
+// Reopening a recipient waits for its previous save or confirmed submission.
 const writes = new Map<string, Promise<void>>();
 
 export class Editor {
@@ -18,6 +18,7 @@ export class Editor {
   private revision?: string;
   private pending?: Edit;
   private writing?: Promise<void>;
+  private submitting = false;
   private failure?: unknown;
 
   constructor(
@@ -30,7 +31,7 @@ export class Editor {
   }
 
   async open(): Promise<Draft> {
-    await writes.get(this.key);
+    while (writes.has(this.key)) await writes.get(this.key);
     const draft = await this.store.openDraft(this.instance, this.bot);
     this.revision = draft.revision;
     this.failure = undefined;
@@ -64,6 +65,24 @@ export class Editor {
     } finally {
       if (writes.get(this.key) === this.writing) writes.delete(this.key);
       this.writing = undefined;
+    }
+  }
+
+  // Set the recipient's barrier before the first suspension. A different
+  // screen can then reopen the stored result, including an uncertain receipt.
+  async submit(deliver: (revision: string) => Promise<void>): Promise<void> {
+    if (this.submitting) throw new Error('Submission in progress');
+    this.submitting = true;
+    const request = this.flush().then(deliver);
+    // Only the original caller reports a failure. The new editor reads the
+    // authoritative draft after either result.
+    const settled = request.catch(() => {});
+    writes.set(this.key, settled);
+    try {
+      await request;
+    } finally {
+      this.submitting = false;
+      if (writes.get(this.key) === settled) writes.delete(this.key);
     }
   }
 

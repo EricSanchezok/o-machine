@@ -137,17 +137,11 @@ internal class PrivateMedia(private val context: Context) {
             session.enqueue(SendMessageInput(Priority.NORMAL, share.id, draft, null), media)
             return
         }
-        session.openBot(bot).use { thread ->
-            try {
-                val parts = upload(thread, media).map { MessageAttachment.Uploaded(it) }
-                thread.prepareInstruction(MessageDraft(share.text, parts), Priority.NORMAL).use { instruction ->
-                    thread.sendInstruction(instruction)
-                }
-            } finally { thread.leave() }
-        }
+        val parts = upload(session, media).map { MessageAttachment.Uploaded(it) }
+        session.sendBotShare(bot, share.id, MessageDraft(share.text, parts))
     }
 
-    suspend fun upload(thread: BotThread, files: List<StagedAttachment>): List<UploadedBlob> = files.map { part ->
+    suspend fun upload(session: SessionHandle, files: List<StagedAttachment>): List<UploadedBlob> = files.map { part ->
         val input = part.content.inputStream()
         val reader = object : MediaReader {
             override fun read(maxBytes: UInt): ByteArray {
@@ -155,8 +149,8 @@ internal class PrivateMedia(private val context: Context) {
                 return ByteArray(size).also { if (size > 0) input.read(it) }
             }
         }
-        MediaCancellation().use { cancellation ->
-            thread.uploadAttachment(part.mime, part.name, part.content.size.toULong(), reader, cancellation)
+        withMediaCancellation { cancellation ->
+            session.uploadBotAttachment(part.mime, part.name, part.content.size.toULong(), reader, cancellation)
         }
     }
 
@@ -173,7 +167,7 @@ internal class PrivateMedia(private val context: Context) {
                     if (local.file.length() != local.bytes) throw HostFailure("invalid_attachment")
                     local.file.copyTo(target)
                 }
-                kind == "blob" -> MediaCancellation().use { token ->
+                kind == "blob" -> withMediaCancellation { token ->
                     PreviewWriter(target).use { writer ->
                         session.streamPreview(id, writer, token)
                         writer.finish()

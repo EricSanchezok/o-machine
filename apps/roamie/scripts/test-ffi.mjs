@@ -36,6 +36,7 @@ function compile(libraryDirectory) {
     run("java", ["org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-no-stdlib", "-no-reflect",
       "-classpath", classpath(), "-d", kotlinJar, join(directory, "uniffi", libraryName, libraryName + ".kt"),
       "mobile/modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/RoamieAndroid.kt",
+      "mobile/modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/MediaTransfer.kt",
       "ffi/tests/native/android", "ffi/tests/native/Smoke.kt"]);
   }
 }

@@ -117,11 +117,12 @@ actor PrivateMedia {
     }
 
     func submit(_ ids: [String], revision: String, original: Bool,
-                session: SessionHandle, thread: BotThread?) async throws {
+                session: SessionHandle, bot: String?) async throws {
         let media = try await stage(ids, revision: revision, original: original)
-        if let thread {
-            let uploads = try await upload(media, to: thread)
-            _ = try await thread.sendComposition(revision: revision, uploads: uploads)
+        if let bot {
+            let uploads = try await upload(media, to: session)
+            try Task.checkCancellation()
+            _ = try await session.sendBotComposition(botId: bot, revision: revision, uploads: uploads)
         } else {
             _ = try await session.enqueueComposition(revision: revision, media: media)
         }
@@ -134,12 +135,10 @@ actor PrivateMedia {
         guard Date().timeIntervalSince(share.created) < ShareInbox.lifetime else { throw HostFailure.unavailable }
         let media = try await stage(share.files.map(\.id), revision: share.id, original: original)
         if let bot {
-            let thread = try await session.openBot(botId: bot)
-            defer { thread.leave() }
-            let uploads = try await upload(media, to: thread)
+            let uploads = try await upload(media, to: session)
             let draft = MessageDraft(text: share.text, attachments: uploads.map { .uploaded(blob: $0) })
-            let instruction = try thread.prepareInstruction(draft: draft, priority: .normal)
-            _ = try await thread.sendInstruction(prepared: instruction)
+            try Task.checkCancellation()
+            _ = try await session.sendBotShare(botId: bot, shareId: share.id, draft: draft)
         } else {
             let draft = MessageDraft(text: share.text,
                 attachments: media.map { .staged(attachmentId: $0.attachmentId) })
@@ -148,13 +147,13 @@ actor PrivateMedia {
         }
     }
 
-    private func upload(_ media: [StagedAttachment], to thread: BotThread) async throws -> [UploadedBlob] {
+    private func upload(_ media: [StagedAttachment], to session: SessionHandle) async throws -> [UploadedBlob] {
         var uploads: [UploadedBlob] = []
         for item in media {
             try Task.checkCancellation()
             let token = MediaCancellation()
             let blob = try await withTaskCancellationHandler {
-                try await thread.uploadAttachment(mime: item.mime, name: item.name, sizeBytes: UInt64(item.content.count),
+                try await session.uploadBotAttachment(mime: item.mime, name: item.name, sizeBytes: UInt64(item.content.count),
                     reader: UploadReader(item.content), cancellation: token)
             } onCancel: { token.cancel() }
             uploads.append(blob)

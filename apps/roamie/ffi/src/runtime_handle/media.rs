@@ -14,7 +14,8 @@ use crate::{
 };
 use o_machine_roamie_core::{
     RoamieError,
-    runtime::{MediaChunk, RuntimeError, RuntimeResult},
+    runtime::{MediaChunk, MediaUpload, RuntimeError, RuntimeResult},
+    storage::StorageError,
 };
 use std::{io, sync::Arc};
 use tokio::sync::Semaphore;
@@ -58,25 +59,30 @@ impl MediaCancellation {
 pub(super) struct NativeReader {
     reader: Box<dyn MediaReader>,
     cancelled: proto::CancelToken,
-    scope_ended: Arc<proto::CancelToken>,
+    scope_ended: Option<Arc<proto::CancelToken>>,
 }
 
 impl NativeReader {
-    pub(super) fn scoped(
+    pub(super) fn for_upload(
+        mime: String,
+        name: Option<String>,
+        size_bytes: u64,
         reader: Box<dyn MediaReader>,
         cancellation: &MediaCancellation,
-        scope_ended: Arc<proto::CancelToken>,
-    ) -> (Self, proto::CancelGuard) {
+        scope_ended: Option<Arc<proto::CancelToken>>,
+    ) -> RuntimeResult<(MediaUpload, proto::CancelGuard)> {
+        let size = usize::try_from(size_bytes).map_err(|_| StorageError::MediaTooLarge)?;
         let cancelled = cancellation.token.child();
         let stop_reading = cancelled.drop_guard();
-        (
-            Self {
-                reader,
-                cancelled,
-                scope_ended,
-            },
+        let source = Self {
+            reader,
+            cancelled,
+            scope_ended,
+        };
+        Ok((
+            MediaUpload::from_reader(mime, name, size, source),
             stop_reading,
-        )
+        ))
     }
 }
 
@@ -86,7 +92,12 @@ impl io::Read for NativeReader {
         if destination.is_empty() {
             return Ok(0);
         }
-        if self.cancelled.is_cancelled() || self.scope_ended.is_cancelled() {
+        if self.cancelled.is_cancelled()
+            || self
+                .scope_ended
+                .as_ref()
+                .is_some_and(|scope| scope.is_cancelled())
+        {
             return Err(io::Error::other("media read cancelled"));
         }
         let limit = u32::try_from(destination.len())

@@ -5,44 +5,26 @@
 //! Control receipts acknowledge the request. Signal and history describe what ran.
 //! Only a prepared instruction has a replay key. Never automatically replay mutations.
 
-use super::{BotThread, RuntimeError, RuntimeResult, SessionHandle};
+use super::{
+    BotInstruction, BotInstructionReceipt, BotThread, RuntimeError, RuntimeResult, SessionHandle,
+};
 use crate::{
     RoamieError,
     contract::{
-        blob::{MessageAttachment, UploadedBlob},
-        bot::BotActivity,
-        chat::MessageDraft,
-        identifiers::LocalMessageId,
-        machine::ChannelIdentity,
+        blob::UploadedBlob, bot::BotActivity, chat::MessageDraft, identifiers::LocalMessageId,
     },
-    runtime::{
-        MediaUpload,
-        blob::{upload_verified, validate_blob_path},
-        control::RequestClass,
-    },
+    runtime::{MediaUpload, control::RequestClass},
     storage::StorageError,
 };
 use proto::{
     BotId, Priority,
-    control::{BotSpawnRequest, BotTalkRequest},
+    control::BotSpawnRequest,
     store::{BotCursor, BotPatch, BotQuery, BotRecord, BotSummary},
 };
 
 pub struct BotDirectoryPage {
     pub items: Vec<BotActivity>,
     pub next_cursor: Option<BotCursor>,
-}
-
-/// Own the exact request across ambiguous responses, including attachment order and priority.
-pub struct BotInstruction {
-    channel: ChannelIdentity,
-    request: BotTalkRequest,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BotInstructionReceipt {
-    Enqueued,
-    AlreadyAccepted,
 }
 
 pub(super) fn checked_activity(expected: &BotId, record: &BotRecord) -> RuntimeResult<BotActivity> {
@@ -102,25 +84,7 @@ impl BotThread {
     /// Upload directly to the focused Bot. Retain the source until the verified receipt arrives.
     /// A saturated upload budget returns `AtCapacity` without reading a deferred source.
     pub async fn upload_attachment(&self, attachment: MediaUpload) -> RuntimeResult<UploadedBlob> {
-        self.require_focus()?;
-        let bytes = attachment.validated_size()?;
-        let receipt = self
-            .session
-            .control_with_admission(
-                move |_, _, resources| resources.upload_budget.reserve(bytes),
-                move |client, permit| {
-                    self.while_focused(upload_verified(
-                        client,
-                        attachment,
-                        permit.clone(),
-                        |_, _| {},
-                    ))
-                },
-            )
-            .await?;
-        self.require_focus()?;
-        self.session
-            .call(move |session, resources| Ok(receipt.cache_photo(resources, &session.pairing)))
+        self.while_focused(self.session.upload_bot_attachment(attachment))
             .await
     }
 
@@ -133,32 +97,13 @@ impl BotThread {
     ) -> RuntimeResult<BotInstruction> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(|_| RuntimeError::RuntimeUnavailable)?;
-        self.instruction_with_key(draft, priority, u128::from_be_bytes(bytes))
-    }
-
-    fn instruction_with_key(
-        &self,
-        draft: &MessageDraft,
-        priority: Priority,
-        nonce: u128,
-    ) -> RuntimeResult<BotInstruction> {
         self.require_focus()?;
-        draft.validate_submission()?;
-        for attachment in &draft.attachments {
-            if let MessageAttachment::Uploaded { blob } = attachment {
-                validate_blob_path(&blob.blob_id)?;
-            }
-        }
-        let parts = draft.resolved_parts()?;
-        Ok(BotInstruction {
-            channel: self.session.id().channel.clone(),
-            request: BotTalkRequest {
-                bot_id: self.bot_id.clone(),
-                parts,
-                priority,
-                idempotency_key: Some(format!("roamie-bot-{nonce:032x}")),
-            },
-        })
+        self.session.prepare_bot_instruction(
+            &self.bot_id,
+            draft,
+            priority,
+            u128::from_be_bytes(bytes),
+        )
     }
 
     /// Reuse an instruction only on its original machine, source and Bot.
@@ -166,84 +111,29 @@ impl BotThread {
         &self,
         instruction: &BotInstruction,
     ) -> RuntimeResult<BotInstructionReceipt> {
-        if instruction.channel != self.session.id().channel
-            || instruction.request.bot_id != self.bot_id
-        {
+        if !instruction.targets(&self.session.id().channel, &self.bot_id) {
             return Err(RoamieError::StaleOperation.into());
         }
-        self.control(RequestClass::Interactive, |client| async move {
-            let receipt = client.bots().talk(&instruction.request).await?;
-            if receipt.bot_id != instruction.request.bot_id || !receipt.delivered {
-                return Err(RuntimeError::Protocol);
-            }
-            Ok(if receipt.created {
-                BotInstructionReceipt::Enqueued
-            } else {
-                BotInstructionReceipt::AlreadyAccepted
-            })
-        })
-        .await
+        self.while_focused(self.session.deliver_bot_instruction(instruction))
+            .await
     }
 
-    /// Persist the immutable instruction before dispatch. A retry after restart
-    /// reuses the same idempotency key, text and uploaded parts.
+    /// A submission through a view handle remains scoped to that opening.
     pub async fn send_composition(
         &self,
         revision: LocalMessageId,
         uploads: Vec<UploadedBlob>,
     ) -> RuntimeResult<BotInstructionReceipt> {
-        self.require_focus()?;
-        let bot = self.bot_id.clone();
-        let mut draft = self
-            .session
-            .call(move |session, resources| {
-                session
-                    .stored
-                    .chat()?
-                    .environment()
-                    .require_authenticated()?;
-                Ok(resources
-                    .store
-                    .open_composition(&session.pairing, Some(&bot))?)
-            })
-            .await?;
-        if revision != draft.revision || (draft.awaiting_receipt && !uploads.is_empty()) {
-            return Err(RoamieError::StaleOperation.into());
-        }
-        draft.content.attachments.extend(
-            uploads
-                .into_iter()
-                .map(|blob| MessageAttachment::Uploaded { blob }),
-        );
-        let instruction =
-            self.instruction_with_key(&draft.content, Priority::high(), revision.get())?;
-        let bot = self.bot_id.clone();
-        self.session
-            .call(move |session, resources| {
-                resources.store.reserve_instruction(
-                    &session.pairing,
-                    &bot,
-                    revision,
-                    &draft.content,
-                )?;
-                Ok(())
-            })
-            .await?;
-        let receipt = self.send_instruction(&instruction).await?;
-        self.release_composition(revision).await?;
-        Ok(receipt)
+        self.while_focused(
+            self.session
+                .send_bot_composition(&self.bot_id, revision, uploads),
+        )
+        .await
     }
 
     /// Discard only the local retry. This cannot recall a remote instruction.
     pub async fn release_composition(&self, revision: LocalMessageId) -> RuntimeResult<()> {
-        let bot = self.bot_id.clone();
-        self.session
-            .call(move |session, resources| {
-                resources
-                    .store
-                    .release_instruction(&session.pairing, &bot, revision)?;
-                Ok(())
-            })
+        self.while_focused(self.session.release_bot_composition(&self.bot_id, revision))
             .await
     }
 

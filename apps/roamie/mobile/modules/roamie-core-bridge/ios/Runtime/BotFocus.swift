@@ -42,6 +42,9 @@ final class BotFocus {
             try await open(session: session, requested: requested)
             return nil
         }
+        if (action == "earlier" || action == "latest") && selection != requested {
+            throw HostFailure.staleOperation
+        }
         let current = try active(generation: generation, id: id)
         switch action {
         case "earlier":

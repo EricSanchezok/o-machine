@@ -15,7 +15,7 @@ use crate::{
         ConnectionState, MessageDraft, Priority, SessionId, UploadedBlob,
     },
 };
-use o_machine_roamie_core::{RoamieError, runtime, storage::StorageError};
+use o_machine_roamie_core::{RoamieError, runtime};
 use std::sync::Arc;
 
 mod focus;
@@ -80,6 +80,64 @@ impl SessionHandle {
         execute(async move { Ok(session.spawn_bot(name, role).await?.into()) }).await
     }
 
+    /// The mobile host has an explicit recipient. Staging and sending must
+    /// not acquire or replace the foreground timeline.
+    pub async fn upload_bot_attachment(
+        &self,
+        mime: String,
+        name: Option<String>,
+        size_bytes: u64,
+        reader: Box<dyn MediaReader>,
+        cancellation: Arc<MediaCancellation>,
+    ) -> Result<UploadedBlob, BridgeError> {
+        let session = self.session.clone();
+        execute(async move {
+            let (upload, _stop_reading) =
+                NativeReader::for_upload(mime, name, size_bytes, reader, &cancellation, None)?;
+            Ok(cancellation
+                .run(Box::pin(session.upload_bot_attachment(upload)))
+                .await?
+                .into())
+        })
+        .await
+    }
+
+    pub async fn send_bot_share(
+        &self,
+        bot_id: String,
+        share_id: String,
+        draft: MessageDraft,
+    ) -> Result<BotInstructionReceipt, BridgeError> {
+        let session = self.session.clone();
+        let bot = bot_id.try_into()?;
+        let share = share_id.try_into()?;
+        let content = draft.try_into()?;
+        execute(async move { Ok(session.send_bot_share(&bot, share, &content).await?.into()) })
+            .await
+    }
+
+    pub async fn send_bot_composition(
+        &self,
+        bot_id: String,
+        revision: String,
+        uploads: Vec<UploadedBlob>,
+    ) -> Result<BotInstructionReceipt, BridgeError> {
+        let session = self.session.clone();
+        let bot = bot_id.try_into()?;
+        let revision = revision.try_into()?;
+        let uploads = uploads
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?;
+        execute(async move {
+            Ok(session
+                .send_bot_composition(&bot, revision, uploads)
+                .await?
+                .into())
+        })
+        .await
+    }
+
     pub async fn open_bot(&self, bot_id: String) -> Result<Arc<BotThread>, BridgeError> {
         let thread = self.session.open_bot(bot_id.try_into()?).await?;
         Ok(Arc::new(BotThread {
@@ -141,10 +199,14 @@ impl BotThread {
         let focus_ended = self.focus.identity().clone();
         self.focus
             .run_while_open(move |thread| async move {
-                let size = usize::try_from(size_bytes).map_err(|_| StorageError::MediaTooLarge)?;
-                let (source, _stop_reading) =
-                    NativeReader::scoped(reader, &cancellation, focus_ended);
-                let upload = runtime::MediaUpload::from_reader(mime, name, size, source);
+                let (upload, _stop_reading) = NativeReader::for_upload(
+                    mime,
+                    name,
+                    size_bytes,
+                    reader,
+                    &cancellation,
+                    Some(focus_ended),
+                )?;
                 Ok(cancellation
                     .run(Box::pin(thread.upload_attachment(upload)))
                     .await?

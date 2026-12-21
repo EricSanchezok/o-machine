@@ -68,6 +68,8 @@ Use the system text scale and keep 48 logical units available for each adjacent 
 
 Device preferences control English or Simplified Chinese and light or dark presentation. Follow the system by default. Localize dates, durations, amounts and all user-facing system entries. Keep received messages, server names and identifiers intact.
 
+A confirmed Bot send keeps its recipient while you navigate. A system share leaves the Bot editor and current timeline intact. Reopening an editor waits for that recipient's previous submission to finish. A missing receipt leaves a retryable draft. [The delivery decision](../../../docs/decisions/0072-roamie-confirmed-bot-delivery.md) explains which operations end when a page closes.
+
 ## Notifications
 
 See [distribution and verification](modules/roamie-native-notifications/README.md) for registered channels, relay policy, opt-in, and the separate Android test distributor.

@@ -5,10 +5,12 @@
 //! One lightweight session roster and an optional focused execution subscription.
 
 mod commands;
+mod delivery;
 mod stream;
 mod thread;
 
-pub use commands::{BotDirectoryPage, BotInstruction, BotInstructionReceipt};
+pub use commands::BotDirectoryPage;
+pub use delivery::{BotInstruction, BotInstructionReceipt};
 pub(super) use thread::BotThreads;
 pub use thread::{BotThread, BotThreadSnapshot};
 
@@ -20,6 +22,15 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
 const REFRESH_WINDOW: Duration = Duration::from_millis(100);
+
+// Control accepts aliases, but subscriptions and confirmed deliveries must
+// agree on one canonical Bot ID.
+fn require_exact_bot_id(bot_id: &proto::BotId) -> RuntimeResult<()> {
+    if bot_id.starts_with("bot:") || bot_id.trim() != bot_id.as_str() {
+        return Err(crate::RoamieError::InvalidIdentifier.into());
+    }
+    Ok(())
+}
 
 pub(super) async fn watch_activity(
     client: Arc<OMachineClient>,

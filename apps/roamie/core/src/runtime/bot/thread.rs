@@ -75,10 +75,7 @@ pub struct BotThread {
 
 impl SessionHandle {
     pub async fn open_bot(&self, bot_id: BotId) -> RuntimeResult<BotThread> {
-        // The gateway accepts aliases for commands, but Signal filters use exact IDs.
-        if bot_id.starts_with("bot:") || bot_id.trim() != bot_id.as_str() {
-            return Err(RoamieError::InvalidIdentifier.into());
-        }
+        super::require_exact_bot_id(&bot_id)?;
         let owner = self.clone();
         self.call(move |session, resources| {
             let environment = session.stored.chat()?.environment();

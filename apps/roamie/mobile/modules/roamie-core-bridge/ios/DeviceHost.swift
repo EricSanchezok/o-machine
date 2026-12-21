@@ -79,8 +79,7 @@ final class DeviceHost {
 
     func submit(generation: String, bot: String?, revision: String, files: [String], original: Bool) async throws {
         try await runtime.withSession(generation) { session in
-            let thread = try bot.map { try bots.active(generation: generation, id: $0) }
-            try await media.submit(files, revision: revision, original: original, session: session, thread: thread)
+            try await media.submit(files, revision: revision, original: original, session: session, bot: bot)
         }
     }
 

@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 
+mod bot_delivery;
 mod cancellation;
 
 struct Reader(Mutex<Vec<u8>>);

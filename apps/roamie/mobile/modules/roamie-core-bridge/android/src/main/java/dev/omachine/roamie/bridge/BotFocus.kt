@@ -4,6 +4,7 @@
 
 package dev.omachine.roamie.bridge
 
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -21,6 +22,9 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
         val token: String,
         val thread: BotThread,
     ) {
+        // Selection owns one reference. Commands retain the handle under
+        // selection's lock, then perform I/O without holding that lock.
+        private val references = AtomicInteger(1)
         private val cursor = thread.subscribe()
         private val paging = Mutex()
         private var live: BotTimeline? = null
@@ -47,11 +51,16 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
                         publish(update(state, null))
                         releaseHistory()
                     } else {
-                        val content = try { timeline.processView() }
-                        catch (error: Exception) { timeline.close(); throw error }
-                        paging.withLock {
-                            live?.close()
-                            live = timeline
+                        val content = try {
+                            val view = timeline.processView()
+                            paging.withLock {
+                                live?.close()
+                                live = timeline
+                            }
+                            view
+                        } catch (error: Exception) {
+                            timeline.close()
+                            throw error
                         }
                         if (isActive) publish(update(state, content))
                     }
@@ -76,9 +85,11 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
         suspend fun earlier(): String = paging.withLock {
             val page = history ?: live ?: throw HostFailure("unavailable")
             val next = thread.loadEarlier(page, 50u)
+            val view = try { next.processView() }
+            catch (error: Exception) { next.close(); throw error }
             history?.close()
             history = next
-            next.processView()
+            view
         }
 
         suspend fun latest() = paging.withLock {
@@ -86,13 +97,26 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
             history = null
         }
 
-        suspend fun leave() {
-            thread.leave()
-            cursor.cancel()
-            observer.cancelAndJoin()
-            cursor.close()
-            releaseHistory()
-            thread.close()
+        fun retain() {
+            references.incrementAndGet()
+        }
+
+        fun release() {
+            if (references.decrementAndGet() == 0) thread.close()
+        }
+
+        suspend fun leave() = withContext(NonCancellable) {
+            // Leave cancels Rust work immediately. Releasing the Kotlin handle
+            // waits for the last command, including a concurrently cancelled one.
+            try {
+                thread.leave()
+                cursor.cancel()
+                observer.cancelAndJoin()
+                cursor.close()
+                releaseHistory()
+            } finally {
+                release()
+            }
         }
     }
 
@@ -100,6 +124,7 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
         val generation = session.id().generation
         if (action == "open" || action == "leave") {
             selection.withLock {
+                if (!scope.isActive) throw HostFailure("closed")
                 val previous = opening
                 if (action == "leave" && (previous?.id != id || previous.generation != generation ||
                     previous.token != argument)) return null
@@ -109,29 +134,46 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
             }
             return null
         }
-        val current = requireOpening(generation, id)
-        when (action) {
-            "earlier" -> return current.earlier()
-            "latest" -> current.latest()
-            "stop" -> current.thread.stop()
-            "close" -> current.thread.closePermanently()
-            "rename" -> current.thread.rename(argument)
-            "release" -> current.thread.releaseComposition(argument)
-            else -> throw HostFailure("unavailable")
+        val current = selection.withLock {
+            val selected = opening ?: throw HostFailure("stale_operation")
+            if (selected.generation != generation || selected.id != id ||
+                ((action == "earlier" || action == "latest") && selected.token != argument)) {
+                throw HostFailure("stale_operation")
+            }
+            selected.retain()
+            selected
         }
-        return null
+        try {
+            when (action) {
+                "earlier" -> return current.earlier()
+                "latest" -> current.latest()
+                "stop" -> current.thread.stop()
+                "close" -> current.thread.closePermanently()
+                "rename" -> current.thread.rename(argument)
+                "release" -> current.thread.releaseComposition(argument)
+                else -> throw HostFailure("unavailable")
+            }
+            return null
+        } finally {
+            current.release()
+        }
     }
-
-    private suspend fun requireOpening(generation: String, id: String): Opening = selection.withLock {
-        opening?.takeIf { it.generation == generation && it.id == id } ?: throw HostFailure("stale_operation")
-    }
-
-    suspend fun thread(generation: String, id: String): BotThread = requireOpening(generation, id).thread
 
     suspend fun clear() = selection.withLock {
-        opening?.leave()
+        val previous = opening
         opening = null
+        previous?.leave()
+        Unit
     }
 
-    fun shutdown() { scope.launch { clear(); scope.cancel() } }
+    fun shutdown() {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            selection.withLock {
+                val previous = opening
+                opening = null
+                scope.cancel()
+                previous?.leave()
+            }
+        }
+    }
 }

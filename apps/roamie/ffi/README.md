@@ -22,6 +22,8 @@ Each [Bot opening](../README.md#bot-management-and-execution) has a command hand
 
 On view exit call `BotThread.leave` before releasing native handles. Repeated calls are safe. This ends local observation for that opening, including pending reads and retained observers. Late subscriptions return a closed cursor. Reads on those cursors report `OperationCancelled`, and further commands and paging report `StaleOperation`. Held timelines remain readable. A late exit cannot affect another opening. Remote work continues until completion or an explicit `stop` or `close_permanently` command. See [ADR 0063](../../../docs/decisions/0063-roamie-native-lifetimes.md).
 
+Use the [session-bound delivery methods](../../../docs/decisions/0072-roamie-confirmed-bot-delivery.md) after a person confirms the recipient. Call `SessionHandle.upload_bot_attachment` for each selected file with a cancellable, bounded reader. Call `send_bot_share` with the share ID and resolved draft, or `send_bot_composition` with the saved editor revision and upload receipts. Both paths retain the session generation without opening a thread. A view exit can occur during staging. Release files after the submission settles.
+
 ## Values and callbacks
 
 The mobile shell invalidates on status changes and reads a generation-scoped `home_view`. Use `process_view` for a Bot timeline and the closed [screen action list](src/runtime_handle/presentation/actions.rs) for screen commands. Keep decimal identifiers as strings. A native session rejects operations after pairing changes. Pairing links, platform keys, and media bytes stay in the native host.

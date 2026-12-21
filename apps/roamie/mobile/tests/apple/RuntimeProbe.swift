@@ -96,6 +96,12 @@ struct RuntimeProbe {
             }
             _ = try await focus.command(session: first, id: bot.botId, action: "leave", argument: "first")
             _ = try focus.active(generation: first.id().generation, id: bot.botId)
+            for action in ["earlier", "latest"] {
+                do {
+                    _ = try await focus.command(session: first, id: bot.botId, action: action, argument: "first")
+                    preconditionFailure("A previous opening moved the live cursor")
+                } catch HostFailure.staleOperation {}
+            }
             for _ in 0..<120 where !seen { try await Task.sleep(for: .milliseconds(100)) }
             guard seen else { throw HostFailure.staleOperation }
             focus.clear()

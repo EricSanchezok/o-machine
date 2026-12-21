@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import dev.omachine.roamie.bridge.withMediaCancellation
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -10,6 +11,9 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import uniffi.o_machine_roamie_ffi.*
@@ -110,13 +114,21 @@ private suspend fun cancelDuringWrite(
             finished.complete(Unit)
         }
     }
-    MediaCancellation().use { token ->
-        val download = async { runCatching { session.streamMedia(blobId, writer, token) }.exceptionOrNull() }
-        withTimeout(5000) { entered.await() }
-        token.cancel()
-        val error = withTimeout(5000) { download.await() } as BridgeException.Failed
-        check(error.failure.code == FailureCode.OPERATION_CANCELLED && !finished.isCompleted)
+    // Keep polling inside the child as a native transfer can do. Cancelling
+    // the caller must retire Rust even before the blocked writer returns.
+    val failure = CompletableDeferred<Throwable?>()
+    val download = launch {
+        withMediaCancellation { token ->
+            withContext(NonCancellable) {
+                failure.complete(runCatching { session.streamMedia(blobId, writer, token) }.exceptionOrNull())
+            }
+        }
     }
+    withTimeout(5000) { entered.await() }
+    download.cancel()
+    val error = withTimeout(5000) { failure.await() } as BridgeException.Failed
+    check(error.failure.code == FailureCode.OPERATION_CANCELLED && !finished.isCompleted)
+    download.join()
     finished
 }
 

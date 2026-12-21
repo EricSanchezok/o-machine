@@ -28,7 +28,7 @@ Use `launch_pairing` after opening the worker. A successful local activation rem
 
 Use `RoamieRuntime::open_composition` and `save_composition` with the active pairing instance and the selected Bot ID or `None` for the paired channel. Local [drafts](core/src/storage/composition.rs) survive a transport restart. The worker checks pairing identity, authentication and access before each edit. Keep submissions bound to the visible session generation. Serialize saves, keep the returned revision and flush outstanding edits before send. The key changes on every save. On a stale revision, reopen the editor before applying another edit. Text and the main channel's quote survive restart. Temporary file selections belong to the native host until submission.
 
-Use `enqueue_composition` to retire a main draft and stage its exact attachments in the same transaction. Independent voice messages keep the editor intact. Use the focused Bot's `send_composition` to persist its instruction before dispatch. If the receipt is missing, reopen the locked composition and retry with no additional uploads. An explicit `release_composition` discards the local retry, with no effect on remote work.
+Use `enqueue_composition` to retire a main draft and stage its exact attachments in the same transaction. Independent voice messages keep the editor intact. Use `SessionHandle::send_bot_composition` to persist a confirmed Bot instruction before dispatch. Pass the exact Bot ID, the flushed revision and the uploads. Waiting for this submission on reopen prevents a second editor from loading a draft while the first is sending. If the receipt is missing, reopen the locked composition and retry with no additional uploads. An explicit `release_composition` discards the local retry, with no effect on remote work.
 
 ### Follow one conversation on the device
 
@@ -72,7 +72,9 @@ The live window follows `RuntimeConfig.history_window`. Hold a snapshot and use 
 
 #### Intervene
 
-Prepare a `MessageDraft` with text or uploaded attachments. Pass a [`MediaUpload`](core/src/runtime/media_upload.rs) to `BotThread::upload_attachment` online. Use `MediaUpload::new` for an existing buffer or `MediaUpload::from_reader` for a finite file of known length. Supply a concrete MIME type and an optional name. No channel delivery IDs are needed. Keep the source available until a verified receipt arrives. An explicit retry needs a fresh reader.
+For a [confirmed share](../../docs/decisions/0072-roamie-confirmed-bot-delivery.md), upload on the original session with `upload_bot_attachment` and send with `send_bot_share`. Keep the same share ID for the same payload and never reuse it for another share. This leaves editors and the active subscription untouched.
+
+For work that should end when a view exits, prepare a `MessageDraft` with text or uploaded attachments. Pass a [`MediaUpload`](core/src/runtime/media_upload.rs) to `BotThread::upload_attachment` online. Use `MediaUpload::new` for an existing buffer or `MediaUpload::from_reader` for a finite file of known length. Supply a concrete MIME type and an optional name. No channel delivery IDs are needed. Keep the source available until a verified receipt arrives. An explicit retry needs a fresh reader.
 
 Call `prepare_instruction` once per user action and submit it with `send_instruction`. A normal follow-up waits for a step boundary. An urgent one can preempt the current step. An accepted receipt describes inbox delivery and can precede the persisted input.
 
