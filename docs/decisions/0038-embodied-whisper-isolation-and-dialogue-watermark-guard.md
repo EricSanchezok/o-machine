@@ -23,7 +23,7 @@ We needed a domain-neutral design that closes both gaps cleanly with the shortes
 
 ## Considered Options
 
-1. **Single monotonic `Utterance.sequence` watermark (`dialogue_watermark`) + `DialogueChannel` + `Utterance.relevant` (Chosen)**: `om-ext-embodied` tracks `enqueued_seq` / `brain_seen_seq` causally across `BeforeInfer` and `BrainCallGuard`, gates `set_directive` directly, and relays `dialogue_watermark` on `body.invoke_tool` / `body.tool_result` so each Body runs one unified `checkAction` gate across all three race windows (Body debounce buffer, WS flight, and LLM thinking).
+1. **Single monotonic `Utterance.sequence` watermark (`dialogue_watermark`) + `DialogueChannel` + `Utterance.relevant` (Chosen)**: `om-ext-embodied` tracks `last_accepted_by_inbox_seq` / `brain_seen_seq` causally across `BeforeInfer` and `BrainCallGuard`, gates `set_directive` directly, and relays `dialogue_watermark` on `body.invoke_tool` / `body.tool_result` so each Body runs one unified `checkAction` gate across all three race windows (Body debounce buffer, WS flight, and LLM thinking).
 2. **Promote all player chat to `Priority::Urgent` preemption**: Immediately aborts LLM generation on any incoming chat line.
 3. **Duplicate tool/sub-action gating predicates in `BodyHandshake` and enforce inside `om-ext-embodied`**: Declare per-argument exemption schemas on handshake so `om-ext-embodied` intercepts domain tools before WS dispatch.
 4. **Separate physical Bot session per whisper peer**: Isolate private whispers into a separate Bot history completely hidden from public play.
@@ -66,4 +66,4 @@ Chosen option: **Option 1 — Single monotonic `Utterance.sequence` watermark + 
 - Spec: [0036-embodied-dialogue-isolation-and-precommit-guard.md](../specs/0036-embodied-dialogue-isolation-and-precommit-guard.md)
 - Wire contract: [wire.rs](../../extensions/embodied/src/contract/wire.rs)
 - Session watermark & dialogue delivery: [state.rs](../../extensions/embodied/src/session/state.rs), [dialogue.rs](../../extensions/embodied/src/session/dialogue.rs)
-- Integration proof: [scenarios.rs](../../extensions/embodied/tests/integration/scenarios.rs)
+- Integration proof: [dialogue.rs](../../extensions/embodied/tests/integration/scenarios/dialogue.rs)

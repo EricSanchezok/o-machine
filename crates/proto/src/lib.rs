@@ -58,9 +58,10 @@ pub use control::{
     ControlServiceSpec, ControlServiceSummary, DEFAULT_BLOB_PRESIGN_TTL_SECS,
     DEFAULT_MAX_BLOB_UPLOAD_BYTES, DoctorCheck, DoctorReport, DoctorStatus, EventAppendReceipt,
     EventAppendRequest, EventAppendRole, EventGetRequest, EventGetResponse, EventSearchPage,
-    EventSearchRequest, MAX_BLOB_PRESIGN_TTL_SECS, MIN_BLOB_PRESIGN_TTL_SECS,
-    SurfaceCapabilitySummary, SurfaceSlotSummary, TimelineCompactReceipt, TimelineCompactRequest,
-    TimelineContextSnapshot, TimelineSurfaceSnapshot, TokenWhoami,
+    EventSearchRequest, MAX_BLOB_PRESIGN_TTL_SECS, MAX_BOT_IDEMPOTENCY_KEY_LEN,
+    MIN_BLOB_PRESIGN_TTL_SECS, SurfaceCapabilitySummary, SurfaceSlotSummary,
+    TimelineCompactReceipt, TimelineCompactRequest, TimelineContextSnapshot,
+    TimelineSurfaceSnapshot, TokenWhoami,
 };
 pub use event::{CapabilityOutput, Priority, StreamFrame, TrajectoryTrigger};
 pub use extension::{

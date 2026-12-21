@@ -26,12 +26,11 @@ use crate::host_port::emit_typed_signal;
 use crate::session::SessionCoordinator;
 use crate::session::state::BodySession;
 
-type TakeoverTransition = (
-    bool,
-    Option<BodyControlCommand>,
-    Option<BotId>,
-    SessionState,
-);
+pub(crate) struct TakeoverTransition {
+    command: BodyControlCommand,
+    bound_bot: Option<BotId>,
+    state: SessionState,
+}
 
 fn apply_human_takeover_activate(
     session: &mut BodySession,
@@ -72,7 +71,8 @@ fn apply_human_takeover_activate(
                 session.hold_reason = Some(reason);
             }
         }
-        return Some((false, None, session.bound_bot_id.clone(), session.state));
+        // Refresh ownership metadata without replaying the same transition.
+        return None;
     }
 
     let rev = session.halt_actuation(
@@ -90,7 +90,11 @@ fn apply_human_takeover_activate(
         directive_revision: rev,
         reason,
     };
-    Some((true, Some(cmd), session.bound_bot_id.clone(), session.state))
+    Some(TakeoverTransition {
+        command: cmd,
+        bound_bot: session.bound_bot_id.clone(),
+        state: session.state,
+    })
 }
 
 fn apply_human_takeover_release(
@@ -136,12 +140,11 @@ fn apply_human_takeover_release(
         directive_revision: session.directive_revision,
         reason: "Manual control released".to_owned(),
     };
-    Some((
-        true,
-        Some(command),
-        session.bound_bot_id.clone(),
-        session.state,
-    ))
+    Some(TakeoverTransition {
+        command,
+        bound_bot: session.bound_bot_id.clone(),
+        state: session.state,
+    })
 }
 
 impl SessionCoordinator {
@@ -165,9 +168,10 @@ impl SessionCoordinator {
                 return;
             }
             session.control_revision = control_revision;
-            let (prev_acked, conn_gen) = *session.control_ack_tx.borrow();
-            let next_acked = prev_acked.max(directive_revision);
-            let _ = session.control_ack_tx.send((next_acked, conn_gen));
+            session.control_ack_tx.send_modify(|progress| {
+                progress.acknowledged_revision =
+                    progress.acknowledged_revision.max(directive_revision);
+            });
             if held
                 && mode != BodyControlMode::SoftPause
                 && directive_revision == session.directive_revision
@@ -193,60 +197,55 @@ impl SessionCoordinator {
 
     /// Handles a Body-reported `SafetyLockChanged` event without ever allowing an untrusted Body
     /// to clear an operator-imposed safety lock.
-    pub(super) async fn handle_body_safety_lock_changed(
+    pub(super) fn apply_safety_lock_changed(
         &self,
         body_id: &str,
         locked: bool,
         reason: &str,
-    ) {
-        let effective_locked = {
+    ) -> Option<(u64, EmbodiedSafetyLockChangedSignal)> {
+        let (revision, effective_locked, state) = {
             let mut sessions = self
                 .sessions
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(session) = sessions.get_mut(body_id) {
-                session.body_safety_locked = locked;
-                if locked {
-                    let next_state = if session.bound_bot_id.is_some() {
-                        SessionState::SafetyLocked
-                    } else {
-                        session.state
-                    };
-                    session.halt_actuation(next_state, true, true, Some(reason.to_owned()));
-                } else if session.operator_safety_locked {
-                    warn!(
-                        %body_id,
-                        "Body reported local safety unlock, but operator safety lock remains active"
-                    );
-                } else if session.state == SessionState::SafetyLocked {
-                    session.state = if session.bound_bot_id.is_some() {
-                        SessionState::ReadyIdle
-                    } else {
-                        SessionState::Detached
-                    };
-                    session.hold_reason = None;
-                }
-                session.is_safety_locked()
-            } else {
-                locked
+            let session = sessions.get_mut(body_id)?;
+            session.body_safety_locked = locked;
+            if locked {
+                let next_state = if session.bound_bot_id.is_some() {
+                    SessionState::SafetyLocked
+                } else {
+                    session.state
+                };
+                session.halt_actuation(next_state, true, true, Some(reason.to_owned()));
+            } else if session.operator_safety_locked {
+                warn!(
+                    %body_id,
+                    "Body reported local safety unlock, but operator safety lock remains active"
+                );
+            } else if session.state == SessionState::SafetyLocked {
+                session.state = if session.bound_bot_id.is_some() {
+                    SessionState::ReadyIdle
+                } else {
+                    SessionState::Detached
+                };
+                session.hold_reason = None;
             }
+            (
+                session.directive_revision,
+                session.is_safety_locked(),
+                session.state,
+            )
         };
-        if locked {
-            self.clear_saved_work(body_id).await;
-        }
-        let snap = self.snapshot_for_body(body_id);
-        emit_typed_signal(
-            &*self.host,
-            SIGNAL_SUFFIX_SESSION_SAFETY_LOCK_CHANGED,
-            &EmbodiedSafetyLockChangedSignal {
+        Some((
+            revision,
+            EmbodiedSafetyLockChangedSignal {
                 body_id: body_id.to_owned(),
                 locked: effective_locked,
-                state: snap.state,
+                state,
                 reason: sanitize_untrusted_text(reason, 256),
                 changed_at_ms: self.now_ms(),
             },
-        )
-        .await;
+        ))
     }
 
     /// Operator explicit safety unlock (`SafetyLocked` / `EmergencyHold` / `PausedByHuman` -> `ReadyIdle`).
@@ -352,13 +351,13 @@ impl SessionCoordinator {
             };
             session.halt_actuation(next_state, true, true, Some(reason_str.clone()))
         };
-        self.finalize_halt(
+        self.send_stop_and_clear_work(
             body_id,
-            Some(BodyControlCommand {
+            BodyControlCommand {
                 mode: BodyControlMode::SafetyLock,
                 directive_revision: rev,
                 reason: reason_str.clone(),
-            }),
+            },
             None,
         )
         .await;
@@ -429,13 +428,13 @@ impl SessionCoordinator {
                 (rev, session.bound_bot_id.clone())
             };
 
-            self.finalize_halt(
+            self.send_stop_and_clear_work(
                 &body_id,
-                Some(BodyControlCommand {
+                BodyControlCommand {
                     mode: BodyControlMode::EmergencyHold,
                     directive_revision: rev,
                     reason: reason_str.clone(),
-                }),
+                },
                 None,
             )
             .await;
@@ -474,20 +473,20 @@ impl SessionCoordinator {
         Ok(stopped)
     }
 
-    pub(super) async fn apply_human_takeover(
+    pub(super) fn apply_human_takeover(
         &self,
         body_id: &str,
         active: bool,
         holder: Option<&str>,
         realtime_origin: Option<(&str, Option<u64>)>,
-    ) {
+    ) -> Option<TakeoverTransition> {
         let req_unlock = self
             .bodies
             .get_spec(body_id)
             .zip(self.bodies.handshake(body_id))
             .is_some_and(|(s, h)| self.effective_require_safety_unlock(&s, &h));
 
-        let Some((transitioned, stop_cmd, bound_bot, new_state)) = ({
+        {
             let mut sessions = self
                 .sessions
                 .write()
@@ -499,38 +498,43 @@ impl SessionCoordinator {
                     apply_human_takeover_release(session, req_unlock, realtime_origin)
                 }
             })
-        }) else {
-            return;
-        };
-
-        if let Some(cmd) = stop_cmd {
-            self.finalize_halt(body_id, Some(cmd), None).await;
         }
-        if transitioned {
+    }
+
+    pub(super) async fn deliver_takeover(&self, body_id: &str, transition: TakeoverTransition) {
+        let TakeoverTransition {
+            command,
+            bound_bot,
+            state: new_state,
+        } = transition;
+        let active = command.mode == BodyControlMode::Manual;
+        let revision = command.directive_revision;
+        self.send_stop_and_clear_work(body_id, command, None).await;
+        if self.current_revision_and_state(body_id).0 == revision {
             let change = if active {
                 EmbodiedSessionChangeKind::HumanTakeover
             } else {
                 EmbodiedSessionChangeKind::HumanReleased
             };
             self.emit_session_changed(body_id, change).await;
-            if let Some(bot_id) = bound_bot {
-                let msg = format!(
-                    "[Human control update]\nbody_id: {body_id}\nhuman_takeover: {active}\nstate: {new_state}"
-                );
-                let _ = self
-                    .host
-                    .bot_talk(
-                        &bot_id,
-                        vec![Part::text(msg)],
-                        if active {
-                            EscalationUrgency::Urgent.to_priority()
-                        } else {
-                            EscalationUrgency::Normal.to_priority()
-                        },
-                        None,
-                    )
-                    .await;
-            }
+        }
+        if let Some(bot_id) = bound_bot {
+            let msg = format!(
+                "[Human control update]\nbody_id: {body_id}\nhuman_takeover: {active}\nstate: {new_state}"
+            );
+            let _ = self
+                .host
+                .bot_talk(
+                    &bot_id,
+                    vec![Part::text(msg)],
+                    if active {
+                        EscalationUrgency::Urgent.to_priority()
+                    } else {
+                        EscalationUrgency::Normal.to_priority()
+                    },
+                    None,
+                )
+                .await;
         }
     }
 
@@ -575,13 +579,14 @@ impl SessionCoordinator {
 
         let body_ids = self.resolve_realtime_target_bodies(payload);
         for body_id in body_ids {
-            self.apply_human_takeover(
+            if let Some(transition) = self.apply_human_takeover(
                 &body_id,
                 active,
                 holder.as_deref(),
                 Some((rt_session_id, floor_epoch)),
-            )
-            .await;
+            ) {
+                self.deliver_takeover(&body_id, transition).await;
+            }
         }
     }
 

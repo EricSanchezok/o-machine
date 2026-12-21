@@ -23,4 +23,4 @@ The extension identified independent escalations using a Body, code, volatile re
 ## Guardrails
 
 - [Delivery integration tests](../../extensions/embodied/tests/integration/notifications.rs) seed prior keys, assert new notices in the Bot timeline, check physical hold independently and retry the same delivery. They also exercise long Body, dialogue and alert identifiers.
-- [Notification identity](../decisions/0054-embodied-notification-identity.md) separates new notices from producer retries. The existing [cooldown and reconnect scenarios](../../extensions/embodied/tests/integration/scenarios.rs) preserve both forms of suppression.
+- [Notification identity](../decisions/0054-embodied-notification-identity.md) separates new notices from producer retries. The existing [cooldown](../../extensions/embodied/tests/integration/scenarios/notifications.rs) and [reconnect](../../extensions/embodied/tests/integration/scenarios/dialogue.rs) scenarios preserve both forms of suppression.

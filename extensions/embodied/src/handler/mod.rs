@@ -16,8 +16,8 @@
 //! - Fast-path events (`Perception`, `MediaFrame`, `ControlAck`, `ExecuteAck`, `SenseResult`,
 //!   `ToolProgress`, `ToolResult`, `Dialogue`) execute immediately on `event_rx` with zero
 //!   outbound network/gateway I/O so `ws_server` never backpressures into a bidirectional deadlock.
-//! - Slow I/O events (`Connected` tail, `Disconnected` tail, `Emergency`/`Alert`/`HumanTakeover`/
-//!   `SafetyLockChanged`/`ExecutionStuck`) run on per-Body FIFO async workers.
+//! - Control transitions occur in transport order. Per-Body FIFO workers handle only their I/O
+//!   and the asynchronous tails of connection changes.
 
 mod control;
 mod doctor;
@@ -57,7 +57,7 @@ use crate::body::{BodyRegistry, BodyTransportEvent, InstallConnectionResult};
 use crate::cerebellum::CerebellumRegistry;
 use crate::config::EmbodiedRuntimeConfig;
 use crate::contract::{
-    AttachToolArgs, BodyEvent, BodyHandshake, BodySummary, DEFAULT_BEFORE_INFER_TIMEOUT_MS,
+    AttachToolArgs, BodyHandshake, BodySummary, DEFAULT_BEFORE_INFER_TIMEOUT_MS,
     DEFAULT_EMBODIED_GROUP, DetachToolArgs, EMBODIED_CONTROL_NAMESPACE, EmbodiedError,
     HOOK_EMBODIED_STATE, LABEL_EMBODIED_BODY, ListBodiesToolArgs, ObserveToolArgs, Result,
     SessionSnapshot, SetDirectiveToolArgs, StopToolArgs, TOOL_ATTACH, TOOL_DETACH,
@@ -66,7 +66,7 @@ use crate::contract::{
 };
 use crate::host_port::{EmbodiedHostPort, GatewayEmbodiedHostPort};
 use crate::layout::EmbodiedLayout;
-use crate::session::{DirectiveOutcome, SessionCoordinator};
+use crate::session::{BodyEventEffects, DirectiveOutcome, SessionCoordinator};
 use crate::vault::EmbodiedVault;
 
 const TRANSPORT_EVENT_QUEUE_CAP: usize = 512;
@@ -84,7 +84,8 @@ enum SlowBodyWork {
     },
     BodyEvent {
         body_id: String,
-        event: BodyEvent,
+        connection_id: u64,
+        effects: BodyEventEffects,
     },
     Disconnected {
         body_id: String,
@@ -657,8 +658,14 @@ requires: Vec::new(),
                     warn!(%body_id, %error, "could not recover interrupted activity");
                 }
             }
-            SlowBodyWork::BodyEvent { body_id, event } => {
-                self.sessions.on_body_event(&body_id, event).await;
+            SlowBodyWork::BodyEvent {
+                body_id,
+                connection_id,
+                effects,
+            } => {
+                if self.bodies.is_current_connection(&body_id, connection_id) {
+                    self.sessions.deliver_body_event(&body_id, effects).await;
+                }
             }
             SlowBodyWork::Disconnected {
                 body_id,
@@ -820,15 +827,13 @@ requires: Vec::new(),
                 if !self.bodies.is_current_connection(&body_id, connection_id) {
                     return;
                 }
-                if matches!(event, BodyEvent::Dialogue { .. }) {
-                    // Dialogue enqueue is pure in-memory into a dedicated dialogue worker.
-                    self.sessions.on_body_event(&body_id, event).await;
-                } else {
+                if let Some(effects) = self.sessions.admit_body_event(&body_id, &event) {
                     self.enqueue_slow_body_work(
                         &body_id,
                         SlowBodyWork::BodyEvent {
                             body_id: body_id.clone(),
-                            event,
+                            connection_id,
+                            effects,
                         },
                     );
                 }

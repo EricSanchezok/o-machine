@@ -206,3 +206,94 @@ async fn accepted_identifiers_fit_the_bot_inbox() -> TestResult {
     harness.shutdown().await;
     Ok(())
 }
+
+fn dialogue(sequence: u64, pending: bool) -> BodyEvent {
+    BodyEvent::Dialogue {
+        batch_id: format!("batch_{sequence}"),
+        pending,
+        lines: vec![Utterance {
+            sequence,
+            received_at_ms: 1_797_095_708_000,
+            channel: DialogueChannel::Public,
+            peer: None,
+            speaker: "Kai".to_owned(),
+            text: format!("message [{sequence}]"),
+            relevant: true,
+            scene: json!({}),
+        }],
+    }
+}
+
+#[tokio::test]
+async fn dialogue_recovers_after_queue_pressure_and_exhausted_retries() -> TestResult {
+    use crate::harness::{BarrierGate, coordination::simple_perception, inbox::StalledInbox};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempdir()?;
+    let mut storage = storage::StorageBundle::in_memory();
+    let (gate, entered, release) = BarrierGate::pair();
+    let inbox = Arc::new(StalledInbox {
+        inner: storage.events,
+        first_attempt: tokio::sync::Mutex::new(Some(gate)),
+        attempts: AtomicUsize::new(0),
+    });
+    storage.events = inbox.clone();
+    let harness =
+        EmbodiedHarness::start_with_storage(tmp.path(), EmbodiedRuntimeConfig::default(), storage)
+            .await?;
+    let id = "speaker";
+    let (body, bot) = attach(&harness, id).await?;
+    body.send_event(dialogue(1, false)).await?;
+    tokio::time::timeout(Duration::from_secs(3), entered).await??;
+    // While batch 1 is blocked, 2..=33 fit the FIFO and 34 must be retried later.
+    for seq in 2..=34 {
+        body.send_event(dialogue(seq, seq == 34)).await?;
+    }
+    body.send_perception(simple_perception(1, "FIFO barrier", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            harness
+                .admin
+                .embodied_session_inspect(id)
+                .await
+                .is_ok_and(|session| session.last_perception_sequence == 1)
+        })
+        .await
+    );
+    release.send(()).map_err(|()| "inbox gate closed")?;
+    expect_notice(&harness, &bot, "message [33]").await?;
+    assert_eq!(inbox.attempts.load(Ordering::Relaxed), 3);
+    body.send_event(dialogue(35, false)).await?;
+    expect_notice(&harness, &bot, "message [35]").await?;
+    let count = |events: &[proto::event::Event], seq: u64| {
+        events
+            .iter()
+            .filter(|e| {
+                e.idempotency_key
+                    .as_ref()
+                    .is_some_and(|key| key.ends_with(&format!(":batch_{seq}")))
+            })
+            .count()
+    };
+    let events = harness.bot_events(&bot).await?;
+    assert_eq!(count(&events, 1), 0);
+    assert_eq!(count(&events, 34), 0);
+
+    for seq in [34, 1] {
+        body.send_event(dialogue(seq, seq == 34)).await?;
+        expect_notice(&harness, &bot, &format!("message [{seq}]")).await?;
+    }
+    // A second replay must not create a new Bot message.
+    for seq in [34, 1, 36] {
+        body.send_event(dialogue(seq, seq == 34)).await?;
+    }
+    expect_notice(&harness, &bot, "message [36]").await?;
+    let events = harness.bot_events(&bot).await?;
+    assert_eq!(count(&events, 1), 1);
+    assert_eq!(count(&events, 34), 1);
+    body.disconnect().await;
+    harness.shutdown().await;
+    Ok(())
+}

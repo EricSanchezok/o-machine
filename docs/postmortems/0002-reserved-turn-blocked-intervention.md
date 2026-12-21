@@ -22,5 +22,5 @@ The extension distinguished a physical call from a turn reservation but accepted
 
 ## Guardrails
 
-- [Scenario 21](../../extensions/embodied/tests/integration/scenarios.rs) holds an actuator and subsequent inference separately. It verifies continued exclusion during actuation, rejection of stale and inapplicable requests, resumption on the newest eligible observation and later halt.
+- [Handoff coverage](../../extensions/embodied/tests/integration/handoff.rs) holds an actuator and subsequent inference separately. It verifies continued exclusion during actuation, rejection of stale and inapplicable requests, resumption on the newest eligible observation and later halt.
 - [Ownership decision](../decisions/0052-embodied-directive-resumption.md) keeps the default reservation for multi-step work.

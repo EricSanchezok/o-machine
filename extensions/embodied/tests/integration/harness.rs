@@ -7,6 +7,9 @@
 
 #![allow(dead_code)]
 
+pub(crate) mod coordination;
+pub(crate) mod inbox;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::net::SocketAddr;
@@ -52,7 +55,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
-pub(crate) type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 pub(crate) const TINY_JPEG: &[u8] = b"\xff\xd8\xff\xe0\x00\x10JFIF_MOCK_FRAME\xff\xd9";
 
@@ -348,18 +351,25 @@ pub(crate) struct EmbodiedHarness {
 }
 
 impl EmbodiedHarness {
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn start(
         data_dir: &std::path::Path,
+        fallback_config: EmbodiedRuntimeConfig,
+    ) -> TestResult<Self> {
+        Self::start_with_storage(data_dir, fallback_config, StorageBundle::in_memory()).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn start_with_storage(
+        data_dir: &std::path::Path,
         mut fallback_config: EmbodiedRuntimeConfig,
-    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        bundle: StorageBundle,
+    ) -> TestResult<Self> {
         let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
         manifest.validate()?;
         let ext_id = manifest.default_extension_id()?;
         let ext_perms = manifest.bind_permissions(&ext_id)?;
         let ext_source = ext_id.source_id();
 
-        let bundle = StorageBundle::in_memory();
         let oracle = Arc::new(RecordingOracle::new());
         let kernel = Arc::new(Kernel::with_clock(
             KernelConfig::default(),

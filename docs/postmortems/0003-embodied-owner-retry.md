@@ -22,5 +22,5 @@ Only lease initialization was conditional on acquiring a new lease. Control sync
 
 ## Guardrails
 
-- [Scenario 21](../../extensions/embodied/tests/integration/scenarios.rs) executes on a simulated Body, repeats explicit and inferred attachment, completes a read over the same transport and checks control and projection counts. A subsequent decision must still execute under the same directive. Initial release, emergency stop and safety recovery remain independently exercised.
+- [Lease coverage](../../extensions/embodied/tests/integration/lease.rs) executes on a simulated Body, repeats explicit and inferred attachment, completes a read over the same transport and checks control and projection counts. A subsequent decision must still execute under the same directive. Initial release, emergency stop and safety recovery remain independently exercised.
 - [Lease decision](../decisions/0053-embodied-lease-retries.md) separates ownership reads from control transitions.

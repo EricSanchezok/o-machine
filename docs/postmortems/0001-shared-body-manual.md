@@ -20,4 +20,4 @@ The registry concatenated per-connection manuals into an extension-wide list. Th
 
 ## Guardrails
 
-The registry now publishes one copy of an identical manual and withholds conflicting definitions. The [two-connection integration test](../../extensions/embodied/tests/integration/scenarios.rs) checks that the remaining Body keeps its manual when its peer leaves.
+The registry now publishes one copy of an identical manual and withholds conflicting definitions. The [two-connection integration test](../../extensions/embodied/tests/integration/scenarios/agent_surface.rs) checks that the remaining Body keeps its manual when its peer leaves.

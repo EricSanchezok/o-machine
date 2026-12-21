@@ -775,6 +775,9 @@ impl BotSpawnRequest {
     }
 }
 
+/// Maximum UTF-8 byte length of a trimmed Bot inbox idempotency key.
+pub const MAX_BOT_IDEMPOTENCY_KEY_LEN: usize = 128;
+
 /// Request payload for Control Plane `"bot.talk"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

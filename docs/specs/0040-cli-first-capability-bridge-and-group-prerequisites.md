@@ -34,7 +34,7 @@ Let specialist Bots compose mounted capabilities from shell and Python scripts i
    - Adds `BodyHandshake.requires: Vec<InterfaceRequirement>` (merged with `embodied@1.0` `attach` via shared `effective_body_group_requires`), validates it alongside `tool.effect.validate_patterns()` via `proto::validate_capability_group_contracts`, and forwards it into dynamic `ext_embodied_b_<slug>` groups.
    - Adds `BodySkillSpec.files: Vec<BodySkillFileSpec>` so external Bodies can mount complete multi-file skill trees (`SKILL.md`, `references/*`, executable `scripts/*`) atomically uploaded with extension-inferred MIME types and lexicographical path ordering.
    - Maps `BodyToolPart::Json` to `Part::Data { kind: "untrusted_body_json", payload }` with bounded aggregate inline budgets and `Cancelled` error propagation while binary/JSON `BodyToolPart::Media` frames upload zero-Base64 to `/v1/blobs`.
-   - Uses `InvocationChannel` so `CliBridge` (`om-call`) calls never enter `BrainCallGuard` (preventing unread dialogue watermark corruption) and actuating `CliBridge` calls immediately restore `CerebellumActive` on completion instead of waiting for `BRAIN_TURN_YIELD_CAP_MS`; entering `BrainToolActive` cancels any in-flight Cerebellum step immediately.
+   - Uses `InvocationChannel` so `CliBridge` (`om-call`) calls never enter `BrainCallGuard` (preventing unread dialogue watermark corruption) and actuating `CliBridge` calls immediately restore `CerebellumActive` on completion instead of waiting for `MAX_TURN_RESERVATION_MS`; entering `BrainToolActive` cancels any in-flight Cerebellum step immediately.
 
 ## Plan
 
@@ -61,5 +61,5 @@ Let specialist Bots compose mounted capabilities from shell and Python scripts i
 - Proto contract & alias invariants: [capability.rs](../../crates/proto/tests/unit/capability.rs), [wire.rs](../../crates/proto/tests/unit/wire.rs)
 - Kernel prerequisite pruning, `CliOnly` enforcement, and `CapabilityInvoke` ACL: [capability.rs](../../crates/kernel/tests/integration/capability.rs), [gateway.rs](../../crates/kernel/tests/integration/gateway.rs)
 - Workspace `om-call` UDS bridge, CLI ergonomics, Seatbelt E2E, `--blob-file`/`--save-blobs`, `notify_on_exit`, `proc(wait_ms)` dedup, immediate kill revocation & rate limits: [call_bridge.rs](../../extensions/workspace/tests/integration/call_bridge.rs), [call_bridge.rs (unit)](../../extensions/workspace/tests/unit/call_bridge.rs)
-- Embodied `BodyHandshake.requires` + `CliOnly` forwarding and out-of-turn S1 non-interference: [contract_and_config.rs](../../extensions/embodied/tests/unit/contract_and_config.rs), [scenarios.rs](../../extensions/embodied/tests/integration/scenarios.rs)
+- Embodied `BodyHandshake.requires` + `CliOnly` forwarding and out-of-turn S1 non-interference: [contract_and_config.rs](../../extensions/embodied/tests/unit/contract_and_config.rs), [grants.rs](../../extensions/embodied/tests/integration/scenarios/grants.rs)
 - Architectural decision rationale & standalone-CLI boundary: [ADR 0046](../decisions/0046-cli-first-capability-bridge-and-group-prerequisites.md)

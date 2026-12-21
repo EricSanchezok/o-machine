@@ -24,7 +24,7 @@ Eliminate cognitive friction and Agent-Native surface violations across the univ
 
 ## Plan
 
-Update `extensions/embodied/src/{handler/mod.rs, body/skills_sync.rs, body/registry.rs, body/rpc.rs, session/mod.rs, session/observe.rs, session/escalation_dispatch.rs}` and cover all invariants with integration tests.
+Update `extensions/embodied/src/{handler/mod.rs, body/skills_sync.rs, body/registry.rs, body/rpc.rs, session/mod.rs, session/directive.rs, session/observe.rs, session/escalation_dispatch.rs}` and cover all invariants with integration tests.
 
 ## Verification
 
@@ -35,5 +35,5 @@ Update `extensions/embodied/src/{handler/mod.rs, body/skills_sync.rs, body/regis
 
 ## Evidence
 
-- Integration tests for single-body zero-arg `attach({})`, `media_streams` & nested `directive_params_schema` projection, dynamic group static `instructions`, actionable `set_directive` validation diagnostics, and 16 KiB merged tool output + `BodyToolPart::Media` blob bridging: [scenarios.rs](../../extensions/embodied/tests/integration/scenarios.rs)
+- Integration tests for single-body zero-arg `attach({})`, `media_streams` & nested `directive_params_schema` projection, dynamic group static `instructions`, actionable `set_directive` validation diagnostics, and 16 KiB merged tool output + `BodyToolPart::Media` blob bridging: [agent_surface.rs](../../extensions/embodied/tests/integration/scenarios/agent_surface.rs)
 - Decision rationale: [ADR 0039](../decisions/0039-agent-native-embodied-surface-and-static-body-context.md)

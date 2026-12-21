@@ -46,7 +46,7 @@ const MAX_RECENT_RELEVANT_UTTERANCES: usize = 16;
 const PENDING_DIALOGUE_TTL_MS: i64 = 5_000;
 /// Maximum safety ceiling for Turn-Scoped Brain Yield between consecutive mutating domain tools
 /// inside a single active Brain turn before System-1 automatically resumes.
-pub(super) const BRAIN_TURN_YIELD_CAP_MS: i64 = 25_000;
+pub(super) const MAX_TURN_RESERVATION_MS: i64 = 25_000;
 
 /// Pre-commit dialogue interruption snapshot returned when newer relevant speech or a pending
 /// tail arrived after the Brain's current inference step began.
@@ -55,13 +55,17 @@ pub(super) struct DialogueInterrupt {
     pub(super) pending: bool,
 }
 
-/// Per-Body monotonic dialogue watermark state synchronized causally with `bot_talk` (`enqueued_seq`),
+/// Per-Body monotonic dialogue watermark state synchronized causally with `bot_talk` (`last_accepted_by_inbox_seq`),
 /// `BeforeInfer`, and concurrent Brain tool batches (`active_brain_calls`).
 #[derive(Debug, Default)]
 pub(super) struct DialogueWatermarkState {
-    latest_seq: Option<u64>,
+    last_received_seq: Option<u64>,
+    /// Only failed deliveries can be retried. Store sequence bounds, never message bodies.
+    retry_batches: BTreeMap<String, (u64, u64)>,
+    /// Under sustained overload, defer deduplication to the inbox's stable batch keys.
+    retry_from_seq: Option<u64>,
     pub(super) latest_relevant_seq: u64,
-    pub(super) enqueued_seq: u64,
+    pub(super) last_accepted_by_inbox_seq: u64,
     pub(super) brain_seen_seq: u64,
     pub(super) deferred_seen_seq: u64,
     pub(super) active_brain_calls: usize,
@@ -74,14 +78,29 @@ impl DialogueWatermarkState {
     /// Delivery can retry a batch after its tail. Only a new line can change pending state.
     pub(super) fn record_batch<'a>(
         &mut self,
+        batch_id: &str,
         lines: &'a [Utterance],
         pending: bool,
         now_ms: i64,
-    ) -> Option<(&'a [Utterance], u64)> {
-        let offset = lines.partition_point(|line| Some(line.sequence) <= self.latest_seq);
+    ) -> Option<&'a [Utterance]> {
+        let offset = lines.partition_point(|line| Some(line.sequence) <= self.last_received_seq);
         let fresh = &lines[offset..];
-        let max_seq = fresh.last()?.sequence;
-        self.latest_seq = Some(max_seq);
+        let max_seq = lines.last()?.sequence;
+        if fresh.is_empty() {
+            // A replay may follow a newer tail. It must not re-open pending,
+            // advance the step gate, or expose a pre-lease prefix.
+            let first = if let Some(&(first, last)) = self.retry_batches.get(batch_id) {
+                if last != max_seq {
+                    return None;
+                }
+                first
+            } else {
+                self.retry_from_seq?
+            };
+            let retry = &lines[lines.partition_point(|line| line.sequence < first)..];
+            return (!retry.is_empty()).then_some(retry);
+        }
+        self.last_received_seq = Some(max_seq);
         for line in fresh {
             if line.relevant {
                 self.latest_relevant_seq = self.latest_relevant_seq.max(line.sequence);
@@ -93,18 +112,28 @@ impl DialogueWatermarkState {
         }
         self.pending = pending;
         self.pending_since_ms = pending.then_some(now_ms);
-        Some((fresh, max_seq))
+        Some(fresh)
     }
 
-    pub(super) fn mark_enqueued(&mut self, max_seq: u64) {
-        self.enqueued_seq = self.enqueued_seq.max(max_seq);
+    pub(super) fn mark_delivery_failed(&mut self, batch_id: &str, first: u64, last: u64) {
+        if self.retry_batches.len() < super::dialogue::DIALOGUE_QUEUE_CAPACITY {
+            self.retry_batches
+                .insert(batch_id.to_owned(), (first, last));
+        } else {
+            self.retry_from_seq = Some(self.retry_from_seq.map_or(first, |seq| seq.min(first)));
+        }
+    }
+
+    pub(super) fn mark_accepted_by_inbox(&mut self, batch_id: &str, max_seq: u64) {
+        self.retry_batches.remove(batch_id);
+        self.last_accepted_by_inbox_seq = self.last_accepted_by_inbox_seq.max(max_seq);
     }
 
     pub(super) fn on_before_infer(&mut self) {
         if self.active_brain_calls == 0 {
             self.brain_seen_seq = self
                 .brain_seen_seq
-                .max(self.enqueued_seq)
+                .max(self.last_accepted_by_inbox_seq)
                 .max(self.deferred_seen_seq);
         }
     }
@@ -162,9 +191,11 @@ impl DialogueWatermarkState {
     /// Synchronizes watermark baseline when a new Bot lease attaches to an already-connected Body
     /// without rolling backwards below the Body's live sequence.
     pub(super) fn reset_for_new_lease(&mut self) {
-        let baseline = self.latest_seq.unwrap_or_default();
+        let baseline = self.last_received_seq.unwrap_or_default();
+        self.retry_batches.clear();
+        self.retry_from_seq = None;
         self.latest_relevant_seq = baseline;
-        self.enqueued_seq = baseline;
+        self.last_accepted_by_inbox_seq = baseline;
         self.brain_seen_seq = baseline;
         self.deferred_seen_seq = baseline;
         self.active_brain_calls = 0;
@@ -186,6 +217,19 @@ pub(super) struct LastDispatchedChunk {
     pub(super) last_latency_ms: u64,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum ReservationRelease {
+    Unchanged,
+    IdleOrLocked,
+    Resumed,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ControlProgress {
+    pub(super) acknowledged_revision: u64,
+    pub(super) connection_generation: u64,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct BodySession {
     pub(super) state: SessionState,
@@ -198,8 +242,10 @@ pub(super) struct BodySession {
     pub(super) body_safety_locked: bool,
     /// Operator emergency stop latch (never clearable by Body `HumanTakeover { active: false }`).
     pub(super) operator_emergency_stop: bool,
-    pub(super) last_used_cerebellum_id: Option<String>,
+    pub(super) active_cerebellum_id: Option<String>,
     pub(super) remote_session_id: String,
+    /// Serialize all access to the one work record across assignment, halt and reconnect.
+    pub(super) work_io: Arc<tokio::sync::Mutex<()>>,
     pub(super) directive_revision: u64,
     pub(super) directive: Option<Directive>,
     /// `true` when `directive` was synthesized from `BodyHandshake.default_activity` rather than
@@ -210,9 +256,9 @@ pub(super) struct BodySession {
     pub(super) execute_sequence: u64,
     pub(super) control_revision: u64,
     /// Monotonic `(acked_directive_revision, connection_generation)` updated on every
-    /// `body.control_ack` and bumped on connection reset so `finalize_halt` can await Body-side
+    /// `body.control_ack` and bumped on connection reset so `send_stop_and_wait_for_ack` can await Body-side
     /// control application without racing subsequent domain tool invocations.
-    pub(super) control_ack_tx: watch::Sender<(u64, u64)>,
+    pub(super) control_ack_tx: watch::Sender<ControlProgress>,
     pub(super) last_perception_sequence: u64,
     pub(super) last_perception_at_ms: Option<i64>,
     pub(super) last_perception_options_empty: bool,
@@ -232,11 +278,10 @@ pub(super) struct BodySession {
     pub(super) directive_timer_cancel: Option<CancelToken>,
     pub(super) next_tool_token_id: u64,
     pub(super) active_tool_cancels: BTreeMap<u64, CancelToken>,
-    pub(super) active_mutating_tools: BTreeSet<u64>,
-    pub(super) pre_tool_state: Option<SessionState>,
+    pub(super) active_physical_tools: BTreeSet<u64>,
     /// Start of the reservation between physical calls in the same Brain turn.
     /// Only a newer Body observation may request an early handoff.
-    pub(super) brain_turn_yield_since_ms: Option<i64>,
+    pub(super) turn_reservation_since_ms: Option<i64>,
     /// Tracks whether the bound specialist Bot is currently inside an active inference turn
     /// (`Some(true)` on `BotStatus::Running` / `BeforeInfer`, `Some(false)` on
     /// `BotStatus::Idle | Failed | Cancelled`, `None` before status signals are observed).
@@ -261,14 +306,15 @@ impl BodySession {
             operator_safety_locked: false,
             body_safety_locked: false,
             operator_emergency_stop: false,
-            last_used_cerebellum_id: None,
+            active_cerebellum_id: None,
+            work_io: Arc::default(),
             directive_revision: 0,
             directive: None,
             is_default_activity: false,
             step_sequence: 0,
             execute_sequence: 0,
             control_revision: 0,
-            control_ack_tx: watch::channel((0, 0)).0,
+            control_ack_tx: watch::channel(ControlProgress::default()).0,
             last_perception_sequence: 0,
             last_perception_at_ms: None,
             last_perception_options_empty: false,
@@ -284,9 +330,8 @@ impl BodySession {
             directive_timer_cancel: None,
             next_tool_token_id: 1,
             active_tool_cancels: BTreeMap::new(),
-            active_mutating_tools: BTreeSet::new(),
-            pre_tool_state: None,
-            brain_turn_yield_since_ms: None,
+            active_physical_tools: BTreeSet::new(),
+            turn_reservation_since_ms: None,
             bot_turn_active: None,
             last_action_chunk: None,
             axis_commits: BTreeMap::new(),
@@ -335,17 +380,19 @@ impl BodySession {
 
     pub(super) fn cancel_all_tools(&mut self) {
         let cancels = std::mem::take(&mut self.active_tool_cancels);
-        self.active_mutating_tools.clear();
-        self.pre_tool_state = None;
-        self.brain_turn_yield_since_ms = None;
+        self.active_physical_tools.clear();
+        self.turn_reservation_since_ms = None;
         for (_, tok) in cancels {
             tok.cancel();
         }
     }
 
     pub(super) fn start_default_activity(&mut self, intent: &str, now: i64) -> bool {
-        if self.is_safety_locked()
-            || self.state != SessionState::ReadyIdle
+        if self.active_cerebellum_id.is_none()
+            || self.is_safety_locked()
+            || !(self.state == SessionState::ReadyIdle
+                || (self.state == SessionState::BrainToolActive
+                    && !self.active_physical_tools.is_empty()))
             || self.bound_bot_id.is_none()
         {
             return false;
@@ -360,7 +407,7 @@ impl BodySession {
             expires_at_ms: None,
         });
         self.is_default_activity = true;
-        self.state = SessionState::CerebellumActive;
+        self.state = self.assigned_state();
         self.axis_commits.clear();
         self.steady_state.reset();
         self.escalation_gate.reset_for_new_directive();
@@ -394,8 +441,13 @@ impl BodySession {
             self.is_default_activity = false;
         }
         self.directive_revision = self.directive_revision.saturating_add(1);
-        self.state = next_state;
-        self.brain_turn_yield_since_ms = None;
+        self.state =
+            if next_state == SessionState::ReadyIdle && !self.active_physical_tools.is_empty() {
+                SessionState::BrainToolActive
+            } else {
+                next_state
+            };
+        self.turn_reservation_since_ms = None;
         self.axis_commits.clear();
         self.steady_state.reset();
         self.human_takeover_realtime_session_id = None;
@@ -412,8 +464,10 @@ impl BodySession {
         &mut self,
     ) -> (Option<(String, String)>, Arc<LatestPerceptionSlot>) {
         self.control_revision = 0;
-        let next_conn_gen = self.control_ack_tx.borrow().1.saturating_add(1);
-        let _ = self.control_ack_tx.send((0, next_conn_gen));
+        self.control_ack_tx.send_modify(|progress| {
+            progress.connection_generation = progress.connection_generation.saturating_add(1);
+            progress.acknowledged_revision = 0;
+        });
         self.last_perception_sequence = 0;
         self.last_perception_options_empty = false;
         self.dialogue.reset_connection();
@@ -433,41 +487,57 @@ impl BodySession {
             self.state = self.idle_or_locked_state();
         }
         let reset = self
-            .last_used_cerebellum_id
+            .active_cerebellum_id
             .clone()
             .map(|cid| (cid, self.remote_session_id.clone()));
         (reset, Arc::clone(&self.perception_slot))
     }
 
-    pub(super) fn brain_turn_yield_deadline(&self) -> Option<i64> {
-        self.brain_turn_yield_since_ms
-            .map(|start| start.saturating_add(BRAIN_TURN_YIELD_CAP_MS))
+    pub(super) fn turn_reservation_deadline_ms(&self) -> Option<i64> {
+        self.turn_reservation_since_ms
+            .map(|start| start.saturating_add(MAX_TURN_RESERVATION_MS))
     }
 
-    fn can_resume_directive(&self) -> bool {
-        self.directive.is_some()
+    fn has_bound_controller(&self) -> bool {
+        self.bound_bot_id.is_some()
+            && self
+                .directive
+                .as_ref()
+                .is_some_and(|d| d.directive_revision == self.directive_revision)
             && !self.is_safety_locked()
-            && (self.pre_tool_state == Some(SessionState::CerebellumActive)
-                || self.last_used_cerebellum_id.is_some())
+            && !self.operator_emergency_stop
+            && self.active_cerebellum_id.is_some()
     }
 
-    /// A turn can end, time out, or receive an explicit Body handoff. None
-    /// of these may release an in-flight tool, a hold, or a revoked assignment.
-    pub(super) fn release_brain_turn_yield(&mut self) -> bool {
-        if self.state != SessionState::BrainToolActive
-            || !self.active_mutating_tools.is_empty()
-            || self.brain_turn_yield_since_ms.take().is_none()
-        {
-            return false;
-        }
-        let resume = self.can_resume_directive();
-        self.pre_tool_state = None;
-        self.state = if resume {
+    /// Selecting an assignment never releases a physical call or a reserved turn.
+    pub(super) fn assigned_state(&self) -> SessionState {
+        if !self.active_physical_tools.is_empty() || self.turn_reservation_since_ms.is_some() {
+            SessionState::BrainToolActive
+        } else if self.has_bound_controller() {
             SessionState::CerebellumActive
         } else {
             self.idle_or_locked_state()
-        };
+        }
+    }
+
+    pub(super) fn can_dispatch(&self) -> bool {
         self.state == SessionState::CerebellumActive
+            && self.assigned_state() == SessionState::CerebellumActive
+    }
+
+    pub(super) fn release_turn_reservation(&mut self) -> ReservationRelease {
+        if self.state != SessionState::BrainToolActive
+            || !self.active_physical_tools.is_empty()
+            || self.turn_reservation_since_ms.take().is_none()
+        {
+            return ReservationRelease::Unchanged;
+        }
+        self.state = self.assigned_state();
+        if self.state == SessionState::CerebellumActive {
+            ReservationRelease::Resumed
+        } else {
+            ReservationRelease::IdleOrLocked
+        }
     }
 }
 
@@ -542,7 +612,7 @@ impl Drop for BrainCallGuard<'_> {
     }
 }
 
-/// RAII guard guaranteeing `active_tool_cancels`, `active_mutating_tools`, and
+/// RAII guard guaranteeing `active_tool_cancels`, `active_physical_tools`, and
 /// `SessionState::BrainToolActive` (with Turn-Scoped Yield when a Cerebellum directive is active)
 /// are released on normal completion, error, or future drop.
 pub(super) struct ToolLeaseGuard<'a> {
@@ -568,19 +638,17 @@ impl Drop for ToolLeaseGuard<'_> {
         // A cancellation request alone does not finish a sibling call. The
         // last physical guard owns the handoff, unless a stop retired it.
         if !self.suspends_cerebellum
-            || !session.active_mutating_tools.remove(&self.tool_token_id)
-            || !session.active_mutating_tools.is_empty()
+            || !session.active_physical_tools.remove(&self.tool_token_id)
+            || !session.active_physical_tools.is_empty()
             || session.state != SessionState::BrainToolActive
         {
             return;
         }
-        session.brain_turn_yield_since_ms = Some(now_ms);
         let reserve = self.invocation_channel == InvocationChannel::DirectTool
             && session.bot_turn_active != Some(false)
-            && session.can_resume_directive();
-        if !reserve {
-            session.release_brain_turn_yield();
-        }
+            && session.has_bound_controller();
+        session.turn_reservation_since_ms = reserve.then_some(now_ms);
+        session.state = session.assigned_state();
         // Wake for immediate dispatch or to arm the reservation deadline.
         session.perception_slot.wake();
     }
