@@ -448,3 +448,60 @@ fn cli_parser_covers_client_ready_core_surface() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn iroh_relay_env_resolution_and_secure_credential_endpoint_policy() -> TestResult {
+    use o_machine_cli::env::{
+        OMACHINE_IROH_RELAY_MODE, OMACHINE_IROH_RELAY_URLS, resolve_iroh_relay_from,
+    };
+    use o_machine_cli::target::{ConnectionTarget, TargetOptions};
+
+    let (default_mode, default_urls) = resolve_iroh_relay_from(|_| None)?;
+    assert_eq!(default_mode, proto::IrohRelayMode::Default);
+    assert!(default_urls.is_empty());
+
+    let (custom_mode, custom_urls) = resolve_iroh_relay_from(|k| match k {
+        OMACHINE_IROH_RELAY_MODE => Some("custom".to_owned()),
+        OMACHINE_IROH_RELAY_URLS => {
+            Some("https://RELAY-1.example.com/, https://relay-2.example.com".to_owned())
+        }
+        _ => None,
+    })?;
+    assert_eq!(custom_mode, proto::IrohRelayMode::Custom);
+    assert_eq!(
+        custom_urls,
+        vec![
+            "https://relay-1.example.com".to_owned(),
+            "https://relay-2.example.com".to_owned(),
+        ]
+    );
+
+    assert!(
+        resolve_iroh_relay_from(|k| match k {
+            OMACHINE_IROH_RELAY_MODE => Some("custom".to_owned()),
+            _ => None,
+        })
+        .is_err()
+    );
+    assert!(
+        resolve_iroh_relay_from(|k| match k {
+            OMACHINE_IROH_RELAY_MODE => Some("disabled".to_owned()),
+            OMACHINE_IROH_RELAY_URLS => Some("https://relay.example.com".to_owned()),
+            _ => None,
+        })
+        .is_err()
+    );
+
+    // `iroh://` endpoints are E2EE and pass credential resolution with `allow_insecure_http = false`.
+    let iroh_ep = "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?relay=https://relay.example.com";
+    let creds = ConnectionTarget::resolve_credentials(&TargetOptions {
+        cli_dir: std::path::PathBuf::from("/tmp/om-unused"),
+        machine: None,
+        endpoint: Some(iroh_ep.to_owned()),
+        token: Some("om1_secret_token".to_owned()),
+        allow_insecure_http: false,
+    })?;
+    assert_eq!(creds.endpoints, vec![iroh_ep.to_owned()]);
+    assert!(!creds.allow_insecure_http);
+    Ok(())
+}

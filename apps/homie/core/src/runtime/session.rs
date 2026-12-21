@@ -223,10 +223,17 @@ fn handle_data_event(
 
     match event {
         DataEvent::Connected { reconnected } => {
-            tracing::info!(reconnected, source_id, "oms data plane connected");
+            let live_transport = client.active_transport();
+            tracing::info!(
+                reconnected,
+                source_id,
+                transport = %live_transport,
+                "oms data plane connected"
+            );
             let (machine_snap, avatar_snap) = {
                 let mut guard = shared.write_state();
                 guard.connection = ConnectionState::Connected;
+                guard.transport = Some(live_transport.into());
                 guard.last_machine_error = None;
                 if reconnected {
                     shared.record_cue(&mut guard, AvatarCueKind::Reconnected);
@@ -258,6 +265,7 @@ fn handle_data_event(
                 } else {
                     ConnectionState::Offline
                 };
+                guard.transport = None;
                 guard.last_machine_error = Some(error);
                 guard.chat.clear_stream();
                 shared.record_cue(&mut guard, AvatarCueKind::Error);
@@ -278,6 +286,7 @@ fn handle_data_event(
             let (machine_snap, chat_snap, avatar_snap) = {
                 let mut guard = shared.write_state();
                 guard.connection = ConnectionState::Offline;
+                guard.transport = None;
                 guard.chat.clear_stream();
                 (
                     guard.machine_snapshot(),
@@ -663,6 +672,7 @@ fn handle_live_signal(
                 let (machine_snap, chat_snap, avatar_snap) = {
                     let mut guard = shared.write_state();
                     guard.connection = ConnectionState::Offline;
+                    guard.transport = None;
                     guard.last_machine_error = Some(format!(
                         "device token invalidated ({reason}); please re-pair"
                     ));

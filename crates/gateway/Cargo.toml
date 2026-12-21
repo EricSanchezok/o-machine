@@ -25,6 +25,7 @@ client = [
     "proto/cancel",
     "proto/verify",
     "dep:base64",
+    "dep:http",
     "dep:reqwest",
     "dep:rustls",
     "dep:sha2",
@@ -33,6 +34,21 @@ client = [
     "dep:futures-util",
     "dep:rand",
     "tokio/net",
+]
+iroh-server = [
+    "server",
+    "dep:iroh",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:sha2",
+    "dep:tower-service",
+]
+iroh-client = [
+    "client",
+    "dep:iroh",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
 ]
 
 [dependencies]
@@ -50,16 +66,24 @@ tracing.workspace = true
 axum = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+iroh = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true, features = ["aws_lc_rs"] }
 sha2 = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
+tower-service = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
 async-trait.workspace = true
+iroh.workspace = true
+iroh-relay.workspace = true
 kernel.workspace = true
 storage.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }

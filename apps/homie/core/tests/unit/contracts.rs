@@ -8,12 +8,13 @@ use o_machine_homie_core::HomieError;
 use o_machine_homie_core::contract::{
     ALL_IPC_COMMANDS, ALL_IPC_EVENTS, AvatarInteraction, BlobPresignOutput, BlobUploadItem,
     BlobUploadStage, BotMountedScope, BotProcessItem, ChatDeliveryState, DirectConnectInput,
-    ExtensionConfigPatchInput, IssuedPairingTicket, MachinePlaneAccess, OAuthLoopbackCallback,
-    OracleEffortOverridePatch, OracleModelOverridePatch, OracleProbeInput, OracleProviderPutInput,
-    OracleReasoningEffort, OracleWireProtocol, PairMachineInput, PairingAccessPreset,
+    ExtensionConfigPatchInput, IssuedPairingTicket, MachineConnectionTransport, MachinePlaneAccess,
+    OAuthLoopbackCallback, OracleEffortOverridePatch, OracleModelOverridePatch, OracleProbeInput,
+    OracleProviderPutInput, OracleReasoningEffort, OracleWireProtocol, PairMachineInput,
+    PairingAccessPreset,
 };
 use o_machine_homie_core::runtime::encode_qr_svg_path;
-use proto::PlaneAccess;
+use proto::{ConnectionTransport, PlaneAccess};
 use serde_json::json;
 
 use crate::TestResult;
@@ -229,6 +230,30 @@ fn tagged_enum_contracts_preserve_wire_tags() -> TestResult {
     assert_eq!(
         PairingAccessPreset::ControlOnly.to_plane_access(),
         PlaneAccess::CONTROL_ONLY
+    );
+    assert_eq!(
+        serde_json::to_value(MachineConnectionTransport::from(
+            ConnectionTransport::DirectHttps
+        ))?,
+        json!("direct_https")
+    );
+    assert_eq!(
+        serde_json::to_value(MachineConnectionTransport::from(
+            ConnectionTransport::DirectHttp
+        ))?,
+        json!("direct_http")
+    );
+    assert_eq!(
+        serde_json::to_value(MachineConnectionTransport::from(
+            ConnectionTransport::IrohDirect
+        ))?,
+        json!("iroh_direct")
+    );
+    assert_eq!(
+        serde_json::to_value(MachineConnectionTransport::from(
+            ConnectionTransport::IrohRelayed
+        ))?,
+        json!("iroh_relayed")
     );
     Ok(())
 }

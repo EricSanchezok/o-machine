@@ -13,15 +13,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use gateway::GatewayServer;
+use gateway::{
+    GatewayServer, IROH_ALPN, build_iroh_relay_mode, format_iroh_endpoint_uri,
+    format_iroh_endpoint_uri_from_addr,
+};
 use host::process::wait_os_shutdown_signal;
+use iroh::endpoint::presets;
 use kernel::gateway::{ControlNamespace, IdentitySink, PairingPolicy};
 use kernel::identity::{RecoveryKey, SigningKeySecret};
 use kernel::oracle::Oracle;
 use kernel::{Clock, Kernel, KernelError, StoreErrorKind, SystemClock};
-use proto::identity::{IdentityLog, SignedIdentityProfile};
+use proto::identity::{FieldPatch, IdentityLog, IdentityProfilePatch, SignedIdentityProfile};
 use proto::pairing::{PairingTicket, PairingTicketSummary};
-use proto::{MachineId, ORACLE_CONTROL_NAMESPACE};
+use proto::{IrohRelayMode, MachineId, ORACLE_CONTROL_NAMESPACE};
 use storage::{FsSecretStore, SecretMasterKey, StorageBundle};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -31,7 +35,7 @@ use crate::assembly::{
     PreflightReport, assemble_oracle, assemble_storage, preflight_for_custom_oracle,
     preflight_from_active_router,
 };
-use crate::config::{DaemonConfig, ExternalExtensionEntry};
+use crate::config::{DaemonConfig, ExternalExtensionEntry, IrohSection};
 use crate::env::{OMACHINE_SECRET_MASTER_KEY, SecretEnvOverlay};
 use crate::error::{Result, ServerError};
 use crate::extensions::{ExtensionHost, ExtensionHostConfig};
@@ -82,6 +86,7 @@ pub struct ServerDaemon {
     _instance_lock: InstanceLock,
     storage: StorageBundle,
     addr: SocketAddr,
+    iroh_endpoint_uri: Option<String>,
     machine_id: MachineId,
     shutdown_timeout: Duration,
     preflight: PreflightReport,
@@ -93,6 +98,7 @@ pub struct ServerDaemon {
     generated_recovery_key: Option<RecoveryKey>,
     kernel_task: Option<JoinHandle<kernel::Result<()>>>,
     server_task: Option<JoinHandle<gateway::Result<()>>>,
+    iroh_server_task: Option<JoinHandle<gateway::Result<()>>>,
 }
 
 impl ServerDaemon {
@@ -131,17 +137,14 @@ impl ServerDaemon {
         })?;
         let addr = listener.local_addr()?;
 
-        let advertised = resolve_advertised_endpoints(&opts.config, addr);
         let clock = SystemClock::shared();
         let keystore = Keystore::from_layout(&layout);
-        let outcome = keystore.load_or_init(clock.now_ms(), advertised.clone())?;
+        let prepared_net =
+            prepare_identity_and_iroh(&opts.config, addr, &keystore, clock.now_ms()).await?;
+        let iroh_endpoint_uri = prepared_net.iroh_endpoint_uri;
 
-        let master_key = resolve_secret_master_key(&layout)?;
-        let secret_store: Arc<dyn kernel::store::SecretStore> =
-            Arc::new(FsSecretStore::open(layout.secrets_dir(), master_key)?);
-        let storage = assemble_storage(&opts.config.storage, &layout, Arc::clone(&clock))
-            .await?
-            .with_secrets(Arc::clone(&secret_store));
+        let (storage, secret_store) =
+            open_storage_and_secrets(&opts.config, &layout, &clock).await?;
 
         let (oracle_impl, oracle_host, preflight) = resolve_oracle_and_host(
             &opts.config,
@@ -151,15 +154,13 @@ impl ServerDaemon {
             opts.oracle_override,
         )
         .await?;
-
-        let deps = storage.clone().into_kernel_deps(oracle_impl);
         let kernel = Arc::new(Kernel::with_clock(
             opts.config.to_kernel_config(),
             Arc::clone(&clock),
-            deps,
+            storage.clone().into_kernel_deps(oracle_impl),
         ));
-
-        let machine_id = install_identity_and_recover(&kernel, keystore, outcome.identity).await?;
+        let machine_id =
+            install_identity_and_recover(&kernel, keystore, prepared_net.identity).await?;
         mount_oracle_host(&kernel, oracle_host.as_ref())?;
         mount_host_control(
             &kernel,
@@ -168,8 +169,8 @@ impl ServerDaemon {
             oracle_host.as_ref(),
             &opts.config.extensions.external,
             self_ops_doctor_state,
+            iroh_endpoint_uri.clone(),
         )?;
-
         let extensions = mount_extension_host(
             &kernel,
             &storage,
@@ -179,10 +180,12 @@ impl ServerDaemon {
             clock,
             reserved_external_ids,
         )?;
-
-        let startup_pairing =
-            maybe_mint_startup_pairing(&kernel, opts.startup_pairing, advertised).await?;
-
+        let startup_pairing = maybe_mint_startup_pairing(
+            &kernel,
+            opts.startup_pairing,
+            prepared_net.pairing_endpoints,
+        )
+        .await?;
         // Register pre-validated external sidecar extension tokens STRICTLY AFTER
         // `maybe_mint_startup_pairing` so first-boot `AutoIfNoTokens` peer pairing QR is never
         // suppressed by pre-wired sidecars, and BEFORE the TCP listener begins serving requests.
@@ -190,31 +193,26 @@ impl ServerDaemon {
 
         let gateway_server =
             GatewayServer::new(Arc::clone(&kernel), opts.config.to_gateway_server_config());
-        let kernel_task = {
-            let runner = Arc::clone(&kernel);
-            tokio::spawn(async move { runner.run().await })
-        };
-        let server_task = {
-            let handle = gateway_server.clone();
-            tokio::spawn(async move { handle.serve_listener(listener).await })
-        };
-        let shutdown_timeout = Duration::from_secs(opts.config.server.shutdown_timeout_secs);
+        let tasks =
+            spawn_service_tasks(&kernel, &gateway_server, listener, prepared_net.iroh_bound);
         let daemon = Self {
             layout,
             _instance_lock: instance_lock,
             storage,
             addr,
+            iroh_endpoint_uri,
             machine_id,
-            shutdown_timeout,
+            shutdown_timeout: Duration::from_secs(opts.config.server.shutdown_timeout_secs),
             preflight,
             kernel,
             extensions,
             self_ops: None,
             gateway_server,
             startup_pairing,
-            generated_recovery_key: outcome.recovery_key,
-            kernel_task: Some(kernel_task),
-            server_task: Some(server_task),
+            generated_recovery_key: prepared_net.recovery_key,
+            kernel_task: Some(tasks.kernel),
+            server_task: Some(tasks.tcp_server),
+            iroh_server_task: tasks.iroh_server,
         };
         // Recover local extensions AFTER the gateway listener is accepting `/v1/extension` sockets;
         // cleanly tear down spawned tasks and storage if recovery or self-ops startup fails.
@@ -222,7 +220,14 @@ impl ServerDaemon {
             .activate_runtime_extensions(prepared_self_ops)
             .await?;
 
-        info!(%addr, machine_id = %daemon.machine_id, storage = daemon.preflight.storage_backend, workspace = %daemon.layout.workspace_dir().display(), "o-machine-server listening");
+        info!(
+            %addr,
+            iroh = daemon.iroh_endpoint_uri.as_deref().unwrap_or("disabled"),
+            machine_id = %daemon.machine_id,
+            storage = daemon.preflight.storage_backend,
+            workspace = %daemon.layout.workspace_dir().display(),
+            "o-machine-server listening"
+        );
 
         Ok(daemon)
     }
@@ -262,6 +267,13 @@ impl ServerDaemon {
     #[must_use]
     pub fn local_http_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Returns the active canonical `iroh://<endpoint_id>[?relay=...]` URI when `[server.iroh]` is enabled.
+    #[inline]
+    #[must_use]
+    pub fn iroh_endpoint_uri(&self) -> Option<&str> {
+        self.iroh_endpoint_uri.as_deref()
     }
 
     /// Returns the server's immutable cryptographic [`MachineId`].
@@ -320,24 +332,29 @@ impl ServerDaemon {
         self.extensions.shutdown().await;
 
         self.gateway_server.shutdown();
-        if let Some(mut task) = self.server_task.take() {
-            match tokio::time::timeout(self.shutdown_timeout, &mut task).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(err))) => {
-                    first_err.get_or_insert(ServerError::Gateway(err));
-                }
-                Ok(Err(join_err)) => {
-                    first_err.get_or_insert(ServerError::Config(format!(
-                        "gateway server task panicked during shutdown: {join_err}"
-                    )));
-                }
-                Err(_) => {
-                    warn!(
-                        timeout_secs = self.shutdown_timeout.as_secs(),
-                        "gateway server did not drain within shutdown timeout; aborting"
-                    );
-                    task.abort();
-                    let _ = task.await;
+        for (label, task_slot) in [
+            ("gateway TCP server", self.server_task.take()),
+            ("gateway Iroh server", self.iroh_server_task.take()),
+        ] {
+            if let Some(mut task) = task_slot {
+                match tokio::time::timeout(self.shutdown_timeout, &mut task).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(err))) => {
+                        first_err.get_or_insert(ServerError::Gateway(err));
+                    }
+                    Ok(Err(join_err)) => {
+                        first_err.get_or_insert(ServerError::Config(format!(
+                            "{label} task panicked during shutdown: {join_err}"
+                        )));
+                    }
+                    Err(_) => {
+                        warn!(
+                            timeout_secs = self.shutdown_timeout.as_secs(),
+                            "{label} did not drain within shutdown timeout; aborting"
+                        );
+                        task.abort();
+                        let _ = task.await;
+                    }
                 }
             }
         }
@@ -439,6 +456,9 @@ impl Drop for ServerDaemon {
         if let Some(task) = self.server_task.take() {
             task.abort();
         }
+        if let Some(task) = self.iroh_server_task.take() {
+            task.abort();
+        }
         if let Some(task) = self.kernel_task.take() {
             task.abort();
         }
@@ -460,6 +480,20 @@ fn resolve_loopback_endpoint(addr: SocketAddr) -> String {
         SocketAddr::V6(v6) => format!("http://[{}]:{}", v6.ip(), v6.port()),
         SocketAddr::V4(v4) => format!("http://{v4}"),
     }
+}
+
+async fn open_storage_and_secrets(
+    config: &DaemonConfig,
+    layout: &ServerLayout,
+    clock: &Arc<dyn Clock>,
+) -> Result<(StorageBundle, Arc<dyn kernel::store::SecretStore>)> {
+    let master_key = resolve_secret_master_key(layout)?;
+    let secret_store: Arc<dyn kernel::store::SecretStore> =
+        Arc::new(FsSecretStore::open(layout.secrets_dir(), master_key)?);
+    let storage = assemble_storage(&config.storage, layout, Arc::clone(clock))
+        .await?
+        .with_secrets(Arc::clone(&secret_store));
+    Ok((storage, secret_store))
 }
 
 fn resolve_secret_master_key(layout: &ServerLayout) -> Result<SecretMasterKey> {
@@ -541,11 +575,13 @@ fn mount_host_control(
     oracle_host: Option<&Arc<OracleHost>>,
     external_extensions: &[ExternalExtensionEntry],
     self_ops_state: SelfOpsDoctorState,
+    iroh_endpoint_uri: Option<String>,
 ) -> Result<()> {
     let live = crate::cli::ops::LiveDoctorContext {
         router: oracle_host.map(|host| host.router()),
         external_extensions: external_extensions.to_vec(),
         self_ops_state: Some(self_ops_state),
+        iroh_endpoint_uri,
     };
     let svc: Arc<dyn ControlNamespace> = Arc::new(
         HostControlService::new(
@@ -739,6 +775,185 @@ fn load_external_extensions(
         });
     }
     Ok((loaded, seen_ids))
+}
+
+const IROH_ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct PreparedIdentityAndIroh {
+    identity: crate::keystore::LoadedIdentity,
+    recovery_key: Option<RecoveryKey>,
+    pairing_endpoints: Vec<String>,
+    iroh_endpoint_uri: Option<String>,
+    iroh_bound: Option<(iroh::Endpoint, String, bool)>,
+}
+
+async fn prepare_identity_and_iroh(
+    config: &DaemonConfig,
+    addr: SocketAddr,
+    keystore: &Keystore,
+    now_ms: i64,
+) -> Result<PreparedIdentityAndIroh> {
+    let iroh_bound = if config.server.iroh.enabled {
+        Some(Box::pin(bind_iroh_endpoint(&config.server.iroh, keystore)).await?)
+    } else {
+        None
+    };
+    let iroh_endpoint_uri = iroh_bound.as_ref().map(|(_, uri, _)| uri.clone());
+    let mut advertised = resolve_advertised_endpoints(config, addr);
+    if let Some(uri) = &iroh_endpoint_uri {
+        advertised.push(uri.clone());
+    }
+    let outcome = keystore.load_or_init(now_ms, advertised.clone())?;
+    let identity =
+        keystore.sync_iroh_endpoint(outcome.identity, iroh_endpoint_uri.as_deref(), now_ms)?;
+    Ok(PreparedIdentityAndIroh {
+        identity,
+        recovery_key: outcome.recovery_key,
+        pairing_endpoints: advertised,
+        iroh_endpoint_uri,
+        iroh_bound,
+    })
+}
+
+struct SpawnedServiceTasks {
+    kernel: JoinHandle<kernel::Result<()>>,
+    tcp_server: JoinHandle<gateway::Result<()>>,
+    iroh_server: Option<JoinHandle<gateway::Result<()>>>,
+}
+
+fn spawn_service_tasks(
+    kernel: &Arc<Kernel>,
+    gateway_server: &GatewayServer,
+    listener: TcpListener,
+    iroh_bound: Option<(iroh::Endpoint, String, bool)>,
+) -> SpawnedServiceTasks {
+    let kernel_task = {
+        let runner = Arc::clone(kernel);
+        tokio::spawn(async move { runner.run().await })
+    };
+    let server_task = {
+        let handle = gateway_server.clone();
+        tokio::spawn(async move { handle.serve_listener(listener).await })
+    };
+    let iroh_server_task = iroh_bound.map(|(endpoint, initial_uri, needs_relay_sync)| {
+        if needs_relay_sync {
+            spawn_iroh_relay_profile_watcher(
+                endpoint.watch_addr(),
+                Arc::clone(kernel),
+                gateway_server.shutdown_token(),
+                initial_uri,
+            );
+        }
+        let handle = gateway_server.clone();
+        tokio::spawn(async move { handle.serve_iroh(endpoint).await })
+    });
+    SpawnedServiceTasks {
+        kernel: kernel_task,
+        tcp_server: server_task,
+        iroh_server: iroh_server_task,
+    }
+}
+
+async fn bind_iroh_endpoint(
+    cfg: &IrohSection,
+    keystore: &Keystore,
+) -> Result<(iroh::Endpoint, String, bool)> {
+    let raw_key = keystore.load_or_init_iroh_key()?;
+    let secret_key = iroh::SecretKey::from_bytes(&raw_key);
+    let relay_mode = build_iroh_relay_mode(cfg.relay_mode, &cfg.relay_urls)?;
+
+    let builder = if cfg.publish_discovery {
+        iroh::Endpoint::builder(presets::N0)
+    } else {
+        iroh::Endpoint::builder(presets::Minimal)
+    };
+    let endpoint = builder
+        .secret_key(secret_key)
+        .alpns(vec![IROH_ALPN.to_vec()])
+        .relay_mode(relay_mode)
+        .bind()
+        .await
+        .map_err(|err| ServerError::Config(format!("failed to bind Iroh QUIC endpoint: {err}")))?;
+
+    if cfg.relay_mode != IrohRelayMode::Disabled
+        && tokio::time::timeout(IROH_ONLINE_WAIT_TIMEOUT, endpoint.online())
+            .await
+            .is_err()
+    {
+        warn!(
+            timeout_secs = IROH_ONLINE_WAIT_TIMEOUT.as_secs(),
+            relay_mode = %cfg.relay_mode,
+            "Iroh home relay did not complete handshake before startup timeout; continuing asynchronously"
+        );
+    }
+
+    let (canonical_uri, needs_relay_sync) = match cfg.relay_mode {
+        IrohRelayMode::Disabled => (format_iroh_endpoint_uri(&endpoint.id(), &[])?, false),
+        IrohRelayMode::Custom => {
+            let live_addr = endpoint.addr();
+            if live_addr.relay_urls().next().is_some() {
+                (format_iroh_endpoint_uri_from_addr(&live_addr)?, false)
+            } else {
+                (
+                    format_iroh_endpoint_uri(&endpoint.id(), &cfg.relay_urls)?,
+                    false,
+                )
+            }
+        }
+        IrohRelayMode::Default => {
+            let live_addr = endpoint.addr();
+            let has_relay = live_addr.relay_urls().next().is_some();
+            (format_iroh_endpoint_uri_from_addr(&live_addr)?, !has_relay)
+        }
+    };
+
+    Ok((endpoint, canonical_uri, needs_relay_sync))
+}
+
+fn spawn_iroh_relay_profile_watcher(
+    mut watcher: impl iroh::Watcher<Value = iroh::EndpointAddr> + Send + 'static,
+    kernel: Arc<Kernel>,
+    shutdown: gateway::CancelToken,
+    initial_uri: String,
+) {
+    tokio::spawn(async move {
+        while let Some(Ok(addr)) = shutdown.run_until_cancelled(watcher.updated()).await {
+            if addr.relay_urls().next().is_none() {
+                continue;
+            }
+            let Ok(next_uri) = format_iroh_endpoint_uri_from_addr(&addr) else {
+                continue;
+            };
+            if next_uri == initial_uri {
+                continue;
+            }
+            let Ok(snapshot) = kernel.gateway().identity_snapshot(None) else {
+                break;
+            };
+            let mut endpoints: Vec<String> = snapshot
+                .profile
+                .profile
+                .endpoints
+                .into_iter()
+                .filter(|ep| !proto::is_iroh_endpoint(ep))
+                .collect();
+            endpoints.push(next_uri.clone());
+            let patch = IdentityProfilePatch {
+                display_name: FieldPatch::Unchanged,
+                handle: FieldPatch::Unchanged,
+                endpoints: Some(endpoints),
+            };
+            match kernel.gateway().update_identity_profile(patch).await {
+                Ok(_) => {
+                    info!(iroh_uri = %next_uri, "updated signed identity profile with resolved Iroh home relay");
+                    break;
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to update identity profile with resolved Iroh relay");
+                }
+            }
+        }
+    });
 }
 
 fn register_external_extensions(

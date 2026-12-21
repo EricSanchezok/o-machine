@@ -119,7 +119,7 @@ export function MachineConnectForm({ onSuccess }: MachineConnectFormProps) {
           <Input
             value={endpoint}
             onChange={(ev) => setEndpoint(ev.target.value)}
-            placeholder="https://host:8443"
+            placeholder="https://host:8443 或 iroh://..."
             autoComplete="off"
             disabled={busy}
             className="h-8 font-mono text-xs"

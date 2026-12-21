@@ -225,6 +225,23 @@ fn secure_or_loopback_endpoint_guardrail_distinguishes_tls_and_loopback() {
     assert!(is_secure_or_loopback_endpoint("http://localhost:8080"));
     assert!(is_secure_or_loopback_endpoint("ws://[::1]:8080"));
     assert!(is_secure_or_loopback_endpoint("  https://a.test/api "));
+    let valid_iroh = "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?relay=https://relay.example.com";
+    assert!(is_secure_or_loopback_endpoint(valid_iroh));
+    assert!(!is_secure_or_loopback_endpoint("iroh://not-hex"));
+    assert_eq!(
+        normalize_endpoint_url(
+            "IROH://0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF?relay=https://RELAY.EXAMPLE.COM/"
+        )
+        .ok()
+        .as_deref(),
+        Some(valid_iroh)
+    );
+    assert_eq!(
+        build_ws_url(valid_iroh, "/v1/data?kind=cli")
+            .ok()
+            .as_deref(),
+        Some("ws://iroh.invalid/v1/data?kind=cli")
+    );
 
     assert!(!is_secure_or_loopback_endpoint("http://203.0.113.5:8080"));
     assert!(!is_secure_or_loopback_endpoint("http://om.example.com"));

@@ -14,8 +14,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use oracle::{MediaPolicy, ModelOverride, RetryPolicy, WireProtocol};
-use proto::ReasoningEffort;
 use proto::runtime::{ExtensionInferenceGuardrails, ForegroundConcurrencyConfig};
+use proto::{IrohRelayMode, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::WORKSPACE_DIR_NAME;
@@ -117,6 +117,29 @@ fn is_default_rate_limit(r: &RateLimitSection) -> bool {
     r == &RateLimitSection::default()
 }
 
+/// `[server.iroh]` sub-section configuring optional QUIC NAT-traversal transport (`iroh://`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrohSection {
+    /// Enable the secondary Iroh QUIC transport listener (`false` by default — strictly opt-in).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Relay server strategy (`"default"` | `"custom"` | `"disabled"`).
+    #[serde(default)]
+    pub relay_mode: IrohRelayMode,
+    /// Explicit relay server URLs (required when `relay_mode = "custom"`, max 4, `https://` or loopback `http://`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relay_urls: Vec<String>,
+    /// Publish this server's `EndpointId` to n0 public Pkarr/DNS discovery (`false` by default for
+    /// privacy; pairing tickets embed explicit relay hints so clients connect without global DNS).
+    #[serde(default)]
+    pub publish_discovery: bool,
+}
+
+fn is_default_iroh(iroh: &IrohSection) -> bool {
+    iroh == &IrohSection::default()
+}
+
 /// `[server]` section in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +160,9 @@ pub struct ServerSection {
     /// Public-endpoint and auth-failure token-bucket rate limiting thresholds.
     #[serde(default, skip_serializing_if = "is_default_rate_limit")]
     pub rate_limit: RateLimitSection,
+    /// Optional Iroh QUIC NAT-traversal listener configuration (`[server.iroh]`).
+    #[serde(default, skip_serializing_if = "is_default_iroh")]
+    pub iroh: IrohSection,
     /// WebSocket Ping heartbeat interval in seconds (`20` default).
     #[serde(default = "default_ping_secs")]
     pub ping_interval_secs: u64,
@@ -162,6 +188,7 @@ impl Default for ServerSection {
             cors_allowed_origins: None,
             trusted_proxies: Vec::new(),
             rate_limit: RateLimitSection::default(),
+            iroh: IrohSection::default(),
             ping_interval_secs: default_ping_secs(),
             pong_timeout_secs: default_pong_secs(),
             max_blob_upload_mb: default_max_blob_mb(),

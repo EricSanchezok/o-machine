@@ -15,7 +15,7 @@ use proto::{MachineId, SourceId};
 use sdk::{ClientConfig, GatewayError, OMachineClient, is_secure_or_loopback_endpoint};
 use zeroize::Zeroizing;
 
-use crate::env::{OMACHINE_SOURCE_ID, process_var};
+use crate::env::{OMACHINE_SOURCE_ID, process_var, resolve_iroh_relay};
 use crate::error::{CliError, Result};
 use crate::layout::ClientLayout;
 use crate::store::MachineStore;
@@ -151,6 +151,7 @@ impl ConnectionTarget {
     pub fn resolve(opts: &TargetOptions) -> Result<Self> {
         let endpoint = normalize_opt(opts.endpoint.as_deref());
         let token = normalize_opt(opts.token.as_deref());
+        let (iroh_relay_mode, iroh_relay_urls) = resolve_iroh_relay()?;
 
         match (endpoint, token) {
             (Some(ep), Some(tok)) => {
@@ -161,6 +162,8 @@ impl ConnectionTarget {
                 let endpoints = split_endpoints(ep)?;
                 let mut cfg = ClientConfig::with_endpoints(endpoints, tok);
                 cfg.allow_insecure_http = opts.allow_insecure_http;
+                cfg.iroh_relay_mode = iroh_relay_mode;
+                cfg.iroh_relay_urls = iroh_relay_urls;
                 let client = OMachineClient::new(cfg)?;
                 let machine_label = client.active_endpoint();
                 Ok(Self {
@@ -189,6 +192,8 @@ impl ConnectionTarget {
                 cfg.allow_insecure_http =
                     opts.allow_insecure_http || loaded.profile.allow_insecure_http;
                 cfg.known_profile_version = loaded.profile.profile_version;
+                cfg.iroh_relay_mode = iroh_relay_mode;
+                cfg.iroh_relay_urls = iroh_relay_urls;
                 let hook_store = store.clone();
                 let hook_alias = loaded.name.clone();
                 cfg.on_identity_updated = Some(Arc::new(move |signed, effective_endpoints| {
@@ -246,7 +251,7 @@ fn filter_credentials_endpoints(
     if allowed.is_empty() {
         return Err(CliError::Gateway(GatewayError::InsecureEndpoint(format!(
             "refusing to pass credentials to companion CLI over non-loopback plaintext endpoint '{sample}'; \
-             use HTTPS/WSS or pass --allow-insecure-http"
+             use HTTPS/WSS/iroh:// or pass --allow-insecure-http"
         ))));
     }
     Ok(allowed)

@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use proto::PlaneAccess;
+use proto::{ConnectionTransport, PlaneAccess};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -30,6 +30,31 @@ pub enum ConnectionState {
     Reconnecting,
     /// Explicitly offline or stopped after a non-retryable auth/revocation failure.
     Offline,
+}
+
+/// Live transport path carrying traffic to the active O-Machine server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineConnectionTransport {
+    /// Direct HTTPS/WSS transport over TCP/TLS.
+    DirectHttps,
+    /// Direct plaintext HTTP/WS transport (loopback or explicit opt-in).
+    DirectHttp,
+    /// End-to-end encrypted direct QUIC P2P transport over Iroh.
+    IrohDirect,
+    /// End-to-end encrypted QUIC transport routed through an Iroh relay.
+    IrohRelayed,
+}
+
+impl From<ConnectionTransport> for MachineConnectionTransport {
+    fn from(transport: ConnectionTransport) -> Self {
+        match transport {
+            ConnectionTransport::DirectHttps => Self::DirectHttps,
+            ConnectionTransport::DirectHttp => Self::DirectHttp,
+            ConnectionTransport::IrohDirect => Self::IrohDirect,
+            ConnectionTransport::IrohRelayed => Self::IrohRelayed,
+        }
+    }
 }
 
 /// Non-secret summary of the three-plane permissions granted to a paired device or ticket.
@@ -82,6 +107,9 @@ pub struct MachineSummary {
 pub struct MachineSnapshot {
     /// Active connection state.
     pub connection: ConnectionState,
+    /// Live transport path for the active connection, or `None` when disconnected/unpaired.
+    #[serde(default)]
+    pub transport: Option<MachineConnectionTransport>,
     /// Name of the active paired machine profile, if any.
     pub active_machine: Option<String>,
     /// Ordered list of paired O-Machine server profiles.

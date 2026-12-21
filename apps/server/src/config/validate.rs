@@ -77,12 +77,18 @@ impl DaemonConfig {
                     "invalid server.advertised_endpoints '{raw}': {err}"
                 ))
             })?;
+            if proto::is_iroh_endpoint(&normalized) {
+                return Err(ServerError::Validation(format!(
+                    "server.advertised_endpoints must not contain manual iroh:// entry '{raw}'; enable [server.iroh] so oms manages its signed iroh:// endpoint automatically"
+                )));
+            }
             if !seen.insert(normalized.clone()) {
                 return Err(ServerError::Validation(format!(
                     "duplicate endpoint '{normalized}' in server.advertised_endpoints"
                 )));
             }
         }
+        self.validate_server_iroh()?;
 
         if let Some(origins) = &self.server.cors_allowed_origins {
             for origin in origins {
@@ -123,6 +129,44 @@ impl DaemonConfig {
             return Err(ServerError::Validation(
                 "server.shutdown_timeout_secs must be >= 1".to_owned(),
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_server_iroh(&self) -> Result<()> {
+        let iroh = &self.server.iroh;
+        if iroh.relay_urls.len() > proto::MAX_IROH_RELAY_URLS {
+            return Err(ServerError::Validation(format!(
+                "server.iroh.relay_urls has {} entries (maximum is {})",
+                iroh.relay_urls.len(),
+                proto::MAX_IROH_RELAY_URLS
+            )));
+        }
+        let mut seen_relays = BTreeSet::new();
+        for raw in &iroh.relay_urls {
+            let normalized = proto::validate_iroh_relay_url(raw).map_err(|err| {
+                ServerError::Validation(format!("invalid server.iroh.relay_urls '{raw}': {err}"))
+            })?;
+            if !seen_relays.insert(normalized.clone()) {
+                return Err(ServerError::Validation(format!(
+                    "duplicate relay URL '{normalized}' in server.iroh.relay_urls"
+                )));
+            }
+        }
+        match iroh.relay_mode {
+            proto::IrohRelayMode::Custom if iroh.relay_urls.is_empty() => {
+                return Err(ServerError::Validation(
+                    "server.iroh.relay_mode = 'custom' requires at least one URL in server.iroh.relay_urls"
+                        .to_owned(),
+                ));
+            }
+            proto::IrohRelayMode::Disabled if !iroh.relay_urls.is_empty() => {
+                return Err(ServerError::Validation(
+                    "server.iroh.relay_urls must be empty when server.iroh.relay_mode = 'disabled'"
+                        .to_owned(),
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }

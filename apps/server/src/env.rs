@@ -61,6 +61,14 @@ pub const OMACHINE_RATE_LIMIT_PAIR_REDEEM_PER_MIN: &str = "OMACHINE_RATE_LIMIT_P
 /// Overrides `[server.rate_limit].auth_failures_per_min`.
 pub const OMACHINE_RATE_LIMIT_AUTH_FAILURES_PER_MIN: &str =
     "OMACHINE_RATE_LIMIT_AUTH_FAILURES_PER_MIN";
+/// Overrides `[server.iroh].enabled` (`true`/`false`/`1`/`0`).
+pub const OMACHINE_IROH_ENABLED: &str = "OMACHINE_IROH_ENABLED";
+/// Overrides `[server.iroh].relay_mode` (`default`/`custom`/`disabled`).
+pub const OMACHINE_IROH_RELAY_MODE: &str = "OMACHINE_IROH_RELAY_MODE";
+/// Overrides `[server.iroh].relay_urls` (comma-separated relay URLs).
+pub const OMACHINE_IROH_RELAY_URLS: &str = "OMACHINE_IROH_RELAY_URLS";
+/// Overrides `[server.iroh].publish_discovery` (`true`/`false`/`1`/`0`).
+pub const OMACHINE_IROH_PUBLISH_DISCOVERY: &str = "OMACHINE_IROH_PUBLISH_DISCOVERY";
 /// Overrides `[storage].backend`.
 pub const OMACHINE_STORAGE_BACKEND: &str = "OMACHINE_STORAGE_BACKEND";
 /// Overrides `[workspace].dir`.
@@ -178,6 +186,34 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         default_hint: "20",
         sensitive: false,
         description: "Per-IP/subnet 401 failures per minute before early 429 shedding (0 disables)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_IROH_ENABLED,
+        scope: "[server.iroh]",
+        default_hint: "false",
+        sensitive: false,
+        description: "Enable optional Iroh QUIC NAT-traversal transport listener (true | false)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_IROH_RELAY_MODE,
+        scope: "[server.iroh]",
+        default_hint: "default",
+        sensitive: false,
+        description: "Iroh relay server mode (default | custom | disabled)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_IROH_RELAY_URLS,
+        scope: "[server.iroh]",
+        default_hint: "<empty>",
+        sensitive: false,
+        description: "Comma-separated custom Iroh relay HTTPS URLs (required when relay_mode=custom)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_IROH_PUBLISH_DISCOVERY,
+        scope: "[server.iroh]",
+        default_hint: "false",
+        sensitive: false,
+        description: "Publish server EndpointId to n0 public Pkarr/DNS discovery (true | false)",
     },
     EnvVarSpec {
         name: OMACHINE_STORAGE_BACKEND,
@@ -461,6 +497,7 @@ pub fn apply_env_overrides_from(
         cfg.server.rate_limit.auth_failures_per_min =
             parse_env_u32(OMACHINE_RATE_LIMIT_AUTH_FAILURES_PER_MIN, &raw_auth)?;
     }
+    apply_iroh_env_overrides(&mut cfg.server.iroh, &lookup)?;
     if let Some(backend) = lookup(OMACHINE_STORAGE_BACKEND) {
         cfg.storage = StorageSection::from_backend_name(&backend)
             .map_err(|msg| ServerError::Config(format!("{OMACHINE_STORAGE_BACKEND}: {msg}")))?;
@@ -524,6 +561,32 @@ pub fn apply_env_overrides_from(
     }
     apply_extension_env_overrides(&mut cfg.extensions, &lookup)?;
     apply_self_ops_env_overrides(&mut cfg.self_ops, &lookup)?;
+    Ok(())
+}
+
+fn apply_iroh_env_overrides(
+    iroh: &mut crate::config::IrohSection,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    if let Some(raw_iroh) = lookup(OMACHINE_IROH_ENABLED) {
+        iroh.enabled = parse_env_bool(OMACHINE_IROH_ENABLED, &raw_iroh)?;
+    }
+    if let Some(raw_mode) = lookup(OMACHINE_IROH_RELAY_MODE) {
+        iroh.relay_mode = raw_mode
+            .parse::<proto::IrohRelayMode>()
+            .map_err(|err| ServerError::Config(format!("{OMACHINE_IROH_RELAY_MODE}: {err}")))?;
+    }
+    if let Some(raw_urls) = lookup(OMACHINE_IROH_RELAY_URLS) {
+        iroh.relay_urls = raw_urls
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(raw_pub) = lookup(OMACHINE_IROH_PUBLISH_DISCOVERY) {
+        iroh.publish_discovery = parse_env_bool(OMACHINE_IROH_PUBLISH_DISCOVERY, &raw_pub)?;
+    }
     Ok(())
 }
 

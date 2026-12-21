@@ -14,6 +14,8 @@ message: string, };
 
 export type ConnectionState = "unpaired" | "connected" | "reconnecting" | "offline";
 
+export type MachineConnectionTransport = "direct_https" | "direct_http" | "iroh_direct" | "iroh_relayed";
+
 export type MachinePlaneAccess = {
 /**
  * Permits Data Plane conversation and event streaming (`WS /v1/data`).
@@ -67,6 +69,10 @@ export type MachineSnapshot = {
  * Active connection state.
  */
 connection: ConnectionState,
+/**
+ * Live transport path for the active connection, or `None` when disconnected/unpaired.
+ */
+transport: MachineConnectionTransport | null,
 /**
  * Name of the active paired machine profile, if any.
  */

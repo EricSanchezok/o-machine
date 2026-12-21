@@ -57,9 +57,14 @@ impl HomieRuntime {
         let machine_name =
             derive_machine_name(input.machine_name.as_deref(), hint, &existing.machines)?;
 
+        let endpoints = paired.client.endpoints();
+        let needs_insecure_http = input.allow_insecure_http
+            && endpoints
+                .iter()
+                .any(|ep| !sdk::is_secure_or_loopback_endpoint(ep));
         let profile = MachineProfile {
             machine_id: Some(paired.machine_id),
-            endpoints: paired.client.endpoints(),
+            endpoints,
             source_id: paired.source_id,
             device_label: paired.label,
             token_id: paired.token_id,
@@ -69,7 +74,7 @@ impl HomieRuntime {
             planes: paired.planes,
             paired_at_ms: chat::now_epoch_ms(),
             profile_version: paired.identity.profile.profile.version,
-            allow_insecure_http: input.allow_insecure_http,
+            allow_insecure_http: needs_insecure_http,
             workspace_extension_id: None,
         };
         let token = StoredToken::new(paired.token)?;
@@ -131,6 +136,10 @@ impl HomieRuntime {
         let machine_name =
             derive_machine_name(input.machine_name.as_deref(), hint, &existing.machines)?;
 
+        let needs_insecure_http = input.allow_insecure_http
+            && endpoints
+                .iter()
+                .any(|ep| !sdk::is_secure_or_loopback_endpoint(ep));
         let profile = MachineProfile {
             machine_id,
             endpoints,
@@ -143,7 +152,7 @@ impl HomieRuntime {
             planes: whoami.planes,
             paired_at_ms: chat::now_epoch_ms(),
             profile_version,
-            allow_insecure_http: input.allow_insecure_http,
+            allow_insecure_http: needs_insecure_http,
             workspace_extension_id: None,
         };
         let token = StoredToken::new(raw_token)?;

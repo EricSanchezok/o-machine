@@ -58,8 +58,11 @@ pub fn print_serve_dashboard(daemon: &ServerDaemon, config: &DaemonConfig) {
             config.kernel.default_model
         )
     };
-    let rows = vec![
-        ("Endpoint", daemon.local_http_url()),
+    let mut rows = vec![("Endpoint", daemon.local_http_url())];
+    if let Some(iroh_uri) = daemon.iroh_endpoint_uri() {
+        rows.push(("Iroh Endpoint", iroh_uri.to_owned()));
+    }
+    rows.extend([
         ("MachineId", daemon.machine_id().to_string()),
         ("Storage", storage_label),
         (
@@ -68,7 +71,7 @@ pub fn print_serve_dashboard(daemon: &ServerDaemon, config: &DaemonConfig) {
         ),
         ("Providers", providers_label),
         ("Logging", log_target),
-    ];
+    ]);
     println!("{}", render_header("Ready", mode));
     println!("{}", render_kv_table(&rows, mode));
 }

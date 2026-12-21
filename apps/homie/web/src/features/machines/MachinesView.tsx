@@ -15,6 +15,7 @@ import {
   TrashIcon,
 } from '@/design/icons';
 import {
+  Badge,
   Button,
   ConfirmDialog,
   Dialog,
@@ -29,6 +30,7 @@ import {
   machineHost,
   machineSubtitle,
   machineTitle,
+  transportLabel,
 } from '@/features/machines/formatMachine';
 import { MachineConnectForm } from '@/features/machines/MachineConnectForm';
 import { MachinePairingDialog } from '@/features/machines/MachinePairingDialog';
@@ -129,6 +131,14 @@ export function MachinesView() {
   const activeMachineItem = machine.machines.find((item) => item.active) ?? null;
   const activeDotTone = connectionDotTone(machine.connection);
   const activePulsing = machine.connection === 'connected' || machine.connection === 'reconnecting';
+  const activeTransportText =
+    machine.connection === 'connected' ? transportLabel(machine.transport) : null;
+  const activeTransportTone =
+    machine.transport === 'iroh_direct' || machine.transport === 'direct_https'
+      ? 'ok'
+      : machine.transport === 'iroh_relayed'
+        ? 'accent'
+        : 'neutral';
 
   return (
     <ScrollArea className="h-full" viewportClassName="px-6 py-5">
@@ -170,7 +180,14 @@ export function MachinesView() {
                     />
 
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-primary">{title}</p>
+                      <div className="flex items-center gap-2">
+                        <p className="truncate text-sm font-medium text-primary">{title}</p>
+                        {item.active && activeTransportText ? (
+                          <Badge tone={activeTransportTone} className="shrink-0">
+                            {activeTransportText}
+                          </Badge>
+                        ) : null}
+                      </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-2">
                         {subtitle ? (
                           <span className="truncate font-mono text-2xs text-muted">{subtitle}</span>

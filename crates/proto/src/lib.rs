@@ -31,6 +31,7 @@ pub mod skill;
 pub mod store;
 pub mod telemetry;
 pub mod time;
+pub mod transport;
 pub mod wire;
 
 pub use actor::Actor;
@@ -100,6 +101,11 @@ pub use policy::MountedScope;
 pub use signal::{
     CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, Signal, SignalChannel, SignalEmitReceipt,
     SignalEmitRequest, SignalFilter, SignalSpec, SignalSummary, SignalTopic, TokenRevocationReason,
+};
+pub use transport::{
+    ConnectionTransport, EndpointTransport, IROH_ALPN, IROH_ENDPOINT_ID_HEX_LEN, IROH_SCHEME,
+    IROH_URI_PREFIX, IrohEndpointUri, IrohRelayMode, MAX_IROH_RELAY_URL_BYTES, MAX_IROH_RELAY_URLS,
+    TransportUriError, classify_endpoint_transport, is_iroh_endpoint, validate_iroh_relay_url,
 };
 
 /// Dynamic JSON value shared across structured payloads and arguments.

@@ -585,3 +585,131 @@ async fn crash_after_identity_and_config_patch_preserves_both_and_blocks_offline
     daemon2.shutdown().await?;
     Ok(())
 }
+
+async fn spawn_offline_relay_server()
+-> Result<(String, iroh_relay::server::Server), Box<dyn std::error::Error>> {
+    use std::net::{Ipv4Addr, TcpListener as StdTcpListener};
+
+    use iroh_relay::server::{
+        RelayConfig as RelayServerConfig, RelayUrls, Server as RelayServer,
+        ServerConfig as RelayHostConfig,
+    };
+
+    let relay_listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let relay_addr = relay_listener.local_addr()?;
+    let relay_url = format!("http://{relay_addr}");
+    let mut relay_cfg = RelayServerConfig::from_http_listener(relay_listener)?;
+    relay_cfg.key_cache_capacity = Some(128);
+    relay_cfg.relay_urls = Some(RelayUrls::new([relay_url.parse()?])?);
+    let mut host_cfg = RelayHostConfig::default();
+    host_cfg.relay = Some(relay_cfg);
+    let server = RelayServer::spawn(host_cfg).await?;
+    Ok((relay_url, server))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iroh_transport_daemon_lifecycle_pairing_profile_sync_and_doctor() -> TestResult {
+    use gateway::{ConnectionTransport, DoctorStatus, IrohRelayMode};
+
+    let (relay_url, _relay_server) = spawn_offline_relay_server().await?;
+    let tmp = TempDir::new("iroh-lifecycle")?;
+    let mut cfg = durable_config();
+    cfg.server.iroh.enabled = true;
+    cfg.server.iroh.relay_mode = IrohRelayMode::Custom;
+    cfg.server.iroh.relay_urls = vec![relay_url.clone()];
+
+    // 1. First boot with Iroh enabled mints 0600 `iroh.key` and embeds `iroh://` in startup QR.
+    let daemon1 = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.0.clone(),
+        config: cfg.clone(),
+        startup_pairing: StartupPairingPolicy::AutoIfNoTokens,
+        oracle_override: Some(Arc::new(DummyOracle)),
+    })
+    .await?;
+    let iroh_uri = daemon1
+        .iroh_endpoint_uri()
+        .ok_or("expected active iroh_endpoint_uri")?
+        .to_owned();
+    assert!(proto::is_iroh_endpoint(&iroh_uri) && iroh_uri.contains(&relay_url));
+    let startup_ticket = &daemon1
+        .startup_pairing()
+        .ok_or("expected startup pairing ticket")?
+        .ticket;
+    assert!(startup_ticket.endpoints.iter().any(|ep| ep == &iroh_uri));
+
+    // Pair strictly over `iroh://` and verify live `host.doctor` reports active Iroh transport.
+    let mut iroh_only_ticket = startup_ticket.clone();
+    iroh_only_ticket.endpoints = vec![iroh_uri.clone()];
+    let paired = OMachineClient::pair(
+        &iroh_only_ticket,
+        PairOptions {
+            device_label: Some("Iroh Lifecycle Client".to_owned()),
+            device_kind: Some("cli".to_owned()),
+            iroh_relay_mode: IrohRelayMode::Custom,
+            iroh_relay_urls: vec![relay_url.clone()],
+            ..PairOptions::default()
+        },
+    )
+    .await?;
+    assert_eq!(paired.machine_id, *daemon1.machine_id());
+    assert!(matches!(
+        paired.client.active_transport(),
+        ConnectionTransport::IrohDirect | ConnectionTransport::IrohRelayed
+    ));
+    let doctor = paired.client.host().doctor().await?;
+    let iroh_check = doctor
+        .checks
+        .iter()
+        .find(|c| c.name == "iroh_transport")
+        .ok_or("missing iroh_transport check in live host.doctor")?;
+    assert_eq!(iroh_check.status, DoctorStatus::Pass);
+    assert!(iroh_check.summary.contains(&iroh_uri));
+    let initial_version = paired.identity.profile.profile.version;
+    daemon1.shutdown().await?;
+
+    // 2. Restart with Iroh still enabled -> same EndpointId & zero profile version churn.
+    let daemon2 = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.0.clone(),
+        config: cfg.clone(),
+        startup_pairing: StartupPairingPolicy::Never,
+        oracle_override: Some(Arc::new(DummyOracle)),
+    })
+    .await?;
+    assert_eq!(daemon2.iroh_endpoint_uri(), Some(iroh_uri.as_str()));
+    let mut re_cfg = gateway::ClientConfig::new(iroh_uri.clone(), paired.token.clone());
+    re_cfg.expected_machine_id = Some(daemon2.machine_id().clone());
+    re_cfg.iroh_relay_mode = IrohRelayMode::Custom;
+    re_cfg.iroh_relay_urls = vec![relay_url];
+    let snap2 = OMachineClient::new(re_cfg)?.identity().fetch(false).await?;
+    assert_eq!(snap2.profile.profile.version, initial_version);
+    daemon2.shutdown().await?;
+
+    // 3. Restart with Iroh disabled -> strips stale `iroh://` and bumps profile version.
+    cfg.server.iroh.enabled = false;
+    let daemon3 = ServerDaemon::start(DaemonStartOptions {
+        data_dir: tmp.0.clone(),
+        config: cfg,
+        startup_pairing: StartupPairingPolicy::Never,
+        oracle_override: Some(Arc::new(DummyOracle)),
+    })
+    .await?;
+    assert!(daemon3.iroh_endpoint_uri().is_none());
+    let snap3 = OMachineClient::new(gateway::ClientConfig::new(
+        daemon3.local_http_url(),
+        paired.token,
+    ))?
+    .identity()
+    .fetch(false)
+    .await?;
+    assert_eq!(snap3.profile.profile.version, initial_version + 1);
+    assert!(
+        snap3
+            .profile
+            .profile
+            .endpoints
+            .iter()
+            .all(|ep| !proto::is_iroh_endpoint(ep))
+    );
+    daemon3.shutdown().await?;
+    Ok(())
+}

@@ -162,9 +162,10 @@ async fn run_custom_prompts(
     config.storage = prompt_storage(&config.storage)?;
 
     let (display_name, handle) = prompt_identity(args)?;
-    let (bind, endpoints) = prompt_network(config)?;
+    let (bind, endpoints, iroh_enabled) = prompt_network(config)?;
     config.server.bind = bind;
     config.server.advertised_endpoints = endpoints;
+    config.server.iroh.enabled = iroh_enabled;
 
     let (log_format, log_file_enabled) = prompt_logging(config)?;
     config.logging.format = log_format;
@@ -254,7 +255,7 @@ fn prompt_identity(args: &InitArgs) -> Result<(Option<String>, Option<String>)> 
     Ok((trim_optional(&name_raw), trim_optional(&handle_raw)))
 }
 
-fn prompt_network(base: &DaemonConfig) -> Result<(String, Vec<String>)> {
+fn prompt_network(base: &DaemonConfig) -> Result<(String, Vec<String>, bool)> {
     let bind: String = cliclack::input("Listen address")
         .default_input(&base.server.bind)
         .validate(|raw: &String| {
@@ -277,7 +278,12 @@ fn prompt_network(base: &DaemonConfig) -> Result<(String, Vec<String>)> {
             .validate(|raw: &String| parse_endpoints_csv(raw).map(|_| ()))
             .interact()?;
     let endpoints = parse_endpoints_csv(&endpoints_raw).map_err(ServerError::Validation)?;
-    Ok((bind.trim().to_owned(), endpoints))
+    let iroh_enabled = cliclack::confirm(
+        "Enable Iroh QUIC NAT-traversal transport (connect behind NAT without a public IP)?",
+    )
+    .initial_value(base.server.iroh.enabled)
+    .interact()?;
+    Ok((bind.trim().to_owned(), endpoints, iroh_enabled))
 }
 
 fn prompt_logging(base: &DaemonConfig) -> Result<(LogFormat, bool)> {
@@ -457,6 +463,14 @@ fn render_review_table(review: &WizardReview<'_>) -> String {
                 "<auto>".to_owned()
             } else {
                 review.cfg.server.advertised_endpoints.join(", ")
+            },
+        ),
+        (
+            "Iroh Transport",
+            if review.cfg.server.iroh.enabled {
+                format!("enabled (relay_mode={})", review.cfg.server.iroh.relay_mode)
+            } else {
+                "off".to_owned()
             },
         ),
         (

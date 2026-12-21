@@ -25,6 +25,11 @@ pub use windows::validate_external_url;
 
 use std::process::ExitCode;
 
+use o_machine_homie_core::runtime::ProtocolBlobResponse;
+use tauri::http::header::{
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE, RANGE, X_CONTENT_TYPE_OPTIONS,
+};
 use tauri::{Manager as _, RunEvent};
 
 use crate::app::HomieAppState;
@@ -47,6 +52,25 @@ pub fn run() -> ExitCode {
 
     let builder = tauri::Builder::default()
         .manage(state)
+        .register_asynchronous_uri_scheme_protocol("om-blob", |ctx, request, responder| {
+            let runtime = ctx.app_handle().state::<HomieAppState>().runtime().clone();
+            let method = request.method().as_str().to_owned();
+            let raw_path = request.uri().path_and_query().map_or_else(
+                || request.uri().path().to_owned(),
+                |pq| pq.as_str().to_owned(),
+            );
+            let range_header = request
+                .headers()
+                .get(RANGE)
+                .and_then(|val| val.to_str().ok())
+                .map(str::to_owned);
+            tauri::async_runtime::spawn(async move {
+                let blob_resp = runtime
+                    .fetch_protocol_blob(&method, &raw_path, range_header.as_deref())
+                    .await;
+                responder.respond(build_protocol_blob_http_response(blob_resp));
+            });
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init());
@@ -120,4 +144,27 @@ pub fn run() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn build_protocol_blob_http_response(resp: ProtocolBlobResponse) -> tauri::http::Response<Vec<u8>> {
+    let mut builder = tauri::http::Response::builder()
+        .status(resp.status)
+        .header(CONTENT_TYPE, resp.content_type)
+        .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox");
+    if resp.accept_ranges {
+        builder = builder.header(ACCEPT_RANGES, "bytes");
+    }
+    if let Some(ref content_range) = resp.content_range {
+        builder = builder.header(CONTENT_RANGE, content_range);
+    }
+    if let Some(content_length) = resp.content_length {
+        builder = builder.header(CONTENT_LENGTH, content_length.to_string());
+    }
+    if matches!(resp.status, 200 | 206) {
+        builder = builder.header(CACHE_CONTROL, "private, max-age=31536000, immutable");
+    }
+    builder
+        .body(resp.body)
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }

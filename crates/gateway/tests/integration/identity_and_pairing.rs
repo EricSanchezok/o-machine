@@ -574,6 +574,7 @@ async fn live_http_scoped_extension_pairing_enforces_exact_permissions() -> Test
             device_kind: Some("node".to_owned()),
             source_id: None,
             allow_insecure_http: true,
+            ..PairOptions::default()
         },
     )
     .await?;

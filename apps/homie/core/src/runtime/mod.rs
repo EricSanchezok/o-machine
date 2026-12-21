@@ -32,15 +32,17 @@ use tokio::sync::{Semaphore, broadcast};
 use crate::contract::{
     AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent, BlobUploadItem, ConnectionState,
     HomieEvent, HomiePreferences, LocalWorkspaceState, LocalWorkspaceStatus, MAX_PET_BUBBLES,
-    MachineSnapshot, MachineSummary, PetBubble, PetDockState, SettingsSnapshot,
+    MachineConnectionTransport, MachineSnapshot, MachineSummary, PetBubble, PetDockState,
+    SettingsSnapshot,
 };
 use crate::error::{HomieError, Result};
 use crate::layout::HomieLayout;
 use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorkspacePrefs};
 
 pub use blob::{
-    is_macos_package_bundle, is_safe_native_open_extension, prune_blob_cache_dir,
-    sanitize_download_filename,
+    ProtocolBlobResponse, ProtocolByteRangeOutcome, is_macos_package_bundle,
+    is_safe_native_open_extension, parse_protocol_blob_id, parse_protocol_byte_range,
+    prune_blob_cache_dir, sanitize_download_filename,
 };
 pub use bot::{
     BotThreadState, LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, compute_bot_policy_patch,
@@ -76,6 +78,7 @@ const MAX_APPROVED_DOWNLOAD_DIRS: usize = 64;
 #[derive(Debug)]
 pub(crate) struct RuntimeState {
     pub(crate) connection: ConnectionState,
+    pub(crate) transport: Option<MachineConnectionTransport>,
     pub(crate) active_machine: Option<String>,
     pub(crate) machines: Vec<MachineSummary>,
     pub(crate) last_machine_error: Option<String>,
@@ -102,6 +105,7 @@ impl RuntimeState {
     pub(crate) fn machine_snapshot(&self) -> MachineSnapshot {
         MachineSnapshot {
             connection: self.connection,
+            transport: self.transport,
             active_machine: self.active_machine.clone(),
             machines: self.machines.clone(),
             last_error: self.last_machine_error.clone(),
@@ -166,6 +170,7 @@ impl RuntimeState {
     }
 
     pub(crate) fn clear_session_projections(&mut self) {
+        self.transport = None;
         self.chat.reset();
         self.bots.reset();
         self.extensions.reset();
@@ -483,6 +488,7 @@ impl HomieRuntime {
             store,
             state: RwLock::new(RuntimeState {
                 connection,
+                transport: None,
                 active_machine,
                 machines,
                 last_machine_error: None,
@@ -593,6 +599,7 @@ impl HomieRuntime {
                 if guard.active_machine.is_some() {
                     guard.connection = ConnectionState::Offline;
                 }
+                guard.transport = None;
                 guard.chat.clear_stream();
                 (guard.machine_snapshot(), guard.avatar_intent())
             };
@@ -644,6 +651,7 @@ impl HomieRuntime {
             guard.active_machine = active;
             guard.machines = machines;
             guard.connection = ConnectionState::Reconnecting;
+            guard.transport = None;
             guard.last_machine_error = None;
             guard
                 .chat
@@ -717,6 +725,7 @@ impl HomieRuntime {
                 } else {
                     ConnectionState::Unpaired
                 };
+                guard.transport = None;
                 guard.last_machine_error = Some(err.to_string());
                 (guard.machine_snapshot(), guard.avatar_intent())
             };

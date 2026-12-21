@@ -5,8 +5,8 @@
 use std::fs;
 
 use o_machine_homie_core::contract::{
-    ConnectionState, CreatePairingTicketInput, DirectConnectInput, MachinePlaneAccess,
-    PairMachineInput, PairingAccessPreset, RenameMachineInput,
+    ConnectionState, CreatePairingTicketInput, DirectConnectInput, MachineConnectionTransport,
+    MachinePlaneAccess, PairMachineInput, PairingAccessPreset, RenameMachineInput,
 };
 use o_machine_homie_core::{HomieError, HomieLayout, HomieRuntime};
 use tempfile::TempDir;
@@ -21,6 +21,7 @@ async fn pair_via_keri_uri_persists_0600_and_reloads_across_restart() -> TestRes
 
     let snap = runtime.machine_snapshot();
     assert_eq!(snap.connection, ConnectionState::Connected);
+    assert_eq!(snap.transport, Some(MachineConnectionTransport::DirectHttp));
     assert_eq!(snap.active_machine.as_deref(), Some("studio"));
     assert_eq!(snap.machines.len(), 1);
     assert_eq!(
@@ -97,6 +98,7 @@ async fn direct_connect_reconnect_and_remove_machine_lifecycle() -> TestResult {
     // Removing the only machine transitions cleanly back to Unpaired and wipes 0600 token file.
     let removed = runtime.remove_machine("direct-local").await?;
     assert_eq!(removed.connection, ConnectionState::Unpaired);
+    assert_eq!(removed.transport, None);
     assert!(removed.active_machine.is_none());
     assert!(removed.machines.is_empty());
     assert!(!layout.tokens_dir().join("direct-local.token").exists());
@@ -277,5 +279,68 @@ async fn revoke_and_least_privilege_pairing_ticket_enforce_control_plane() -> Te
 
     device_c.shutdown().await;
     device_a.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fetch_protocol_blob_serves_head_full_range_and_rejects_traversal() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (_dir, runtime, _rx) = rig.pair_fresh_homie("blob-proto").await?;
+
+    let payload = b"0123456789abcdef-homie-protocol-blob";
+    let uploaded = rig
+        .admin_client()?
+        .blobs()
+        .upload(proto::event::BlobData::new(
+            "application/octet-stream",
+            Some("sample.bin".to_owned()),
+            bytes::Bytes::from_static(payload),
+        ))
+        .await?;
+    let blob_path = format!("/v1/blobs/{}", uploaded.id);
+
+    // HEAD returns metadata without body bytes.
+    let head = runtime.fetch_protocol_blob("HEAD", &blob_path, None).await;
+    assert_eq!(head.status, 200);
+    assert_eq!(head.content_type, "application/octet-stream");
+    assert_eq!(head.content_length, Some(payload.len() as u64));
+    assert!(head.accept_ranges);
+    assert!(head.body.is_empty());
+
+    // Full GET returns 200 OK with exact bytes.
+    let full = runtime.fetch_protocol_blob("GET", &blob_path, None).await;
+    assert_eq!(full.status, 200);
+    assert_eq!(full.body, payload);
+
+    // Range GET returns 206 Partial Content with RFC 9110 Content-Range.
+    let partial = runtime
+        .fetch_protocol_blob("GET", &blob_path, Some("bytes=10-15"))
+        .await;
+    assert_eq!(partial.status, 206);
+    assert_eq!(partial.body, &payload[10..=15]);
+    assert_eq!(
+        partial.content_range.as_deref(),
+        Some(format!("bytes 10-15/{}", payload.len()).as_str())
+    );
+
+    // Unsatisfiable range returns 416.
+    let oob = runtime
+        .fetch_protocol_blob("GET", &blob_path, Some("bytes=999-1024"))
+        .await;
+    assert_eq!(oob.status, 416);
+    assert_eq!(
+        oob.content_range.as_deref(),
+        Some(format!("bytes */{}", payload.len()).as_str())
+    );
+
+    // Traversal and non-GET/HEAD methods are strictly rejected.
+    let bad_path = runtime
+        .fetch_protocol_blob("GET", "/v1/blobs/../etc/passwd", None)
+        .await;
+    assert_eq!(bad_path.status, 400);
+    let bad_method = runtime.fetch_protocol_blob("POST", &blob_path, None).await;
+    assert_eq!(bad_method.status, 405);
+
+    runtime.shutdown().await;
     Ok(())
 }

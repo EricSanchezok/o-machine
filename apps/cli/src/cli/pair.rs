@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::cli::ui::{
     print_created_pairing_ticket, print_json, print_paired_card, print_pairing_tickets_table,
 };
-use crate::env::{default_device_label, detect_color_mode};
+use crate::env::{default_device_label, detect_color_mode, resolve_iroh_relay};
 use crate::error::{CliError, Result};
 use crate::store::MachineProfile;
 use crate::target::{ConnectionTarget, TargetOptions};
@@ -408,6 +408,7 @@ pub async fn execute_pair_join(
         .map(SourceId::new)
         .transpose()?;
 
+    let (iroh_relay_mode, iroh_relay_urls) = resolve_iroh_relay()?;
     let paired = OMachineClient::pair_from_uri(
         uri.trim(),
         PairOptions {
@@ -415,6 +416,8 @@ pub async fn execute_pair_join(
             device_kind: Some("cli".to_owned()),
             source_id,
             allow_insecure_http: target_opts.allow_insecure_http,
+            iroh_relay_mode,
+            iroh_relay_urls,
         },
     )
     .await?;

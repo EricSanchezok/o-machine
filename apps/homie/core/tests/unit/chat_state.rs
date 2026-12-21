@@ -8,8 +8,9 @@ use o_machine_homie_core::contract::{
     ChatDeliveryState, ChatPart, ChatPresenceKind, MessageOrigin, MessageOriginKind,
 };
 use o_machine_homie_core::runtime::{
-    ChatState, ForegroundActivity, detect_attachment_mime, extract_bubble_preview,
-    format_tool_args_json, format_tool_output, summarize_tool_args,
+    ChatState, ForegroundActivity, ProtocolByteRangeOutcome, detect_attachment_mime,
+    extract_bubble_preview, format_tool_args_json, format_tool_output, parse_protocol_blob_id,
+    parse_protocol_byte_range, resolve_presigned_url, summarize_tool_args,
 };
 use proto::SourceId;
 use proto::event::{
@@ -662,4 +663,99 @@ fn clear_stream_transitions_unacked_sending_messages_to_failed() {
     let msg = &chat.snapshot().messages[0];
     assert!(!msg.pending);
     assert!(matches!(msg.delivery, ChatDeliveryState::Failed { .. }));
+}
+
+#[test]
+fn resolve_presigned_url_rewrites_iroh_endpoints_onto_local_blob_scheme() {
+    let blob_path = "/v1/blobs/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?ticket=secret_123";
+    assert_eq!(
+        resolve_presigned_url("https://machine.example.com:8443/", blob_path),
+        format!("https://machine.example.com:8443{blob_path}")
+    );
+
+    let iroh_resolved = resolve_presigned_url(
+        "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?relay=https%3A%2F%2Frelay.example.com",
+        blob_path,
+    );
+    assert!(
+        !iroh_resolved.starts_with("iroh://"),
+        "WebView attachment URL must never expose raw iroh:// scheme: {iroh_resolved}"
+    );
+    assert!(
+        !iroh_resolved.contains("ticket="),
+        "local om-blob URL must strip presign ticket query: {iroh_resolved}"
+    );
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        iroh_resolved,
+        "http://om-blob.localhost/v1/blobs/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+    #[cfg(not(target_os = "windows"))]
+    assert_eq!(
+        iroh_resolved,
+        "om-blob://localhost/v1/blobs/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+}
+
+#[test]
+fn protocol_blob_id_and_range_parsers_validate_strictly() -> TestResult {
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let expected = format!("sha256:{digest}");
+    assert_eq!(
+        parse_protocol_blob_id(&format!("/v1/blobs/{expected}"))
+            .map_err(|e| format!("valid literal failed: {e}"))?
+            .as_str(),
+        expected
+    );
+    assert_eq!(
+        parse_protocol_blob_id(&format!("/v1/blobs/sha256%3A{digest}?ignored=1"))
+            .map_err(|e| format!("valid percent-encoded colon failed: {e}"))?
+            .as_str(),
+        expected
+    );
+
+    for bad in [
+        "/v1/blobs/",
+        "/v1/blobs/../etc/passwd",
+        "/v1/blobs/sha256:short",
+        "/v1/blobs/sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+        "/v1/blobs/md5:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "/v1/other/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        &format!("/v1/blobs/{expected}/extra"),
+    ] {
+        assert!(
+            parse_protocol_blob_id(bad).is_err(),
+            "expected malformed protocol blob path '{bad}' to be rejected"
+        );
+    }
+
+    assert_eq!(
+        parse_protocol_byte_range(None, 100),
+        ProtocolByteRangeOutcome::Full
+    );
+    assert_eq!(
+        parse_protocol_byte_range(Some("bytes=0-9"), 100),
+        ProtocolByteRangeOutcome::Range { start: 0, end: 9 }
+    );
+    assert_eq!(
+        parse_protocol_byte_range(Some("bytes=10-"), 100),
+        ProtocolByteRangeOutcome::Range { start: 10, end: 99 }
+    );
+    assert_eq!(
+        parse_protocol_byte_range(Some("bytes=-25"), 100),
+        ProtocolByteRangeOutcome::Range { start: 75, end: 99 }
+    );
+    assert_eq!(
+        parse_protocol_byte_range(Some("bytes=100-120"), 100),
+        ProtocolByteRangeOutcome::Unsatisfiable
+    );
+    assert_eq!(
+        parse_protocol_byte_range(Some("bytes=50-10"), 100),
+        ProtocolByteRangeOutcome::Unsatisfiable
+    );
+    assert_eq!(
+        parse_protocol_byte_range(Some("bytes=0-0"), 0),
+        ProtocolByteRangeOutcome::Unsatisfiable
+    );
+    Ok(())
 }

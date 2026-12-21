@@ -1288,13 +1288,35 @@ fn infer_extension_mime(ext: Option<&str>) -> &'static str {
     }
 }
 
-/// Joins a server origin (`https://host:port`) with a presigned relative `url_path` (`/?ticket=...`).
+/// Joins a server origin (`https://host:port`) with a presigned relative `url_path`
+/// (`/v1/blobs/{id}?ticket=...`), or rewrites `iroh://` endpoints onto Homie's local `om-blob`
+/// custom URI scheme so `WebView` surfaces stream attachments over the authenticated Iroh client without
+/// ever exposing raw `iroh://` URIs to the browser engine.
 pub fn resolve_presigned_url(base_endpoint: &str, url_path: &str) -> String {
+    if proto::is_iroh_endpoint(base_endpoint) {
+        let path_without_query = url_path.split('?').next().unwrap_or(url_path);
+        let origin = iroh_blob_protocol_origin();
+        if path_without_query.starts_with('/') {
+            return format!("{origin}{path_without_query}");
+        }
+        return format!("{origin}/{path_without_query}");
+    }
     let trimmed_base = base_endpoint.trim_end_matches('/');
     if url_path.starts_with('/') {
         format!("{trimmed_base}{url_path}")
     } else {
         format!("{trimmed_base}/{url_path}")
+    }
+}
+
+const fn iroh_blob_protocol_origin() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "http://om-blob.localhost"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "om-blob://localhost"
     }
 }
 

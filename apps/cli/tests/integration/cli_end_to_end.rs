@@ -1215,9 +1215,12 @@ async fn cli_oracle_management_capability_list_status_namespaces_and_bot_watch()
     let status_text = o_machine_cli::cli::ui::render_status_string(
         "oracle-box",
         &daemon.local_http_url(),
+        target.client.active_transport(),
         &status,
         ColorMode::Plain,
     );
+    assert!(status_text.contains("Transport"));
+    assert!(status_text.contains("Direct HTTP"));
     assert!(status_text.contains("Control Services"));
     assert!(status_text.contains("signals"));
     assert!(status_text.contains("oracle") && status_text.contains("ext"));
@@ -1473,8 +1476,14 @@ async fn verify_wave1_token_lifecycle_and_platform(
         status.platform.as_deref(),
         Some(proto::current_platform_target().as_str())
     );
-    let rendered =
-        o_machine_cli::cli::ui::render_status_string("prod", base_url, &status, ColorMode::Plain);
+    let rendered = o_machine_cli::cli::ui::render_status_string(
+        "prod",
+        base_url,
+        target.client.active_transport(),
+        &status,
+        ColorMode::Plain,
+    );
+    assert!(rendered.contains("Transport"));
     assert!(rendered.contains("Platform"));
 
     // 4. Unified Signal Bus CLI (`config patch --signal-*`, `signal list`, `signal emit`, `signal watch --limit 1`).

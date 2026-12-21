@@ -419,12 +419,17 @@ fn is_valid_host_port(host_port: &str) -> bool {
     }
 }
 
-/// Normalizes an HTTP/HTTPS/WS/WSS base URL into an HTTP(S) base URL without trailing slash.
+/// Normalizes an HTTP/HTTPS/WS/WSS or `iroh://` base URL into its canonical endpoint form.
 pub fn normalize_endpoint_url(raw: &str) -> Result<String> {
+    if proto::is_iroh_endpoint(raw) {
+        let parsed = proto::IrohEndpointUri::parse(raw)
+            .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
+        return Ok(parsed.to_canonical_string());
+    }
     let trimmed = raw.trim().trim_end_matches('/');
     let Some((scheme, authority, rest)) = parse_endpoint_parts(trimmed) else {
         return Err(GatewayError::InvalidArgument(format!(
-            "base_url must be a valid http://, https://, ws://, or wss:// URL with host (got '{raw}')"
+            "base_url must be a valid http://, https://, ws://, wss://, or iroh:// endpoint (got '{raw}')"
         )));
     };
     Ok(format!("{scheme}://{authority}{rest}"))
@@ -469,10 +474,13 @@ pub fn is_loopback_endpoint(http_base_url: &str) -> bool {
     host.parse::<Ipv4Addr>().is_ok_and(|v4| v4.is_loopback())
 }
 
-/// Returns `true` when `url` uses encrypted `https://`/`wss://` transport OR targets a local
-/// loopback interface (`localhost`, `127.0.0.0/8`, `[::1]`).
+/// Returns `true` when `url` uses encrypted `https://`/`wss://`/`iroh://` transport OR targets a
+/// local loopback interface (`localhost`, `127.0.0.0/8`, `[::1]`).
 #[must_use]
 pub fn is_secure_or_loopback_endpoint(url: &str) -> bool {
+    if proto::is_iroh_endpoint(url) {
+        return proto::IrohEndpointUri::parse(url).is_ok();
+    }
     let Some((scheme, _, _)) = parse_endpoint_parts(url) else {
         return false;
     };
@@ -720,8 +728,17 @@ fn parse_xff_hop_ip(raw: &str) -> Option<IpAddr> {
     None
 }
 
-/// Converts an HTTP(S) or WS(S) base URL plus path suffix into a WebSocket URL (`ws://` or `wss://`).
+/// Converts an HTTP(S), WS(S), or `iroh://` base URL plus path suffix into a WebSocket upgrade URL.
+///
+/// For `iroh://` endpoints, emits a synthetic `ws://iroh.invalid{path_and_query}` URL used solely
+/// to construct the RFC 6455 HTTP/1.1 Upgrade request transmitted over the already-encrypted QUIC
+/// stream.
 pub fn build_ws_url(base_url: &str, path_and_query: &str) -> Result<String> {
+    if proto::is_iroh_endpoint(base_url) {
+        let _ = proto::IrohEndpointUri::parse(base_url)
+            .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
+        return Ok(format!("ws://iroh.invalid{path_and_query}"));
+    }
     let http_base = normalize_endpoint_url(base_url)?;
     let ws_base = if let Some(rest) = http_base.strip_prefix("https://") {
         format!("wss://{rest}")

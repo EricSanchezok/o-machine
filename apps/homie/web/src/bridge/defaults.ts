@@ -14,6 +14,7 @@ import { DEFAULT_SKIN_ID } from '@/design/skins';
 
 export const DEFAULT_MACHINE: MachineSnapshot = {
   connection: 'unpaired',
+  transport: null,
   activeMachine: null,
   machines: [],
   lastError: null,

@@ -16,7 +16,8 @@ use kernel::identity::{
     verify_identity_log, verify_signed_profile,
 };
 use proto::identity::{FieldPatch, IdentityLog, IdentityProfilePatch, SignedIdentityProfile};
-use zeroize::Zeroize;
+use rand::Rng as _;
+use zeroize::{Zeroize, Zeroizing};
 
 use host::fs::{
     ensure_secure_dir, verify_secret_file_permissions, write_json_atomic, write_secret_0600_atomic,
@@ -27,12 +28,15 @@ use crate::layout::ServerLayout;
 
 /// Filename of the `0600`-protected Ed25519 online signing private key.
 pub const SIGNING_KEY_FILE: &str = "signing.key";
+/// Filename of the `0600`-protected Ed25519 Iroh QUIC transport private key (separate from KERI identity).
+pub const IROH_KEY_FILE: &str = "iroh.key";
 /// Filename of the public hash-chained [`IdentityLog`].
 pub const IDENTITY_LOG_FILE: &str = "identity_log.json";
 /// Filename of the public [`SignedIdentityProfile`].
 pub const IDENTITY_PROFILE_FILE: &str = "identity_profile.json";
 
 const HOT_KEY_PREFIX: &str = "om-key-";
+const IROH_KEY_PREFIX: &str = "om-iroh-";
 
 /// Loaded, verified server identity material ready for `Gateway::install_identity`.
 #[derive(Debug)]
@@ -258,6 +262,71 @@ impl Keystore {
         })
     }
 
+    /// Loads the `0600`-protected 32-byte Ed25519 Iroh transport key (`identity/iroh.key`),
+    /// generating and persisting it atomically if absent.
+    pub fn load_or_init_iroh_key(&self) -> Result<Zeroizing<[u8; 32]>> {
+        let path = self.iroh_key_path();
+        if path.exists() {
+            return read_iroh_key_0600(&path);
+        }
+        ensure_secure_dir(&self.identity_dir)?;
+        let mut secret = Zeroizing::new([0_u8; 32]);
+        rand::rng().fill_bytes(secret.as_mut());
+        write_iroh_key_0600(&path, &secret)?;
+        Ok(secret)
+    }
+
+    /// Read-only inspection of `identity/iroh.key` (returns `Ok(None)` when absent; never writes).
+    pub fn load_iroh_key_readonly(&self) -> Result<Option<Zeroizing<[u8; 32]>>> {
+        let path = self.iroh_key_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        read_iroh_key_0600(&path).map(Some)
+    }
+
+    /// Reconciles the server's live optional `iroh://` endpoint into `loaded.profile.profile.endpoints`,
+    /// preserving all non-`iroh://` endpoints in order and re-signing + persisting ONLY when the
+    /// endpoint list actually changed (zero profile version churn across normal restarts).
+    pub fn sync_iroh_endpoint(
+        &self,
+        mut loaded: LoadedIdentity,
+        live_iroh_uri: Option<&str>,
+        now_ms: i64,
+    ) -> Result<LoadedIdentity> {
+        let mut next_endpoints: Vec<String> = loaded
+            .profile
+            .profile
+            .endpoints
+            .iter()
+            .filter(|ep| !proto::is_iroh_endpoint(ep))
+            .cloned()
+            .collect();
+        if let Some(uri) = live_iroh_uri {
+            let trimmed = uri.trim();
+            if !trimmed.is_empty() && !next_endpoints.iter().any(|ep| ep == trimmed) {
+                next_endpoints.push(trimmed.to_owned());
+            }
+        }
+        if next_endpoints == loaded.profile.profile.endpoints {
+            return Ok(loaded);
+        }
+        let mut next_profile = loaded.profile.profile;
+        next_profile.endpoints = next_endpoints;
+        next_profile.version = next_profile.version.saturating_add(1);
+        next_profile.updated_at = now_ms;
+        let signed = sign_profile(&loaded.signing_key, next_profile);
+        self.persist_profile(&signed)?;
+        loaded.profile = signed;
+        Ok(loaded)
+    }
+
+    /// Returns the path to `identity/iroh.key`.
+    #[must_use]
+    pub fn iroh_key_path(&self) -> PathBuf {
+        self.identity_dir.join(IROH_KEY_FILE)
+    }
+
     fn signing_key_path(&self) -> PathBuf {
         self.identity_dir.join(SIGNING_KEY_FILE)
     }
@@ -307,6 +376,44 @@ fn read_signing_key_0600(path: &Path) -> Result<SigningKeySecret> {
         arr.copy_from_slice(&bytes);
         bytes.zeroize();
         Ok(SigningKeySecret::from_bytes(arr))
+    })();
+    raw.zeroize();
+    parsed
+}
+
+fn write_iroh_key_0600(path: &Path, secret: &[u8; 32]) -> Result<()> {
+    let mut encoded = format!("{IROH_KEY_PREFIX}{}\n", URL_SAFE_NO_PAD.encode(secret));
+    let res = write_secret_0600_atomic(path, encoded.as_bytes());
+    encoded.zeroize();
+    res?;
+    Ok(())
+}
+
+fn read_iroh_key_0600(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    verify_secret_file_permissions(path).map_err(|err| ServerError::Keystore(err.to_string()))?;
+    let mut raw = fs::read_to_string(path)
+        .map_err(|err| ServerError::Keystore(format!("cannot read '{}': {err}", path.display())))?;
+    let parsed = (|| -> Result<Zeroizing<[u8; 32]>> {
+        let trimmed = raw.trim();
+        let Some(body) = trimmed.strip_prefix(IROH_KEY_PREFIX) else {
+            return Err(ServerError::Keystore(format!(
+                "invalid Iroh transport key header in '{}' (expected '{IROH_KEY_PREFIX}...')",
+                path.display()
+            )));
+        };
+        let mut bytes = URL_SAFE_NO_PAD
+            .decode(body)
+            .map_err(|err| ServerError::Keystore(format!("invalid Iroh key encoding: {err}")))?;
+        if bytes.len() != 32 {
+            bytes.zeroize();
+            return Err(ServerError::Keystore(
+                "invalid Iroh transport key byte length (expected 32)".to_owned(),
+            ));
+        }
+        let mut arr = Zeroizing::new([0_u8; 32]);
+        arr.copy_from_slice(&bytes);
+        bytes.zeroize();
+        Ok(arr)
     })();
     raw.zeroize();
     parsed

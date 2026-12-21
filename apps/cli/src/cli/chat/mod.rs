@@ -305,6 +305,7 @@ impl ChatSession {
                     render_status_string(
                         &self.target.machine_label,
                         &self.target.client.active_endpoint(),
+                        self.target.client.active_transport(),
                         &snap,
                         self.mode,
                     )

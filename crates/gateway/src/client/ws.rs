@@ -2,11 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Shared `tokio-tungstenite` client WebSocket dialer (`rustls` + `TCP_NODELAY`) and split
-//! full-duplex session loop with client-side Ping/Pong dead-peer detection and write timeouts.
+//! Shared `tokio-tungstenite` client WebSocket session loop over [`ClientTransport`] (`rustls`
+//! TCP/TLS and `iroh://` QUIC streams) with Ping/Pong dead-peer detection and write timeouts.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -16,13 +16,14 @@ use proto::cancel::CancelToken;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
-use tokio_tungstenite::{Connector, connect_async_tls_with_config, tungstenite};
 
 use super::ClientConfig;
 use super::endpoints::ensure_endpoint_transport_allowed;
+use super::transport::{ClientTransport, ClientWsStream};
 use crate::codec::{CodecKind, WirePayload};
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
@@ -79,6 +80,7 @@ where
 {
     pub(super) async fn connect(
         config: &ClientConfig,
+        transport: &ClientTransport,
         endpoint: &str,
         path_and_query: &str,
     ) -> Result<Self> {
@@ -87,18 +89,9 @@ where
         ws_cfg.max_message_size = Some(config.max_ws_frame_bytes);
         ws_cfg.max_frame_size = Some(config.max_ws_frame_bytes);
 
-        let connector = Connector::Rustls(shared_tls_config()?);
-        let connect_fut = connect_async_tls_with_config(req, Some(ws_cfg), true, Some(connector));
-        let (ws_stream, resp) =
-            match tokio::time::timeout(config.connect_timeout, connect_fut).await {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(err)) => return Err(map_tungstenite_error(err)),
-                Err(_) => {
-                    return Err(GatewayError::Timeout(format!(
-                        "WebSocket connect to '{path_and_query}' timed out"
-                    )));
-                }
-            };
+        let (ws_stream, resp) = transport
+            .connect_ws(endpoint, req, ws_cfg, path_and_query)
+            .await?;
 
         if let Some(expected) = config.expected_machine_id.as_ref() {
             let Some(raw_mid) = resp
@@ -135,7 +128,6 @@ where
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let (ws_tx, ws_rx) = ws_stream.split();
         let (out_tx, out_rx) = mpsc::channel::<ClientOutCmd>(256);
         let (in_tx, in_rx) = mpsc::channel::<Result<In>>(256);
 
@@ -144,30 +136,35 @@ where
         let last_activity_ms = Arc::new(AtomicU64::new(0));
         let max_frame_bytes = config.max_ws_frame_bytes;
 
-        spawn_client_writer(
-            ws_tx,
-            out_rx,
-            in_tx.clone(),
-            ClientWriterConfig {
-                ping_interval: config.ping_interval,
-                pong_timeout: config.pong_timeout,
-                write_timeout: config.write_timeout,
-                origin,
-                last_activity_ms: Arc::clone(&last_activity_ms),
-                cancel: cancel.clone(),
-            },
-        );
-        spawn_client_reader(
-            ws_rx,
-            in_tx,
-            ClientReaderConfig {
-                codec: negotiated_codec,
-                max_frame_bytes,
-                origin,
-                last_activity_ms,
-                cancel: cancel.clone(),
-            },
-        );
+        let writer_cfg = ClientWriterConfig {
+            ping_interval: config.ping_interval,
+            pong_timeout: config.pong_timeout,
+            write_timeout: config.write_timeout,
+            origin,
+            last_activity_ms: Arc::clone(&last_activity_ms),
+            cancel: cancel.clone(),
+        };
+        let reader_cfg = ClientReaderConfig {
+            codec: negotiated_codec,
+            max_frame_bytes,
+            origin,
+            last_activity_ms,
+            cancel: cancel.clone(),
+        };
+
+        match ws_stream {
+            ClientWsStream::TcpTls(stream) => {
+                let (ws_tx, ws_rx) = stream.split();
+                spawn_client_writer(ws_tx, out_rx, in_tx.clone(), writer_cfg);
+                spawn_client_reader(ws_rx, in_tx, reader_cfg);
+            }
+            #[cfg(feature = "iroh-client")]
+            ClientWsStream::Iroh(stream) => {
+                let (ws_tx, ws_rx) = stream.split();
+                spawn_client_writer(ws_tx, out_rx, in_tx.clone(), writer_cfg);
+                spawn_client_reader(ws_rx, in_tx, reader_cfg);
+            }
+        }
 
         Ok(Self {
             outbound_tx: out_tx,
@@ -238,26 +235,6 @@ struct ClientWriterConfig {
     origin: Instant,
     last_activity_ms: Arc<AtomicU64>,
     cancel: CancelToken,
-}
-
-fn shared_tls_config() -> Result<Arc<rustls::ClientConfig>> {
-    static TLS_CONFIG: OnceLock<std::result::Result<Arc<rustls::ClientConfig>, String>> =
-        OnceLock::new();
-    TLS_CONFIG
-        .get_or_init(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|err| format!("configure rustls TLS versions failed: {err}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-            Ok(Arc::new(cfg))
-        })
-        .clone()
-        .map_err(GatewayError::WebSocket)
 }
 
 fn build_ws_request(
@@ -483,7 +460,7 @@ where
     }
 }
 
-fn map_tungstenite_error(err: tungstenite::Error) -> GatewayError {
+pub(super) fn map_tungstenite_error(err: tungstenite::Error) -> GatewayError {
     if let tungstenite::Error::Http(resp) = err {
         let status = resp.status().as_u16();
         let retry_after_secs = resp

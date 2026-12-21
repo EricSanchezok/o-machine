@@ -12,6 +12,8 @@ mod control;
 mod data;
 mod extension;
 mod identity;
+#[cfg(feature = "iroh-server")]
+mod iroh;
 mod rate_limit;
 mod signal;
 mod ws;

@@ -230,3 +230,52 @@ fn extension_host_env_strips_sensitive_credentials_and_linker_vars() {
     assert!(!child_env.contains_key("DYLD_INSERT_LIBRARIES"));
     assert!(!child_env.contains_key("OMACHINE_TOKEN"));
 }
+
+#[test]
+fn keystore_iroh_key_0600_persistence_and_profile_sync_invariants() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let ks = o_machine_server::Keystore::new(tmp.path().join("identity"));
+
+    assert!(ks.load_iroh_key_readonly()?.is_none());
+    let key1 = ks.load_or_init_iroh_key()?;
+    let key2 = ks.load_or_init_iroh_key()?;
+    assert_eq!(*key1, *key2, "iroh.key must stay stable across reloads");
+    assert_eq!(ks.load_iroh_key_readonly()?.as_deref(), Some(&*key1));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(ks.iroh_key_path())?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "iroh.key must be written with 0600 mode");
+    }
+
+    let (loaded, _rec) = ks.init(
+        1_000,
+        Some("Iroh Node".to_owned()),
+        None,
+        vec!["https://node.example.com".to_owned()],
+        false,
+    )?;
+    assert_eq!(loaded.profile.profile.version, 1);
+
+    let iroh_uri = "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?relay=https://relay.example.com";
+    let synced = ks.sync_iroh_endpoint(loaded, Some(iroh_uri), 2_000)?;
+    assert_eq!(synced.profile.profile.version, 2);
+    assert_eq!(
+        synced.profile.profile.endpoints,
+        vec!["https://node.example.com".to_owned(), iroh_uri.to_owned()]
+    );
+
+    // Repeating with the exact same URI is a strict no-op (no version bump).
+    let idempotent = ks.sync_iroh_endpoint(synced, Some(iroh_uri), 3_000)?;
+    assert_eq!(idempotent.profile.profile.version, 2);
+
+    // Disabling strips stale iroh:// and bumps version cleanly.
+    let disabled = ks.sync_iroh_endpoint(idempotent, None, 4_000)?;
+    assert_eq!(disabled.profile.profile.version, 3);
+    assert_eq!(
+        disabled.profile.profile.endpoints,
+        vec!["https://node.example.com".to_owned()]
+    );
+    Ok(())
+}
