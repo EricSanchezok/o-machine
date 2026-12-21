@@ -5,14 +5,17 @@
 //! Domain 1 (`machine`) runtime operations: KERI pairing, direct connect, multi-machine
 //! selection, profile removal, and session reconnection.
 
+use proto::pairing::CreatePairingRequest;
 use sdk::{ClientConfig, OMachineClient, PairOptions};
 
 use crate::contract::{
-    ConnectionState, DirectConnectInput, HomieEvent, MachineSnapshot, PairMachineInput,
+    ConnectionState, CreatePairingTicketInput, DEFAULT_PAIRING_TICKET_TTL_SECS, DirectConnectInput,
+    DirectPairingCode, HomieEvent, IssuedPairingTicket, MAX_PAIRING_TICKET_TTL_SECS,
+    MIN_PAIRING_TICKET_TTL_SECS, MachineSnapshot, PairMachineInput, PendingPairingTicket,
     RenameMachineInput,
 };
 use crate::error::{HomieError, Result};
-use crate::runtime::{HomieRuntime, chat};
+use crate::runtime::{HomieRuntime, chat, encode_qr_svg_path};
 use crate::store::{MachineProfile, StoredToken, derive_machine_name, normalize_machine_label};
 
 impl HomieRuntime {
@@ -55,9 +58,14 @@ impl HomieRuntime {
         let machine_name =
             derive_machine_name(input.machine_name.as_deref(), hint, &existing.machines)?;
 
+        let endpoints = paired.client.endpoints();
+        let needs_insecure_http = input.allow_insecure_http
+            && endpoints
+                .iter()
+                .any(|ep| !sdk::is_secure_or_loopback_endpoint(ep));
         let profile = MachineProfile {
             machine_id: Some(paired.machine_id),
-            endpoints: paired.client.endpoints(),
+            endpoints,
             source_id: paired.source_id,
             device_label: paired.label,
             token_id: paired.token_id,
@@ -67,7 +75,7 @@ impl HomieRuntime {
             planes: paired.planes,
             paired_at_ms: chat::now_epoch_ms(),
             profile_version: paired.identity.profile.profile.version,
-            allow_insecure_http: input.allow_insecure_http,
+            allow_insecure_http: needs_insecure_http,
             workspace_extension_id: None,
         };
         let token = StoredToken::new(paired.token)?;
@@ -129,6 +137,10 @@ impl HomieRuntime {
         let machine_name =
             derive_machine_name(input.machine_name.as_deref(), hint, &existing.machines)?;
 
+        let needs_insecure_http = input.allow_insecure_http
+            && endpoints
+                .iter()
+                .any(|ep| !sdk::is_secure_or_loopback_endpoint(ep));
         let profile = MachineProfile {
             machine_id,
             endpoints,
@@ -141,7 +153,7 @@ impl HomieRuntime {
             planes: whoami.planes,
             paired_at_ms: chat::now_epoch_ms(),
             profile_version,
-            allow_insecure_http: input.allow_insecure_http,
+            allow_insecure_http: needs_insecure_http,
             workspace_extension_id: None,
         };
         let token = StoredToken::new(raw_token)?;
@@ -235,5 +247,130 @@ impl HomieRuntime {
         let since_id = self.shared.read_state().chat.last_seen_event_id();
         self.launch_session(&loaded, since_id)?;
         Ok(self.machine_snapshot())
+    }
+
+    /// Mints a short-lived, single-use KERI pairing ticket on the active O-Machine server via
+    /// Control Plane `"pair.create"` and encodes deterministic SVG QR vector geometry for the UI.
+    pub async fn create_pairing_ticket(
+        &self,
+        input: &CreatePairingTicketInput,
+    ) -> Result<IssuedPairingTicket> {
+        let session = self.active_session()?;
+        let requested_planes = input.access_preset.to_plane_access();
+        if !session.planes.control {
+            return Err(HomieError::InvalidArgument(
+                "active machine token does not grant control plane permission to issue pairing tickets"
+                    .to_owned(),
+            ));
+        }
+        if !session.planes.contains(requested_planes) {
+            return Err(HomieError::InvalidArgument(format!(
+                "active machine planes '{}' cannot issue pairing ticket with broader planes '{}'",
+                session.planes, requested_planes
+            )));
+        }
+
+        let ttl_secs = input.ttl_secs.unwrap_or(DEFAULT_PAIRING_TICKET_TTL_SECS);
+        if !(MIN_PAIRING_TICKET_TTL_SECS..=MAX_PAIRING_TICKET_TTL_SECS).contains(&ttl_secs) {
+            return Err(HomieError::InvalidArgument(format!(
+                "pairing ticket ttl_secs must be within {MIN_PAIRING_TICKET_TTL_SECS}..={MAX_PAIRING_TICKET_TTL_SECS} seconds"
+            )));
+        }
+        let label = normalize_machine_label(input.label.as_deref())?;
+
+        let req = CreatePairingRequest {
+            source_id: None,
+            planes: requested_planes,
+            ttl_secs: Some(ttl_secs),
+            label,
+            endpoints: None,
+            extension: None,
+        };
+        let created = session.client.pairing().create(&req).await?;
+        let qr = encode_qr_svg_path(&created.uri)?;
+        let direct_only = if let Some(ticket) = created.ticket.direct_only()
+            && ticket.endpoints != created.ticket.endpoints
+        {
+            let pairing_uri = ticket
+                .to_uri()
+                .map_err(|err| HomieError::InvalidArgument(err.to_string()))?;
+            let direct_qr = encode_qr_svg_path(&pairing_uri)?;
+            Some(DirectPairingCode {
+                pairing_uri,
+                qr_module_count: direct_qr.module_count,
+                qr_svg_path: direct_qr.svg_path,
+            })
+        } else {
+            None
+        };
+
+        Ok(IssuedPairingTicket {
+            ticket_id: created.summary.ticket_id,
+            pairing_uri: created.uri,
+            qr_module_count: qr.module_count,
+            qr_svg_path: qr.svg_path,
+            direct_only,
+            machine_id: created.ticket.machine_id.as_str().to_owned(),
+            endpoints: created.ticket.endpoints,
+            planes: created.summary.planes.into(),
+            label: created.summary.label,
+            created_at_ms: created.summary.created_at,
+            expires_at_ms: created.summary.expires_at,
+        })
+    }
+
+    /// Lists currently active unredeemed pairing tickets on the active O-Machine server
+    /// (`pair.list`), ordered newest-first.
+    pub async fn list_pairing_tickets(&self) -> Result<Vec<PendingPairingTicket>> {
+        let session = self.active_session()?;
+        if !session.planes.control {
+            return Err(HomieError::InvalidArgument(
+                "active machine token does not grant control plane permission to list pairing tickets"
+                    .to_owned(),
+            ));
+        }
+
+        let mut tickets: Vec<PendingPairingTicket> = session
+            .client
+            .pairing()
+            .list()
+            .await?
+            .into_iter()
+            .map(|summary| PendingPairingTicket {
+                ticket_id: summary.ticket_id,
+                label: summary.label,
+                source_id: summary.source_id.map(|id| id.as_str().to_owned()),
+                planes: summary.planes.into(),
+                extension_id: summary
+                    .extension
+                    .map(|perms| perms.extension_id.as_str().to_owned()),
+                created_at_ms: summary.created_at,
+                expires_at_ms: summary.expires_at,
+            })
+            .collect();
+        tickets.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| a.ticket_id.cmp(&b.ticket_id))
+        });
+        Ok(tickets)
+    }
+
+    /// Revokes an active unredeemed pairing ticket on the active O-Machine server (`pair.revoke`).
+    pub async fn revoke_pairing_ticket(&self, ticket_id: &str) -> Result<bool> {
+        let trimmed = ticket_id.trim();
+        if trimmed.is_empty() {
+            return Err(HomieError::InvalidArgument(
+                "ticket_id must not be empty".to_owned(),
+            ));
+        }
+        let session = self.active_session()?;
+        if !session.planes.control {
+            return Err(HomieError::InvalidArgument(
+                "active machine token does not grant control plane permission to revoke pairing tickets"
+                    .to_owned(),
+            ));
+        }
+        Ok(session.client.pairing().revoke(trimmed).await?)
     }
 }

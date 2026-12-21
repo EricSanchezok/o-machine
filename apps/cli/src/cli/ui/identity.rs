@@ -86,6 +86,21 @@ pub fn print_created_pairing_ticket(created: &CreatedPairingTicket) {
         "{}",
         render_pairing_qr_block("Pair a device", ttl_ms, &created.uri, mode, graphics)
     );
+    if let Some(direct) = created.ticket.direct_only()
+        && direct.endpoints.len() < created.ticket.endpoints.len()
+        && let Ok(uri) = direct.to_uri()
+    {
+        println!(
+            "{}",
+            render_pairing_qr_block(
+                "Older clients via direct connection (same code, loopback works on this computer only)",
+                ttl_ms,
+                &uri,
+                mode,
+                graphics,
+            )
+        );
+    }
 }
 
 /// Prints active unredeemed pairing tickets.

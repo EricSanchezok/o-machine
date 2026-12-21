@@ -17,6 +17,9 @@ pub mod codec;
 pub mod error;
 pub mod protocol;
 
+#[cfg(any(feature = "iroh-server", feature = "iroh-client"))]
+mod iroh_io;
+
 #[cfg(feature = "server")]
 pub mod server;
 
@@ -25,6 +28,14 @@ pub mod client;
 
 pub use codec::{CodecKind, GzipJsonCodec, JsonCodec, WireCodec, WirePayload};
 pub use error::{GatewayError, Result};
+#[cfg(any(feature = "iroh-server", feature = "iroh-client"))]
+pub use iroh_io::{
+    build_iroh_relay_mode, format_iroh_endpoint_uri, format_iroh_endpoint_uri_from_addr,
+};
+pub use proto::{
+    ConnectionTransport, EndpointTransport, IROH_ALPN, IrohEndpointUri, IrohRelayMode,
+    classify_endpoint_transport, is_iroh_endpoint,
+};
 pub use protocol::{
     IpNet, is_secure_or_loopback_endpoint, parse_ip_net, resolve_client_ip_from_xff,
     resolve_client_ip_from_xff_bytes,

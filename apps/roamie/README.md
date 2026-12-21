@@ -1,10 +1,10 @@
 # Roamie
 
-Roamie is O-Machine’s iOS and Android companion. Its [Rust library](core/src/lib.rs) owns the mobile conversation model. Production code uses the shared protocol and client SDK boundary. The [architecture decision](../../docs/decisions/0052-roamie-domain-boundary.md) explains the separation from the desktop host.
+Roamie is O-Machine’s iOS and Android companion. Its [Rust library](core/src/lib.rs) owns the mobile conversation model. Production code uses the shared protocol and client SDK boundary. The [architecture decision](../../docs/decisions/0073-roamie-domain-boundary.md) explains the separation from the desktop host.
 
 ## Mobile runtime
 
-Swift and Kotlin enter through the [native bridge](ffi/README.md). Rust hosts use [`RoamieRuntime`](core/src/runtime/mod.rs) directly. [ADR 0056](../../docs/decisions/0056-roamie-session-runtime.md) defines ownership and the [runtime contract](../../docs/specs/0046-roamie-runtime.md) covers suspension and delivery. [ADR 0057](../../docs/decisions/0057-roamie-recovery-ownership.md) defines [failure isolation](../../docs/specs/0047-roamie-runtime-recovery.md).
+Swift and Kotlin enter through the [native bridge](ffi/README.md). Rust hosts use [`RoamieRuntime`](core/src/runtime/mod.rs) directly. [ADR 0078](../../docs/decisions/0078-roamie-session-runtime.md) defines ownership and the [runtime contract](../../docs/specs/0046-roamie-runtime.md) covers suspension and delivery. [ADR 0079](../../docs/decisions/0079-roamie-recovery-ownership.md) defines [failure isolation](../../docs/specs/0047-roamie-runtime-recovery.md).
 
 ### Start and select a machine
 
@@ -124,7 +124,7 @@ Use `load_earlier` with the exclusive oldest loaded event ID. Use `on_memory_war
 
 ## Lower-level session integration
 
-Supply a verified machine and channel, a fresh session generation and the host environment. Route observations to one [`ChatSession`](core/src/domain/mod.rs) in order through a [`StoredSession`](core/src/storage/session.rs). Keep the original session ID on every asynchronous completion. The [domain contract](../../docs/specs/0042-roamie-domain-contracts.md) and [reliability contract](../../docs/specs/0043-roamie-session-reliability.md) define the observable guarantees.
+Supply a verified machine and channel, a fresh session generation and the host environment. Route observations to one [`ChatSession`](core/src/domain/mod.rs) in order through a [`StoredSession`](core/src/storage/session.rs). Keep the original session ID on every asynchronous completion. The [domain contract](../../docs/specs/0053-roamie-domain-contracts.md) and [reliability contract](../../docs/specs/0054-roamie-session-reliability.md) define the observable guarantees.
 
 ### Opening local storage
 
@@ -154,13 +154,13 @@ Use `discard_unsent_message` for a local discard and `interrupt_voice` for local
 
 Use `commit_history_page` for an ordered response to a specific catch-up request. Pass the request cursor, events, continuation flag and original session ID. The [history transaction](core/src/storage/session.rs) commits rows, outbox changes and cursor together before publication. A live echo can survive restart above the cursor. An unsolicited replay never advances the cursor.
 
-Use `history` with an exclusive `before` event ID to page backwards. Pass the ascending result to `hydrate_cached_history` through `transition`. Under memory pressure, `trim_synchronized_history` releases recoverable rows. The [storage contract](../../docs/specs/0044-roamie-local-storage.md) and [ADR 0054](../../docs/decisions/0054-roamie-local-storage.md) define recovery and persistence ownership.
+Use `history` with an exclusive `before` event ID to page backwards. Pass the ascending result to `hydrate_cached_history` through `transition`. Under memory pressure, `trim_synchronized_history` releases recoverable rows. The [storage contract](../../docs/specs/0044-roamie-local-storage.md) and [ADR 0075](../../docs/decisions/0075-roamie-local-storage.md) define recovery and persistence ownership.
 
 ### Cache and maintenance
 
 Place [downloaded media](core/src/storage/media_cache.rs) in the shared cache root. Use the same resolved data and cache roots in every process. The [cache database](core/src/storage/media_database.rs) opens on demand. System eviction or a confirmed corrupt cache permits a fresh download. A busy repair, inaccessible root, foreign database or newer schema returns a typed error. Keep offline messages available on cache failure.
 
-Pass a per-pairing byte budget to `cache_media`. Each insertion evicts the oldest writes first. `clear_media_cache` releases only downloaded media for that pairing. Pairing removal records pending media deletion before releasing the durable transaction. Call `retry_media_cleanup` at startup. Removal and new downloads also attempt this cleanup. [ADR 0055](../../docs/decisions/0055-roamie-disposable-media.md) and the [isolation contract](../../docs/specs/0045-roamie-storage-isolation.md) define the split.
+Pass a per-pairing byte budget to `cache_media`. Each insertion evicts the oldest writes first. `clear_media_cache` releases only downloaded media for that pairing. Pairing removal records pending media deletion before releasing the durable transaction. Call `retry_media_cleanup` at startup. Removal and new downloads also attempt this cleanup. [ADR 0077](../../docs/decisions/0077-roamie-disposable-media.md) and the [isolation contract](../../docs/specs/0045-roamie-storage-isolation.md) define the split.
 
 Before upgrading, the store snapshots the complete durable database. A v2 snapshot can include downloads. The v3 migration discards those cache rows and retains pending uploads. Snapshots can retain data from removed pairings. The host owns backup retention and explicit recovery. Never reset a corrupt durable database automatically.
 
@@ -180,7 +180,7 @@ Drop the session to end local interaction. Use `remove_pairing` to delete the ac
 
 Compare `version().projections` only within a session. Read `environment()`, `voice_snapshot()`, `avatar_intent()`, `history_progress()` and `active_trajectories()` independently. Borrow a window from `messages()` or `outbox_entries()` without cloning all rows. After a notification gap, `snapshot()` returns the full view. Use the [conversation view](#render-the-paired-channel) to reconcile pending messages with live echoes.
 
-Execute each [voice effect](core/src/contract/voice.rs) once and return native completions with the original operation ID. Transcripts and recordings return enqueue receipts. A hands-free turn may use [confirmed send evidence](../../docs/decisions/0053-roamie-reply-attribution.md) for an unquoted reply. Expire an unanswered wait using its local message ID. Only an explicit host policy can continue playback outside the foreground, and that playback cannot reopen the microphone.
+Execute each [voice effect](core/src/contract/voice.rs) once and return native completions with the original operation ID. Transcripts and recordings return enqueue receipts. A hands-free turn may use [confirmed send evidence](../../docs/decisions/0074-roamie-reply-attribution.md) for an unquoted reply. Expire an unanswered wait using its local message ID. Only an explicit host policy can continue playback outside the foreground, and that playback cannot reopen the microphone.
 
 ## Notification enrollment and navigation
 

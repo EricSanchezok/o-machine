@@ -75,6 +75,13 @@ provider = "local"
 model = "qwen3:32b"
 "#;
 
+    for url in [
+        format!("iroh://{}", "a".repeat(64)),
+        "wss://example.com".to_owned(),
+    ] {
+        let invalid = DaemonConfig::parse_toml(&raw.replace("http://127.0.0.1:11434/v1", &url))?;
+        assert!(invalid.validate().is_err(), "Oracle accepted {url}");
+    }
     let cfg = DaemonConfig::parse_toml(raw)?;
     cfg.validate()?;
     assert_eq!(cfg.storage, StorageSection::InMemory {});
@@ -848,5 +855,94 @@ fn self_ops_section_defaults_env_cli_validation_and_layout_isolation() -> TestRe
     let mut overlap_cfg = DaemonConfig::default();
     overlap_cfg.workspace.dir = PathBuf::from(o_machine_server::SELF_OPS_DIR_NAME);
     assert!(o_machine_server::ServerLayout::from_config(tmp.path(), &overlap_cfg).is_err());
+    Ok(())
+}
+
+#[test]
+fn server_iroh_section_defaults_env_overrides_and_validation() -> TestResult {
+    let default_cfg = DaemonConfig::default();
+    assert!(!default_cfg.server.iroh.enabled);
+    assert_eq!(
+        default_cfg.server.iroh.relay_mode,
+        proto::IrohRelayMode::Default
+    );
+    assert!(default_cfg.server.iroh.relay_urls.is_empty());
+    assert!(!default_cfg.server.iroh.publish_discovery);
+    assert!(
+        !default_cfg
+            .render_redacted_toml()?
+            .contains("[server.iroh]"),
+        "default [server.iroh] must stay omitted from clean starter config"
+    );
+
+    let parsed = DaemonConfig::parse_toml(
+        r#"
+[server.iroh]
+enabled = true
+relay_mode = "custom"
+relay_urls = ["https://relay-cn.example.com"]
+publish_discovery = true
+"#,
+    )?;
+    parsed.validate()?;
+    assert!(parsed.server.iroh.enabled);
+    assert_eq!(parsed.server.iroh.relay_mode, proto::IrohRelayMode::Custom);
+    assert_eq!(
+        parsed.server.iroh.relay_urls,
+        vec!["https://relay-cn.example.com".to_owned()]
+    );
+    assert!(parsed.server.iroh.publish_discovery);
+
+    let from_env = DaemonConfig::resolve_with_env(
+        DaemonConfig::default(),
+        |k| match k {
+            o_machine_server::env::OMACHINE_IROH_ENABLED
+            | o_machine_server::env::OMACHINE_IROH_PUBLISH_DISCOVERY => Some("true".to_owned()),
+            o_machine_server::env::OMACHINE_IROH_RELAY_MODE => Some("custom".to_owned()),
+            o_machine_server::env::OMACHINE_IROH_RELAY_URLS => {
+                Some("https://r1.example.com, https://r2.example.com".to_owned())
+            }
+            _ => None,
+        },
+        &CliConfigOverrides::default(),
+    )?;
+    assert!(from_env.server.iroh.enabled);
+    assert_eq!(
+        from_env.server.iroh.relay_mode,
+        proto::IrohRelayMode::Custom
+    );
+    assert_eq!(
+        from_env.server.iroh.relay_urls,
+        vec![
+            "https://r1.example.com".to_owned(),
+            "https://r2.example.com".to_owned()
+        ]
+    );
+    assert!(from_env.server.iroh.publish_discovery);
+
+    // Invalid combinations fail fast.
+    let custom_empty = DaemonConfig::parse_toml("[server.iroh]\nrelay_mode = \"custom\"\n")?;
+    assert!(matches!(
+        custom_empty.validate(),
+        Err(ServerError::Validation(_))
+    ));
+    let ignored =
+        DaemonConfig::parse_toml("[server.iroh]\nrelay_urls = [\"https://r.example.com\"]\n")?;
+    assert!(ignored.validate().is_err());
+    let disabled_with_urls = DaemonConfig::parse_toml(
+        "[server.iroh]\nrelay_mode = \"disabled\"\nrelay_urls = [\"https://r.example.com\"]\n",
+    )?;
+    assert!(matches!(
+        disabled_with_urls.validate(),
+        Err(ServerError::Validation(_))
+    ));
+    let manual_iroh_advertised = DaemonConfig::parse_toml(
+        "[server]\nadvertised_endpoints = [\"iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]\n",
+    )?;
+    assert!(matches!(
+        manual_iroh_advertised.validate(),
+        Err(ServerError::Validation(_))
+    ));
+    assert!(DaemonConfig::parse_toml("[server.iroh]\nunknown = true\n").is_err());
     Ok(())
 }

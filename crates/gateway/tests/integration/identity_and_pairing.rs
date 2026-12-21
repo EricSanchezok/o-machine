@@ -29,6 +29,9 @@ async fn device_a_issues_qr_ticket_and_device_b_pairs_verifies_and_chats() -> Te
     req.label = Some("Eric's iPhone 16".to_owned());
     let created = device_a.pairing().create(&req).await?;
     assert!(created.uri.starts_with(proto::pairing::PAIRING_URI_PREFIX));
+    let debug = format!("{created:?}");
+    assert!(!debug.contains(&created.uri));
+    assert!(!debug.contains(&created.ticket.code));
     assert_eq!(
         created.summary.source_id.as_ref().map(SourceId::as_str),
         Some("mobile:iphone16")
@@ -574,6 +577,7 @@ async fn live_http_scoped_extension_pairing_enforces_exact_permissions() -> Test
             device_kind: Some("node".to_owned()),
             source_id: None,
             allow_insecure_http: true,
+            ..PairOptions::default()
         },
     )
     .await?;

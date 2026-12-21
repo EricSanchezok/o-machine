@@ -21,6 +21,7 @@ sdk = { workspace = true, features = ["client"] }
 bytes.workspace = true
 image.workspace = true
 infer.workspace = true
+qrcode.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

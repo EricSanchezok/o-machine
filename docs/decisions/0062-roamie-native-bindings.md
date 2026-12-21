@@ -11,7 +11,7 @@ Swift and Kotlin need to drive the same mobile worker. An audio completion can a
 
 ## Decision Drivers
 
-- Preserve [session ownership](0056-roamie-session-runtime.md), [media lifetimes](0058-roamie-conversation-and-media.md) and [Bot focus](0059-roamie-bot-threads.md) across languages.
+- Preserve [session ownership](0078-roamie-session-runtime.md), [media lifetimes](0058-roamie-conversation-and-media.md) and [Bot focus](0059-roamie-bot-threads.md) across languages.
 - Let each consumer stop waiting without blocking unrelated commands.
 - Keep native callbacks, credentials and renderer URLs out of presentation state.
 - Catch incompatible type changes when building the app.
@@ -36,5 +36,5 @@ Each observer pulls coalesced state and has its own cancellation path. Commands 
 
 ## Links
 
-- [Mobile domain boundary](0052-roamie-domain-boundary.md) and [runtime contract](../specs/0046-roamie-runtime.md).
+- [Mobile domain boundary](0073-roamie-domain-boundary.md) and [runtime contract](../specs/0046-roamie-runtime.md).
 - [Native tests](../../apps/roamie/ffi/tests/integration/native.rs) and [binding generator](../../apps/roamie/scripts/bindgen/Cargo.toml).

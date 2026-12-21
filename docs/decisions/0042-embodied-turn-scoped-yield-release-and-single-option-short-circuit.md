@@ -25,7 +25,7 @@ Live end-to-end operation of `extensions/embodied` with a real Brain (`System 2`
 ## Considered Options
 
 1. **Turn-Scoped Yield + `Release` parity + `BodyHandshake::non_actuating_tools` + 1-option short-circuit (Selected)**
-   - Keep `BrainToolActive` active after a motor-actuating tool completes until `Signal::BotStatusChanged(Idle | Failed | Cancelled)`, an explicit `set_directive`, or a `25s` safety cap expires (`brain_turn_yield_until_ms`), then immediately wake S1 back to `CerebellumActive`.
+   - Keep `BrainToolActive` active after a motor-actuating tool completes until `Signal::BotStatusChanged(Idle | Failed | Cancelled)`, an explicit `set_directive`, or a `25s` safety cap expires (`turn_reservation_deadline_ms`), then resume if the current binding and assignment permit it.
    - Emit `BodyControlMode::Release` on Brain-initiated `stop(emergency=false)`, on detaching from a clearable `EmergencyHold`, and on `attach`/reconnect whenever OMS is unlocked (`ReadyIdle`/`CerebellumActive`); allow `read_only` domain tools while held/locked.
    - Add an optional `non_actuating_tools: Vec<String>` list on `BodyHandshake` (validated against `domain_tools`, defaulting empty) so Bodies declare non-motor mutating tools without hardcoding domain names in OMS.
    - Short-circuit `DiscreteChoice` frames with `options.len() == 1` deterministically at `latency_ms = 0` before calling the remote Cerebellum HTTP driver.
@@ -43,11 +43,11 @@ Chosen option: **Option 1** — Turn-Scoped Yield, `BodyControlMode::Release` pa
 ### Live Contract
 
 - **`extensions/embodied/src/contract/wire.rs` & `validation.rs`**: `BodyHandshake` carries optional `non_actuating_tools: Vec<String>` (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`). Every entry must match a declared `domain_tool` with no duplicates.
-- **`extensions/embodied/src/session/state.rs`, `mod.rs`, `control_loop.rs`, `handler/mod.rs`**:
+- **`extensions/embodied/src/session/state.rs`, `mod.rs`, `directive.rs`, `control_loop.rs`, `handler/mod.rs`**:
   - `invoke_body_domain_tool` allows `CapabilityEffect::ReadOnly` tools during `EmergencyHold`, `SafetyLocked`, and `PausedByHuman` (still enforcing lease ownership).
   - Non-actuating tools (`read_only` or listed in `non_actuating_tools`) execute without transitioning to `BrainToolActive` or interrupting S1.
-  - Motor-actuating tools transition to `BrainToolActive`; when the last in-flight motor tool's `ToolLeaseGuard` drops while a directive is active and unlocked, the session remains in `BrainToolActive` with `brain_turn_yield_until_ms = now_ms + 25_000`.
-  - `EmbodiedHandler::on_signal` routes `Signal::BotStatusChanged { status: Idle | Failed | Cancelled }` to `SessionCoordinator::on_bot_turn_ended`, immediately clearing yield, restoring `CerebellumActive`, and waking `LatestPerceptionSlot`. `set_directive` and the control-loop deadline timer also release yield cleanly.
+  - Motor-actuating tools transition to `BrainToolActive`; when the last in-flight motor tool's `ToolLeaseGuard` drops while a directive is active and unlocked, the session remains in `BrainToolActive` with `turn_reservation_since_ms` set to the time of settlement. The deadline is 25 seconds later.
+  - `EmbodiedHandler::on_signal` routes `Signal::BotStatusChanged { status: Idle | Failed | Cancelled }` to `SessionCoordinator::on_bot_turn_ended`, ending the reservation once physical tools have settled. A valid assignment with a bound controller resumes and wakes `LatestPerceptionSlot`. `set_directive` and the control-loop deadline timer also release yield cleanly.
 - **`extensions/embodied/src/session/mod.rs` & `reconnect.rs`**:
   - `stop(emergency=false)` clears a Brain-initiated `EmergencyHold` back to `ReadyIdle` and sends `BodyControlMode::Release`; it strictly rejects attempts to clear `operator_emergency_stop`, `is_safety_locked()`, or `PausedByHuman`.
   - `sync_control_hold` sends `BodyControlMode::Release` on `attach` / reconnect when OMS is in `ReadyIdle` or `CerebellumActive` so stale Body `remoteHold` flags can never persist across sessions.

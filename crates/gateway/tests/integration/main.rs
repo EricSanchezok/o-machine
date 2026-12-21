@@ -14,6 +14,9 @@ mod control_and_blobs;
 mod data_plane;
 mod extension_plane;
 pub(crate) mod harness;
+mod http_failover;
 mod identity_and_pairing;
+#[cfg(all(feature = "iroh-server", feature = "iroh-client"))]
+mod iroh_transport;
 mod resilience;
 mod signal_plane;

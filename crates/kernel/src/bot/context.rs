@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use proto::event::{Event, EventKind, Part};
+use proto::event::{Event, EventKind, Part, Source};
 use serde_json::json;
 
 use crate::bot::prompt::compose_bot_system;
@@ -35,6 +35,7 @@ pub(crate) struct BotContextBuild<'a> {
     pub(crate) media_pruned_through_id: u64,
     pub(crate) media_cache_ttl_ms: i64,
     pub(crate) media_keep_recent_turns: usize,
+    pub(crate) turn_id: u64,
     pub(crate) turn_start_id: u64,
     pub(crate) initial_events: &'a [Event],
     pub(crate) now_ms: i64,
@@ -52,6 +53,7 @@ pub(crate) struct BotItemsProjection<'a> {
     pub(crate) bot_labels: &'a Arc<BTreeMap<String, String>>,
     pub(crate) actor: Actor,
     pub(crate) model_id: &'a str,
+    pub(crate) turn_id: u64,
     pub(crate) turn_start_id: u64,
     pub(crate) trigger_events: &'a [Event],
     pub(crate) uncompacted_events: &'a [Event],
@@ -92,6 +94,7 @@ pub(crate) async fn build_bot_context(params: BotContextBuild<'_>) -> Result<(Co
         bot_labels: params.bot_labels,
         actor: params.actor,
         model_id: &params.model.id,
+        turn_id: params.turn_id,
         turn_start_id: params.turn_start_id,
         trigger_events: params.initial_events,
         uncompacted_events: &uncompacted,
@@ -138,6 +141,14 @@ pub(crate) async fn project_bot_items(params: BotItemsProjection<'_>) -> Vec<Eve
         })
         .flatten()
         .collect();
+    let trigger_sources: Vec<Source> = params
+        .trigger_events
+        .iter()
+        .filter_map(|ev| match &ev.kind {
+            EventKind::User { .. } => ev.source.clone(),
+            _ => None,
+        })
+        .collect();
     let dynamic_parts = run_before_infer(
         params.hooks,
         BeforeInferParams {
@@ -145,7 +156,9 @@ pub(crate) async fn project_bot_items(params: BotItemsProjection<'_>) -> Vec<Eve
             policy: Some(&params.record.policy),
             bot_labels: params.bot_labels,
             model_id: params.model_id,
+            turn_id: Some(params.turn_id),
             trigger_parts,
+            trigger_sources,
             max_dynamic_bytes: params.max_dynamic_bytes,
             now_ms: params.now_ms,
             cancel: params.cancel,

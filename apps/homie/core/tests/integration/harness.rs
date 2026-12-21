@@ -240,6 +240,10 @@ pub(crate) struct HomieTestRig {
 
 impl HomieTestRig {
     pub(crate) async fn start() -> TestResult<Self> {
+        Self::with_additional_endpoints(Vec::new()).await
+    }
+
+    pub(crate) async fn with_additional_endpoints(additional: Vec<String>) -> TestResult<Self> {
         let oracle = Arc::new(ScriptedOracle::default());
         let deps =
             StorageBundle::in_memory().into_kernel_deps(Arc::clone(&oracle) as Arc<dyn Oracle>);
@@ -267,7 +271,9 @@ impl HomieTestRig {
         gw.init_ephemeral_identity(
             Some("Homie Test Server".to_owned()),
             Some("homie-test.local".to_owned()),
-            vec![base_url.clone()],
+            std::iter::once(base_url.clone())
+                .chain(additional)
+                .collect(),
         )
         .await?;
 

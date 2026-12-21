@@ -27,7 +27,7 @@ Live field runs of `oms-ext-embodied` with remote Decision Cerebellums (`openrou
    - Add optional `cerebellum_guidance?: String` (`1..=16_384` bytes, non-blank) to `BodyHandshake` (`om-body/0-beta`) and pass it through `CerebellumStepRequest.body_guidance`.
    - Prepend `body_guidance` verbatim at the start of the KV-cached prompt prefix (before `Directive Intent`, outside `<untrusted_body_telemetry>`) in `DecisionDriver` and in the static system message of `OpenAiChatDriver`, injecting nothing when `None`.
    - Remove the blind directive-continuity override bias from `action_questions` so immediate hazards compete fairly with active goals.
-   - Track `(acked_directive_revision, connection_generation)` on `BodySession` via a `tokio::sync::watch` channel updated by `confirm_control` and `reset_connection_state`, and await `acked_rev >= target_rev || conn_gen != start_gen` for up to `1_500ms` inside `finalize_halt`.
+   - Track `ControlProgress` on `BodySession` through a `tokio::sync::watch` channel updated by `confirm_control` and `reset_connection_state`. After enqueue, [control delivery](../../extensions/embodied/src/session/control_delivery.rs) waits up to 1,500 ms for `acknowledged_revision` to reach the target or `connection_generation` to change.
 2. **Inject domain guidance inside per-tick `BodyPerceptionFrame.summary_text`**
    - Rejected: places trusted Body intuition inside `<untrusted_body_telemetry>` (lowering instruction authority and defeating prompt-injection separation) and breaks static KV prefix caching by repeating ~800–1,000 tokens in the dynamic suffix every tick.
 3. **Hardcode a generic "universal embodied baseline" prompt inside `oms-ext-embodied`**

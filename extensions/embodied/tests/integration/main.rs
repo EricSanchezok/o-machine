@@ -5,8 +5,13 @@
 //! End-to-end integration test suite over real loopback `GatewayServer`,
 //! `TokenPolicy::extension(manifest.to_permissions())`, `WS /v1/extension`, real `axum` Mock
 //! Cerebellum HTTP servers (`DJev`, `OpenAI`, `ActionChunk`, Custom), real Reverse-WS + `OMBF` Binary
-//! Mock Body clients, and managed `StdioTransport` subprocesses covering all 10 Spec 0025
-//! acceptance scenarios.
+//! Mock Body clients, and managed `StdioTransport` subprocesses.
 
+mod control_order;
+mod decision_options;
+mod emergency_control;
+mod handoff;
 mod harness;
+mod lease;
+mod notifications;
 mod scenarios;

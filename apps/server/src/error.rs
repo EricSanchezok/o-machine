@@ -12,6 +12,14 @@ pub type Result<T> = std::result::Result<T, ServerError>;
 /// Top-level startup, keystore, configuration, and runtime errors for `o-machine-server`.
 #[derive(Debug, Error)]
 pub enum ServerError {
+    /// The first identity is durable. The caller must still deliver its offline recovery
+    /// key even though a later startup step failed. The key redacts its debug representation.
+    #[error("startup failed after creating the server identity: {source}")]
+    FirstBoot {
+        source: Box<Self>,
+        recovery_key: kernel::identity::RecoveryKey,
+    },
+
     /// Filesystem or network I/O failure.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),

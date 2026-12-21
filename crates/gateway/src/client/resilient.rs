@@ -71,7 +71,7 @@ where
     let active = endpoints
         .ensure_verified_active(config.expected_machine_id.as_ref(), config.connect_timeout)
         .await?;
-    match ClientWsSession::connect(config, &active, path_and_query).await {
+    match ClientWsSession::connect(config, endpoints.transport(), &active, path_and_query).await {
         Ok(ws) => Ok(ws),
         Err(err) => {
             let is_identity_err = matches!(
@@ -85,7 +85,7 @@ where
                 let best = endpoints
                     .probe_and_select(config.expected_machine_id.as_ref(), config.connect_timeout)
                     .await?;
-                ClientWsSession::connect(config, &best, path_and_query).await
+                ClientWsSession::connect(config, endpoints.transport(), &best, path_and_query).await
             } else {
                 Err(err)
             }

@@ -97,7 +97,7 @@ pub fn parse_external_extension_arg(raw: &str) -> Result<ExternalExtensionEntry>
     })
 }
 
-pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
+fn resolve_serve_config(args: &ServeArgs) -> Result<DaemonConfig> {
     let storage = args
         .storage
         .as_deref()
@@ -132,20 +132,23 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
 
     let default_cfg_path = ServerLayout::new(&args.data_dir).default_config_path();
-    let config = DaemonConfig::load_resolved(
+    DaemonConfig::load_resolved(
         args.config.as_deref(),
         &default_cfg_path,
         &CliConfigOverrides {
-            bind: args.bind,
+            bind: args.bind.clone(),
             storage,
-            workspace_dir: args.workspace,
+            workspace_dir: args.workspace.clone(),
             log_format,
             log_file_enabled,
             self_ops_enabled,
             external_extensions,
         },
-    )?;
+    )
+}
 
+pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
+    let config = resolve_serve_config(&args)?;
     let layout = ServerLayout::from_config(&args.data_dir, &config)?;
     let keystore_initialized = Keystore::from_layout(&layout).is_initialized();
     if let Some(rec_path) = args.recovery_key_file.as_deref()
@@ -174,7 +177,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         StartupPairingPolicy::AutoIfNoTokens
     };
 
-    let mut daemon = ServerDaemon::start_with_lock(
+    let started = ServerDaemon::start_with_lock(
         DaemonStartOptions {
             data_dir: args.data_dir,
             config: config.clone(),
@@ -185,10 +188,22 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         instance_lock,
         args.config.as_deref(),
     )
-    .await?;
-
-    print_serve_dashboard(&daemon, &config);
-    print_serve_warnings(daemon.preflight());
+    .await;
+    let mut daemon = match started {
+        Err(ServerError::FirstBoot {
+            source,
+            recovery_key,
+        }) => {
+            // Delivery must not depend on the success of storage, recovery, or extension startup.
+            deliver_recovery_key_or_fallback(
+                args.recovery_key_file.as_deref(),
+                &layout,
+                &recovery_key,
+            )?;
+            return Err(*source);
+        }
+        other => other?,
+    };
 
     if let Some(recovery_key) = daemon.take_generated_recovery_key() {
         deliver_recovery_key_or_fallback(
@@ -197,10 +212,33 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
             &recovery_key,
         )?;
     }
+    print_serve_dashboard(&daemon, &config);
+    print_serve_warnings(daemon.preflight());
     if let Some(pairing) = daemon.startup_pairing() {
         print_startup_pairing_banner(pairing);
     }
     print_running_footer();
 
-    daemon.wait_for_shutdown_signal().await
+    serve_until_shutdown(daemon).await
+}
+
+async fn serve_until_shutdown(mut daemon: ServerDaemon) -> Result<()> {
+    let shutdown = host::process::wait_os_shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            update = daemon.next_startup_pairing() => match update {
+                Ok(Some(pairing)) => print_startup_pairing_banner(pairing),
+                outcome => {
+                    if let Err(err) = outcome {
+                        tracing::warn!(error = %err, "failed to refresh startup pairing routes");
+                    }
+                    shutdown.await;
+                    break;
+                }
+            }
+        }
+    }
+    daemon.shutdown().await
 }

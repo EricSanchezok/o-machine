@@ -271,29 +271,42 @@ async fn typed_control_sdk_round_trips_status_config_slots_tokens_bots_usage_and
 }
 
 #[tokio::test]
-async fn unauthenticated_endpoints_reject_before_body_and_multi_chunk_blob_streams_cleanly()
--> TestResult {
+async fn unauthenticated_blob_upload_is_rejected_before_receiving_the_body() -> TestResult {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let max_bytes = 1024 * 1024;
+    let rig = GatewayTestRig::start_with_config(ServerConfig {
+        max_blob_upload_bytes: max_bytes,
+        ..ServerConfig::default()
+    })
+    .await?;
+
+    // Send only the headers. Writing the body races an early 401 against a TCP reset
+    // and cannot prove that the server rejected the request before reading it.
+    let mut socket = tokio::net::TcpStream::connect(rig.addr).await?;
+    let headers = format!(
+        "POST /v1/blobs HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        rig.addr,
+        max_bytes * 2,
+    );
+    socket.write_all(headers.as_bytes()).await?;
+    let mut status = String::new();
+    crate::harness::timeout_op(
+        "401 response before sending the oversized upload",
+        BufReader::new(socket).read_line(&mut status),
+    )
+    .await??;
+    assert_eq!(status.split_whitespace().nth(1), Some("401"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_chunk_blob_download_preserves_the_full_payload_and_byte_range() -> TestResult {
     let rig = GatewayTestRig::start_with_config(ServerConfig {
         max_blob_upload_bytes: 1024 * 1024,
         ..ServerConfig::default()
     })
     .await?;
-
-    // 1. Unauthenticated POST /v1/blobs must fail 401 BEFORE body/size checks.
-    let http = reqwest::Client::builder().no_proxy().build()?;
-    let oversized_unauth = http
-        .post(format!("{}/v1/blobs", rig.base_url))
-        .header("content-type", "application/octet-stream")
-        .body(vec![b'z'; 2 * 1024 * 1024])
-        .send()
-        .await?;
-    assert_eq!(
-        oversized_unauth.status().as_u16(),
-        401,
-        "unauthenticated blob upload must reject 401 before checking/reading body"
-    );
-
-    // 2. Multi-chunk (>512 KiB) streaming download serves exact full payload + Range 206 + ETag 304.
     let client = rig.client(TOKEN_DATA)?;
     let payload: Vec<u8> = (0..(600 * 1024))
         .map(|i| u8::try_from(i % 251).unwrap_or(0))

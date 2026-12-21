@@ -5,25 +5,23 @@
 //! Binary blob transfer (`/v1/blobs`), presigned tickets (`blob.presign`), and garbage collection
 //! (`blob.sweep`) domain sub-client.
 
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures_util::stream;
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use http::{HeaderMap, HeaderValue};
 use proto::BlobId;
 use proto::control::{BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport};
 use proto::event::BlobData;
 use proto::store::BlobMeta;
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use serde_json::json;
 
-const UPLOAD_PROGRESS_CHUNK_BYTES: usize = 64 * 1024;
-type ProgressCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
-
 use super::decode_value;
+use crate::client::transport::{HttpRequestBody, HttpRequestSpec, ProgressCallback};
 use crate::client::{
-    BlobUploadReceipt, OMachineClient, check_http_status, header_str, map_reqwest_err,
-    parse_content_range_total, parse_profile_version_header, verify_response_machine_id,
+    BlobUploadReceipt, HttpPolicy, OMachineClient, bearer_header_value, check_http_response,
+    header_str, parse_content_range_total, parse_profile_version_header,
+    verify_response_machine_id,
 };
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
@@ -59,71 +57,50 @@ impl BlobsApi<'_> {
         data: BlobData,
         progress_cb: Option<ProgressCallback>,
     ) -> Result<BlobUploadReceipt> {
-        let token = self.0.config.token.clone();
+        let auth_header = bearer_header_value(&self.0.config.token)?;
         let expected_mid = self.0.config.expected_machine_id.clone();
-        let mime = data.mime;
+        let mime_header = HeaderValue::from_str(&data.mime).map_err(|err| {
+            GatewayError::InvalidArgument(format!("invalid Content-Type '{}': {err}", data.mime))
+        })?;
         let name = data.name.as_deref().and_then(sanitize_header_filename);
         let raw_bytes = data.bytes;
 
         let (bytes, advertised_ver) = self
             .0
-            .run_authenticated_http(true, move |http, base| {
-                let token = token.clone();
-                let expected_mid = expected_mid.clone();
-                let mime = mime.clone();
-                let name = name.clone();
-                let raw_bytes = raw_bytes.clone();
-                let progress_cb = progress_cb.clone();
-                async move {
-                    let url = match name.as_deref() {
-                        Some(filename) => {
-                            format!("{base}{PATH_BLOBS}?name={}", percent_encode_utf8(filename))
-                        }
-                        None => format!("{base}{PATH_BLOBS}"),
-                    };
-                    let mut req = http
-                        .post(url)
-                        .header(AUTHORIZATION, format!("Bearer {token}"))
-                        .header(CONTENT_TYPE, mime);
-                    req = match progress_cb {
-                        Some(cb) => {
-                            let total = u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX);
-                            cb(0, total);
-                            if raw_bytes.is_empty() {
-                                req.header(CONTENT_LENGTH, "0").body(raw_bytes)
-                            } else {
-                                let body_stream = stream::unfold(
-                                    (raw_bytes, 0_usize, total, cb),
-                                    |(buf, offset, total_bytes, cb)| async move {
-                                        if offset >= buf.len() {
-                                            return None;
-                                        }
-                                        let end = offset
-                                            .saturating_add(UPLOAD_PROGRESS_CHUNK_BYTES)
-                                            .min(buf.len());
-                                        let chunk = buf.slice(offset..end);
-                                        let sent = u64::try_from(end).unwrap_or(total_bytes);
-                                        cb(sent, total_bytes);
-                                        Some((
-                                            Ok::<Bytes, Infallible>(chunk),
-                                            (buf, end, total_bytes, cb),
-                                        ))
-                                    },
-                                );
-                                req.header(CONTENT_LENGTH, total.to_string())
-                                    .body(reqwest::Body::wrap_stream(body_stream))
+            .run_http(
+                HttpPolicy::AuthenticatedIdempotent,
+                move |transport, base| {
+                    let auth_header = auth_header.clone();
+                    let expected_mid = expected_mid.clone();
+                    let mime_header = mime_header.clone();
+                    let name = name.clone();
+                    let raw_bytes = raw_bytes.clone();
+                    let progress_cb = progress_cb.clone();
+                    async move {
+                        let path = match name.as_deref() {
+                            Some(filename) => {
+                                format!("{PATH_BLOBS}?name={}", percent_encode_utf8(filename))
                             }
-                        }
-                        None => req.body(raw_bytes),
-                    };
-                    let resp = req.send().await.map_err(|e| map_reqwest_err(&e))?;
-                    verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
-                    let ver = parse_profile_version_header(resp.headers());
-                    let resp = check_http_status(resp).await?;
-                    let raw = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
-                    Ok((raw, ver))
-                }
-            })
+                            None => PATH_BLOBS.to_owned(),
+                        };
+                        let body = match progress_cb {
+                            Some(on_progress) => HttpRequestBody::BytesWithProgress {
+                                bytes: raw_bytes,
+                                on_progress,
+                            },
+                            None => HttpRequestBody::Bytes(raw_bytes),
+                        };
+                        let mut req = HttpRequestSpec::post(path, body);
+                        req.headers.insert(AUTHORIZATION, auth_header);
+                        req.headers.insert(CONTENT_TYPE, mime_header);
+                        let resp = transport.send_http(&base, req).await?;
+                        verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
+                        let ver = parse_profile_version_header(&resp.headers);
+                        let resp = check_http_response(resp)?;
+                        Ok((resp.body, ver))
+                    }
+                },
+            )
             .await?;
         self.0.sync_identity_if_stale(advertised_ver).await;
         serde_json::from_slice(&bytes)
@@ -133,28 +110,27 @@ impl BlobsApi<'_> {
     /// Inspects blob metadata (`HEAD /v1/blobs/{id}`) without downloading payload bytes.
     pub async fn head(&self, id: &BlobId) -> Result<BlobMeta> {
         let id_owned = id.clone();
-        let token = self.0.config.token.clone();
+        let auth_header = bearer_header_value(&self.0.config.token)?;
         let expected_mid = self.0.config.expected_machine_id.clone();
         let (meta, advertised_ver) = self
             .0
-            .run_authenticated_http(true, move |http, base| {
-                let id_owned = id_owned.clone();
-                let token = token.clone();
-                let expected_mid = expected_mid.clone();
-                async move {
-                    let url = format!("{base}{PATH_BLOBS}/{id_owned}");
-                    let resp = http
-                        .head(url)
-                        .header(AUTHORIZATION, format!("Bearer {token}"))
-                        .send()
-                        .await
-                        .map_err(|e| map_reqwest_err(&e))?;
-                    verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
-                    let ver = parse_profile_version_header(resp.headers());
-                    let resp = check_http_status(resp).await?;
-                    Ok((parse_blob_meta_headers(&id_owned, resp.headers()), ver))
-                }
-            })
+            .run_http(
+                HttpPolicy::AuthenticatedIdempotent,
+                move |transport, base| {
+                    let id_owned = id_owned.clone();
+                    let auth_header = auth_header.clone();
+                    let expected_mid = expected_mid.clone();
+                    async move {
+                        let mut req = HttpRequestSpec::head(format!("{PATH_BLOBS}/{id_owned}"));
+                        req.headers.insert(AUTHORIZATION, auth_header);
+                        let resp = transport.send_http(&base, req).await?;
+                        verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
+                        let ver = parse_profile_version_header(&resp.headers);
+                        let resp = check_http_response(resp)?;
+                        Ok((parse_blob_meta_headers(&id_owned, &resp.headers), ver))
+                    }
+                },
+            )
             .await?;
         self.0.sync_identity_if_stale(advertised_ver).await;
         Ok(meta)
@@ -163,35 +139,33 @@ impl BlobsApi<'_> {
     /// Downloads an entire binary asset (`GET /v1/blobs/{id}`).
     pub async fn download(&self, id: &BlobId) -> Result<BlobData> {
         let id_owned = id.clone();
-        let token = self.0.config.token.clone();
+        let auth_header = bearer_header_value(&self.0.config.token)?;
         let expected_mid = self.0.config.expected_machine_id.clone();
         let (blob, advertised_ver) = self
             .0
-            .run_authenticated_http(true, move |http, base| {
-                let id_owned = id_owned.clone();
-                let token = token.clone();
-                let expected_mid = expected_mid.clone();
-                async move {
-                    let url = format!("{base}{PATH_BLOBS}/{id_owned}");
-                    let resp = http
-                        .get(url)
-                        .header(AUTHORIZATION, format!("Bearer {token}"))
-                        .send()
-                        .await
-                        .map_err(|e| map_reqwest_err(&e))?;
-                    verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
-                    let ver = parse_profile_version_header(resp.headers());
-                    let resp = check_http_status(resp).await?;
-                    let mime = header_str(resp.headers(), CONTENT_TYPE)
-                        .unwrap_or("application/octet-stream")
-                        .to_owned();
-                    let name = header_str(resp.headers(), HEADER_BLOB_NAME)
-                        .map(percent_decode_utf8)
-                        .and_then(|decoded| sanitize_header_filename(&decoded));
-                    let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
-                    Ok((BlobData::new(mime, name, bytes), ver))
-                }
-            })
+            .run_http(
+                HttpPolicy::AuthenticatedIdempotent,
+                move |transport, base| {
+                    let id_owned = id_owned.clone();
+                    let auth_header = auth_header.clone();
+                    let expected_mid = expected_mid.clone();
+                    async move {
+                        let mut req = HttpRequestSpec::get(format!("{PATH_BLOBS}/{id_owned}"));
+                        req.headers.insert(AUTHORIZATION, auth_header);
+                        let resp = transport.send_http(&base, req).await?;
+                        verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
+                        let ver = parse_profile_version_header(&resp.headers);
+                        let resp = check_http_response(resp)?;
+                        let mime = header_str(&resp.headers, CONTENT_TYPE)
+                            .unwrap_or("application/octet-stream")
+                            .to_owned();
+                        let name = header_str(&resp.headers, HEADER_BLOB_NAME)
+                            .map(percent_decode_utf8)
+                            .and_then(|decoded| sanitize_header_filename(&decoded));
+                        Ok((BlobData::new(mime, name, resp.body), ver))
+                    }
+                },
+            )
             .await?;
         self.0.sync_identity_if_stale(advertised_ver).await;
         Ok(blob)
@@ -201,34 +175,35 @@ impl BlobsApi<'_> {
     /// returning `(slice_bytes, total_blob_bytes)` for resumable downloads.
     pub async fn download_range(&self, id: &BlobId, start: u64, end: u64) -> Result<(Bytes, u64)> {
         let id_owned = id.clone();
-        let token = self.0.config.token.clone();
+        let auth_header = bearer_header_value(&self.0.config.token)?;
+        let range_header = HeaderValue::from_str(&format!("bytes={start}-{end}"))
+            .map_err(|err| GatewayError::InvalidArgument(format!("invalid Range header: {err}")))?;
         let expected_mid = self.0.config.expected_machine_id.clone();
         let (result, advertised_ver) = self
             .0
-            .run_authenticated_http(true, move |http, base| {
-                let id_owned = id_owned.clone();
-                let token = token.clone();
-                let expected_mid = expected_mid.clone();
-                async move {
-                    let url = format!("{base}{PATH_BLOBS}/{id_owned}");
-                    let resp = http
-                        .get(url)
-                        .header(AUTHORIZATION, format!("Bearer {token}"))
-                        .header(RANGE, format!("bytes={start}-{end}"))
-                        .send()
-                        .await
-                        .map_err(|e| map_reqwest_err(&e))?;
-                    verify_response_machine_id(resp.headers(), expected_mid.as_ref())?;
-                    let ver = parse_profile_version_header(resp.headers());
-                    let resp = check_http_status(resp).await?;
-                    let total = header_str(resp.headers(), CONTENT_RANGE)
-                        .and_then(parse_content_range_total);
-                    let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
-                    let resolved_total =
-                        total.unwrap_or_else(|| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-                    Ok(((bytes, resolved_total), ver))
-                }
-            })
+            .run_http(
+                HttpPolicy::AuthenticatedIdempotent,
+                move |transport, base| {
+                    let id_owned = id_owned.clone();
+                    let auth_header = auth_header.clone();
+                    let range_header = range_header.clone();
+                    let expected_mid = expected_mid.clone();
+                    async move {
+                        let mut req = HttpRequestSpec::get(format!("{PATH_BLOBS}/{id_owned}"));
+                        req.headers.insert(AUTHORIZATION, auth_header);
+                        req.headers.insert(RANGE, range_header);
+                        let resp = transport.send_http(&base, req).await?;
+                        verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
+                        let ver = parse_profile_version_header(&resp.headers);
+                        let resp = check_http_response(resp)?;
+                        let total = header_str(&resp.headers, CONTENT_RANGE)
+                            .and_then(parse_content_range_total);
+                        let resolved_total = total
+                            .unwrap_or_else(|| u64::try_from(resp.body.len()).unwrap_or(u64::MAX));
+                        Ok(((resp.body, resolved_total), ver))
+                    }
+                },
+            )
             .await?;
         self.0.sync_identity_if_stale(advertised_ver).await;
         Ok(result)
@@ -261,7 +236,7 @@ impl BlobsApi<'_> {
     }
 }
 
-fn parse_blob_meta_headers(id: &BlobId, headers: &reqwest::header::HeaderMap) -> BlobMeta {
+fn parse_blob_meta_headers(id: &BlobId, headers: &HeaderMap) -> BlobMeta {
     let mime = header_str(headers, CONTENT_TYPE)
         .unwrap_or("application/octet-stream")
         .to_owned();

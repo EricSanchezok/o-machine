@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use proto::pairing::{
     PAIRING_TICKET_VERSION, PairingRedeemRequest, PairingRedeemResponse, PairingTicket,
-    PairingTicketSummary,
+    PairingTicketSummary, prepare_pairing_endpoints,
 };
 use proto::{ExtensionPermissions, PlaneAccess, SourceId};
 use serde::{Deserialize, Serialize};
@@ -190,29 +190,17 @@ impl PairingStore {
         Self::default()
     }
 
-    pub(super) async fn create(
+    async fn persist_ticket(
         &self,
         state: &dyn StateStore,
         policy: PairingPolicy,
-        ttl: Duration,
+        ticket: &PairingTicket,
         label: Option<String>,
         now_ms: i64,
-    ) -> Result<(PairingTicketSummary, String)> {
-        if ttl < MIN_PAIRING_TTL || ttl > MAX_PAIRING_TTL {
-            return Err(KernelError::InvalidArgument(format!(
-                "pairing ttl must be between {}s and {}s",
-                MIN_PAIRING_TTL.as_secs(),
-                MAX_PAIRING_TTL.as_secs()
-            )));
-        }
-        policy.validate().map_err(KernelError::InvalidArgument)?;
-
+    ) -> Result<PairingTicketSummary> {
         let ticket_id = generate_random_secret("pair_", 12);
-        let code = generate_random_secret("om_pair_", 16);
-        let digest = sha256_digest(code.as_bytes());
-        let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
-        let expires_at = now_ms.saturating_add(ttl_ms);
-
+        let digest = sha256_digest(ticket.code.as_bytes());
+        let expires_at = ticket.expires_at;
         let persisted = PersistedPairingRecord {
             ticket_id: ticket_id.clone(),
             code_sha256_hex: hex_encode(&digest),
@@ -243,7 +231,7 @@ impl PairingStore {
             expired
         };
         delete_pairing_state_keys(state, &expired_ids).await;
-        Ok((summary, code))
+        Ok(summary)
     }
 
     pub(super) async fn purge_expired(&self, state: &dyn StateStore, now_ms: i64) -> Result<usize> {
@@ -439,23 +427,33 @@ impl Gateway {
             ));
         }
 
-        let (summary, code) = self
-            .pairings
-            .create(
-                self.state.as_ref(),
-                policy,
-                ttl.unwrap_or(DEFAULT_PAIRING_TTL),
-                label,
-                self.clock.now_ms(),
-            )
-            .await?;
+        let ttl = ttl.unwrap_or(DEFAULT_PAIRING_TTL);
+        if !(MIN_PAIRING_TTL..=MAX_PAIRING_TTL).contains(&ttl) {
+            return Err(KernelError::InvalidArgument(format!(
+                "pairing ttl must be between {}s and {}s",
+                MIN_PAIRING_TTL.as_secs(),
+                MAX_PAIRING_TTL.as_secs()
+            )));
+        }
+        policy.validate().map_err(KernelError::InvalidArgument)?;
+        let now_ms = self.clock.now_ms();
+        let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
         let ticket = PairingTicket {
             version: PAIRING_TICKET_VERSION,
             machine_id,
-            endpoints,
-            code,
-            expires_at: summary.expires_at,
+            endpoints: prepare_pairing_endpoints(&endpoints)
+                .map_err(|err| KernelError::InvalidArgument(err.to_string()))?,
+            code: generate_random_secret("om_pair_", 16),
+            expires_at: now_ms.saturating_add(ttl_ms),
         };
+        // A persisted single-use record must always have an encodable redemption URI.
+        ticket
+            .to_uri()
+            .map_err(|err| KernelError::InvalidArgument(err.to_string()))?;
+        let summary = self
+            .pairings
+            .persist_ticket(self.state.as_ref(), policy, &ticket, label, now_ms)
+            .await?;
         Ok((summary, ticket))
     }
 

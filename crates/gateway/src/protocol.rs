@@ -159,10 +159,20 @@ impl ByteRange {
     /// Supports `bytes=start-end`, open-ended `bytes=start-`, and suffix `bytes=-suffix`.
     /// Multi-range specs (`bytes=0-1, 4-5`) return `Err(InvalidArgument)`.
     pub fn parse(header: &str, total_bytes: u64) -> Result<Self> {
+        Self::parse_with_open_end_limit(header, total_bytes, std::num::NonZeroU64::MAX)
+    }
+
+    /// Resolves one byte range, capping only an open end (bytes=start-) for streaming clients.
+    pub fn parse_with_open_end_limit(
+        header: &str,
+        total_bytes: u64,
+        limit: std::num::NonZeroU64,
+    ) -> Result<Self> {
         let trimmed = header.trim();
         let spec = trimmed
-            .strip_prefix("bytes=")
-            .or_else(|| trimmed.strip_prefix("BYTES="))
+            .split_once('=')
+            .filter(|(unit, _)| unit.eq_ignore_ascii_case("bytes"))
+            .map(|(_, range)| range)
             .ok_or_else(|| {
                 GatewayError::InvalidArgument(format!("unsupported Range unit '{trimmed}'"))
             })?
@@ -206,7 +216,7 @@ impl ByteRange {
         }
 
         let end = if end_str.is_empty() {
-            total_bytes - 1
+            start.saturating_add(limit.get() - 1).min(total_bytes - 1)
         } else {
             let parsed_end: u64 = end_str.parse().map_err(|_| {
                 GatewayError::InvalidArgument(format!("invalid range end '{trimmed}'"))
@@ -419,12 +429,37 @@ fn is_valid_host_port(host_port: &str) -> bool {
     }
 }
 
-/// Normalizes an HTTP/HTTPS/WS/WSS base URL into an HTTP(S) base URL without trailing slash.
+/// Validates a base URL for HTTP services that cannot dial Gateway transports or `WebSockets`.
+pub fn normalize_http_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if !trimmed.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(GatewayError::InvalidArgument(
+            "base_url must be an http:// or https:// URL without whitespace".to_owned(),
+        ));
+    }
+    normalize_direct_endpoint_url(trimmed)
+}
+
+/// Normalizes an HTTP/HTTPS/WS/WSS or `iroh://` base URL into its canonical endpoint form.
 pub fn normalize_endpoint_url(raw: &str) -> Result<String> {
+    if proto::is_iroh_endpoint(raw) {
+        let parsed = proto::IrohEndpointUri::parse(raw)
+            .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
+        return Ok(parsed.to_canonical_string());
+    }
+    normalize_direct_endpoint_url(raw)
+}
+
+/// Normalizes operator-managed HTTP(S) addresses, including historical WS(S) aliases.
+/// Host-managed transport addresses are supplied by the listener separately.
+pub fn normalize_direct_endpoint_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let Some((scheme, authority, rest)) = parse_endpoint_parts(trimmed) else {
         return Err(GatewayError::InvalidArgument(format!(
-            "base_url must be a valid http://, https://, ws://, or wss:// URL with host (got '{raw}')"
+            "base_url must be a valid http://, https://, ws:// or wss:// endpoint (got '{raw}')"
         )));
     };
     Ok(format!("{scheme}://{authority}{rest}"))
@@ -469,10 +504,13 @@ pub fn is_loopback_endpoint(http_base_url: &str) -> bool {
     host.parse::<Ipv4Addr>().is_ok_and(|v4| v4.is_loopback())
 }
 
-/// Returns `true` when `url` uses encrypted `https://`/`wss://` transport OR targets a local
-/// loopback interface (`localhost`, `127.0.0.0/8`, `[::1]`).
+/// Returns `true` when `url` uses encrypted `https://`/`wss://`/`iroh://` transport OR targets a
+/// local loopback interface (`localhost`, `127.0.0.0/8`, `[::1]`).
 #[must_use]
 pub fn is_secure_or_loopback_endpoint(url: &str) -> bool {
+    if proto::is_iroh_endpoint(url) {
+        return proto::IrohEndpointUri::parse(url).is_ok();
+    }
     let Some((scheme, _, _)) = parse_endpoint_parts(url) else {
         return false;
     };
@@ -720,8 +758,17 @@ fn parse_xff_hop_ip(raw: &str) -> Option<IpAddr> {
     None
 }
 
-/// Converts an HTTP(S) or WS(S) base URL plus path suffix into a WebSocket URL (`ws://` or `wss://`).
+/// Converts an HTTP(S), WS(S), or `iroh://` base URL plus path suffix into a WebSocket upgrade URL.
+///
+/// For `iroh://` endpoints, emits a synthetic `ws://iroh.invalid{path_and_query}` URL used solely
+/// to construct the RFC 6455 HTTP/1.1 Upgrade request transmitted over the already-encrypted QUIC
+/// stream.
 pub fn build_ws_url(base_url: &str, path_and_query: &str) -> Result<String> {
+    if proto::is_iroh_endpoint(base_url) {
+        let _ = proto::IrohEndpointUri::parse(base_url)
+            .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
+        return Ok(format!("ws://iroh.invalid{path_and_query}"));
+    }
     let http_base = normalize_endpoint_url(base_url)?;
     let ws_base = if let Some(rest) = http_base.strip_prefix("https://") {
         format!("wss://{rest}")

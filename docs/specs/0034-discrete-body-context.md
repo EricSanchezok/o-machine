@@ -21,7 +21,7 @@ Coordinate the discrete contract with both SDKs and transport vectors. Preserve 
 Check activation, replacement, expiry, stop, disconnect, late responses, dynamic controls, dense menus, read-only tools and other Body types. Run Rust gates, lint and all workspace tests.
 
 ## Evidence
-See [extension scenarios](../../extensions/embodied/tests/integration/scenarios.rs) and [contract unit tests](../../extensions/embodied/tests/unit/contract_and_config.rs).
+See [extension scenarios](../../extensions/embodied/tests/integration/scenarios/decisions.rs) and [contract unit tests](../../extensions/embodied/tests/unit/contract_and_config.rs).
 
 ## Interface reference
 A discrete Body opts into `body.projection_context` (`BodyProjectionContext`) via `supports_projection_context: true` in `body.handshake`, independently of optional autonomous `default_activity`. A matching perception `projection` (`BodyProjection`) echoes `directive_revision`, supplies `decision_axes`, maps `topics` (`BodyProjectionTopic { summary, urgency, halt_cerebellum }`) for structured requests for assistance, and may opt out of Gate-2 confidence escalation via `suppress_confidence_escalation`. The driver groups dense action families stably by first-seen primary tag, evaluates families in parallel with merged cross-family joint distributions and chain-rule entropy, and applies the winning concrete choice. Session traces report `CerebellumUsage` when present, requested axes, sample age, and admission. See [decision 0035](../decisions/0035-contextual-discrete-control.md).

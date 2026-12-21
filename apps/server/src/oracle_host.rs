@@ -22,7 +22,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use gateway::protocol::normalize_endpoint_url;
+use gateway::protocol::normalize_http_base_url;
 use kernel::gateway::{ControlContext, ControlNamespace};
 use kernel::signal::SignalBus;
 use kernel::store::{SecretStore, StateStore};
@@ -1512,18 +1512,7 @@ fn validate_identifier(label: &str, raw: &str) -> KernelResult<()> {
 }
 
 fn validate_http_base_url(raw: &str) -> KernelResult<String> {
-    let trimmed = raw.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err(KernelError::InvalidArgument(format!(
-            "base_url must begin with http:// or https:// (got '{raw}')"
-        )));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(KernelError::InvalidArgument(
-            "base_url must not contain control characters".to_owned(),
-        ));
-    }
-    normalize_endpoint_url(trimmed).map_err(|err| KernelError::InvalidArgument(err.to_string()))
+    normalize_http_base_url(raw).map_err(|err| KernelError::InvalidArgument(err.to_string()))
 }
 
 fn validate_header_name(field: &str, name: &str) -> KernelResult<()> {

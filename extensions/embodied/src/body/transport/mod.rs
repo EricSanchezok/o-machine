@@ -19,9 +19,9 @@ use tokio::sync::mpsc;
 use crate::body::transport::frame::DecodedMediaFrame;
 use crate::contract::{
     BODY_PROTOCOL_VERSION, BodyActivityEvent, BodyControlCommand, BodyControlMode, BodyEvent,
-    BodyExecuteAck, BodyExecuteCommand, BodyHandshake, BodyHandshakeAck, BodyInvokeToolCommand,
-    BodyOutboundEnvelope, BodyPerceptionFrame, BodySenseRequest, BodyToolCancelCommand,
-    BodyToolProgress, BodyToolResult, EmbodiedError, Result, validate_body_handshake,
+    BodyExecuteAck, BodyHandshake, BodyHandshakeAck, BodyInvokeToolCommand, BodyOutboundEnvelope,
+    BodyPerceptionFrame, BodySenseRequest, BodyToolCancelCommand, BodyToolProgress, BodyToolResult,
+    EmbodiedError, Result, validate_body_handshake,
 };
 
 /// Monotonic connection ID generator preventing stale disconnect races across rapid reconnects.
@@ -82,9 +82,14 @@ impl BodyConnectionHandle {
         })
     }
 
-    /// Sends a `body.execute` command.
-    pub(crate) async fn execute(&self, cmd: BodyExecuteCommand) -> Result<()> {
-        self.send(BodyOutboundEnvelope::Execute(cmd)).await
+    /// Wait for queue capacity before the session's final synchronous dispatch check.
+    pub(crate) async fn reserve_command(&self) -> Result<mpsc::Permit<'_, BodyOutboundEnvelope>> {
+        self.tx.reserve().await.map_err(|_| {
+            EmbodiedError::TemporarilyUnavailable(format!(
+                "body '{}' transport closed",
+                self.body_id
+            ))
+        })
     }
 
     /// Sends a `body.control` command.

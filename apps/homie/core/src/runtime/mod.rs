@@ -14,6 +14,7 @@ pub mod extension;
 pub mod image_compress;
 mod machine;
 mod oracle;
+pub mod qr;
 pub mod reducer;
 mod session;
 mod settings;
@@ -31,15 +32,17 @@ use tokio::sync::{Semaphore, broadcast};
 use crate::contract::{
     AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent, BlobUploadItem, ConnectionState,
     HomieEvent, HomiePreferences, LocalWorkspaceState, LocalWorkspaceStatus, MAX_PET_BUBBLES,
-    MachineSnapshot, MachineSummary, PetBubble, PetDockState, SettingsSnapshot,
+    MachineConnectionTransport, MachineSnapshot, MachineSummary, PetBubble, PetDockState,
+    SettingsSnapshot,
 };
 use crate::error::{HomieError, Result};
 use crate::layout::HomieLayout;
 use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorkspacePrefs};
 
 pub use blob::{
-    is_macos_package_bundle, is_safe_native_open_extension, prune_blob_cache_dir,
-    sanitize_download_filename,
+    ProtocolBlobResponse, ProtocolByteRangeOutcome, SessionBlobUrls, is_macos_package_bundle,
+    is_safe_native_open_extension, parse_protocol_blob_id, parse_protocol_byte_range,
+    prune_blob_cache_dir, resolve_presigned_url, sanitize_download_filename,
 };
 pub use bot::{
     BotThreadState, LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, compute_bot_policy_patch,
@@ -48,13 +51,14 @@ pub use bot::{
 };
 pub use chat::{
     ChatState, classify_message_origin, detect_attachment_mime, extract_bubble_preview,
-    generate_idempotency_key, resolve_presigned_url,
+    generate_idempotency_key,
 };
 pub use image_compress::{
     MAX_CLIENT_IMAGE_EDGE_PX, PASSTHROUGH_IMAGE_BYTES, PreparedBlobPayload,
     TARGET_CLIENT_IMAGE_BYTES, is_compressible_raster_mime, optimize_image_for_upload,
     sync_filename_extension,
 };
+pub use qr::{EncodedQrVector, encode_qr_svg_path};
 pub use reducer::{ForegroundActivity, RuntimeSignals, reduce_avatar_intent};
 pub use workspace::{
     WORKSPACE_SIDECAR_BINARY, build_workspace_permissions, derive_workspace_extension_id,
@@ -74,6 +78,7 @@ const MAX_APPROVED_DOWNLOAD_DIRS: usize = 64;
 #[derive(Debug)]
 pub(crate) struct RuntimeState {
     pub(crate) connection: ConnectionState,
+    pub(crate) transport: Option<MachineConnectionTransport>,
     pub(crate) active_machine: Option<String>,
     pub(crate) machines: Vec<MachineSummary>,
     pub(crate) last_machine_error: Option<String>,
@@ -100,6 +105,7 @@ impl RuntimeState {
     pub(crate) fn machine_snapshot(&self) -> MachineSnapshot {
         MachineSnapshot {
             connection: self.connection,
+            transport: self.transport,
             active_machine: self.active_machine.clone(),
             machines: self.machines.clone(),
             last_error: self.last_machine_error.clone(),
@@ -164,6 +170,7 @@ impl RuntimeState {
     }
 
     pub(crate) fn clear_session_projections(&mut self) {
+        self.transport = None;
         self.chat.reset();
         self.bots.reset();
         self.extensions.reset();
@@ -481,6 +488,7 @@ impl HomieRuntime {
             store,
             state: RwLock::new(RuntimeState {
                 connection,
+                transport: None,
                 active_machine,
                 machines,
                 last_machine_error: None,
@@ -591,6 +599,7 @@ impl HomieRuntime {
                 if guard.active_machine.is_some() {
                     guard.connection = ConnectionState::Offline;
                 }
+                guard.transport = None;
                 guard.chat.clear_stream();
                 (guard.machine_snapshot(), guard.avatar_intent())
             };
@@ -639,9 +648,15 @@ impl HomieRuntime {
 
         let (machine_snap, avatar_snap) = {
             let mut guard = self.shared.write_state();
+            // A manual reconnect retains history but replaces the WebView grant table.
+            guard.chat.clear_local_attachment_urls();
+            if let Some(thread) = guard.bots.active_open_thread_mut() {
+                thread.clear_local_attachment_urls();
+            }
             guard.active_machine = active;
             guard.machines = machines;
             guard.connection = ConnectionState::Reconnecting;
+            guard.transport = None;
             guard.last_machine_error = None;
             guard
                 .chat
@@ -715,6 +730,7 @@ impl HomieRuntime {
                 } else {
                     ConnectionState::Unpaired
                 };
+                guard.transport = None;
                 guard.last_machine_error = Some(err.to_string());
                 (guard.machine_snapshot(), guard.avatar_intent())
             };

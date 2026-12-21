@@ -6,10 +6,7 @@
 //!
 //! Atomically advances `directive_revision` before issuing `body.control`, clears persisted
 //! `work:<body_id>` on halting escalations, enforces `operator_safety_locked` on `Urgent`
-//! escalations when `effective_require_safety_unlock` applies, and uses a monotonic sequence
-//! in idempotency keys to avoid sub-second collisions.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! escalations when `effective_require_safety_unlock` applies, and identifies each admitted notice.
 
 use proto::event::Part;
 use sdk::CancelToken;
@@ -25,8 +22,6 @@ use crate::host_port::emit_typed_signal;
 use crate::session::SessionCoordinator;
 use crate::session::escalation::EscalationDecision;
 
-static NEXT_ESCALATION_SEQ: AtomicU64 = AtomicU64::new(1);
-
 fn format_stage_expiry_reason(ttl_secs: Option<u64>, intent: Option<&str>) -> String {
     match (ttl_secs, intent) {
         (Some(secs), Some(intent)) => format!(
@@ -40,6 +35,17 @@ fn format_stage_expiry_reason(ttl_secs: Option<u64>, intent: Option<&str>) -> St
         ),
         (None, None) => "stage timer expired; body resumed default standby — set a new directive only if further action is needed, and omit ttl_secs for open-ended standby".to_owned(),
     }
+}
+
+pub(crate) struct AdmittedEscalation {
+    decision: EscalationDecision,
+    emergency_source: EmbodiedEmergencySource,
+    bound_bot: Option<proto::BotId>,
+    revision: u64,
+    summary_preview: Option<String>,
+    halt_cmd: Option<BodyControlCommand>,
+    reset_pair: Option<(String, String)>,
+    state_halted: bool,
 }
 
 struct ExpiredDirectiveTransition {
@@ -92,7 +98,7 @@ impl SessionCoordinator {
         };
         let reset_pair = (!resumed_default)
             .then(|| {
-                s.last_used_cerebellum_id
+                s.active_cerebellum_id
                     .clone()
                     .map(|cid| (cid, s.remote_session_id.clone()))
             })
@@ -141,7 +147,7 @@ impl SessionCoordinator {
         };
 
         if tx.resumed_default {
-            self.clear_saved_work(body_id).await;
+            self.clear_work_if_current(body_id, tx.rev).await;
             if let Err(err) = self.publish_projection_context(body_id).await {
                 warn!(body_id, error = %err, "failed to publish default activity");
             }
@@ -168,13 +174,13 @@ impl SessionCoordinator {
             return;
         }
 
-        self.finalize_halt(
+        self.send_stop_and_clear_work(
             body_id,
-            Some(BodyControlCommand {
+            BodyControlCommand {
                 mode: BodyControlMode::SoftPause,
                 directive_revision: tx.rev,
                 reason: "directive ttl expired".to_owned(),
-            }),
+            },
             tx.reset_pair,
         )
         .await;
@@ -197,13 +203,23 @@ impl SessionCoordinator {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn dispatch_escalation(
         &self,
         body_id: &str,
         decision: EscalationDecision,
         emergency_source: EmbodiedEmergencySource,
     ) {
+        if let Some(admitted) = self.admit_escalation(body_id, decision, emergency_source) {
+            self.deliver_escalation(body_id, admitted).await;
+        }
+    }
+
+    pub(super) fn admit_escalation(
+        &self,
+        body_id: &str,
+        decision: EscalationDecision,
+        emergency_source: EmbodiedEmergencySource,
+    ) -> Option<AdmittedEscalation> {
         let req_unlock = self
             .bodies
             .get_spec(body_id)
@@ -215,9 +231,7 @@ impl SessionCoordinator {
                 .sessions
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(s) = sessions.get_mut(body_id) else {
-                return;
-            };
+            let s = sessions.get_mut(body_id)?;
             s.total_escalations = s.total_escalations.saturating_add(1);
             let mut halt_cmd = None;
             let mut reset_pair = None;
@@ -239,11 +253,15 @@ impl SessionCoordinator {
                         reason: format!("escalation: {}", decision.code),
                     });
                     reset_pair = s
-                        .last_used_cerebellum_id
+                        .active_cerebellum_id
                         .clone()
                         .map(|cid| (cid, s.remote_session_id.clone()));
                     state_halted = true;
-                } else if s.state == SessionState::CerebellumActive {
+                } else if s.state == SessionState::CerebellumActive
+                    || (s.state == SessionState::BrainToolActive && s.directive.is_some())
+                {
+                    // Revoke the suspended directive too. A running tool keeps its
+                    // lease until it unwinds; a yielded turn has no actuator left.
                     let next_state = s.idle_or_locked_state();
                     let new_rev = s.halt_actuation(next_state, false, true, None);
                     halt_cmd = Some(BodyControlCommand {
@@ -252,7 +270,7 @@ impl SessionCoordinator {
                         reason: format!("escalation: {}", decision.code),
                     });
                     reset_pair = s
-                        .last_used_cerebellum_id
+                        .active_cerebellum_id
                         .clone()
                         .map(|cid| (cid, s.remote_session_id.clone()));
                     state_halted = true;
@@ -276,14 +294,26 @@ impl SessionCoordinator {
             )
         };
 
-        if halt_cmd.is_some() || state_halted {
-            self.finalize_halt(body_id, halt_cmd, reset_pair).await;
-            if state_halted {
-                self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Stopped)
-                    .await;
-            }
-        }
+        Some(AdmittedEscalation {
+            decision,
+            emergency_source,
+            bound_bot,
+            revision: rev,
+            summary_preview,
+            halt_cmd,
+            reset_pair,
+            state_halted,
+        })
+    }
 
+    async fn emit_escalation_signal(
+        &self,
+        body_id: &str,
+        decision: &EscalationDecision,
+        emergency_source: EmbodiedEmergencySource,
+        bound_bot: Option<proto::BotId>,
+        rev: u64,
+    ) {
         let sanitized_reason = sanitize_untrusted_text(&decision.reason, 256);
         if decision.urgency == EscalationUrgency::Urgent {
             emit_typed_signal(
@@ -307,7 +337,7 @@ impl SessionCoordinator {
                 SIGNAL_SUFFIX_SESSION_ESCALATED,
                 &EmbodiedSessionEscalatedSignal {
                     body_id: body_id.to_owned(),
-                    bound_bot_id: bound_bot.clone(),
+                    bound_bot_id: bound_bot,
                     code: decision.code.clone(),
                     urgency: decision.urgency,
                     halt_cerebellum: decision.halt_cerebellum,
@@ -318,7 +348,30 @@ impl SessionCoordinator {
             )
             .await;
         }
+    }
 
+    pub(super) async fn deliver_escalation(&self, body_id: &str, escalation: AdmittedEscalation) {
+        let AdmittedEscalation {
+            decision,
+            emergency_source,
+            bound_bot,
+            revision: rev,
+            summary_preview,
+            halt_cmd,
+            reset_pair,
+            state_halted,
+        } = escalation;
+        if let Some(cmd) = halt_cmd {
+            self.send_stop_and_clear_work(body_id, cmd, reset_pair)
+                .await;
+            if state_halted && self.current_revision_and_state(body_id).0 == rev {
+                self.emit_session_changed(body_id, EmbodiedSessionChangeKind::Stopped)
+                    .await;
+            }
+        }
+
+        self.emit_escalation_signal(body_id, &decision, emergency_source, bound_bot.clone(), rev)
+            .await;
         let Some(bot_id) = bound_bot else {
             return;
         };
@@ -361,15 +414,13 @@ impl SessionCoordinator {
             }
         }
 
-        let esc_seq = NEXT_ESCALATION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let idem_key = format!("embodied:esc:{body_id}:{}:{rev}:{esc_seq}", decision.code);
         if let Err(err) = self
             .host
             .bot_talk(
                 &bot_id,
                 parts,
                 decision.urgency.to_priority(),
-                Some(idem_key),
+                Some(super::new_notice_key()),
             )
             .await
         {

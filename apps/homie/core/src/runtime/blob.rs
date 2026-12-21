@@ -27,11 +27,12 @@ use crate::contract::{
     DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES, HomieEvent, MAX_BLOB_TEXT_PREVIEW_BYTES,
 };
 use crate::error::{HomieError, Result};
-use crate::runtime::chat::{
-    DEFAULT_PRESIGN_TTL_SECS, detect_attachment_mime, resolve_presigned_url,
-};
+use crate::runtime::chat::detect_attachment_mime;
 use crate::runtime::image_compress::{is_compressible_raster_mime, optimize_image_for_upload};
 use crate::runtime::{HomieRuntime, RuntimeState, SharedRuntime};
+
+/// Default TTL (`240s`, within server `1..=300s` bounds) requested for `blob.presign`.
+pub const DEFAULT_PRESIGN_TTL_SECS: u64 = 240;
 
 pub(crate) const MAX_CONCURRENT_BLOB_UPLOADS: usize = 4;
 
@@ -44,6 +45,27 @@ const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(50);
 const PROGRESS_EMIT_MIN_DELTA: f32 = 0.03;
 const STREAM_PROGRESS_CEILING: f32 = 0.92;
 const PRESIGN_PROGRESS_MARK: f32 = 0.95;
+
+mod protocol;
+
+pub(super) use protocol::is_local_attachment_url;
+pub use protocol::{
+    ProtocolBlobResponse, ProtocolByteRangeOutcome, SessionBlobUrls, parse_protocol_blob_id,
+    parse_protocol_byte_range, resolve_presigned_url,
+};
+
+/// Drop `WebView` handles when retaining message history across a manual reconnect.
+pub(super) fn clear_local_attachment_urls(parts: &mut [ChatPart]) {
+    for part in parts {
+        if let ChatPart::Attachment { presigned_url, .. } = part
+            && presigned_url
+                .as_deref()
+                .is_some_and(is_local_attachment_url)
+        {
+            *presigned_url = None;
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct StagedBlobUpload {
@@ -400,9 +422,20 @@ impl HomieRuntime {
         let blob_id = parse_blob_id(&input.blob_id)?;
         let blob_id_str = blob_id.as_str();
 
+        // Reject delayed WebView retries before consulting the new machine's cache or client.
+        if let Some(handle) = &input.previous_local_handle
+            && !session.blob_urls.issued_for(handle, &blob_id)
+        {
+            return Err(HomieError::InvalidArgument(
+                "attachment handle does not belong to this session and blob".to_owned(),
+            ));
+        }
         if !input.force_refresh {
             let cached = {
                 let guard = self.shared.read_state();
+                if !self.shared.is_current_session(session.generation) {
+                    return Err(HomieError::NotConnected);
+                }
                 guard.chat.cached_presigned_url(blob_id_str).or_else(|| {
                     guard
                         .bots
@@ -410,7 +443,9 @@ impl HomieRuntime {
                         .and_then(|thread| thread.cached_presigned_url(blob_id_str))
                 })
             };
-            if let Some((presigned_url, expires_at_ms)) = cached {
+            if let Some((presigned_url, expires_at_ms)) = cached
+                && session.blob_urls.can_reuse_url(&presigned_url, &blob_id)
+            {
                 return Ok(BlobPresignOutput {
                     blob_id: blob_id_str.to_owned(),
                     presigned_url,
@@ -428,11 +463,13 @@ impl HomieRuntime {
                 BlobDisposition::Inline,
             )
             .await?;
-        let presigned_url =
-            resolve_presigned_url(&session.client.active_endpoint(), &receipt.url_path);
+        let presigned_url = self.shared.attachment_url(session.generation, &receipt)?;
 
-        if self.shared.is_current_session(session.generation) {
+        {
             let mut guard = self.shared.write_state();
+            if !self.shared.is_current_session(session.generation) {
+                return Err(HomieError::NotConnected);
+            }
             guard
                 .chat
                 .record_presigned_url(blob_id_str, &presigned_url, receipt.expires_at_ms);
@@ -761,10 +798,8 @@ async fn finalize_staged_upload(
         () = job.cancel.cancelled() => return,
         () = job.session_cancel.cancelled() => return,
         res = presign_fut => match res {
-            Ok(ticket) => Some((
-                resolve_presigned_url(&job.client.active_endpoint(), &ticket.url_path),
-                ticket.expires_at_ms,
-            )),
+            Ok(ticket) => shared.attachment_url(job.session_gen, &ticket).ok()
+                .map(|url| (url, ticket.expires_at_ms)),
             Err(err) => {
                 tracing::debug!(error = %err, blob_id = %receipt.id, "staged upload presign skipped");
                 None

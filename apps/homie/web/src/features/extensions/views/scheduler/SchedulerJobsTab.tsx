@@ -485,6 +485,11 @@ export function SchedulerJobsTab({
                             {formatLocalDateTimeCompact(job.next_fire_at)}
                           </span>
                         </>
+                      ) : job.pending_coalesce && job.status === 'active' ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-secondary">空闲后补发</span>
+                        </>
                       ) : null}
                       {job.run_count > 0 ? (
                         <>

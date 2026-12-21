@@ -11,9 +11,9 @@ Mobile screens need quoted messages outside the current history window, concurre
 
 ## Decision Drivers
 
-- Keep [per-device channel isolation](0010-remote-oracle-readonly-observe-and-channel-isolation.md) and [reply attribution](0053-roamie-reply-attribution.md).
+- Keep [per-device channel isolation](0010-remote-oracle-readonly-observe-and-channel-isolation.md) and [reply attribution](0074-roamie-reply-attribution.md).
 - Preserve the exact submitted payload across retries and avoid multiplying memory use by the number of attachments.
-- Revoke access to asynchronous work with the [mobile session](0056-roamie-session-runtime.md).
+- Revoke access to asynchronous work with the [mobile session](0078-roamie-session-runtime.md).
 
 ## Considered Options
 
@@ -33,6 +33,6 @@ Choose option 3. The mobile domain joins paired events, unconfirmed rows, replie
 
 ## Links
 
-- [Conversation and media contract](../specs/0048-roamie-conversation-media.md) and [disposable downloads](0055-roamie-disposable-media.md).
+- [Conversation and media contract](../specs/0048-roamie-conversation-media.md) and [disposable downloads](0077-roamie-disposable-media.md).
 - SDK [timeline](../../crates/gateway/src/client/api/timeline.rs) and [blob](../../crates/gateway/src/client/api/blobs.rs) operations.
 - [Mobile integration](../../apps/roamie/README.md#conversation-and-media).

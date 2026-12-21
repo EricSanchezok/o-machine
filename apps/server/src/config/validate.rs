@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::Component;
 use std::time::Duration;
 
-use gateway::protocol::normalize_endpoint_url;
+use gateway::protocol::{normalize_direct_endpoint_url, normalize_http_base_url};
 use gateway::{RateLimitConfig, ServerConfig, parse_ip_net};
 use kernel::KernelConfig;
 use oracle::{
@@ -72,7 +72,7 @@ impl DaemonConfig {
 
         let mut seen = BTreeSet::new();
         for raw in &self.server.advertised_endpoints {
-            let normalized = normalize_endpoint_url(raw).map_err(|err| {
+            let normalized = normalize_direct_endpoint_url(raw).map_err(|err| {
                 ServerError::Validation(format!(
                     "invalid server.advertised_endpoints '{raw}': {err}"
                 ))
@@ -83,6 +83,13 @@ impl DaemonConfig {
                 )));
             }
         }
+        let iroh = &self.server.iroh;
+        iroh.relay_mode
+            .normalize_urls(&iroh.relay_urls)
+            .map_err(|err| {
+                ServerError::Validation(format!("invalid server.iroh.relay_urls: {err}"))
+            })?;
+        super::validate_pairing_endpoints(&self.server)?;
 
         if let Some(origins) = &self.server.cors_allowed_origins {
             for origin in origins {
@@ -260,7 +267,7 @@ impl DaemonConfig {
                     "oracle.providers keys must not be empty".to_owned(),
                 ));
             }
-            let _ = normalize_endpoint_url(&entry.base_url).map_err(|err| {
+            let _ = normalize_http_base_url(&entry.base_url).map_err(|err| {
                 ServerError::Validation(format!(
                     "invalid oracle.providers.{id}.base_url '{}': {err}",
                     entry.base_url

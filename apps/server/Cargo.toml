@@ -23,7 +23,7 @@ proto = { workspace = true, features = ["verify"] }
 kernel.workspace = true
 storage = { workspace = true, features = ["in-memory", "sqlite-fs"] }
 oracle.workspace = true
-gateway = { workspace = true, default-features = false, features = ["server"] }
+gateway = { workspace = true, default-features = false, features = ["server", "iroh-server"] }
 host = { workspace = true, features = ["tui", "migrate", "bundle", "process"] }
 
 async-trait.workspace = true
@@ -32,6 +32,7 @@ clap.workspace = true
 cliclack.workspace = true
 flate2.workspace = true
 indicatif.workspace = true
+iroh.workspace = true
 process-wrap = { workspace = true, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
 rand.workspace = true
 reqwest.workspace = true
@@ -50,7 +51,8 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-gateway = { workspace = true, default-features = false, features = ["client"] }
+gateway = { workspace = true, default-features = false, features = ["client", "iroh-client"] }
+iroh-relay.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 
 [lints]

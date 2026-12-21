@@ -27,13 +27,14 @@ use crate::runtime::HomieRuntime;
 use crate::runtime::reducer::ForegroundActivity;
 use crate::runtime::session::spawn_blob_hydration;
 
+// Preserve the original public imports for clients of the chat module.
+pub use super::blob::{DEFAULT_PRESIGN_TTL_SECS, resolve_presigned_url};
+
 const DEFAULT_HISTORY_LIMIT: usize = 50;
 const DEFAULT_SEARCH_LIMIT: usize = 25;
 
 /// Minimum remaining lifetime (`30s`) before a cached presigned blob ticket is refreshed.
 const PRESIGN_REFRESH_MARGIN_MS: i64 = 30_000;
-/// Default TTL (`240s`, within server `1..=300s` bounds) requested for `blob.presign`.
-pub const DEFAULT_PRESIGN_TTL_SECS: u64 = 240;
 
 const MAX_BUBBLE_PREVIEW_CHARS: usize = 900;
 const MAX_REPLY_PREVIEW_CHARS: usize = 64;
@@ -653,6 +654,18 @@ impl ChatState {
         })?;
         let compact = single_line_preview(raw, MAX_REPLY_PREVIEW_CHARS);
         (!compact.is_empty()).then_some(compact)
+    }
+
+    pub(super) fn clear_local_attachment_urls(&mut self) {
+        self.presign_cache
+            .retain(|_, entry| !super::blob::is_local_attachment_url(&entry.url));
+        for message in self
+            .committed
+            .values_mut()
+            .chain(self.pending.iter_mut().map(|p| &mut p.message))
+        {
+            super::blob::clear_local_attachment_urls(&mut message.parts);
+        }
     }
 
     /// Returns a fresh cached presigned URL `(url, expires_at_ms)` if still safely before expiry.
@@ -1285,16 +1298,6 @@ fn infer_extension_mime(ext: Option<&str>) -> &'static str {
         Some("zip") => "application/zip",
         Some("gz") => "application/gzip",
         _ => "application/octet-stream",
-    }
-}
-
-/// Joins a server origin (`https://host:port`) with a presigned relative `url_path` (`/?ticket=...`).
-pub fn resolve_presigned_url(base_endpoint: &str, url_path: &str) -> String {
-    let trimmed_base = base_endpoint.trim_end_matches('/');
-    if url_path.starts_with('/') {
-        format!("{trimmed_base}{url_path}")
-    } else {
-        format!("{trimmed_base}/{url_path}")
     }
 }
 

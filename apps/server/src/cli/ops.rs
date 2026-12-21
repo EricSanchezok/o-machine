@@ -41,7 +41,7 @@ use crate::env::{
     current_working_dir, default_data_dir, detect_color_mode, process_var,
 };
 use crate::error::{Result, ServerError};
-use crate::keystore::{Keystore, SIGNING_KEY_FILE};
+use crate::keystore::{IROH_KEY_FILE, Keystore, SIGNING_KEY_FILE};
 use crate::layout::{
     BLOBS_DIR_NAME, EXTENSIONS_DIR_NAME, IDENTITY_DIR_NAME, InstanceLock, InstanceLockStatus,
     SECRETS_DIR_NAME, SECRETS_ENV_FILE_NAME, SQLITE_DB_FILE_NAME, STORAGE_DIR_NAME, ServerLayout,
@@ -440,6 +440,8 @@ pub(crate) struct LiveDoctorContext {
     pub(crate) external_extensions: Vec<ExternalExtensionEntry>,
     /// Live host-managed `self-ops` supervision status.
     pub(crate) self_ops_state: Option<crate::self_ops::SelfOpsDoctorState>,
+    /// The live listener supplies relay readiness and the expected transport key.
+    pub(crate) iroh: Option<crate::runtime::IrohListener>,
 }
 
 /// Runs strictly read-only host diagnostics against `<data-dir>` without mutating or creating files.
@@ -476,6 +478,7 @@ pub(crate) fn execute_doctor_with_live(
     checks.push(check_extensions(&layout));
     checks.push(check_external_extensions(&layout, loaded_cfg.as_ref()));
     checks.push(check_self_ops(loaded_cfg.as_ref(), live));
+    checks.push(check_iroh_transport(&layout, loaded_cfg.as_ref(), live));
     checks.push(check_disk_usage(&layout));
 
     let passed = checks
@@ -1573,6 +1576,113 @@ fn check_self_ops(cfg: Option<&DaemonConfig>, live: Option<&LiveDoctorContext>) 
                 .to_owned(),
             details: None,
         }
+    }
+}
+
+fn check_iroh_transport(
+    layout: &ServerLayout,
+    cfg: Option<&DaemonConfig>,
+    live: Option<&LiveDoctorContext>,
+) -> DoctorCheck {
+    if let Some(live) = live {
+        let (status, summary) = match &live.iroh {
+            None => (
+                DoctorStatus::Pass,
+                "disabled in the running server".to_owned(),
+            ),
+            Some(listener) => check_live_iroh(layout, listener),
+        };
+        return DoctorCheck {
+            name: "iroh_transport".to_owned(),
+            status,
+            summary,
+            details: None,
+        };
+    }
+    let Some(iroh) = cfg.map(|c| &c.server.iroh) else {
+        return DoctorCheck {
+            name: "iroh_transport".to_owned(),
+            status: DoctorStatus::Pass,
+            summary: "skipped (config not loaded)".to_owned(),
+            details: None,
+        };
+    };
+    if !iroh.enabled {
+        return DoctorCheck {
+            name: "iroh_transport".to_owned(),
+            status: DoctorStatus::Pass,
+            summary: "disabled by configuration".to_owned(),
+            details: None,
+        };
+    }
+    let keystore = Keystore::from_layout(layout);
+    match keystore.load_iroh_key_readonly() {
+        Ok(Some(_)) => DoctorCheck {
+            name: "iroh_transport".to_owned(),
+            status: DoctorStatus::Pass,
+            summary: format!(
+                "enabled (relay_mode={}, valid 0600 {IROH_KEY_FILE})",
+                iroh.relay_mode
+            ),
+            details: None,
+        },
+        Ok(None) => DoctorCheck {
+            name: "iroh_transport".to_owned(),
+            status: DoctorStatus::Pass,
+            summary: format!(
+                "enabled (relay_mode={}, {IROH_KEY_FILE} created on first serve)",
+                iroh.relay_mode
+            ),
+            details: None,
+        },
+        Err(err) => DoctorCheck {
+            name: "iroh_transport".to_owned(),
+            status: DoctorStatus::Fail,
+            summary: format!("{IROH_KEY_FILE} invalid: {err}"),
+            details: None,
+        },
+    }
+}
+
+fn check_live_iroh(
+    layout: &ServerLayout,
+    listener: &crate::runtime::IrohListener,
+) -> (DoctorStatus, String) {
+    let key = match Keystore::from_layout(layout).load_iroh_key_readonly() {
+        Ok(Some(key)) => key,
+        Ok(None) => return (DoctorStatus::Fail, format!("{IROH_KEY_FILE} is missing")),
+        Err(err) => {
+            return (
+                DoctorStatus::Fail,
+                format!("{IROH_KEY_FILE} invalid: {err}"),
+            );
+        }
+    };
+    if !listener.matches_key(&key) {
+        return (
+            DoctorStatus::Fail,
+            format!("{IROH_KEY_FILE} differs from the active key"),
+        );
+    }
+    if listener.is_closed() {
+        return (DoctorStatus::Fail, "Iroh listener closed".to_owned());
+    }
+    let mode = listener.relay_mode;
+    match listener.pairing_uri() {
+        Ok(Some(uri)) => (
+            DoctorStatus::Pass,
+            format!("active ({uri}, relay_mode={mode}, valid 0600 {IROH_KEY_FILE})"),
+        ),
+        Ok(None) => (
+            DoctorStatus::Warn,
+            format!(
+                "listening without a connected relay or public discovery (relay_mode={mode}, valid 0600 {IROH_KEY_FILE})"
+            ),
+        ),
+        Err(err) => (
+            DoctorStatus::Fail,
+            format!("invalid Iroh relay address: {err}"),
+        ),
     }
 }
 

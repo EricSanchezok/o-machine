@@ -585,3 +585,5 @@ async fn crash_after_identity_and_config_patch_preserves_both_and_blocks_offline
     daemon2.shutdown().await?;
     Ok(())
 }
+
+mod iroh_pairing;

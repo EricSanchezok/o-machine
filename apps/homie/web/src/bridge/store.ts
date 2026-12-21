@@ -42,6 +42,7 @@ import type {
   ThemeMode,
   WorkspaceConfigureInput,
 } from '@/bridge/generated';
+import { clearAttachmentSession } from '@/design/attachmentPreview';
 import { resolveSkinId } from '@/design/skins';
 
 export type HomieSurfaceKind = 'panel' | 'pet' | 'pet-tray' | 'pet-bubble';
@@ -177,6 +178,12 @@ function applyMachineUpdate(
 ): Partial<HomieStoreState> {
   const switchedHost =
     prev.machine.activeMachine !== null && prev.machine.activeMachine !== machine.activeMachine;
+  if (
+    switchedHost ||
+    (prev.machine.connection === 'connected' && machine.connection === 'offline')
+  ) {
+    clearAttachmentSession();
+  }
   if (switchedHost) {
     return {
       machine,
@@ -547,6 +554,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   reconnectMachine: async () => {
     const machine = await homieBridge.reconnectMachine();
+    clearAttachmentSession();
     set({ machine });
     return machine;
   },
@@ -796,6 +804,7 @@ export function useHomieSurfaceSync(surface: HomieSurfaceKind): void {
     });
     return () => {
       disposed = true;
+      clearAttachmentSession();
       cleanup?.();
     };
   }, [hydrate, subscribe, surface]);

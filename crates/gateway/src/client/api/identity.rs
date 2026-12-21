@@ -13,6 +13,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::Bytes;
+use http::HeaderValue;
+use http::header::CONTENT_TYPE;
 use proto::identity::verify::{
     verify_identity_log, verify_identity_snapshot, verify_signed_profile,
 };
@@ -24,15 +27,15 @@ use proto::pairing::{
     CreatePairingRequest, PairingRedeemRequest, PairingRedeemResponse, PairingTicket,
     PairingTicketSummary,
 };
-use proto::{MachineId, PlaneAccess, SourceId};
+use proto::{IrohRelayMode, MachineId, PlaneAccess, SourceId};
 use rand::Rng as _;
-use reqwest::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{decode_field, decode_value};
 use crate::client::endpoints::{EndpointPool, ensure_endpoint_transport_allowed};
-use crate::client::{ClientConfig, OMachineClient, check_http_status, map_reqwest_err};
+use crate::client::transport::{ClientTransport, HttpRequestBody, HttpRequestSpec};
+use crate::client::{ClientConfig, OMachineClient, check_http_response};
 use crate::error::{GatewayError, Result};
 use crate::protocol::{PATH_IDENTITY, PATH_PAIR_REDEEM};
 
@@ -49,6 +52,10 @@ pub struct PairOptions {
     /// Explicitly permits redeeming a pairing ticket over non-loopback plaintext `http://` endpoints
     /// (`false` by default; `localhost`/`127.0.0.0/8`/`[::1]` is always allowed).
     pub allow_insecure_http: bool,
+    /// Relay configuration used when dialing `iroh://` endpoints in the pairing ticket.
+    pub iroh_relay_mode: IrohRelayMode,
+    /// Custom relay URLs used when `iroh_relay_mode == IrohRelayMode::Custom`.
+    pub iroh_relay_urls: Vec<String>,
 }
 
 impl PairOptions {
@@ -68,14 +75,13 @@ impl PairOptions {
         Self {
             device_label: label,
             device_kind: Some(kind.into()),
-            source_id: None,
-            allow_insecure_http: false,
+            ..Self::default()
         }
     }
 }
 
 /// Ticket bundle returned to an authenticated device for local QR code rendering or sharing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatedPairingTicket {
     /// Non-secret ticket metadata (`ticket_id`, optional `source_id`, granted planes, expiration).
     pub summary: PairingTicketSummary,
@@ -83,6 +89,16 @@ pub struct CreatedPairingTicket {
     pub ticket: PairingTicket,
     /// Compact `om://p/<base64url>` URI ready to encode into a QR code.
     pub uri: String,
+}
+
+impl fmt::Debug for CreatedPairingTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedPairingTicket")
+            .field("summary", &self.summary)
+            .field("ticket", &self.ticket)
+            .field("uri", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Verified outcome returned to the joining device after redeeming a single-use pairing ticket.
@@ -256,10 +272,17 @@ impl OMachineClient {
         let connect_timeout = Duration::from_secs(15);
         let request_timeout = Duration::from_secs(60);
         let allow_insecure_http = options.allow_insecure_http;
-        let pool = Arc::new(EndpointPool::new_with_policy(
-            &ticket.endpoints,
+        let iroh_relay_mode = options.iroh_relay_mode;
+        let iroh_relay_urls = options.iroh_relay_urls;
+        let transport = Arc::new(ClientTransport::new(
             connect_timeout,
             request_timeout,
+            iroh_relay_mode,
+            iroh_relay_urls.clone(),
+        )?);
+        let pool = Arc::new(EndpointPool::new_with_policy(
+            &ticket.endpoints,
+            transport,
             allow_insecure_http,
         )?);
 
@@ -271,31 +294,28 @@ impl OMachineClient {
         ensure_endpoint_transport_allowed(&target_endpoint, allow_insecure_http)?;
 
         let client_nonce = generate_random_nonce();
-        let req_body = serde_json::to_vec(&PairingRedeemRequest {
-            code: ticket.code.clone(),
-            client_nonce: client_nonce.clone(),
-            device_label: options.device_label,
-            device_kind: options.device_kind,
-            source_id: options.source_id,
-        })
-        .map_err(|err| {
-            GatewayError::Codec(format!("serialize PairingRedeemRequest failed: {err}"))
-        })?;
+        let req_body = Bytes::from(
+            serde_json::to_vec(&PairingRedeemRequest {
+                code: ticket.code.clone(),
+                client_nonce: client_nonce.clone(),
+                device_label: options.device_label,
+                device_kind: options.device_kind,
+                source_id: options.source_id,
+            })
+            .map_err(|err| {
+                GatewayError::Codec(format!("serialize PairingRedeemRequest failed: {err}"))
+            })?,
+        );
 
-        let url = format!("{target_endpoint}{PATH_PAIR_REDEEM}");
-        let resp = pool
-            .http_for(&target_endpoint)
-            .post(url)
-            .header(CONTENT_TYPE, "application/json")
-            .body(req_body)
-            .send()
-            .await
-            .map_err(|e| map_reqwest_err(&e))?;
-        let resp = check_http_status(resp).await?;
-        let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
-        let redeemed: PairingRedeemResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            GatewayError::Codec(format!("decode PairingRedeemResponse failed: {err}"))
-        })?;
+        let mut req = HttpRequestSpec::post(PATH_PAIR_REDEEM, HttpRequestBody::Bytes(req_body));
+        req.headers
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let resp = pool.transport().send_http(&target_endpoint, req).await?;
+        let resp = check_http_response(resp)?;
+        let redeemed: PairingRedeemResponse =
+            serde_json::from_slice(&resp.body).map_err(|err| {
+                GatewayError::Codec(format!("decode PairingRedeemResponse failed: {err}"))
+            })?;
 
         verify_snapshot_or_mismatch(
             &redeemed.identity,
@@ -313,6 +333,8 @@ impl OMachineClient {
         cfg.expected_machine_id = Some(redeemed.identity.machine_id.clone());
         cfg.allow_insecure_http = allow_insecure_http;
         cfg.known_profile_version = profile_ver;
+        cfg.iroh_relay_mode = iroh_relay_mode;
+        cfg.iroh_relay_urls = iroh_relay_urls;
 
         let client = Self {
             endpoints: pool,

@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
-use gateway::protocol::normalize_endpoint_url;
+use gateway::protocol::normalize_direct_endpoint_url;
 use host::theme::success_badge;
 use kernel::SystemClock;
 use kernel::identity::RecoveryKey;
@@ -111,7 +111,7 @@ fn run_update(args: &IdentityUpdateArgs) -> Result<()> {
     } else {
         let mut validated = Vec::with_capacity(args.endpoints.len());
         for raw in &args.endpoints {
-            let normalized = normalize_endpoint_url(raw).map_err(|err| {
+            let normalized = normalize_direct_endpoint_url(raw).map_err(|err| {
                 ServerError::Validation(format!("invalid --endpoint '{raw}': {err}"))
             })?;
             validated.push(normalized);

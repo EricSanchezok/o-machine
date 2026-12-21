@@ -11,7 +11,7 @@ A specialist Bot has its own event history. The roster can change while a user i
 
 ## Decision Drivers
 
-- Preserve [timeline isolation](0010-remote-oracle-readonly-observe-and-channel-isolation.md) and the [session lifetime](0056-roamie-session-runtime.md).
+- Preserve [timeline isolation](0010-remote-oracle-readonly-observe-and-channel-isolation.md) and the [session lifetime](0078-roamie-session-runtime.md).
 - Keep background traffic, retained history and exposure of tool content small.
 - Preserve the intended target when the user switches views or retries after a lost response.
 

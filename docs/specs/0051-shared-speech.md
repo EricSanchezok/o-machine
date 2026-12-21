@@ -19,7 +19,7 @@ Let authorized clients use one speech provider configuration and one voice on a 
 
 ## Plan
 
-Implement the isolated extension and provider adapter, then expose its typed actions to the mobile runtime. Connect the native audio session and renderer to the existing [domain model](0042-roamie-domain-contracts.md).
+Implement the isolated extension and provider adapter, then expose its typed actions to the mobile runtime. Connect the native audio session and renderer to the existing [domain model](0053-roamie-domain-contracts.md).
 
 ## Verification
 

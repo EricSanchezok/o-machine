@@ -5,8 +5,17 @@ import type { MachineSummary } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { copyToClipboard } from '@/design/clipboard';
 import { cn } from '@/design/cn';
-import { CopyIcon, EditIcon, PlusIcon, RefreshIcon, ServerIcon, TrashIcon } from '@/design/icons';
 import {
+  CopyIcon,
+  EditIcon,
+  PlusIcon,
+  QrCodeIcon,
+  RefreshIcon,
+  ServerIcon,
+  TrashIcon,
+} from '@/design/icons';
+import {
+  Badge,
   Button,
   ConfirmDialog,
   Dialog,
@@ -21,8 +30,10 @@ import {
   machineHost,
   machineSubtitle,
   machineTitle,
+  transportLabel,
 } from '@/features/machines/formatMachine';
 import { MachineConnectForm } from '@/features/machines/MachineConnectForm';
+import { MachinePairingDialog } from '@/features/machines/MachinePairingDialog';
 
 function shortMachineId(id: string): string {
   if (id.length <= 16) return id;
@@ -41,6 +52,7 @@ export function MachinesView() {
   const removeMachine = useHomieStore((s) => s.removeMachine);
 
   const [addOpen, setAddOpen] = useState(false);
+  const [pairingOpen, setPairingOpen] = useState(false);
   const [renaming, setRenaming] = useState<MachineSummary | null>(null);
   const [labelDraft, setLabelDraft] = useState('');
   const [savingRename, setSavingRename] = useState(false);
@@ -116,8 +128,17 @@ export function MachinesView() {
     }
   }
 
+  const activeMachineItem = machine.machines.find((item) => item.active) ?? null;
   const activeDotTone = connectionDotTone(machine.connection);
   const activePulsing = machine.connection === 'connected' || machine.connection === 'reconnecting';
+  const activeTransportText =
+    machine.connection === 'connected' ? transportLabel(machine.transport) : null;
+  const activeTransportTone =
+    machine.transport === 'iroh_direct' || machine.transport === 'direct_https'
+      ? 'ok'
+      : machine.transport === 'iroh_relayed'
+        ? 'accent'
+        : 'neutral';
 
   return (
     <ScrollArea className="h-full" viewportClassName="px-6 py-5">
@@ -159,7 +180,14 @@ export function MachinesView() {
                     />
 
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-primary">{title}</p>
+                      <div className="flex items-center gap-2">
+                        <p className="truncate text-sm font-medium text-primary">{title}</p>
+                        {item.active && activeTransportText ? (
+                          <Badge tone={activeTransportTone} className="shrink-0">
+                            {activeTransportText}
+                          </Badge>
+                        ) : null}
+                      </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-2">
                         {subtitle ? (
                           <span className="truncate font-mono text-2xs text-muted">{subtitle}</span>
@@ -192,16 +220,30 @@ export function MachinesView() {
                         切换
                       </Button>
                     ) : (
-                      <IconButton
-                        label="重新连接"
-                        tooltipSide="top"
-                        disabled={reconnecting}
-                        onClick={() => void handleReconnect()}
-                      >
-                        <RefreshIcon
-                          className={cn('h-3.5 w-3.5', reconnecting && 'animate-spin')}
-                        />
-                      </IconButton>
+                      <>
+                        {item.planes.control ? (
+                          <Button
+                            variant="soft"
+                            size="sm"
+                            disabled={machine.connection !== 'connected'}
+                            onClick={() => setPairingOpen(true)}
+                            className="mr-1"
+                          >
+                            <QrCodeIcon className="h-3.5 w-3.5" />
+                            <span>配对设备</span>
+                          </Button>
+                        ) : null}
+                        <IconButton
+                          label="重新连接"
+                          tooltipSide="top"
+                          disabled={reconnecting}
+                          onClick={() => void handleReconnect()}
+                        >
+                          <RefreshIcon
+                            className={cn('h-3.5 w-3.5', reconnecting && 'animate-spin')}
+                          />
+                        </IconButton>
+                      </>
                     )}
 
                     <IconButton label="重命名" tooltipSide="top" onClick={() => openRename(item)}>
@@ -237,6 +279,15 @@ export function MachinesView() {
       >
         <MachineConnectForm onSuccess={() => setAddOpen(false)} />
       </Dialog>
+
+      {/* Issue & Manage Device Pairing Tickets Modal */}
+      <MachinePairingDialog
+        key={activeMachineItem?.name}
+        open={pairingOpen}
+        onOpenChange={setPairingOpen}
+        machine={activeMachineItem}
+        connected={machine.connection === 'connected'}
+      />
 
       {/* Rename Host Modal */}
       <Dialog

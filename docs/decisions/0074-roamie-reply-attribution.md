@@ -1,4 +1,4 @@
-# 0053 — Evidence for hands-free replies on a shared channel
+# 0074 — Evidence for hands-free replies on a shared channel
 
 ## Status
 
@@ -33,6 +33,6 @@ Keep explicit references authoritative. For an unquoted response, join the match
 
 ## Links
 
-- [Mobile domain ownership](0052-roamie-domain-boundary.md)
+- [Mobile domain ownership](0073-roamie-domain-boundary.md)
 - [Explicit channel replies](../specs/0029-channel-message-reply-to.md)
-- [Roamie session reliability](../specs/0043-roamie-session-reliability.md)
+- [Roamie session reliability](../specs/0054-roamie-session-reliability.md)

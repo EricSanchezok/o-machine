@@ -159,7 +159,8 @@ impl Subscription {
             .client
             .bots()
             .get(&self.bot_id)
-            .await?
+            .await
+            .map_err(RuntimeError::control_read_failure)?
             .ok_or(RuntimeError::Refused)?;
         let activity = super::commands::checked_activity(&self.bot_id, &record)?;
         let page = self
@@ -170,7 +171,8 @@ impl Subscription {
                 None,
                 Some(self.history_window),
             )
-            .await?;
+            .await
+            .map_err(RuntimeError::control_read_failure)?;
         let timeline = BotTimeline::from_history(
             self.owner.clone(),
             self.bot_id.clone(),

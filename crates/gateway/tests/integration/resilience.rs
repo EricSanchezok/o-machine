@@ -24,6 +24,25 @@ use crate::harness::{
     timeout_op,
 };
 
+#[cfg(not(feature = "iroh-client"))]
+#[tokio::test]
+async fn direct_only_client_rejects_iroh_before_opening_http_or_websocket() -> TestResult {
+    use gateway::{ClientConfig, GatewayError, OMachineClient};
+
+    let endpoint = format!("iroh://{}", "ab".repeat(32));
+    let client = OMachineClient::new(ClientConfig::new(endpoint, TOKEN_DATA))?;
+    assert_eq!(client.active_transport(), None);
+    assert!(matches!(
+        client.healthz().await,
+        Err(GatewayError::InvalidArgument(message)) if message.contains("gateway/iroh-client")
+    ));
+    assert!(matches!(
+        client.connect_data("cli").await,
+        Err(GatewayError::InvalidArgument(message)) if message.contains("gateway/iroh-client")
+    ));
+    Ok(())
+}
+
 fn fast_reconnect() -> ReconnectPolicy {
     ReconnectPolicy {
         initial_delay: Duration::from_millis(25),
@@ -53,6 +72,10 @@ async fn resilient_data_client_reconnects_and_auto_syncs_missed_events() -> Test
     // 1. Initial connection succeeds.
     let first = timeout_op("initial Connected", resilient.recv()).await?;
     assert_eq!(first, Some(DataEvent::Connected { reconnected: false }));
+    assert_eq!(
+        resilient.transport(),
+        Some(gateway::ConnectionTransport::DirectHttp)
+    );
 
     resilient
         .send(
@@ -96,6 +119,8 @@ async fn resilient_data_client_reconnects_and_auto_syncs_missed_events() -> Test
             break;
         }
     }
+
+    assert_eq!(resilient.transport(), None);
 
     // 3. Produce a persisted channel event while the client is offline!
     inject_offline_outbound_reply(&rig, "missed-while-offline").await?;

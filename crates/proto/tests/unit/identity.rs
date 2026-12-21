@@ -285,3 +285,60 @@ fn verify_identity_signature_checks_domain_source_purpose_payload_and_key_seq() 
     );
     Ok(())
 }
+
+#[test]
+fn pairing_v1_budgets_the_encoded_address_and_preserves_all_relay_hints() -> TestResult {
+    use proto::IrohEndpointUri;
+    use proto::pairing::prepare_pairing_endpoints;
+
+    let id = "b".repeat(proto::IROH_ENDPOINT_ID_HEX_LEN);
+    let relay = |n: usize| {
+        format!(
+            "https://{}.{}.{}.test",
+            "a".repeat(60),
+            "b".repeat(60),
+            "c".repeat(n)
+        )
+    };
+    let exact = IrohEndpointUri::new(&id, [relay(42)])?.to_canonical_string();
+    assert_eq!(exact.len(), 255);
+    assert_eq!(
+        prepare_pairing_endpoints(std::slice::from_ref(&exact))?,
+        [exact]
+    );
+    let too_long = IrohEndpointUri::new(&id, [relay(43)])?.to_canonical_string();
+    assert_eq!(too_long.len(), 256);
+    assert!(prepare_pairing_endpoints(&[too_long]).is_err());
+
+    let relays: Vec<_> = (0..4)
+        .map(|index| format!("https://{}-{index}.test", "a".repeat(25)))
+        .collect();
+    let combined = IrohEndpointUri::new(&id, relays.clone())?.to_canonical_string();
+    assert_eq!(combined.len(), 259);
+    let https = format!("https://{}", "a".repeat(255));
+    let mixed = PairingTicket {
+        version: PAIRING_TICKET_VERSION,
+        machine_id: MachineId::from_sha256_bytes(&[7; 32]),
+        endpoints: prepare_pairing_endpoints(&[https.clone(), combined.clone()])?,
+        code: "one-use".to_owned(),
+        expires_at: 1_800_000_000_000,
+    };
+    assert_eq!(PairingTicket::from_uri(&mixed.to_uri()?)?, mixed);
+    let mut hints = Vec::new();
+    for endpoint in &mixed.endpoints[1..] {
+        let parsed = IrohEndpointUri::parse(endpoint)?;
+        assert_eq!(parsed.endpoint_id, id);
+        hints.extend(parsed.relay_urls);
+    }
+    assert_eq!(hints, relays);
+    let direct = mixed
+        .direct_only()
+        .ok_or("missing direct compatibility ticket")?;
+    assert_eq!(direct.code, mixed.code);
+    assert_eq!(direct.expires_at, mixed.expires_at);
+    assert_eq!(direct.endpoints, [https]);
+    let mut oversized = vec!["https://example.test".to_owned(); 254];
+    oversized.push(combined);
+    assert!(prepare_pairing_endpoints(&oversized).is_err());
+    Ok(())
+}

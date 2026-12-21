@@ -2,21 +2,20 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Multi-endpoint pool with sticky active selection, dual loopback/remote HTTP clients
-//! (preventing OS proxy blackholing on loopback addresses), and parallel Happy-Eyeballs probing.
+//! Multi-endpoint pool with sticky active selection, unified [`ClientTransport`] dispatch across
+//! direct HTTP(S) and Iroh QUIC (`iroh://`), and parallel Happy-Eyeballs probing.
 
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use proto::MachineId;
+use proto::{ConnectionTransport, EndpointTransport, MachineId, classify_endpoint_transport};
 use tokio::task::JoinSet;
 
-use super::{HealthStatus, map_reqwest_err};
+use super::HealthStatus;
+use super::transport::{ClientTransport, HttpRequestSpec};
 use crate::error::{GatewayError, Result};
-use crate::protocol::{
-    PATH_HEALTHZ, is_loopback_endpoint, is_secure_or_loopback_endpoint, normalize_endpoint_url,
-};
+use crate::protocol::{PATH_HEALTHZ, is_secure_or_loopback_endpoint, normalize_endpoint_url};
 
 /// Enforces the client plaintext-HTTP guardrail before transmitting bearer tokens or pairing codes.
 pub(super) fn ensure_endpoint_transport_allowed(
@@ -28,7 +27,7 @@ pub(super) fn ensure_endpoint_transport_allowed(
     }
     Err(GatewayError::InsecureEndpoint(format!(
         "refusing to transmit credentials over non-loopback plaintext endpoint '{endpoint}'; \
-         use HTTPS/WSS or explicitly opt in via allow_insecure_http / --allow-insecure-http"
+         use HTTPS/WSS/iroh:// or explicitly opt in via allow_insecure_http / --allow-insecure-http"
     )))
 }
 
@@ -36,51 +35,13 @@ pub(super) struct EndpointPool {
     endpoints: RwLock<Vec<String>>,
     active_idx: AtomicUsize,
     verified_endpoint: RwLock<Option<String>>,
-    loopback_http: reqwest::Client,
-    remote_http: reqwest::Client,
+    transport: Arc<ClientTransport>,
 }
 
 impl EndpointPool {
     pub(super) fn new_with_policy(
         raw_endpoints: &[String],
-        connect_timeout: Duration,
-        request_timeout: Duration,
-        allow_insecure_http: bool,
-    ) -> Result<Self> {
-        let normalized = normalize_allowed_list(raw_endpoints, allow_insecure_http)?;
-        let loopback_http = reqwest::Client::builder()
-            .connect_timeout(connect_timeout)
-            .timeout(request_timeout)
-            .tcp_nodelay(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .map_err(|err| GatewayError::Http {
-                status: 0,
-                message: format!("build loopback HTTP client failed: {err}"),
-            })?;
-        let remote_http = reqwest::Client::builder()
-            .connect_timeout(connect_timeout)
-            .timeout(request_timeout)
-            .tcp_nodelay(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| GatewayError::Http {
-                status: 0,
-                message: format!("build remote HTTP client failed: {err}"),
-            })?;
-        Ok(Self {
-            endpoints: RwLock::new(normalized),
-            active_idx: AtomicUsize::new(0),
-            verified_endpoint: RwLock::new(None),
-            loopback_http,
-            remote_http,
-        })
-    }
-
-    pub(super) fn with_http_client_policy(
-        raw_endpoints: &[String],
-        http: reqwest::Client,
+        transport: Arc<ClientTransport>,
         allow_insecure_http: bool,
     ) -> Result<Self> {
         let normalized = normalize_allowed_list(raw_endpoints, allow_insecure_http)?;
@@ -88,8 +49,7 @@ impl EndpointPool {
             endpoints: RwLock::new(normalized),
             active_idx: AtomicUsize::new(0),
             verified_endpoint: RwLock::new(None),
-            loopback_http: http.clone(),
-            remote_http: http,
+            transport,
         })
     }
 
@@ -119,11 +79,20 @@ impl EndpointPool {
             .unwrap_or_default()
     }
 
-    pub(super) fn http_for(&self, endpoint: &str) -> &reqwest::Client {
-        if is_loopback_endpoint(endpoint) {
-            &self.loopback_http
-        } else {
-            &self.remote_http
+    #[inline]
+    pub(super) fn transport(&self) -> &Arc<ClientTransport> {
+        &self.transport
+    }
+
+    pub(super) fn active_transport(&self) -> Option<ConnectionTransport> {
+        let active = self.active_endpoint();
+        match classify_endpoint_transport(&active)? {
+            EndpointTransport::DirectHttps => Some(ConnectionTransport::DirectHttps),
+            EndpointTransport::DirectHttp => Some(ConnectionTransport::DirectHttp),
+            #[cfg(feature = "iroh-client")]
+            EndpointTransport::Iroh => self.transport.active_iroh_path(&active),
+            #[cfg(not(feature = "iroh-client"))]
+            EndpointTransport::Iroh => None,
         }
     }
 
@@ -218,10 +187,9 @@ impl EndpointPool {
             return Ok(active);
         }
 
-        let http = self.http_for(&active).clone();
         let probe = tokio::time::timeout(
             probe_timeout,
-            probe_single_endpoint(&http, &active, Some(expected)),
+            probe_single_endpoint(&self.transport, &active, Some(expected)),
         )
         .await;
         match probe {
@@ -267,13 +235,13 @@ impl EndpointPool {
 
         let mut set = JoinSet::new();
         for ep in &candidates {
-            let http = self.http_for(ep).clone();
+            let transport = Arc::clone(&self.transport);
             let ep_url = ep.clone();
             let expected = expected_machine_id.cloned();
             set.spawn(async move {
                 let res = tokio::time::timeout(
                     probe_timeout,
-                    probe_single_endpoint(&http, &ep_url, expected.as_ref()),
+                    probe_single_endpoint(&transport, &ep_url, expected.as_ref()),
                 )
                 .await;
                 match res {
@@ -339,24 +307,20 @@ impl EndpointPool {
 }
 
 async fn probe_single_endpoint(
-    http: &reqwest::Client,
+    transport: &ClientTransport,
     endpoint: &str,
     expected_machine_id: Option<&MachineId>,
 ) -> Result<()> {
-    let url = format!("{endpoint}{PATH_HEALTHZ}");
-    let resp = http
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| map_reqwest_err(&e))?;
-    if !resp.status().is_success() {
+    let resp = transport
+        .send_http(endpoint, HttpRequestSpec::get(PATH_HEALTHZ))
+        .await?;
+    if !resp.status.is_success() {
         return Err(GatewayError::Http {
-            status: resp.status().as_u16(),
-            message: format!("health probe returned HTTP {}", resp.status().as_u16()),
+            status: resp.status.as_u16(),
+            message: format!("health probe returned HTTP {}", resp.status.as_u16()),
         });
     }
-    let bytes = resp.bytes().await.map_err(|e| map_reqwest_err(&e))?;
-    let status: HealthStatus = serde_json::from_slice(&bytes)
+    let status: HealthStatus = serde_json::from_slice(&resp.body)
         .map_err(|err| GatewayError::Codec(format!("decode /healthz failed: {err}")))?;
     if let Some(expected) = expected_machine_id {
         match status.machine_id.as_ref() {

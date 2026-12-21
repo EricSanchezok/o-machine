@@ -8,7 +8,7 @@
 use clap::{Args, Subcommand};
 use host::theme::success_badge;
 use proto::identity::{FieldPatch, IdentityProfilePatch};
-use sdk::normalize_endpoint_url;
+use sdk::normalize_direct_endpoint_url;
 
 use crate::cli::ui::{print_identity_card, print_json};
 use crate::env::detect_color_mode;
@@ -127,7 +127,7 @@ fn build_identity_patch(args: &IdentityUpdateArgs) -> Result<IdentityProfilePatc
     } else {
         let mut validated = Vec::with_capacity(args.advertised_endpoints.len());
         for raw in &args.advertised_endpoints {
-            let normalized = normalize_endpoint_url(raw).map_err(|err| {
+            let normalized = normalize_direct_endpoint_url(raw).map_err(|err| {
                 CliError::InvalidArgument(format!("invalid --advertise-endpoint '{raw}': {err}"))
             })?;
             validated.push(normalized);

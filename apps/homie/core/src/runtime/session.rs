@@ -6,6 +6,7 @@
 //! and `ResilientSignalConnection`) decoupled cleanly from any GUI framework.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use proto::BlobId;
 use proto::cancel::CancelToken;
@@ -19,9 +20,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::contract::{AvatarCueKind, BotRunState, ConnectionState, HomieEvent, PetBubble};
 use crate::error::Result;
-use crate::runtime::chat::{
-    DEFAULT_PRESIGN_TTL_SECS, extract_bubble_preview, resolve_presigned_url,
-};
+use crate::runtime::blob::DEFAULT_PRESIGN_TTL_SECS;
+use crate::runtime::chat::extract_bubble_preview;
 use crate::runtime::{ForegroundActivity, SharedRuntime};
 use crate::store::LoadedMachine;
 
@@ -34,8 +34,10 @@ pub(crate) struct ActiveSession {
     pub(crate) generation: u64,
     pub(crate) machine_name: String,
     pub(crate) source_id: String,
+    pub(crate) planes: proto::PlaneAccess,
     pub(crate) allow_insecure_http: bool,
     pub(crate) client: OMachineClient,
+    pub(crate) blob_urls: super::SessionBlobUrls,
     pub(crate) data_tx: mpsc::Sender<DataClientFrame>,
     pub(crate) cancel: CancelToken,
 }
@@ -46,6 +48,7 @@ impl std::fmt::Debug for ActiveSession {
             .field("generation", &self.generation)
             .field("machine_name", &self.machine_name)
             .field("source_id", &self.source_id)
+            .field("planes", &self.planes)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .finish_non_exhaustive()
     }
@@ -120,8 +123,10 @@ pub(crate) fn prepare_session(
             generation,
             machine_name: loaded.name.clone(),
             source_id: loaded.profile.source_id.as_str().to_owned(),
+            planes: loaded.profile.planes,
             allow_insecure_http: loaded.profile.allow_insecure_http,
             client,
+            blob_urls: super::SessionBlobUrls::default(),
             data_tx,
             cancel,
         },
@@ -138,12 +143,9 @@ pub(crate) fn start_session_tasks(
 ) {
     tokio::spawn(run_data_loop(
         Arc::clone(shared),
-        session.client.clone(),
-        session.source_id.clone(),
-        session.generation,
+        session.clone(),
         initial_since_id,
         data_rx,
-        session.cancel.clone(),
     ));
 
     tokio::spawn(run_signal_loop(
@@ -157,22 +159,40 @@ pub(crate) fn start_session_tasks(
 
 async fn run_data_loop(
     shared: Arc<SharedRuntime>,
-    client: OMachineClient,
-    source_id: String,
-    generation: u64,
+    session: ActiveSession,
     initial_since_id: u64,
     mut outbound_rx: mpsc::Receiver<DataClientFrame>,
-    cancel: CancelToken,
 ) {
-    let mut data_conn = client.connect_data_resilient("desktop", initial_since_id);
+    let mut data_conn = session
+        .client
+        .connect_data_resilient("desktop", initial_since_id);
     let (cursor_tx, mut cursor_rx) = watch::channel(initial_since_id);
+    // QUIC can switch between a relay and a direct path without a WebSocket reconnect.
+    let mut path_poll = tokio::time::interval(Duration::from_secs(2));
+    path_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut track_path = false;
 
     loop {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => {
+            () = session.cancel.cancelled() => {
                 data_conn.close();
                 break;
+            }
+            _ = path_poll.tick(), if track_path => {
+                let transport = data_conn.transport().map(Into::into);
+                let snapshot = {
+                    let mut guard = shared.write_state();
+                    if !shared.is_current_session(session.generation)
+                        || guard.connection != ConnectionState::Connected
+                        || guard.transport == transport
+                    {
+                        continue;
+                    }
+                    guard.transport = transport;
+                    guard.machine_snapshot()
+                };
+                shared.emit(HomieEvent::MachineChanged(snapshot));
             }
             Ok(()) = cursor_rx.changed() => {
                 let hydrated_id = *cursor_rx.borrow_and_update();
@@ -191,102 +211,107 @@ async fn run_data_loop(
                 let Some(event) = maybe_event else {
                     break;
                 };
-                handle_data_event(
-                    &shared,
-                    &client,
-                    &source_id,
-                    generation,
-                    &cancel,
-                    &cursor_tx,
-                    event,
-                );
+                if !shared.is_current_session(session.generation) {
+                    break;
+                }
+                match event {
+                    DataEvent::Connected { reconnected } => {
+                        let path = data_conn.transport();
+                        track_path = !matches!(
+                            path,
+                            Some(sdk::ConnectionTransport::DirectHttp | sdk::ConnectionTransport::DirectHttps)
+                        );
+                        handle_data_connected(&shared, &session, &cursor_tx, reconnected, path);
+                    }
+                    DataEvent::Frame(frame) => {
+                        handle_data_frame(&shared, &session.client, session.generation, &session.cancel, frame);
+                    }
+                    DataEvent::Disconnected { error, will_retry } => {
+                        track_path = false;
+                        handle_data_disconnected(&shared, &session, Some(error), will_retry);
+                    }
+                    DataEvent::Closed => {
+                        handle_data_disconnected(&shared, &session, None, false);
+                        break;
+                    }
+                }
             }
         }
     }
 }
 
-fn handle_data_event(
+fn handle_data_connected(
     shared: &Arc<SharedRuntime>,
-    client: &OMachineClient,
-    source_id: &str,
-    generation: u64,
-    cancel: &CancelToken,
+    session: &ActiveSession,
     cursor_tx: &watch::Sender<u64>,
-    event: DataEvent,
+    reconnected: bool,
+    live_transport: Option<sdk::ConnectionTransport>,
 ) {
-    if !shared.is_current_session(generation) {
-        return;
-    }
+    tracing::info!(
+        reconnected,
+        source_id = %session.source_id,
+        transport = ?live_transport,
+        "oms data plane connected"
+    );
+    let (machine_snap, avatar_snap) = {
+        let mut guard = shared.write_state();
+        if !shared.is_current_session(session.generation) {
+            return;
+        }
+        guard.connection = ConnectionState::Connected;
+        guard.transport = live_transport.map(Into::into);
+        guard.last_machine_error = None;
+        if reconnected {
+            shared.record_cue(&mut guard, AvatarCueKind::Reconnected);
+        }
+        (guard.machine_snapshot(), guard.avatar_intent())
+    };
+    shared.emit(HomieEvent::MachineChanged(machine_snap));
+    shared.emit(HomieEvent::AvatarChanged(avatar_snap));
 
-    match event {
-        DataEvent::Connected { reconnected } => {
-            tracing::info!(reconnected, source_id, "oms data plane connected");
-            let (machine_snap, avatar_snap) = {
-                let mut guard = shared.write_state();
-                guard.connection = ConnectionState::Connected;
-                guard.last_machine_error = None;
-                if reconnected {
-                    shared.record_cue(&mut guard, AvatarCueKind::Reconnected);
-                }
-                (guard.machine_snapshot(), guard.avatar_intent())
-            };
-            shared.emit(HomieEvent::MachineChanged(machine_snap));
-            shared.emit(HomieEvent::AvatarChanged(avatar_snap));
+    spawn_initial_hydration(
+        Arc::clone(shared),
+        session.client.clone(),
+        session.source_id.clone(),
+        session.generation,
+        reconnected,
+        cursor_tx.clone(),
+        session.cancel.clone(),
+    );
+}
 
-            spawn_initial_hydration(
-                Arc::clone(shared),
-                client.clone(),
-                source_id.to_owned(),
-                generation,
-                reconnected,
-                cursor_tx.clone(),
-                cancel.clone(),
-            );
+fn handle_data_disconnected(
+    shared: &SharedRuntime,
+    session: &ActiveSession,
+    error: Option<String>,
+    will_retry: bool,
+) {
+    let (machine_snap, chat_snap, avatar_snap) = {
+        let mut guard = shared.write_state();
+        if !shared.is_current_session(session.generation) || session.cancel.is_cancelled() {
+            return;
         }
-        DataEvent::Frame(frame) => {
-            handle_data_frame(shared, client, generation, cancel, frame);
+        guard.connection = if will_retry {
+            ConnectionState::Reconnecting
+        } else {
+            ConnectionState::Offline
+        };
+        guard.transport = None;
+        guard.chat.clear_stream();
+        if let Some(error) = error {
+            tracing::warn!(%error, will_retry, source_id = %session.source_id, "oms data plane disconnected");
+            guard.last_machine_error = Some(error);
+            shared.record_cue(&mut guard, AvatarCueKind::Error);
         }
-        DataEvent::Disconnected { error, will_retry } => {
-            tracing::warn!(%error, will_retry, source_id, "oms data plane disconnected");
-            let (machine_snap, chat_snap, avatar_snap) = {
-                let mut guard = shared.write_state();
-                guard.connection = if will_retry {
-                    ConnectionState::Reconnecting
-                } else {
-                    ConnectionState::Offline
-                };
-                guard.last_machine_error = Some(error);
-                guard.chat.clear_stream();
-                shared.record_cue(&mut guard, AvatarCueKind::Error);
-                (
-                    guard.machine_snapshot(),
-                    guard.chat.snapshot(),
-                    guard.avatar_intent(),
-                )
-            };
-            shared.emit(HomieEvent::MachineChanged(machine_snap));
-            shared.emit(HomieEvent::ChatChanged(chat_snap));
-            shared.emit(HomieEvent::AvatarChanged(avatar_snap));
-        }
-        DataEvent::Closed => {
-            if cancel.is_cancelled() {
-                return;
-            }
-            let (machine_snap, chat_snap, avatar_snap) = {
-                let mut guard = shared.write_state();
-                guard.connection = ConnectionState::Offline;
-                guard.chat.clear_stream();
-                (
-                    guard.machine_snapshot(),
-                    guard.chat.snapshot(),
-                    guard.avatar_intent(),
-                )
-            };
-            shared.emit(HomieEvent::MachineChanged(machine_snap));
-            shared.emit(HomieEvent::ChatChanged(chat_snap));
-            shared.emit(HomieEvent::AvatarChanged(avatar_snap));
-        }
-    }
+        (
+            guard.machine_snapshot(),
+            guard.chat.snapshot(),
+            guard.avatar_intent(),
+        )
+    };
+    shared.emit(HomieEvent::MachineChanged(machine_snap));
+    shared.emit(HomieEvent::ChatChanged(chat_snap));
+    shared.emit(HomieEvent::AvatarChanged(avatar_snap));
 }
 
 fn handle_data_frame(
@@ -660,6 +685,7 @@ fn handle_live_signal(
                 let (machine_snap, chat_snap, avatar_snap) = {
                     let mut guard = shared.write_state();
                     guard.connection = ConnectionState::Offline;
+                    guard.transport = None;
                     guard.last_machine_error = Some(format!(
                         "device token invalidated ({reason}); please re-pair"
                     ));
@@ -955,11 +981,9 @@ pub(crate) fn spawn_blob_hydration(
                         .await
                     {
                         Ok(receipt) => {
-                            if !shared.is_current_session(generation) {
+                            let Ok(full_url) = shared.attachment_url(generation, &receipt) else {
                                 return;
-                            }
-                            let full_url =
-                                resolve_presigned_url(&client.active_endpoint(), &receipt.url_path);
+                            };
                             let mut guard = shared.write_state();
                             if !shared.is_current_session(generation) {
                                 return;

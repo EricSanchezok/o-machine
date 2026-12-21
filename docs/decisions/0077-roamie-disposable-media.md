@@ -1,4 +1,4 @@
-# 0055 — Independent lifetime for downloaded Roamie media
+# 0077 — Independent lifetime for downloaded Roamie media
 
 ## Status
 
@@ -33,5 +33,5 @@ Choose option 3. Keep pending uploads in the same transaction as their intents. 
 
 ## Links
 
-- [Local durability and credential ownership](0054-roamie-local-storage.md) and [isolation contract](../specs/0045-roamie-storage-isolation.md).
+- [Local durability and credential ownership](0075-roamie-local-storage.md) and [isolation contract](../specs/0045-roamie-storage-isolation.md).
 - SQLite documents [auto-vacuum modes](https://www.sqlite.org/pragma.html#pragma_auto_vacuum), [compaction](https://www.sqlite.org/lang_vacuum.html) and [online backups](https://www.sqlite.org/backup.html).

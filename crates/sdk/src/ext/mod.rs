@@ -122,6 +122,13 @@ pub trait ExtensionHandler: Send + Sync + 'static {
     /// (ideal for reconciling Upcall #2 ephemeral remote skills via `sync_skills`).
     async fn on_registered(&self, _epoch: u64, _reconnected: bool) {}
 
+    /// Called synchronously in-order on the transport receive loop whenever the Extension Plane
+    /// transport disconnects or closes, strictly before any subsequent `on_registered` callback.
+    ///
+    /// Extensions running host-bound background loops (such as schedulers or pollers) should pause
+    /// dispatching immediately until the next [`Self::on_registered`] reconciliation completes.
+    async fn on_disconnected(&self, _will_retry: bool) {}
+
     /// Called asynchronously off the transport receive loop whenever host-managed declarative
     /// configuration is initially loaded or advances to a higher `revision`.
     async fn on_config_changed(&self, _config: Arc<ExtensionConfigSnapshot>) {}
@@ -297,12 +304,14 @@ impl ExtensionClient {
                 }
                 ExtensionEvent::Disconnected { will_retry, .. } => {
                     dispatcher.cancel_all();
+                    handler.on_disconnected(will_retry).await;
                     if !will_retry {
                         break;
                     }
                 }
                 ExtensionEvent::Closed => {
                     dispatcher.cancel_all();
+                    handler.on_disconnected(false).await;
                     break;
                 }
                 ExtensionEvent::Frame(frame) => match *frame {

@@ -26,19 +26,24 @@ use proto::{
 };
 use sdk::{
     BlobPresignReceipt, BlobSweepReport, CapabilityGroupSummary, CapabilitySnapshot,
-    CatalogModelSummary, CatalogProviderSummary, ProbeReport, ProviderDetail, ProviderSummary,
-    RouteSummary, StatusSnapshot,
+    CatalogModelSummary, CatalogProviderSummary, ConnectionTransport, ProbeReport, ProviderDetail,
+    ProviderSummary, RouteSummary, StatusSnapshot,
 };
 
 use crate::cli::ui::{format_bot_status, format_bytes, format_parts_text, truncate_single_line};
 use crate::env::detect_color_mode;
 
 /// Prints the `om status` summary card.
-pub fn print_status_card(machine_label: &str, endpoint: &str, snapshot: &StatusSnapshot) {
+pub fn print_status_card(
+    machine_label: &str,
+    endpoint: &str,
+    transport: Option<ConnectionTransport>,
+    snapshot: &StatusSnapshot,
+) {
     let mode = detect_color_mode();
     println!(
         "{}",
-        render_status_string(machine_label, endpoint, snapshot, mode)
+        render_status_string(machine_label, endpoint, transport, snapshot, mode)
     );
 }
 
@@ -47,6 +52,7 @@ pub fn print_status_card(machine_label: &str, endpoint: &str, snapshot: &StatusS
 pub fn render_status_string(
     machine_label: &str,
     endpoint: &str,
+    transport: Option<ConnectionTransport>,
     snapshot: &StatusSnapshot,
     mode: ColorMode,
 ) -> String {
@@ -67,6 +73,12 @@ pub fn render_status_string(
     let mut rows = vec![
         ("Machine", machine_label.to_owned()),
         ("Endpoint", endpoint.to_owned()),
+        (
+            "Transport",
+            transport
+                .map_or("Unknown", |kind| kind.display_label())
+                .to_owned(),
+        ),
     ];
     if let Some(version) = &snapshot.version {
         rows.push(("Version", format_status_version(version, mode)));
@@ -102,22 +114,7 @@ pub fn render_status_string(
                 m.active_leases
             ),
         ),
-        (
-            "Control Services",
-            if snapshot.control_services.is_empty() {
-                "<none>".to_owned()
-            } else {
-                snapshot
-                    .control_services
-                    .iter()
-                    .map(|svc| match &svc.owner {
-                        Some(owner) => format!("{} ({owner})", svc.namespace),
-                        None => svc.namespace.clone(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-        ),
+        ("Control Services", format_control_services(snapshot)),
         (
             "Models",
             if snapshot.route_aliases.is_empty() {
@@ -148,6 +145,21 @@ pub fn render_status_string(
         render_header("Status", mode),
         render_kv_table(&rows, mode)
     )
+}
+
+fn format_control_services(snapshot: &StatusSnapshot) -> String {
+    if snapshot.control_services.is_empty() {
+        return "<none>".to_owned();
+    }
+    snapshot
+        .control_services
+        .iter()
+        .map(|svc| match &svc.owner {
+            Some(owner) => format!("{} ({owner})", svc.namespace),
+            None => svc.namespace.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn format_status_version(version: &str, mode: ColorMode) -> String {

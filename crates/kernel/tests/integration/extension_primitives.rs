@@ -2418,3 +2418,94 @@ async fn extension_registration_validates_description_bounds_and_control_chars()
     sess.disconnect();
     Ok(())
 }
+
+type CapturedBeforeInfer = (Option<u64>, Vec<proto::event::Source>);
+
+struct CaptureBeforeInferHook {
+    captured: Arc<std::sync::Mutex<Vec<CapturedBeforeInfer>>>,
+}
+
+#[async_trait]
+impl Hook for CaptureBeforeInferHook {
+    async fn call(&self, input: HookInput, _ctx: HookContext) -> kernel::Result<HookOutput> {
+        if let HookInput::BeforeInfer(payload) = input {
+            self.captured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((payload.turn_id, payload.trigger_sources));
+        }
+        Ok(HookOutput::BeforeInfer(
+            proto::hook::BeforeInferOutput::default(),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_error_emits_turn_finished_and_before_infer_exposes_turn_id_and_sources()
+-> TestResult {
+    let h = TestHarness::new();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    h.kernel.hooks().register(
+        "test-capture",
+        HookMeta::new("capture_bi_turn", HookPoint::BeforeInfer)
+            .with_on_error(HookFailurePolicy::FailOpen),
+        Arc::new(CaptureBeforeInferHook {
+            captured: Arc::clone(&captured),
+        }),
+    )?;
+
+    let mut sub = h
+        .kernel
+        .signals()
+        .subscribe(SignalFilter::topics([SignalTopic::Turns]));
+
+    let sid = SourceId::new("cli:err-check")?;
+    h.kernel
+        .gateway()
+        .set_memory_token("tok-err-check", TokenPolicy::full(sid.clone()))?;
+    let (session, _rx) = h.kernel.gateway().connect_data(
+        "tok-err-check",
+        proto::event::Source::new(sid.clone(), "cli"),
+    )?;
+    send_text_frame(&h, &session, "err1", "trigger failing turn").await?;
+    h.oracle.push_step(
+        "foreground",
+        ScriptedStep::Fail(KernelError::oracle(
+            kernel::OracleErrorKind::AuthFailed,
+            "simulated provider outage",
+        )),
+    );
+
+    let _step_res = h.kernel.step().await;
+
+    let seen_bi = captured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(seen_bi.len(), 1);
+    let (bi_turn_id, bi_sources) = &seen_bi[0];
+    let turn_id = bi_turn_id.ok_or("BeforeInferPayload must carry turn_id")?;
+    assert!(
+        bi_sources.iter().any(|s| s.id == sid && s.kind == "cli"),
+        "BeforeInferPayload must expose trigger_sources: {bi_sources:?}"
+    );
+
+    let mut matched_finish = false;
+    while let Some(SignalRecv::Signal(sig)) = sub.try_recv() {
+        if let Signal::TurnFinished {
+            actor: proto::Actor::Foreground,
+            turn_id: fin_tid,
+            aborted: true,
+            final_event_id: None,
+        } = sig.as_ref()
+            && *fin_tid == turn_id
+        {
+            matched_finish = true;
+        }
+    }
+    assert!(
+        matched_finish,
+        "finish_error must emit Signal::TurnFinished matching BeforeInfer turn_id={turn_id}"
+    );
+    Ok(())
+}

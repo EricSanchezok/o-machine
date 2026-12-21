@@ -82,6 +82,15 @@ fn byte_range_parsing_covers_rfc9110_cases() -> TestResult {
         ByteRange { start: 0, end: 99 }
     );
 
+    let limit = std::num::NonZeroU64::new(4).ok_or("nonzero")?;
+    for (spec, end) in [("bYtes=5-", 8), ("bytes=5-12", 12), ("bytes=-10", 99)] {
+        assert_eq!(
+            ByteRange::parse_with_open_end_limit(spec, 100, limit)?.end,
+            end
+        );
+    }
+    assert_eq!(ByteRange::parse("bytes=5-", u64::MAX)?.end, u64::MAX - 1);
+
     // Overshooting end clamps to `total - 1`.
     assert_eq!(
         ByteRange::parse("bytes=50-9999", 100)?,
@@ -115,6 +124,25 @@ fn byte_range_parsing_covers_rfc9110_cases() -> TestResult {
         ByteRange::parse("items=0-5", 100),
         Err(GatewayError::InvalidArgument(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn manual_endpoints_keep_ws_aliases_but_http_services_require_http() -> TestResult {
+    use gateway::protocol::{normalize_direct_endpoint_url, normalize_http_base_url};
+    assert_eq!(
+        normalize_direct_endpoint_url("wss://host.test/")?,
+        "https://host.test"
+    );
+    assert!(normalize_http_base_url("wss://host.test/").is_err());
+    let managed = format!("iroh://{}", "a".repeat(64));
+    assert!(normalize_direct_endpoint_url(&managed).is_err());
+    assert!(normalize_http_base_url(&managed).is_err());
+    assert_eq!(normalize_endpoint_url(&managed)?, managed);
+    assert_eq!(
+        normalize_http_base_url("https://host.test/v1/")?,
+        "https://host.test/v1"
+    );
     Ok(())
 }
 
@@ -225,6 +253,23 @@ fn secure_or_loopback_endpoint_guardrail_distinguishes_tls_and_loopback() {
     assert!(is_secure_or_loopback_endpoint("http://localhost:8080"));
     assert!(is_secure_or_loopback_endpoint("ws://[::1]:8080"));
     assert!(is_secure_or_loopback_endpoint("  https://a.test/api "));
+    let valid_iroh = "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?relay=https://relay.example.com";
+    assert!(is_secure_or_loopback_endpoint(valid_iroh));
+    assert!(!is_secure_or_loopback_endpoint("iroh://not-hex"));
+    assert_eq!(
+        normalize_endpoint_url(
+            "IROH://0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF?relay=https://RELAY.EXAMPLE.COM/"
+        )
+        .ok()
+        .as_deref(),
+        Some(valid_iroh)
+    );
+    assert_eq!(
+        build_ws_url(valid_iroh, "/v1/data?kind=cli")
+            .ok()
+            .as_deref(),
+        Some("ws://iroh.invalid/v1/data?kind=cli")
+    );
 
     assert!(!is_secure_or_loopback_endpoint("http://203.0.113.5:8080"));
     assert!(!is_secure_or_loopback_endpoint("http://om.example.com"));

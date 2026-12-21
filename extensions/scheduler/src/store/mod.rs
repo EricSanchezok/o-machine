@@ -106,6 +106,12 @@ pub trait SchedulerStore: Send + Sync {
     /// Returns all live jobs currently holding an `active_ephemeral_bot_id` (for startup reaping).
     async fn list_jobs_with_active_ephemeral_bot(&self) -> Result<Vec<JobRecord>>;
 
+    /// Returns all active jobs currently marked `pending_coalesce = true` (for idle/reconnect drain).
+    async fn list_pending_coalesce_jobs(&self) -> Result<Vec<JobRecord>>;
+
+    /// Returns all live (`active` or `paused`) jobs targeting a persistent Bot (for reconnect reaping).
+    async fn list_live_bot_target_jobs(&self) -> Result<Vec<JobRecord>>;
+
     /// Returns all live jobs targeting `bot_id` (for `BotStatus::Closed` auto-reaping).
     async fn list_live_jobs_for_bot(&self, bot_id: &BotId) -> Result<Vec<JobRecord>>;
 
@@ -116,8 +122,14 @@ pub trait SchedulerStore: Send + Sync {
         now_ms: i64,
     ) -> Result<Vec<String>>;
 
-    /// Persists one immutable execution audit row in `job_runs`.
-    async fn insert_run(&self, run: &JobRunRecord) -> Result<()>;
+    /// Atomically persists one execution audit row in `job_runs` alongside the resulting `jobs`
+    /// state transition inside a single SQLite `IMMEDIATE` transaction, so concurrent readers and
+    /// crash recovery never observe a recorded run paired with stale job status or schedule state.
+    async fn record_run_and_update_job(
+        &self,
+        run: &JobRunRecord,
+        job: JobRecord,
+    ) -> Result<JobRecord>;
 
     /// Fetches one run row by `run_id`.
     async fn get_run(&self, run_id: &str) -> Result<Option<JobRunRecord>>;

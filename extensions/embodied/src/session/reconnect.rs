@@ -39,6 +39,7 @@ impl SessionCoordinator {
             .entry(body_id.to_owned())
             .or_insert_with(|| crate::session::state::BodySession::new(body_id, cap, now_ms));
         if superseded {
+            drop(self.retire_dialogue_worker(body_id));
             let (reset_info, slot) = entry.reset_connection_state();
             slot.clear_stale();
             reset_info
@@ -57,6 +58,7 @@ impl SessionCoordinator {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(session) = sessions.get_mut(body_id) {
+            drop(self.retire_dialogue_worker(body_id));
             let (reset, slot) = session.reset_connection_state();
             slot.clear_stale();
             (true, reset)
@@ -74,7 +76,6 @@ impl SessionCoordinator {
         emit_disconnected_signal: bool,
     ) {
         self.clear_execute_acks_for_body(body_id).await;
-        self.stop_dialogue_worker(body_id).await;
         if let Some((cid, sid)) = reset_info {
             self.cerebellums.reset_session(&cid, &sid).await;
         }
@@ -84,55 +85,93 @@ impl SessionCoordinator {
         }
     }
 
-    // Only the former owner may be notified. A stored intent never restores an
-    // actuator lease, a target reference, a command, or a previous permission.
-    pub(super) async fn persist_active_work(&self, body_id: &str) -> Result<()> {
-        let key = format!("{STATE_PREFIX_WORK}{body_id}");
+    /// Every mutation of `work:<body_id>` goes through this per-Body gate. Acquire it
+    /// before checking the revision and keep it across the storage RPC, never the
+    /// control acknowledgement. A newer save either precedes the check or follows
+    /// the delete. Unrelated Bodies and synchronous stop admission stay independent.
+    async fn lock_work_record(&self, body_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let gate = self
+            .sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(body_id)?
+            .work_io
+            .clone();
+        Some(gate.lock_owned().await)
+    }
+
+    pub(super) async fn persist_active_work(&self, body_id: &str, revision: u64) -> Result<()> {
+        let Some(_guard) = self.lock_work_record(body_id).await else {
+            return Ok(());
+        };
         let record = {
             let sessions = self
                 .sessions
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            sessions.get(body_id).and_then(|session| {
-                if session.is_safety_locked()
-                    || session.is_default_activity
-                    || !matches!(
-                        session.state,
-                        SessionState::CerebellumActive
-                            | SessionState::BrainToolActive
-                            | SessionState::ReadyIdle
-                    )
-                {
-                    return None;
-                }
-                let owner = session.bound_bot_id.clone()?;
-                let directive = session.directive.clone()?;
-                Some(SavedWorkRecord { owner, directive })
-            })
+            let Some(session) = sessions.get(body_id) else {
+                return Ok(());
+            };
+            if session.directive_revision != revision
+                || session.is_safety_locked()
+                || session.is_default_activity
+                || !matches!(
+                    session.state,
+                    SessionState::CerebellumActive
+                        | SessionState::BrainToolActive
+                        | SessionState::ReadyIdle
+                )
+            {
+                return Ok(());
+            }
+            let (Some(owner), Some(directive)) = (&session.bound_bot_id, &session.directive) else {
+                return Ok(());
+            };
+            SavedWorkRecord {
+                owner: owner.clone(),
+                directive: directive.clone(),
+            }
         };
-        if let Some(record) = record {
-            let payload = serde_json::to_value(&record).map_err(|err| {
-                EmbodiedError::Internal(format!("failed to serialize saved work record: {err}"))
-            })?;
-            self.host.state_set(&key, payload).await
-        } else {
-            self.host.state_delete(&key).await
+        let payload = serde_json::to_value(&record).map_err(|err| {
+            EmbodiedError::Internal(format!("failed to serialize saved work record: {err}"))
+        })?;
+        self.host
+            .state_set(&format!("{STATE_PREFIX_WORK}{body_id}"), payload)
+            .await
+    }
+
+    pub(super) async fn clear_work_if_current(&self, body_id: &str, revision: u64) {
+        let Some(_guard) = self.lock_work_record(body_id).await else {
+            return;
+        };
+        if self.current_revision_and_state(body_id).0 == revision {
+            self.delete_work_record(body_id).await;
         }
     }
 
-    pub(super) async fn clear_saved_work(&self, body_id: &str) {
+    pub(super) async fn remove_saved_work(&self, body_id: &str) {
+        let _guard = self.lock_work_record(body_id).await;
+        self.delete_work_record(body_id).await;
+    }
+
+    async fn delete_work_record(&self, body_id: &str) {
         let key = format!("{STATE_PREFIX_WORK}{body_id}");
         if let Err(error) = self.host.state_delete(&key).await {
             warn!(%body_id, %error, "could not clear saved work record");
         }
     }
 
+    // Only the former owner may be notified. A stored intent never restores an
+    // actuator lease, a target reference, a command, or a previous permission.
     pub(crate) async fn notify_interrupted_work(&self, body_id: &str) -> Result<()> {
+        let Some(guard) = self.lock_work_record(body_id).await else {
+            return Ok(());
+        };
         let key = format!("{STATE_PREFIX_WORK}{body_id}");
         let Some(raw) = self.host.state_get(&key).await? else {
             return Ok(());
         };
-        let Ok(record) = serde_json::from_value::<SavedWorkRecord>(raw) else {
+        let Ok(record) = serde_json::from_value::<SavedWorkRecord>(raw.clone()) else {
             warn!(%body_id, "deleting corrupt saved work record");
             let _ = self.host.state_delete(&key).await;
             return Ok(());
@@ -156,6 +195,9 @@ impl SessionCoordinator {
         {
             return Ok(());
         }
+        // The Bot may immediately issue a replacement directive. Never hold the
+        // work record lock during inbox delivery or its retry path.
+        drop(guard);
         let rules_text = if record.directive.rules.is_empty() {
             "none".to_owned()
         } else {
@@ -186,19 +228,21 @@ impl SessionCoordinator {
             )
             .await
         {
-            Ok(_) => {
-                // Consume the interrupted-work record once notified so subsequent reconnects never spam.
-                let _ = self.host.state_delete(&key).await;
-                Ok(())
-            }
+            Ok(_) => {}
             Err(EmbodiedError::NotFound(_) | EmbodiedError::Conflict(_)) => {
-                // Former owner Bot was closed or deleted: prune poisoned saved-work record.
                 warn!(%body_id, owner = %record.owner, "pruning saved work record for closed or missing owner bot");
-                let _ = self.host.state_delete(&key).await;
-                Ok(())
             }
-            Err(err) => Err(err),
+            Err(err) => return Err(err),
         }
+        // Consume exactly the record observed before delivery, even when a new
+        // assignment was persisted while waiting for the inbox.
+        let Some(_guard) = self.lock_work_record(body_id).await else {
+            return Ok(());
+        };
+        if self.host.state_get(&key).await?.as_ref() == Some(&raw) {
+            self.delete_work_record(body_id).await;
+        }
+        Ok(())
     }
 
     /// Reasserts a hold on a new transport. A reconnect is never a release.

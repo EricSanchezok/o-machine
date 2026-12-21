@@ -1,14 +1,46 @@
-import type { ConnectionState, MachineSummary } from '@/bridge/generated';
+import type {
+  ConnectionState,
+  MachineConnectionTransport,
+  MachineSummary,
+} from '@/bridge/generated';
 import type { StatusDotTone } from '@/design/primitives';
 
-/** Extracts a concise host/IP label from a server endpoint URL (e.g. `8.217.116.246`). */
+/** Extracts a concise host/IP (or abbreviated `iroh://` node ID) label from a server endpoint URL. */
 export function machineHost(endpoint: string | null | undefined): string | null {
   if (!endpoint) return null;
+  const trimmed = endpoint.trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase().startsWith('iroh://')) {
+    const rest = trimmed.slice('iroh://'.length);
+    const id = rest.split(/[/?#]/, 1)[0] ?? '';
+    if (id.length > 16) {
+      return `iroh://${id.slice(0, 8)}…${id.slice(-4)}`;
+    }
+    return id ? `iroh://${id}` : 'iroh://';
+  }
   try {
-    const parsed = new URL(endpoint);
+    const parsed = new URL(trimmed);
     return parsed.host || null;
   } catch {
-    return endpoint.trim() || null;
+    return trimmed;
+  }
+}
+
+/** Human-readable transport label surfaced beside the active connected host. */
+export function transportLabel(
+  transport: MachineConnectionTransport | null | undefined,
+): string | null {
+  switch (transport) {
+    case 'direct_https':
+      return 'Direct HTTPS';
+    case 'direct_http':
+      return 'Direct HTTP';
+    case 'iroh_direct':
+      return 'P2P Direct';
+    case 'iroh_relayed':
+      return 'Encrypted Relay';
+    default:
+      return null;
   }
 }
 

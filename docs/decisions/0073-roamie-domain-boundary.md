@@ -1,4 +1,4 @@
-# 0052 — Independent mobile contracts and pure state transitions for Roamie
+# 0073 — Independent mobile contracts and pure state transitions for Roamie
 
 ## Status
 
@@ -38,4 +38,4 @@ Channel history, delivery acknowledgment, trajectory state and voice playback re
 - [Per-device channels](0010-remote-oracle-readonly-observe-and-channel-isolation.md)
 - [Concurrent Foreground trajectories](0030-concurrent-foreground-trajectory-execution.md)
 - [Homie desktop architecture](0040-homie-desktop-companion-architecture.md)
-- [Roamie domain contract](../specs/0042-roamie-domain-contracts.md)
+- [Roamie domain contract](../specs/0053-roamie-domain-contracts.md)

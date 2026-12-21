@@ -164,7 +164,7 @@ pub struct BlobOpenNativeOutput {
 }
 
 /// Request payload for `homie_blob_presign` (unified across chat media refresh and extension blobs).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobPresignInput {
     /// Content-addressed `BlobId` (`sha256:...`).
@@ -172,6 +172,19 @@ pub struct BlobPresignInput {
     /// When `true`, bypasses any in-memory cached ticket and mints a fresh presigned URL from `oms`.
     #[serde(default)]
     pub force_refresh: bool,
+    /// On retry of a local URL, require that the handle was issued for this session and blob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub previous_local_handle: Option<String>,
+}
+
+impl fmt::Debug for BlobPresignInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlobPresignInput")
+            .field("blob_id", &self.blob_id)
+            .field("force_refresh", &self.force_refresh)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Short-lived inline presigned download URL returned by `homie_blob_presign`.
@@ -180,7 +193,7 @@ pub struct BlobPresignInput {
 pub struct BlobPresignOutput {
     /// Canonical `BlobId`.
     pub blob_id: String,
-    /// Full server URL carrying a short-lived `?ticket=` query token.
+    /// Direct server URL with a short-lived ticket, or a session-bound local media URL.
     pub presigned_url: String,
     /// Server-reported expiration timestamp (Unix ms).
     #[ts(type = "number")]

@@ -24,7 +24,9 @@ pub use proto;
 pub use proto::CapabilityOutput;
 
 #[cfg(feature = "client")]
-pub use gateway::protocol::normalize_endpoint_url;
+pub use gateway::protocol::{
+    ByteRange, normalize_direct_endpoint_url, normalize_endpoint_url, normalize_http_base_url,
+};
 #[cfg(feature = "client")]
 pub use gateway::{
     AgentExposure, BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport,
@@ -33,22 +35,23 @@ pub use gateway::{
     CapabilitySelector, CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary,
     CatalogRefreshResult, ChannelLedgerSummary, ClientConfig, CodecKind, ConfigApi,
     ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
-    ConfigReloadMode, ConfigSuggestionSource, ControlActionSpec, ControlCallMeta,
-    ControlListRequest, ControlListScope, ControlServiceSpec, ControlServiceSummary,
-    CreatePairingRequest, CreateTokenRequest, CreatedPairingTicket, CreatedToken, DataConnection,
-    DataEvent, DoctorCheck, DoctorReport, DoctorStatus, DraftProviderProbe, EventAppendReceipt,
-    EventAppendRequest, EventAppendRole, EventGetRequest, EventGetResponse, EventPage,
-    EventSearchPage, EventSearchRequest, ExtensionConfigPatchRequest, ExtensionConfigPatchResult,
-    ExtensionConfigSchema, ExtensionConfigSnapshot, ExtensionConfigTestRequest,
-    ExtensionConfigTestResult, ExtensionConfigView, ExtensionManagement, ExtensionsApi,
-    GatewayError, HOST_CONTROL_NAMESPACE, HealthStatus, HookSelector, HostApi,
-    IGNORED_SKILL_ENTRIES, IdentityApi, IdentitySignRequest, IdentitySignature, IdentityUpdateHook,
-    InferenceApi, InferenceGenerateRequest, InferenceGenerateResult, InferenceTarget,
-    LocalSkillFile, MOUNT_POLICY_LAYER, ModelOverride, ModelPricing, ModelSlot, ModelSnapshot,
-    OMachineClient, ORACLE_CONTROL_NAMESPACE, OracleApi, OracleProbeRequest, PairOptions,
-    PairedClient, PairingApi, PolicyRule, ProbeReport, ProviderDeleteResult, ProviderDetail,
-    ProviderOrigin, ProviderPutRequest, ProviderPutResult, ProviderResetResult, ProviderSummary,
-    ReasoningEffort, ReconnectPolicy, RemoteSkillSpec, ResilientDataConnection,
+    ConfigReloadMode, ConfigSuggestionSource, ConnectionTransport, ControlActionSpec,
+    ControlCallMeta, ControlListRequest, ControlListScope, ControlServiceSpec,
+    ControlServiceSummary, CreatePairingRequest, CreateTokenRequest, CreatedPairingTicket,
+    CreatedToken, DataConnection, DataEvent, DoctorCheck, DoctorReport, DoctorStatus,
+    DraftProviderProbe, EndpointTransport, EventAppendReceipt, EventAppendRequest, EventAppendRole,
+    EventGetRequest, EventGetResponse, EventPage, EventSearchPage, EventSearchRequest,
+    ExtensionConfigPatchRequest, ExtensionConfigPatchResult, ExtensionConfigSchema,
+    ExtensionConfigSnapshot, ExtensionConfigTestRequest, ExtensionConfigTestResult,
+    ExtensionConfigView, ExtensionManagement, ExtensionsApi, GatewayError, HOST_CONTROL_NAMESPACE,
+    HealthStatus, HookSelector, HostApi, IGNORED_SKILL_ENTRIES, IROH_ALPN, IdentityApi,
+    IdentitySignRequest, IdentitySignature, IdentityUpdateHook, InferenceApi,
+    InferenceGenerateRequest, InferenceGenerateResult, InferenceTarget, IrohEndpointUri,
+    IrohRelayMode, LocalSkillFile, MOUNT_POLICY_LAYER, ModelOverride, ModelPricing, ModelSlot,
+    ModelSnapshot, OMachineClient, ORACLE_CONTROL_NAMESPACE, OracleApi, OracleProbeRequest,
+    PairOptions, PairedClient, PairingApi, PolicyRule, ProbeReport, ProviderDeleteResult,
+    ProviderDetail, ProviderOrigin, ProviderPutRequest, ProviderPutResult, ProviderResetResult,
+    ProviderSummary, ReasoningEffort, ReconnectPolicy, RemoteSkillSpec, ResilientDataConnection,
     ResilientSignalConnection, ResolvedSkillMetadata, Result, RotateTokenRequest, RotatedToken,
     RouteDeleteResult, RoutePutRequest, RoutePutResult, RouteResetResult, RouteSummary,
     RouteTarget, RuntimeApi, RuntimeChangeKind, SecretFieldStatus, SecretsApi, SignalConnection,
@@ -58,8 +61,9 @@ pub use gateway::{
     SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, SurfaceCapabilitySummary,
     SurfaceSlotSummary, TelemetryApi, TimelineApi, TimelineCompactReceipt, TimelineCompactRequest,
     TimelineContextSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest, TimelineSurfaceSnapshot,
-    TokenRevocationReason, TokenWhoami, TokensApi, WireProtocol, infer_skill_name_from_path,
-    is_secure_or_loopback_endpoint, parse_skill_frontmatter, resolve_skill_metadata,
+    TokenRevocationReason, TokenWhoami, TokensApi, WireProtocol, classify_endpoint_transport,
+    infer_skill_name_from_path, is_iroh_endpoint, is_secure_or_loopback_endpoint,
+    parse_skill_frontmatter, resolve_skill_metadata,
 };
 
 #[cfg(feature = "client")]

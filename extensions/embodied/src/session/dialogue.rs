@@ -8,10 +8,12 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use proto::BotId;
 use proto::event::Part;
 use proto::time::format_utc_rfc3339;
 use sdk::CancelToken;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -21,21 +23,51 @@ use crate::contract::{
     wrap_untrusted_body_telemetry,
 };
 use crate::session::SessionCoordinator;
-use crate::session::state::DialogueInterrupt;
+use crate::session::state::{BodySession, DialogueInterrupt};
 
-const DIALOGUE_QUEUE_CAPACITY: usize = 32;
+pub(super) const DIALOGUE_QUEUE_CAPACITY: usize = 32;
 const MAX_DIALOGUE_LINES_PER_BATCH: usize = 12;
 const MAX_DIALOGUE_LINE_BYTES: usize = 4_096;
 const MAX_DIALOGUE_BATCH_BYTES: usize = 65_536;
 const MAX_INTERRUPT_TELEMETRY_BYTES: usize = 4_096;
 
+enum DeliveryOutcome {
+    Accepted,
+    LeaseChanged,
+    RetryExhausted,
+}
+
 pub(super) struct DialogueDelivery {
+    connection_generation: u64,
+    first_seq: u64,
     pub(super) bot_id: BotId,
     pub(super) lease_epoch: u64,
     pub(super) body_id: String,
     pub(super) batch_id: String,
     pub(super) max_seq: u64,
     pub(super) text: String,
+}
+
+impl DialogueDelivery {
+    fn matches(&self, session: &BodySession) -> bool {
+        session.bound_bot_id.as_ref() == Some(&self.bot_id)
+            && session.lease_epoch == self.lease_epoch
+            && session.control_ack_tx.borrow().connection_generation == self.connection_generation
+    }
+
+    fn inbox_key(&self) -> String {
+        // Keep replay identity for every key the inbox could previously accept.
+        // Two valid 64-byte identifiers plus the lease can exceed its limit.
+        let key = format!(
+            "embodied:dialogue:{}:{}:{}",
+            self.body_id, self.lease_epoch, self.batch_id
+        );
+        if key.len() <= proto::MAX_BOT_IDEMPOTENCY_KEY_LEN {
+            return key;
+        }
+        let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(key.as_bytes()));
+        format!("embodied:dialogue:{digest}")
+    }
 }
 
 pub(super) struct DialogueWorkerHandle {
@@ -56,41 +88,54 @@ impl SessionCoordinator {
             warn!(%body_id, %batch_id, error = %err, "dropping dialogue batch with invalid batch_id");
             return;
         }
-        if lines.is_empty() || lines.len() > MAX_DIALOGUE_LINES_PER_BATCH {
+        if lines.is_empty()
+            || lines.len() > MAX_DIALOGUE_LINES_PER_BATCH
+            || lines
+                .windows(2)
+                .any(|pair| pair[0].sequence >= pair[1].sequence)
+        {
             warn!(
                 %body_id,
                 %batch_id,
                 line_count = lines.len(),
-                "dropping dialogue batch with out-of-range line count"
+                "dropping dialogue batch with invalid length or order"
             );
             return;
         }
         let now_ms = self.now_ms();
-        let Some((bot_id, lease_epoch, max_seq)) = ({
+        let Some((bot_id, lease_epoch, connection_generation, lines, pending)) = ({
             let mut sessions = self
                 .sessions
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             sessions.get_mut(body_id).and_then(|s| {
+                let lines = s.dialogue.record_batch(batch_id, lines, pending, now_ms)?;
                 if let Some(id) = s.bound_bot_id.clone() {
-                    let max_seq = s.dialogue.record_batch(lines, pending, now_ms);
-                    Some((id, s.lease_epoch, max_seq))
+                    Some((
+                        id,
+                        s.lease_epoch,
+                        s.control_ack_tx.borrow().connection_generation,
+                        lines,
+                        s.dialogue.is_pending_active(now_ms),
+                    ))
                 } else {
-                    s.dialogue.observe_detached(lines);
+                    s.dialogue.reset_for_new_lease();
                     None
                 }
             })
         }) else {
-            debug!(%body_id, %batch_id, "dropping dialogue batch for detached body");
+            debug!(%body_id, %batch_id, "ignoring replayed or detached dialogue batch");
             return;
         };
         let text = format_dialogue_batch(body_id, lines, pending);
         self.enqueue_dialogue(DialogueDelivery {
             bot_id,
             lease_epoch,
+            connection_generation,
+            first_seq: lines[0].sequence,
             body_id: body_id.to_owned(),
             batch_id: batch_id.to_owned(),
-            max_seq,
+            max_seq: lines[lines.len() - 1].sequence,
             text,
         });
     }
@@ -122,6 +167,7 @@ impl SessionCoordinator {
         };
         if let Err(err) = tx.try_send(delivery) {
             let dropped = err.into_inner();
+            self.record_delivery_failure(&dropped);
             warn!(
                 body_id = %dropped.body_id,
                 batch_id = %dropped.batch_id,
@@ -130,18 +176,80 @@ impl SessionCoordinator {
         }
     }
 
+    fn record_delivery_failure(&self, delivery: &DialogueDelivery) {
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = sessions.get_mut(&delivery.body_id)
+            && delivery.matches(session)
+        {
+            session.dialogue.mark_delivery_failed(
+                &delivery.batch_id,
+                delivery.first_seq,
+                delivery.max_seq,
+            );
+        }
+    }
+
+    async fn deliver_to_inbox(&self, delivery: &DialogueDelivery) -> DeliveryOutcome {
+        let key = delivery.inbox_key();
+        for delay_ms in [0, 100, 200] {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            if !self
+                .sessions
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&delivery.body_id)
+                .is_some_and(|session| delivery.matches(session))
+            {
+                return DeliveryOutcome::LeaseChanged;
+            }
+            if self
+                .host
+                .bot_talk(
+                    &delivery.bot_id,
+                    vec![Part::text(delivery.text.clone())],
+                    proto::event::Priority::High,
+                    Some(key.clone()),
+                )
+                .await
+                .is_ok()
+            {
+                let mut sessions = self
+                    .sessions
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(session) = sessions.get_mut(&delivery.body_id)
+                    && delivery.matches(session)
+                {
+                    session
+                        .dialogue
+                        .mark_accepted_by_inbox(&delivery.batch_id, delivery.max_seq);
+                    return DeliveryOutcome::Accepted;
+                }
+                return DeliveryOutcome::LeaseChanged;
+            }
+        }
+        DeliveryOutcome::RetryExhausted
+    }
+
+    /// Retire only the old connection's worker before admitting any new frames.
+    pub(super) fn retire_dialogue_worker(&self, body_id: &str) -> Option<JoinHandle<()>> {
+        let handle = self
+            .dialogue_workers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(body_id)?;
+        handle.cancel.cancel();
+        Some(handle.join)
+    }
+
     pub(super) async fn stop_dialogue_worker(&self, body_id: &str) {
-        let handle = {
-            let mut workers = self
-                .dialogue_workers
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            workers.remove(body_id)
-        };
-        if let Some(h) = handle {
-            h.cancel.cancel();
-            drop(h.tx);
-            let _ = h.join.await;
+        if let Some(join) = self.retire_dialogue_worker(body_id) {
+            let _ = join.await;
         }
     }
 }
@@ -279,64 +387,20 @@ fn spawn_dialogue_worker(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(Some(delivery)) = cancel.run_until_cancelled(rx.recv()).await {
-            let key = format!(
-                "embodied:dialogue:{}:{}:{}",
-                delivery.body_id, delivery.lease_epoch, delivery.batch_id
-            );
-            let mut delivered = false;
-            for attempt in 0..3_u64 {
-                let still_same_lease = coordinator
-                    .sessions
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&delivery.body_id)
-                    .is_some_and(|s| {
-                        s.bound_bot_id.as_ref() == Some(&delivery.bot_id)
-                            && s.lease_epoch == delivery.lease_epoch
-                    });
-                if !still_same_lease {
-                    delivered = true;
-                    break;
+            match cancel
+                .run_until_cancelled(coordinator.deliver_to_inbox(&delivery))
+                .await
+            {
+                None => return,
+                Some(DeliveryOutcome::Accepted | DeliveryOutcome::LeaseChanged) => {}
+                Some(DeliveryOutcome::RetryExhausted) => {
+                    coordinator.record_delivery_failure(&delivery);
+                    warn!(
+                        body_id = %delivery.body_id,
+                        batch_id = %delivery.batch_id,
+                        "dialogue delivery incomplete after retries"
+                    );
                 }
-                if coordinator
-                    .host
-                    .bot_talk(
-                        &delivery.bot_id,
-                        vec![Part::text(delivery.text.clone())],
-                        proto::event::Priority::High,
-                        Some(key.clone()),
-                    )
-                    .await
-                    .is_ok()
-                {
-                    let mut sessions = coordinator
-                        .sessions
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(session) = sessions.get_mut(&delivery.body_id)
-                        && session.bound_bot_id.as_ref() == Some(&delivery.bot_id)
-                        && session.lease_epoch == delivery.lease_epoch
-                    {
-                        session.dialogue.mark_enqueued(delivery.max_seq);
-                    }
-                    delivered = true;
-                    break;
-                }
-                let backoff = std::time::Duration::from_millis(100 * (attempt + 1));
-                if cancel
-                    .run_until_cancelled(tokio::time::sleep(backoff))
-                    .await
-                    .is_none()
-                {
-                    return;
-                }
-            }
-            if !delivered {
-                warn!(
-                    body_id = %delivery.body_id,
-                    batch_id = %delivery.batch_id,
-                    "dialogue delivery incomplete after retries"
-                );
             }
         }
     })

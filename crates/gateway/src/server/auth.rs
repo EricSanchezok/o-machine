@@ -177,9 +177,11 @@ pub(super) fn error_response(err: &GatewayError) -> Response {
         GatewayError::Http { status, .. } => {
             StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
         }
-        GatewayError::WebSocket(_) | GatewayError::Closed(_) | GatewayError::Io(_) => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+        GatewayError::Connect(_)
+        | GatewayError::OutcomeUnknown(_)
+        | GatewayError::WebSocket(_)
+        | GatewayError::Closed(_)
+        | GatewayError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
 
     let mut resp = (

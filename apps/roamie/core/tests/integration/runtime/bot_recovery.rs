@@ -239,6 +239,36 @@ async fn a_focused_socket_authentication_failure_retires_both_planes() -> TestRe
 }
 
 #[tokio::test]
+async fn subscription_recovers_when_the_history_response_is_unreadable() -> TestResult {
+    with_responses(async |connected| {
+        let bot = connected.spawn_bot().await?;
+        persist(&connected, &bot, "authoritative").await?;
+        connected.next_reply(PATH_CONTROL, Reply::Forward)?;
+        connected.next_reply(PATH_CONTROL, Reply::CorruptBody)?;
+        let mut thread = connected.session.open_bot(bot).await?;
+        assert!(has_rows(&ready(&mut thread).await?, 1));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn subscription_recovery_never_replays_a_command_with_an_unknown_outcome() -> TestResult {
+    with_responses(async |connected| {
+        let bot = connected.spawn_bot().await?;
+        let mut thread = connected.session.open_bot(bot).await?;
+        ready(&mut thread).await?;
+        connected.next_reply(PATH_CONTROL, Reply::Reject(StatusCode::SERVICE_UNAVAILABLE))?;
+        connected.next_reply(PATH_CONTROL, Reply::Reject(StatusCode::FORBIDDEN))?;
+        assert_eq!(thread.stop().await, Err(RuntimeError::Refused));
+        // Only an explicit second command may consume the next response.
+        assert_eq!(thread.stop().await, Err(RuntimeError::PermissionDenied));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn a_rejected_command_keeps_the_cause_of_session_termination() -> TestResult {
     with_responses(async |connected| {
         let bot = connected.spawn_bot().await?;

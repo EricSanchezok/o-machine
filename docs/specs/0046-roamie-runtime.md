@@ -5,7 +5,7 @@ Status: Implemented
 
 ## Intent
 
-Run the [mobile session](0043-roamie-session-reliability.md) against the client SDK with durable delivery and an explicit host lifecycle. Keep private credentials and blocking database work off the presentation thread.
+Run the [mobile session](0054-roamie-session-reliability.md) against the client SDK with durable delivery and an explicit host lifecycle. Keep private credentials and blocking database work off the presentation thread.
 
 ## Contract
 
@@ -17,7 +17,7 @@ Run the [mobile session](0043-roamie-session-reliability.md) against the client 
 
 ## Plan
 
-Use [ADR 0056](../decisions/0056-roamie-session-runtime.md) for the worker and [ADR 0062](../decisions/0062-roamie-native-bindings.md) for Swift and Kotlin callers. Keep the existing shared protocol and SDK. The native audio engine, mobile presentation, push broker and device notification delivery have separate owners.
+Use [ADR 0078](../decisions/0078-roamie-session-runtime.md) for the worker and [ADR 0062](../decisions/0062-roamie-native-bindings.md) for Swift and Kotlin callers. Keep the existing shared protocol and SDK. The native audio engine, mobile presentation, push broker and device notification delivery have separate owners.
 
 ## Verification
 

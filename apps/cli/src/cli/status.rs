@@ -19,6 +19,7 @@ pub async fn run_status(target_opts: &TargetOptions, json_out: bool) -> Result<(
         print_status_card(
             &target.machine_label,
             &target.client.active_endpoint(),
+            target.client.active_transport(),
             &snapshot,
         );
     }

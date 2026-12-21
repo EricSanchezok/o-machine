@@ -11,6 +11,7 @@
 //! - Applies configurable `HysteresisEvaluator` and 3-gate `EscalationGate`.
 //! - Records every evaluated tick in `SessionRecorder`.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -20,15 +21,18 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::contract::{
-    ActionMode, BodyExecuteCommand, BodyExecutePayload, BodyExecuteStatus, BodyPerceptionFrame,
-    CerebellumActionRequest, CerebellumChunkSpec, CerebellumDirectiveInput,
+    ActionMode, BodyExecuteCommand, BodyExecutePayload, BodyExecuteStatus, BodyOutboundEnvelope,
+    BodyPerceptionFrame, CerebellumActionRequest, CerebellumChunkSpec, CerebellumDirectiveInput,
     CerebellumPerceptionInput, CerebellumStepRequest, Directive, EmbodiedEmergencySource,
     EmbodiedError, EscalationUrgency, HysteresisDecisionKind, SensoryCue, SessionState,
     SessionTraceEntry,
 };
 use crate::session::SessionCoordinator;
 use crate::session::escalation::EscalationDecision;
-use crate::session::hysteresis::{evaluate_axis_hysteresis, evaluate_discrete_hysteresis};
+use crate::session::hysteresis::{
+    CommittedAxisValue, evaluate_axis_hysteresis, evaluate_discrete_hysteresis,
+};
+use crate::session::state::ControlTickContext;
 use crate::session::steady_state::{
     CommittedDecision, SteadyStateAction, compute_continuation_fingerprints,
 };
@@ -257,7 +261,7 @@ pub(crate) fn spawn_body_control_loop(
             // Do not discard cached perceptions while idle/paused; keep the newest frame ready
             // so `set_directive` or Turn-Scoped Yield expiry reacts immediately upon waking.
             if !coordinator.is_cerebellum_active(&body_id) {
-                if let Some(wait_ms) = coordinator.poll_brain_turn_yield_wait_ms(&body_id) {
+                if let Some(wait_ms) = coordinator.poll_turn_reservation_ms(&body_id) {
                     if wait_ms == 0 {
                         continue;
                     }
@@ -272,7 +276,6 @@ pub(crate) fn spawn_body_control_loop(
                     if woke.is_none() {
                         break;
                     }
-                    let _ = coordinator.poll_brain_turn_yield_wait_ms(&body_id);
                     continue;
                 }
                 if shutdown
@@ -315,24 +318,105 @@ pub(crate) fn spawn_body_control_loop(
                     // while preserving transient cues from the superseded frame.
                     let chosen = slot.take_newer_merging(frame);
                     last_tick_started = Some(Instant::now());
-                    process_single_tick(&coordinator, &body_id, &slot, chosen).await;
+                    process_single_tick(&coordinator, &body_id, chosen).await;
                     continue;
                 }
             }
 
             last_tick_started = Some(Instant::now());
-            process_single_tick(&coordinator, &body_id, &slot, frame).await;
+            process_single_tick(&coordinator, &body_id, frame).await;
         }
 
         debug!(body_id = %body_id, "embodied single-in-flight control loop stopped");
     })
 }
 
+/// All execute paths reserve capacity before checking the current assignment.
+/// No await separates the final check, acknowledgement registration, and enqueue.
+async fn dispatch_and_wait_for_ack(
+    coordinator: &SessionCoordinator,
+    body_id: &str,
+    ctx: &ControlTickContext,
+    frame: &BodyPerceptionFrame,
+    budget_ms: u64,
+    payload: BodyExecutePayload,
+    next_axes: Option<BTreeMap<String, CommittedAxisValue>>,
+) -> Option<(u64, Option<BodyExecuteStatus>)> {
+    let permit = ctx
+        .step_cancel
+        .run_until_cancelled(ctx.handle.reserve_command())
+        .await?
+        .map_err(|err| warn!(%body_id, error = %err, "body.execute transport closed"))
+        .ok()?;
+    let ack_timeout_ms = match &payload {
+        BodyExecutePayload::ActionChunk { dt_ms, steps, .. } => u64::from(*dt_ms)
+            .saturating_mul(steps.len() as u64)
+            .saturating_add(2_000)
+            .clamp(500, 15_000),
+        BodyExecutePayload::Discrete { .. } => budget_ms.clamp(250, 1_500),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sequence = {
+        let mut waiters = coordinator.pending_execute_acks.lock().await;
+        let mut sessions = coordinator
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = sessions.get_mut(body_id)?;
+        if !session.can_dispatch()
+            || ctx.step_cancel.is_cancelled()
+            || !coordinator
+                .bodies
+                .is_current_connection(body_id, ctx.handle.connection_id())
+            || session.directive_revision != ctx.directive.directive_revision
+            || session.control_revision != frame.control_revision
+        {
+            return None;
+        }
+        if let Some(axes) = next_axes {
+            session.axis_commits = axes;
+        }
+        if matches!(payload, BodyExecutePayload::ActionChunk { .. }) {
+            // Discard pre-execution perceptions captured during remote inference.
+            session.perception_slot.clear_stale();
+        }
+        session.execute_sequence = session.execute_sequence.saturating_add(1);
+        let sequence = session.execute_sequence;
+        waiters.insert((body_id.to_owned(), sequence), tx);
+        permit.send(BodyOutboundEnvelope::Execute(BodyExecuteCommand {
+            control_revision: frame.control_revision,
+            source_perception_sequence: frame.sequence,
+            directive_revision: ctx.directive.directive_revision,
+            sequence,
+            valid_until_ms: coordinator.now_ms().saturating_add(
+                i64::try_from(budget_ms.saturating_mul(3).max(1_500)).unwrap_or(1_500),
+            ),
+            payload,
+        }));
+        sequence
+    };
+    let status = if let Some(Ok(Ok(ack))) = ctx
+        .step_cancel
+        .run_until_cancelled(tokio::time::timeout(
+            Duration::from_millis(ack_timeout_ms),
+            rx,
+        ))
+        .await
+    {
+        Some(ack.status)
+    } else {
+        coordinator
+            .cancel_pending_execute_ack(body_id, sequence)
+            .await;
+        None
+    };
+    Some((sequence, status))
+}
+
 #[allow(clippy::too_many_lines)]
 async fn process_single_tick(
     coordinator: &Arc<SessionCoordinator>,
     body_id: &str,
-    slot: &Arc<LatestPerceptionSlot>,
     frame: BodyPerceptionFrame,
 ) {
     let Some(ctx) = coordinator.prepare_control_tick(body_id, &frame).await else {
@@ -452,54 +536,26 @@ async fn process_single_tick(
         } => {
             let mut execute_sequence: Option<u64> = None;
             let mut execute_status: Option<BodyExecuteStatus> = None;
-            if let Some(exec_seq) = coordinator.claim_execute_sequence_if_active(
+            let payload = BodyExecutePayload::Discrete {
+                option_id: decision.option_id.clone(),
+                axis_choices: decision.axis_choices.clone(),
+                params: decision.params.clone(),
+            };
+            if let Some((seq, status)) = dispatch_and_wait_for_ack(
+                coordinator,
                 body_id,
-                ctx.directive.directive_revision,
-                frame.control_revision,
-            ) {
-                let now_ms = coordinator.now_ms();
-                let valid_until_ms = now_ms.saturating_add(
-                    i64::try_from(budget_ms.saturating_mul(3).max(1_500)).unwrap_or(1_500),
-                );
-                let cmd = BodyExecuteCommand {
-                    control_revision: frame.control_revision,
-                    source_perception_sequence: frame.sequence,
-                    directive_revision: ctx.directive.directive_revision,
-                    sequence: exec_seq,
-                    valid_until_ms,
-                    payload: BodyExecutePayload::Discrete {
-                        option_id: decision.option_id.clone(),
-                        axis_choices: decision.axis_choices.clone(),
-                        params: decision.params.clone(),
-                    },
-                };
-                let ack_rx = coordinator.register_execute_ack(body_id, exec_seq).await;
-                if let Err(err) = ctx.handle.execute(cmd).await {
-                    warn!(body_id = %body_id, error = %err, "steady-state keepalive body.execute failed");
-                    coordinator.reset_steady_state(body_id);
-                } else {
-                    execute_sequence = Some(exec_seq);
-                    let ack_wait_ms = budget_ms.clamp(250, 1_500);
-                    if let Some(Ok(Ok(ack))) = ctx
-                        .step_cancel
-                        .run_until_cancelled(tokio::time::timeout(
-                            Duration::from_millis(ack_wait_ms),
-                            ack_rx,
-                        ))
-                        .await
-                    {
-                        execute_status = Some(ack.status);
-                    }
-                    if execute_status != Some(BodyExecuteStatus::Accepted) {
-                        coordinator.reset_steady_state(body_id);
-                    }
-                }
-                if execute_status.is_none() {
-                    coordinator
-                        .cancel_pending_execute_ack(body_id, exec_seq)
-                        .await;
-                }
-            } else {
+                &ctx,
+                &frame,
+                budget_ms,
+                payload,
+                None,
+            )
+            .await
+            {
+                execute_sequence = Some(seq);
+                execute_status = status;
+            }
+            if execute_status != Some(BodyExecuteStatus::Accepted) {
                 coordinator.reset_steady_state(body_id);
             }
 
@@ -764,52 +820,24 @@ async fn process_single_tick(
                             now_ms,
                         );
                         effective_axis_choices = filtered_axes;
-                        if let Some(exec_seq) = coordinator
-                            .claim_execute_sequence_and_axes_if_active(
-                                body_id,
-                                current_rev,
-                                frame.control_revision,
-                                next_commits,
-                            )
+                        let payload = BodyExecutePayload::Discrete {
+                            option_id: option_id.clone(),
+                            axis_choices: effective_axis_choices.clone(),
+                            params: response.decision.params.clone(),
+                        };
+                        if let Some((seq, status)) = dispatch_and_wait_for_ack(
+                            coordinator,
+                            body_id,
+                            &ctx,
+                            &frame,
+                            budget_ms,
+                            payload,
+                            Some(next_commits),
+                        )
+                        .await
                         {
-                            let valid_until_ms = now_ms.saturating_add(
-                                i64::try_from(budget_ms.saturating_mul(3).max(1_500))
-                                    .unwrap_or(1_500),
-                            );
-                            let cmd = BodyExecuteCommand {
-                                control_revision: frame.control_revision,
-                                source_perception_sequence: frame.sequence,
-                                directive_revision: current_rev,
-                                sequence: exec_seq,
-                                valid_until_ms,
-                                payload: BodyExecutePayload::Discrete {
-                                    option_id: option_id.clone(),
-                                    axis_choices: effective_axis_choices.clone(),
-                                    params: response.decision.params.clone(),
-                                },
-                            };
-                            let ack_rx = coordinator.register_execute_ack(body_id, exec_seq).await;
-                            if let Err(err) = ctx.handle.execute(cmd).await {
-                                warn!(body_id = %body_id, error = %err, "body.execute failed");
-                            } else {
-                                execute_sequence = Some(exec_seq);
-                                let ack_wait_ms = budget_ms.clamp(250, 1_500);
-                                if let Some(Ok(Ok(ack))) = ctx
-                                    .step_cancel
-                                    .run_until_cancelled(tokio::time::timeout(
-                                        Duration::from_millis(ack_wait_ms),
-                                        ack_rx,
-                                    ))
-                                    .await
-                                {
-                                    execute_status = Some(ack.status);
-                                }
-                            }
-                            if execute_status.is_none() {
-                                coordinator
-                                    .cancel_pending_execute_ack(body_id, exec_seq)
-                                    .await;
-                            }
+                            execute_sequence = Some(seq);
+                            execute_status = status;
                             disp
                         } else {
                             trace_note = Some(
@@ -827,62 +855,32 @@ async fn process_single_tick(
             }
             ActionMode::ActionChunk => {
                 if let Some(ref chunk) = response.decision.action_chunk {
-                    if let Some(exec_seq) = coordinator.claim_execute_sequence_if_active(
+                    let payload = BodyExecutePayload::ActionChunk {
+                        chunk_id: chunk.chunk_id.clone(),
+                        dt_ms: chunk.dt_ms,
+                        action_space_id: chunk.action_space_id.clone(),
+                        steps: chunk.steps.clone(),
+                    };
+                    if let Some((seq, status)) = dispatch_and_wait_for_ack(
+                        coordinator,
                         body_id,
-                        current_rev,
-                        frame.control_revision,
-                    ) {
-                        let valid_until_ms = coordinator.now_ms().saturating_add(
-                            i64::try_from(budget_ms.saturating_mul(3).max(1_500)).unwrap_or(1_500),
-                        );
-                        let cmd = BodyExecuteCommand {
-                            control_revision: frame.control_revision,
-                            source_perception_sequence: frame.sequence,
-                            directive_revision: current_rev,
-                            sequence: exec_seq,
-                            valid_until_ms,
-                            payload: BodyExecutePayload::ActionChunk {
-                                chunk_id: chunk.chunk_id.clone(),
-                                dt_ms: chunk.dt_ms,
-                                action_space_id: chunk.action_space_id.clone(),
-                                steps: chunk.steps.clone(),
-                            },
-                        };
-                        // Discard any pre-execution keepalive/periodic perception captured while
-                        // the remote VLA call was in flight, then wait lock-step for `execute_ack`.
-                        slot.clear_stale();
-                        let ack_rx = coordinator.register_execute_ack(body_id, exec_seq).await;
-                        if let Err(err) = ctx.handle.execute(cmd).await {
-                            coordinator
-                                .cancel_pending_execute_ack(body_id, exec_seq)
-                                .await;
-                            warn!(body_id = %body_id, error = %err, "body.execute action_chunk failed");
-                        } else {
-                            execute_sequence = Some(exec_seq);
-                            let chunk_span_ms =
-                                u64::from(chunk.dt_ms).saturating_mul(chunk.steps.len() as u64);
-                            let ack_timeout = Duration::from_millis(
-                                chunk_span_ms.saturating_add(2_000).clamp(500, 15_000),
+                        &ctx,
+                        &frame,
+                        budget_ms,
+                        payload,
+                        None,
+                    )
+                    .await
+                    {
+                        execute_sequence = Some(seq);
+                        execute_status = status;
+                        if status == Some(BodyExecuteStatus::Accepted) {
+                            coordinator.record_action_chunk_dispatch(
+                                body_id,
+                                chunk.dt_ms,
+                                chunk.steps.clone(),
+                                response.latency_ms,
                             );
-                            let ack_wait = ctx
-                                .step_cancel
-                                .run_until_cancelled(tokio::time::timeout(ack_timeout, ack_rx))
-                                .await;
-                            if let Some(Ok(Ok(ack))) = ack_wait {
-                                execute_status = Some(ack.status);
-                                if ack.status == crate::contract::BodyExecuteStatus::Accepted {
-                                    coordinator.record_action_chunk_dispatch(
-                                        body_id,
-                                        chunk.dt_ms,
-                                        chunk.steps.clone(),
-                                        response.latency_ms,
-                                    );
-                                }
-                            } else {
-                                coordinator
-                                    .cancel_pending_execute_ack(body_id, exec_seq)
-                                    .await;
-                            }
                         }
                         HysteresisDecisionKind::Executed
                     } else {

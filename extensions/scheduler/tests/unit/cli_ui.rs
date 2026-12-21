@@ -331,3 +331,69 @@ fn cli_parse_trigger_flags_rejects_conflicting_timeout_after_and_stray_tz() {
         Ok(Some(TriggerInput::Cron { tz: Some(ref tz), .. })) if tz == "Asia/Shanghai"
     ));
 }
+
+#[test]
+fn ui_renderers_display_pending_when_idle_for_coalesced_jobs() {
+    let coalesced = JobRecord {
+        id: "job_coal_1".to_owned(),
+        owner_scope: "bot:bot_1".to_owned(),
+        created_by_actor: "bot:bot_1".to_owned(),
+        key: Some("sleep".to_owned()),
+        title: "Check sleep skip".to_owned(),
+        status: JobStatus::Active,
+        pause_reason: None,
+        managed_by: None,
+        trigger: TriggerSpec::At {
+            at_ms: 1_800_000_000_000,
+        },
+        target: TargetSpec::Foreground {
+            prompt: "check".to_owned(),
+        },
+        priority: Priority::Normal,
+        quiet_policy: Some(QuietPolicy::Defer),
+        overlap_policy: OverlapPolicy::Coalesce,
+        misfire_policy: MisfirePolicy::RunOnce,
+        tags: vec![],
+        metadata: Map::new(),
+        max_runs: None,
+        expires_at_ms: None,
+        next_fire_at_ms: None,
+        next_fire_at: None,
+        next_fire_in_secs: None,
+        pending_coalesce: true,
+        pending_delivery: None,
+        active_ephemeral_bot_id: None,
+        run_count: 0,
+        consecutive_failures: 0,
+        last_fired_at_ms: None,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+
+    let list_out = ui::render_job_list(
+        &JobListResponse {
+            timezone: "Asia/Shanghai".to_owned(),
+            jobs: vec![coalesced.clone()],
+            has_more: false,
+            next_cursor: None,
+        },
+        ColorMode::Plain,
+        Some(120),
+    );
+    assert!(list_out.contains("pending (when idle)"));
+
+    let inspect_out = ui::render_job_inspect(
+        &JobGetResponse {
+            timezone: "Asia/Shanghai".to_owned(),
+            job: coalesced.clone(),
+            upcoming_fires: vec![],
+            recent_runs: vec![],
+        },
+        ColorMode::Plain,
+        Some(120),
+    );
+    assert!(inspect_out.contains("pending (when idle)"));
+
+    let mut_out = ui::render_job_mutation("updated", &coalesced, ColorMode::Plain);
+    assert!(mut_out.contains("pending (when idle)"));
+}

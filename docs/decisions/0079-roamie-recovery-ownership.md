@@ -1,4 +1,4 @@
-# 0057 — Recovery ownership in Roamie
+# 0079 — Recovery ownership in Roamie
 
 ## Status
 
@@ -33,5 +33,5 @@ Choose option 3. The worker can retain a pairing while it has no usable session.
 
 ## Links
 
-- [Session ownership](0056-roamie-session-runtime.md) and [local storage](0054-roamie-local-storage.md).
+- [Session ownership](0078-roamie-session-runtime.md) and [local storage](0075-roamie-local-storage.md).
 - [Recovery contract](../specs/0047-roamie-runtime-recovery.md).

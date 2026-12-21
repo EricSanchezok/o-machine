@@ -5,7 +5,7 @@ Status: Implemented
 
 ## Intent
 
-Make the [mobile session contract](0043-roamie-session-reliability.md) durable across app and extension lifetimes. Keep local storage inside Roamie and leave the network runtime, generated bindings and app lifecycle to their respective layers.
+Make the [mobile session contract](0054-roamie-session-reliability.md) durable across app and extension lifetimes. Keep local storage inside Roamie and leave the network runtime, generated bindings and app lifecycle to their respective layers.
 
 ## Contract
 
@@ -17,7 +17,7 @@ Make the [mobile session contract](0043-roamie-session-reliability.md) durable a
 
 ## Plan
 
-Implement [ADR 0054](../decisions/0054-roamie-local-storage.md) in the independent mobile workspace. Provide native Keychain and Android Keystore adapters, with platform composition owned by the mobile host.
+Implement [ADR 0075](../decisions/0075-roamie-local-storage.md) in the independent mobile workspace. Provide native Keychain and Android Keystore adapters, with platform composition owned by the mobile host.
 
 ## Verification
 

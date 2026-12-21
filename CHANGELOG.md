@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v0.1.2] - 2026-12-19
+
+### Features
+
+- **homie**: add single-use device pairing ticket issuance, offline SVG QR code generation, and pending-ticket revocation directly from paired admin machines (`65183f5`)
+
+### Fixes
+
+- **scheduler, kernel, sdk, proto, homie**: harden `pending_coalesce` recovery & misfire enforcement, per-job locking & disconnect gating, structured `BeforeInfer` `turn_id` + `trigger_sources` tracking for concurrent Foreground trajectories and exact human-activity isolation, `TurnFinished` error clearing, atomic single-transaction run+job persistence, SQLite `v2 -> v3` migration with `0600` pre-migration hot backup and SQL-pushdown queries, and `Every` calendar phase alignment (#28) (`e3a9098`, `63fba10`)
+
+### Other Changes
+
+- **tests**: eliminate post-dispatch persistence race in `om-ext-scheduler` `scenario_3` (`3953bfb`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.1...v0.1.2
+
 ## [v0.1.1] - 2026-12-18
 
 ### Features

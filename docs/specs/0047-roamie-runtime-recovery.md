@@ -17,7 +17,7 @@ Preserve the selected pairing across recoverable local failures and keep indepen
 
 ## Plan
 
-Keep ownership in the Roamie worker and its scoped tasks. Use the existing SDK, protocol, vault and local schema. Document the failure boundaries in [ADR 0057](../decisions/0057-roamie-recovery-ownership.md).
+Keep ownership in the Roamie worker and its scoped tasks. Use the existing SDK, protocol, vault and local schema. Document the failure boundaries in [ADR 0079](../decisions/0079-roamie-recovery-ownership.md).
 
 ## Verification
 

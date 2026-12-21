@@ -5,7 +5,7 @@ Status: Implemented
 
 ## Intent
 
-Give both mobile hosts a shared way to present parallel conversations, follow replies, inspect another authorized channel and send and view media. Preserve the [domain](0042-roamie-domain-contracts.md), [session](0046-roamie-runtime.md) and [recovery](0047-roamie-runtime-recovery.md) contracts. Keep the shared SDK, protocol, server and desktop unchanged.
+Give both mobile hosts a shared way to present parallel conversations, follow replies, inspect another authorized channel and send and view media. Preserve the [domain](0053-roamie-domain-contracts.md), [session](0046-roamie-runtime.md) and [recovery](0047-roamie-runtime-recovery.md) contracts. Keep the shared SDK, protocol, server and desktop unchanged.
 
 ## Contract
 

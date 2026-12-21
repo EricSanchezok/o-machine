@@ -35,6 +35,6 @@ A deferred staged part holds its place in draft order. Only earlier parts compet
 
 ## Links
 
-- [Session ownership](0056-roamie-session-runtime.md), [recovery](0057-roamie-recovery-ownership.md) and [media lifetime](0058-roamie-conversation-and-media.md).
+- [Session ownership](0078-roamie-session-runtime.md), [recovery](0079-roamie-recovery-ownership.md) and [media lifetime](0058-roamie-conversation-and-media.md).
 - [Media contract](../specs/0048-roamie-conversation-media.md) and [Bot contract](../specs/0049-roamie-bot-threads.md).
 - [Request limits](../../apps/roamie/core/src/runtime/control.rs) and [body ownership](../../apps/roamie/core/src/runtime/upload_budget.rs).

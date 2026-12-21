@@ -14,6 +14,22 @@ message: string, };
 
 export type ConnectionState = "unpaired" | "connected" | "reconnecting" | "offline";
 
+export type MachineConnectionTransport = "direct_https" | "direct_http" | "iroh_direct" | "iroh_relayed";
+
+export type MachinePlaneAccess = {
+/**
+ * Permits Data Plane conversation and event streaming (`WS /v1/data`).
+ */
+data: boolean,
+/**
+ * Permits Control Plane management operations (`POST /v1/control`, including pairing).
+ */
+control: boolean,
+/**
+ * Permits Extension Plane attachment (`WS /v1/ext`).
+ */
+extension: boolean, };
+
 export type MachineSummary = {
 /**
  * Local profile alias (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`).
@@ -40,6 +56,10 @@ sourceId: string,
  */
 displayName: string | null,
 /**
+ * Three-plane permissions granted to Homie on this server.
+ */
+planes: MachinePlaneAccess,
+/**
  * Whether this server is the active connection target.
  */
 active: boolean, };
@@ -49,6 +69,10 @@ export type MachineSnapshot = {
  * Active connection state.
  */
 connection: ConnectionState,
+/**
+ * Live Data connection path, or `None` when disconnected or the path is unknown.
+ */
+transport: MachineConnectionTransport | null,
 /**
  * Name of the active paired machine profile, if any.
  */
@@ -115,6 +139,112 @@ name: string,
  * New UTF-8 nickname (`None` or empty string clears the nickname and falls back to IP/name).
  */
 label: string | null, };
+
+export type PairingAccessPreset = "full" | "data_only" | "control_only";
+
+export type CreatePairingTicketInput = {
+/**
+ * Permission preset granted to the joining device (`full` by default).
+ */
+accessPreset: PairingAccessPreset,
+/**
+ * Optional ticket lifetime in seconds (`10..=86400`; defaults to `300`).
+ */
+ttlSecs: number | null,
+/**
+ * Optional human-readable note identifying the intended joining device (e.g. `"iPhone"`).
+ */
+label: string | null, };
+
+export type DirectPairingCode = {
+/**
+ * Same single-use code and expiry as the original ticket, with only direct endpoints.
+ */
+pairingUri: string,
+/**
+ * Side length of the direct-only QR matrix in modules.
+ */
+qrModuleCount: number,
+/**
+ * SVG path for the direct-only QR matrix.
+ */
+qrSvgPath: string, };
+
+export type IssuedPairingTicket = {
+/**
+ * Server-assigned ticket identifier usable for revocation prior to redemption.
+ */
+ticketId: string,
+/**
+ * Compact single-use `om://p/<base64url>` pairing URI ready to copy or share.
+ */
+pairingUri: string,
+/**
+ * Square QR matrix side length in modules (excluding outer quiet zone).
+ */
+qrModuleCount: number,
+/**
+ * Deterministic SVG `<path d="...">` drawing every dark QR module on `[0..qr_module_count]`.
+ */
+qrSvgPath: string,
+/**
+ * Direct-only rendering for older clients, present only for mixed tickets.
+ */
+directOnly: DirectPairingCode | null,
+/**
+ * Pinned cryptographic `MachineId` encoded in the ticket.
+ */
+machineId: string,
+/**
+ * Candidate server endpoints embedded in the ticket.
+ */
+endpoints: Array<string>,
+/**
+ * Granted three-plane authorization summary.
+ */
+planes: MachinePlaneAccess,
+/**
+ * Optional human-readable device note attached to the ticket.
+ */
+label: string | null,
+/**
+ * Creation timestamp in Unix epoch milliseconds.
+ */
+createdAtMs: number,
+/**
+ * Expiration timestamp in Unix epoch milliseconds.
+ */
+expiresAtMs: number, };
+
+export type PendingPairingTicket = {
+/**
+ * Unique identifier used to revoke this ticket before redemption.
+ */
+ticketId: string,
+/**
+ * Optional human-readable device note recorded when the ticket was created.
+ */
+label: string | null,
+/**
+ * Optional pinned `SourceId` (`None` means open peer ticket).
+ */
+sourceId: string | null,
+/**
+ * Granted three-plane authorization summary.
+ */
+planes: MachinePlaneAccess,
+/**
+ * Optional scoped extension ID when this ticket was issued for a least-privilege extension.
+ */
+extensionId: string | null,
+/**
+ * Creation timestamp in Unix epoch milliseconds.
+ */
+createdAtMs: number,
+/**
+ * Expiration timestamp in Unix epoch milliseconds.
+ */
+expiresAtMs: number, };
 
 export type ChatMessageRole = "user" | "assistant" | "system";
 
@@ -2009,7 +2139,11 @@ blobId: string,
 /**
  * When `true`, bypasses any in-memory cached ticket and mints a fresh presigned URL from `oms`.
  */
-forceRefresh: boolean, };
+forceRefresh: boolean,
+/**
+ * On retry of a local URL, require that the handle was issued for this session and blob.
+ */
+previousLocalHandle?: string, };
 
 export type BlobPresignOutput = {
 /**
@@ -2017,7 +2151,7 @@ export type BlobPresignOutput = {
  */
 blobId: string,
 /**
- * Full server URL carrying a short-lived `?ticket=` query token.
+ * Direct server URL with a short-lived ticket, or a session-bound local media URL.
  */
 presignedUrl: string,
 /**

@@ -24,6 +24,9 @@ use host::extension::{
     OMACHINE_CLI_ENV_TOKEN,
 };
 use host::theme::{ColorMode, detect_color_mode_from};
+use proto::IrohRelayMode;
+
+use crate::error::{CliError, Result};
 
 /// Default client home directory (`--cli-dir`, default `~/.o-machine`).
 pub const OMACHINE_CLI_DIR: &str = OMACHINE_CLI_ENV_DIR;
@@ -43,6 +46,10 @@ pub const OMACHINE_MACHINE_ID: &str = OMACHINE_CLI_ENV_MACHINE_ID;
 pub const OMACHINE_JSON: &str = OMACHINE_CLI_ENV_JSON;
 /// Opt-in flag allowing bearer tokens over non-loopback plaintext `http://`/`ws://`.
 pub const OMACHINE_ALLOW_INSECURE_HTTP: &str = OMACHINE_CLI_ENV_ALLOW_INSECURE_HTTP;
+/// Overrides Iroh client relay mode (`default` | `custom` | `disabled`).
+pub const OMACHINE_IROH_RELAY_MODE: &str = "OMACHINE_IROH_RELAY_MODE";
+/// Comma-separated custom Iroh relay URLs (required when `OMACHINE_IROH_RELAY_MODE=custom`).
+pub const OMACHINE_IROH_RELAY_URLS: &str = "OMACHINE_IROH_RELAY_URLS";
 /// Overrides the default static `registry.json` URL/path used by `om ext search` and `om ext install <id>`.
 pub const OMACHINE_EXT_REGISTRY: &str = "OMACHINE_EXT_REGISTRY";
 /// Disables automatic update/skill-drift background checks and `stderr` notices when set.
@@ -108,6 +115,20 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
         description: "Explicitly permit transmitting bearer tokens over non-loopback plaintext http:// or ws://",
     },
     EnvVarSpec {
+        name: OMACHINE_IROH_RELAY_MODE,
+        scope: "transport",
+        default_hint: "default",
+        sensitive: false,
+        description: "Iroh QUIC client relay mode (default | custom | disabled)",
+    },
+    EnvVarSpec {
+        name: OMACHINE_IROH_RELAY_URLS,
+        scope: "transport",
+        default_hint: "<empty>",
+        sensitive: false,
+        description: "Comma-separated custom Iroh relay HTTPS URLs (used when OMACHINE_IROH_RELAY_MODE=custom)",
+    },
+    EnvVarSpec {
         name: OMACHINE_EXT_REGISTRY,
         scope: "extensions",
         default_hint: "https://github.com/.../registry.json",
@@ -148,6 +169,37 @@ pub const ENV_SPECS: &[EnvVarSpec] = &[
 #[must_use]
 pub fn process_var(name: &str) -> Option<String> {
     std::env::var(name).ok()
+}
+
+/// Resolves optional client-side Iroh relay settings from `OMACHINE_IROH_RELAY_MODE` and
+/// `OMACHINE_IROH_RELAY_URLS`.
+pub fn resolve_iroh_relay() -> Result<(IrohRelayMode, Vec<String>)> {
+    resolve_iroh_relay_from(process_var)
+}
+
+/// Pure testable variant of [`resolve_iroh_relay`] accepting an injectable lookup closure.
+pub fn resolve_iroh_relay_from(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(IrohRelayMode, Vec<String>)> {
+    let mode = match lookup(OMACHINE_IROH_RELAY_MODE) {
+        Some(raw) if !raw.trim().is_empty() => raw
+            .parse::<IrohRelayMode>()
+            .map_err(|err| CliError::Config(format!("{OMACHINE_IROH_RELAY_MODE}: {err}")))?,
+        _ => IrohRelayMode::Default,
+    };
+    let raw = lookup(OMACHINE_IROH_RELAY_URLS).unwrap_or_default();
+    let urls = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let urls = mode.normalize_urls(&urls).map_err(|err| {
+        CliError::Config(format!(
+            "{OMACHINE_IROH_RELAY_MODE} / {OMACHINE_IROH_RELAY_URLS}: {err}"
+        ))
+    })?;
+    Ok((mode, urls))
 }
 
 /// Returns `true` when `NO_COLOR` is present in the process environment.

@@ -17,7 +17,7 @@ Harden the [local storage contract](0044-roamie-local-storage.md) before the app
 
 ## Plan
 
-Apply [ADR 0055](../decisions/0055-roamie-disposable-media.md) in Roamie. Keep network scheduling, platform signing and any change to hands-free attribution outside this increment.
+Apply [ADR 0077](../decisions/0077-roamie-disposable-media.md) in Roamie. Keep network scheduling, platform signing and any change to hands-free attribution outside this increment.
 
 ## Verification
 

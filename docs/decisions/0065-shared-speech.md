@@ -33,5 +33,5 @@ Choose option 3. The extension provides an interface shared by authorized client
 
 ## Links
 
-- [Speech contract](../specs/0051-shared-speech.md), [playback attribution](0053-roamie-reply-attribution.md) and [mobile host](0064-roamie-mobile-host.md).
+- [Speech contract](../specs/0051-shared-speech.md), [playback attribution](0074-roamie-reply-attribution.md) and [mobile host](0064-roamie-mobile-host.md).
 - [Bailian speech recognition](https://help.aliyun.com/zh/model-studio/non-realtime-speech-recognition-user-guide) and [speech synthesis](https://help.aliyun.com/zh/model-studio/tts-model/).

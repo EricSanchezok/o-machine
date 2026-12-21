@@ -5,7 +5,7 @@ Status: Implemented
 
 ## Intent
 
-Complete the [mobile domain contract](0042-roamie-domain-contracts.md) for ordinary hands-free replies, delivery errors, history storage and independent readers on the existing client protocol. Keep all implementation in Roamie.
+Complete the [mobile domain contract](0053-roamie-domain-contracts.md) for ordinary hands-free replies, delivery errors, history storage and independent readers on the existing client protocol. Keep all implementation in Roamie.
 
 ## Contract
 

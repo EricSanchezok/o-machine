@@ -19,7 +19,7 @@ use proto::event::{Event, EventKind, Part, Priority, Source, StreamFrame};
 use proto::identity::FieldPatch;
 use proto::signal::Signal;
 use proto::store::{normalize_bot_label_patch, normalize_bot_labels};
-use proto::{BotId, ModelSlot, SourceId};
+use proto::{BotId, MAX_BOT_IDEMPOTENCY_KEY_LEN, ModelSlot, SourceId};
 use serde_json::json;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -52,7 +52,6 @@ use crate::store::{
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage, UsageSummary};
 
 const DEFAULT_MAX_STATUS_NOTE_BYTES: usize = 240;
-const MAX_BOT_IDEMPOTENCY_KEY_LEN: usize = 128;
 const MAX_STATUS_NOTE_INPUT_BYTES: usize = 8 * 1024;
 const STATUS_NOTE_EXCERPT_MARKER: &str = "\n[...omitted...]\n";
 const RESTART_INTERRUPTED_NOTE: &str = "interrupted by kernel restart";
@@ -1768,6 +1767,7 @@ impl BotPool {
             media_pruned_through_id: self.media_watermark(bot_id),
             media_cache_ttl_ms: i64::try_from(cfg.media_cache_ttl.as_millis()).unwrap_or(i64::MAX),
             media_keep_recent_turns: cfg.media_keep_recent_turns,
+            turn_id: host.turn_id,
             turn_start_id: host.turn_start_id,
             initial_events: &host.turn_user_events,
             now_ms: self.clock.now_ms(),
@@ -2520,6 +2520,7 @@ impl<'a> BotTurnHost<'a> {
             bot_labels: &self.bot_labels,
             actor: self.actor(),
             model_id: &self.effective_model,
+            turn_id: self.turn_id,
             turn_start_id: self.turn_start_id,
             trigger_events: &self.turn_user_events,
             uncompacted_events,
@@ -2905,7 +2906,7 @@ fn normalize_bot_idempotency_key(raw: Option<String>) -> Result<Option<String>> 
         || trimmed.chars().any(char::is_control)
     {
         return Err(KernelError::InvalidArgument(format!(
-            "'idempotency_key' must be 1..={MAX_BOT_IDEMPOTENCY_KEY_LEN} trimmed non-control characters"
+            "'idempotency_key' must be 1..={MAX_BOT_IDEMPOTENCY_KEY_LEN} UTF-8 bytes after trimming, without control characters"
         )));
     }
     Ok(Some(raw))

@@ -1,4 +1,4 @@
-# 0056 — Session ownership and durable synchronization in Roamie
+# 0078 — Session ownership and durable synchronization in Roamie
 
 ## Status
 
@@ -11,7 +11,7 @@ The mobile host can suspend during an upload, after a send or between receipt an
 
 ## Decision Drivers
 
-- Preserve the [local transaction boundary](0054-roamie-local-storage.md) and [voice attribution rules](0053-roamie-reply-attribution.md).
+- Preserve the [local transaction boundary](0075-roamie-local-storage.md) and [voice attribution rules](0074-roamie-reply-attribution.md).
 - Keep sockets responsive while the native vault or SQLite blocks.
 - Fence tasks from earlier connections and keep slow subscribers off the delivery path.
 
@@ -33,5 +33,5 @@ Choose option 3. Run network tasks on the caller's Tokio runtime. One worker own
 
 ## Links
 
-- [Mobile domain](0052-roamie-domain-boundary.md), [cache lifetime](0055-roamie-disposable-media.md) and [runtime contract](../specs/0046-roamie-runtime.md).
+- [Mobile domain](0073-roamie-domain-boundary.md), [cache lifetime](0077-roamie-disposable-media.md) and [runtime contract](../specs/0046-roamie-runtime.md).
 - [SDK Data Plane clients](../../crates/gateway/src/client/data.rs) and [reconnect policy](../../crates/gateway/src/client/mod.rs).

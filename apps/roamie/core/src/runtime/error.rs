@@ -84,6 +84,15 @@ impl From<GatewayError> for RuntimeError {
 }
 
 impl RuntimeError {
+    /// Control POSTs can lose their response after submission. Only a read-only
+    /// operation can safely recover by repeating the request without a receipt.
+    pub(super) fn control_read_failure(error: GatewayError) -> Self {
+        match error {
+            GatewayError::OutcomeUnknown(_) => Self::Interrupted,
+            other => other.into(),
+        }
+    }
+
     /// Both upgraded sockets use a policy close to report revocation.
     /// A refusal during the HTTP handshake reports an expired credential.
     pub(super) fn stream_failure(error: GatewayError) -> Self {

@@ -1,4 +1,4 @@
-# 0054 — Local durability and credential ownership in Roamie
+# 0075 — Local durability and credential ownership in Roamie
 
 ## Status
 
@@ -35,6 +35,6 @@ Use a fresh opaque credential namespace per pairing. Commit a deletion record wi
 
 ## Links
 
-- [Domain boundary](0052-roamie-domain-boundary.md), [reply attribution](0053-roamie-reply-attribution.md) and [storage contract](../specs/0044-roamie-local-storage.md).
+- [Domain boundary](0073-roamie-domain-boundary.md), [reply attribution](0074-roamie-reply-attribution.md) and [storage contract](../specs/0044-roamie-local-storage.md).
 - SQLite documents [WAL synchronization](https://www.sqlite.org/pragma.html#pragma_synchronous) and the [online backup API](https://www.sqlite.org/backup.html).
 - Platform references cover [device-only Keychain accessibility](https://developer.apple.com/documentation/security/ksecattraccessibleafterfirstunlockthisdeviceonly) and [Android Keystore key protection](https://developer.android.com/privacy-and-security/keystore).

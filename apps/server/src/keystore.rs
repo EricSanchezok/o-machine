@@ -16,7 +16,8 @@ use kernel::identity::{
     verify_identity_log, verify_signed_profile,
 };
 use proto::identity::{FieldPatch, IdentityLog, IdentityProfilePatch, SignedIdentityProfile};
-use zeroize::Zeroize;
+use rand::Rng as _;
+use zeroize::{Zeroize, Zeroizing};
 
 use host::fs::{
     ensure_secure_dir, verify_secret_file_permissions, write_json_atomic, write_secret_0600_atomic,
@@ -27,12 +28,15 @@ use crate::layout::ServerLayout;
 
 /// Filename of the `0600`-protected Ed25519 online signing private key.
 pub const SIGNING_KEY_FILE: &str = "signing.key";
+/// Filename of the `0600`-protected Ed25519 Iroh QUIC transport private key (separate from KERI identity).
+pub const IROH_KEY_FILE: &str = "iroh.key";
 /// Filename of the public hash-chained [`IdentityLog`].
 pub const IDENTITY_LOG_FILE: &str = "identity_log.json";
 /// Filename of the public [`SignedIdentityProfile`].
 pub const IDENTITY_PROFILE_FILE: &str = "identity_profile.json";
 
 const HOT_KEY_PREFIX: &str = "om-key-";
+const IROH_KEY_PREFIX: &str = "om-iroh-";
 
 /// Loaded, verified server identity material ready for `Gateway::install_identity`.
 #[derive(Debug)]
@@ -223,7 +227,13 @@ impl Keystore {
         apply_string_patch(&mut next.display_name, &patch.display_name);
         apply_string_patch(&mut next.handle, &patch.handle);
         if let Some(endpoints) = &patch.endpoints {
-            next.endpoints = dedup_endpoints(endpoints.clone());
+            let managed_endpoint = next
+                .endpoints
+                .iter()
+                .find(|uri| proto::is_iroh_endpoint(uri));
+            next.endpoints =
+                replacement_profile_endpoints(endpoints, managed_endpoint.map(String::as_str))
+                    .map_err(ServerError::Validation)?;
         }
         next.version = next.version.saturating_add(1);
         next.updated_at = now_ms;
@@ -256,6 +266,59 @@ impl Keystore {
             profile: signed_profile,
             recovery_key: rotated.recovery_key,
         })
+    }
+
+    /// Loads the `0600`-protected 32-byte Ed25519 Iroh transport key (`identity/iroh.key`),
+    /// generating and persisting it atomically if absent.
+    pub fn load_or_init_iroh_key(&self) -> Result<Zeroizing<[u8; 32]>> {
+        let path = self.iroh_key_path();
+        if path.exists() {
+            return read_iroh_key_0600(&path);
+        }
+        ensure_secure_dir(&self.identity_dir)?;
+        let mut secret = Zeroizing::new([0_u8; 32]);
+        rand::rng().fill_bytes(secret.as_mut());
+        write_iroh_key_0600(&path, &secret)?;
+        Ok(secret)
+    }
+
+    /// Read-only inspection of `identity/iroh.key` (returns `Ok(None)` when absent; never writes).
+    pub fn load_iroh_key_readonly(&self) -> Result<Option<Zeroizing<[u8; 32]>>> {
+        let path = self.iroh_key_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        read_iroh_key_0600(&path).map(Some)
+    }
+
+    /// Reconciles the server's live optional `iroh://` endpoint into `loaded.profile.profile.endpoints`,
+    /// preserving all non-`iroh://` endpoints in order and re-signing + persisting ONLY when the
+    /// endpoint list actually changed (zero profile version churn across normal restarts).
+    pub fn sync_iroh_endpoint(
+        &self,
+        mut loaded: LoadedIdentity,
+        live_iroh_uri: Option<&str>,
+        now_ms: i64,
+    ) -> Result<LoadedIdentity> {
+        let mut next_endpoints = loaded.profile.profile.endpoints.clone();
+        reconcile_iroh_endpoint(&mut next_endpoints, live_iroh_uri);
+        if next_endpoints == loaded.profile.profile.endpoints {
+            return Ok(loaded);
+        }
+        let mut next_profile = loaded.profile.profile;
+        next_profile.endpoints = next_endpoints;
+        next_profile.version = next_profile.version.saturating_add(1);
+        next_profile.updated_at = now_ms;
+        let signed = sign_profile(&loaded.signing_key, next_profile);
+        self.persist_profile(&signed)?;
+        loaded.profile = signed;
+        Ok(loaded)
+    }
+
+    /// Returns the path to `identity/iroh.key`.
+    #[must_use]
+    pub fn iroh_key_path(&self) -> PathBuf {
+        self.identity_dir.join(IROH_KEY_FILE)
     }
 
     fn signing_key_path(&self) -> PathBuf {
@@ -312,6 +375,44 @@ fn read_signing_key_0600(path: &Path) -> Result<SigningKeySecret> {
     parsed
 }
 
+fn write_iroh_key_0600(path: &Path, secret: &[u8; 32]) -> Result<()> {
+    let mut encoded = format!("{IROH_KEY_PREFIX}{}\n", URL_SAFE_NO_PAD.encode(secret));
+    let res = write_secret_0600_atomic(path, encoded.as_bytes());
+    encoded.zeroize();
+    res?;
+    Ok(())
+}
+
+fn read_iroh_key_0600(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    verify_secret_file_permissions(path).map_err(|err| ServerError::Keystore(err.to_string()))?;
+    let mut raw = fs::read_to_string(path)
+        .map_err(|err| ServerError::Keystore(format!("cannot read '{}': {err}", path.display())))?;
+    let parsed = (|| -> Result<Zeroizing<[u8; 32]>> {
+        let trimmed = raw.trim();
+        let Some(body) = trimmed.strip_prefix(IROH_KEY_PREFIX) else {
+            return Err(ServerError::Keystore(format!(
+                "invalid Iroh transport key header in '{}' (expected '{IROH_KEY_PREFIX}...')",
+                path.display()
+            )));
+        };
+        let mut bytes = URL_SAFE_NO_PAD
+            .decode(body)
+            .map_err(|err| ServerError::Keystore(format!("invalid Iroh key encoding: {err}")))?;
+        if bytes.len() != 32 {
+            bytes.zeroize();
+            return Err(ServerError::Keystore(
+                "invalid Iroh transport key byte length (expected 32)".to_owned(),
+            ));
+        }
+        let mut arr = Zeroizing::new([0_u8; 32]);
+        arr.copy_from_slice(&bytes);
+        bytes.zeroize();
+        Ok(arr)
+    })();
+    raw.zeroize();
+    parsed
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = fs::read(path)
         .map_err(|err| ServerError::Keystore(format!("cannot read '{}': {err}", path.display())))?;
@@ -333,6 +434,36 @@ fn normalize_optional_string(val: Option<String>) -> Option<String> {
         let trimmed = s.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     })
+}
+
+/// A profile replacement can include the previous managed address. Only direct
+/// addresses are operator-owned. The host supplies its own current transport address.
+pub(crate) fn replacement_profile_endpoints(
+    requested: &[String],
+    managed: Option<&str>,
+) -> std::result::Result<Vec<String>, String> {
+    let mut direct = Vec::new();
+    for endpoint in requested {
+        if proto::is_iroh_endpoint(endpoint) {
+            continue;
+        }
+        let normalized = gateway::protocol::normalize_direct_endpoint_url(endpoint)
+            .map_err(|err| err.to_string())?;
+        if !direct.contains(&normalized) {
+            direct.push(normalized);
+        }
+    }
+    reconcile_iroh_endpoint(&mut direct, managed);
+    proto::pairing::prepare_pairing_endpoints(&direct).map_err(|err| err.to_string())?;
+    Ok(direct)
+}
+
+/// The daemon owns Iroh addresses. Operator changes affect only the other endpoints.
+pub(crate) fn reconcile_iroh_endpoint(endpoints: &mut Vec<String>, live_uri: Option<&str>) {
+    endpoints.retain(|endpoint| !proto::is_iroh_endpoint(endpoint));
+    if let Some(uri) = live_uri.map(str::trim).filter(|uri| !uri.is_empty()) {
+        endpoints.push(uri.to_owned());
+    }
 }
 
 fn dedup_endpoints(endpoints: Vec<String>) -> Vec<String> {

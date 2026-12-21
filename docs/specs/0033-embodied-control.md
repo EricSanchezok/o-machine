@@ -21,4 +21,4 @@ Synchronize the extension, reference clients and SDKs. Use the ordered transport
 Exercise stale replies across preemption, same-directive reuse, pause, hold, release, reconnection, human takeover and acknowledgement delivery for discrete and continuous execution. Run the workspace lint, test and governance suites.
 
 ## Evidence
-See the [extension scenarios](../../extensions/embodied/tests/integration/scenarios.rs).
+See the [extension scenarios](../../extensions/embodied/tests/integration/scenarios/dispatch.rs).
