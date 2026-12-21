@@ -5,13 +5,14 @@
 <p align="center">
   <a href="#get-started"><strong>Get Started</strong></a> ·
   <a href="apps/homie/README.md">Homie</a> ·
-  <a href="deploy/README.md#installing--upgrading-extensions-at-runtime">Extensions</a> ·
+  <a href="#one-agent-many-machines">Architecture</a> ·
+  <a href="#make-it-yours">Extensions</a> ·
   Paper&nbsp;<sub>Coming&nbsp;Soon</sub>
 </p>
 
 <picture>
   <source media="(max-width: 620px)" srcset="docs/assets/home/principles-compact.svg">
-  <img src="docs/assets/home/principles.svg" width="100%" alt="Always Present — One agent remembers you across devices and keeps working while you’re away. Never Blocked — Keep talking while your agent works. One message can redirect several tasks at once. Extensible by Design — Teach your agent a skill, connect your tools, or let a device tell it when to act.">
+  <img src="docs/assets/home/principles.svg" width="100%" alt="Always Present — One agent remembers you across devices and keeps working while you’re away. Never Blocked — Keep talking while your agent works. One message can redirect several tasks at once. Distributed by Design — Run extensions on different machines. They all connect to the same agent.">
 </picture>
 
 ## Meet your agent
@@ -46,11 +47,24 @@ While O-Machine plans two trips in parallel, you change your mind.
 <details>
 <summary>How does one message redirect both plans?</summary>
 
-O-Machine works on two branches of the same conversation in the foreground. Your follow-up cancels both drafts. The agent reads all three messages together and sends a single reply.
+One agent works on two branches of the same conversation in the foreground. Your follow-up cancels both drafts. The agent reads all three messages together and writes a single reply.
 
 [How it works](docs/decisions/0030-concurrent-foreground-trajectory-execution.md) · [Travel scenario](evals/src/om_eval/suites/concurrency.py#L203-L268)
 
 </details>
+
+## One agent, many machines
+
+Each extension runs in its own process. You can run everything on one computer or put each extension on the machine with the files, apps, or hardware it needs.
+
+<picture>
+  <source media="(max-width: 620px)" srcset="docs/assets/home/architecture-compact.svg">
+  <img src="docs/assets/home/architecture.svg" width="100%" alt="Homie and the CLI talk to the same kernel. It consults a language model. Browser on a laptop, Workspace on a build server, and Embodied on a lab PC each connect to the kernel over om-ext/1.">
+</picture>
+
+If your laptop goes offline in this setup, the agent loses access to its browser. The build keeps running on the server, and you can check on it from another device.
+
+[Multi-machine extensions](docs/development.md#multi-instance-and-node-bound-extension-design) · [Architecture](docs/architecture.md)
 
 ## Get started
 
@@ -68,20 +82,22 @@ Follow the pairing instructions for [Homie](apps/homie/README.md) or the [CLI](d
 
 ## Make it yours
 
-Choose [how your agent talks](skills/omachine-ops/references/models-and-config.md#static-prompt-slots-zone-0c--zone-b0d), teach it a routine and connect the tools it needs to do the work.
+Choose [how your agent talks](skills/omachine-ops/references/models-and-config.md#static-prompt-slots-zone-0c--zone-b0d), teach it your routines, and connect the tools you already use.
 
 <picture>
   <source media="(max-width: 620px)" srcset="docs/assets/home/customization-compact.svg">
   <img src="docs/assets/home/customization.svg" width="100%" alt="Shape your agent’s personality, save preferences in memory, teach it skills, connect tools through MCP, give it a workspace and schedule automations.">
 </picture>
 
-> Run the tests on my workstation. Only tell me which ones failed.
+> Run the tests on my Mac and the Linux server. Only tell me about new failures.
 
-With [Workspace](extensions/workspace/) and [Scheduler](extensions/scheduler/) configured, the test run can wake your agent when it finishes. Teach it your [triage routine](skills/omachine-ops/references/embodied-and-skills.md#disambiguation-om-skill-vs-om-agent-skills) and connect your issue tracker over [MCP](skills/omachine-ops/references/extensions-and-mcp.md#mcp-extension-om-mcp) so it can flag known failures.
+Run [Workspace](extensions/workspace/) on both machines and connect your issue tracker through [MCP](skills/omachine-ops/references/extensions-and-mcp.md#mcp-extension-om-mcp). When the tests finish, [Scheduler](extensions/scheduler/) can wake your agent. It then follows your [triage skill](skills/omachine-ops/references/embodied-and-skills.md#disambiguation-om-skill-vs-om-agent-skills) to filter out known failures.
+
+[Browse extensions](extensions/) · [Build your own](docs/development.md#extension-authoring--ecosystem-invariants) · [Rust SDK](crates/sdk/src/ext/)
 
 ## Beyond the desktop
 
-Give your agent a body. The [Embodied extension](extensions/embodied/) connects it to a world through a separate adapter. The adapter defines what the agent can see and do there.
+The [Embodied extension](extensions/embodied/) gives your agent a body. Each adapter defines what the agent can see and do in its world.
 
 <p align="center">
   <a href="https://github.com/EricSanchezok/o-machine-embodied/tree/main/bodies/minecraft"><picture>
@@ -98,20 +114,15 @@ Have a different world in mind? Build an adapter with the [Python](https://githu
 
 ## Under the hood
 
-The name comes from Alan Turing’s 1939 *oracle machine*. In O-Machine, a Rust kernel keeps a record of events and consults a language model to decide what to do next.
+O-Machine takes its name from Alan Turing’s 1939 *oracle machine*. A Rust kernel keeps the agent’s history, schedules work, and consults a language model to decide what to do next.
 
-<picture>
-  <source media="(max-width: 620px)" srcset="docs/assets/home/architecture-compact.svg">
-  <img src="docs/assets/home/architecture.svg" width="100%" alt="Homie and the CLI connect to the Rust kernel, which schedules work, maintains history and communicates with models and extensions.">
-</picture>
+Local and remote extensions connect to the kernel over the same protocol, `om-ext/1`. An extension you write can register tools, supply context before the model replies, or notify the agent when a job finishes.
 
-The server owns the agent’s state. Its foreground can work on several requests at once. If you change your mind, it can drop pending replies and combine the affected requests before sending anything.
-
-[Architecture](docs/architecture.md) · [Concurrent execution](docs/decisions/0030-concurrent-foreground-trajectory-execution.md) · [Extensions](extensions/)
+[Extension protocol](docs/decisions/0008-extension-plane-and-hot-plug-architecture.md) · [Concurrent execution](docs/decisions/0030-concurrent-foreground-trajectory-execution.md) · [Design decisions](docs/decisions/)
 
 ## Research
 
-**When is it worth starting two tasks at once?** Planning both trips in parallel can save you time. If you change your mind halfway through, how much work goes to waste?
+**When is it worth starting two tasks at once?** Planning both trips in parallel saves time if you want both itineraries. How much work goes to waste if you change your mind?
 
 - [Live evaluations](evals/README.md) test scenarios like Tokyo and Rome with a real server and model.
 - [Simulations](experiments/README.md) compare six scheduling strategies on the same workload, tracking latency, cost and discarded work.
