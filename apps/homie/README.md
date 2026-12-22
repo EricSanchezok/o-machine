@@ -46,6 +46,10 @@ The Machines badge reports the live Data connection path. Homie leaves the badge
 
 Iroh media uses short-lived `om-blob` URLs. Each handle belongs to one session and one blob. After switching machines or replacing a session, reopen the attachment from the current conversation. Media retries carry the previous local handle to prevent delayed requests from reaching another machine. HTTP(S) media continues to use the signed server URL.
 
+### Shared speech
+
+In Extensions, open the settings for a supervised [Speech instance](../../extensions/speech/README.md). The default form asks for one key and offers the running service's voices. Advanced settings expose separate services, optional model overrides and voice choices. A blank key field preserves its stored value. Clear it explicitly to remove it. When an authenticated API base changes, re-enter its key or clear it before saving.
+
 ## Commands
 
 Run from repository root:
@@ -62,7 +66,7 @@ cargo test --manifest-path apps/homie/Cargo.toml --workspace
 # Regenerate TypeScript contract bindings after changing apps/homie/core/src/contract/
 OMACHINE_HOMIE_UPDATE_BINDINGS=1 cargo test --manifest-path apps/homie/Cargo.toml -p o-machine-homie-core --test unit ts_bindings_parity
 
-# Frontend lint, anti-drift UI gate, typecheck, and build
+# Frontend lint, anti-drift UI gate, typecheck, tests and build
 pnpm --dir apps/homie/web install
 pnpm --dir apps/homie/web check
 

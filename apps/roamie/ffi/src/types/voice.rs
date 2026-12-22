@@ -27,6 +27,14 @@ mirror_enum!(
     Dictation
 );
 
+#[derive(Clone, uniffi::Record)]
+pub struct ResolvedSpeech {
+    pub namespace: String,
+    pub revision: String,
+    pub recognition: SpeechAvailability,
+    pub playback: SpeechAvailability,
+}
+
 #[derive(Clone, Copy, uniffi::Record)]
 pub struct VoiceCapabilities {
     pub microphone_permitted: bool,

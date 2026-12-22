@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! This opt-in check uses synthetic phrases only. Inject a scoped provider credential
-//! into this test process. No media, signed URL, response body or credential is logged.
+mod client;
+mod compatible;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use om_ext_speech::{SpeechService, wave};
@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+/// This opt-in check uses synthetic phrases only. Inject a scoped provider credential
+/// into this test process. No media, signed URL, response body or credential is logged.
 #[tokio::test]
 #[ignore = "requires an injected DashScope test credential and network access"]
 async fn mandarin_and_english_round_trip() -> TestResult {

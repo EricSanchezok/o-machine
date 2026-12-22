@@ -4,7 +4,7 @@
 
 //! Native-only audio transfers. The JavaScript boundary receives settings and meter levels.
 
-use crate::{BridgeError, SessionHandle, executor::execute};
+use crate::{BridgeError, SessionHandle, executor::execute, types::ResolvedSpeech};
 use o_machine_roamie_core::{RoamieError, runtime};
 use std::sync::Arc;
 
@@ -30,17 +30,21 @@ impl SpeechReading {
 
 #[uniffi::export]
 impl SessionHandle {
-    /// A missing service, ambiguous installation or unconfigured instance disables voice only.
-    pub async fn resolve_speech(&self, preferred: Option<String>) -> Result<String, BridgeError> {
+    /// Resolve recognition and playback independently. The domain checks which
+    /// capabilities the requested interaction needs before starting any audio.
+    pub async fn resolve_speech(
+        &self,
+        preferred: Option<String>,
+    ) -> Result<ResolvedSpeech, BridgeError> {
         let session = self.session.clone();
         execute(async move {
-            session
-                .speech_directory(preferred)
-                .await?
-                .selected
-                .filter(|profile| profile.configured)
-                .map(|profile| profile.namespace)
-                .ok_or_else(|| RoamieError::SpeechUnavailable.into())
+            let target = session.resolve_speech(preferred).await?;
+            Ok(ResolvedSpeech {
+                namespace: target.namespace,
+                revision: target.revision.to_string(),
+                recognition: target.recognition.into(),
+                playback: target.playback.into(),
+            })
         })
         .await
     }
@@ -50,9 +54,19 @@ impl SessionHandle {
         namespace: String,
         voice: String,
         chinese: bool,
+        revision: String,
+        synthesis_speed: Option<f64>,
     ) -> Result<Vec<u8>, BridgeError> {
         let session = self.session.clone();
-        execute(async move { session.preview_voice(namespace, voice, chinese).await }).await
+        execute(async move {
+            let revision = revision
+                .parse()
+                .map_err(|_| RoamieError::InvalidTransition)?;
+            session
+                .preview_voice(namespace, voice, chinese, revision, synthesis_speed)
+                .await
+        })
+        .await
     }
 
     pub async fn recognize_capture(

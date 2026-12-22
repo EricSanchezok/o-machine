@@ -73,6 +73,7 @@ enum ScreenAction {
         namespace: String,
         revision: String,
         voice: String,
+        synthesis_speed: Option<f64>,
     },
     Context {},
 }
@@ -100,13 +101,14 @@ impl ScreenAction {
                 namespace,
                 revision,
                 voice,
+                synthesis_speed,
             } => {
                 let revision = revision
                     .parse()
                     .map_err(|_| RoamieError::InvalidTransition)?;
                 encode(
                     &session
-                        .change_shared_voice(namespace, revision, voice)
+                        .change_shared_voice(namespace, revision, voice, synthesis_speed)
                         .await?,
                 )
             }

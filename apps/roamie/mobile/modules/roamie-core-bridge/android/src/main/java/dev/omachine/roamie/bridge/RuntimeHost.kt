@@ -98,7 +98,7 @@ internal class RuntimeHost(
     }
     @Volatile private var lease: RuntimeLease<RoamieRuntimeHandle>? = null
     @Volatile private var applicationState = ApplicationState.FOREGROUND
-    @Volatile var speechAvailable = false
+    @Volatile var speechTarget: ResolvedSpeech? = null
     @Volatile var onConnected: (() -> Unit)? = null
     @Volatile var onForeground: (() -> Unit)? = null
     private var status: StatusSubscription? = null
@@ -107,12 +107,16 @@ internal class RuntimeHost(
     @Volatile private var destroyed = false
 
     private fun facts(): HostState {
-        val voice = if (speechAvailable) SpeechAvailability.ONLINE_ONLY else SpeechAvailability.UNAVAILABLE
+        val speech = speechTarget
         val microphone = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         return HostState(
             applicationState,
             if (observedPath == null) NetworkState.OFFLINE else NetworkState.ONLINE,
-            DeviceCapabilities(VoiceCapabilities(microphone, false, voice, voice),
+            DeviceCapabilities(VoiceCapabilities(
+                microphone, false,
+                speech?.recognition ?: SpeechAvailability.UNAVAILABLE,
+                speech?.playback ?: SpeechAvailability.UNAVAILABLE,
+            ),
                 NotificationManagerCompat.from(context).areNotificationsEnabled()),
         )
     }

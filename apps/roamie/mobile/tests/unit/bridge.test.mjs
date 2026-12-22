@@ -37,12 +37,14 @@ function nativeParameter(parameter) {
   const kind = {
     String: 'string',
     Int: 'number',
+    Double: 'number',
     Bool: 'boolean',
     Boolean: 'boolean',
     '[String]': 'string[]',
     'List<String>': 'string[]',
   }[type];
   assert.ok(kind, `Unexpected bridge parameter ${parameter}`);
+  if (name === 'synthesisSpeed') assert.equal(type, 'Double', 'Preserve fractional rates');
   return `${name}:${kind}${raw.endsWith('?') ? '?' : ''}`;
 }
 

@@ -112,17 +112,17 @@ internal class VoiceCoordinator(
         if (recordingId != null && !recordingIntent.isRequested(recordingId)) throw HostFailure("operation_cancelled")
         val expected = epoch.incrementAndGet()
         host().withSession(id) { session ->
-            val namespace = if (command == "audio_message") null else session.resolveSpeech(preferred(session))
+            val speech = if (command == "audio_message") null else session.resolveSpeech(preferred(session))
             serialized {
                 checkStart(expected, recordingId)
                 if (active?.preview == true) stopLocal()
-                host().speechAvailable = namespace != null
+                host().speechTarget = speech
                 host().refreshPermissions()
                 checkStart(expected, recordingId)
                 session.voice(start)
                 activeRecordingId = recordingId
                 generation = id
-                selected = namespace
+                selected = speech?.namespace
                 muted = false
                 sendState()
             }
@@ -146,7 +146,10 @@ internal class VoiceCoordinator(
         return channel.machineId + "/" + channel.sourceId
     }
 
-    suspend fun preview(id: String, owner: String, namespace: String, voice: String, chinese: Boolean) = serialized {
+    suspend fun preview(
+        id: String, owner: String, namespace: String, voice: String, chinese: Boolean,
+        revision: String, synthesisSpeed: Double?,
+    ) = serialized {
         if (!host().isForeground() || active?.preview == false) throw HostFailure("audio_failure")
         host().withSession(id) { session ->
             if (session.voiceSnapshot().mode != null) throw HostFailure("audio_failure")
@@ -160,7 +163,7 @@ internal class VoiceCoordinator(
         // Stop must be available while the provider is still synthesizing.
         sendState()
         perform(turn) { session ->
-            val wave = session.previewVoice(namespace, voice, chinese)
+            val wave = session.previewVoice(namespace, voice, chinese, revision, synthesisSpeed)
             val output = prepareOutput(turn, false)
             output.play(wave)
             output.drain()

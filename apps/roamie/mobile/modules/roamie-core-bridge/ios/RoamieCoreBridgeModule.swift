@@ -256,10 +256,11 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             }
         }
         AsyncFunction("previewVoice") { (generation: String, owner: String, namespace: String, voice: String,
-                                         chinese: Bool, promise: Promise) in
+                                         chinese: Bool, revision: String, synthesisSpeed: Double?, promise: Promise) in
             self.perform(promise) { device in
                 try await device.runtime.withSession(generation) {
-                    try await device.voice.preview($0, owner: owner, namespace: namespace, voice: voice, chinese: chinese)
+                    try await device.voice.preview($0, owner: owner, namespace: namespace, voice: voice,
+                                                   chinese: chinese, revision: revision, synthesisSpeed: synthesisSpeed)
                 }
                 return nil
             }

@@ -152,7 +152,7 @@ export function MachineSettings({ home, back, speech }: ScreenProps) {
         <Row
           disclosure
           icon={AudioLines}
-          title={t('voice')}
+          title={t('speechSettings')}
           detail={t('shared')}
           onPress={speech}
         />
