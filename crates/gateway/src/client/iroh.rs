@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::TryStreamExt as _;
+use futures_util::{FutureExt as _, TryStreamExt as _};
 use http::header::{CONNECTION, CONTENT_LENGTH, HOST};
 use http::{HeaderValue, Request};
 use http_body_util::combinators::BoxBody;
@@ -79,7 +79,9 @@ impl IrohClientDialer {
                         .address_lookup(PkarrResolver::n0_dns())
                         .address_lookup(DnsAddressLookup::n0_dns());
                 }
-                builder.bind().await.map_err(|err| {
+                // Erase the bind future here so Linux netlink types stay out of downstream
+                // Send checks. Only lazy endpoint initialization pays for this allocation.
+                builder.bind().boxed().await.map_err(|err| {
                     GatewayError::Connect(format!("bind Iroh client endpoint failed: {err}"))
                 })
             })
