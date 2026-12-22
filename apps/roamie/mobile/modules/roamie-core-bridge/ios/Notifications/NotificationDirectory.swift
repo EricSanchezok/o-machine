@@ -52,7 +52,9 @@ struct NotificationDirectory {
         result["automatic"] = supported ? ["apns"] : []
         result["distributors"] = [String]()
         if let choice {
-            result["transport"] = choice.displayedPhase(now: Date()).rawValue
+            let phase = choice.displayedPhase(now: Date())
+            result["transport"] = phase.rawValue
+            if phase == .requesting { result["addressDeadline"] = choice.addressDeadline.timeIntervalSince1970 * 1000 }
             result["selectedNamespace"] = choice.namespace
             result["selectedProvider"] = "apns"
         }

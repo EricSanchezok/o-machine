@@ -55,7 +55,6 @@ internal class NotificationCoordinator(
 
     suspend fun settings(generation: String): String = host.withSession(generation) { session ->
         val instance = session.pairingInstanceId()
-        val choice = consent.get(instance)
         val directory = try {
             JSONObject(session.notificationDirectory(origins))
         } catch (failure: Exception) {
@@ -64,6 +63,7 @@ internal class NotificationCoordinator(
                 .put("instances", JSONArray()).put("offline", true)
         }
         val distributors = NotificationTransports.distributors(context)
+        val choice = consent.get(instance)
         val providerState = if (choice?.expired() == true) {
             if (choice.simplifiedChinese != null) "refresh" else "failed"
         } else choice?.phase
@@ -78,6 +78,7 @@ internal class NotificationCoordinator(
             .put("reminderAt", consent.reminderAt(instance, permitted))
             .put("automatic", JSONArray(NotificationTransports.automatic(context)))
             .put("distributors", JSONArray(distributors)).put("transport", providerState)
+            .put("addressDeadline", choice?.addressDeadline?.takeIf { providerState == "requesting" })
             .put("selectedNamespace", choice?.namespace)
             .put("selectedProvider", choice?.provider).put("selectedDistributor", choice?.distributor)
             .toString()
@@ -131,7 +132,7 @@ internal class NotificationCoordinator(
             if (started) {
                 changed()
                 scope.launch {
-                    delay(30_100)
+                    delay(NotificationConsent.ADDRESS_TIMEOUT_MS + 100)
                     changes.withLock {
                         val current = consent.get(instance)
                         if (current?.expired() == true) {

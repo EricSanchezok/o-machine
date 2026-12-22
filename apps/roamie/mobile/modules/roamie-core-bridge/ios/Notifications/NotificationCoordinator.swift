@@ -96,7 +96,7 @@ final class NotificationCoordinator {
         request = (instance, choice)
         timeout?.cancel()
         timeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(30)) }
+            do { try await Task.sleep(for: .seconds(NotificationChoice.addressTimeout)) }
             catch { return }
             if self?.request?.choice.id == choice.id { self?.registrationFailed() }
         }

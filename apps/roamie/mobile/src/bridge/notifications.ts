@@ -36,6 +36,7 @@ export type NotificationDirectory = {
   permission: 'undetermined' | 'granted' | 'blocked';
   initialGrant?: boolean;
   reminderAt?: number;
+  addressDeadline?: number;
   automatic: string[];
   distributors: string[];
   transport?: 'requesting' | 'ready' | 'refresh' | 'failed';
@@ -43,6 +44,18 @@ export type NotificationDirectory = {
   selectedDistributor?: string;
   selectedNamespace?: string;
 };
+
+// The app can reopen before the provider has delivered its address. Its original
+// callback and timeout may belong to a process that no longer exists. Re-read
+// that state at its native deadline, including a response already in transit.
+export function notificationRefreshAt(directory: NotificationDirectory, now = Date.now()) {
+  const { device, transport, addressDeadline, reminderAt } = directory;
+  const upcoming = [reminderAt, device.verification_retry_at_ms].filter(
+    (time): time is number => time != null && time > now,
+  );
+  if (transport === 'requesting' && addressDeadline != null) upcoming.push(addressDeadline);
+  return upcoming.length ? Math.min(...upcoming) : undefined;
+}
 
 function registrationMessage(directory: NotificationDirectory, retryDue: boolean) {
   if (directory.permission === 'blocked') return 'notificationPermission';

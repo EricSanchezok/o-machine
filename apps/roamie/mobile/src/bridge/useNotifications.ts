@@ -5,7 +5,11 @@
 import { useCallback, useEffect } from 'react';
 import { AppState } from 'react-native';
 import { native } from './client';
-import type { NotificationDirectory, NotificationPreferences } from './notifications';
+import {
+  type NotificationDirectory,
+  type NotificationPreferences,
+  notificationRefreshAt,
+} from './notifications';
 import { useResource } from './operations';
 
 export function useNotifications(generation: string) {
@@ -25,12 +29,13 @@ export function useNotifications(generation: string) {
       resumed.remove();
     };
   }, [refresh]);
-  const retryAt = value?.device.verification_retry_at_ms;
+  const refreshAt = value && notificationRefreshAt(value);
   useEffect(() => {
-    if (retryAt == null || retryAt <= Date.now()) return;
-    const timer = setTimeout(refresh, Math.min(45_000, retryAt - Date.now()) + 100);
+    if (refreshAt == null) return;
+    const delay = Math.max(0, refreshAt - Date.now());
+    const timer = setTimeout(refresh, Math.min(3 * 86_400_000, delay) + 100);
     return () => clearTimeout(timer);
-  }, [refresh, retryAt]);
+  }, [refresh, refreshAt]);
   async function save(preferences: NotificationPreferences) {
     await native.updateNotificationPreferences(generation, JSON.stringify(preferences));
     refresh();

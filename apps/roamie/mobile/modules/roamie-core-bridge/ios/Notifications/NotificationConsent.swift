@@ -14,8 +14,11 @@ struct NotificationChoice: Codable, Equatable, Sendable {
     let changedAt: Date
     let chinese: Bool
 
+    static let addressTimeout: TimeInterval = 30
+    var addressDeadline: Date { changedAt.addingTimeInterval(Self.addressTimeout) }
+
     func displayedPhase(now: Date) -> Phase {
-        if phase == .requesting && !(0...30).contains(now.timeIntervalSince(changedAt)) { return .failed }
+        if phase == .requesting && !(changedAt..<addressDeadline).contains(now) { return .failed }
         return phase
     }
 }

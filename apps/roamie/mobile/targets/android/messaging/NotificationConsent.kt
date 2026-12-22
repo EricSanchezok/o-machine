@@ -54,9 +54,10 @@ internal class NotificationConsent(context: Context) {
         preferences.edit().putLong("notifications.$instance", -1).apply()
     }
 
-    private companion object {
-        const val ONBOARDING_INTERVAL = 30 * 60 * 1000L
-        const val REMINDER_INTERVAL = 3 * 24 * 60 * 60 * 1000L
+    companion object {
+        const val ADDRESS_TIMEOUT_MS = 30_000L
+        private const val ONBOARDING_INTERVAL = 30 * 60 * 1000L
+        private const val REMINDER_INTERVAL = 3 * 24 * 60 * 60 * 1000L
     }
 
     data class Choice(
@@ -68,7 +69,9 @@ internal class NotificationConsent(context: Context) {
         val changedAt: Long = System.currentTimeMillis(),
         val simplifiedChinese: Boolean? = null,
     ) {
-        fun expired() = phase == "requesting" && System.currentTimeMillis() - changedAt !in 0..30_000
+        val addressDeadline get() = changedAt + ADDRESS_TIMEOUT_MS
+        fun expired(now: Long = System.currentTimeMillis()) =
+            phase == "requesting" && now !in changedAt until addressDeadline
     }
 
     fun get(instance: String): Choice? {

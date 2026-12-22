@@ -29,12 +29,6 @@ export function NotificationOffer({
   const offer = directory && notificationOffer(directory);
   const view = directory && notificationOptions(directory);
   const namespace = view?.lockedNamespace ?? view?.brokers[0]?.namespace;
-  const reminderAt = directory?.reminderAt;
-  useEffect(() => {
-    if (!reminderAt || reminderAt <= Date.now()) return;
-    const timer = setTimeout(refresh, Math.min(3 * 86400000, reminderAt - Date.now()) + 100);
-    return () => clearTimeout(timer);
-  }, [refresh, reminderAt]);
   useEffect(() => {
     if (offer !== 'automatic' || !namespace || attempted.current || loading) return;
     attempted.current = true;

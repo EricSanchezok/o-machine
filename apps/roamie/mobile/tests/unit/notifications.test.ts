@@ -10,6 +10,7 @@ import {
   type NotificationDirectory,
   notificationOffer,
   notificationOptions,
+  notificationRefreshAt,
   toggleBot,
 } from '../../src/bridge/notifications';
 
@@ -111,6 +112,32 @@ test('a stalled challenge becomes retryable and a late proof still wins', () => 
   current.device.registration = 'registered';
   assert.equal(notificationOptions(current, 45001).message, 'notificationReady');
   assert.equal(notificationOffer(current, 45001), undefined);
+});
+
+test('a reopened page observes each deadline even when the original provider callback is lost', () => {
+  const value = directory();
+  value.automatic = ['huawei'];
+  value.selectedProvider = 'huawei';
+  value.selectedNamespace = 'push';
+  value.transport = 'requesting';
+  value.addressDeadline = 30_000;
+  assert.equal(notificationRefreshAt(value, 28_990), 30_000);
+  assert.equal(notificationOffer(value, 28_990), undefined);
+  // The snapshot itself may arrive late. Ask native for the terminal SDK state.
+  assert.equal(notificationRefreshAt(value, 30_001), 30_000);
+  value.transport = 'failed';
+  assert.equal(notificationRefreshAt(value, 30_001), undefined);
+  assert.equal(notificationOffer(value, 30_001), 'retry');
+
+  value.transport = 'ready';
+  value.device.registration = 'registering';
+  value.device.verification_retry_at_ms = 75_000;
+  value.reminderAt = 85_000;
+  assert.equal(notificationRefreshAt(value, 45_000), 75_000);
+  assert.equal(notificationRefreshAt(value, 75_000), 85_000);
+  assert.equal(notificationOffer(value, 75_000), undefined);
+  assert.equal(notificationOffer(value, 85_000), 'retry');
+  assert.equal(notificationRefreshAt(value, 85_000), undefined);
 });
 
 test('only a new grant on one trusted automatic route activates without another tap', () => {

@@ -25,7 +25,10 @@ enum NotificationProbe {
         let old = try consent.request(for: "one", namespace: "daily", chinese: false)
         precondition(!consent.hasInitialGrant("one", now: 13) && consent.reminderAt("one", permitted: true) == 0)
         precondition(old.displayedPhase(now: old.changedAt.addingTimeInterval(20)) == .requesting)
-        precondition(old.displayedPhase(now: old.changedAt.addingTimeInterval(31)) == .failed)
+        let restarted = NotificationConsent(preferences).choice(for: "one")
+        precondition(restarted?.addressDeadline == old.changedAt.addingTimeInterval(30))
+        precondition(old.displayedPhase(now: old.addressDeadline) == .failed)
+        precondition(old.displayedPhase(now: old.changedAt.addingTimeInterval(-1)) == .failed)
         do {
             _ = try consent.request(for: "one", namespace: "untrusted", chinese: false)
             preconditionFailure("Switching the relay requires an explicit disable")
