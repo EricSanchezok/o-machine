@@ -85,12 +85,7 @@ impl BlobWriter for TestBlobWriter {
 
     async fn finish(self: Box<Self>) -> kernel::Result<BlobMeta> {
         let bytes = Bytes::from(self.buf);
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in &bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        let id = BlobId::new(format!("fnv64:{hash:016x}:{}", bytes.len()))?;
+        let id = BlobId::from_content(&bytes);
         let now_ms = self.clock.now_ms();
         let data = BlobData::new(self.mime, self.name, bytes);
 
@@ -123,12 +118,7 @@ impl BlobWriter for TestBlobWriter {
 #[async_trait]
 impl BlobStore for TestBlobStore {
     async fn put(&self, data: BlobData) -> kernel::Result<BlobId> {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in &data.bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        let id = BlobId::new(format!("fnv64:{hash:016x}:{}", data.bytes.len()))?;
+        let id = BlobId::from_content(&data.bytes);
         let now_ms = self.clock.now_ms();
 
         let mut state = self
@@ -414,66 +404,44 @@ impl TestEventStore {
 #[async_trait]
 impl EventStore for TestEventStore {
     async fn append(&self, draft: NewEvent) -> kernel::Result<AppendOutcome> {
-        // Permanent Foreground and Channel streams enforce strict pin-before-append;
-        // Bot streams keep blobs ephemeral so TTL sweep + fallback can be exercised.
-        if matches!(
-            draft.stream,
-            EventStream::Foreground | EventStream::Channel(_)
-        ) {
-            for blob_id in referenced_blob_ids(&draft.kind) {
-                if !self.blobs.is_pinned(&blob_id) {
-                    return Err(KernelError::store(
-                        StoreErrorKind::Internal,
-                        format!("pin-before-append violated for '{blob_id}'"),
-                    ));
-                }
-            }
-        }
-
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        if let Some(idem_key) = &draft.idempotency_key {
-            let dedup_key = (stream_dedup_scope(&draft.stream), idem_key.clone());
-            if let Some(existing) = state.idempotency.get(&dedup_key) {
-                return Ok(AppendOutcome::Duplicate(existing.clone()));
-            }
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let idempotency_key = proto::event::expose_event_idempotency_key(
-                &draft.stream,
-                draft.source.as_ref(),
-                Some(idem_key.as_str()),
-            );
-            let created = Event {
-                id,
-                stream: draft.stream,
-                source: draft.source,
-                kind: draft.kind,
-                interrupted: draft.interrupted,
-                idempotency_key,
-                reply_to: draft.reply_to,
-                created_at: self.clock.now_ms(),
-            };
-            state.idempotency.insert(dedup_key, created.clone());
-            if matches!(created.stream, EventStream::Foreground) {
-                let next_ver = state.foreground_commits.last().map_or(0, |c| c.version) + 1;
-                state
-                    .foreground_commits
-                    .push(kernel::store::ForegroundCommit {
-                        version: next_ver,
-                        turn_id: None,
-                        first_event_id: created.id,
-                        last_event_id: created.id,
-                        footprint: kernel::store::summarize_passive_foreground_event(&created),
-                        committed_at: created.created_at,
-                    });
-            }
-            state.events.push(created.clone());
-            return Ok(AppendOutcome::Created(created));
+        let dedup_key = draft
+            .idempotency_key
+            .as_ref()
+            .map(|key| (stream_dedup_scope(&draft.stream), key.clone()));
+        // Replays return the stored fact. A discarded alternative must never need its own pins.
+        if let Some(existing) = dedup_key
+            .as_ref()
+            .and_then(|key| state.idempotency.get(key))
+        {
+            return Ok(AppendOutcome::Duplicate(existing.clone()));
         }
 
+        // All tapes keep explicit presentations. Ordinary Bot work files can still expire.
+        let mut required = if matches!(draft.stream, EventStream::Bot(_)) {
+            BTreeSet::new()
+        } else {
+            referenced_blob_ids(&draft.kind)
+        };
+        if let Ok(Some(reference)) = proto::Presentation::from_message(draft.kind.message_parts()) {
+            required.insert(reference.blob_id);
+        }
+        for blob_id in required {
+            if !self.blobs.is_pinned(&blob_id) {
+                return Err(KernelError::store(
+                    StoreErrorKind::Internal,
+                    format!("pin-before-append violated for '{blob_id}'"),
+                ));
+            }
+        }
+        let idempotency_key = proto::event::expose_event_idempotency_key(
+            &draft.stream,
+            draft.source.as_ref(),
+            draft.idempotency_key.as_deref(),
+        );
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let created = Event {
             id,
@@ -481,7 +449,7 @@ impl EventStore for TestEventStore {
             source: draft.source,
             kind: draft.kind,
             interrupted: draft.interrupted,
-            idempotency_key: None,
+            idempotency_key,
             reply_to: draft.reply_to,
             created_at: self.clock.now_ms(),
         };
@@ -497,6 +465,9 @@ impl EventStore for TestEventStore {
                     footprint: kernel::store::summarize_passive_foreground_event(&created),
                     committed_at: created.created_at,
                 });
+        }
+        if let Some(key) = dedup_key {
+            state.idempotency.insert(key, created.clone());
         }
         state.events.push(created.clone());
         Ok(AppendOutcome::Created(created))

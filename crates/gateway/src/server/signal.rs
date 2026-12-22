@@ -81,10 +81,11 @@ pub(super) async fn handle_ws_upgrade(
 
     let codec = auth.codec;
     let token = auth.token;
+    let formats = super::presentation_formats(&headers);
     let source_id = policy.source_id;
     upgrade.on_upgrade(move |socket| async move {
         let _ws_permit = ws_permit;
-        serve_signal_socket(state, socket, token, source_id, codec).await;
+        serve_signal_socket(state, socket, token, source_id, formats, codec).await;
     })
 }
 
@@ -93,11 +94,12 @@ async fn serve_signal_socket(
     mut socket: WebSocket,
     token: String,
     source_id: proto::SourceId,
+    formats: proto::PresentationFormats,
     codec: CodecKind,
 ) {
     let max_frame = state.config.max_ws_frame_bytes;
     let Some((session, initial_sub)) =
-        await_initial_subscribe(&state, &mut socket, &token, codec, max_frame).await
+        await_initial_subscribe(&state, &mut socket, &token, formats, codec, max_frame).await
     else {
         return;
     };
@@ -267,6 +269,7 @@ async fn await_initial_subscribe(
     state: &ServerState,
     socket: &mut WebSocket,
     token: &str,
+    formats: proto::PresentationFormats,
     codec: CodecKind,
     max_frame: usize,
 ) -> Option<(SignalSession, SignalSubscription)> {
@@ -333,8 +336,10 @@ async fn await_initial_subscribe(
 
         match frame {
             SignalClientFrame::Subscribe { filter } => {
-                return complete_initial_subscribe(state, socket, token, filter, codec, max_frame)
-                    .await;
+                return complete_initial_subscribe(
+                    state, socket, token, filter, formats, codec, max_frame,
+                )
+                .await;
             }
         }
     }
@@ -345,40 +350,42 @@ async fn complete_initial_subscribe(
     socket: &mut WebSocket,
     token: &str,
     filter: SignalFilter,
+    formats: proto::PresentationFormats,
     codec: CodecKind,
     max_frame: usize,
 ) -> Option<(SignalSession, SignalSubscription)> {
-    let (session, sub) = match state
-        .kernel
-        .gateway()
-        .open_signal_stream(token, filter.clone())
-    {
-        Ok(opened) => opened,
-        Err(err) => {
-            let err_frame = SignalServerFrame::Error {
-                code: err.code().to_owned(),
-                message: err.to_string(),
-            };
-            if let Ok(encoded) = codec.encode_frame(&err_frame, max_frame) {
-                let _ = state
-                    .shutdown
-                    .run_until_cancelled(tokio::time::timeout(
-                        state.config.write_timeout,
-                        socket.send(payload_to_ws_message(encoded)),
-                    ))
-                    .await;
+    let (session, sub) =
+        match state
+            .kernel
+            .gateway()
+            .open_signal_stream_with_formats(token, filter.clone(), formats)
+        {
+            Ok(opened) => opened,
+            Err(err) => {
+                let err_frame = SignalServerFrame::Error {
+                    code: err.code().to_owned(),
+                    message: err.to_string(),
+                };
+                if let Ok(encoded) = codec.encode_frame(&err_frame, max_frame) {
+                    let _ = state
+                        .shutdown
+                        .run_until_cancelled(tokio::time::timeout(
+                            state.config.write_timeout,
+                            socket.send(payload_to_ws_message(encoded)),
+                        ))
+                        .await;
+                }
+                close_ws_with_reason(
+                    &state.shutdown,
+                    state.config.write_timeout,
+                    socket,
+                    signal_error_close_code(&err),
+                    &err.to_string(),
+                )
+                .await;
+                return None;
             }
-            close_ws_with_reason(
-                &state.shutdown,
-                state.config.write_timeout,
-                socket,
-                signal_error_close_code(&err),
-                &err.to_string(),
-            )
-            .await;
-            return None;
-        }
-    };
+        };
     let ack = SignalServerFrame::Subscribed { filter };
     let ack_payload = match codec.encode_frame(&ack, max_frame) {
         Ok(payload) => payload,

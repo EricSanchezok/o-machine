@@ -66,7 +66,7 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
 
     if surface.has_capability(KERNEL_CAPABILITY_SEND) {
         rules.push(format!(
-            "To answer a user, you MUST call `{KERNEL_CAPABILITY_SEND}` before finishing. Set `target` to the requesting channel ID from `[source: <id> ...]` and put the answer in `text` (and optional `blobs`). This also applies after a lookup or a Bot reply. Plain assistant text is private and never reaches the user. Omit `reply_to` unless referencing a specific `#<id>` on that channel."
+            "To answer a user, you MUST call `{KERNEL_CAPABILITY_SEND}` before finishing. Set `target` to the requesting channel ID from `[source: <id> ...]` and put the answer in `text` (optionally attach `blobs` or forward a `presentation` by ID). This also applies after a lookup or a Bot reply. Plain assistant text is private and never reaches the user. Omit `reply_to` unless referencing a specific `#<id>` on that channel."
         ));
     }
 
@@ -90,7 +90,7 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
 
     if surface.has_capability(KERNEL_CAPABILITY_PATCH_BOT) {
         rules.push(format!(
-            "Use `{KERNEL_CAPABILITY_PATCH_BOT}` to adjust an existing Bot's capabilities (`add_groups`/`remove_groups`), skills (`add_skills`/`remove_skills`), standing instructions (`append_instructions`), model, or labels instead of spawning a duplicate Bot; pass optional `text`/`blobs` to wake or continue it right after patching."
+            "Use `{KERNEL_CAPABILITY_PATCH_BOT}` to adjust an existing Bot's capabilities (`add_groups`/`remove_groups`), skills (`add_skills`/`remove_skills`), standing instructions (`append_instructions`), model, or labels instead of spawning a duplicate Bot; an optional message wakes or continues it after patching."
         ));
     }
 

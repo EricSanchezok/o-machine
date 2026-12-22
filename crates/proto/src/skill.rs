@@ -43,7 +43,8 @@ pub const MAX_SKILL_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_REMOTE_SKILLS_PER_EXTENSION: usize = 256;
 
 /// Canonical SHA-256 prefix required by [`SkillRecord::tree_sha256`] and `root_sha256`.
-pub const SKILL_DIGEST_PREFIX: &str = "sha256:";
+pub use crate::id::SHA256_DIGEST_PREFIX as SKILL_DIGEST_PREFIX;
+pub use crate::id::is_valid_sha256_digest;
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
@@ -123,18 +124,6 @@ fn is_valid_skill_path_segment(segment: &str) -> bool {
     !WINDOWS_RESERVED_NAMES
         .iter()
         .any(|reserved| stem.eq_ignore_ascii_case(reserved))
-}
-
-/// Validates a canonical lowercase `"sha256:<64-hex>"` digest string.
-#[must_use]
-pub fn is_valid_sha256_digest(digest: &str) -> bool {
-    let Some(hex) = digest.strip_prefix(SKILL_DIGEST_PREFIX) else {
-        return false;
-    };
-    hex.len() == 64
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 /// One content-addressed file entry inside a [`SkillRecord`] tree.

@@ -247,6 +247,18 @@ pub enum EventKind {
     },
 }
 
+impl EventKind {
+    /// Only conversational messages can carry a presentation. Tool output is an observation.
+    #[must_use]
+    pub fn message_parts(&self) -> &[Part] {
+        match self {
+            Self::User { parts } => parts,
+            Self::Assistant(turn) => &turn.parts,
+            Self::CapabilityResult { .. } => &[],
+        }
+    }
+}
+
 /// Immutable fact persisted on the authoritative cloud `EventStore` tape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {

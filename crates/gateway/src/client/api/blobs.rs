@@ -10,10 +10,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use http::{HeaderMap, HeaderValue};
-use proto::BlobId;
 use proto::control::{BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport};
 use proto::event::BlobData;
 use proto::store::BlobMeta;
+use proto::{BlobId, Presentation, PresentationDocument};
 use serde_json::json;
 
 use super::decode_value;
@@ -34,6 +34,65 @@ use crate::protocol::{
 pub struct BlobsApi<'a>(pub(super) &'a OMachineClient);
 
 impl BlobsApi<'_> {
+    /// Upload a draft and verify that its bytes, size, and MIME type survived deduplication.
+    /// The document and its declared assets become durable when delivered in a message.
+    pub async fn upload_presentation(
+        &self,
+        document: &PresentationDocument,
+    ) -> Result<Presentation> {
+        let blob = document
+            .to_blob()
+            .map_err(|reason| GatewayError::InvalidArgument(reason.to_owned()))?;
+        let expected_size = blob.bytes.len() as u64;
+        let blob_id = BlobId::from_content(&blob.bytes);
+        let receipt = self.upload(blob).await?;
+        if receipt.id != blob_id
+            || receipt.mime != proto::presentation::PRESENTATION_MIME
+            || receipt.size_bytes != expected_size
+        {
+            return Err(GatewayError::Codec(
+                "stored blob does not match the presentation upload".to_owned(),
+            ));
+        }
+        Ok(Presentation {
+            version: document.version,
+            format: document.format.clone(),
+            blob_id,
+        })
+    }
+
+    /// Fetch a bounded document and verify its MIME type, content address, and declared format
+    /// before rendering.
+    pub async fn download_presentation(
+        &self,
+        reference: &Presentation,
+    ) -> Result<PresentationDocument> {
+        reference
+            .validate()
+            .map_err(|reason| GatewayError::InvalidArgument(reason.to_owned()))?;
+        let blob = self
+            .download_bounded(
+                &reference.blob_id,
+                Some(proto::presentation::MAX_PRESENTATION_BYTES),
+            )
+            .await?;
+        PresentationDocument::validate_metadata(&blob.mime, blob.bytes.len() as u64)
+            .map_err(|reason| GatewayError::Codec(reason.to_owned()))?;
+        if BlobId::from_content(&blob.bytes) != reference.blob_id {
+            return Err(GatewayError::Codec(
+                "presentation content address mismatch".to_owned(),
+            ));
+        }
+        let document = PresentationDocument::from_blob(&blob)
+            .map_err(|reason| GatewayError::Codec(reason.to_owned()))?;
+        if document.version != reference.version || document.format != reference.format {
+            return Err(GatewayError::Codec(
+                "presentation reference does not match its document".to_owned(),
+            ));
+        }
+        Ok(document)
+    }
+
     /// Uploads raw binary bytes directly (`POST /v1/blobs`, zero Base64 bloat).
     pub async fn upload(&self, data: BlobData) -> Result<BlobUploadReceipt> {
         self.upload_inner(data, None).await
@@ -138,6 +197,14 @@ impl BlobsApi<'_> {
 
     /// Downloads an entire binary asset (`GET /v1/blobs/{id}`).
     pub async fn download(&self, id: &BlobId) -> Result<BlobData> {
+        self.download_bounded(id, None).await
+    }
+
+    async fn download_bounded(
+        &self,
+        id: &BlobId,
+        max_response_bytes: Option<usize>,
+    ) -> Result<BlobData> {
         let id_owned = id.clone();
         let auth_header = bearer_header_value(&self.0.config.token)?;
         let expected_mid = self.0.config.expected_machine_id.clone();
@@ -152,6 +219,7 @@ impl BlobsApi<'_> {
                     async move {
                         let mut req = HttpRequestSpec::get(format!("{PATH_BLOBS}/{id_owned}"));
                         req.headers.insert(AUTHORIZATION, auth_header);
+                        req.max_response_bytes = max_response_bytes;
                         let resp = transport.send_http(&base, req).await?;
                         verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
                         let ver = parse_profile_version_header(&resp.headers);

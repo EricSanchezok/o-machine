@@ -5,7 +5,8 @@
 //! Five orthogonal persistence boundaries (`EventStore`, `BotStore`, `StateStore`, `BlobStore`,
 //! `SecretStore`), three-timeline `Timeline` isolation, and pin-before-append helpers.
 
-use std::collections::BTreeSet;
+pub(crate) mod presentation;
+
 use std::fmt::Write as _;
 
 use async_trait::async_trait;
@@ -146,6 +147,16 @@ pub enum Timeline<'a> {
     Bot(&'a str),
     /// User-visible external channel conversation ledger (`DataClientFrame::Sync`).
     Channel(&'a str),
+}
+
+impl<'a> From<&'a EventStream> for Timeline<'a> {
+    fn from(stream: &'a EventStream) -> Self {
+        match stream {
+            EventStream::Foreground => Self::Foreground,
+            EventStream::Bot(id) => Self::Bot(id.as_str()),
+            EventStream::Channel(source) => Self::Channel(source.as_str()),
+        }
+    }
 }
 
 impl Timeline<'_> {
@@ -622,7 +633,7 @@ impl dyn StateStore + '_ {
     }
 }
 
-/// Canonical pin owner for permanent `Foreground` and `Channel` tape attachments.
+/// Canonical owner for durable message presentations and permanent Foreground and Channel attachments.
 pub const BLOB_PIN_OWNER_EVENTS: &str = "kernel:events";
 
 /// Canonical pin owner prefix for durable cloud `Skill` files (`"kernel:skill:<name>"`).
@@ -631,6 +642,10 @@ pub const BLOB_PIN_OWNER_SKILL_PREFIX: &str = "kernel:skill:";
 /// Canonical pin owner prefix for ephemeral extension-mounted remote `Skill` files
 /// (`"kernel:remote_skill:<source_id>:<epoch>"`), cleared on disconnect and startup recovery.
 pub const BLOB_PIN_OWNER_REMOTE_SKILL_PREFIX: &str = "kernel:remote_skill:";
+
+/// Canonical pin owner prefix for short-lived inbox presentation reservations
+/// (`"kernel:inbox_presentation:<rand>"`), cleared on delivery completion, drop, or recovery.
+pub(crate) const BLOB_PIN_OWNER_INBOX_PRESENTATION_PREFIX: &str = "kernel:inbox_presentation:";
 
 /// Incremental chunk-push streaming writer returned by [`BlobStore::begin_put`].
 ///
@@ -835,28 +850,46 @@ pub(crate) async fn load_uncompacted_events(
     }
 }
 
-/// Collects unique [`BlobId`]s referenced anywhere inside `kind` in deterministic sorted order.
-pub(crate) fn extract_blob_ids(kind: &EventKind) -> Vec<BlobId> {
-    let parts = match kind {
-        EventKind::User { parts } | EventKind::CapabilityResult { parts, .. } => parts.as_slice(),
-        EventKind::Assistant(turn) => turn.parts.as_slice(),
-    };
-    let mut unique = BTreeSet::new();
-    for part in parts {
-        if let Part::Blob { id, .. } = part {
-            unique.insert(id.clone());
-        }
-    }
-    unique.into_iter().collect()
+/// Keep the pin-before-append invariant on all three tapes. Foreground batches use
+/// the same retention rule before their single transactional commit.
+pub(crate) async fn append_pinned_event(
+    events: &dyn EventStore,
+    blobs: &dyn BlobStore,
+    event: NewEvent,
+) -> Result<AppendOutcome> {
+    pin_event_blobs(blobs, &event).await?;
+    events.append(event).await
 }
 
-/// Enforces the pin-before-append invariant for permanent `Foreground` and `Channel` events.
-pub(crate) async fn pin_event_blobs(blobs: &dyn BlobStore, kind: &EventKind) -> Result<()> {
-    let ids = extract_blob_ids(kind);
+pub(crate) async fn pin_event_blobs(blobs: &dyn BlobStore, event: &NewEvent) -> Result<()> {
+    let plan = presentation::presentation_pin_plan(blobs, event.kind.message_parts()).await?;
+    let mut ids = plan
+        .as_ref()
+        .map_or_else(Vec::new, presentation::PresentationPinPlan::all_ids);
+    // Explicit presentations survive on every tape. Ordinary Bot work files keep their TTL.
+    if !matches!(event.stream, EventStream::Bot(_)) {
+        let parts = match &event.kind {
+            EventKind::CapabilityResult { parts, .. } => parts.as_slice(),
+            kind => kind.message_parts(),
+        };
+        for part in parts {
+            if let Part::Blob { id, .. } = part {
+                ids.push(id.clone());
+            }
+        }
+    }
     if ids.is_empty() {
         return Ok(());
     }
-    blobs.pin(BLOB_PIN_OWNER_EVENTS, &ids).await
+    ids.sort_unstable();
+    ids.dedup();
+    blobs
+        .pin(BLOB_PIN_OWNER_EVENTS, &ids)
+        .await
+        .map_err(|err| match &plan {
+            Some(plan) => plan.map_pin_error(err),
+            None => err,
+        })
 }
 
 /// Verifies that `reply_to`, when present, refers to an existing persisted event strictly

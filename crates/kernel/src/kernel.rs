@@ -514,6 +514,10 @@ impl Kernel {
 
     /// Reloads persisted tokens, re-enqueues pending channel receipts, and converges stale `Running` Bots.
     pub async fn recover(&self) -> Result<Vec<BotRecord>> {
+        // Inboxes are process-local. Durable tapes hold their own independent pins.
+        self.blobs
+            .clear_pins_by_prefix(crate::store::BLOB_PIN_OWNER_INBOX_PRESENTATION_PREFIX)
+            .await?;
         let active_tokens = self.gateway.reload_and_recover().await?;
         let recovered = self.bots.recover().await?;
         tracing::info!(

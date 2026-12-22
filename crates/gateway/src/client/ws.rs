@@ -27,7 +27,8 @@ use super::transport::{ClientTransport, ClientWsStream, WebSocketPath};
 use crate::codec::{CodecKind, WirePayload};
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
-    BEARER_SUBPROTOCOL_PREFIX, HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, build_ws_url,
+    BEARER_SUBPROTOCOL_PREFIX, HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, PATH_DATA, PATH_SIGNAL,
+    build_ws_url,
 };
 
 pub(super) struct ClientWsSender<Out> {
@@ -253,6 +254,12 @@ fn build_ws_request(
         .into_client_request()
         .map_err(|err| GatewayError::InvalidArgument(format!("invalid WS URL: {err}")))?;
 
+    let path = path_and_query
+        .split_once('?')
+        .map_or(path_and_query, |(path, _)| path);
+    if matches!(path, PATH_DATA | PATH_SIGNAL) {
+        config.advertise_presentations(req.headers_mut())?;
+    }
     let headers = req.headers_mut();
     if config.auth_via_subprotocol {
         let proto_val = format!(

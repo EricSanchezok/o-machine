@@ -5,9 +5,9 @@
 //! Pure serializable domain and three-plane wire contracts for O-Machine.
 //!
 //! Module dependency order inside `proto` is strictly acyclic:
-//! `id` / `permissions` / `time` <- `actor` <- `capability` <- `event` <- `hook` <- `skill` <- `policy`
-//! <- `identity` <- `pairing` <- `telemetry` <- `oracle` <- `store` <- `runtime` <- `control`
-//! <- `signal` <- `wire` <- `extension` <- `compat`.
+//! `id` / `permissions` / `time` <- `actor` <- `capability` <- `event` <- `presentation` / `hook`
+//! <- `skill` <- `policy` <- `identity` <- `pairing` <- `telemetry` <- `oracle` <- `store`
+//! <- `runtime` <- `control` <- `signal` <- `wire` <- `extension` <- `compat`.
 
 pub mod actor;
 #[cfg(feature = "cancel")]
@@ -25,6 +25,7 @@ pub mod oracle;
 pub mod pairing;
 pub mod permissions;
 pub mod policy;
+pub mod presentation;
 pub mod runtime;
 pub mod signal;
 pub mod skill;
@@ -99,6 +100,7 @@ pub use permissions::{
     resolve_extension_control_namespace, resolve_self_namespace_template,
 };
 pub use policy::MountedScope;
+pub use presentation::{Presentation, PresentationDocument, PresentationFormats};
 pub use signal::{
     CustomSignal, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, Signal, SignalChannel, SignalEmitReceipt,
     SignalEmitRequest, SignalFilter, SignalSpec, SignalSummary, SignalTopic, TokenRevocationReason,

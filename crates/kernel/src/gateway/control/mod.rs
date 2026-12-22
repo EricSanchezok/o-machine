@@ -28,7 +28,8 @@ use std::future::Future;
 
 use async_trait::async_trait;
 pub use proto::permissions::{MAX_CONTROL_NAMESPACE_LEN, is_valid_control_namespace};
-use proto::{Actor, SourceId, Value};
+use proto::wire::ControlRequest;
+use proto::{Actor, PresentationFormats, SourceId, Value};
 use tokio::time::Instant;
 
 use crate::cancel::CancelToken;
@@ -119,11 +120,13 @@ pub(super) async fn dispatch_control_op(
     gw: &Gateway,
     caller: &AuthenticatedToken,
     cancel: &CancelToken,
-    op: &str,
-    payload: Value,
-    parent_call_id: Option<&str>,
-    parent_signal_id: Option<&str>,
+    request: ControlRequest,
+    formats: &PresentationFormats,
 ) -> Result<Value> {
+    let op = request.op.as_str();
+    let payload = request.payload;
+    let parent_call_id = request.parent_call_id.as_deref();
+    let parent_signal_id = request.parent_signal_id.as_deref();
     let policy = &caller.policy;
     authorize::authorize_control_op(gw, policy, op)?;
 
@@ -158,7 +161,7 @@ pub(super) async fn dispatch_control_op(
         "timeline.submit" | "timeline.cancel" | "timeline.context" | "timeline.compact"
         | "timeline.surface" | "timeline.channels" | "event.list" | "event.get"
         | "event.search" | "event.append" => {
-            timeline::dispatch(gw, policy, cancel, parent_call_id, op, &payload).await
+            timeline::dispatch(gw, policy, cancel, parent_call_id, op, &payload, formats).await
         }
 
         "inference.generate" => {
@@ -166,7 +169,7 @@ pub(super) async fn dispatch_control_op(
         }
 
         "bot.roster" | "bot.get" | "bot.query" | "bot.spawn" | "bot.patch" | "bot.talk"
-        | "bot.stop" | "bot.close" => bot::dispatch(gw, policy, op, payload).await,
+        | "bot.stop" | "bot.close" => bot::dispatch(gw, policy, op, payload, formats).await,
 
         "skill.list" | "skill.get" | "skill.put" | "skill.delete" => {
             skill::dispatch(gw, op, payload).await

@@ -7,6 +7,8 @@
 //! - `Bot`-exclusive: `read_skill` (read-only fallback symmetric with `read_blob`)
 //! - `Both` (Foreground + Bots): `talk`, `query_bots`, `read_blob`.
 
+mod message;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,9 +32,13 @@ use proto::policy::{
 };
 use proto::skill::is_valid_skill_name;
 use proto::time::format_utc_rfc3339;
-use proto::{BlobId, BotId, CapabilityOutput, ReasoningEffort, SourceId, Value};
+use proto::{BotId, CapabilityOutput, ReasoningEffort, SourceId, Value};
 use serde_json::json;
 
+use self::message::{
+    message_blobs_schema, message_presentation_schema, message_text_schema,
+    resolve_optional_message_parts, resolve_required_message_parts,
+};
 use crate::bot::{BotPool, BotSender};
 use crate::capability::{
     Caller, Capability, CapabilityRegistry, InvokeContext, MissingGroupPrerequisite,
@@ -42,9 +48,10 @@ use crate::error::{KernelError, Result};
 use crate::gateway::Gateway;
 use crate::runtime::{Envelope, PriorityInbox, prepend_attribution};
 use crate::skill::SkillRegistry;
+use crate::store::presentation::InboxPresentation;
 use crate::store::{
-    BlobStore, BotCursor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotStatus, EventStore,
-    NewEvent, pin_event_blobs, validate_channel_reply_to,
+    BotCursor, BotPatch, BotPolicy, BotPolicyPatch, BotQuery, BotStatus, EventStore, NewEvent,
+    append_pinned_event, validate_channel_reply_to,
 };
 
 /// Maximum UTF-8 bytes of `instructions` returned inline by `query_bots(bot_id=...)`.
@@ -185,8 +192,9 @@ impl SpawnCapability {
                             "additionalProperties": { "type": "string" },
                             "description": "Optional key-value tags for organizing and filtering Bots (up to 32 entries; lowercase ASCII keys; keys starting with 'kernel:' are reserved)"
                         },
-                        "text": message_text_schema("Optional first message text to send to the new Bot."),
-                        "blobs": message_blobs_schema("Optional existing blob IDs to attach to the first message (metadata is resolved automatically).")
+                        "text": message_text_schema("Optional first message text to send to the new Bot (required when `presentation` is set)."),
+                        "blobs": message_blobs_schema("Optional existing blob IDs to attach to the first message (metadata is resolved automatically)."),
+                        "presentation": message_presentation_schema()
                     },
                     "additionalProperties": false
                 }),
@@ -314,7 +322,7 @@ impl PatchBotCapability {
         Self {
             spec: CapabilitySpec {
                 name: KERNEL_CAPABILITY_PATCH_BOT.to_owned(),
-                description: "Update an existing Bot's lasting configuration (prefer incremental `add_groups`/`remove_groups`, `add_skills`/`remove_skills`, or `append_instructions` over full replacement). Changes persist immediately; pass optional `text`/`blobs` to wake or continue the Bot right after patching.".to_owned(),
+                description: "Update an existing Bot's lasting configuration (prefer incremental `add_groups`/`remove_groups`, `add_skills`/`remove_skills`, or `append_instructions` over full replacement). Changes persist immediately. An optional message wakes or continues the Bot after patching.".to_owned(),
                 params_schema: json!({
                     "type": "object",
                     "required": ["bot_id"],
@@ -379,8 +387,9 @@ impl PatchBotCapability {
                             "additionalProperties": { "type": ["string", "null"] },
                             "description": "Partial label updates: string sets/updates a key, null deletes a key (lowercase ASCII keys; keys starting with 'kernel:' are reserved)"
                         },
-                        "text": message_text_schema("Optional follow-up message delivered to the Bot immediately after the configuration update commits (not sent if patching fails)."),
-                        "blobs": message_blobs_schema("Optional existing blob IDs to attach to the follow-up message (metadata is resolved automatically).")
+                        "text": message_text_schema("Optional follow-up message delivered to the Bot immediately after the configuration update commits (required when `presentation` is set; not sent if patching fails)."),
+                        "blobs": message_blobs_schema("Optional existing blob IDs to attach to the follow-up message (metadata is resolved automatically)."),
+                        "presentation": message_presentation_schema()
                     },
                     "additionalProperties": false
                 }),
@@ -502,9 +511,15 @@ impl Capability for PatchBotCapability {
             existing.instructions.as_deref(),
         );
 
+        // Atomically validate and pin the presentation + declared assets before patching,
+        // preventing partial config mutations and sweep races between patch and follow-up talk.
+        let presentation = match wakeup_parts.as_deref() {
+            Some(parts) => InboxPresentation::reserve(Arc::clone(&ctx.blobs), parts).await?,
+            None => None,
+        };
         let was_running = existing.status == BotStatus::Running;
         let sender = BotSender::Agent(ctx.caller);
-        let updated = bots
+        let updated = match bots
             .patch(
                 &sender,
                 &bot_id,
@@ -518,11 +533,20 @@ impl Capability for PatchBotCapability {
                     labels: parsed.labels,
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(updated) => updated,
+            Err(err) => {
+                if let Some(presentation) = presentation {
+                    presentation.finish(false).await;
+                }
+                return Err(err);
+            }
+        };
 
         let message_delivered = if let Some(parts) = wakeup_parts {
             let _ = bots
-                .talk(&sender, &bot_id, parts, Priority::Normal, None)
+                .talk_with_presentation(&sender, &bot_id, parts, Priority::Normal, presentation)
                 .await?;
             true
         } else {
@@ -685,8 +709,9 @@ impl SendCapability {
                             "type": "string",
                             "description": "Destination channel ID from `active_sources` or an incoming `[source: <id> ...]` header (e.g. 'tg:chat1', 'cli:local')"
                         },
-                        "text": message_text_schema("Message text (UTF-8 / Markdown). Provide `text`, `blobs`, or both."),
-                        "blobs": message_blobs_schema("Existing blob IDs to attach (images, PDFs, files). Metadata is resolved automatically. Provide `text`, `blobs`, or both."),
+                        "text": message_text_schema("Message text (UTF-8 / Markdown). Provide `text`, `blobs`, or both; non-empty `text` is required when `presentation` is set."),
+                        "blobs": message_blobs_schema("Existing blob IDs to attach (images, PDFs, files; metadata is resolved automatically). Provide `text`, `blobs`, or both."),
+                        "presentation": message_presentation_schema(),
                         "reply_to": {
                             "type": "integer",
                             "minimum": 1,
@@ -737,7 +762,7 @@ impl Capability for SendCapability {
         let target_str = required_str(&args, "target")?;
         let target = Self::resolve_target(&gateway, target_str)?;
 
-        let parts = resolve_message_parts(&args, ctx.blobs.as_ref()).await?;
+        let parts = resolve_required_message_parts(&args, ctx.blobs.as_ref()).await?;
         let raw_reply_to = match args.get("reply_to") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_u64().ok_or_else(|| {
@@ -754,14 +779,9 @@ impl Capability for SendCapability {
             reasoning: Vec::new(),
             calls: Vec::new(),
         });
-        pin_event_blobs(ctx.blobs.as_ref(), &kind).await?;
-
-        let event = self
-            .events
-            .append(
-                NewEvent::channel(target.id.clone(), Some(target.clone()), kind, None)
-                    .with_reply_to(reply_to),
-            )
+        let draft = NewEvent::channel(target.id.clone(), Some(target.clone()), kind, None)
+            .with_reply_to(reply_to);
+        let event = append_pinned_event(self.events.as_ref(), ctx.blobs.as_ref(), draft)
             .await?
             .into_event();
         let online_sessions = gateway.push_channel_event(&event);
@@ -800,8 +820,9 @@ impl TalkCapability {
                             "type": "string",
                             "description": "Target Bot ID (`bot_...`) — or 'foreground' (Bots only) when replying back to Foreground."
                         },
-                        "text": message_text_schema("Message text (UTF-8 / Markdown). Provide `text`, `blobs`, or both."),
-                        "blobs": message_blobs_schema("Existing blob IDs to attach (images, PDFs, files). Metadata is resolved automatically. Provide `text`, `blobs`, or both."),
+                        "text": message_text_schema("Message text (UTF-8 / Markdown). Provide `text`, `blobs`, or both; non-empty `text` is required when `presentation` is set."),
+                        "blobs": message_blobs_schema("Existing blob IDs to attach (images, PDFs, files; metadata is resolved automatically). Provide `text`, `blobs`, or both."),
+                        "presentation": message_presentation_schema(),
                         "priority": {
                             "type": "string",
                             "enum": ["low", "normal", "high", "urgent"],
@@ -830,7 +851,7 @@ impl Capability for TalkCapability {
 
     async fn invoke(&self, args: Value, ctx: InvokeContext) -> Result<CapabilityOutput> {
         let to = required_str(&args, "to")?;
-        let parts = resolve_message_parts(&args, ctx.blobs.as_ref()).await?;
+        let parts = resolve_required_message_parts(&args, ctx.blobs.as_ref()).await?;
         let priority = match args.get("priority") {
             Some(Value::Null) | None => Priority::Normal,
             Some(v) => serde_json::from_value(v.clone())
@@ -846,14 +867,19 @@ impl Capability for TalkCapability {
             let mut source = Source::new(SourceId::new(format!("bot:{id}"))?, "bot");
             source.meta.insert("bot_name".to_owned(), json!(name));
             let header = format!("[from: bot:{id} ({name})]");
-            self.foreground_inbox.deliver(Envelope {
+            let presentation = InboxPresentation::reserve(Arc::clone(&ctx.blobs), &parts).await?;
+            let delivery = self.foreground_inbox.deliver(Envelope {
                 source: Some(source),
                 parts: prepend_attribution(&header, parts),
                 priority,
                 channel_event_id: None,
                 idempotency_key: None,
                 hop: 0,
-            })?;
+            });
+            if let Some(presentation) = presentation {
+                presentation.finish(delivery.is_ok()).await;
+            }
+            delivery?;
             return Ok(CapabilityOutput::text(
                 json!({ "to": "foreground", "status": "delivered", "priority": priority })
                     .to_string(),
@@ -1433,87 +1459,6 @@ fn build_patch_receipt(
         receipt.insert("message_delivered".to_owned(), json!(true));
     }
     Value::Object(receipt)
-}
-
-fn message_text_schema(description: &str) -> Value {
-    json!({
-        "type": "string",
-        "description": description
-    })
-}
-
-fn message_blobs_schema(description: &str) -> Value {
-    json!({
-        "type": "array",
-        "items": { "type": "string", "minLength": 1 },
-        "description": description
-    })
-}
-
-async fn resolve_message_parts(args: &Value, blobs: &dyn BlobStore) -> Result<Vec<Part>> {
-    let mut parts = Vec::new();
-    if let Some(raw_text) = args.get("text") {
-        match raw_text {
-            Value::String(s) if !s.trim().is_empty() => parts.push(Part::text(s.clone())),
-            Value::Null | Value::String(_) => {}
-            _ => {
-                return Err(KernelError::InvalidArgument(
-                    "invalid 'text': expected string".to_owned(),
-                ));
-            }
-        }
-    }
-    if let Some(raw_blobs) = args.get("blobs") {
-        match raw_blobs {
-            Value::Null => {}
-            Value::Array(items) => {
-                for (idx, item) in items.iter().enumerate() {
-                    let raw_id = item.as_str().ok_or_else(|| {
-                        KernelError::InvalidArgument(format!(
-                            "invalid 'blobs[{idx}]': expected non-empty blob ID string"
-                        ))
-                    })?;
-                    let id = BlobId::new(raw_id.trim())?;
-                    let meta = blobs.head(&id).await?;
-                    parts.push(Part::blob(meta.id, meta.mime, meta.name));
-                }
-            }
-            _ => {
-                return Err(KernelError::InvalidArgument(
-                    "invalid 'blobs': expected array of blob ID strings".to_owned(),
-                ));
-            }
-        }
-    }
-    if parts.is_empty() {
-        return Err(KernelError::InvalidArgument(
-            "message must include non-empty 'text' or at least one blob ID in 'blobs'".to_owned(),
-        ));
-    }
-    Ok(parts)
-}
-
-async fn resolve_optional_message_parts(
-    args: &Value,
-    blobs: &dyn BlobStore,
-    omit_hint: &str,
-) -> Result<Option<Vec<Part>>> {
-    let has_text = !matches!(args.get("text"), None | Some(Value::Null));
-    let has_blobs = !matches!(args.get("blobs"), None | Some(Value::Null));
-    if !has_text && !has_blobs {
-        return Ok(None);
-    }
-    resolve_message_parts(args, blobs)
-        .await
-        .map(Some)
-        .map_err(|err| match err {
-            KernelError::InvalidArgument(msg) if msg.starts_with("message must include") => {
-                KernelError::InvalidArgument(format!(
-                    "{msg}; omit both 'text' and 'blobs' to {omit_hint}"
-                ))
-            }
-            other => other,
-        })
 }
 
 enum InstructionsMutation {

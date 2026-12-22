@@ -28,7 +28,6 @@ client = [
     "dep:http",
     "dep:reqwest",
     "dep:rustls",
-    "dep:sha2",
     "dep:tokio-tungstenite",
     "dep:webpki-roots",
     "dep:futures-util",

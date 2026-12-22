@@ -34,7 +34,8 @@ pub use iroh_io::{
 };
 pub use proto::{
     ConnectionTransport, EndpointTransport, IROH_ALPN, IrohEndpointUri, IrohRelayMode,
-    classify_endpoint_transport, is_iroh_endpoint,
+    Presentation, PresentationDocument, PresentationFormats, classify_endpoint_transport,
+    is_iroh_endpoint,
 };
 pub use protocol::{
     IpNet, is_secure_or_loopback_endpoint, parse_ip_net, resolve_client_ip_from_xff,

@@ -76,10 +76,16 @@ pub(super) async fn handle_ws_upgrade(
         Err(err) => return error_response(&err),
     };
 
-    let (session, server_rx) = match state.kernel.gateway().connect_data(&auth.token, source) {
-        Ok(pair) => pair,
-        Err(err) => return error_response(&map_kernel_error(&err)),
-    };
+    let formats = super::presentation_formats(&headers);
+    let (session, server_rx) =
+        match state
+            .kernel
+            .gateway()
+            .connect_data_with_formats(&auth.token, source, formats)
+        {
+            Ok(pair) => pair,
+            Err(err) => return error_response(&map_kernel_error(&err)),
+        };
 
     let max_frame = state.config.max_ws_frame_bytes;
     let mut upgrade = ws.max_frame_size(max_frame).max_message_size(max_frame);

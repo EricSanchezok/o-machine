@@ -13,7 +13,7 @@ use proto::control::{
     EventGetResponse, EventSearchPage, EventSearchRequest, TimelineCompactRequest,
 };
 use proto::event::{EventStream, Part, Priority, Source};
-use proto::{BotId, Map, SourceId, SyscallScope, Value};
+use proto::{BotId, Map, PresentationFormats, SourceId, SyscallScope, Value};
 use serde_json::json;
 
 use super::parse_limit;
@@ -23,9 +23,9 @@ use crate::foreground::{
     ForegroundInspectDeps, compact_foreground_locked, inspect_foreground_context,
     inspect_foreground_surface,
 };
-use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
 use crate::gateway::data::RESERVED_SOURCE_LABEL_KEY;
+use crate::gateway::{Gateway, authorize_message_parts};
 use crate::store::{AppendOutcome, EventSearchFilter, Timeline};
 
 const MAX_EVENT_GET_AROUND: usize = 50;
@@ -38,6 +38,7 @@ pub(super) async fn dispatch(
     parent_call_id: Option<&str>,
     op: &str,
     payload: &Value,
+    formats: &PresentationFormats,
 ) -> Result<Value> {
     match op {
         "timeline.submit" => handle_submit(gw, policy, payload).await,
@@ -46,9 +47,9 @@ pub(super) async fn dispatch(
         "timeline.compact" => handle_compact(gw, policy, cancel, parent_call_id, payload).await,
         "timeline.surface" => handle_surface(gw, policy, payload).await,
         "timeline.channels" => handle_channels(gw, payload).await,
-        "event.list" => handle_event_list(gw, policy, payload).await,
-        "event.get" => handle_event_get(gw, policy, payload).await,
-        "event.search" => handle_event_search(gw, policy, payload).await,
+        "event.list" => handle_event_list(gw, policy, payload, formats).await,
+        "event.get" => handle_event_get(gw, policy, payload, formats).await,
+        "event.search" => handle_event_search(gw, policy, payload, formats).await,
         "event.append" => handle_event_append(gw, policy, cancel, parent_call_id, payload).await,
         _ => Err(KernelError::InvalidArgument(format!(
             "unknown timeline op '{op}'"
@@ -75,6 +76,7 @@ async fn handle_submit(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> R
     let parts: Vec<Part> = serde_json::from_value(parts_val)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid 'parts': {e}")))?;
 
+    authorize_message_parts(&parts, policy.allows_presentations())?;
     let priority = match payload.get("priority") {
         Some(v) => serde_json::from_value::<Priority>(v.clone())
             .map_err(|e| KernelError::InvalidArgument(format!("invalid 'priority': {e}")))?,
@@ -177,7 +179,7 @@ async fn handle_context(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> 
         .unwrap_or("foreground");
     let include_summary = optional_bool(payload, "include_summary")?.unwrap_or(false);
     let stream = parse_timeline_selector(kind)?;
-    authorize_timeline_read(gw, policy, kind, stream_to_timeline(&stream)).await?;
+    authorize_timeline_read(gw, policy, kind, Timeline::from(&stream)).await?;
 
     let snapshot = match stream {
         EventStream::Foreground => {
@@ -291,7 +293,7 @@ async fn handle_surface(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> 
         .unwrap_or("foreground");
     let include_prompt = optional_bool(payload, "include_prompt")?.unwrap_or(false);
     let stream = parse_timeline_selector(kind)?;
-    authorize_timeline_read(gw, policy, kind, stream_to_timeline(&stream)).await?;
+    authorize_timeline_read(gw, policy, kind, Timeline::from(&stream)).await?;
 
     let snapshot = match stream {
         EventStream::Foreground => {
@@ -351,7 +353,12 @@ async fn handle_channels(gw: &Gateway, payload: &Value) -> Result<Value> {
     Ok(json!({ "channels": channels }))
 }
 
-async fn handle_event_list(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
+async fn handle_event_list(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    payload: &Value,
+    formats: &PresentationFormats,
+) -> Result<Value> {
     let kind = payload
         .get("timeline")
         .and_then(Value::as_str)
@@ -367,10 +374,10 @@ async fn handle_event_list(gw: &Gateway, policy: &TokenPolicy, payload: &Value) 
     let fetch_limit = limit.saturating_add(1);
 
     let stream = parse_timeline_selector(kind)?;
-    let timeline = stream_to_timeline(&stream);
+    let timeline = Timeline::from(&stream);
     authorize_timeline_read(gw, policy, kind, timeline).await?;
 
-    let (events, has_more) = if let Some(since) = since_id {
+    let (mut events, has_more) = if let Some(since) = since_id {
         let mut rows = gw.events.list_since(timeline, since, fetch_limit).await?;
         let has_more = rows.len() > limit;
         rows.truncate(limit);
@@ -387,10 +394,18 @@ async fn handle_event_list(gw: &Gateway, policy: &TokenPolicy, payload: &Value) 
         }
         (rows, has_more)
     };
+    for event in &mut events {
+        formats.project_event(event);
+    }
     Ok(json!({ "events": events, "has_more": has_more }))
 }
 
-async fn handle_event_get(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
+async fn handle_event_get(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    payload: &Value,
+    formats: &PresentationFormats,
+) -> Result<Value> {
     let req: EventGetRequest = serde_json::from_value(payload.clone())
         .map_err(|e| KernelError::InvalidArgument(format!("invalid event.get payload: {e}")))?;
     if req.event_id == 0 {
@@ -407,16 +422,16 @@ async fn handle_event_get(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -
 
     let kind = req.timeline.trim();
     let stream = parse_timeline_selector(kind)?;
-    let timeline = stream_to_timeline(&stream);
+    let timeline = Timeline::from(&stream);
     authorize_timeline_read(gw, policy, kind, timeline).await?;
 
-    let event = gw
+    let mut event = gw
         .events
         .range(timeline, req.event_id, req.event_id, 1)
         .await?
         .into_iter()
         .next();
-    let context = if let Some(ref found) = event
+    let mut context = if let Some(ref found) = event
         && req.around > 0
     {
         let before = gw
@@ -436,12 +451,20 @@ async fn handle_event_get(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -
         Vec::new()
     };
 
+    for item in event.iter_mut().chain(&mut context) {
+        formats.project_event(item);
+    }
     let resp = EventGetResponse { event, context };
     serde_json::to_value(&resp)
         .map_err(|e| KernelError::InvalidArgument(format!("serialize event.get: {e}")))
 }
 
-async fn handle_event_search(gw: &Gateway, policy: &TokenPolicy, payload: &Value) -> Result<Value> {
+async fn handle_event_search(
+    gw: &Gateway,
+    policy: &TokenPolicy,
+    payload: &Value,
+    formats: &PresentationFormats,
+) -> Result<Value> {
     let req: EventSearchRequest = serde_json::from_value(payload.clone())
         .map_err(|e| KernelError::InvalidArgument(format!("invalid event.search payload: {e}")))?;
     if let (Some(since), Some(until)) = (req.since_ms, req.until_ms)
@@ -464,7 +487,7 @@ async fn handle_event_search(gw: &Gateway, policy: &TokenPolicy, payload: &Value
 
     let kind = req.timeline.trim();
     let stream = parse_timeline_selector(kind)?;
-    let timeline = stream_to_timeline(&stream);
+    let timeline = Timeline::from(&stream);
     authorize_timeline_read(gw, policy, kind, timeline).await?;
 
     let limit = req.limit.unwrap_or(50).clamp(1, 200);
@@ -488,20 +511,15 @@ async fn handle_event_search(gw: &Gateway, policy: &TokenPolicy, payload: &Value
         let excess = rows.len() - limit;
         rows.drain(..excess);
     }
+    for event in &mut rows {
+        formats.project_event(event);
+    }
     let page = EventSearchPage {
         events: rows,
         has_more,
     };
     serde_json::to_value(&page)
         .map_err(|e| KernelError::InvalidArgument(format!("serialize event.search: {e}")))
-}
-
-fn stream_to_timeline(stream: &EventStream) -> Timeline<'_> {
-    match stream {
-        EventStream::Foreground => Timeline::Foreground,
-        EventStream::Bot(bot_id) => Timeline::Bot(bot_id.as_str()),
-        EventStream::Channel(source_id) => Timeline::Channel(source_id.as_str()),
-    }
 }
 
 async fn authorize_timeline_read(
@@ -547,6 +565,7 @@ async fn handle_event_append(
     let mut req: EventAppendRequest = serde_json::from_value(payload.clone())
         .map_err(|e| KernelError::InvalidArgument(format!("invalid event.append payload: {e}")))?;
 
+    authorize_message_parts(&req.parts, policy.allows_presentations())?;
     let stream = parse_timeline_selector(req.timeline.trim())?;
     let (canonical_timeline, source_id) = match &stream {
         EventStream::Channel(channel_id) => {

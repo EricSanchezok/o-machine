@@ -76,7 +76,7 @@ fn render_bot_protocol(surface: &TurnSurface) -> String {
 
     if surface.has_capability(KERNEL_CAPABILITY_TALK) {
         rules.push(format!(
-            "If `[from: foreground]` requests a result, you MUST call `{KERNEL_CAPABILITY_TALK}` with `to: \"foreground\"` and the answer in `text` (and optional `blobs`) before finishing, even for a read-only check. For `[from: bot:<id> (<name>)]` use that Bot's ID. Plain text reaches neither recipient. Send the result once or explain what blocks it. Honor requested notifications. Skip routine updates and acknowledgments."
+            "If `[from: foreground]` requests a result, you MUST call `{KERNEL_CAPABILITY_TALK}` with `to: \"foreground\"` and the answer in `text` (optionally attach `blobs` or forward a `presentation` by ID) before finishing, even for a read-only check. For `[from: bot:<id> (<name>)]` use that Bot's ID. Plain text reaches neither recipient. Send the result once or explain what blocks it. Honor requested notifications. Skip routine updates and acknowledgments."
         ));
     }
 
