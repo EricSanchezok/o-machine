@@ -11,6 +11,7 @@ use super::{
 use crate::{
     contract::{lifecycle::ApplicationState, machine::SessionId},
     runtime::{RuntimeStatus, worker::Command},
+    storage::Pairing,
 };
 use om_ext_push::contract::{Presence, Proof, Registration, RegistrationState};
 use sdk::OMachineClient;
@@ -32,6 +33,7 @@ pub(in crate::runtime) struct Visibility {
 
 struct Lease {
     session: SessionId,
+    pairing: Pairing,
     renew_after: Option<i64>,
     client: Arc<OMachineClient>,
     broker: Broker,
@@ -115,8 +117,18 @@ impl Visibility {
         }
         let current = self.current.insert(lease);
         let pulse = current.heartbeat(runtime, &mut self.sequence);
-        if let Ok(Ok(false)) = timeout(REQUEST_TIMEOUT, pulse).await {
-            self.current = None;
+        match timeout(REQUEST_TIMEOUT, pulse).await {
+            Ok(Ok(false)) => {
+                self.current = None;
+            }
+            Ok(Err(error)) if error.ends_authentication() => {
+                let pairing = current.pairing.clone();
+                self.current = None;
+                let _ = runtime
+                    .call(move |worker| worker.record_pairing_denial(&pairing, error))
+                    .await;
+            }
+            Ok(Ok(true) | Err(_)) | Err(_) => {}
         }
     }
 }
@@ -149,6 +161,7 @@ impl RoamieRuntime {
                     .ok_or(RuntimeError::Interrupted)?;
                 let lease = Lease {
                     session: id.clone(),
+                    pairing: session.pairing.clone(),
                     renew_after: route.renew_after,
                     client: transport.client.clone(),
                     broker: device.broker.clone(),

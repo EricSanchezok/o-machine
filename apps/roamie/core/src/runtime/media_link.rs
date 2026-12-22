@@ -104,17 +104,21 @@ impl Ticket {
         client: Arc<sdk::OMachineClient>,
         server_clock: Arc<ServerClock>,
     ) -> RuntimeResult<Self> {
+        let endpoints = client.endpoints();
+        if !endpoints.is_empty()
+            && endpoints
+                .iter()
+                .all(|endpoint| proto::is_iroh_endpoint(endpoint))
+        {
+            return Err(RuntimeError::Protocol);
+        }
         let started = Instant::now();
         let receipt = client
             .blobs()
             .presign(blob, Some(lifetime_secs), disposition)
             .await?;
         let endpoint = client.active_endpoint();
-        if !sdk::is_secure_or_loopback_endpoint(&endpoint)
-            || !matches_request(&receipt, blob, disposition)
-        {
-            return Err(RuntimeError::Protocol);
-        }
+        let url = MediaLink::resolve_ticket_url(&endpoint, &receipt, blob, disposition)?;
         // A bearer can expire before the requested lifetime. Both limits apply.
         let clock = server_clock.sample(&client).await?;
         let duration = clock
@@ -124,7 +128,7 @@ impl Ticket {
             return Err(RuntimeError::TimedOut);
         }
         Ok(Self {
-            url: Zeroizing::new(format!("{endpoint}{}", receipt.url_path)),
+            url: Zeroizing::new(url),
             expires_at_ms: receipt.expires_at_ms,
             renew_at: Instant::now() + duration - duration / 5,
             clock,
@@ -152,6 +156,33 @@ fn matches_request(
 }
 
 impl MediaLink {
+    /// Validate a presigned blob receipt against a direct HTTP(S) endpoint.
+    ///
+    /// Native OS media renderers cannot load `iroh://` endpoints directly; callers must
+    /// fall back to authenticated streaming (`stream_preview` / `stream_media`) over Iroh.
+    pub fn resolve_ticket_url(
+        endpoint: &str,
+        receipt: &BlobPresignReceipt,
+        blob: &BlobId,
+        disposition: BlobDisposition,
+    ) -> RuntimeResult<String> {
+        let is_http = endpoint.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+        });
+        if !is_http
+            || proto::is_iroh_endpoint(endpoint)
+            || !sdk::is_secure_or_loopback_endpoint(endpoint)
+            || !matches_request(receipt, blob, disposition)
+        {
+            return Err(RuntimeError::Protocol);
+        }
+        Ok(format!(
+            "{}{}",
+            endpoint.trim_end_matches('/'),
+            receipt.url_path
+        ))
+    }
+
     /// Server Unix milliseconds for display. Use `current_url` for freshness.
     pub const fn expires_at_ms(&self) -> i64 {
         self.ticket.expires_at_ms

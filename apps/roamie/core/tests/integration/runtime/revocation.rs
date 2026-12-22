@@ -18,9 +18,14 @@ use axum::http::StatusCode;
 use gateway::protocol::PATH_CONTROL;
 use o_machine_roamie_core::{
     RoamieError,
-    contract::{identifiers::LocalMessageId, lifecycle::NetworkState},
+    contract::{
+        connection::{AuthenticationState, ConnectionState},
+        identifiers::LocalMessageId,
+        lifecycle::NetworkState,
+        voice::VoiceInputFormat,
+    },
     runtime::RuntimeError,
-    storage::{CredentialKind, LocalStore, RemovalStatus, SecretBytes, StorageError},
+    storage::{CredentialKind, LocalStore, Preferences, RemovalStatus, SecretBytes, StorageError},
 };
 use sdk::CreatePairingRequest;
 use std::sync::{Arc, atomic::Ordering};
@@ -37,6 +42,11 @@ async fn locked_slots_do_not_allow_reopening_or_mutating_a_revoked_channel() -> 
         let session = runtime.activate(&pairing).await?;
         wait_until(&runtime, |_| true).await?;
         let mut reader = LocalStore::open(&layout)?;
+        let preferences = Preferences {
+            voice_input_format: VoiceInputFormat::Dictation,
+        };
+        reader.set_preferences(&pairing, preferences)?;
+        assert_eq!(reader.preferences(&pairing)?, Some(preferences));
         let draft = reader.open_composition(&pairing, None)?;
         let revision =
             reader.save_composition(&pairing, None, draft.revision, "waiting".into(), None)?;
@@ -68,6 +78,10 @@ async fn locked_slots_do_not_allow_reopening_or_mutating_a_revoked_channel() -> 
                 .is_err()
         );
         assert!(reader.remember_activation(&pairing).is_err());
+        assert_eq!(
+            reader.preferences(&pairing),
+            Err(StorageError::Domain(RoamieError::TokenRevoked))
+        );
         runtime.shutdown().await?;
 
         let mut offline = host();
@@ -195,6 +209,57 @@ async fn a_revoked_widget_target_never_invalidates_the_other_active_pairing() ->
             healthy.id()
         );
         healthy.snapshot().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn persisted_denial_from_another_process_fails_active_session_and_blocks_preferences()
+-> TestResult {
+    with_gateway(|client, id| async move {
+        let directory = tempfile::tempdir()?;
+        let layout = layout(directory.path())?;
+        let vault = Arc::new(DeviceVault::default());
+        let admin = operator(&client, &id)?;
+        let runtime = open(&layout, vault.clone(), host()).await?;
+        let pairing = enroll(&runtime, &admin, CreatePairingRequest::data_only(None)).await?;
+        let session = runtime.activate(&pairing).await?;
+        wait_until(&runtime, |_| true).await?;
+
+        let mut reader = LocalStore::open(&layout)?;
+        let preferences = Preferences {
+            voice_input_format: VoiceInputFormat::Dictation,
+        };
+        reader.set_preferences(&pairing, preferences)?;
+        assert_eq!(reader.preferences(&pairing)?, Some(preferences));
+
+        // Simulate a peer process persisting a terminal denial into the shared store.
+        let peer = rusqlite::Connection::open(database_path(directory.path()))?;
+        peer.execute(
+            "INSERT INTO pairing_denials(pairing_id, authentication)
+             SELECT pairing_id, ?1 FROM pairings",
+            [serde_json::to_string(&AuthenticationState::Revoked)?],
+        )?;
+
+        assert_eq!(
+            reader.preferences(&pairing),
+            Err(StorageError::Domain(RoamieError::TokenRevoked))
+        );
+        assert_eq!(
+            session.snapshot().await,
+            Err(RoamieError::TokenRevoked.into())
+        );
+
+        let status = runtime.status();
+        assert_eq!(status.last_error, Some(RoamieError::TokenRevoked.into()));
+        let env = status.environment.ok_or("missing environment")?;
+        assert_eq!(env.authentication, AuthenticationState::Revoked);
+        assert_eq!(env.data, ConnectionState::Disconnected);
+        assert_eq!(env.signal, ConnectionState::Disconnected);
+        assert!(runtime.launch_pairing().await?.is_none());
+        assert!(vault.unlocked()?.is_empty());
+        runtime.shutdown().await?;
         Ok(())
     })
     .await

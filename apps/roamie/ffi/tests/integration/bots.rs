@@ -216,6 +216,50 @@ async fn leaving_releases_the_signal_stream_even_when_native_handles_survive() -
     }
 }
 
+#[tokio::test]
+async fn dropping_bot_thread_without_leave_releases_the_signal_stream_and_cancels_observers()
+-> TestResult {
+    let Loopback {
+        listener,
+        kernel,
+        client,
+        session: id,
+        ..
+    } = Loopback::new(None).await?;
+    let signals = kernel.signals().clone();
+    let gateway = GatewayServer::new(kernel, ServerConfig::default());
+    let scenario = async {
+        let device = Device::new()?;
+        let (runtime, _) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        let session = connected(&runtime, pairing).await?;
+        let bot = session.spawn_bot("watcher".into(), "watch".into()).await?;
+        let baseline = signals.stream_subscriber_count();
+
+        let thread = session.open_bot(bot.bot_id).await?;
+        let observer = thread.subscribe();
+        ready(&observer).await?;
+        let idle = thread.subscribe();
+        ready(&idle).await?;
+        assert_eq!(signals.stream_subscriber_count(), baseline + 1);
+
+        let pending = pending_read(|| observer.changed()).await;
+        drop(thread);
+
+        while signals.stream_subscriber_count() != baseline {
+            tokio::task::yield_now().await;
+        }
+        assert_failure(pending.await, FailureCode::OperationCancelled);
+        assert_failure(idle.latest().await, FailureCode::OperationCancelled);
+        runtime.shutdown().await?;
+        TestResult::Ok(())
+    };
+    tokio::select! {
+        result = gateway.serve_listener(listener) => {result?; Err("gateway stopped".into())}
+        result = tokio::time::timeout(Duration::from_secs(10), scenario) => result?,
+    }
+}
+
 async fn verify_bot_composition(
     runtime: &o_machine_roamie_ffi::RoamieRuntimeHandle,
     session: &SessionHandle,

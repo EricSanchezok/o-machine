@@ -101,12 +101,20 @@ impl Worker {
             .active_mut()
             .filter(|current| &current.id == expected)
             .ok_or(crate::RoamieError::StaleSession)?;
-        let result = self
+        if let Err(error) = self
             .resources
             .store
             .check_pairing(&session.pairing)
             .map_err(RuntimeError::from)
-            .and_then(|()| action(session, &mut self.resources));
+        {
+            if error == RuntimeError::Storage(StorageError::PairingRemoved)
+                || error.ends_authentication()
+            {
+                self.fail(error);
+            }
+            return Err(error);
+        }
+        let result = action(session, &mut self.resources);
         // Preserve a lock timeout before drive() sees only a missing working
         // copy. Unrelated read contention leaves a healthy session alone.
         if let Err(error) = result

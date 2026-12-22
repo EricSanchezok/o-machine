@@ -43,6 +43,7 @@ impl LocalStore {
         })();
         if result.is_err() {
             let _ = self.retire_incomplete_enrollments();
+            let _ = self.retry_credential_cleanup(vault);
         }
         result
     }
@@ -50,7 +51,7 @@ impl LocalStore {
     pub(crate) fn retire_incomplete_enrollments(&mut self) -> StorageResult<()> {
         let transaction = self.write()?;
         transaction.execute_batch(
-            "INSERT INTO retired_credentials SELECT pairing_id FROM pending_enrollments;
+            "INSERT OR IGNORE INTO retired_credentials SELECT pairing_id FROM pending_enrollments;
              DELETE FROM pending_enrollments;",
         )?;
         transaction.commit()?;

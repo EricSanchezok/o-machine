@@ -210,16 +210,14 @@ impl LocalStore {
     }
 
     pub fn preferences(&self, pairing: &Pairing) -> StorageResult<Option<Preferences>> {
-        let format: Option<String> = self
-            .connection
+        let snapshot = self.pairing_snapshot(pairing)?;
+        let format: Option<String> = snapshot
             .query_row(
-                "SELECT voice_input_format FROM pairings LEFT JOIN preferences USING(pairing_id)
-             WHERE pairing_id=?1",
+                "SELECT voice_input_format FROM preferences WHERE pairing_id=?1",
                 [pairing.id],
                 |row| row.get(0),
             )
-            .optional()?
-            .ok_or(StorageError::PairingRemoved)?;
+            .optional()?;
         format
             .map(|value| {
                 Ok(Preferences {

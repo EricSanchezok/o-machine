@@ -251,3 +251,42 @@ fn failed_media_cleanup_survives_reopen_without_blocking_credential_removal() ->
     assert_eq!(reopened.cached_media(&new, &blob)?, Some(b"new".to_vec()));
     Ok(())
 }
+
+#[test]
+fn preferences_rejects_a_denied_pairing_without_affecting_other_pairings() -> TestResult {
+    use o_machine_roamie_core::{
+        RoamieError,
+        contract::{connection::AuthenticationState, voice::VoiceInputFormat},
+        storage::Preferences,
+    };
+
+    let root = tempfile::tempdir()?;
+    let dirs = layout(root.path())?;
+    let mut store = LocalStore::open(&dirs)?;
+    let denied = register(&mut store, &identity(1)?)?;
+    let healthy = register(&mut store, &identity(2)?)?;
+    let preferences = Preferences {
+        voice_input_format: VoiceInputFormat::Dictation,
+    };
+    store.set_preferences(&denied, preferences)?;
+    store.set_preferences(&healthy, preferences)?;
+    assert_eq!(store.preferences(&denied)?, Some(preferences));
+
+    let database = rusqlite::Connection::open(database_path(root.path()))?;
+    database.execute(
+        "INSERT INTO pairing_denials(pairing_id, authentication)
+         SELECT pairing_id, ?1 FROM pairings WHERE machine_id=?2 AND source_id=?3",
+        rusqlite::params![
+            serde_json::to_string(&AuthenticationState::Expired)?,
+            denied.channel().machine_id.as_str(),
+            denied.channel().source_id.as_str(),
+        ],
+    )?;
+
+    assert_eq!(
+        store.preferences(&denied),
+        Err(StorageError::Domain(RoamieError::AuthenticationExpired))
+    );
+    assert_eq!(store.preferences(&healthy)?, Some(preferences));
+    Ok(())
+}

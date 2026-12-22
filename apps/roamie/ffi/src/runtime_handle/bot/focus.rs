@@ -98,3 +98,9 @@ impl BotFocus {
         .await
     }
 }
+
+impl Drop for BotFocus {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}

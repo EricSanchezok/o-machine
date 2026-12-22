@@ -11,7 +11,7 @@ use super::{
     installation::Route, now_ms,
 };
 use crate::{
-    runtime::{machine, worker::Resources},
+    runtime::{control::RequestClass, machine, worker::Resources},
     storage::Pairing,
 };
 use om_ext_push::{
@@ -48,10 +48,9 @@ impl SessionHandle {
             address,
             language,
         } = request;
-        let (broker, client) = self
+        let broker = self
             .control(move |client| async move {
-                let broker = Broker::select(&client, &namespace, &trusted_origins).await?;
-                Ok((broker, client))
+                Broker::select(&client, &namespace, &trusted_origins).await
             })
             .await?;
         let mut device = match stored {
@@ -65,8 +64,10 @@ impl SessionHandle {
             && pending.matches(&address, language)?
         {
             if pending.confirmed_until.is_some() {
+                let route = device.pending.take().ok_or(RuntimeError::Refused)?;
+                let expiry = self.register_push(&pairing, &device, &route).await?;
                 self.runtime
-                    .activate_push(&client, &pairing, device)
+                    .finish_push_activation(&pairing, device, route, expiry)
                     .await?;
                 drop(change);
                 self.runtime.synchronize_visibility().await;
@@ -82,7 +83,7 @@ impl SessionHandle {
                 .confirmed_until
                 .is_some_and(|expiry| expiry > now.saturating_add(86_400_000))
         {
-            let expiry = device.register(&client, &pairing, &active, false).await?;
+            let expiry = self.register_push(&pairing, &device, &active).await?;
             active.registered_until = Some(expiry);
             device.active = Some(active);
             self.runtime.save_push(&pairing, &device).await?;
@@ -119,6 +120,27 @@ impl SessionHandle {
             Outcome::Unavailable => RuntimeError::InvalidConfiguration,
             _ => RuntimeError::Refused,
         })
+    }
+
+    async fn register_push(
+        &self,
+        pairing: &Pairing,
+        device: &Installation,
+        route: &Route,
+    ) -> RuntimeResult<i64> {
+        let pairing = pairing.clone();
+        let device = device.clone();
+        let route = route.clone();
+        self.control_with_admission(
+            |_, link, resources| {
+                if !resources.host.device.notifications_permitted {
+                    return Err(RuntimeError::PermissionDenied);
+                }
+                link.requests.reserve(RequestClass::Interactive)
+            },
+            move |client, _| async move { device.register(&client, &pairing, &route, false).await },
+        )
+        .await
     }
 
     /// Erase locally even when the network is unavailable. The return value
@@ -184,8 +206,19 @@ impl RoamieRuntime {
             Ok(())
         })
         .await?;
-        let mut route = device.pending.take().ok_or(RuntimeError::Refused)?;
+        let route = device.pending.take().ok_or(RuntimeError::Refused)?;
         let expiry = device.register(client, pairing, &route, false).await?;
+        self.finish_push_activation(pairing, device, route, expiry)
+            .await
+    }
+
+    async fn finish_push_activation(
+        &self,
+        pairing: &Pairing,
+        mut device: Installation,
+        mut route: Route,
+        expiry: i64,
+    ) -> RuntimeResult<()> {
         route.registered_until = Some(expiry);
         let previous = device.active.replace(route);
         self.save_push(pairing, &device).await?;
