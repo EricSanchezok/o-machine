@@ -82,7 +82,7 @@ jobs:
               "Roamie Rust Lint & Test",
               "Roamie Mobile Check",
           ]
-          deadline = time.time() + 480  # wait up to 8m if CI is still finishing on a fresh merge
+          deadline = time.time() + 1200  # wait up to 20m if CI is still finishing on a fresh merge
           startup_grace = time.time() + 90
 
           while True:
@@ -433,6 +433,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          NDK_VERSION="$(python3 -c 'import json; print(json.load(open("apps/roamie/mobile/plugins/android-build.json"))["ndkVersion"])')"
+          test -n "${NDK_VERSION}"
+          if [ -d /usr/local/lib/android/sdk/ndk ]; then
+            for ndk_dir in /usr/local/lib/android/sdk/ndk/*; do
+              [ -e "${ndk_dir}" ] || continue
+              if [ "$(basename "${ndk_dir}")" != "${NDK_VERSION}" ]; then
+                sudo rm -rf "${ndk_dir}"
+              fi
+            done
+          fi
+          df -h
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -447,9 +465,9 @@ jobs:
           cache-dependency-path: apps/roamie/mobile/package-lock.json
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
-      - name: Install pinned Android SDK, Build-Tools, and NDK
+      - name: Install pinned Android SDK, Build-Tools, NDK, and CMake
         shell: bash
         run: |
           set -euo pipefail
@@ -461,7 +479,8 @@ jobs:
             "platform-tools" \
             "platforms;android-${COMPILE_SDK}" \
             "build-tools;${BUILD_TOOLS}" \
-            "ndk;${NDK_VERSION}"
+            "ndk;${NDK_VERSION}" \
+            "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
@@ -477,8 +496,16 @@ jobs:
           workspaces: apps/roamie
           prefix-key: v1-roamie-android-release
 
-      - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+      - name: Install pinned cargo-ndk (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-x86_64-unknown-linux-musl-v4.1.2.tgz -o /tmp/cargo-ndk.tgz
+          echo "dc148bebbfcd7d5355e9858530d5a69c20ce69cf3268c54b9f63c60cb4c9a966  /tmp/cargo-ndk.tgz" | sha256sum -c -
+          tar -xzf /tmp/cargo-ndk.tgz -C /tmp cargo-ndk-x86_64-unknown-linux-musl-v4.1.2/cargo-ndk
+          sudo install -m 0755 /tmp/cargo-ndk-x86_64-unknown-linux-musl-v4.1.2/cargo-ndk /usr/local/bin/cargo-ndk
+          rm -rf /tmp/cargo-ndk.tgz /tmp/cargo-ndk-x86_64-unknown-linux-musl-v4.1.2
+          cargo ndk --version
 
       - name: Install Roamie mobile dependencies
         shell: bash
@@ -486,7 +513,10 @@ jobs:
 
       - name: Build and verify Roamie Android release APK
         shell: bash
-        run: npm --prefix apps/roamie/mobile run build:apk
+        run: |
+          set -euo pipefail
+          rm -rf apps/roamie/target/native/android
+          npm --prefix apps/roamie/mobile run build:apk
 
       - name: Stage Roamie Android release APK
         shell: bash
@@ -519,8 +549,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: apps/roamie/mobile/package-lock.json
 
       - name: Install pinned Rust toolchain (Apple iOS targets)
         uses: dtolnay/rust-toolchain@master
@@ -534,16 +562,12 @@ jobs:
           workspaces: apps/roamie
           prefix-key: v1-roamie-ios-release
 
-      - name: Install Roamie mobile dependencies
-        shell: bash
-        run: npm --prefix apps/roamie/mobile ci
-
       - name: Build Roamie iOS XCFramework and Swift bindings
         shell: bash
         run: |
           set -euo pipefail
           rm -rf apps/roamie/target/native/ios
-          npm --prefix apps/roamie/mobile run ffi:build -- ios
+          node apps/roamie/scripts/build-ffi.mjs ios
 
       - name: Verify and package Roamie iOS XCFramework archive
         shell: bash
