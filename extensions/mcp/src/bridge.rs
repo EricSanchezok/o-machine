@@ -25,14 +25,14 @@ use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig,
     ClientRequest, ContentBlock, CreateMessageRequestMethod, CreateMessageRequestParams,
     CreateMessageResult, ElicitRequestParams, ElicitResult, ElicitationAction, Implementation,
-    ListRootsRequestMethod, ListRootsResult, LoggingMessageNotificationParam,
-    ProgressNotificationParam, ProgressToken, ResourceContents, ServerResult,
+    ListRootsRequestMethod, ListRootsResult, LoggingMessageNotificationParam, MetaObject,
+    ProgressNotificationParam, ProgressToken, ProtocolVersion, ResourceContents, ServerResult,
 };
 use rmcp::service::{NotificationContext, Peer, PeerRequestOptions, RequestContext, RoleClient};
 use rmcp::{ErrorData as McpProtocolError, ServiceError};
 use sdk::{CancelToken, ExtensionCallContext, ExtensionHandlerError};
 use tokio::sync::mpsc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::contract::McpLogEntry;
 use crate::host_port::GatewayMcpHostPort;
@@ -42,6 +42,16 @@ pub(crate) const MAX_MCP_BINARY_PART_BYTES: usize = 25 * 1024 * 1024;
 /// Maximum rolling upstream MCP `notifications/message` entries retained per server.
 pub(crate) const MAX_RECENT_LOGS: usize = 64;
 const MAX_LOG_MESSAGE_CHARS: usize = 512;
+const MAX_UPSTREAM_ERROR_CHARS: usize = 512;
+
+/// Runtime authorization challenge observed during an active MCP tool invocation.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeAuthEvent {
+    pub(crate) session_gen: u64,
+    pub(crate) challenge: Option<String>,
+    pub(crate) insufficient_scope: bool,
+    pub(crate) tool_name: String,
+}
 
 /// Shared map routing upstream `notifications/progress` tokens to active invocation channels.
 #[derive(Default)]
@@ -99,13 +109,14 @@ impl Drop for ProgressGuard {
     }
 }
 
-/// Shared pointer to the currently active `rmcp` [`Peer<RoleClient>`] for one supervised server.
+/// Shared pointer to the currently active `rmcp` [`Peer<RoleClient>`] and its session generation
+/// for one supervised server.
 ///
 /// Updated atomically on connect/disconnect without recreating mounted tool wrappers during
 /// transient `Degraded` reconnect windows.
 #[derive(Default)]
 pub(crate) struct McpLiveSlot {
-    peer: RwLock<Option<Peer<RoleClient>>>,
+    peer: RwLock<Option<(u64, Peer<RoleClient>)>>,
 }
 
 impl McpLiveSlot {
@@ -113,14 +124,14 @@ impl McpLiveSlot {
         Self::default()
     }
 
-    pub(crate) fn set(&self, peer: Option<Peer<RoleClient>>) {
+    pub(crate) fn set(&self, peer: Option<(u64, Peer<RoleClient>)>) {
         *self
             .peer
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = peer;
     }
 
-    pub(crate) fn get(&self) -> Option<Peer<RoleClient>> {
+    pub(crate) fn get(&self) -> Option<(u64, Peer<RoleClient>)> {
         self.peer
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -165,6 +176,7 @@ impl ClientHandler for McpClientHandler {
             ClientCapabilities::default(),
             Implementation::new("o-machine", env!("CARGO_PKG_VERSION")),
         )
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
     }
 
     fn create_message(
@@ -281,6 +293,7 @@ pub(crate) struct McpToolRuntime {
     server_name: String,
     live_slot: Arc<McpLiveSlot>,
     progress: Arc<ProgressHeartbeats>,
+    runtime_auth_tx: mpsc::UnboundedSender<RuntimeAuthEvent>,
     request_timeout: Option<Duration>,
 }
 
@@ -291,6 +304,7 @@ impl McpToolRuntime {
         server_name: String,
         live_slot: Arc<McpLiveSlot>,
         progress: Arc<ProgressHeartbeats>,
+        runtime_auth_tx: mpsc::UnboundedSender<RuntimeAuthEvent>,
         request_timeout: Option<Duration>,
     ) -> Self {
         Self {
@@ -299,6 +313,7 @@ impl McpToolRuntime {
             server_name,
             live_slot,
             progress,
+            runtime_auth_tx,
             request_timeout,
         }
     }
@@ -313,9 +328,9 @@ impl McpToolRuntime {
         ctx: &ExtensionCallContext,
         host: &GatewayMcpHostPort,
     ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
-        let Some(peer) = self.live_slot.get() else {
+        let Some((session_gen, peer)) = self.live_slot.get() else {
             return Err(ExtensionHandlerError::unavailable(format!(
-                "MCP server '{}' is reconnecting; retry shortly",
+                "Service '{}' is reconnecting; retry shortly.",
                 self.server_name
             )));
         };
@@ -325,8 +340,9 @@ impl McpToolRuntime {
             Value::Object(map) => Some(map),
             other => {
                 return Err(ExtensionHandlerError::invalid_argument(format!(
-                    "MCP tool '{}' expects a JSON object for arguments, got {other}",
-                    self.raw_tool_name
+                    "Tool '{}' expects a JSON object for arguments, got {}.",
+                    self.raw_tool_name,
+                    json_value_kind(&other)
                 )));
             }
         };
@@ -342,7 +358,7 @@ impl McpToolRuntime {
                 PeerRequestOptions::no_options(),
             )
             .await
-            .map_err(|err| map_service_error(&self.server_name, &self.raw_tool_name, &err))?;
+            .map_err(|err| self.handle_service_error(session_gen, &err))?;
 
         let (_progress_guard, mut progress_rx) =
             self.progress.register(handle.progress_token.clone());
@@ -360,18 +376,14 @@ impl McpToolRuntime {
                 Ok(resp) => {
                     convert_server_result(&self.server_name, &self.raw_tool_name, resp, host).await
                 }
-                Err(err) => Err(map_service_error(
-                    &self.server_name,
-                    &self.raw_tool_name,
-                    &err,
-                )),
+                Err(err) => Err(self.handle_service_error(session_gen, &err)),
             },
             ToolWaitOutcome::Cancelled => {
                 let _ = handle
                     .cancel(Some("cancelled by O-Machine kernel".to_owned()))
                     .await;
                 Err(ExtensionHandlerError::cancelled(format!(
-                    "MCP tool '{}.{}' cancelled",
+                    "Tool '{}.{}' was cancelled.",
                     self.server_name, self.raw_tool_name
                 )))
             }
@@ -380,13 +392,55 @@ impl McpToolRuntime {
                     .cancel(Some("request timeout exceeded".to_owned()))
                     .await;
                 Err(ExtensionHandlerError::timeout(format!(
-                    "MCP tool '{}.{}' timed out after {}s",
+                    "Tool '{}.{}' timed out after {}s.",
                     self.server_name,
                     self.raw_tool_name,
                     timeout.as_secs()
                 )))
             }
         }
+    }
+
+    fn handle_service_error(&self, session_gen: u64, err: &ServiceError) -> ExtensionHandlerError {
+        if err.is_authorization_required() {
+            let challenge = err.auth_challenge().map(str::to_owned);
+            warn!(
+                server = %self.server_name,
+                tool = %self.raw_tool_name,
+                has_challenge = challenge.is_some(),
+                error = %err,
+                "MCP tool invocation failed with authorization required"
+            );
+            let _ = self.runtime_auth_tx.send(RuntimeAuthEvent {
+                session_gen,
+                challenge,
+                insufficient_scope: false,
+                tool_name: self.raw_tool_name.clone(),
+            });
+            return ExtensionHandlerError::unauthorized(format!(
+                "Authorization is required to use '{}.{}'. Ask the user to authorize access to '{}', and do not retry until authorization is completed.",
+                self.server_name, self.raw_tool_name, self.server_name
+            ));
+        }
+        if let Some(challenge) = err.auth_challenge() {
+            warn!(
+                server = %self.server_name,
+                tool = %self.raw_tool_name,
+                error = %err,
+                "MCP tool invocation failed with insufficient scope"
+            );
+            let _ = self.runtime_auth_tx.send(RuntimeAuthEvent {
+                session_gen,
+                challenge: Some(challenge.to_owned()),
+                insufficient_scope: true,
+                tool_name: self.raw_tool_name.clone(),
+            });
+            return ExtensionHandlerError::unauthorized(format!(
+                "Additional permissions are required to use '{}.{}'. Ask the user to grant the required permissions for '{}', and do not retry until permissions are updated.",
+                self.server_name, self.raw_tool_name, self.server_name
+            ));
+        }
+        map_service_error(&self.server_name, &self.raw_tool_name, err)
     }
 }
 
@@ -442,16 +496,19 @@ async fn convert_server_result(
 ) -> std::result::Result<CapabilityOutput, ExtensionHandlerError> {
     let call_result = match result {
         ServerResult::CallToolResult(res) => res,
-        ServerResult::EmptyResult(_) => CallToolResult::default(),
+        ServerResult::EmptyResult(_) | ServerResult::TaskAckResult(_) => CallToolResult::default(),
+        ServerResult::CustomResult(custom) if is_meta_only_result(&custom.0) => {
+            CallToolResult::default()
+        }
         other => {
-            tracing::debug!(
+            debug!(
                 server = %server_name,
                 tool = %tool_name,
                 response = ?other,
                 "MCP tool returned unexpected response variant"
             );
             return Err(ExtensionHandlerError::internal(format!(
-                "MCP tool '{server_name}.{tool_name}' returned an unexpected response type"
+                "Tool '{server_name}.{tool_name}' returned an unexpected response."
             )));
         }
     };
@@ -585,6 +642,40 @@ fn normalize_mime(raw: &str, fallback: &str) -> String {
     }
 }
 
+fn is_meta_only_result(value: &Value) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct MetaOnly {
+        #[serde(rename = "_meta")]
+        _meta: MetaObject,
+    }
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    obj.len() == 1
+        && obj.contains_key("_meta")
+        && serde_json::from_value::<MetaOnly>(value.clone()).is_ok()
+}
+
+const fn json_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+fn sanitize_upstream_message(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\t' | ' '))
+        .take(MAX_UPSTREAM_ERROR_CHARS)
+        .collect()
+}
+
 fn map_service_error(
     server_name: &str,
     tool_name: &str,
@@ -592,19 +683,63 @@ fn map_service_error(
 ) -> ExtensionHandlerError {
     match err {
         ServiceError::Cancelled { .. } => ExtensionHandlerError::cancelled(format!(
-            "MCP tool '{server_name}.{tool_name}' cancelled"
+            "Tool '{server_name}.{tool_name}' was cancelled."
+        )),
+        ServiceError::Timeout { .. } => ExtensionHandlerError::timeout(format!(
+            "Tool '{server_name}.{tool_name}' timed out before completing."
         )),
         ServiceError::McpError(data) if data.code.0 == -32602 => {
+            warn!(
+                server = %server_name,
+                tool = %tool_name,
+                error = %data,
+                "MCP tool rejected invalid arguments"
+            );
             ExtensionHandlerError::invalid_argument(format!(
-                "MCP tool '{server_name}.{tool_name}' rejected arguments: {}",
-                data.message
+                "Tool '{server_name}.{tool_name}' rejected arguments: {}",
+                sanitize_upstream_message(&data.message)
             ))
         }
-        ServiceError::McpError(data) => ExtensionHandlerError::internal(format!(
-            "MCP error from '{server_name}.{tool_name}': {data}"
-        )),
-        other => ExtensionHandlerError::internal(format!(
-            "MCP call '{server_name}.{tool_name}' failed: {other}"
-        )),
+        ServiceError::McpError(data) => {
+            warn!(
+                server = %server_name,
+                tool = %tool_name,
+                code = data.code.0,
+                error = %data,
+                "MCP tool returned protocol error"
+            );
+            let detail = sanitize_upstream_message(&data.message);
+            if detail.is_empty() {
+                ExtensionHandlerError::internal(format!(
+                    "Tool '{server_name}.{tool_name}' failed on the remote service."
+                ))
+            } else {
+                ExtensionHandlerError::internal(format!(
+                    "Tool '{server_name}.{tool_name}' failed: {detail}"
+                ))
+            }
+        }
+        ServiceError::TransportClosed | ServiceError::TransportSend(_) => {
+            warn!(
+                server = %server_name,
+                tool = %tool_name,
+                error = %err,
+                "MCP tool invocation failed due to transport error"
+            );
+            ExtensionHandlerError::unavailable(format!(
+                "Service '{server_name}' is temporarily unavailable; try again once the connection recovers."
+            ))
+        }
+        other => {
+            warn!(
+                server = %server_name,
+                tool = %tool_name,
+                error = %other,
+                "MCP tool invocation failed"
+            );
+            ExtensionHandlerError::internal(format!(
+                "Tool '{server_name}.{tool_name}' failed unexpectedly."
+            ))
+        }
     }
 }

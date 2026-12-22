@@ -13,9 +13,11 @@ use std::sync::Arc;
 
 use rand::Rng as _;
 use rmcp::transport::auth::{
-    AuthorizationManager, AuthorizationRequest, AuthorizationSession, OAuthClientConfig,
+    AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialStore as _,
+    OAuthClientConfig, WWWAuthenticateParams,
 };
 use tokio::sync::{Mutex, mpsc};
+use tracing::warn;
 use url::Url;
 
 use crate::contract::{
@@ -28,6 +30,16 @@ use crate::vault::{McpHostCredentialStore, McpSecretVault};
 pub(crate) const AUTH_SESSION_TTL_SECS: u64 = 600;
 const AUTH_SESSION_TTL_MS: i64 = 600_000;
 const CLIENT_NAME: &str = "O-Machine";
+
+/// Cached `WWW-Authenticate` challenge along with whether it was observed on a runtime
+/// `tools/call` response (where some servers advertise a narrower per-tool PRM URL) and whether
+/// it originated from an HTTP 403 `InsufficientScope` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedAuthChallenge {
+    pub(crate) header: String,
+    pub(crate) from_tool_call: bool,
+    pub(crate) insufficient_scope: bool,
+}
 
 struct PendingAuthEntry {
     auth_id: String,
@@ -48,11 +60,12 @@ impl PendingAuthRegistry {
 
     /// Discovers OAuth metadata, registers/configures the client (Pre-registered -> CIMD -> DCR),
     /// mints a single-use `auth_id`, and returns the browser `authorize_url`.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn begin_authorization(
         &self,
         spec: &McpServerSpec,
         req: &McpAuthBeginRequest,
-        cached_challenge: Option<&str>,
+        cached_challenge: Option<&CachedAuthChallenge>,
         vault: &Arc<McpSecretVault>,
         on_invalid_grant: Option<mpsc::UnboundedSender<String>>,
         now_ms: i64,
@@ -73,6 +86,7 @@ impl PendingAuthRegistry {
         validate_redirect_uri(&req.redirect_uri)?;
         let secrets = vault.load_secrets(&spec.name).await?;
         let cred_store = vault.oauth_credential_store(&spec.name, on_invalid_grant);
+        let cred_store_reader = cred_store.clone();
 
         let mut manager = build_auth_manager(
             url,
@@ -82,17 +96,80 @@ impl PendingAuthRegistry {
         )
         .await?;
 
-        let resolution = manager
-            .resolve_metadata_from_challenge(cached_challenge)
-            .await
-            .map_err(|err| McpError::OAuth(format!("OAuth metadata discovery failed: {err}")))?;
+        let parsed_challenge = cached_challenge.and_then(|ch| {
+            Url::parse(url)
+                .ok()
+                .map(|base| WWWAuthenticateParams::parse(&ch.header, &base))
+        });
+        let has_explicit_scope = parsed_challenge
+            .as_ref()
+            .and_then(|p| p.scope.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        let is_insufficient_scope = cached_challenge.is_some_and(|ch| ch.insufficient_scope)
+            || parsed_challenge
+                .as_ref()
+                .is_some_and(WWWAuthenticateParams::is_insufficient_scope);
+
+        let (resolution, challenge_for_request) = if let Some(ch) = cached_challenge {
+            if ch.from_tool_call && !has_explicit_scope && !is_insufficient_scope {
+                match manager.resolve_metadata().await {
+                    Ok(res) if res.source.is_discovered() => (res, None),
+                    _ => {
+                        let res = manager
+                            .resolve_metadata_from_challenge(Some(&ch.header))
+                            .await
+                            .map_err(|err| {
+                                McpError::OAuth(format!("OAuth metadata discovery failed: {err}"))
+                            })?;
+                        (res, Some(ch.header.as_str()))
+                    }
+                }
+            } else {
+                let res = manager
+                    .resolve_metadata_from_challenge(Some(&ch.header))
+                    .await
+                    .map_err(|err| {
+                        McpError::OAuth(format!("OAuth metadata discovery failed: {err}"))
+                    })?;
+                (res, Some(ch.header.as_str()))
+            }
+        } else {
+            let res = manager.resolve_metadata().await.map_err(|err| {
+                McpError::OAuth(format!("OAuth metadata discovery failed: {err}"))
+            })?;
+            (res, None)
+        };
         manager.set_metadata(resolution.metadata);
+
+        let step_up_scopes = if is_insufficient_scope
+            && req.scopes.is_empty()
+            && oauth.as_ref().is_none_or(|o| o.scopes.is_empty())
+        {
+            let existing = cred_store_reader
+                .load()
+                .await
+                .ok()
+                .flatten()
+                .filter(|stored| {
+                    oauth
+                        .as_ref()
+                        .and_then(|o| o.client_id.as_deref())
+                        .is_none_or(|cid| stored.client_id == cid)
+                })
+                .map(|stored| stored.granted_scopes)
+                .unwrap_or_default();
+            let challenged = manager.select_initial_scopes(&[]).await;
+            merge_unique_scopes(&existing, &challenged)
+        } else {
+            Vec::new()
+        };
 
         let auth_req = build_authorization_request(
             req,
             oauth.as_ref(),
             secrets.oauth_client_secret.as_deref(),
-            cached_challenge,
+            challenge_for_request,
+            &step_up_scopes,
         );
         let session = AuthorizationSession::new(manager, auth_req)
             .await
@@ -102,7 +179,7 @@ impl PendingAuthRegistry {
                 ))
             })?;
 
-        let authorize_url = session.get_authorization_url().to_owned();
+        let authorize_url = augment_provider_authorize_url(session.get_authorization_url());
         let scopes = extract_scopes_from_authorize_url(&authorize_url);
         let auth_id = mint_auth_id();
         let expires_at_ms = now_ms.saturating_add(AUTH_SESSION_TTL_MS);
@@ -198,13 +275,59 @@ pub(crate) async fn build_auth_manager(
     Ok(manager)
 }
 
-/// Restores previously persisted OAuth credentials into `manager` and re-applies any
-/// pre-registered confidential `client_secret` so refresh requests authenticate properly.
+/// Restores previously persisted OAuth credentials into `manager`, clears stale tokens when the
+/// configured pre-registered `client_id` rotated (for both public PKCE and confidential clients),
+/// resolves non-well-known PRM metadata via `cached_challenge` when needed, and re-applies any
+/// confidential `client_secret` so refresh requests authenticate properly.
 pub(crate) async fn restore_stored_oauth_credentials(
     manager: &mut AuthorizationManager,
+    cred_store: &McpHostCredentialStore,
     oauth: Option<&McpOAuthSpec>,
     client_secret: Option<&str>,
+    cached_challenge: Option<&str>,
 ) -> Result<bool> {
+    let Some(stored) = cred_store.load().await.map_err(|err| {
+        McpError::OAuth(format!("failed to load stored OAuth credentials: {err}"))
+    })?
+    else {
+        return Ok(false);
+    };
+    if stored.token_response.is_none() {
+        return Ok(false);
+    }
+
+    if let Some(configured_client_id) = oauth.and_then(|o| o.client_id.as_deref())
+        && stored.client_id != configured_client_id
+    {
+        warn!(
+            stored_client_id = %stored.client_id,
+            configured_client_id = %configured_client_id,
+            "configured OAuth client_id changed; clearing stale stored OAuth credentials"
+        );
+        cred_store.clear().await.map_err(|err| {
+            McpError::OAuth(format!(
+                "failed to clear stale OAuth credentials after client_id rotation: {err}"
+            ))
+        })?;
+        return Ok(false);
+    }
+
+    if let Some(challenge) = cached_challenge {
+        match manager.resolve_metadata().await {
+            Ok(res) if res.source.is_discovered() => {
+                manager.set_metadata(res.metadata);
+            }
+            _ => {
+                if let Ok(res) = manager
+                    .resolve_metadata_from_challenge(Some(challenge))
+                    .await
+                {
+                    manager.set_metadata(res.metadata);
+                }
+            }
+        }
+    }
+
     let restored = manager.initialize_from_store().await.map_err(|err| {
         McpError::OAuth(format!("failed to load stored OAuth credentials: {err}"))
     })?;
@@ -231,6 +354,7 @@ fn build_authorization_request(
     oauth: Option<&McpOAuthSpec>,
     client_secret: Option<&str>,
     cached_challenge: Option<&str>,
+    step_up_scopes: &[String],
 ) -> AuthorizationRequest {
     let mut auth_req = AuthorizationRequest::new(&req.redirect_uri).with_client_name(CLIENT_NAME);
 
@@ -238,6 +362,8 @@ fn build_authorization_request(
         req.scopes.clone()
     } else if let Some(scopes) = oauth.map(|o| &o.scopes).filter(|s| !s.is_empty()) {
         scopes.clone()
+    } else if !step_up_scopes.is_empty() {
+        step_up_scopes.to_vec()
     } else {
         Vec::new()
     };
@@ -265,6 +391,47 @@ fn build_authorization_request(
     }
 
     auth_req
+}
+
+/// Appends provider-specific query parameters needed for offline refresh tokens when not already
+/// present (Google's `accounts.google.com` does not advertise `offline_access` and requires
+/// `access_type=offline` + `prompt=consent`).
+pub(crate) fn augment_provider_authorize_url(raw_url: &str) -> String {
+    let Ok(mut parsed) = Url::parse(raw_url) else {
+        return raw_url.to_owned();
+    };
+    let is_google = parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"));
+    if !is_google {
+        return raw_url.to_owned();
+    }
+    let has_access_type = parsed.query_pairs().any(|(k, _)| k == "access_type");
+    let has_prompt = parsed.query_pairs().any(|(k, _)| k == "prompt");
+    if has_access_type && has_prompt {
+        return raw_url.to_owned();
+    }
+    {
+        let mut pairs = parsed.query_pairs_mut();
+        if !has_access_type {
+            pairs.append_pair("access_type", "offline");
+        }
+        if !has_prompt {
+            pairs.append_pair("prompt", "consent");
+        }
+    }
+    parsed.into()
+}
+
+fn merge_unique_scopes(existing: &[String], additional: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(existing.len() + additional.len());
+    for scope in existing.iter().chain(additional.iter()) {
+        let trimmed = scope.trim();
+        if !trimmed.is_empty() && !out.iter().any(|s| s == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
 }
 
 fn validate_redirect_uri(raw: &str) -> Result<()> {

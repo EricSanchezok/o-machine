@@ -436,11 +436,15 @@ impl CredentialStore for McpHostCredentialStore {
     }
 }
 
-fn extract_refresh_token(creds: &StoredCredentials) -> Option<String> {
+#[derive(Deserialize)]
+struct RefreshTokenOnly {
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+fn extract_refresh_token(creds: &StoredCredentials) -> Option<zeroize::Zeroizing<String>> {
     let token = creds.token_response.as_ref()?;
-    serde_json::to_value(token).ok().and_then(|v| {
-        v.get("refresh_token")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    })
+    let encoded = zeroize::Zeroizing::new(serde_json::to_string(token).ok()?);
+    let mut parsed: RefreshTokenOnly = serde_json::from_str(&encoded).ok()?;
+    parsed.refresh_token.take().map(zeroize::Zeroizing::new)
 }
