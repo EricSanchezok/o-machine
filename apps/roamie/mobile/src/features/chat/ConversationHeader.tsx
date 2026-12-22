@@ -131,7 +131,7 @@ export function CallStrip({
   const muted = status === 'muted';
   const seconds = useRecordingCountdown();
   const label =
-    seconds && status === 'listening' ? t('recordingRemaining', { count: seconds }) : t(status);
+    seconds && status === 'listening' ? t('utteranceRemaining', { count: seconds }) : t(status);
   return (
     <View
       style={{

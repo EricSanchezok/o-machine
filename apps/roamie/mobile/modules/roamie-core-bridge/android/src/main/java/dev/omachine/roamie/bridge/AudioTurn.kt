@@ -48,7 +48,8 @@ internal class AudioTurn(
     val playbackClaimed = AtomicBoolean()
     var operation = operation
         private set
-    var interrupted = false
+    var awaitingCapture = false
+    private var speechBeforeAdoption = false
     private var endRequested = false
     var capture: GuardedCapture<SpeechCapture>? = null
     @Volatile var observation: CaptureObservation? = null
@@ -59,20 +60,29 @@ internal class AudioTurn(
     @Volatile var output: SpeechOutput? = null
     @Volatile var work: Job? = null
 
-    // A short interruption can end while Rust is assigning the new operation.
-    // Send the terminal signal only after the recorder belongs to that operation.
-    fun endCapture(): VoiceAction.SpeechEnded? {
+    // Both ends of a short answer can arrive while Rust assigns the next
+    // capture. A barge-in already announced its start through SpeechDuringPlayback.
+    fun startSpeech(): VoiceAction.SpeechDetected? {
+        if (!awaitingCapture) return VoiceAction.SpeechDetected(checkNotNull(operation))
+        speechBeforeAdoption = true
+        return null
+    }
+
+    fun endSpeech(): VoiceAction.SpeechEnded? {
         if (endRequested) return null
         endRequested = true
-        if (interrupted) return null
+        if (awaitingCapture) return null
         return VoiceAction.SpeechEnded(checkNotNull(operation))
     }
 
-    fun adoptCapture(id: String): VoiceAction.SpeechEnded? {
-        check(interrupted)
+    fun adoptCapture(id: String): List<VoiceAction> {
+        check(awaitingCapture)
         operation = id
-        interrupted = false
-        return if (endRequested) VoiceAction.SpeechEnded(id) else null
+        awaitingCapture = false
+        return buildList {
+            if (speechBeforeAdoption) add(VoiceAction.SpeechDetected(id))
+            if (endRequested) add(VoiceAction.SpeechEnded(id))
+        }
     }
 
     fun silence() {

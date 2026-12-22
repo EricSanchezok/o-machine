@@ -119,6 +119,14 @@ impl CaptureBuffer {
         })
     }
 
+    /// End playback-specific echo checks without clearing voice detection
+    /// history or the first syllable of a word already in progress.
+    pub fn playback_finished(&mut self) {
+        if self.mode == CaptureMode::BargeIn {
+            self.mode = CaptureMode::HandsFree;
+        }
+    }
+
     // A deliberate audio message may include music or environmental sound.
     // Never trim it, submit it on silence, or require it to sound like speech.
     fn record_explicit(&mut self, pcm: &[u8]) -> SpeechSignal {

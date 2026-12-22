@@ -31,8 +31,9 @@ export function usePreviewOwner() {
   return useSyncExternalStore(observe, () => latest.previewOwner);
 }
 
-export function useRecordingCountdown() {
+export function useRecordingCountdown(enabled = true) {
   return useSyncExternalStore(observe, () => {
+    if (!enabled) return null;
     const time = recordingTime(latest);
     return time?.countdown ? time.seconds : null;
   });

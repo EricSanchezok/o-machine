@@ -193,21 +193,26 @@ final class VoiceCoordinator {
         let session = try host.session(id)
         switch request.effect {
         case .startCapture(let operation, _):
-            if let turn = active, turn.interrupted {
-                turn.operation = operation
-                turn.interrupted = false
-                if turn.endedBeforeAdoption {
-                    turn.endedBeforeAdoption = false
-                    try await session.voice(action: .speechEnded(operationId: operation))
-                }
-                return
-            }
-            stopLocal()
+            let attempt = epoch
             let voice = try await session.voiceSnapshot()
             guard case .listening(let current, _) = voice.capture, current == operation,
-                  generation == id, host.state.application == .foreground else { return }
+                  epoch == attempt, generation == id, host.state.application == .foreground else { return }
             let handsFree = voice.mode == .handsFree
+            if handsFree, let turn = active, turn.awaitingCapture {
+                turn.capture?.playbackFinished()
+                turn.operation = operation
+                turn.awaitingCapture = false
+                if turn.speechBeforeAdoption {
+                    try await session.voice(action: .speechDetected(operationId: operation))
+                }
+                if active === turn, turn.endedBeforeAdoption {
+                    try await session.voice(action: .speechEnded(operationId: operation))
+                }
+                sendState()
+                return
+            }
             if !handsFree, activeRecordingId.map(recordingIntent.isRequested) != true { return }
+            stopLocal()
             let turn = VoiceTurn(session: session, operation: operation, handsFree: handsFree)
             active = turn
             try prepareDevice(turn, play: false, capture: handsFree ? .handsFree : .hold)
@@ -253,10 +258,19 @@ final class VoiceCoordinator {
                 if !turn.handsFree { try prepareDevice(turn, play: true, capture: nil) }
                 try await playReading(reading, turn: turn)
                 inbox.enqueue { [weak self] in
-                    guard let self, self.active === turn, !turn.interrupted, turn.operation == operation else { return }
-                    self.stopLocal()
+                    guard let self, self.active === turn, !turn.awaitingCapture, turn.operation == operation else { return }
+                    if turn.handsFree {
+                        turn.awaitingCapture = true
+                        turn.playing = false
+                        self.device.stopPlayback()
+                    } else {
+                        self.stopLocal()
+                    }
                     do { try await session.voice(action: .playbackFinished(operationId: operation)) }
-                    catch { self.sendState(error) }
+                    catch {
+                        if self.active === turn { await self.fail(error) }
+                        else { self.sendState(error) }
+                    }
                 }
             }
         case .stopAudio: break
@@ -277,7 +291,8 @@ final class VoiceCoordinator {
                     guard let self, let current = self.active, current.id == token, current.capture != nil else { return }
                     let wasPaused = current.observation?.pausePlayback ?? false
                     current.observation = observation
-                    if play && current.operation == initialOperation {
+                    let duringPlayback = play && current.operation == initialOperation && !current.awaitingCapture
+                    if duringPlayback {
                         if observation.signal != .start && observation.pausePlayback != wasPaused {
                             self.device.setPlaybackPaused(observation.pausePlayback)
                         }
@@ -285,7 +300,8 @@ final class VoiceCoordinator {
                         self.meter(observation.level)
                     }
                     if observation.signal != .none {
-                        do { try await self.receive(observation.signal, turn: current, mode: mode) }
+                        let currentMode: CaptureMode = play && !duringPlayback ? .handsFree : mode
+                        do { try await self.receive(observation.signal, turn: current, mode: currentMode) }
                         catch { if self.active === current { await self.fail(error) } }
                     }
                 }
@@ -306,8 +322,11 @@ final class VoiceCoordinator {
     private func receive(_ signal: SpeechSignal, turn: VoiceTurn, mode: CaptureMode) async throws {
         guard let operation = turn.operation else { return }
         switch signal {
+        case .start where turn.awaitingCapture:
+            // Playback completed just before this word. The next operation owns it.
+            turn.speechBeforeAdoption = true
         case .start where mode == .bargeIn:
-            turn.interrupted = true
+            turn.awaitingCapture = true
             turn.playing = false
             device.stopPlayback()
             turn.task?.cancel()
@@ -321,7 +340,7 @@ final class VoiceCoordinator {
             meter(0)
         case .end, .limitReached:
             // A busy worker can deliver StartCapture after the input has already ended.
-            if turn.interrupted { turn.endedBeforeAdoption = true }
+            if turn.awaitingCapture { turn.endedBeforeAdoption = true }
             else { try await turn.session.voice(action: .speechEnded(operationId: operation)) }
         case .none: break
         }
@@ -336,7 +355,7 @@ final class VoiceCoordinator {
             } catch {
                 if Task.isCancelled { return }
                 self?.inbox.enqueue { [weak self] in
-                    guard let self, self.active === turn, !turn.interrupted, turn.operation == operation else { return }
+                    guard let self, self.active === turn, !turn.awaitingCapture, turn.operation == operation else { return }
                     let code = HostFailure.code(for: error)
                     let transient = ["refused", "timed_out", "interrupted", "at_capacity", "protocol", "empty_message"]
                     if transient.contains(code), let phase, turn.handsFree, let operation,
@@ -370,10 +389,10 @@ final class VoiceCoordinator {
 
     private func play(_ wave: Data, turn: VoiceTurn) async throws {
         try Task.checkCancellation()
-        guard active === turn, !turn.interrupted else { throw HostFailure.cancelled }
+        guard active === turn, !turn.awaitingCapture else { throw HostFailure.cancelled }
         do {
             try await device.play(wave) { [weak self] value in
-                if self?.active === turn, !turn.interrupted {
+                if self?.active === turn, !turn.awaitingCapture {
                     turn.playing = true
                     self?.meter(value)
                 }

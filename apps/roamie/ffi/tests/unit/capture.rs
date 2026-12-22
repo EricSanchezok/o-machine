@@ -21,6 +21,7 @@ fn cancelled_and_consumed_captures_never_release_audio_again() -> Result<(), Bri
         } else {
             assert_eq!(capture.finish_wave()?.len(), 3244);
         }
+        capture.playback_finished();
         assert!(capture.finish_wave().is_err());
         assert!(capture.accept_frame(frame.clone(), true).is_err());
     }

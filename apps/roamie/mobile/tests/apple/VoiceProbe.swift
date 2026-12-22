@@ -212,6 +212,19 @@ struct VoiceProbe {
         try device.speak(chinese)
         try await waitUntil { device.outputs == 2 }
         precondition(device.starts == 3 && device.pauses.contains(true))
+        for _ in 0..<600 {
+            if case .listening = try await session.voiceSnapshot().capture { break }
+            device.stopPlayback()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard case .listening = try await session.voiceSnapshot().capture else { throw HostFailure.audioTimeout }
+        try await voice.inbox.submit {}
+        precondition(device.starts == 3 && device.input != nil)
+        let completedBlocks = device.outputs
+        try device.speak(english)
+        try await waitUntil { device.outputs > completedBlocks }
+        precondition(device.starts == 4)
+        print("Natural playback kept the same input for the next short answer")
         try await voice.command(generation: id, action: "mute", argument: "")
         precondition(device.input == nil)
         print("Early end, late playback and interruption retained one recording")
@@ -224,8 +237,9 @@ struct VoiceProbe {
         precondition(voiceState.mode == nil && failure == "audio_interrupted")
         failure = nil
         let microphones = device.starts
+        let beforeRead = device.outputs
         try await voice.command(generation: id, action: "read", argument: event)
-        try await waitUntil { device.outputs == 3 }
+        try await waitUntil { device.outputs > beforeRead }
         precondition(device.starts == microphones && device.input == nil)
         // A reply can have more than one phrase. Complete all queued buffers and
         // wait for the state transition before issuing the next microphone command.

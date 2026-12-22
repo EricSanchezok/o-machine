@@ -74,6 +74,13 @@ impl SpeechCapture {
             .accept_frame(&frame, echo_controlled)?)
     }
 
+    /// Keep the recorder across an automatic return to listening.
+    pub fn playback_finished(&self) {
+        if let Some(buffer) = self.lock().as_mut() {
+            buffer.playback_finished();
+        }
+    }
+
     pub fn finish_wave(&self) -> Result<Vec<u8>, BridgeError> {
         let buffer = self.lock().take().ok_or(RoamieError::StaleOperation)?;
         Ok(buffer.finish_wave()?)

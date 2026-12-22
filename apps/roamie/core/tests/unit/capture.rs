@@ -59,6 +59,37 @@ fn keeps_quiet_speech_and_its_first_syllable_after_a_long_pause() -> Result<()> 
 }
 
 #[test]
+fn a_word_straddling_playback_completion_keeps_its_onset_and_samples() -> Result<()> {
+    let speech = utterance(16);
+    for boundary in [0, 5, 9, 11, 20] {
+        let mut call = CaptureBuffer::new(CaptureMode::BargeIn);
+        let mut listening = CaptureBuffer::new(CaptureMode::HandsFree);
+        let mut signals = vec![];
+        for (index, frame) in speech.as_chunks::<FRAME_BYTES>().0.iter().enumerate() {
+            if index == boundary {
+                call.playback_finished();
+            }
+            // Prior to completion the echo canceller is available. Once the reply
+            // ends, the next frame must no longer need speaker echo protection.
+            let observed = call.accept_frame(frame, index < boundary)?;
+            let expected = listening.accept_frame(frame, false)?;
+            assert_eq!(observed.signal, expected.signal);
+            assert_eq!(observed.elapsed_ms, expected.elapsed_ms);
+            assert!(index < boundary || !observed.pause_playback);
+            if observed.signal != SpeechSignal::None {
+                signals.push(observed.signal);
+            }
+            if observed.signal == SpeechSignal::End {
+                break;
+            }
+        }
+        assert_eq!(signals, [SpeechSignal::Start, SpeechSignal::End]);
+        assert_eq!(call.finish_wave()?, listening.finish_wave()?);
+    }
+    Ok(())
+}
+
+#[test]
 fn keyboard_impulses_do_not_activate_capture_or_interrupt_playback() -> Result<()> {
     for mode in [CaptureMode::HandsFree, CaptureMode::BargeIn] {
         let mut capture = CaptureBuffer::new(mode);

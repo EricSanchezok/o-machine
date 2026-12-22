@@ -15,7 +15,8 @@ final class VoiceTurn {
     var playing = false
     let handsFree: Bool
     var task: Task<Void, Never>?
-    var interrupted = false
+    var awaitingCapture = false
+    var speechBeforeAdoption = false
     var endedBeforeAdoption = false
     let previewOwner: String?
     var preview: Bool { previewOwner != nil }

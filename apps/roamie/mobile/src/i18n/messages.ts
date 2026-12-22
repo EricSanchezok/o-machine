@@ -319,6 +319,7 @@ export const messages = {
   cancelRecording: ['Cancel recording', '取消录音'],
   preparingMic: ['Getting ready…', '准备中…'],
   recordingRemaining: ['{count}s left', '还剩 {count} 秒'],
+  utteranceRemaining: ['This turn · {count}s left', '本段还剩 {count} 秒'],
   recordingStopped: ['Recorded · {duration}', '已录完 · {duration}'],
   trySpeakingAgain: ['I missed that. Please say it again.', '没听清，请再说一次'],
   readAloudMissed: [

@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Keyboard } from 'react-native';
-import { useCallStatus } from '../../bridge/audio';
+import { useCallStatus, useRecordingCountdown } from '../../bridge/audio';
 import { blobPhoto } from '../../bridge/photo';
 import type { DevicePreferences } from '../../bridge/types';
 import { useKeyboardLayout } from '../../design/primitives/keyboard';
@@ -36,6 +36,7 @@ export function ChatScreen({
   const { constrained } = useKeyboardLayout();
   const editor = useEditor(home.active, null);
   const callStatus = useCallStatus(session);
+  const seconds = useRecordingCountdown(constrained && callStatus === 'listening');
   const status = conversationStatus(session);
   const quote = useMemo(() => quoteLookup(messages, t), [messages, t]);
   const rows = useMemo(() => conversationRows(session, uploads), [session, uploads]);
@@ -63,7 +64,12 @@ export function ChatScreen({
   }, [selected, conversation.target]);
   const canReply = editor.ready && !editor.locked && !editor.saveFailed;
   const compactTitle = constrained
-    ? [machine.label, status !== 'connected' && t(status), callStatus && t(callStatus)]
+    ? [
+        seconds && t('utteranceRemaining', { count: seconds }),
+        machine.label,
+        status !== 'connected' && t(status),
+        !seconds && callStatus && t(callStatus),
+      ]
         .filter(Boolean)
         .join(' · ')
     : undefined;

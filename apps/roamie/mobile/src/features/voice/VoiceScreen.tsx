@@ -162,7 +162,7 @@ export function VoiceScreen({
             style={{ textAlign: 'center' }}
           >
             {time?.countdown
-              ? t('recordingRemaining', { count: time.seconds })
+              ? t('utteranceRemaining', { count: time.seconds })
               : t(status === 'speaking' ? 'interruptHint' : status)}
           </Text>
         )}
