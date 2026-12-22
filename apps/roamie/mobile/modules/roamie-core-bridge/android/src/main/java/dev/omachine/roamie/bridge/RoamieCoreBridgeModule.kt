@@ -389,9 +389,9 @@ class RoamieCoreBridgeModule : Module() {
         Function("updateRecordingIntent") { id: String, active: Boolean -> speech.recordingIntent.update(id, active) }
         AsyncFunction("voice") Coroutine { generation: String, command: String, argument: String ->
             deviceOperation {
-                if (command in setOf("hands_free", "dictation", "audio_message", "unmute"))
+                speech.command(generation, command, argument) {
                     requirePermission(Manifest.permission.RECORD_AUDIO)
-                speech.command(generation, command, argument)
+                }
             }
         }
         AsyncFunction("speechTarget") Coroutine { generation: String ->

@@ -53,6 +53,8 @@ internal class AudioTurn(
     var capture: GuardedCapture<SpeechCapture>? = null
     @Volatile var observation: CaptureObservation? = null
     @Volatile var playing = false
+    @Volatile var silenced = false
+        private set
     @Volatile var microphone: Microphone? = null
     @Volatile var output: SpeechOutput? = null
     @Volatile var work: Job? = null
@@ -74,6 +76,7 @@ internal class AudioTurn(
     }
 
     fun silence() {
+        silenced = true
         work?.cancel()
         output?.stop()
         microphone?.silence()

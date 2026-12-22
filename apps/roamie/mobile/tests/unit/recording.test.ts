@@ -33,11 +33,22 @@ test('preparing speech and a skipped turn stay distinct from actual playback and
   };
   const status = voiceCallStatus;
   const listening = { voice, avatar: 'listening' } as const;
-  assert.equal(status(listening, { muted: false, notice: 'recognition' }), 'trySpeakingAgain');
-  assert.equal(status(listening, { muted: false, notice: 'playback' }), 'readAloudMissed');
+  assert.equal(status(listening, { muted: false }), 'preparingMic');
+  assert.equal(status(listening, { muted: false, elapsedMs: 0 }), 'listening');
+  assert.equal(
+    status(listening, { muted: false, elapsedMs: 0, notice: 'recognition' }),
+    'trySpeakingAgain',
+  );
+  assert.equal(
+    status(listening, { muted: false, elapsedMs: 0, notice: 'playback' }),
+    'readAloudMissed',
+  );
   assert.equal(status(listening, { muted: true, notice: 'recognition' }), 'muted');
   voice.capture = { state: 'listening', speech_detected: true };
-  assert.equal(status(listening, { muted: false, notice: 'recognition' }), 'listening');
+  assert.equal(
+    status(listening, { muted: false, elapsedMs: 16, notice: 'recognition' }),
+    'listening',
+  );
   voice.capture = { state: 'idle' };
   voice.playback = { state: 'playing' };
   assert.equal(status({ voice, avatar: 'speaking' }, { muted: false }), 'preparingVoice');

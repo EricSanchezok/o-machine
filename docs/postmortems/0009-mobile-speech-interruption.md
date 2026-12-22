@@ -18,7 +18,11 @@ The first checks exercised tone and silence with predictable amplitudes. Phone u
 
 The detector treated a run of loud frames as speech. The first positive decision could stop playback irreversibly. The coordinator treated a rejected recognition like an audio device failure. A duration limit was treated as a failed capture instead of a normal stop with a final valid frame.
 
+Startup also exposed a race between two queries for the Android communication device. An SDK callback could block the UI thread during a route switch. An immediate hangup could trigger a second query inside Android's clear operation. The conversation appeared to remain active even with the microphone stopped. A single background reader now serializes device queries with selection and release.
+
 ## Guardrails
+
+- [Audio lifetime tests](../../apps/roamie/mobile/modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/AudioLifetimeTest.kt) interrupt startup and check that a stalled observer cannot block the UI or prevent release. [Call status tests](../../apps/roamie/mobile/tests/unit/recording.test.ts) require input before announcing microphone readiness.
 
 - [Local speech detection](../decisions/0083-local-speech-detection.md) separates tentative and confirmed interruptions. [Capture tests](../../apps/roamie/core/tests/unit/capture.rs) cover quiet speech, typing impulses, resumption, retained initial samples and exact duration.
 - [Voice transitions](../../apps/roamie/core/tests/unit/voice_interaction.rs) keep stale and stopped operations from restarting a call.

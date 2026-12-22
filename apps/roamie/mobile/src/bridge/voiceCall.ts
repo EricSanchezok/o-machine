@@ -7,6 +7,7 @@ import type { AudioState, Message, Session, VoiceStage } from './types';
 export type CallStatus =
   | 'muted'
   | 'inCall'
+  | 'preparingMic'
   | 'preparingVoice'
   | 'trySpeakingAgain'
   | 'readAloudMissed'
@@ -14,12 +15,20 @@ export type CallStatus =
 
 export function voiceCallStatus(
   { voice, avatar }: Pick<Session, 'voice' | 'avatar'>,
-  { muted, playing, notice }: Pick<AudioState, 'muted' | 'playing' | 'notice'>,
+  {
+    muted,
+    playing,
+    notice,
+    elapsedMs,
+  }: Pick<AudioState, 'muted' | 'playing' | 'notice' | 'elapsedMs'>,
 ): CallStatus | null {
   // Muting releases the capture session. The call can still be resumed.
   if (muted) return 'muted';
   if (voice.mode !== 'hands_free') return null;
   if (avatar === 'speaking' && !playing) return 'preparingVoice';
+  // A silent first frame has elapsedMs = 0. Before it arrives the microphone
+  // may still be waiting on audio focus or a device switch.
+  if (avatar === 'listening' && elapsedMs === undefined) return 'preparingMic';
   if (
     avatar === 'listening' &&
     voice.capture.state === 'listening' &&

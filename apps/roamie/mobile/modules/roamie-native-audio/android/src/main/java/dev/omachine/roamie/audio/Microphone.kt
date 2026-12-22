@@ -91,7 +91,11 @@ class Microphone private constructor(
         }
 
         @SuppressLint("MissingPermission")
-        fun start(onFrame: (ByteArray, Boolean) -> Boolean, onFailure: () -> Unit): Microphone {
+        fun start(
+            canStart: () -> Boolean,
+            onFrame: (ByteArray, Boolean) -> Boolean,
+            onFailure: () -> Unit,
+        ): Microphone? {
             val minimum = AudioRecord.getMinBufferSize(INPUT_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             check(minimum > 0)
             val recorder = AudioRecord.Builder()
@@ -111,6 +115,11 @@ class Microphone private constructor(
                     runCatching { NoiseSuppressor.create(id) }.getOrNull()?.let(effects::add)
                 }
                 effects.forEach { runCatching { it.enabled = true } }
+                // Device construction and effects can block while a caller cancels.
+                if (!canStart()) {
+                    releaseHardware(recorder, effects)
+                    return null
+                }
                 recorder.startRecording()
                 check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
                 return Microphone(recorder, effects, onFrame, onFailure).also { it.reader.start() }

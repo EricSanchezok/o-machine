@@ -4,7 +4,8 @@
 
 import { useSyncExternalStore } from 'react';
 import { recordingTime } from './recording';
-import type { AudioState } from './types';
+import type { AudioState, Session } from './types';
+import { voiceCallStatus } from './voiceCall';
 
 // The navigation host owns the native listener. Screens can mount mid-call.
 const observers = new Set<() => void>();
@@ -41,10 +42,7 @@ export function usePlaying() {
   return useSyncExternalStore(observe, () => latest.playing === true);
 }
 
-export function useCallNotice() {
-  return useSyncExternalStore(observe, () => latest.notice);
-}
-
-export function useMuted() {
-  return useSyncExternalStore(observe, () => latest.muted);
+// Keep per-frame level updates out of the conversation list.
+export function useCallStatus(session: Session) {
+  return useSyncExternalStore(observe, () => voiceCallStatus(session, latest));
 }

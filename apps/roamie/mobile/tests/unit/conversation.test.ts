@@ -42,7 +42,10 @@ test('the voice screen and chat strip distinguish a live call from other audio',
         avatar === 'listening' ? { state: 'listening', speech_detected: false } : { state: 'idle' },
       playback: { state: avatar === 'speaking' ? 'playing' : 'idle' },
     };
-    return voiceCallStatus({ voice, avatar }, { muted, playing: avatar === 'speaking' });
+    return voiceCallStatus(
+      { voice, avatar },
+      { muted, playing: avatar === 'speaking', elapsedMs: 0 },
+    );
   }
   assert.equal(status(null, 'idle'), null);
   assert.equal(status(null, 'waiting'), null);

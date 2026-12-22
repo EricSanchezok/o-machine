@@ -145,7 +145,7 @@ export function CallStrip({
         label={t(muted ? 'unmute' : 'mute')}
         icon={muted ? MicOff : Mic}
         iconOnly
-        disabled={busy}
+        disabled={busy || status === 'preparingMic'}
         onPress={() => run(() => native.voice(generation, muted ? 'unmute' : 'mute', ''))}
       />
       <Action tone="surface" style={{ flex: 1 }} label={label} onPress={voice} />

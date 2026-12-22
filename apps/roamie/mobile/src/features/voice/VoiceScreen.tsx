@@ -43,9 +43,10 @@ export function VoiceScreen({
   const audio = useAudio();
   const [openPanel, setOpenPanel] = useState<'privacy' | 'route'>();
   const [beforeCall, setBeforeCall] = useState(() => session.messages.at(-1)?.event_id);
-  const status = voiceCallStatus(session, audio);
+  const status = voiceCallStatus(session, audio) ?? (busy ? 'preparingMic' : null);
+  const starting = status === 'preparingMic';
   const time = status === 'listening' ? recordingTime(audio) : null;
-  const stage = status === 'preparingVoice' ? 'waiting' : session.avatar;
+  const stage = starting || status === 'preparingVoice' ? 'waiting' : session.avatar;
   const active = status !== null && !audio.muted;
   const captions = status ? recentCallCaptions(session.messages, beforeCall) : [];
 
@@ -66,49 +67,47 @@ export function VoiceScreen({
     );
   const route = audio.routes.find((item) => item.id === audio.route);
 
+  // Keep the primary control mounted when start becomes hangup. A second tap
+  // may already be in progress as the first device and session updates arrive.
   const controls = (
-    <View style={{ gap: space.medium }}>
-      {status ? (
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-evenly',
-            gap: space.small,
-          }}
-        >
-          <Action
-            tone="surface"
-            label={t(audio.muted ? 'unmute' : 'mute')}
-            iconOnly
-            icon={audio.muted ? MicOff : Mic}
-            onPress={() => command(audio.muted ? 'unmute' : 'mute')}
-          />
-          <Action
-            label={t('endCall')}
-            tone="primary"
-            icon={PhoneOff}
-            onPress={end}
-            style={{ flexShrink: 1 }}
-          />
-          <Action
-            label={route ? routeName(route.name) : t('route')}
-            iconOnly
-            icon={Headphones}
-            tone="surface"
-            onPress={() => setOpenPanel('route')}
-            disabled={!audio.routes.length}
-          />
-        </View>
-      ) : (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-evenly',
+        gap: space.small,
+      }}
+    >
+      {status && (
         <Action
-          style={{ alignSelf: 'center', minHeight: size.bar, paddingHorizontal: space.section }}
-          tone="primary"
-          testID="start-call"
-          label={t('startCall')}
-          busy={busy}
-          icon={Phone}
-          onPress={startCall}
+          tone="surface"
+          label={t(audio.muted ? 'unmute' : 'mute')}
+          iconOnly
+          icon={audio.muted ? MicOff : Mic}
+          disabled={busy || starting}
+          onPress={() => command(audio.muted ? 'unmute' : 'mute')}
+        />
+      )}
+      <Action
+        testID={status ? 'end-call' : 'start-call'}
+        label={t(status ? 'endCall' : 'startCall')}
+        tone="primary"
+        icon={status ? PhoneOff : Phone}
+        onPress={status ? end : startCall}
+        style={{
+          minHeight: size.bar,
+          flexShrink: 1,
+          paddingHorizontal: status ? space.regular : space.section,
+        }}
+      />
+      {status && (
+        <Action
+          label={route ? routeName(route.name) : t('route')}
+          iconOnly
+          icon={Headphones}
+          tone="surface"
+          onPress={() => setOpenPanel('route')}
+          disabled={busy || starting || !audio.routes.length}
         />
       )}
     </View>
@@ -126,7 +125,6 @@ export function VoiceScreen({
             tone="floating"
             icon={Shield}
             label={t('voicePrivacy')}
-            disabled={busy}
             onPress={() => setOpenPanel('privacy')}
           />
         ) : undefined

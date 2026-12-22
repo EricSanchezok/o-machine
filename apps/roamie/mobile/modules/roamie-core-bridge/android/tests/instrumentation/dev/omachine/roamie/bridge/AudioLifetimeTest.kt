@@ -4,19 +4,28 @@
 
 package dev.omachine.roamie.bridge
 
+import android.app.Application
 import android.os.Build
+import android.os.Looper
+import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.omachine.roamie.audio.AudioRoutes
 import dev.omachine.roamie.audio.Microphone
 import dev.omachine.roamie.audio.SpeechOutput
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -68,18 +77,75 @@ class AudioLifetimeTest {
         }
     }
 
-    @Test fun stalledFrameDoesNotSkipTeardownOrBlockTheNextRecording() {
+    @Test fun cancellingDuringPermissionNeverReachesTheRuntime() = runBlocking {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val voice = VoiceCoordinator(app, { error("Unexpected work after cancellation") }) {}
+        try {
+            val error = runCatching {
+                voice.command("test", "hands_free", "") { voice.suspendAudio() }
+            }.exceptionOrNull()
+            assertEquals("operation_cancelled", (error as? HostFailure)?.code)
+        } finally { voice.shutdown() }
+    }
+
+    @Test fun deviceQueriesLeaveTheUiAndAudioCommandThreadsFree() {
+        requireIsolatedAudio()
+        ActivityScenario.launch(ConversationTestActivity::class.java).use {
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val routes = AudioRoutes(context) {}
+            runBlocking {
+                val reported = CompletableDeferred<Boolean>()
+                val releaseReporter = CountDownLatch(1)
+                val observer = launch(Dispatchers.Main) {
+                    routes.observe { _, options ->
+                        reported.complete(Looper.myLooper() != Looper.getMainLooper() &&
+                            options.any { it.kind == "speaker" })
+                        releaseReporter.await(5, TimeUnit.SECONDS)
+                    }
+                }
+                try {
+                    routes.acquire(forCall = true)
+                    withTimeout(5_000) {
+                        assertTrue(reported.await())
+                        withContext(Dispatchers.Main) { assertTrue(Looper.myLooper() == Looper.getMainLooper()) }
+                        routes.release()
+                        assertEquals(1L, releaseReporter.count)
+                    }
+                } finally {
+                    releaseReporter.countDown()
+                    routes.release()
+                    observer.cancelAndJoin()
+                }
+            }
+        }
+    }
+
+    @Test fun aCancelledStartReleasesPreparedHardwareWithoutReading() {
+        requireIsolatedAudio()
+        val cancelled = Microphone.start(
+            canStart = { false },
+            onFrame = { _, _ -> error("Unexpected frame") },
+            onFailure = { error("Unexpected recording") },
+        )
+        assertNull(cancelled)
+    }
+
+    private fun requireIsolatedAudio() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("isolatedAudio") == "1")
         check(Build.HARDWARE == "ranchu") { "Use a muted Android emulator" }
+    }
+
+    @Test fun stalledFrameDoesNotSkipTeardownOrBlockTheNextRecording() {
+        requireIsolatedAudio()
         val frame = CountDownLatch(1)
         val resume = CountDownLatch(1)
         val returned = CountDownLatch(1)
-        val microphone = Microphone.start({ _, _ ->
+        val microphone = checkNotNull(Microphone.start({ true }, { _, _ ->
             frame.countDown()
             resume.await(5, TimeUnit.SECONDS)
             returned.countDown()
             false
-        }, {})
+        }, {}))
         try {
             assertTrue(frame.await(3, TimeUnit.SECONDS))
             microphone.close()
@@ -90,7 +156,7 @@ class AudioLifetimeTest {
         }
         assertTrue(returned.await(3, TimeUnit.SECONDS))
         val next = CountDownLatch(1)
-        Microphone.start({ _, _ -> next.countDown(); false }, {}).use {
+        checkNotNull(Microphone.start({ true }, { _, _ -> next.countDown(); false }, {})).use {
             assertTrue(next.await(3, TimeUnit.SECONDS))
         }
     }

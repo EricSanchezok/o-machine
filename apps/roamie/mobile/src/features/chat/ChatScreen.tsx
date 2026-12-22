@@ -4,10 +4,9 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Keyboard } from 'react-native';
-import { useCallNotice, useMuted, usePlaying } from '../../bridge/audio';
+import { useCallStatus } from '../../bridge/audio';
 import { blobPhoto } from '../../bridge/photo';
 import type { DevicePreferences } from '../../bridge/types';
-import { voiceCallStatus } from '../../bridge/voiceCall';
 import { useKeyboardLayout } from '../../design/primitives/keyboard';
 import { Page } from '../../design/primitives/Page';
 import { useLanguage } from '../../i18n/Language';
@@ -36,12 +35,7 @@ export function ChatScreen({
   const { t } = useLanguage();
   const { constrained } = useKeyboardLayout();
   const editor = useEditor(home.active, null);
-  const muted = useMuted();
-  const callStatus = voiceCallStatus(session, {
-    muted,
-    playing: usePlaying(),
-    notice: useCallNotice(),
-  });
+  const callStatus = useCallStatus(session);
   const status = conversationStatus(session);
   const quote = useMemo(() => quoteLookup(messages, t), [messages, t]);
   const rows = useMemo(() => conversationRows(session, uploads), [session, uploads]);

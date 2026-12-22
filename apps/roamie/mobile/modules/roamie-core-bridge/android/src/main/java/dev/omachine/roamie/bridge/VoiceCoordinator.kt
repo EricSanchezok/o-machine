@@ -5,6 +5,7 @@
 package dev.omachine.roamie.bridge
 
 import android.app.Application
+import dev.omachine.roamie.audio.AudioRoute
 import dev.omachine.roamie.audio.AudioRoutes
 import dev.omachine.roamie.audio.Microphone
 import dev.omachine.roamie.audio.SpeechOutput
@@ -25,7 +26,7 @@ internal class VoiceCoordinator(
     private val queue = Channel<suspend () -> Unit>(Channel.UNLIMITED)
     private val epoch = AtomicLong()
     private val preferences = context.getSharedPreferences("roamie.speech", 0)
-    private val routes = AudioRoutes(context, { suspendAudio("audio_interrupted") }, { updateRoutes() })
+    private val routes = AudioRoutes(context) { suspendAudio("audio_interrupted") }
     private var selected: String? = null
     @Volatile private var generation: String? = null
     val recordingIntent = RecordingIntent()
@@ -39,11 +40,12 @@ internal class VoiceCoordinator(
     private val consumer: Job
 
     init {
+        scope.launch { routes.observe(::updateRoutes) }
         consumer = scope.launch {
             for (work in queue) {
                 try { work() }
                 catch (error: Exception) {
-                    if (isActive) fail(active, failureCode(error))
+                    if (isActive && active?.silenced != true) fail(active, failureCode(error))
                 }
             }
         }
@@ -64,7 +66,12 @@ internal class VoiceCoordinator(
         result.await()
     }
 
-    suspend fun command(id: String, command: String, argument: String) {
+    suspend fun command(
+        id: String,
+        command: String,
+        argument: String,
+        requireMicrophone: suspend () -> Unit,
+    ) {
         if (command == "cancel" || command == "stop" || command == "mute") {
             epoch.incrementAndGet()
             if (generation == id) active?.silence()
@@ -111,7 +118,13 @@ internal class VoiceCoordinator(
         }
         val recordingId = argument.takeIf { command == "dictation" || command == "audio_message" }
         if (recordingId != null && !recordingIntent.isRequested(recordingId)) throw HostFailure("operation_cancelled")
+        // Capture the attempt before waiting for permission or the remote service.
+        // Hangup must invalidate both waits, including an unmute after a long pause.
         val expected = epoch.incrementAndGet()
+        if (start is VoiceAction.Start) {
+            requireMicrophone()
+            checkStart(expected, recordingId)
+        }
         host().withSession(id) { session ->
             val speech = if (command == "audio_message") null else session.resolveSpeech(preferred(session))
             serialized {
@@ -133,7 +146,7 @@ internal class VoiceCoordinator(
 
     private fun checkStart(expected: Long, recordingId: String?) {
         if (recordingId != null && !recordingIntent.isRequested(recordingId)) throw HostFailure("operation_cancelled")
-        if (epoch.get() != expected || !host().isForeground()) throw HostFailure("stale_operation")
+        if (epoch.get() != expected || !host().isForeground()) throw HostFailure("operation_cancelled")
     }
 
     fun preferred(session: SessionHandle): String? = preferences.getString(selectionKey(session), null)
@@ -281,6 +294,7 @@ internal class VoiceCoordinator(
     private fun prepareOutput(turn: AudioTurn) {
         if (active !== turn || !host().isForeground()) throw CancellationException()
         routes.acquire(forCall = turn.handsFree)
+        if (turn.silenced || !host().isForeground()) throw CancellationException()
         turn.output = SpeechOutput(forCall = turn.handsFree) { value ->
             if (turn === active && !turn.playbackClaimed.get()) {
                 turn.playing = true
@@ -293,13 +307,18 @@ internal class VoiceCoordinator(
 
     private fun startMicrophone(turn: AudioTurn, mode: CaptureMode) {
         if (mode != CaptureMode.BARGE_IN) routes.acquire(forCall = turn.handsFree)
+        // An interruption may have arrived while Android was moving the route.
+        if (turn.silenced || !host().isForeground()) return
         val capture = GuardedCapture(SpeechCapture(mode))
         turn.capture = capture
         var frames = 0
-        turn.microphone = Microphone.start(onFrame = { pcm, echoControlled ->
-            if (turn !== active) return@start false
+        turn.microphone = Microphone.start(canStart = {
+            !turn.silenced && host().isForeground() &&
+                (turn.handsFree || activeRecordingId?.let(recordingIntent::isRequested) == true)
+        }, onFrame = { pcm, echoControlled ->
+            if (turn !== active || turn.silenced) return@start false
             val observation = capture.useIfOpen { it.acceptFrame(pcm, echoControlled) } ?: return@start false
-            if (turn !== active) return@start false
+            if (turn !== active || turn.silenced) return@start false
             val previous = turn.observation
             turn.observation = observation
             val signal = observation.signal
@@ -311,11 +330,15 @@ internal class VoiceCoordinator(
                 }
                 if (signal != SpeechSignal.NONE) queue.trySend { receiveSignal(turn, signal) }
             }
-            if (++frames % 3 == 0 && turn.output == null) updateLevel(observation.level)
+            if ((++frames % 3 == 0 || frames == 1) && turn.output == null) updateLevel(observation.level)
             signal == SpeechSignal.NONE || signal == SpeechSignal.START
         }, onFailure = {
-            queue.trySend { if (turn === active) fail(turn, "audio_failure") }
+            queue.trySend { if (turn === active && !turn.silenced) fail(turn, "audio_failure") }
         })
+        if (turn.microphone == null) {
+            turn.capture = null
+            capture.close()
+        } else if (turn.silenced) turn.microphone?.silence()
     }
 
     private fun interruptPlayback(turn: AudioTurn) {
@@ -443,9 +466,9 @@ internal class VoiceCoordinator(
     }
 
     // Audio device queries cross Binder. A level change does not change the route.
-    private fun updateRoutes() {
-        route = routes.current()
-        availableRoutes = routes.available().map { mapOf("id" to it.id, "name" to it.kind) }
+    private fun updateRoutes(current: String, available: List<AudioRoute>) {
+        route = current
+        availableRoutes = available.map { mapOf("id" to it.id, "name" to it.kind) }
         sendState()
     }
 

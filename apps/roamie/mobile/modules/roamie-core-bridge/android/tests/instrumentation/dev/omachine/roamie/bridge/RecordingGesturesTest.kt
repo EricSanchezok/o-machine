@@ -44,6 +44,16 @@ class RecordingGesturesTest {
         await("Open an empty, ready composer") { find("recording-control")?.isEnabled == true }
         assertFalse(microphoneActive())
 
+        // Keep the hangup control reachable while Android changes audio routes.
+        tap("voice-chat")
+        await("Could not enter voice chat") { find("start-call")?.isEnabled == true }
+        tap("start-call")
+        await("Hangup was unavailable during preparation") { find("end-call")?.isEnabled == true }
+        tap("end-call")
+        await("Hangup waited for the platform route timeout", 2_500) {
+            find("recording-control")?.isEnabled == true && !microphoneActive()
+        }
+
         // One timestamp must identify the entire gesture, including ACTION_CANCEL.
         // Separate adb input motionevent commands cannot preserve it.
         hold(slide = false)
