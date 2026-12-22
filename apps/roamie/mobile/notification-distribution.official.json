@@ -1,0 +1,16 @@
+{
+  "relayOrigins": [
+    "https://push.omachine.sanchezcloud.net"
+  ],
+  "android": {
+    "fcm": {
+      "appId": "1:912456129935:android:4c5791b4cf8a2867253ffa",
+      "projectId": "o-machine-roamie",
+      "senderId": "912456129935",
+      "apiKey": "AIzaSyDG2xdi6qF_h6Dhi0yJyECxQOb54wylYuo"
+    },
+    "huawei": {
+      "appId": "120406489"
+    }
+  }
+}

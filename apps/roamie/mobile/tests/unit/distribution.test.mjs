@@ -3,11 +3,16 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { parseDistribution, writeCatalog } from '../../plugins/notifications/distribution.cjs';
+import { configureAndroidSigning } from '../../plugins/android-signing.cjs';
+import {
+  parseDistribution,
+  readDistribution,
+  writeCatalog,
+} from '../../plugins/notifications/distribution.cjs';
 import { configureRepositories } from '../../plugins/notifications/index.cjs';
 import { configureManifest } from '../../plugins/notifications/manifest.cjs';
 
@@ -108,5 +113,79 @@ test('native catalog contains exactly the selected adapters and clears old ident
     assert.ok(!read('Distribution.kt').includes(fixture.oppo.appKey));
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('official distribution profile validates and fails closed when configured path is missing', () => {
+  const mobileRoot = resolve(import.meta.dirname, '../..');
+  const official = readDistribution(mobileRoot, {
+    OMACHINE_ROAMIE_NOTIFICATION_DISTRIBUTION: 'notification-distribution.official.json',
+  });
+  assert.deepEqual(official.relayOrigins, ['https://push.omachine.sanchezcloud.net']);
+  assert.deepEqual(Object.keys(official.android).sort(), ['fcm', 'huawei']);
+  assert.equal(official.android.fcm.projectId, 'o-machine-roamie');
+  assert.equal(official.android.huawei.appId, '120406489');
+
+  const scratch = mkdtempSync(join(tmpdir(), 'roamie-dist-env-'));
+  try {
+    assert.deepEqual(readDistribution(scratch, {}).android, {});
+    assert.throws(() =>
+      readDistribution(scratch, {
+        OMACHINE_ROAMIE_NOTIFICATION_DISTRIBUTION: 'missing-distribution.json',
+      }),
+    );
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('android release signing plugin injects env-backed signingConfig idempotently and fails closed', () => {
+  const gradle = `android {
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+        }
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
+        release {
+            signingConfig signingConfigs.debug
+            minifyEnabled true
+        }
+    }
+}
+`;
+  assert.equal(configureAndroidSigning(gradle, {}), gradle);
+  assert.throws(() =>
+    configureAndroidSigning(gradle, {
+      OMACHINE_ROAMIE_ANDROID_KEYSTORE_PATH: '/nonexistent/roamie.jks',
+      OMACHINE_ROAMIE_ANDROID_KEYSTORE_PASSWORD: 'secret-value',
+      OMACHINE_ROAMIE_ANDROID_KEY_ALIAS: 'roamie-release',
+    }),
+  );
+
+  const scratch = mkdtempSync(join(tmpdir(), 'roamie-signing-'));
+  try {
+    const ksPath = join(scratch, 'roamie-release.jks');
+    writeFileSync(ksPath, 'placeholder');
+    assert.throws(() =>
+      configureAndroidSigning(gradle, {
+        OMACHINE_ROAMIE_ANDROID_KEYSTORE_PATH: ksPath,
+      }),
+    );
+    const env = {
+      OMACHINE_ROAMIE_ANDROID_KEYSTORE_PATH: ksPath,
+      OMACHINE_ROAMIE_ANDROID_KEYSTORE_PASSWORD: 'canary-password-never-written',
+      OMACHINE_ROAMIE_ANDROID_KEY_ALIAS: 'roamie-release',
+    };
+    const once = configureAndroidSigning(gradle, env);
+    assert.equal(configureAndroidSigning(once, env), once);
+    assert.match(once, /release\s*\{[\s\S]*signingConfig signingConfigs\.release/);
+    assert.match(once, /System\.getenv\('OMACHINE_ROAMIE_ANDROID_KEYSTORE_PATH'\)/);
+    assert.ok(!once.includes('canary-password-never-written'));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
 });

@@ -30,6 +30,17 @@ fn daemon_cli_action_handles_version_flags_and_rejects_unknown_args() {
 fn scoped_daemon_manifest_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
     let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
     manifest.validate()?;
+    let default_origin = manifest
+        .config
+        .field("relay_origin")
+        .and_then(|field| field.default.as_ref())
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing default relay_origin")?;
+    assert_eq!(
+        parse_origin(default_origin).as_deref(),
+        Some(default_origin)
+    );
+    assert!(default_origin.starts_with("https://"));
     Ok(())
 }
 
