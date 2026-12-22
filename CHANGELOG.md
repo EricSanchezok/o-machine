@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+
+## [v0.1.4] - 2026-12-22
+
+### Features
+
+- **release**: wire official Roamie push distribution, Android signing, push-relay container, stdio MCP runtimes, and speech fixes (`d81cf92`)
+- **speech**: configure recognition and synthesis independently across clients (`1c53cde`)
+
+### Other Changes
+
+- link the O-Machine paper and citations to arXiv (#38) (`d434108`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.3...v0.1.4
 ## [v0.1.3] - 2026-12-22
 
 ### Features
