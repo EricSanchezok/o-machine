@@ -18,6 +18,7 @@ final class DeviceLifecycle: NSObject {
     private var running = false
     private var snapshotCovers: [UIView] = []
     private var backgroundCount = 0
+    private var microphonePromptOpen = false
     private var transition = 0
     private var permissionResume: CheckedContinuation<Void, Never>?
 
@@ -147,7 +148,9 @@ final class DeviceLifecycle: NSObject {
         if application != .inactive { finishPermissionTransition() }
         transition += 1
         let version = transition
-        if application != .foreground { voice.suspendAudio() }
+        if application != .foreground {
+            voice.suspendAudio(preservePermissionRequest: application == .inactive && microphonePromptOpen)
+        }
         Task {
             guard running, transition == version else { return }
             try? await host.update {
@@ -172,6 +175,9 @@ final class DeviceLifecycle: NSObject {
     func requireMicrophone() async throws {
         let before = backgroundCount
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            guard !microphonePromptOpen else { throw HostFailure.staleOperation }
+            microphonePromptOpen = true
+            defer { microphonePromptOpen = false }
             _ = await AVCaptureDevice.requestAccess(for: .audio)
             if running, Self.application == .inactive, Self.microphonePermitted, before == backgroundCount {
                 guard permissionResume == nil else { throw HostFailure.staleOperation }

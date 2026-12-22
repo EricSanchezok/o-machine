@@ -127,7 +127,7 @@ struct VoiceProbe {
         }
         let id = session.id().generation
         voice.recordingIntent.update("offline", active: true)
-        try await voice.command(generation: id, action: "dictation", argument: "offline")
+        try await voice.command(generation: id, action: "dictation", argument: "offline") {}
         try await voice.inbox.submit {}
         guard device.input != nil else { throw HostFailure.audioFailure }
         let starts = device.starts
@@ -177,10 +177,24 @@ struct VoiceProbe {
             throw HostFailure.audioTimeout
         }
 
+        do {
+            try await voice.command(generation: id, action: "hands_free", argument: "") {
+                // The system alert may preserve the initial intent, an explicit hangup cannot.
+                voice.suspendAudio(preservePermissionRequest: true)
+                try await voice.command(generation: id, action: "stop", argument: "") {
+                    fatalError("Hangup requested microphone access")
+                }
+            }
+            fatalError("A stale grant reopened a cancelled call")
+        } catch HostFailure.cancelled {}
+        try await voice.inbox.submit {}
+        precondition(device.starts == 0 && device.input == nil)
+        print("Hangup won over a late microphone grant")
+
         voice.recordingIntent.update("first", active: true)
         voice.recordingIntent.update("first", active: false)
         do {
-            try await voice.command(generation: id, action: "dictation", argument: "first")
+            try await voice.command(generation: id, action: "dictation", argument: "first") {}
             fatalError("Opened the microphone after a release")
         } catch HostFailure.cancelled { }
         precondition(device.starts == 0)
@@ -188,9 +202,9 @@ struct VoiceProbe {
         try await voice.preview(session, owner: "current", namespace: namespace, voice: speaker, chinese: true,
                                 revision: target.revision, synthesisSpeed: nil)
         precondition(previewOwner == "current")
-        try await voice.command(generation: id, action: "stop_preview", argument: "previous")
+        try await voice.command(generation: id, action: "stop_preview", argument: "previous") {}
         precondition(previewOwner == "current")
-        try await voice.command(generation: id, action: "stop_preview", argument: "current")
+        try await voice.command(generation: id, action: "stop_preview", argument: "current") {}
         precondition(previewOwner == nil)
         print("A pending voice sample stopped only for its requesting screen")
 
@@ -198,9 +212,11 @@ struct VoiceProbe {
                                                      revision: target.revision, synthesisSpeed: nil)
         let chinese = try await session.previewVoice(namespace: namespace, voice: speaker, chinese: true,
                                 revision: target.revision, synthesisSpeed: nil)
-        try await voice.command(generation: id, action: "hands_free", argument: "")
+        try await voice.command(generation: id, action: "hands_free", argument: "") {
+            voice.suspendAudio(preservePermissionRequest: true)
+        }
         try await waitUntil { device.input != nil }
-        try await voice.command(generation: id, action: "stop_preview", argument: "current")
+        try await voice.command(generation: id, action: "stop_preview", argument: "current") {}
         precondition(device.input != nil)
         try device.speak(english)
         try await waitUntil { device.outputs == 1 }
@@ -225,10 +241,10 @@ struct VoiceProbe {
         try await waitUntil { device.outputs > completedBlocks }
         precondition(device.starts == 4)
         print("Natural playback kept the same input for the next short answer")
-        try await voice.command(generation: id, action: "mute", argument: "")
+        try await voice.command(generation: id, action: "mute", argument: "") {}
         precondition(device.input == nil)
         print("Early end, late playback and interruption retained one recording")
-        try await voice.command(generation: id, action: "unmute", argument: "")
+        try await voice.command(generation: id, action: "unmute", argument: "") {}
         try await waitUntil { device.input != nil }
         device.onInterruption?()
         precondition(device.input == nil)
@@ -238,7 +254,7 @@ struct VoiceProbe {
         failure = nil
         let microphones = device.starts
         let beforeRead = device.outputs
-        try await voice.command(generation: id, action: "read", argument: event)
+        try await voice.command(generation: id, action: "read", argument: event) {}
         try await waitUntil { device.outputs > beforeRead }
         precondition(device.starts == microphones && device.input == nil)
         // A reply can have more than one phrase. Complete all queued buffers and
@@ -254,26 +270,26 @@ struct VoiceProbe {
         print("Manual playback left input closed after a system interruption")
 
         voice.recordingIntent.update("older", active: true)
-        try await voice.command(generation: id, action: "dictation", argument: "older")
+        try await voice.command(generation: id, action: "dictation", argument: "older") {}
         try await waitUntil { device.input != nil }
         voice.recordingIntent.update("older", active: false)
-        try await voice.command(generation: id, action: "cancel_recording", argument: "older")
+        try await voice.command(generation: id, action: "cancel_recording", argument: "older") {}
         try await waitUntil { device.input == nil }
         voice.recordingIntent.update("current", active: true)
         voice.recordingIntent.update("older", active: false)
-        try await voice.command(generation: id, action: "dictation", argument: "current")
+        try await voice.command(generation: id, action: "dictation", argument: "current") {}
         try await waitUntil { device.input != nil }
         try device.speak(chinese, stopOnSilence: false)
         try await voice.inbox.submit {}
         for action in ["finish_recording", "cancel_recording"] {
             do {
-                try await voice.command(generation: id, action: action, argument: "older")
+                try await voice.command(generation: id, action: action, argument: "older") {}
                 fatalError("A stale command affected the current capture")
             } catch HostFailure.cancelled { }
             precondition(device.input != nil)
         }
         voice.recordingIntent.update("current", active: false)
-        try await voice.command(generation: id, action: "finish_recording", argument: "current")
+        try await voice.command(generation: id, action: "finish_recording", argument: "current") {}
         try await waitUntil { device.input == nil }
         for _ in 0..<400 {
             if try await session.snapshot().voice.mode == nil { break }

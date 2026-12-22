@@ -60,7 +60,8 @@ final class VoiceCoordinator {
         preferences.set(namespace, forKey: selectionKey(session))
     }
 
-    func command(generation id: String, action: String, argument: String) async throws {
+    func command(generation id: String, action: String, argument: String,
+                 requireMicrophone: @MainActor () async throws -> Void) async throws {
         let session = try host.session(id)
         switch action {
         case "mute", "stop", "cancel":
@@ -99,11 +100,12 @@ final class VoiceCoordinator {
                 }
             }
         default:
-            try await start(session, action: action, argument: argument)
+            try await start(session, action: action, argument: argument, requireMicrophone: requireMicrophone)
         }
     }
 
-    private func start(_ session: SessionHandle, action: String, argument: String) async throws {
+    private func start(_ session: SessionHandle, action: String, argument: String,
+                       requireMicrophone: @MainActor () async throws -> Void) async throws {
         let request: VoiceAction
         let pushToTalk = action == "dictation" || action == "audio_message"
         let conversation = action == "hands_free" || action == "unmute"
@@ -118,6 +120,10 @@ final class VoiceCoordinator {
 
         let attempt = UUID()
         epoch = attempt
+        if conversation || pushToTalk {
+            try await requireMicrophone()
+            try checkStart(attempt, session: session, recordingId: pushToTalk ? argument : nil)
+        }
         let service = action == "audio_message" ? nil : try await session.resolveSpeech(preferred: preferred(session))
         try await inbox.submit { [self] in
             try checkStart(attempt, session: session, recordingId: pushToTalk ? argument : nil)
@@ -132,6 +138,7 @@ final class VoiceCoordinator {
                 try? await session.voice(action: .interrupt)
                 throw HostFailure.cancelled
             }
+            if action == "hands_free" { device.stop(resetRoute: true) }
             activeRecordingId = pushToTalk ? argument : nil
             generation = session.id().generation
             namespace = service?.namespace
@@ -315,7 +322,8 @@ final class VoiceCoordinator {
                     await self.fail(HostFailure.audioFailure)
                 }
             }
-        } catch { throw HostFailure.audioFailure }
+        } catch is CallOutputLost { throw HostFailure.audioOutputLost }
+        catch { throw HostFailure.audioFailure }
         sendState()
     }
 
@@ -420,9 +428,9 @@ final class VoiceCoordinator {
         sendState()
     }
 
-    func suspendAudio(error: HostFailure? = nil) {
+    func suspendAudio(error: HostFailure? = nil, preservePermissionRequest: Bool = false) {
         let interrupted = recordingIntent.clear()
-        epoch = UUID()
+        if !preservePermissionRequest { epoch = UUID() }
         let previous = generation
         generation = nil
         activeRecordingId = nil

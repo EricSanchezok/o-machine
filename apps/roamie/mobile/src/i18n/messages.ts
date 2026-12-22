@@ -417,8 +417,12 @@ export const messages = {
 
   // Voice controls
   audioInterrupted: [
-    'Audio paused. When you’re ready, start speaking again.',
-    '音频已中断。准备好后，可重新开始对话。',
+    'Audio stopped. Start again when you’re ready.',
+    '音频已中断，准备好后可以重新开始。',
+  ],
+  audioOutputLost: [
+    'Voice chat ended because your audio device disconnected.',
+    '音频设备已断开，语音对话已结束。',
   ],
   audioTimeout: ['I didn’t hear you. Tap to try again.', '没有听到说话声，轻点可重新开始。'],
   speechProvider: ['Speech service', '语音服务'],

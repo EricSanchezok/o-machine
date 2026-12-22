@@ -22,6 +22,7 @@ struct AudioProbe {
             try detect(rate: rate, speech: speech)
         }
         try playback()
+        try routeChanges()
         print("Speech endpointing, interrupted input and playback buffers passed")
     }
 
@@ -67,6 +68,31 @@ struct AudioProbe {
         precondition(utterance.count == 44 + elapsedMs * 32 && elapsedMs >= 900)
         input.discard()
         print("Converted", Int(rate), "Hz into", frames, "frames")
+    }
+
+    private static func routeChanges() throws {
+        let builtIn = [AudioRoute(id: "auto", name: "auto"), AudioRoute(id: "speaker", name: "speaker")]
+        let wired = builtIn + [AudioRoute(id: "earbuds", name: "wired")]
+        func expectLoss(_ choice: CallOutput, _ ports: [AudioRoute], connected: Bool) throws {
+            var output = choice
+            do {
+                _ = try output.resume(available: ports, accessoryConnected: connected)
+                fatalError("Lost call output silently fell back to speaker")
+            } catch is CallOutputLost {}
+        }
+        var output = CallOutput()
+        _ = try output.resume(available: wired, accessoryConnected: true)
+        try expectLoss(output, builtIn, connected: false)
+        output = CallOutput()
+        _ = try output.resume(available: builtIn, accessoryConnected: false)
+        output.observeAccessory()
+        try expectLoss(output, builtIn, connected: false)
+        output.select("earbuds", accessoryConnected: true)
+        try expectLoss(output, builtIn + [AudioRoute(id: "other", name: "bluetooth")], connected: true)
+        output.select("speaker", accessoryConnected: true)
+        output.observeAccessory()
+        let selected = try output.resume(available: builtIn, accessoryConnected: false)
+        precondition(selected == "speaker")
     }
 
     private static func playback() throws {

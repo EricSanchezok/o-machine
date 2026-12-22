@@ -58,6 +58,8 @@ export function failureTitle(error: unknown) {
       return 'voiceError';
     case 'audio_interrupted':
       return 'audioInterrupted';
+    case 'audio_output_lost':
+      return 'audioOutputLost';
     case 'audio_timeout':
       return 'audioTimeout';
     case 'recording_not_ready':

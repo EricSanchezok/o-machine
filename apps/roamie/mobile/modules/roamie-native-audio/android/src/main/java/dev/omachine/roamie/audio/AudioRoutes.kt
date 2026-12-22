@@ -31,7 +31,7 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
     private var automaticSpeaker = false
     private var previousMode = AudioManager.MODE_NORMAL
     private var previousSpeaker = false
-    private var preferred: String? = null
+    private var output = CallOutput()
     private val changes = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) {
             if (focus != null) updates.trySend(Unit)
@@ -85,9 +85,12 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
     private fun readRoutes(): RouteSnapshot? {
         val owner = focus ?: return null
         if (!callActive) return null
-        if (automaticSpeaker && hasPrivateOutput()) {
-            automaticSpeaker = false
-            restoreRoute()
+        if (hasPrivateOutput()) {
+            output.observeAccessory()
+            if (automaticSpeaker) {
+                automaticSpeaker = false
+                restoreRoute()
+            }
         }
         return RouteSnapshot(owner, current(), available())
     }
@@ -120,7 +123,7 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
                 manager.isSpeakerphoneOn = id == "speaker"
             }
         }
-        preferred = id
+        output.select(id, id == "auto" && hasPrivateOutput())
         updates.trySend(Unit)
     }
 
@@ -140,6 +143,7 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
         check(manager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
         focus = request
         try {
+            manager.registerAudioDeviceCallback(changes, handler)
             callActive = forCall
             if (forCall) {
                 manager.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -150,11 +154,11 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
                     manager.addOnCommunicationDeviceChangedListener(main, listener)
                     stopObservingDevice = { manager.removeOnCommunicationDeviceChangedListener(listener) }
                 }
-                val choice = preferred?.takeIf { id -> available().any { it.id == id } }
-                if (choice != null) select(choice) else preferSpeakerIfAlone()
+                val connected = hasPrivateOutput()
+                val choice = output.resume(available(), connected)
+                if (choice != null) select(choice) else if (!connected) preferSpeaker()
+                updates.trySend(Unit)
             }
-            manager.registerAudioDeviceCallback(changes, handler)
-            if (forCall) updates.trySend(Unit)
         } catch (failure: Exception) {
             release()
             throw failure
@@ -162,8 +166,7 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
     }
 
     @Suppress("DEPRECATION")
-    private fun preferSpeakerIfAlone() {
-        if (hasPrivateOutput()) return
+    private fun preferSpeaker() {
         if (Build.VERSION.SDK_INT >= 31) {
             val speaker = manager.availableCommunicationDevices.firstOrNull { kind(it) == "speaker" }
             if (speaker != null) automaticSpeaker = manager.setCommunicationDevice(speaker)
@@ -200,6 +203,6 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
     @Synchronized
     fun reset() {
         release()
-        preferred = null
+        output = CallOutput()
     }
 }

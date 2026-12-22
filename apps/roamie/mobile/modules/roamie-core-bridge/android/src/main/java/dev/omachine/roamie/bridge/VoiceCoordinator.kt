@@ -7,6 +7,7 @@ package dev.omachine.roamie.bridge
 import android.app.Application
 import dev.omachine.roamie.audio.AudioRoute
 import dev.omachine.roamie.audio.AudioRoutes
+import dev.omachine.roamie.audio.CallOutputLost
 import dev.omachine.roamie.audio.Microphone
 import dev.omachine.roamie.audio.SpeechOutput
 import java.util.concurrent.atomic.AtomicBoolean
@@ -134,6 +135,7 @@ internal class VoiceCoordinator(
                 host().refreshPermissions()
                 checkStart(expected, recordingId)
                 session.voice(start)
+                if (command == "hands_free") routes.reset()
                 activeRecordingId = recordingId
                 generation = id
                 selected = speech?.namespace
@@ -402,8 +404,11 @@ internal class VoiceCoordinator(
         }
     }
 
-    private fun failureCode(error: Exception): String =
-        if (error is BridgeException.Failed) error.failure.code.name.lowercase() else "audio_failure"
+    private fun failureCode(error: Exception): String = when (error) {
+        is BridgeException.Failed -> error.failure.code.name.lowercase()
+        is CallOutputLost -> "audio_output_lost"
+        else -> "audio_failure"
+    }
 
     private suspend fun fail(turn: AudioTurn?, code: String) {
         activeRecordingId = null

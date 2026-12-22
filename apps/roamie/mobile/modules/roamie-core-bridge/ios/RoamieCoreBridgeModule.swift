@@ -242,11 +242,9 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
         Function("updateRecordingIntent") { (id: String, active: Bool) in self.recordingIntent.update(id, active: active) }
         AsyncFunction("voice") { (generation: String, command: String, argument: String, promise: Promise) in
             self.perform(promise) { device in
-                if ["hands_free", "dictation", "audio_message", "unmute"].contains(command) {
-                    _ = try device.runtime.session(generation)
+                try await device.voice.command(generation: generation, action: command, argument: argument) {
                     try await device.lifecycle.requireMicrophone()
                 }
-                try await device.voice.command(generation: generation, action: command, argument: argument)
                 return nil
             }
         }
