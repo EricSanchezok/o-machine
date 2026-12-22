@@ -33,6 +33,7 @@ The QR and paste flows present the same review. If camera permission is denied, 
 - Open a Bot to follow execution, scroll earlier history or send an instruction. Back ends observation and keeps the directory search or archive selection. The directory refreshes visible entries from newer roster observations without reordering them. Foreground cancellation identifies a turn. Bot stop targets the selected Bot's current work at dispatch. A pending confirmation expires on an observed change of name, status, connection or opening. The server does not provide atomic compare-and-stop. Permanent closure has a separate confirmation with the Bot name. A closed conversation remains readable. Keep local drafts or unconfirmed instructions available for copying and explicit local discard.
 - Tap the microphone to review what will be sent and start, cancel or finish a recording with separate controls. Granting microphone access does not start recording. After permission is granted, holding the microphone also works. Release to send, or slide up to cancel. Dictation sends text, while original audio retains a voice message. Both modes have a 30-second limit. A silent or interrupted capture is discarded.
 - Tap the phone at the top to open voice chat. The shield opens Voice privacy. Tap Start talking to request microphone access and begin. The call and its collapsed strip share one status. Speaking over a reply stops local playback. The server may still be working.
+- Open Speech settings to hear the current voice. Search by displayed name or voice ID, preview a choice and adjust speed where supported. Selecting a voice leaves it as a draft until confirmation. Service details show which directions are available. Dictation uses recognition, reading uses synthesis, and voice chat requires both. Sending an original audio message requires neither. Configure [providers and credentials](../../../extensions/speech/README.md) on the machine.
 - In a service, select the instance before an operation. Show intended and current values, machine name and shared impact for settings. Read current values again before applying changes. On conflict, show the new value. On an uncertain response, check the result before proposing another write.
 
 The directory resolves extensions and remote services from live Control metadata. The bridge accepts a closed set of typed operations and checks the selected namespace, contract and action on every call. An unknown contract opens a read-only page. Its declared actions are available on request when present. A Data-only pairing cannot open management operations. An individual service refusal leaves other permissions and the pairing intact.
@@ -41,7 +42,7 @@ Device and Bot directories keep unique names short. Missing or repeated names ca
 
 | Area | Available actions | Write protection |
 | --- | --- | --- |
-| Machine | Select the default route or model, override or inherit the Bot model, preview and select a shared voice | Confirm the machine, recheck the original value, patch one field and read back. Configuration has no server-side compare-and-set. |
+| Machine | Select the default route or model, override or inherit the Bot model, preview and select a shared voice and supported speed | Confirm the machine, recheck the original settings, patch only changed fields and read back. Configuration has no server-side compare-and-set. |
 | To-do | Browse by Bot, edit the title, note and status | Supply the list revision. Preserve references and leave the edit open on conflict. |
 | Schedule | Browse active and paused jobs, pause or resume an ordinary job | Recheck the identifier, update time, status and owner. Managed jobs are read-only. |
 | Memory | Browse recent entries, search and inspect | No impersonation or historical reads |
@@ -142,7 +143,9 @@ Run the [native photo tests](modules/roamie-core-bridge/android/tests/instrument
 adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.PhotoPreviewTest dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-The optional [live speech check](tests/e2e/android_speech.py) uses the same test APK. Point `om` at a disposable OMS with Speech and a working model. Reverse its port and pipe a short-lived full-plane invitation to the runner. The two fixed voice previews and a synthetic turn use provider quota. The runner requires explicit measurements for both recognition passes, playback and interruption. A skipped test cannot satisfy it. Keep production credentials, invitations and recordings out of test assets.
+The optional [live speech check](tests/e2e/android_speech.py) uses the same test APK. Point `om` at a disposable OMS with a single Speech service. Reverse its port and pipe a short-lived full-plane invitation to the runner. Keep production credentials, invitations and recordings out of test assets.
+
+Use `--preview-only` to check the selected voice, audio format and unchanged revision with synthesis alone. Omit the flag to test the complete conversation with a bilingual voice, recognition and a working model. The two fixed preview phrases and a synthetic turn use provider quota. The full runner requires measurements for both recognition passes, playback and interruption. A skipped test cannot satisfy it.
 
 ```sh
 adb -s "$serial" reverse tcp:49372 tcp:49372

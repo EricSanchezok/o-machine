@@ -111,6 +111,8 @@ declare class CoreBridge extends NativeModule<Events> {
     namespace: string,
     voice: string,
     chinese: boolean,
+    revision: string,
+    synthesisSpeed: number | null,
   ): Promise<void>;
   touchFeedback(kind: 'hold' | 'threshold'): void;
   copyText(text: string): Promise<void>;

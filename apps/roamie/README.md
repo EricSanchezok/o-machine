@@ -180,6 +180,8 @@ Drop the session to end local interaction. Use `remove_pairing` to delete the ac
 
 Compare `version().projections` only within a session. Read `environment()`, `voice_snapshot()`, `avatar_intent()`, `history_progress()` and `active_trajectories()` independently. Borrow a window from `messages()` or `outbox_entries()` without cloning all rows. After a notification gap, `snapshot()` returns the full view. Use the [conversation view](#render-the-paired-channel) to reconcile pending messages with live echoes.
 
+Resolve [Speech](../../extensions/speech/README.md) from the session's Control directory before starting an operation. Inspect each direction separately. [Shared preferences](core/src/runtime/speech/settings.rs) compare the active and saved revisions and restrict phone edits to the advertised controls. [The runtime integration suite](core/tests/integration/runtime/speech/mod.rs) exercises that path through a supervised configuration and live gateway.
+
 Execute each [voice effect](core/src/contract/voice.rs) once and return native completions with the original operation ID. Transcripts and recordings return enqueue receipts. A hands-free turn may use [confirmed send evidence](../../docs/decisions/0074-roamie-reply-attribution.md) for an unquoted reply. Expire an unanswered wait using its local message ID. Only an explicit host policy can continue playback outside the foreground, and that playback cannot reopen the microphone.
 
 ## Notification enrollment and navigation

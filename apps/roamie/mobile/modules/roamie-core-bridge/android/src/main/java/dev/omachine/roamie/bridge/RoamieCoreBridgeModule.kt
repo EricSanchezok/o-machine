@@ -377,8 +377,9 @@ class RoamieCoreBridgeModule : Module() {
             deviceOperation { host.withSession(generation) { speech.select(it, namespace) } }
         }
         AsyncFunction("previewVoice") Coroutine {
-                generation: String, owner: String, namespace: String, voice: String, chinese: Boolean ->
-            deviceOperation { speech.preview(generation, owner, namespace, voice, chinese) }
+                generation: String, owner: String, namespace: String, voice: String, chinese: Boolean,
+                revision: String, synthesisSpeed: Double? ->
+            deviceOperation { speech.preview(generation, owner, namespace, voice, chinese, revision, synthesisSpeed) }
         }
         AsyncFunction("copyText") Coroutine { text: String ->
             withContext(Dispatchers.Main) {

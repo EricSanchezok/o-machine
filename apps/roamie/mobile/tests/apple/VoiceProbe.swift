@@ -147,7 +147,16 @@ struct VoiceProbe {
     private static func exercise(_ session: SessionHandle, _ voice: VoiceCoordinator,
                                  _ device: VirtualDevice) async throws {
         let id = session.id().generation
-        let namespace = try await session.resolveSpeech(preferred: nil)
+        let target = try await session.resolveSpeech(preferred: nil)
+        let namespace = target.namespace
+        let directory = try await session.screenAction(request: #"{"action":"speech_directory"}"#)
+        guard let profile = try JSONSerialization.jsonObject(with: Data(directory.utf8)) as? [String: Any],
+              let selected = profile["selected"] as? [String: Any],
+              selected["namespace"] as? String == namespace,
+              selected["revision"] as? String == target.revision,
+              let speaker = selected["voice"] as? String, !speaker.isEmpty else {
+            throw HostFailure.audioFailure
+        }
         var failure: String?
         var previewOwner: String?
         voice.publish = { state in
@@ -174,7 +183,8 @@ struct VoiceProbe {
         } catch HostFailure.cancelled { }
         precondition(device.starts == 0)
 
-        try await voice.preview(session, owner: "current", namespace: namespace, voice: "Cherry", chinese: true)
+        try await voice.preview(session, owner: "current", namespace: namespace, voice: speaker, chinese: true,
+                                revision: target.revision, synthesisSpeed: nil)
         precondition(previewOwner == "current")
         try await voice.command(generation: id, action: "stop_preview", argument: "previous")
         precondition(previewOwner == "current")
@@ -182,8 +192,10 @@ struct VoiceProbe {
         precondition(previewOwner == nil)
         print("A pending voice sample stopped only for its requesting screen")
 
-        let english = try await session.previewVoice(namespace: namespace, voice: "Ethan", chinese: false)
-        let chinese = try await session.previewVoice(namespace: namespace, voice: "Cherry", chinese: true)
+        let english = try await session.previewVoice(namespace: namespace, voice: speaker, chinese: false,
+                                                     revision: target.revision, synthesisSpeed: nil)
+        let chinese = try await session.previewVoice(namespace: namespace, voice: speaker, chinese: true,
+                                revision: target.revision, synthesisSpeed: nil)
         try await voice.command(generation: id, action: "hands_free", argument: "")
         try await waitUntil { device.input != nil }
         try await voice.command(generation: id, action: "stop_preview", argument: "current")

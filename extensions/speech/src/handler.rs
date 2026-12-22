@@ -17,12 +17,13 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::{
+    config::{self, Route, Synthesis},
     contract::{
         ACTIONS, INTERFACE, MAX_TEXT_CHARACTERS, PREVIEW, PreviewLanguage, PreviewRequest,
-        RECOGNIZE, RecognitionRequest, STATUS, SYNTHESIZE, SpeechStatus, SynthesisRequest,
-        SynthesizedAudio, Transcript, valid_utterance,
+        RECOGNIZE, RecognitionRequest, STATUS, SYNTHESIZE, SynthesisRequest, SynthesizedAudio,
+        Transcript, valid_utterance,
     },
-    provider::{DashScope, RECOGNITION_MODEL, SYNTHESIS_MODEL, VOICES},
+    providers::Providers,
     readings::ActiveReadings,
     wave,
 };
@@ -32,7 +33,7 @@ type Result<T> = std::result::Result<T, ExtensionHandlerError>;
 pub struct SpeechService {
     source: Source,
     namespace: String,
-    provider: DashScope,
+    providers: Providers,
     permits: Semaphore,
     readings: ActiveReadings,
 }
@@ -44,7 +45,7 @@ impl SpeechService {
         Ok(Self {
             source,
             namespace,
-            provider: DashScope::new()?,
+            providers: Providers::new()?,
             permits: Semaphore::new(3),
             readings: ActiveReadings::default(),
         })
@@ -81,43 +82,19 @@ impl SpeechService {
         if namespace != self.namespace || !ACTIONS.contains(&action) {
             return Err(ExtensionHandlerError::not_found("Unknown Speech operation"));
         }
-        let voice = config
-            .values
-            .get("voice")
-            .map_or(Some(VOICES[0]), Value::as_str)
-            .filter(|voice| VOICES.contains(voice))
-            .ok_or_else(|| {
-                ExtensionHandlerError::invalid_argument("Choose a supported shared voice")
-            })?;
-        let key = config
-            .secrets
-            .get("api_key")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty());
         if action == STATUS {
             if payload != json!({}) {
                 return Err(invalid_request());
             }
-            return encode(SpeechStatus {
-                configured: key.is_some(),
-                revision: config.revision,
-                voice: voice.to_owned(),
-                voices: VOICES.map(String::from).to_vec(),
-                provider: "DashScope".into(),
-                recognition_model: RECOGNITION_MODEL.into(),
-                synthesis_model: SYNTHESIS_MODEL.into(),
-            });
+            return encode(config::status(config));
         }
-        let key = key.ok_or_else(|| {
-            ExtensionHandlerError::new("not_configured", "Set the Speech API key in OMS")
-        })?;
         let _permit = self
             .permits
             .try_acquire()
             .map_err(|_| ExtensionHandlerError::unavailable("Speech is busy"))?;
         tokio::time::timeout(
             Duration::from_secs(28),
-            self.perform(action, payload, key, voice, config.revision, &actor.label()),
+            self.perform(action, payload, config, &actor.label()),
         )
         .await
         .map_err(|_| ExtensionHandlerError::unavailable("Speech request timed out"))?
@@ -127,9 +104,7 @@ impl SpeechService {
         &self,
         action: &str,
         payload: Value,
-        key: &str,
-        voice: &str,
-        revision: u64,
+        config: &ExtensionConfigSnapshot,
         actor: &str,
     ) -> Result<Value> {
         let (bytes, voice, revision) = match action {
@@ -138,7 +113,16 @@ impl SpeechService {
                 let bytes = wave::decode(&request.wave_base64, wave::MAX_CAPTURE_BYTES)
                     .map_err(|_| invalid_request())?;
                 wave::check_capture(&bytes).map_err(|_| invalid_request())?;
-                let text = self.provider.recognize(key, &request.wave_base64).await?;
+                let recognition = Route::recognition(config);
+                let text = self
+                    .providers
+                    .recognize(
+                        recognition.connection()?,
+                        recognition.model,
+                        &request.wave_base64,
+                        bytes,
+                    )
+                    .await?;
                 return encode(Transcript { text });
             }
             SYNTHESIZE => {
@@ -146,23 +130,42 @@ impl SpeechService {
                 if !valid_utterance(&request.text) {
                     return Err(invalid_request());
                 }
-                let selected = self.readings.select_voice(
+                let synthesis = Synthesis::resolve(config);
+                let part = self.readings.begin_part(
                     actor,
                     request.reading,
                     request.revision,
-                    revision,
-                    voice,
+                    config.revision,
+                    synthesis.plan(),
                 )?;
                 let bytes = self
-                    .provider
-                    .synthesize(key, &selected.voice, &request.text)
+                    .providers
+                    .synthesize(&part.plan, synthesis.route.connection()?.key, &request.text)
                     .await?;
-                (bytes, selected.complete()?, request.revision)
+                (bytes, part.complete()?, request.revision)
             }
             PREVIEW => {
                 let request: PreviewRequest = decode(payload)?;
-                if !VOICES.contains(&request.voice.as_str()) {
+                let synthesis = Synthesis::resolve(config);
+                if request
+                    .revision
+                    .is_some_and(|revision| revision != config.revision)
+                {
+                    return Err(ExtensionHandlerError::new(
+                        "revision_changed",
+                        "Refresh Speech settings before previewing",
+                    ));
+                }
+                if !synthesis.voices.contains(&request.voice) {
                     return Err(invalid_request());
+                }
+                let mut plan = synthesis.plan()?;
+                plan.voice = request.voice;
+                if let Some(speed) = request.synthesis_speed {
+                    if plan.speed.is_none() || !crate::valid_synthesis_speed(speed) {
+                        return Err(invalid_request());
+                    }
+                    plan.speed = Some(speed);
                 }
                 let sample = match request.language {
                     PreviewLanguage::En => {
@@ -172,13 +175,11 @@ impl SpeechService {
                         "你好，这是我的声音。今天我们一起做点什么呢？"
                     }
                 };
-                (
-                    self.provider
-                        .synthesize(key, &request.voice, sample)
-                        .await?,
-                    request.voice,
-                    revision,
-                )
+                let bytes = self
+                    .providers
+                    .synthesize(&plan, synthesis.route.connection()?.key, sample)
+                    .await?;
+                (bytes, plan.voice, config.revision)
             }
             _ => return Err(invalid_request()),
         };
@@ -226,25 +227,63 @@ fn invalid_request() -> ExtensionHandlerError {
 fn actions() -> Vec<ControlActionSpec> {
     let schema = |keys: &[&str], properties: Value| {
         json!({
-            "type":"object", "properties":properties, "required":keys, "additionalProperties":false
+            "type": "object", "properties": properties,
+            "required": keys, "additionalProperties": false
         })
     };
+    let revision = json!({"type": "integer", "minimum": 0});
+    let recognition = schema(
+        &["wave_base64"],
+        json!({
+            "wave_base64": {"type": "string", "maxLength": wave::MAX_CAPTURE_BYTES.div_ceil(3) * 4}
+        }),
+    );
+    let reading = schema(
+        &["id", "index", "count"],
+        json!({
+            "id": {"type": "string", "pattern": "^[0-9a-fA-F]{32}$"},
+            "index": {"type": "integer", "minimum": 0, "maximum": crate::MAX_READING_PARTS - 1},
+            "count": {"type": "integer", "minimum": 1, "maximum": crate::MAX_READING_PARTS}
+        }),
+    );
+    let synthesis = schema(
+        &["text", "revision"],
+        json!({
+            "text": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT_CHARACTERS},
+            "revision": revision,
+            "reading": reading
+        }),
+    );
+    let preview = schema(
+        &["voice", "language"],
+        json!({
+            "voice": {"type": "string", "minLength": 1, "maxLength": crate::MAX_VOICE_BYTES},
+            "language": {"type": "string", "enum": ["en", "zh-Hans"]},
+            "revision": revision,
+            "synthesis_speed": {
+                "type": "number",
+                "minimum": crate::MIN_SYNTHESIS_SPEED,
+                "maximum": crate::MAX_SYNTHESIS_SPEED
+            }
+        }),
+    );
     vec![
-        ControlActionSpec::new(STATUS, "Inspect the loaded voice, revision, readiness and voice choices")
-            .with_input_schema(schema(&[], json!({}))),
-        ControlActionSpec::new(RECOGNIZE, "Recognize at most 30 seconds of 16 kHz mono PCM16 WAVE")
-            .with_input_schema(schema(&["wave_base64"], json!({"wave_base64":{"type":"string","maxLength":wave::MAX_CAPTURE_BYTES.div_ceil(3)*4}}))),
-        ControlActionSpec::new(SYNTHESIZE, "Synthesize one utterance using the loaded voice")
-            .with_input_schema(schema(&["text", "revision"], json!({
-                "text": {"type":"string", "minLength":1, "maxLength":MAX_TEXT_CHARACTERS},
-                "revision": {"type":"integer", "minimum":0},
-                "reading": schema(&["id","index","count"], json!({
-                    "id": {"type":"string","pattern":"^[0-9a-fA-F]{32}$"},
-                    "index": {"type":"integer", "minimum":0, "maximum":crate::MAX_READING_PARTS-1},
-                    "count": {"type":"integer", "minimum":1, "maximum":crate::MAX_READING_PARTS}
-                }))
-            }))),
+        ControlActionSpec::new(
+            STATUS,
+            "Inspect the loaded voice, revision, readiness and voice choices",
+        )
+        .with_input_schema(schema(&[], json!({}))),
+        ControlActionSpec::new(
+            RECOGNIZE,
+            "Recognize at most 30 seconds of 16 kHz mono PCM16 WAVE",
+        )
+        .with_input_schema(recognition),
+        ControlActionSpec::new(
+            SYNTHESIZE,
+            "Synthesize one utterance using the loaded voice",
+        )
+        .with_input_schema(synthesis),
         ControlActionSpec::new(PREVIEW, "Hear a sample without changing the shared voice")
-            .with_input_schema(schema(&["voice", "language"], json!({"voice":{"type":"string","enum":VOICES},"language":{"type":"string","enum":["en","zh-Hans"]}}))),
+            .with_input_schema(preview),
     ]
 }

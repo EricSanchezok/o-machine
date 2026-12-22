@@ -14,6 +14,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -31,7 +32,15 @@ class SpeechConversationTest {
         override fun dispatch(request: AudioRequest) { effects.trySend(request.effect) }
     }
 
-    @Test fun recognizesAndInterruptsCommittedReply() {
+    @Test fun previewsCurrentVoice() = withSpeechSession { session, target, voice ->
+        val wave = session.previewVoice(target.namespace, voice, false, target.revision, null)
+        assertTrue(wave.size > 44)
+        assertEquals(24_000, ByteBuffer.wrap(wave).order(ByteOrder.LITTLE_ENDIAN).getInt(24))
+        assertEquals(target.revision, session.resolveSpeech(target.namespace).revision)
+        report("preview_samples", (wave.size - 44) / 2L)
+    }
+
+    private fun withSpeechSession(checkSpeech: suspend (SessionHandle, ResolvedSpeech, String) -> Unit) {
         val invitation = File(context.cacheDir, "speech-test-invitation")
         val required = InstrumentationRegistry.getArguments().getString("requireSpeech") == "1"
         if (required) assertTrue("Missing test invitation", invitation.isFile)
@@ -52,7 +61,15 @@ class SpeechConversationTest {
                 worker.pair(uri, MobilePlatform.ANDROID, "Speech test").use { pairing ->
                     try {
                         worker.activate(pairing).use { session ->
-                            withTimeout(90_000) { converse(session) }
+                            withTimeout(90_000) {
+                                while (session.snapshot().environment.data != ConnectionState.CONNECTED) delay(50)
+                                val target = session.resolveSpeech(null)
+                                val directory = session.screenAction("""{"action":"speech_directory"}""")
+                                val selected = JSONObject(directory).getJSONObject("selected")
+                                assertEquals(target.namespace, selected.getString("namespace"))
+                                assertEquals(target.revision, selected.getString("revision"))
+                                checkSpeech(session, target, selected.getString("voice"))
+                            }
                         }
                     } finally { worker.removePairing(pairing) }
                 }
@@ -64,11 +81,10 @@ class SpeechConversationTest {
         }
     }
 
-    private suspend fun converse(session: SessionHandle) {
-        while (session.snapshot().environment.data != ConnectionState.CONNECTED) delay(50)
-        val speech = session.resolveSpeech(null)
-        val english = session.previewVoice(speech, "Ethan", false)
-        val chinese = session.previewVoice(speech, "Cherry", true)
+    @Test fun recognizesAndInterruptsCommittedReply() = withSpeechSession { session, target, voice ->
+        val speech = target.namespace
+        val english = session.previewVoice(speech, voice, false, target.revision, null)
+        val chinese = session.previewVoice(speech, voice, true, target.revision, null)
         session.voice(VoiceAction.Start(VoiceInteractionMode.HANDS_FREE, VoiceInputFormat.DICTATION))
         val first = effects.receive() as VoiceEffect.StartCapture
         val utterance = detect(english, CaptureMode.HANDS_FREE) {

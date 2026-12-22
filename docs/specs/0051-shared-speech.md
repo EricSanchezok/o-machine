@@ -3,6 +3,8 @@
 Artifact-Version: 1
 Status: Approved
 
+The [provider contract](0056-speech-providers.md) extends the original service with independent recognition and synthesis settings. The capture, interruption and turn rules here still apply.
+
 ## Intent
 
 Let authorized clients use one speech provider configuration and one voice on a machine. Preserve a single conversational history and allow a person to interrupt the phone's playback naturally.

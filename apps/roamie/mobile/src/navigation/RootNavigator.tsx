@@ -370,7 +370,7 @@ function ConversationNavigator({
           />
         );
       case 'speech':
-        return <SpeechSettings home={home} back={back} />;
+        return <SpeechSettings home={home} visible={visible && !sharing} back={back} />;
       case 'voice':
         return (
           <VoiceScreen
@@ -395,7 +395,14 @@ function ConversationNavigator({
         }
         if ('service' in route) {
           if (serviceKind(route.service) === 'speech')
-            return <SpeechSettings home={home} back={back} instance={route.service.namespace} />;
+            return (
+              <SpeechSettings
+                home={home}
+                visible={visible && !sharing}
+                back={back}
+                instance={route.service.namespace}
+              />
+            );
           return (
             <ServiceScreen
               generation={generation}

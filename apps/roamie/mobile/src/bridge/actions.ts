@@ -36,7 +36,10 @@ export type ScreenActions = {
     { settings: ModelSettings; confirmed: boolean },
   ];
   speech_directory: [{ preferred: string | null }, SpeechDirectory];
-  change_shared_voice: [{ namespace: string; revision: string; voice: string }, SpeechProfile];
+  change_shared_voice: [
+    { namespace: string; revision: string; voice: string; synthesis_speed: number | null },
+    SpeechProfile,
+  ];
   context: [undefined, { usage_percent: number | null; has_compacted_history: boolean }];
 };
 

@@ -175,17 +175,24 @@ export type AudioState = {
   error?: string;
   routes: { id: string; name: string }[];
 };
+export type SpeechState =
+  'configured' | 'disabled' | 'missing_credential' | 'invalid_configuration';
 export type SpeechProfile = {
   namespace: string;
-  configured: boolean;
-  voice: string;
-  voices: string[];
   revision: string;
-  saved_voice: string | null;
-  saved_revision: string | null;
-  provider: string;
+  recognition_state: SpeechState;
+  synthesis_state: SpeechState;
+  recognition_provider: string;
+  synthesis_provider: string;
   recognition_model: string;
   synthesis_model: string;
+  voice: string;
+  voices: string[];
+  voice_labels: Record<string, Record<string, string>>;
+  synthesis_speed: number | null;
+  saved_revision: string | null;
+  saved_voice: string | null;
+  saved_synthesis_speed: number | null;
 };
 export type SpeechDirectory = { instances: string[]; selected: SpeechProfile | null };
 export type SavePreference = <K extends keyof DevicePreferences>(

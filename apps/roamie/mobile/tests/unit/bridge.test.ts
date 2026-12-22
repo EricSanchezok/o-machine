@@ -335,6 +335,7 @@ test('a failed compare-and-save never authorizes a stale send', async () => {
 test('an operation refusal does not claim this is a conversation-only or expired pairing', () => {
   assert.equal(failureTitle({ code: 'ERR_PERMISSION_DENIED', message: 'private' }), 'accessDenied');
   assert.equal(failureTitle('authentication_expired'), 'expired');
+  assert.equal(failureTitle({ code: 'ERR_CONNECTION_UNAVAILABLE' }), 'networkRequired');
 });
 
 test('the alert displays public categories, never a raw native message', () => {

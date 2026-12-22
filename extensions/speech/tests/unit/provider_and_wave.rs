@@ -2,9 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#[path = "../../src/providers/download.rs"]
+mod download;
+use download::trusted_download;
 use om_ext_speech::{
     env::{DaemonAction, parse_cli_action_from},
-    provider::trusted_download,
     wave,
 };
 
@@ -22,9 +24,12 @@ fn trusted_download_enforces_dashscope_allowlist_and_upgrades_to_https() {
     let secure_url =
         "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/2026/sample.wav?Expires=123";
     let parsed = trusted_download(secure_url);
-    assert!(parsed.is_ok(), "valid https result URL should be accepted");
+    assert!(
+        parsed.is_some(),
+        "valid https result URL should be accepted"
+    );
     assert_eq!(
-        parsed.map(|u| u.as_str().to_owned()).ok().as_deref(),
+        parsed.map(|u| u.as_str().to_owned()).as_deref(),
         Some(secure_url)
     );
 
@@ -32,11 +37,11 @@ fn trusted_download_enforces_dashscope_allowlist_and_upgrades_to_https() {
         "http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/2026/sample.WAV?sig=abc";
     let upgraded = trusted_download(cleartext_url);
     assert!(
-        upgraded.is_ok(),
+        upgraded.is_some(),
         "valid http result URL should upgrade to https"
     );
     assert_eq!(
-        upgraded.map(|u| u.as_str().to_owned()).ok().as_deref(),
+        upgraded.map(|u| u.as_str().to_owned()).as_deref(),
         Some("https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/2026/sample.WAV?sig=abc")
     );
 
@@ -61,7 +66,7 @@ fn trusted_download_enforces_dashscope_allowlist_and_upgrades_to_https() {
         "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/",
     ] {
         assert!(
-            trusted_download(rejected).is_err(),
+            trusted_download(rejected).is_none(),
             "expected SSRF / invalid download URL to be rejected: {rejected}"
         );
     }

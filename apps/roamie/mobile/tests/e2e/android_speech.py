@@ -17,7 +17,7 @@ REQUIRED = {
 }
 
 
-def run(serial):
+def run(serial, preview_only):
     if not re.fullmatch(r"emulator-[0-9]{4,5}", serial):
         raise ValueError("Select a local Android emulator")
 
@@ -34,12 +34,13 @@ def run(serial):
     if not re.fullmatch(rb"om://p/[^\s]{1,16376}", uri):
         raise ValueError("Expected one short-lived test invitation on stdin")
     shell("run-as", PACKAGE, "mkdir", "-p", "cache")
+    method = "previewsCurrentVoice" if preview_only else "recognizesAndInterruptsCommittedReply"
     try:
         if shell("run-as", PACKAGE, "tee", INVITATION, body=uri) != uri:
             raise RuntimeError("Unable to stage the test invitation")
         result = shell(
             "am", "instrument", "-w", "-e", "requireSpeech", "1", "-e", "class",
-            "dev.omachine.roamie.bridge.SpeechConversationTest",
+            f"dev.omachine.roamie.bridge.SpeechConversationTest#{method}",
             PACKAGE + "/androidx.test.runner.AndroidJUnitRunner", timeout=140,
         ).decode(errors="replace")
     finally:
@@ -47,13 +48,17 @@ def run(serial):
 
     # Some runner versions report an unmet assumption as a successful test.
     metrics = dict(re.findall(r"speech ([A-Za-z_0-9]+)=(\d+)", result))
-    if "OK (1 test)" not in result or not REQUIRED.issubset(metrics):
-        raise RuntimeError("Speech conversation did not finish all recognition and interruption checks")
-    for name in sorted(REQUIRED):
+    required = {"preview_samples"} if preview_only else REQUIRED
+    if "OK (1 test)" not in result or not required.issubset(metrics):
+        raise RuntimeError(f"Speech check {method} did not complete")
+    for name in sorted(required):
         print(name, metrics[name], sep="=")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
-    run(parser.parse_args().serial)
+    parser.add_argument("--preview-only", action="store_true",
+                        help="Check the configured voice without recognition or a model turn.")
+    args = parser.parse_args()
+    run(args.serial, args.preview_only)

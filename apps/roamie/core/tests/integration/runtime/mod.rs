@@ -95,5 +95,6 @@ mod recovery;
 mod resilience;
 mod revocation;
 mod services;
+mod speech;
 mod uploads;
 mod voice;

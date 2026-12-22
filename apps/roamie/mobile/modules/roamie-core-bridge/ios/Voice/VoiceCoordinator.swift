@@ -120,10 +120,9 @@ final class VoiceCoordinator {
         try await inbox.submit { [self] in
             try checkStart(attempt, session: session, recordingId: pushToTalk ? argument : nil)
             if active?.preview == true { stopLocal() }
-            let capability: SpeechAvailability = service == nil ? .unavailable : .onlineOnly
             try await host.update {
-                $0.device.voice.recognition = capability
-                $0.device.voice.playback = capability
+                $0.device.voice.recognition = service?.recognition ?? .unavailable
+                $0.device.voice.playback = service?.playback ?? .unavailable
             }
             try checkStart(attempt, session: session, recordingId: pushToTalk ? argument : nil)
             try await session.voice(action: request)
@@ -133,7 +132,7 @@ final class VoiceCoordinator {
             }
             activeRecordingId = pushToTalk ? argument : nil
             generation = session.id().generation
-            namespace = service
+            namespace = service?.namespace
             muted = false
             sendState()
         }
@@ -145,7 +144,8 @@ final class VoiceCoordinator {
         _ = try host.session(session.id().generation)
     }
 
-    func preview(_ session: SessionHandle, owner: String, namespace: String, voice: String, chinese: Bool) async throws {
+    func preview(_ session: SessionHandle, owner: String, namespace: String, voice: String,
+                 chinese: Bool, revision: String, synthesisSpeed: Double?) async throws {
         let attempt = UUID()
         epoch = attempt
         try await inbox.submit { [self] in
@@ -161,7 +161,8 @@ final class VoiceCoordinator {
             active = turn
             sendState()
             perform(turn) { [self] in
-                let wave = try await session.previewVoice(namespace: namespace, voice: voice, chinese: chinese)
+                let wave = try await session.previewVoice(namespace: namespace, voice: voice, chinese: chinese,
+                                                          revision: revision, synthesisSpeed: synthesisSpeed)
                 try prepareDevice(turn, play: true, capture: nil)
                 try await play(wave, turn: turn)
                 if active === turn { stopLocal() }
