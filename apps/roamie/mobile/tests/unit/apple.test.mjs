@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { readIosDeploymentTarget } from '../../../scripts/native-tools.mjs';
 
 const require = createRequire(import.meta.url);
 const plist = require('@expo/plist').default;
@@ -129,4 +130,14 @@ test('Apple extension targets have isolated sources, private entitlements and on
       assert.ok(usage.includes(`NS${permission}UsageDescription`));
     }
   }
+});
+
+test('iOS FFI build deployment target stays aligned with RoamieBindings.podspec and Xcode targets', () => {
+  const target = readIosDeploymentTarget();
+  assert.match(target, /^\d+\.\d+$/);
+  const projectPlugin = readFileSync(join(mobile, 'plugins/ios/project.cjs'), 'utf8');
+  assert.ok(
+    projectPlugin.includes(`IPHONEOS_DEPLOYMENT_TARGET: '${target}'`),
+    `Expected project.cjs to declare IPHONEOS_DEPLOYMENT_TARGET '${target}'`,
+  );
 });
