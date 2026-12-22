@@ -33,7 +33,7 @@ export type NotificationDirectory = {
   };
   instances: { namespace: string; trusted_origin: string | null; configured: boolean }[];
   offline?: boolean;
-  permitted: boolean;
+  permission: 'undetermined' | 'granted' | 'blocked';
   initialGrant?: boolean;
   reminderAt?: number;
   automatic: string[];
@@ -45,7 +45,7 @@ export type NotificationDirectory = {
 };
 
 function registrationMessage(directory: NotificationDirectory, retryDue: boolean) {
-  if (!directory.permitted) return 'notificationPermission';
+  if (directory.permission === 'blocked') return 'notificationPermission';
   if (directory.transport === 'requesting') return 'notificationWorking';
   if (directory.device.registration === 'registering') {
     if (retryDue) return 'notificationDelayed';
@@ -72,6 +72,7 @@ function channelProblem(directory: NotificationDirectory, compatible: boolean, a
 
 export function notificationOptions(directory: NotificationDirectory, now = Date.now()) {
   const { device, transport, selectedProvider, selectedNamespace, selectedDistributor } = directory;
+  const permitted = directory.permission === 'granted';
   const bound = !!(selectedProvider || device.namespace);
   const brokers = directory.instances.filter((instance) => instance.trusted_origin !== null);
   const lockedNamespace = selectedNamespace ?? device.namespace;
@@ -96,10 +97,11 @@ export function notificationOptions(directory: NotificationDirectory, now = Date
     lockedNamespace,
     channels,
     lockedChannel: bound ? (selectedDistributor ?? null) : undefined,
-    registered: device.registration === 'registered' && directory.permitted && !unavailable,
+    registered: device.registration === 'registered' && permitted && !unavailable,
+    needsSettings: directory.permission === 'blocked',
     pending:
       transport === 'requesting' ||
-      (directory.permitted &&
+      (permitted &&
         device.registration === 'registering' &&
         !retryDue &&
         (retry != null || transport !== 'failed')),
@@ -123,10 +125,10 @@ export function notificationOffer(
     directory.device.registration === 'unavailable'
   )
     return;
-  if (!directory.permitted && directory.reminderAt !== undefined && reminder > 0) return 'settings';
+  if (view.needsSettings) return 'settings';
   if (view.bound) return 'retry';
   if (view.brokers.length !== 1 || !directory.automatic.length) return 'choose';
-  return directory.initialGrant && directory.permitted ? 'automatic' : 'enable';
+  return directory.initialGrant && directory.permission === 'granted' ? 'automatic' : 'enable';
 }
 
 export function toggleBot(followed: string[], id: string): string[] {

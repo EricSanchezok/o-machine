@@ -53,6 +53,8 @@ enum NotificationProbe {
         let body = String(repeating: "A", count: 43)
         let challenge = "c1." + registration + "." + body
         let notification = "n1." + registration + "." + body + body
+        precondition(NotificationHint.isVerification(challenge))
+        precondition(!NotificationHint.isVerification(notification))
         for value in [challenge, notification] {
             let result = NotificationHint.read(["roamie_hint": value, "url": "om://p/ignored"])
             precondition(result == value)

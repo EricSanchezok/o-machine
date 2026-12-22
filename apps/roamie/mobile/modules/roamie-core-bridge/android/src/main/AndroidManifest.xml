@@ -15,6 +15,7 @@
                   android:excludeFromRecents="true" android:theme="@android:style/Theme.NoDisplay"/>
         <provider android:name="androidx.startup.InitializationProvider"
                   android:authorities="${applicationId}.androidx-startup" android:exported="false">
+            <meta-data android:name="dev.omachine.roamie.bridge.ConversationTask" android:value="androidx.startup"/>
             <meta-data android:name="dev.omachine.roamie.bridge.NotificationStartup" android:value="androidx.startup"/>
         </provider>
         <receiver android:name=".NotificationReceiver" android:exported="false">

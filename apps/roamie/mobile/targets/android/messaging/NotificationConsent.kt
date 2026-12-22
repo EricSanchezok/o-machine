@@ -17,6 +17,8 @@ internal class NotificationConsent(context: Context) {
     private var grantedAt: Long? = null
     private var firstPairing: String? = null
 
+    val requestedPermission get() = preferences.contains("notifications.requested")
+
     @Synchronized
     fun recordSystemGrant(granted: Boolean) {
         preferences.edit().putLong("notifications.requested", System.currentTimeMillis()).apply()

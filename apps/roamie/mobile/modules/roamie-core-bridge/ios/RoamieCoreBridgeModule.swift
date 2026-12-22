@@ -62,7 +62,13 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             self.perform(promise) { try await $0.runtime.current().homeView() }
         }
         AsyncFunction("nextEntry") { (promise: Promise) in
-            self.perform(promise) { try await $0.entries.next(media: $0.media) }
+            self.perform(promise) { device in
+                // A tap can arrive before didBecomeActive. DeviceLifecycle signals
+                // entries again after submitting foreground state to the runtime.
+                guard device.runtime.state.application == .foreground,
+                      UIApplication.shared.isProtectedDataAvailable else { return nil }
+                return try await device.entries.next(media: device.media)
+            }
         }
         AsyncFunction("preference") { (key: String, value: String, promise: Promise) in
             self.perform(promise) {
@@ -340,6 +346,15 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
         }
         Function("openSettings") {
             _ = Task { @MainActor in
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    await UIApplication.shared.open(url)
+                }
+            }
+        }
+        Function("openNotificationSettings") {
+            _ = Task { @MainActor in
+                if let url = URL(string: UIApplication.openNotificationSettingsURLString),
+                   await UIApplication.shared.open(url) { return }
                 if let url = URL(string: UIApplication.openSettingsURLString) {
                     await UIApplication.shared.open(url)
                 }

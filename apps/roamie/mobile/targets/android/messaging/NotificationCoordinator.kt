@@ -24,14 +24,13 @@ internal class NotificationCoordinator(
     private val changes = Mutex()
     private val refreshing = mutableSetOf<String>()
     private val origins get() = NotificationTransports.trustedOrigins
-    private val alerts get() = DeviceAlerts(context)
+    private val alerts = DeviceAlerts(context)
 
     // A new system grant can activate the first unambiguous, signed route.
     // Existing OS permission alone is not consent to enroll another pairing.
     suspend fun requestInitialPermission(request: suspend () -> Unit) {
         if (origins.isEmpty() || NotificationTransports.automatic(context).isEmpty()) return
-        val preferences = context.devicePreferences
-        if (preferences.contains("notifications.requested") || alerts.permitted()) return
+        if (consent.requestedPermission || !alerts.needsRuntimePermission()) return
         if (!host.isForeground()) return
         alerts.ensureChannel()
         try {
@@ -41,6 +40,11 @@ internal class NotificationCoordinator(
         }
         consent.recordSystemGrant(alerts.permitted())
         host.refreshPermissions()
+        changed()
+    }
+
+    fun recordPermissionDenial() {
+        consent.recordSystemGrant(false)
         changed()
     }
 
@@ -64,7 +68,12 @@ internal class NotificationCoordinator(
             if (choice.simplifiedChinese != null) "refresh" else "failed"
         } else choice?.phase
         val permitted = alerts.permitted()
-        directory.put("permitted", permitted)
+        val permission = when {
+            permitted -> "granted"
+            !consent.requestedPermission && alerts.needsRuntimePermission() -> "undetermined"
+            else -> "blocked"
+        }
+        directory.put("permission", permission)
             .put("initialGrant", consent.hasInitialGrant(instance))
             .put("reminderAt", consent.reminderAt(instance, permitted))
             .put("automatic", JSONArray(NotificationTransports.automatic(context)))

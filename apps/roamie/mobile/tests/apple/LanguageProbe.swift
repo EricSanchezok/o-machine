@@ -17,6 +17,7 @@ enum LanguageProbe {
             let chinese = RoamieGroup.prefersSimplifiedChinese(fields[0], languages: languages)
             precondition(chinese == (fields[2] == "zh-Hans"), String(row))
         }
+        precondition(SystemText.notificationVerification != SystemText.notification)
         print("App and extension language preferences passed")
     }
 }

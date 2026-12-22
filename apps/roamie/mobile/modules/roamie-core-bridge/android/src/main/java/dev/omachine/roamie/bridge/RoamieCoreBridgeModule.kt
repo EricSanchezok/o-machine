@@ -47,8 +47,11 @@ class RoamieCoreBridgeModule : Module() {
         if (!closed) {
             if (state != ApplicationState.FOREGROUND) speech.suspendAudio()
             host.transition(state)
+            Incoming.observe(if (state == ApplicationState.FOREGROUND) ::signalEntry else null)
         }
     }
+
+    private fun signalEntry() = emit("entry", emptyMap<String, Any>())
 
     private fun observeWindow() {
         (appContext.currentActivity as? ComponentActivity)?.let(window::attach)
@@ -62,7 +65,11 @@ class RoamieCoreBridgeModule : Module() {
             suspendCancellableCoroutine { continuation ->
                 manager.askForPermissions({ if (continuation.isActive) continuation.resume(Unit) }, name)
             }
-            if (!manager.hasGrantedPermissions(name)) throw HostFailure("permission_required")
+        }
+        // A dismissed dialog can return a denial after Home. Classify the window
+        // transition first, so only a real denial offers system settings.
+        if (application.checkSelfPermission(name) != PackageManager.PERMISSION_GRANTED) {
+            throw HostFailure("permission_required")
         }
     }
 
@@ -115,12 +122,11 @@ class RoamieCoreBridgeModule : Module() {
             NotificationReceiver.coordinator = notifications
             host.onConnected = { notifications.refresh() }
             host.onForeground = { media.sweepTemporary() }
-            Incoming.notify = { emit("entry", emptyMap<String, Any>()) }
         }
         OnDestroy {
             closed = true
             main.post { window.detach() }
-            Incoming.notify = null
+            Incoming.observe(null)
             if (::notifications.isInitialized && NotificationReceiver.coordinator === notifications) {
                 NotificationReceiver.coordinator = null
             }
@@ -238,7 +244,13 @@ class RoamieCoreBridgeModule : Module() {
         }
         AsyncFunction("enableNotifications") Coroutine { generation: String, namespace: String, distributor: String? ->
             deviceOperation {
-                if (android.os.Build.VERSION.SDK_INT >= 33) requirePermission(Manifest.permission.POST_NOTIFICATIONS)
+                if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    try { requirePermission(Manifest.permission.POST_NOTIFICATIONS) }
+                    catch (failure: HostFailure) {
+                        if (failure.code == "permission_required") notifications.recordPermissionDenial()
+                        throw failure
+                    }
+                }
                 notifications.enable(generation, namespace, distributor)
             }
         }
@@ -411,9 +423,15 @@ class RoamieCoreBridgeModule : Module() {
                 }
             }
         }
-        Function("openSettings") {
-            application.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.parse("package:" + application.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        Function("openSettings") { openAppSettings() }
+        Function("openNotificationSettings") {
+            val app = application
+            runCatching { app.startActivity(DeviceAlerts(app).settingsIntent()) }.getOrElse { openAppSettings() }
         }
+    }
+
+    private fun openAppSettings() {
+        application.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:" + application.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 }

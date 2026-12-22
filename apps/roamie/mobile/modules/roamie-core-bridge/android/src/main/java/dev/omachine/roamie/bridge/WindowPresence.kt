@@ -36,8 +36,16 @@ internal enum class WindowAccess {
     HIDDEN, VISIBLE, INTERACTIVE;
 
     companion object {
-        fun resolve(started: Boolean, unlocked: Boolean, resumed: Boolean, focused: Boolean, overview: Boolean = false) = when {
-            !started || !unlocked || overview -> HIDDEN
+        fun isLauncherExit(reason: String?): Boolean = reason == "recentapps" || reason == "homekey"
+
+        fun resolve(
+            started: Boolean,
+            unlocked: Boolean,
+            resumed: Boolean,
+            focused: Boolean,
+            covered: Boolean = false,
+        ) = when {
+            !started || !unlocked || covered -> HIDDEN
             resumed && focused -> INTERACTIVE
             else -> VISIBLE
         }
@@ -49,36 +57,48 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
     private var started = false
     private var resumed = false
     private var protectedForOverview = false
-    private var inOverview = false
+    private var coveredByLauncher = false
+    private var leavingFullScreen = false
+    private var permissionInFlight = false
     private var hiddenCount = 0L
     private val access = MutableStateFlow(WindowAccess.HIDDEN)
     private val observed = mutableSetOf<View>()
     private val covers = mutableMapOf<ViewGroup, View>()
     private val refresh = Runnable { activity?.let(::update) }
     private val focus = ViewTreeObserver.OnWindowFocusChangeListener { gained ->
-        if (gained) inOverview = false
+        if (gained) coveredByLauncher = false
         // Focus may move between our own windows within one frame.
         activity?.window?.decorView?.apply {
             removeCallbacks(refresh)
             postOnAnimation(refresh)
         }
     }
+    // Home starts an exit animation. Release the notification lease and microphone
+    // immediately, before onStop. A neighbouring window may leave us visible.
+    private val leave = Runnable {
+        // Showing Android's permission Activity can also trigger this hint. Home,
+        // Overview, lock and onStop continue to invalidate an outstanding prompt.
+        if (started && !permissionInFlight && activity?.isInMultiWindowMode == false) {
+            leavingFullScreen = true
+            hide()
+        }
+    }
     private val multiWindow = Consumer<MultiWindowModeChangedInfo> {
-        inOverview = false
+        if (it.isInMultiWindowMode) leavingFullScreen = false
+        coveredByLauncher = false
         refresh.run()
     }
 
-    // AOSP can retain a live, resumed Activity in Overview. The screenshot policy alone
-    // applies only to snapshots. Treat this optional launcher hint as a reason to hide,
-    // never as a reason to reveal content or authorize a gesture.
+    // AOSP can keep a live pane in Overview and delay onStop while leaving a split
+    // pair for Home. Only use the optional launcher signal to hide, never to reveal.
     // https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/policy/PhoneWindowManager.java
     @Suppress("DEPRECATION")
     private val screen = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> hide()
-                Intent.ACTION_CLOSE_SYSTEM_DIALOGS -> if (started && intent.getStringExtra("reason") == "recentapps") {
-                    inOverview = true
+                Intent.ACTION_CLOSE_SYSTEM_DIALOGS -> if (started && WindowAccess.isLauncherExit(intent.getStringExtra("reason"))) {
+                    coveredByLauncher = true
                     hide()
                 }
                 else -> refresh.run()
@@ -92,6 +112,7 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
         activity = next
         if (Build.VERSION.SDK_INT >= 33) next.setRecentsScreenshotEnabled(false)
         next.addOnMultiWindowModeChangedListener(multiWindow)
+        next.addOnUserLeaveHintListener(leave)
         @Suppress("DEPRECATION")
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
             addAction(Intent.ACTION_CLOSE_SYSTEM_DIALOGS)
@@ -106,7 +127,9 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
         val previous = activity ?: return
         previous.lifecycle.removeObserver(this)
         previous.removeOnMultiWindowModeChangedListener(multiWindow)
-        inOverview = false
+        previous.removeOnUserLeaveHintListener(leave)
+        leavingFullScreen = false
+        coveredByLauncher = false
         previous.unregisterReceiver(screen)
         started = false
         resumed = false
@@ -120,12 +143,13 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
     }
 
     override fun onStart(owner: LifecycleOwner) {
-        inOverview = false
+        coveredByLauncher = false
         started = true
         refresh.run()
     }
 
     override fun onResume(owner: LifecycleOwner) {
+        leavingFullScreen = false
         resumed = true
         refresh.run()
     }
@@ -157,7 +181,10 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
         observed.addAll(current)
         val unlocked = owner.getSystemService(PowerManager::class.java).isInteractive &&
             !owner.getSystemService(KeyguardManager::class.java).isKeyguardLocked
-        val next = WindowAccess.resolve(started, unlocked, resumed, current.any { it.hasWindowFocus() }, inOverview)
+        val next = WindowAccess.resolve(
+            started, unlocked, resumed, current.any { it.hasWindowFocus() },
+            covered = coveredByLauncher || leavingFullScreen,
+        )
         if (next == WindowAccess.HIDDEN) return hide()
         protectSnapshot(owner, next != WindowAccess.INTERACTIVE)
         uncover()
@@ -221,8 +248,8 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
 
     // Both dismissal of the launch screen and a permission result can precede focus.
     // Never carry a request across Home or lock, even if focus returns immediately.
-    private suspend fun awaitFocus(visibilityEpoch: Long) {
-        val state = withTimeoutOrNull(2_000) { access.first { it != WindowAccess.VISIBLE } }
+    private suspend fun awaitFocus(visibilityEpoch: Long, timeoutMs: Long = 2_000) {
+        val state = withTimeoutOrNull(timeoutMs) { access.first { it != WindowAccess.VISIBLE } }
         if (state != WindowAccess.INTERACTIVE || hiddenCount != visibilityEpoch) {
             throw HostFailure("operation_cancelled")
         }
@@ -230,9 +257,23 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
 
     suspend fun guardPermissionRequest(waitForLaunch: Boolean = false, request: suspend () -> Unit) {
         val visibilityEpoch = hiddenCount
-        if (waitForLaunch) awaitFocus(visibilityEpoch)
-        if (access.value != WindowAccess.INTERACTIVE) throw HostFailure("operation_cancelled")
-        request()
-        awaitFocus(visibilityEpoch)
+        // A tap in the other pane can reach JS before the next focus callback.
+        // Always recheck the real window before admitting the gesture.
+        refresh.run()
+        if (waitForLaunch) {
+            awaitFocus(visibilityEpoch)
+        } else if (access.value == WindowAccess.VISIBLE && activity?.isInMultiWindowMode == true) {
+            awaitFocus(visibilityEpoch, timeoutMs = 250)
+        }
+        if (permissionInFlight || access.value != WindowAccess.INTERACTIVE) {
+            throw HostFailure("operation_cancelled")
+        }
+        permissionInFlight = true
+        try {
+            request()
+            awaitFocus(visibilityEpoch)
+        } finally {
+            permissionInFlight = false
+        }
     }
 }

@@ -4,12 +4,34 @@
 
 package dev.omachine.roamie.bridge
 
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
 class IncomingTest {
+    @BeforeTest fun attach() = Incoming.observe {}
+    @AfterTest fun detach() = Incoming.observe(null)
+
+    @Test fun aTapBeforeTheWindowReturnsIsSignalledWhenItCanBeVerified() {
+        val notification = ConversationEntry.Notification("synthetic notification")
+        var signals = 0
+        Incoming.observe(null)
+        Incoming.post(notification)
+        assertNull(Incoming.next())
+        assertFailsWith<HostFailure> { Incoming.claimConversation(notification.id) }
+        Incoming.observe { signals++ }
+        assertEquals(1, signals)
+        assertEquals(notification.preview(), Incoming.next())
+        assertEquals(notification, Incoming.claimConversation(notification.id))
+        Incoming.observe(null)
+        Incoming.observe { signals++ }
+        assertEquals(1, signals)
+        assertNull(Incoming.next())
+    }
+
     @Test fun aDelayedConsumerCannotClaimAnotherSystemEntry() {
         val first = PairingEntry("synthetic first")
         val second = PairingEntry("synthetic second")

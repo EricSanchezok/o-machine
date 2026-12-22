@@ -72,6 +72,13 @@ impl Language {
     pub fn title(self) -> &'static str {
         "Roamie"
     }
+    pub fn verification_body(self) -> &'static str {
+        match self {
+            Self::En => "Tap to finish turning on notifications",
+            Self::ZhHans => "点按完成通知验证",
+        }
+    }
+
     pub fn body(self) -> &'static str {
         match self {
             Self::En => "New activity in Roamie",

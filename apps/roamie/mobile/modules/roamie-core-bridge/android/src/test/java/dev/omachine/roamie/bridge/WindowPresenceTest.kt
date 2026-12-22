@@ -5,6 +5,8 @@
 package dev.omachine.roamie.bridge
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WindowPresenceTest {
@@ -16,8 +18,16 @@ class WindowPresenceTest {
     }
 
     @Test fun liveOverviewCanKeepTheActivityResumed() {
-        assertEquals(WindowAccess.HIDDEN, WindowAccess.resolve(true, true, true, true, overview = true))
-        assertEquals(WindowAccess.HIDDEN, WindowAccess.resolve(true, true, true, false, overview = true))
+        assertEquals(WindowAccess.HIDDEN, WindowAccess.resolve(true, true, true, true, covered = true))
+        assertEquals(WindowAccess.HIDDEN, WindowAccess.resolve(true, true, true, false, covered = true))
+    }
+
+    @Test fun homeReleasesForegroundBeforeTheLauncherAnimationStopsTheActivity() {
+        assertTrue(WindowAccess.isLauncherExit("homekey"))
+        assertTrue(WindowAccess.isLauncherExit("recentapps"))
+        assertFalse(WindowAccess.isLauncherExit("assist"))
+        assertFalse(WindowAccess.isLauncherExit(null))
+        assertEquals(WindowAccess.HIDDEN, WindowAccess.resolve(true, true, false, false, covered = true))
     }
 
     @Test fun homeAndLockOverrideStaleFocus() {

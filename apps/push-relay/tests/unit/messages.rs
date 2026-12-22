@@ -39,12 +39,14 @@ fn fixed_visible_text_and_single_opaque_hint_on_apple_and_google() {
         let apple = message::apns(&alert);
         let google = message::fcm(&address, &alert, 90);
         let message = &google["message"];
-        assert_eq!(apple["aps"]["alert"]["body"], language.body());
+        let prompt = language.verification_body();
+        assert_ne!(prompt, language.body());
+        assert_eq!(apple["aps"]["alert"]["body"], prompt);
         assert_eq!(apple["aps"]["mutable-content"], 1);
         assert!(apple["aps"].get("sound").is_none());
         assert!(apple["aps"].get("content-available").is_none());
         assert_eq!(apple["roamie_hint"], alert.hint);
-        assert_eq!(message["notification"]["body"], language.body());
+        assert_eq!(message["notification"]["body"], prompt);
         assert_eq!(message["token"], address.token);
         assert_eq!(message["data"]["roamie_hint"], alert.hint);
         assert_eq!(message["android"]["ttl"], "90s");
@@ -68,11 +70,14 @@ fn fixed_visible_text_and_single_opaque_hint_on_apple_and_google() {
 #[test]
 fn apns_challenges_are_silent_while_activity_notifications_include_default_sound()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (_, challenge_alert) = fixture(Language::En);
+    let (address, challenge_alert) = fixture(Language::En);
     assert!(challenge_alert.hint.starts_with("c1."));
     let silent = message::apns(&challenge_alert);
     assert_eq!(silent["aps"]["alert"]["title"], Language::En.title());
-    assert_eq!(silent["aps"]["alert"]["body"], Language::En.body());
+    assert_eq!(
+        silent["aps"]["alert"]["body"],
+        Language::En.verification_body()
+    );
     assert_eq!(silent["aps"]["mutable-content"], 1);
     assert!(silent["aps"].get("sound").is_none());
 
@@ -93,6 +98,10 @@ fn apns_challenges_are_silent_while_activity_notifications_include_default_sound
     assert_eq!(audible["aps"]["alert"]["body"], Language::En.body());
     assert_eq!(audible["aps"]["mutable-content"], 1);
     assert_eq!(audible["aps"]["sound"], "default");
+    let android = message::huawei(&address, &notification_alert, 90);
+    let notification = &android["message"]["android"]["notification"];
+    assert_eq!(notification["foreground_show"], true);
+    assert_eq!(notification["body"], Language::En.body());
     Ok(())
 }
 
@@ -132,6 +141,12 @@ fn oem_messages_bind_single_target_click_and_provider_specific_ttl_units()
     let vivo = message::vivo(&address, &alert, 90, 0, None);
     assert_eq!(huawei["message"]["token"][0], address.token);
     let notification = &huawei["message"]["android"]["notification"];
+    let prompt = Language::ZhHans.verification_body();
+    assert_eq!(notification["body"], prompt);
+    assert_eq!(honor["android"]["notification"]["body"], prompt);
+    assert_eq!(xiaomi["description"], prompt);
+    assert_eq!(oppo["notification"]["content"], prompt);
+    assert_eq!(vivo["content"], prompt);
     assert_eq!(notification["foreground_show"], false);
     assert_eq!(notification["channel_id"], message::ANDROID_CHANNEL);
     let huawei_data: Value = serde_json::from_str(

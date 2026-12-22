@@ -18,7 +18,11 @@ The release verified packaged providers and relay health. Device use exposed the
 
 A privacy rule designed for Overview also applied to visible windows. A test of provider payload shape covered the destination and tap intent but omitted foreground receipt. The client treated an ambiguous submission as success and waited for a later event without refreshing the view at timeout. An installation whose challenge expired could be left without an actionable screen.
 
+A second issue emerged during installed-device checks. On Home, the foreground lease could outlive the visible conversation long enough to suppress an alert. Conversely, a notification tap could arrive before foreground restoration and consume its one-use ID too early. Restoring a second historical task could also resume two React activities and crash the host on pause. All three cases require testing transitions between states.
+
 ## Guardrails
+
+- [Activity restoration tests](../../apps/roamie/mobile/modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/ConversationTaskTest.kt) verify a single host and prompt cancellation. [System entry tests](../../apps/roamie/mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/IncomingTest.kt) verify delayed claims.
 
 - [Window access tests](../../apps/roamie/mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/WindowPresenceTest.kt) check focus, visibility and lock independently.
 - [Provider messages](../../apps/push-relay/tests/unit/messages.rs) check Huawei foreground routing and the system channel.

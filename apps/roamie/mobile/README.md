@@ -22,7 +22,9 @@ After a confirmed credential or identity failure, the affected row shows a pairi
 
 The QR and paste flows present the same review. If camera permission is denied, the screen offers pasting as the primary action. On Android the scanner excludes its preview from screenshots, follows device rotation and can be dismissed without scanning. Recheck expiry when the review returns from the background. Rust checks again before redemption.
 
-[Android window presence](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/WindowPresence.kt) keeps an unlocked, started Activity visible during [split screen and system overlays](https://developer.android.com/develop/ui/views/layout/support-multi-window-mode). Starting a permission gesture requires a resumed, focused app window. Stop, lock and the [AOSP recent-apps signal](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/policy/PhoneWindowManager.java) cover the conversation and interrupt audio. A launcher may retain a live Activity without taking a snapshot or sending that signal. Disable [Recents screenshots](https://developer.android.com/reference/android/app/Activity#setRecentsScreenshotEnabled(boolean)) from API 33. Earlier systems temporarily protect the unfocused window. Check live launcher transitions separately on the target device. After Overview, tap a covered inactive split pane to return. Switching between the two panes keeps both readable. [UIKit](https://developer.apple.com/library/archive/qa/qa1838/_index.html) uses the launch artwork on a synchronous background cover.
+[Android window presence](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/WindowPresence.kt) keeps an unlocked, started Activity visible during [split screen and system overlays](https://developer.android.com/develop/ui/views/layout/support-multi-window-mode). Starting a permission gesture requires a resumed, focused app window. Stopping, locking, [leaving full screen](https://developer.android.com/reference/android/app/Activity#onUserLeaveHint()) and the [AOSP Home or Overview signal](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/policy/PhoneWindowManager.java) cover the conversation and interrupt audio. A launcher may retain a live Activity without taking a snapshot or sending that signal. Disable [Recents screenshots](https://developer.android.com/reference/android/app/Activity#setRecentsScreenshotEnabled(boolean)) from API 33. Earlier systems temporarily protect the unfocused window. Check live launcher transitions separately on the target device. After Overview, tap a covered inactive split pane to return. Switching between the two panes keeps both readable. [UIKit](https://developer.apple.com/library/archive/qa/qa1838/_index.html) uses the launch artwork on a synchronous background cover.
+
+[ConversationTask](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/ConversationTask.kt) reserves the React host for one conversation window. A second historical task cannot resume another host. An external tap can arrive during the launch animation. Keep the entry queued until the conversation is visible, then verify its destination. Permission results from before a trip to Home cannot start capture on return. See [the ownership decision](../../../docs/decisions/0085-android-conversation-task.md).
 
 ## Daily paths
 
@@ -152,6 +154,12 @@ adb -s "$serial" reverse tcp:49372 tcp:49372
 om --json pair create --planes full --ttl-secs 90 --label 'Speech check' |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["uri"])' |
   python3 tests/e2e/android_speech.py --serial "$serial"
+```
+
+On an unlocked emulator with the bridge test APK installed, run the [task restoration and permission tests](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/ConversationTaskTest.kt).
+
+```sh
+adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.ConversationTaskTest dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
 The [audio lifetime checks](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/AudioLifetimeTest.kt) interrupt real playback while writes are pending, then hold a recording callback beyond the close deadline. Run them only on a muted emulator. Grant permission to the test APK separately from the app.

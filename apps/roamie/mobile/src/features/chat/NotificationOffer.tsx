@@ -45,7 +45,7 @@ export function NotificationOffer({
   }, [offer, generation, namespace, refresh, loading]);
   if (!offer || (offer === 'automatic' && !needsAttention)) return null;
   function enable() {
-    if (offer === 'settings') return native.openSettings();
+    if (offer === 'settings') return native.openNotificationSettings();
     if (offer === 'choose' || !namespace) return openSettings();
     void run(async () => {
       try {

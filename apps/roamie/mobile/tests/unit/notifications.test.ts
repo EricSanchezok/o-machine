@@ -24,7 +24,7 @@ function directory(): NotificationDirectory {
       preferences: { replies: true, followed_bots: [], quiet_hours: null },
     },
     instances: [{ namespace: 'push', trusted_origin: 'https://relay.example', configured: true }],
-    permitted: true,
+    permission: 'granted',
     automatic: [],
     distributors: ['org.example.distributor'],
   };
@@ -73,9 +73,25 @@ test('system permission, platform request, proof and registered device are separ
   value.transport = 'ready';
   value.device.registration = 'registered';
   assert.equal(notificationOptions(value).registered, true);
-  value.permitted = false;
+  value.permission = 'blocked';
   assert.equal(notificationOptions(value).message, 'notificationPermission');
   assert.equal(notificationOptions(value).registered, false);
+});
+
+test('an OS block opens system notification settings even without a reminder timestamp', () => {
+  const current = directory();
+  current.automatic = ['huawei'];
+  current.initialGrant = true;
+  current.permission = 'undetermined';
+  assert.equal(notificationOffer(current), 'enable');
+  current.permission = 'blocked';
+  assert.equal(notificationOffer(current), 'settings');
+  current.selectedProvider = 'huawei';
+  current.device.registration = 'registered';
+  assert.equal(notificationOptions(current).needsSettings, true);
+  assert.equal(notificationOffer(current), 'settings');
+  current.permission = 'granted';
+  assert.equal(notificationOffer(current), undefined);
 });
 
 test('a stalled challenge becomes retryable and a late proof still wins', () => {
@@ -108,12 +124,12 @@ test('only a new grant on one trusted automatic route activates without another 
   current.instances.pop();
   current.reminderAt = 1234;
   assert.equal(notificationOffer(current, 1233), undefined);
-  current.permitted = false;
+  current.permission = 'blocked';
   assert.equal(notificationOffer(current, 1234), 'settings');
   current.reminderAt = -1;
   assert.equal(notificationOffer(current, Number.MAX_SAFE_INTEGER), undefined);
   current.reminderAt = 0;
-  current.permitted = true;
+  current.permission = 'granted';
   current.automatic = [];
   assert.equal(notificationOffer(current), 'choose');
   current.selectedProvider = 'huawei';

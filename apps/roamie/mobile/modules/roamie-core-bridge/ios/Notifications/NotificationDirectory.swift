@@ -5,6 +5,10 @@
 import Foundation
 import o_machine_roamie_ffi
 
+enum NotificationPermission: String {
+    case granted, undetermined, blocked
+}
+
 @MainActor
 struct NotificationDirectory {
     private var value: [String: Any]
@@ -39,10 +43,10 @@ struct NotificationDirectory {
         guard trusted else { throw HostFailure.notificationRelay }
     }
 
-    func display(choice: NotificationChoice?, permitted: Bool, supported: Bool,
+    func display(choice: NotificationChoice?, permission: NotificationPermission, supported: Bool,
                  initialGrant: Bool = false, reminderAt: Double = 0) throws -> String {
         var result = value
-        result["permitted"] = permitted
+        result["permission"] = permission.rawValue
         result["initialGrant"] = initialGrant
         result["reminderAt"] = reminderAt
         result["automatic"] = supported ? ["apns"] : []

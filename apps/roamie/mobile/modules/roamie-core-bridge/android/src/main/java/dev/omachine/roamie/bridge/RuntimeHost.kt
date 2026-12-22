@@ -13,7 +13,6 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.UserManager
-import androidx.core.app.NotificationManagerCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -112,12 +111,14 @@ internal class RuntimeHost(
         return HostState(
             applicationState,
             if (observedPath == null) NetworkState.OFFLINE else NetworkState.ONLINE,
-            DeviceCapabilities(VoiceCapabilities(
-                microphone, false,
-                speech?.recognition ?: SpeechAvailability.UNAVAILABLE,
-                speech?.playback ?: SpeechAvailability.UNAVAILABLE,
+            DeviceCapabilities(
+                VoiceCapabilities(
+                    microphone, false,
+                    speech?.recognition ?: SpeechAvailability.UNAVAILABLE,
+                    speech?.playback ?: SpeechAvailability.UNAVAILABLE,
+                ),
+                DeviceAlerts(context).permitted(),
             ),
-                NotificationManagerCompat.from(context).areNotificationsEnabled()),
         )
     }
 

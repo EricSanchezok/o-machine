@@ -120,6 +120,7 @@ declare class CoreBridge extends NativeModule<Events> {
   copyText(text: string): Promise<void>;
   shareDiagnostics(generation: string): Promise<void>;
   openSettings(): void;
+  openNotificationSettings(): void;
 }
 
 export const native = requireNativeModule<CoreBridge>('RoamieCoreBridge');
