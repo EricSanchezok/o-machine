@@ -1,0 +1,5 @@
+-keep class dev.omachine.roamie.bridge.RoamieAndroid { *; }
+-keep class uniffi.o_machine_roamie_ffi.** { *; }
+-keep class org.rustls.platformverifier.** { *; }
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.Library { *; }

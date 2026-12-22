@@ -1,0 +1,37 @@
+schema_version = 2
+
+[extension]
+package = "omachine/push"
+version = "0.1.2"
+name = "Push Notification Broker"
+description = "Private per-installation mobile notification delivery through a configured relay"
+protocol = "om-ext/1"
+api_level = 1
+
+[contracts]
+provides = ["push@1.0", "signal:push@1.0"]
+
+[runtime]
+command = "bin/oms-ext-push"
+args = []
+cli_command = "bin/om-push"
+pass_env = []
+
+[permissions]
+upcalls = ["control", "signal"]
+control_provide = ["$self"]
+signal_emit = ["$self"]
+syscalls = ["storage", "timeline_read", "secrets"]
+
+[config]
+schema_version = 1
+reload = "hot"
+test_action = "$self.test_config"
+
+[[config.fields]]
+key = "relay_origin"
+type = "string"
+title = "Roamie relay origin"
+description = "HTTPS origin of the distributor or self-hosted relay. Leave empty to disable remote delivery."
+default = ""
+max_len = 512

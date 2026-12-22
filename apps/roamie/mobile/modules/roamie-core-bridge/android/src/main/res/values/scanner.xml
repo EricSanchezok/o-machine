@@ -1,0 +1,4 @@
+<resources>
+    <string name="roamie_scan_hint">Point the camera at the pairing code.</string>
+    <string name="roamie_scan_cancel">Cancel</string>
+</resources>

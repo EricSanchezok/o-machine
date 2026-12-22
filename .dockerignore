@@ -7,6 +7,8 @@ dist
 backups
 deploy/secrets
 deploy/.env
+apps/homie
+apps/roamie
 experiments
 paper
 *.log

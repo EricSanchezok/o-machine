@@ -1,0 +1,406 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package dev.omachine.roamie.bridge
+
+import android.Manifest
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import androidx.activity.ComponentActivity
+import uniffi.o_machine_roamie_ffi.ApplicationState
+import expo.modules.kotlin.functions.Coroutine
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+
+class RoamieCoreBridgeModule : Module() {
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var closed = false
+    private fun emit(event: String, data: Map<String, Any>) {
+        if (!closed) sendEvent(event, data)
+    }
+
+    private val application get() = appContext.reactContext?.applicationContext as? Application
+        ?: throw HostFailure("unavailable")
+    private val preferences get() = application.devicePreferences
+    private val media get() = Incoming.files(application)
+    private lateinit var input: DeviceInput
+    private val bots = BotFocus { update -> emit("process", update) }
+    private lateinit var host: RuntimeHost
+    private lateinit var speech: VoiceCoordinator
+    private lateinit var notifications: NotificationCoordinator
+
+    private val window = WindowPresence { state ->
+        if (!closed) {
+            if (state != ApplicationState.FOREGROUND) speech.suspendAudio()
+            host.transition(state)
+        }
+    }
+
+    private fun observeWindow() {
+        (appContext.currentActivity as? ComponentActivity)?.let(window::attach)
+    }
+
+    private suspend fun requirePermission(name: String) = withContext(Dispatchers.Main) {
+        window.guardPermissionRequest {
+            if (application.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED)
+                return@guardPermissionRequest
+            val manager = appContext.permissions ?: throw HostFailure("permission_required")
+            suspendCancellableCoroutine { continuation ->
+                manager.askForPermissions({ if (continuation.isActive) continuation.resume(Unit) }, name)
+            }
+            if (!manager.hasGrantedPermissions(name)) throw HostFailure("permission_required")
+        }
+    }
+
+    override fun definition() = ModuleDefinition {
+        Name("RoamieCoreBridge")
+        Events("changed", "entry", "process", "audio", "notifications")
+
+        View(NativePhotoView::class) {
+            Events("onPhotoLoad")
+            Prop("source") { view: NativePhotoView, source: Map<String, String>? ->
+                val generation = source?.get("generation")
+                val id = source?.get("id")
+                val kind = source?.get("kind")
+                val purpose = source?.get("purpose")
+                val mime = source?.get("mime")
+                val name = source?.get("name")
+                if (generation == null || id == null || kind == null) {
+                    view.bind()
+                } else if (purpose == "viewer" && mime != null && name != null) {
+                    view.bind(fit = true) {
+                        host.withSession(generation) { session ->
+                            media.withPhoto(session, kind, id, mime, name) { image -> image.decode() }
+                        }
+                    }
+                } else {
+                    view.bind(fit = purpose == "gallery") {
+                        host.withSession(generation) { session ->
+                            when (kind) {
+                                "local" -> media.thumbnail(id)
+                                "blob" -> session.cachedPhotoThumbnail(id)
+                                else -> null
+                            }?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                        }
+                    }
+                }
+            }
+            OnViewDestroys { view: NativePhotoView -> view.bind() }
+        }
+
+        View(OverlaySurface::class) {
+            Name("OverlaySurface")
+            Prop("covered") { view: OverlaySurface, covered: Boolean -> view.setCovered(covered) }
+        }
+
+        OnCreate {
+            input = DeviceInput(media) { appContext.currentActivity ?: throw HostFailure("unavailable") }
+            speech = VoiceCoordinator(application, { host }) { emit("audio", it) }
+            host = RuntimeHost(application, speech) { emit("changed", emptyMap<String, Any>()) }
+            notifications = NotificationCoordinator(application, host) { emit("notifications", emptyMap<String, Any>()) }
+            NotificationReceiver.coordinator = notifications
+            host.onConnected = { notifications.refresh() }
+            host.onForeground = { media.sweepTemporary() }
+            Incoming.notify = { emit("entry", emptyMap<String, Any>()) }
+        }
+        OnDestroy {
+            closed = true
+            main.post { window.detach() }
+            Incoming.notify = null
+            if (::notifications.isInitialized && NotificationReceiver.coordinator === notifications) {
+                NotificationReceiver.coordinator = null
+            }
+            if (::input.isInitialized) input.close()
+            val botsJob = bots.shutdown()
+            if (::host.isInitialized) {
+                host.onConnected = null
+                host.onForeground = null
+                val notificationsRef = if (::notifications.isInitialized) notifications else null
+                val speechRef = if (::speech.isInitialized) speech else null
+                host.shutdown {
+                    notificationsRef?.shutdown()
+                    speechRef?.shutdown()
+                    botsJob.join()
+                }
+            }
+        }
+        OnActivityEntersForeground { main.post { if (!closed) observeWindow() } }
+        OnActivityResult { _, payload -> input.onResult(payload) }
+
+        AsyncFunction("initialize") Coroutine { ->
+            deviceOperation {
+                withContext(Dispatchers.Main.immediate) {
+                    application.syncLaunchAppearance()
+                    observeWindow()
+                }
+                host.initialize()
+                mapOf("appearance" to preferences.getString("appearance", "system"),
+                    "language" to preferences.getString("language", "system"),
+                    "voiceInput" to preferences.getString("voiceInput", "dictation"))
+            }
+        }
+        AsyncFunction("readHome") Coroutine { -> deviceOperation { host.withRuntime { it.homeView() } } }
+        AsyncFunction("nextEntry") { Incoming.next() }
+        AsyncFunction("resolveShare") Coroutine { id: String, generation: String?, bot: String?, original: Boolean ->
+            deviceOperation {
+                val share = Incoming.claimShare(id)
+                try {
+                    if (generation != null) host.withSession(generation) { session ->
+                        media.sendShare(session, share, bot, original)
+                    }
+                } finally {
+                    share.fileIds.forEach(media::release)
+                }
+                Unit
+            }
+        }
+        AsyncFunction("preference") { key: String, value: String ->
+            val valid = when (key) {
+                "appearance" -> value in listOf("light", "dark", "system")
+                "language" -> value in listOf("en", "zh-Hans", "system")
+                "voiceInput" -> value in listOf("audio_message", "dictation")
+                else -> false
+            }
+            if (!valid) throw HostFailure("unavailable")
+            preferences.edit().putString(key, value).apply()
+            if (key == "appearance") application.syncLaunchAppearance()
+            if (key == "language") notifications.refresh()
+            if (key != "voiceInput") ProgressSurfaces.refresh(application)
+        }
+        AsyncFunction("previewPairing") Coroutine { source: String, entry: String? ->
+            deviceOperation {
+                if (source == "scan") requirePermission(Manifest.permission.CAMERA)
+                input.preview(source, entry)
+            }
+        }
+        AsyncFunction("resolvePairing") Coroutine { id: String, accept: Boolean ->
+            deviceOperation {
+                val invitation = input.takeInvitation(id)
+                if (accept) {
+                    speech.suspendAudio()
+                    bots.clear()
+                    host.redeem(invitation)
+                }
+            }
+        }
+        AsyncFunction("activate") Coroutine { instance: String ->
+            deviceOperation {
+                speech.suspendAudio()
+                bots.clear()
+                host.withPairing(instance) { runtime, pairing -> runtime.activate(pairing).close() }
+            }
+        }
+        AsyncFunction("removePairing") Coroutine { instance: String ->
+            deviceOperation {
+                speech.suspendAudio()
+                bots.clear()
+                host.withPairing(instance) { runtime, pairing -> runtime.removePairing(pairing) }
+                media.sweepTemporary()
+                notifications.forget(instance)
+            }
+        }
+        AsyncFunction("abandonBlockedOutbox") Coroutine { instance: String, expectedCount: Int ->
+            deviceOperation {
+                if (expectedCount <= 0) throw HostFailure("stale_operation")
+                host.withPairing(instance) { runtime, pairing ->
+                    runtime.abandonBlockedOutbox(pairing, expectedCount.toULong())
+                }
+            }
+        }
+        AsyncFunction("notificationSettings") Coroutine { generation: String ->
+            deviceOperation { notifications.settings(generation) }
+        }
+        AsyncFunction("enableNotifications") Coroutine { generation: String, namespace: String, distributor: String? ->
+            deviceOperation {
+                if (android.os.Build.VERSION.SDK_INT >= 33) requirePermission(Manifest.permission.POST_NOTIFICATIONS)
+                notifications.enable(generation, namespace, distributor)
+            }
+        }
+        AsyncFunction("disableNotifications") Coroutine { generation: String ->
+            deviceOperation { notifications.disable(generation) }
+        }
+        AsyncFunction("updateNotificationPreferences") Coroutine { generation: String, preferences: String ->
+            deviceOperation { host.withSession(generation) { it.updateNotificationPreferences(preferences) } }
+        }
+        AsyncFunction("pinProgress") Coroutine { generation: String, bot: String?, expected: String? ->
+            deviceOperation {
+                if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    try { requirePermission(Manifest.permission.POST_NOTIFICATIONS) }
+                    catch (failure: HostFailure) {
+                        if (failure.code != "permission_required") throw failure
+                        // A denied notification permission still allows the launcher widget.
+                    }
+                }
+                host.withSession(generation) { it.pinProgress(bot, expected) }
+                ProgressSurfaces.notificationsEnabled(application)
+            }
+        }
+        AsyncFunction("unpinProgress") Coroutine { reference: String ->
+            deviceOperation { host.withRuntime { it.unpinProgress(reference) } }
+        }
+        AsyncFunction("resolveDestination") Coroutine { id: String, open: Boolean ->
+            deviceOperation {
+                val entry = Incoming.claimConversation(id)
+                if (!open) return@deviceOperation null
+                if (!host.isForeground()) throw HostFailure("operation_cancelled")
+                when (entry) {
+                    is ConversationEntry.Notification -> notifications.resolve(entry.hint)
+                    is ConversationEntry.Progress -> host.withRuntime { it.openProgress(entry.reference) }
+                }
+            }
+        }
+        AsyncFunction("mediaCacheBytes") Coroutine { instance: String ->
+            deviceOperation { host.withRuntime { it.mediaCacheBytes(instance).toDouble() } }
+        }
+        AsyncFunction("clearMediaCache") Coroutine { instance: String ->
+            deviceOperation {
+                host.withRuntime { it.clearMediaCache(instance) }
+                media.sweepTemporary()
+            }
+        }
+        AsyncFunction("openDraft") Coroutine { instance: String, bot: String? ->
+            deviceOperation {
+                val draft = host.withRuntime { it.openComposition(instance, bot) }
+                mapOf(
+                    "revision" to draft.revision,
+                    "text" to draft.content.text,
+                    "replyTo" to draft.replyTo,
+                    "awaitingReceipt" to draft.awaitingReceipt,
+                )
+            }
+        }
+        AsyncFunction("saveDraft") Coroutine { instance: String, bot: String?, revision: String, text: String, replyTo: String? ->
+            deviceOperation { host.withRuntime { it.saveComposition(instance, bot, revision, text, replyTo) } }
+        }
+        AsyncFunction("screenAction") Coroutine { generation: String, request: String ->
+            deviceOperation { host.withSession(generation) { it.screenAction(request) } }
+        }
+        AsyncFunction("bot") Coroutine { generation: String, bot: String, command: String, argument: String ->
+            deviceOperation { host.withSession(generation) { bots.command(it, bot, command, argument) } }
+        }
+        AsyncFunction("pick") Coroutine { source: String ->
+            deviceOperation {
+                if (source == "camera") requirePermission(Manifest.permission.CAMERA)
+                input.pick(source)
+            }
+        }
+        Function("releaseFile") { id: String -> media.release(id) }
+        AsyncFunction("openFile") Coroutine { generation: String, kind: String, id: String, mime: String, name: String ->
+            deviceOperation { host.withSession(generation) { media.open(it, kind, id, mime, name) } }
+        }
+        AsyncFunction("exportPhoto") Coroutine { generation: String, kind: String, id: String, mime: String, name: String, action: String ->
+            deviceOperation {
+                var temporary: PreviewFile? = null
+                try {
+                    val photo = host.withSession(generation) {
+                        media.photo(it, kind, id, mime, name).also { file -> temporary = file }
+                    }
+                    when (action) {
+                        "copy" -> {
+                            photo.copy(application, media.uri(photo.file))
+                            // The OS needs the grant until paste. Use the same
+                            // expiring preview directory as an external viewer.
+                            temporary = null
+                            media.releasePreview(photo.file, delete = false)
+                        }
+                        "save" -> {
+                            val destination = input.saveImage(photo.mime, "Roamie.${photo.file.extension}")
+                            if (destination != null) {
+                                host.withSession(generation) { photo.save(application, destination) }
+                            }
+                        }
+                        else -> throw HostFailure("invalid_attachment")
+                    }
+                } finally { temporary?.let { media.releasePreview(it.file, delete = true) } }
+            }
+        }
+        AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, files: List<String>, original: Boolean ->
+            deviceOperation {
+                host.withSession(generation) { session ->
+                    val staged = media.stage(files, revision, original)
+                    if (bot == null) {
+                        session.enqueueComposition(revision, staged)
+                    } else {
+                        session.sendBotComposition(bot, revision, media.upload(session, staged))
+                    }
+                    Unit
+                }
+            }
+        }
+        AsyncFunction("requestMicrophonePermission") Coroutine { ->
+            deviceOperation {
+                requirePermission(Manifest.permission.RECORD_AUDIO)
+                host.refreshPermissions()
+            }
+        }
+        Function("touchFeedback") { kind: String ->
+            main.post {
+                val view = appContext.currentActivity?.window?.decorView
+                if (!closed && view?.hasWindowFocus() == true) {
+                    // The platform respects the user's touch feedback setting.
+                    val effect = when (kind) {
+                        "hold" -> HapticFeedbackConstants.LONG_PRESS
+                        "threshold" -> HapticFeedbackConstants.VIRTUAL_KEY
+                        else -> return@post
+                    }
+                    view.performHapticFeedback(effect)
+                }
+            }
+            Unit
+        }
+        Function("updateRecordingIntent") { id: String, active: Boolean -> speech.recordingIntent.update(id, active) }
+        AsyncFunction("voice") Coroutine { generation: String, command: String, argument: String ->
+            deviceOperation {
+                if (command in setOf("hands_free", "dictation", "audio_message", "unmute"))
+                    requirePermission(Manifest.permission.RECORD_AUDIO)
+                speech.command(generation, command, argument)
+            }
+        }
+        AsyncFunction("speechTarget") Coroutine { generation: String ->
+            deviceOperation { host.withSession(generation) { speech.preferred(it) } }
+        }
+        AsyncFunction("selectSpeech") Coroutine { generation: String, namespace: String? ->
+            deviceOperation { host.withSession(generation) { speech.select(it, namespace) } }
+        }
+        AsyncFunction("previewVoice") Coroutine {
+                generation: String, owner: String, namespace: String, voice: String, chinese: Boolean ->
+            deviceOperation { speech.preview(generation, owner, namespace, voice, chinese) }
+        }
+        AsyncFunction("copyText") Coroutine { text: String ->
+            withContext(Dispatchers.Main) {
+                application.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("Roamie", text))
+                Unit
+            }
+        }
+        AsyncFunction("shareDiagnostics") Coroutine { generation: String ->
+            deviceOperation {
+                host.withSession(generation) { session ->
+                    val view = session.snapshot()
+                    val report = "Roamie\nAndroid " + android.os.Build.VERSION.SDK_INT +
+                        "\nData " + view.environment.data.name + "\nSignal " + view.environment.signal.name +
+                        "\nOutbox " + view.chat.outbox.size
+                    val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report)
+                    application.startActivity(Intent.createChooser(share, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+            }
+        }
+        Function("openSettings") {
+            application.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + application.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+}

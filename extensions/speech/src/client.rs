@@ -1,0 +1,119 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sdk::{GatewayError, OMachineClient};
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::{
+    contract::{
+        MAX_TRANSCRIPT_BYTES, PREVIEW, PreviewLanguage, PreviewRequest, RECOGNIZE, ReadingPart,
+        RecognitionRequest, STATUS, SYNTHESIZE, SpeechStatus, SynthesisRequest, SynthesizedAudio,
+        Transcript, valid_utterance,
+    },
+    wave,
+};
+
+/// Bound to one discovered speech@1.0 service. No fallback to a different machine or voice.
+pub struct SpeechClient<'a> {
+    client: &'a OMachineClient,
+    namespace: &'a str,
+}
+
+impl<'a> SpeechClient<'a> {
+    pub fn new(client: &'a OMachineClient, namespace: &'a str) -> sdk::Result<Self> {
+        if !proto::permissions::is_valid_control_namespace(namespace) {
+            return Err(GatewayError::Codec("invalid speech namespace".into()));
+        }
+        Ok(Self { client, namespace })
+    }
+
+    pub async fn status(&self) -> sdk::Result<SpeechStatus> {
+        self.call(STATUS, serde_json::json!({})).await
+    }
+
+    pub async fn recognize(&self, bytes: &[u8]) -> sdk::Result<String> {
+        wave::check_capture(bytes).map_err(invalid_wave)?;
+        let reply: Transcript = self
+            .call(
+                RECOGNIZE,
+                RecognitionRequest {
+                    wave_base64: STANDARD.encode(bytes),
+                },
+            )
+            .await?;
+        if reply.text.trim().is_empty() || reply.text.len() > MAX_TRANSCRIPT_BYTES {
+            return Err(GatewayError::Codec("invalid speech transcript".into()));
+        }
+        Ok(reply.text)
+    }
+
+    pub async fn synthesize(
+        &self,
+        text: String,
+        revision: u64,
+        reading: Option<ReadingPart>,
+    ) -> sdk::Result<Vec<u8>> {
+        if !valid_utterance(&text) {
+            return Err(GatewayError::Codec("invalid speech utterance".into()));
+        }
+        let audio: SynthesizedAudio = self
+            .call(
+                SYNTHESIZE,
+                SynthesisRequest {
+                    text,
+                    revision,
+                    reading,
+                },
+            )
+            .await?;
+        if audio.revision != revision {
+            return Err(GatewayError::Codec("speech revision changed".into()));
+        }
+        playback(&audio.wave_base64)
+    }
+
+    pub async fn preview(&self, voice: String, language: PreviewLanguage) -> sdk::Result<Vec<u8>> {
+        let audio: SynthesizedAudio = self
+            .call(PREVIEW, PreviewRequest { voice, language })
+            .await?;
+        playback(&audio.wave_base64)
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        action: &str,
+        payload: impl Serialize,
+    ) -> sdk::Result<T> {
+        let operation = format!("{}.{action}", self.namespace);
+        let body = serde_json::to_value(payload)
+            .map_err(|_| GatewayError::Codec("invalid speech request".into()))?;
+        // A service can deny a single request on a valid connection. Preserve
+        // the distinction from a gateway HTTP 401, which retires the pairing.
+        let response = self.client.control(&operation, body).await?;
+        if !response.ok {
+            return Err(GatewayError::Control {
+                op: operation,
+                code: response.payload["code"]
+                    .as_str()
+                    .unwrap_or("control_error")
+                    .to_owned(),
+                message: "The speech service refused this request".into(),
+                retryable: response.payload["retryable"].as_bool().unwrap_or(false),
+            });
+        }
+        serde_json::from_value(response.payload)
+            .map_err(|_| GatewayError::Codec("invalid speech response".into()))
+    }
+}
+
+fn playback(encoded: &str) -> sdk::Result<Vec<u8>> {
+    let wave = wave::decode(encoded, wave::MAX_PLAYBACK_BYTES).map_err(invalid_wave)?;
+    wave::check_playback(&wave).map_err(invalid_wave)?;
+    Ok(wave)
+}
+
+fn invalid_wave(_: wave::InvalidWave) -> GatewayError {
+    GatewayError::Codec("invalid speech audio".into())
+}

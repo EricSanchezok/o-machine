@@ -1,0 +1,12 @@
+{
+  "en": {
+    "NSCameraUsageDescription": "Scan a pairing code or take a photo to send.",
+    "NSMicrophoneUsageDescription": "Use the microphone for voice conversations, dictation and voice messages.",
+    "NSLocalNetworkUsageDescription": "Connect to your O-Machine on this network."
+  },
+  "zh-Hans": {
+    "NSCameraUsageDescription": "扫描配对码或拍摄要发送的照片。",
+    "NSMicrophoneUsageDescription": "使用麦克风进行语音对话、听写或录制语音消息。",
+    "NSLocalNetworkUsageDescription": "连接同一网络中的 O-Machine。"
+  }
+}

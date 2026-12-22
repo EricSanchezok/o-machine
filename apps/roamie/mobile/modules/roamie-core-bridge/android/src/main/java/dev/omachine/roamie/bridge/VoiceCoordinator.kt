@@ -1,0 +1,417 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package dev.omachine.roamie.bridge
+
+import android.app.Application
+import dev.omachine.roamie.audio.AudioRoutes
+import dev.omachine.roamie.audio.Microphone
+import dev.omachine.roamie.audio.SpeechOutput
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import uniffi.o_machine_roamie_ffi.*
+
+/** The Rust sink must return before the worker handles another command. Only this queue
+ * changes the active turn. Network and audio work never block the queue. */
+internal class VoiceCoordinator(
+    context: Application,
+    private val host: () -> RuntimeHost,
+    private val notify: (Map<String, Any>) -> Unit,
+) : AudioSink {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val queue = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private val epoch = AtomicLong()
+    private val preferences = context.getSharedPreferences("roamie.speech", 0)
+    private val routes = AudioRoutes(context, { suspendAudio("audio_interrupted") }, { updateRoutes() })
+    private var selected: String? = null
+    @Volatile private var generation: String? = null
+    val recordingIntent = RecordingIntent()
+    private var activeRecordingId: String? = null
+    @Volatile private var route = "auto"
+    @Volatile private var availableRoutes: List<Map<String, String>> = emptyList()
+    @Volatile private var muted = false
+    @Volatile private var active: AudioTurn? = null
+    @Volatile private var level = 0.0
+    private val consumer: Job
+
+    init {
+        consumer = scope.launch {
+            for (work in queue) {
+                try { work() }
+                catch (error: Exception) {
+                    if (isActive) fail(active, failureCode(error))
+                }
+            }
+        }
+    }
+
+    override fun dispatch(request: AudioRequest) {
+        if (!queue.trySend { applyEffect(request) }.isSuccess) {
+            throw BridgeException.Failed(Failure(FailureCode.CLOSED, RecoveryAction.STOP, null))
+        }
+    }
+
+    private suspend fun serialized(work: suspend () -> Unit) {
+        val result = CompletableDeferred<Unit>()
+        if (!queue.trySend {
+                try { work(); result.complete(Unit) }
+                catch (error: Exception) { result.completeExceptionally(error) }
+            }.isSuccess) throw HostFailure("closed")
+        result.await()
+    }
+
+    suspend fun command(id: String, command: String, argument: String) {
+        if (command == "cancel" || command == "stop" || command == "mute") {
+            epoch.incrementAndGet()
+            if (generation == id) active?.silence()
+            serialized { interrupt(id, command == "mute") }
+            return
+        }
+        if (command == "stop_preview") {
+            serialized {
+                if (generation == id && active?.previewOwner == argument) stopLocal()
+            }
+            return
+        }
+        if (command == "route") {
+            serialized { if (generation == id) routes.select(argument) else throw HostFailure("stale_session") }
+            return
+        }
+        if (command == "finish_recording" || command == "cancel_recording") {
+            serialized {
+                if (generation != id || activeRecordingId != argument) throw HostFailure("operation_cancelled")
+                activeRecordingId = null
+                if (command == "cancel_recording") {
+                    interrupt(id, false)
+                } else {
+                    host().withSession(id) { session ->
+                        val turn = active
+                        val operation = turn?.operation
+                        if (operation == null || turn.capture == null) {
+                            // The finger lifted before the microphone opened.
+                            session.voice(VoiceAction.Interrupt)
+                            throw HostFailure("audio_empty")
+                        }
+                        session.voice(VoiceAction.Finish(operation))
+                    }
+                }
+            }
+            return
+        }
+        val start = when (command) {
+            "hands_free", "unmute" -> VoiceAction.Start(VoiceInteractionMode.HANDS_FREE, VoiceInputFormat.DICTATION)
+            "dictation" -> VoiceAction.Start(VoiceInteractionMode.PUSH_TO_TALK, VoiceInputFormat.DICTATION)
+            "audio_message" -> VoiceAction.Start(VoiceInteractionMode.PUSH_TO_TALK, VoiceInputFormat.AUDIO_MESSAGE)
+            "read" -> VoiceAction.Play(argument)
+            else -> throw HostFailure("unavailable")
+        }
+        val recordingId = argument.takeIf { command == "dictation" || command == "audio_message" }
+        if (recordingId != null && !recordingIntent.isRequested(recordingId)) throw HostFailure("operation_cancelled")
+        val expected = epoch.incrementAndGet()
+        host().withSession(id) { session ->
+            val namespace = if (command == "audio_message") null else session.resolveSpeech(preferred(session))
+            serialized {
+                checkStart(expected, recordingId)
+                if (active?.preview == true) stopLocal()
+                host().speechAvailable = namespace != null
+                host().refreshPermissions()
+                checkStart(expected, recordingId)
+                session.voice(start)
+                activeRecordingId = recordingId
+                generation = id
+                selected = namespace
+                muted = false
+                sendState()
+            }
+        }
+    }
+
+    private fun checkStart(expected: Long, recordingId: String?) {
+        if (recordingId != null && !recordingIntent.isRequested(recordingId)) throw HostFailure("operation_cancelled")
+        if (epoch.get() != expected || !host().isForeground()) throw HostFailure("stale_operation")
+    }
+
+    fun preferred(session: SessionHandle): String? = preferences.getString(selectionKey(session), null)
+
+    suspend fun select(session: SessionHandle, namespace: String?) = serialized {
+        if (active != null) throw HostFailure("audio_failure")
+        preferences.edit().putString(selectionKey(session), namespace).apply()
+    }
+
+    private fun selectionKey(session: SessionHandle): String {
+        val channel = session.id().channel
+        return channel.machineId + "/" + channel.sourceId
+    }
+
+    suspend fun preview(id: String, owner: String, namespace: String, voice: String, chinese: Boolean) = serialized {
+        if (!host().isForeground() || active?.preview == false) throw HostFailure("audio_failure")
+        host().withSession(id) { session ->
+            if (session.voiceSnapshot().mode != null) throw HostFailure("audio_failure")
+        }
+        if (!host().isForeground()) throw HostFailure("operation_cancelled")
+        stopLocal()
+        activeRecordingId = null
+        generation = id
+        val turn = AudioTurn(id, null, previewOwner = owner)
+        active = turn
+        // Stop must be available while the provider is still synthesizing.
+        sendState()
+        perform(turn) { session ->
+            val wave = session.previewVoice(namespace, voice, chinese)
+            val output = prepareOutput(turn, false)
+            output.play(wave)
+            output.drain()
+            queue.trySend { if (turn === active) stopLocal() }
+        }
+    }
+
+    private suspend fun applyEffect(request: AudioRequest) {
+        val id = request.sessionId.generation
+        if (generation != id) return
+        if (request.effect == VoiceEffect.StopAudio) {
+            if (active?.preview != true) stopLocal()
+            val recordingId = activeRecordingId ?: return
+            // A queued stop may precede the start of a newer recording. Release
+            // the old hardware first, then check which capture the worker owns.
+            val capture = host().withSession(id) { it.voiceSnapshot().capture }
+            if (capture !is VoiceCaptureState.Listening) {
+                activeRecordingId = null
+                if (recordingIntent.clear(recordingId) != null) sendState("audio_interrupted", recordingId)
+            }
+            return
+        }
+        if (!host().isForeground() || muted) {
+            interrupt(id, muted)
+            return
+        }
+        when (val effect = request.effect) {
+            is VoiceEffect.StartCapture -> {
+                val previous = active
+                if (previous != null && previous.interrupted) {
+                    previous.output?.close()
+                    previous.output = null
+                    previous.adoptCapture(effect.operationId)?.let { sessionAction(previous, it) }
+                } else {
+                    stopLocal()
+                    val voice = host().withSession(id) { it.voiceSnapshot() }
+                    val listening = voice.capture as? VoiceCaptureState.Listening ?: return
+                    if (listening.operationId != effect.operationId || !host().isForeground()) return
+                    val handsFree = voice.mode == VoiceInteractionMode.HANDS_FREE
+                    if (!handsFree && activeRecordingId?.let(recordingIntent::isRequested) != true) return
+                    val turn = AudioTurn(id, effect.operationId)
+                    active = turn
+                    startMicrophone(turn, if (handsFree) CaptureMode.HANDS_FREE else CaptureMode.HOLD)
+                }
+            }
+            is VoiceEffect.FinishCapture -> {
+                val turn = active?.takeIf { it.operation == effect.operationId } ?: return
+                val microphone = checkNotNull(turn.microphone)
+                turn.microphone = null
+                if (!microphone.stopAndAwait()) {
+                    fail(turn, "audio_failure")
+                    return
+                }
+                val capture = checkNotNull(turn.capture)
+                turn.capture = null
+                val data = try {
+                    capture.finishAndClose { it.finishWave() }
+                } catch (error: BridgeException.Failed) {
+                    if (error.failure.code != FailureCode.INVALID_ATTACHMENT) throw error
+                    fail(turn, "audio_empty")
+                    return
+                }
+                routes.release()
+                level = 0.0
+                sendState()
+                val namespace = selected
+                perform(turn) { session ->
+                    try {
+                        if (effect.inputFormat == VoiceInputFormat.AUDIO_MESSAGE) {
+                            val recording = StagedAttachment(localId(), localId(), "audio/wav", "voice.wav", data)
+                            session.submitRecording(effect.operationId, recording)
+                        } else {
+                            val text = session.recognizeCapture(checkNotNull(namespace), effect.operationId, data)
+                            currentCoroutineContext().ensureActive()
+                            session.submitTranscript(effect.operationId, localId(), text)
+                        }
+                    } finally { data.fill(0) }
+                    queue.trySend { if (turn === active) stopLocal() }
+                }
+            }
+            is VoiceEffect.PlayReply -> {
+                stopLocal()
+                val turn = AudioTurn(id, effect.operationId)
+                active = turn
+                val namespace = checkNotNull(selected)
+                perform(turn) { session ->
+                    session.prepareReading(namespace, effect.operationId).use { reading ->
+                        val output = prepareOutput(turn, reading.handsFree())
+                        playReading(reading, output)
+                    }
+                    if (turn.playbackClaimed.compareAndSet(false, true)) {
+                        queue.trySend {
+                            if (turn === active) {
+                                sessionAction(turn, VoiceAction.PlaybackFinished(effect.operationId))
+                                stopLocal()
+                            }
+                        }
+                    }
+                }
+            }
+            VoiceEffect.StopAudio -> Unit
+        }
+    }
+
+    private suspend fun prepareOutput(turn: AudioTurn, listen: Boolean): SpeechOutput {
+        serialized {
+            if (active !== turn || !host().isForeground()) throw CancellationException()
+            routes.acquire()
+            turn.output = SpeechOutput { value -> if (turn === active) updateLevel(value) }
+            if (listen) startMicrophone(turn, CaptureMode.BARGE_IN)
+            sendState()
+        }
+        return checkNotNull(turn.output)
+    }
+
+    private fun startMicrophone(turn: AudioTurn, mode: CaptureMode) {
+        routes.acquire()
+        val capture = GuardedCapture(SpeechCapture(mode))
+        turn.capture = capture
+        var frames = 0
+        turn.microphone = Microphone.start(onFrame = { pcm, echoControlled ->
+            if (turn !== active) return@start false
+            val observation = capture.useIfOpen { it.acceptFrame(pcm, echoControlled) } ?: return@start false
+            if (turn !== active) return@start false
+            if (++frames % 3 == 0 && turn.output == null) updateLevel(observation.level)
+            val signal = observation.signal
+            if (mode == CaptureMode.BARGE_IN && signal == SpeechSignal.START) {
+                interruptPlayback(turn)
+            } else if (signal != SpeechSignal.NONE) {
+                queue.trySend { receiveSignal(turn, signal) }
+            }
+            signal == SpeechSignal.NONE || signal == SpeechSignal.START
+        }, onFailure = {
+            queue.trySend { if (turn === active) fail(turn, "audio_failure") }
+        })
+    }
+
+    private fun interruptPlayback(turn: AudioTurn) {
+        if (turn !== active || !turn.playbackClaimed.compareAndSet(false, true)) return
+        turn.output?.stop()
+        turn.work?.cancel()
+        queue.trySend {
+            if (turn === active) {
+                turn.interrupted = true
+                sessionAction(turn, VoiceAction.SpeechDuringPlayback(checkNotNull(turn.operation)))
+            }
+        }
+    }
+
+    private suspend fun receiveSignal(turn: AudioTurn, signal: SpeechSignal) {
+        if (active !== turn) return
+        val operation = turn.operation ?: return
+        when (signal) {
+            SpeechSignal.START -> sessionAction(turn, VoiceAction.SpeechDetected(operation))
+            SpeechSignal.END -> turn.endCapture()?.let { sessionAction(turn, it) }
+            SpeechSignal.TIMEOUT -> fail(turn, "audio_timeout")
+            SpeechSignal.TOO_LONG -> fail(turn, "audio_limit")
+            SpeechSignal.NONE -> Unit
+        }
+    }
+
+    private suspend fun sessionAction(turn: AudioTurn, action: VoiceAction) {
+        host().withSession(turn.generation) { it.voice(action) }
+    }
+
+    private fun perform(turn: AudioTurn, work: suspend (SessionHandle) -> Unit) {
+        turn.work = scope.launch {
+            try { host().withSession(turn.generation, work) }
+            catch (error: Exception) {
+                if (isActive) queue.trySend { if (active === turn) fail(turn, failureCode(error)) }
+            }
+        }
+    }
+
+    private fun failureCode(error: Exception): String =
+        if (error is BridgeException.Failed) error.failure.code.name.lowercase() else "audio_failure"
+
+    private suspend fun fail(turn: AudioTurn?, code: String) {
+        activeRecordingId = null
+        stopLocal()
+        turn?.operation?.let { operation ->
+            runCatching { sessionAction(turn, VoiceAction.Failed(operation)) }
+        }
+        sendState(code)
+    }
+
+    private fun stopLocal() {
+        val turn = active
+        active = null
+        turn?.silence()
+        runCatching { turn?.microphone?.close() }
+        runCatching { turn?.capture?.close() }
+        runCatching { turn?.output?.close() }
+        routes.release()
+        level = 0.0
+        sendState()
+    }
+
+    private suspend fun interrupt(id: String, mute: Boolean) {
+        if (generation != null && generation != id) return
+        activeRecordingId = null
+        muted = mute
+        stopLocal()
+        if (!mute) routes.reset()
+        host().withSession(id) { it.voice(VoiceAction.Interrupt) }
+    }
+
+    fun suspendAudio(error: String? = null) {
+        val interrupted = recordingIntent.clear()
+        epoch.incrementAndGet()
+        active?.silence()
+        queue.trySend {
+            val previous = generation
+            generation = null
+            activeRecordingId = null
+            selected = null
+            muted = false
+            stopLocal()
+            routes.reset()
+            if (previous != null) runCatching { host().withSession(previous) { it.voice(VoiceAction.Interrupt) } }
+            if (error != null || interrupted != null) sendState(error, interrupted)
+        }
+    }
+
+    suspend fun shutdown() {
+        suspendAudio()
+        queue.close()
+        consumer.join()
+        scope.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+        scope.cancel()
+    }
+
+    private fun updateLevel(value: Double) {
+        level = value
+        sendState()
+    }
+
+    // Audio device queries cross Binder. A level change does not change the route.
+    private fun updateRoutes() {
+        route = routes.current()
+        availableRoutes = routes.available().map { mapOf("id" to it.id, "name" to it.kind) }
+        sendState()
+    }
+
+    private fun sendState(error: String? = null, interruptedRecording: String? = null) {
+        val state = mutableMapOf<String, Any>("level" to level, "muted" to muted,
+            "route" to route,
+            "routes" to availableRoutes)
+        active?.previewOwner?.let { state["previewOwner"] = it }
+        if (error != null) state["error"] = error
+        if (interruptedRecording != null) state["interruptedRecording"] = interruptedRecording
+        notify(state)
+    }
+}

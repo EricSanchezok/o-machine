@@ -1,0 +1,52 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import groovy.json.JsonSlurper
+
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'dev.omachine.roamie'
+version = '0.1.2'
+
+def catalog = rootProject.file('roamie-notifications')
+def selected = new JsonSlurper().parse(new File(catalog, 'providers.json'))
+def packages = [
+  fcm: 'com.google.firebase:firebase-messaging:26.0.3',
+  huawei: 'com.huawei.hms:push:6.13.0.302',
+  honor: 'com.hihonor.mcs:push:10.0.31.302',
+  xiaomi: 'com.umeng.umsdk:xiaomi-push:7.12.4',
+  oppo: 'com.umeng.umsdk:oppo-push:4.3.1',
+  vivo: 'com.umeng.umsdk:vivo-push:4.1.7.0',
+]
+if (!selected.every { packages.containsKey(it) }) throw new GradleException('Unsupported notification provider')
+
+android {
+  namespace 'dev.omachine.roamie.notifications'
+  buildFeatures { buildConfig true }
+  sourceSets.main.java.srcDirs += [catalog] + selected.collect { file("providers/${it}") }
+  sourceSets.test.java.srcDirs += [file('tests/unit')]
+  sourceSets.androidTest {
+    java.srcDirs += [file('tests/distributor')] + selected.collect { file("tests/providers/${it}") }
+    manifest.srcFile 'tests/distributor/AndroidManifest.xml'
+  }
+  defaultConfig {
+    testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    versionCode 1
+    versionName project.version.toString()
+    consumerProguardFiles 'consumer-rules.pro'
+  }
+}
+
+dependencies {
+  implementation 'androidx.core:core-ktx:1.17.0'
+  implementation 'org.unifiedpush.android:connector:3.3.6'
+  selected.each { name -> implementation packages[name] }
+  androidTestImplementation 'androidx.test:runner:1.7.0'
+  androidTestImplementation 'androidx.test.ext:junit:1.3.0'
+  testImplementation 'junit:junit:4.13.2'
+  testImplementation 'org.jetbrains.kotlin:kotlin-test'
+}

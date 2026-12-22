@@ -1,0 +1,54 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import Foundation
+import o_machine_roamie_ffi
+
+@MainActor
+struct NotificationDirectory {
+    private var value: [String: Any]
+
+    private static func object(_ text: String) throws -> [String: Any] {
+        guard let object = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+            throw HostFailure.unavailable
+        }
+        return object
+    }
+
+    static func load(session: SessionHandle, origins: [String]) async throws -> Self {
+        do {
+            let directory = try await session.notificationDirectory(trustedOrigins: origins)
+            return Self(value: try object(directory))
+        } catch {
+            try Task.checkCancellation()
+            let snapshot = try await session.notificationSettings()
+            return Self(value: ["device": try object(snapshot), "instances": [], "offline": true])
+        }
+    }
+
+    func validateEnrollmentTarget(_ namespace: String) throws {
+        let device = value["device"] as? [String: Any]
+        if device?["registration"] as? String == "service_changed" {
+            throw HostFailure.notificationDisableFirst
+        }
+        let instances = value["instances"] as? [[String: Any]] ?? []
+        let trusted = instances.contains {
+            ($0["namespace"] as? String) == namespace && $0["trusted_origin"] is String
+        }
+        guard trusted else { throw HostFailure.notificationRelay }
+    }
+
+    func display(choice: NotificationChoice?, permitted: Bool, supported: Bool) throws -> String {
+        var result = value
+        result["permitted"] = permitted
+        result["automatic"] = supported ? ["apns"] : []
+        result["distributors"] = [String]()
+        if let choice {
+            result["transport"] = choice.displayedPhase(now: Date()).rawValue
+            result["selectedNamespace"] = choice.namespace
+            result["selectedProvider"] = "apns"
+        }
+        return String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self)
+    }
+}

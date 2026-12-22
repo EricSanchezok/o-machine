@@ -1,0 +1,19 @@
+[package]
+name = "roamie-bindgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "roamie-bindgen"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+host = { path = "../../../../crates/host" }
+uniffi = { workspace = true, features = ["cli", "cargo-metadata"] }
+
+[lints]
+workspace = true

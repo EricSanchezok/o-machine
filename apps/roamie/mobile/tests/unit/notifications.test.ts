@@ -1,0 +1,111 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  adjustTime,
+  clockTime,
+  type NotificationDirectory,
+  notificationOptions,
+  toggleBot,
+} from '../../src/bridge/notifications';
+
+function directory(): NotificationDirectory {
+  return {
+    device: {
+      channel: { machine_id: 'lab', source_id: 'paired' },
+      registration: 'unregistered',
+      namespace: null,
+      provider: null,
+      expires_at_ms: null,
+      preferences: { replies: true, followed_bots: [], quiet_hours: null },
+    },
+    instances: [{ namespace: 'push', trusted_origin: 'https://relay.example', configured: true }],
+    permitted: true,
+    automatic: [],
+    distributors: ['org.example.distributor'],
+  };
+}
+
+test('no Google services still permits an explicitly selected distributor', () => {
+  const available = directory();
+  assert.deepEqual(notificationOptions(available).channels, available.distributors);
+  available.distributors = [];
+  assert.equal(notificationOptions(available).unavailable, 'notificationNoChannel');
+  available.automatic = ['vivo', 'fcm'];
+  assert.deepEqual(notificationOptions(available).channels, [null]);
+  available.instances[0].trusted_origin = null;
+  assert.equal(notificationOptions(available).unavailable, 'notificationUntrusted');
+  available.instances[0].configured = false;
+  assert.equal(notificationOptions(available).unavailable, 'notificationNoRelay');
+});
+
+test('lost channel and broker cannot silently fall back to another distributor or machine service', () => {
+  const available = directory();
+  available.selectedNamespace = 'push';
+  available.selectedProvider = 'unified_push';
+  available.selectedDistributor = 'org.example.old';
+  available.automatic = ['fcm'];
+  const view = notificationOptions(available);
+  assert.equal(view.bound, true);
+  assert.equal(view.lockedChannel, 'org.example.old');
+  assert.equal(view.unavailable, 'notificationNoChannel');
+  available.instances[0].namespace = 'replacement';
+  assert.equal(notificationOptions(available).unavailable, 'notificationUntrusted');
+  available.offline = true;
+  assert.equal(notificationOptions(available).unavailable, 'notificationOffline');
+});
+
+test('system permission, platform request, proof and registered device are separate states', () => {
+  const value = directory();
+  value.transport = 'requesting';
+  assert.equal(notificationOptions(value).message, 'notificationWorking');
+  value.transport = 'ready';
+  value.automatic = ['fcm'];
+  value.device.registration = 'registering';
+  assert.equal(notificationOptions(value).pending, true);
+  assert.equal(notificationOptions(value).registered, false);
+  value.transport = 'failed';
+  assert.equal(notificationOptions(value).pending, false);
+  value.transport = 'ready';
+  value.device.registration = 'registered';
+  assert.equal(notificationOptions(value).registered, true);
+  value.permitted = false;
+  assert.equal(notificationOptions(value).message, 'notificationPermission');
+  assert.equal(notificationOptions(value).registered, false);
+});
+
+test('a local grant cannot advertise delivery through a replacement relay or offline service', () => {
+  const value = directory();
+  value.selectedProvider = 'unified_push';
+  value.selectedDistributor = value.distributors[0];
+  value.device.namespace = 'push';
+  value.device.registration = 'service_changed';
+  const changed = notificationOptions(value);
+  assert.equal(changed.bound, true);
+  assert.equal(changed.registered, false);
+  assert.equal(changed.unavailable, 'notificationServiceChanged');
+  assert.equal(changed.message, changed.unavailable);
+
+  value.device.registration = 'registered';
+  value.offline = true;
+  const offline = notificationOptions(value);
+  assert.equal(offline.registered, false);
+  assert.equal(offline.message, 'notificationOffline');
+  value.offline = false;
+  value.distributors = [];
+  assert.equal(notificationOptions(value).message, 'notificationNoChannel');
+});
+
+test('quiet hours wrap independently and subscriptions use stable Bot IDs', () => {
+  assert.equal(clockTime(adjustTime(23 * 60 + 55, 'hour', 1)), '00:55');
+  assert.equal(clockTime(adjustTime(0, 'minute', -1)), '00:55');
+  assert.equal(clockTime(adjustTime(0, 'hour', -1)), '23:00');
+  assert.equal(clockTime(adjustTime(55, 'minute', 1)), '00:00');
+  const original = ['first'];
+  const both = toggleBot(original, 'second');
+  assert.deepEqual(original, ['first']);
+  assert.deepEqual(toggleBot(both, 'first'), ['second']);
+});

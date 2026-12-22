@@ -1,0 +1,4 @@
+<resources>
+    <string name="roamie_activity_channel">New activity</string>
+    <string name="roamie_activity_body">New activity in Roamie</string>
+</resources>

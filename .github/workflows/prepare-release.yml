@@ -82,7 +82,18 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git checkout -b "${BRANCH}"
-          git add Cargo.toml Cargo.lock CHANGELOG.md extensions/*/extension.toml .claude-plugin/plugin.json .claude-plugin/marketplace.json apps/homie/Cargo.toml apps/homie/Cargo.lock apps/homie/desktop/tauri.conf.json apps/homie/web/package.json
+          git add \
+            Cargo.toml Cargo.lock CHANGELOG.md \
+            extensions/*/extension.toml \
+            .claude-plugin/plugin.json .claude-plugin/marketplace.json \
+            apps/homie/Cargo.toml apps/homie/Cargo.lock apps/homie/desktop/tauri.conf.json apps/homie/web/package.json \
+            apps/roamie/Cargo.toml apps/roamie/Cargo.lock apps/roamie/ffi/RoamieBindings.podspec \
+            apps/roamie/mobile/package.json apps/roamie/mobile/package-lock.json \
+            apps/roamie/mobile/modules/roamie-core-bridge/android/build.gradle \
+            apps/roamie/mobile/modules/roamie-native-audio/android/build.gradle \
+            apps/roamie/mobile/modules/roamie-native-notifications/android/build.gradle \
+            apps/roamie/mobile/modules/roamie-core-bridge/ios/RoamieCoreBridge.podspec \
+            apps/roamie/mobile/modules/roamie-native-audio/ios/RoamieNativeAudio.podspec
           git commit -m "chore(release): prepare ${TAG}"
           git push -u origin "${BRANCH}" --force-with-lease
 

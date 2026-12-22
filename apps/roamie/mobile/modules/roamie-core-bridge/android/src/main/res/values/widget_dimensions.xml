@@ -1,0 +1,7 @@
+<resources>
+    <dimen name="roamie_widget_face">40dp</dimen>
+    <dimen name="roamie_widget_gap">12dp</dimen>
+    <dimen name="roamie_widget_padding">16dp</dimen>
+    <dimen name="roamie_widget_title">16sp</dimen>
+    <dimen name="roamie_widget_detail">13sp</dimen>
+</resources>

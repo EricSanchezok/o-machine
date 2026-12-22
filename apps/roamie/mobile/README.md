@@ -1,0 +1,316 @@
+# Roamie on a phone
+
+Roamie opens on a conversation. A person can keep reading while a task runs, send another message, or switch to speech without selecting a different agent. [Ownership](../../../docs/decisions/0064-roamie-mobile-host.md) and [the host contract](../../../docs/specs/0050-roamie-mobile-host.md) apply on both platforms.
+
+## Enter and return
+
+Keep the [launch screen](https://docs.expo.dev/versions/v57.0.0/sdk/splash-screen/) until the first local snapshot or a recoverable startup error. Restore device preferences and the launch pairing before [starting reads](src/bridge/home.ts). A foreground event during initialization cannot imply that the runtime is available. A stopped reader cannot be restarted.
+
+| Entry | First screen | When the destination cannot be verified |
+| --- | --- | --- |
+| First launch | Scan code, paste a link or open device settings | Keep Paste available after camera denial. A preview shows the claimed machine and expiry. Pair only on confirmation. |
+| Launcher after process death | Main conversation of the last successfully activated pairing | Offer saved machines or a new pairing. Preserve the selected machine through network loss. |
+| Return from another app | Same route, reading position, quote and text | Recheck device access. Stop hands-free capture when leaving the foreground. |
+| Alert, widget or live activity | Resolve the original installation, pairing and target, then load current data | Explain missing access or offline verification. Never substitute the current Bot or a new pairing. |
+| Shared file or text | Review the content, machine and destination | Permit cancellation, expire temporary files and require confirmation before submitting anything. |
+
+Before pairing, the same settings page offers language, appearance, system permissions and artwork credits. Voice input and notification controls appear with a session. A pairing link can interrupt setup. Cancel it or dismiss an error to return to the previous screen. Discard a share with no possible recipient so the next invitation can open.
+
+The machine list offers a copy button for the full ID. If the saved name is empty or just the ID, use O-Machine as the display name. Keep the identity visible when checking a new pairing. Account for names shared by different pairings. Show the channel identifier to distinguish multiple usable connections with the same name on one machine. Do the same for multiple closed connections. An expired connection alone never adds a channel suffix to a replacement. The status and removal confirmation distinguish them. For different machines with the same name it adds a machine ID suffix, expanding a conflicting suffix to the full ID. These labels follow the connection through share review and removal. Only the pairing instance identifies an operation or draft.
+
+After a confirmed credential or identity failure, the affected row shows a pairing reminder. It cannot open a conversation or receive a share. Only show a choice prompt when at least one machine can open. In a recipient picker omit closed connections and management actions. Before removing a connection with queued work, the user must separately confirm discarding the indicated number of local records and attachments. Some sends may already have arrived. Discarding the local queue cannot recall them. See [pairing access](../../../docs/decisions/0069-roamie-pairing-access.md).
+
+The QR and paste flows present the same review. If camera permission is denied, the screen offers pasting as the primary action. On Android the scanner excludes its preview from screenshots, follows device rotation and can be dismissed without scanning. Recheck expiry when the review returns from the background. Rust checks again before redemption.
+
+[Android window presence](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/WindowPresence.kt) treats a focused app dialog and its activity as one foreground surface. Starting at API 29, the launcher can show a live, resumed window in Overview. Check [the activity's windows](https://developer.android.com/reference/android/view/inspector/WindowInspector) on focus transfer, hide the keyboard when leaving, cover the live content and interrupt audio. Disable [Recents screenshots](https://developer.android.com/reference/android/app/Activity#setRecentsScreenshotEnabled(boolean)) from API 33. Earlier systems temporarily protect the paused window. On a multi-resume device, the inactive split-screen pane shows the capybara on an opaque canvas. The first tap restores the conversation without activating a hidden action. [UIKit](https://developer.apple.com/library/archive/qa/qa1838/_index.html) uses the launch artwork on a synchronous background cover. Foreground conversations remain available for ordinary screenshots.
+
+## Daily paths
+
+- The heading combines the machine name with Luce. Tap the name for connection status, recent images and shortcuts to shared settings. Open the side menu to switch machines or reach Bots, services, settings and diagnostics. Data-only users can continue reading and writing to their channel without access to Control.
+- Read from the latest message. Scroll up to pause following. Drag left for times. Drag a part right and release to reply, or move back before releasing to cancel. Hold for actions on that part, including copying or selecting text, reading a reply aloud and saving an image. Tap a quote to visit the source without losing a draft. Keep an unavailable quoted event visible as a reference. Search [other channels](src/features/chat/ChannelsScreen.tsx) by source. Open a read-only snapshot, load earlier pages or refresh to return to current history. Resolve quotes within that channel only. Both Back controls return to the filtered directory.
+- Compose near the bottom edge. Text, quote and attachment choices remain visible before send. Use the original-photo switch for camera and eligible photo selections. The document picker always sends unchanged bytes. Optimization can still preserve the original and its metadata. A pending send has its own delivery state. The chat and transfer list share [one outbox projection](src/features/chat/timeline/outbox.ts). Join progress on both message and attachment IDs. A retry belongs to that staged file alone. A completed stream still needs a verified receipt. Show decimal file sizes and localized file categories, and pass the original MIME type to the viewer. Cleanup of disposable media cannot discard it.
+- A pending foreground reply has one indicator under its newest visible input. Tap it to open [Activity](src/features/chat/ActivityScreen.tsx). Activity also lists work without a visible input. It can return to the triggering message in the same channel. Mark partial step counts, withhold cross-channel details and offer stop only for [Rust-confirmed targets](../ffi/README.md).
+- Open a Bot to follow execution, scroll earlier history or send an instruction. Back ends observation and keeps the directory search or archive selection. The directory refreshes visible entries from newer roster observations without reordering them. Foreground cancellation identifies a turn. Bot stop targets the selected Bot's current work at dispatch. A pending confirmation expires on an observed change of name, status, connection or opening. The server does not provide atomic compare-and-stop. Permanent closure has a separate confirmation with the Bot name. A closed conversation remains readable. Keep local drafts or unconfirmed instructions available for copying and explicit local discard.
+- Tap the microphone to review what will be sent and start, cancel or finish a recording with separate controls. Granting microphone access does not start recording. After permission is granted, holding the microphone also works. Release to send, or slide up to cancel. Dictation sends text, while original audio retains a voice message. Both modes have a 30-second limit. A silent or interrupted capture is discarded.
+- Tap the phone at the top to open voice chat. The shield opens Voice privacy. Tap Start talking to request microphone access and begin. The call and its collapsed strip share one status. Speaking over a reply stops local playback. The server may still be working.
+- In a service, select the instance before an operation. Show intended and current values, machine name and shared impact for settings. Read current values again before applying changes. On conflict, show the new value. On an uncertain response, check the result before proposing another write.
+
+The directory resolves extensions and remote services from live Control metadata. The bridge accepts a closed set of typed operations and checks the selected namespace, contract and action on every call. An unknown contract opens a read-only page. Its declared actions are available on request when present. A Data-only pairing cannot open management operations. An individual service refusal leaves other permissions and the pairing intact.
+
+Device and Bot directories keep unique names short. Missing or repeated names carry the last six characters of the ID. A collision falls back to the full ID. Selection, device inspection and notification preferences always use the complete ID. Use Copy device ID in session details to get the original identifier. To-do fields wrap on small screens and use the extension's single-line whitespace rules for comparison and saving.
+
+| Area | Available actions | Write protection |
+| --- | --- | --- |
+| Machine | Select the default route or model, override or inherit the Bot model, preview and select a shared voice | Confirm the machine, recheck the original value, patch one field and read back. Configuration has no server-side compare-and-set. |
+| To-do | Browse by Bot, edit the title, note and status | Supply the list revision. Preserve references and leave the edit open on conflict. |
+| Schedule | Browse active and paused jobs, pause or resume an ordinary job | Recheck the identifier, update time, status and owner. Managed jobs are read-only. |
+| Memory | Browse recent entries, search and inspect | No impersonation or historical reads |
+| MCP | Inspect servers and mounted or filtered tools | No remote process controls, arguments or credentials |
+| Devices | Inspect sessions and controller state | No actuator commands |
+
+## Presentation
+
+The [Homie capybara](../../../docs/decisions/0076-roamie-brand.md) identifies the app. Use [BrandMark](src/design/BrandMark.tsx) beside the name on the welcome and About screens. The native splash and the welcome screen share the transparent mark and its default size. The compact layout skips the entrance movement. Open About Roamie in device preferences for the installed version and offline artwork licenses.
+
+A compact [Luce](src/design/artworkLicenses.ts) sphere with two contrasting eyes identifies the conversation. Invert the black sphere in dark mode. The sphere settles on an open-eyed frame after eight idle seconds. Listening and speaking stay responsive to live audio. Hide animation when the surface is covered or the system requests reduced motion. Keep the reading column quiet, with high contrast for text and the primary composition action. Reserve color for actionable state. A failed or pending state also has text. Screen readers announce the purpose of every icon-only action.
+
+[Conversation interactions](../../../docs/decisions/0070-roamie-conversation-interactions.md) define the scope of gestures. The [window overlay host](src/navigation/OverlayHost.tsx) presents menus, sheets and viewers above the active route. The top layer owns Back, touch, keyboard and screen reader navigation. The [Android surface](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/OverlaySurface.kt) [blocks descendant focus](https://developer.android.com/reference/android/view/ViewGroup#FOCUS_BLOCK_DESCENDANTS) when covered. Exclude [hidden decorations](https://developer.android.com/reference/android/view/View#isImportantForAccessibility()) from Tab navigation. A new layer takes focus from an inactive editor before the first keystroke so the input method stays closed. Each closed layer restores the previous layer without changing the machine or navigating away. The system task switcher still covers private content.
+
+A [photo](src/features/chat/media/PhotoTile.tsx) opens at its measured bounds. Tap to show or hide controls, double tap or pinch to zoom, pan a magnified image, and swipe between images at the fitted scale. A short vertical pull returns to the photo. A longer pull returns to the current thumbnail position. Reply brings the original event into the conversation editor. Only the selected original may be fetched. Native views decode bounded previews and export the original on explicit request.
+
+For a Bot rename, hold the proposed text locally. After opening the conversation, only observations from that Bot can update its title. If another device changes it, review the new name before saving the draft or choose the latest name. The existing OMS rename operation has no conditional write, so a concurrent change during dispatch can still win. Permanent closure remains in effect across retries.
+
+In a [Bot conversation](../../../docs/decisions/0071-roamie-bot-conversations.md), tap input text to reveal actions. Reuse plain text from this device only in an empty editor. In messages delegated by the main conversation or another Bot, a compact attachment label stands in for a parenthesized blob reference. A caption can omit the label if it accompanies that exact picture. Tapping the input reveals the original text. Copy always preserves it. The Bot's reply offers copy and native share actions. Preserve partial or failed preview markers until the final message replaces the preview.
+
+Open [execution details](src/features/chat/progress/ProcessSheet.tsx) to see operations, outcomes and elapsed time. Tap a translated step to reveal its original name. Only [known exact tool names](src/features/chat/timeline/stepDescriptions.ts) get a translated label. Keep unknown names visible with their namespace.
+
+Let assistant messages use the reading column, including replies with only a list. Display [quote previews](src/features/chat/timeline/messageText.ts) from the same channel. Render inline labels from assistant Markdown, keep user text and filenames literal and copy the unmodified source. Link labels and image thumbnails use local data only.
+
+Read the [history cursor](../README.md#deliver-and-observe) from the same snapshot as the rows. Main, Bot and read-only channel conversations invert the native viewport to start at the newest row. Only the presentation array is reversed. Reading older messages pauses following. A floating arrow appears after a substantial scroll or when reading a separate history page. All three share [scroll thresholds](src/features/chat/timeline/useConversationList.ts) and a [history boundary](src/features/chat/messages/HistoryBoundary.tsx). Reserve the height of the paging action when the final page arrives. Keep the main conversation's first date with that outer boundary. Retained messages older than a gap still need an inline paging action at the cursor. On an [Android trim request](https://developer.android.com/reference/android/content/ComponentCallbacks2) at background pressure or legacy running-critical levels, or an [Apple memory warning](https://developer.apple.com/documentation/uikit/uiapplication/didreceivememorywarningnotification), keep the newest 24 rows plus protected speech, delivery and unsynchronized rows. Simply hiding the app does not trigger a trim.
+
+When Android recreates the window after a font or display size change, restore the [navigation path](src/navigation/routes.ts) only in the same running app and pairing. Reopen the Bot with a fresh reader. Reopen the catalog for an extension and the machine list for a new pairing so previous actions and invitations cannot carry over. A cold launch still opens the main conversation.
+
+On [Android 12 and newer](https://developer.android.com/develop/ui/views/theming/darktheme), mirror the local appearance to the [per-application night mode](https://developer.android.com/reference/android/app/UiModeManager#setApplicationNightMode(int)) when saving or restoring preferences. The OS draws the next starting window before the process reads storage. [Automatic mode clears the per-app override](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/UiModeManagerService.java#960). On older Android, skip the static system preview and transition directly to the first themed frame. Keep the foreground ready check in both paths.
+
+The shared canvas, icon backgrounds, sphere, eyes and accent live in [identity.json](src/design/identity.json). The Android widget uses the same surface and text colors. It measures each instance with the current font scale, retaining the action and time when space is tight.
+
+After changing the [brand master](../../../docs/assets/o-machine-master.png), run the following from this directory. Check in the generated PNGs. Normal builds use them directly.
+
+```sh
+uv run --with pillow --with numpy python3 ../../../scripts/generate-icons.py --roamie
+npm run verify:brand
+```
+
+Check the Android launcher with themed icons both on and off. Verify the small notification silhouette at each density. Inspect the default, dark and tinted iOS app icons in the generated asset catalog. Cold-start an unpaired device and a paired device in both appearances. The first opens the welcome screen. The second goes directly to the conversation.
+
+Use the system text scale and keep 48 logical units available for each adjacent action. Let controls wrap or stack before shortening a label. Insets and the keyboard determine the lower edge of the composer. On short screens, review files and replies together in a scrollable sheet. Keep its heading and close action visible while scrolling unless the keyboard leaves less than four touch rows. In that case, preserve the recipient, editable text, selection and send controls. Keep Android fullscreen editing and the native underline disabled in `Field`. Keyboard focus changes the visible surface tint without a border or glow. A focused photograph shows a magnifier over its pixels. The [Android theme](plugins/android-theme.cjs) opts out of the [default rectangular highlight](https://developer.android.com/reference/android/view/View#setDefaultFocusHighlightEnabled(boolean)) on the larger touch target. Reduced motion, backgrounding and hidden routes suspend decorative movement.
+
+Device preferences control English or Simplified Chinese and light or dark presentation. Follow the system by default. Localize dates, durations, amounts and all user-facing system entries. Keep received messages, server names and identifiers intact.
+
+A confirmed Bot send keeps its recipient while you navigate. A system share opens over the current conversation. Cancelling it preserves the unsent selection. Back asks before discarding selected Bot attachments. Once a send starts, its private files stay available until the delivery settles. Reopening an editor waits for that recipient's previous submission to finish. A missing receipt leaves a retryable draft. [The delivery decision](../../../docs/decisions/0072-roamie-confirmed-bot-delivery.md) explains which operations end when a page closes.
+
+## Notifications
+
+See [distribution and verification](modules/roamie-native-notifications/README.md) for registered channels, relay policy, opt-in, and the separate Android test distributor.
+
+## Tracking one conversation
+
+Open Conversation details from the main header or the Bot's menu. Choose Track progress, then confirm. Add the Roamie widget through the system launcher. One installation can follow one conversation for up to eight hours. Switching replaces the old entry. Stop tracking also works offline and leaves remote work running. For a different recipient, the switch confirmation also offers to stop the previous selection.
+
+- The [Android widget](targets/android/widgets) and [WidgetKit extension](targets/ios/live-activity-widget) show the last observation time. Only the private app binds that record to a pairing and recipient. Without a selection the widget launches Roamie normally.
+- A confirmed active run can also appear as a silent notification or a Live Activity. The [Android notification permission](https://developer.android.com/develop/ui/views/notifications/notification-permission) and [Live Activity authorization](https://developer.apple.com/documentation/activitykit/activityauthorizationinfo) are independent of remote enrollment. The widget remains available when either is denied.
+- A two-minute freshness window bounds the active label. Android schedules one [inexact, non-waking alarm](https://developer.android.com/develop/background-work/services/alarms/schedule) for the next widget state change. iOS queues a [timeline entry](https://developer.apple.com/documentation/widgetkit/timelineprovider) and uses a [stale date](https://developer.apple.com/documentation/activitykit/activitycontent/staledate) for the Live Activity. The system can delay a visual update. The app always validates a tap against current storage and server access.
+- To check the distinction, follow a Bot, background Roamie, terminate its process and tap the widget. Verify that the same Bot opens. Repeat with the launcher icon and verify main chat. Replace or remove the selection and try a retained link. A failed verification must not redirect the user to an unrelated conversation.
+
+## Native dependencies
+
+Use Node 22.13 or newer within the [supported versions](package.json) and run `npm ci`. Both platforms use the template shipped in the locked Expo package. The [build dependency checks](tests/unit/buildDependencies.test.mjs) compare the React and React Native versions in that template, Expo's catalog and the installed project. After an SDK upgrade, regenerate both native projects in a clean checkout and repeat the device tests. Preserve work outside the generated directories.
+
+- Keep React Native, Gesture Handler, Reanimated and Worklets on compatible versions. [Expo SDK 57](https://expo.dev/changelog/sdk-57) describes a Hermes memory regression in the previous combination. Compare cold starts with the same pairing, conversation, theme and idle interval when changing these packages.
+- Import [Lucide](https://lucide.dev/guide/react-native) icons from individual `lucide-react-native/icons/<name>` paths. A root import is for types only. The avatar and icon notices are available offline in device preferences. This keeps the native bundle independent of the rest of the icon catalog.
+- Two [version-specific overrides](package.json) apply the [minimatch](https://github.com/advisories/GHSA-c859-jr93-m5j4) and [css-what](https://github.com/advisories/GHSA-4x64-245j-54h4) fixes to Expo fingerprinting and SVG selection. Check `npm ls minimatch css-what` and `npm audit` when updating the parent packages. Retire each override once its parent resolves a patched version directly. Keep the offline behavior tests while the overrides apply.
+
+## Android reference
+
+Use Java 17, SDK 36 and NDK 27.1.12297006. The native script resolves Android tooling from the user environment. The [build settings](plugins/android-build.json) supply the same minimum API and architectures to Cargo, Gradle and APK verification. Run these commands from this directory.
+
+```sh
+npm ci
+npm run ffi:build -- android
+npm run generate -- --platform android
+npm run verify:mobile
+cd android
+./gradlew :roamie-core-bridge:testDebugUnitTest :roamie-native-audio:testDebugUnitTest :app:assembleDebug
+```
+
+`npm run verify:mobile` runs TypeScript, UI boundaries, lint, unit tests and the pixel check against the brand master. The pixel check uses `uv` with Pillow and NumPy.
+
+Use `adb reverse tcp:8081 tcp:8081` for a localhost Metro session. Only the debug build adds localhost and the emulator host alias to Android's cleartext network policy. To run without a JS server, assemble a release variant with an embedded bundle. The local development signature is unsuitable for distribution.
+
+Run the [offline startup test](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/RuntimeStartupTest.kt) on API 26 and a current Android image. It creates an unpaired home using the real generated Kotlin bindings, the device vault and a separate test application's storage. A second case interrupts callback registration, checks that the partial worker and callback were retired, then opens the same home again. From this directory, select a disposable emulator after generating the project.
+
+```sh
+serial=emulator-5554
+(cd android && ./gradlew :roamie-core-bridge:assembleDebugAndroidTest)
+adb -s "$serial" install -r modules/roamie-core-bridge/android/build/outputs/apk/androidTest/debug/roamie-core-bridge-debug-androidTest.apk
+adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.RuntimeStartupTest dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Run the [native photo tests](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/PhotoPreviewTest.kt) with the same test APK. They create their own images, check orientation and original bytes, reject invalid or oversized images, and verify that a save destination needs an external write grant.
+
+```sh
+adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.PhotoPreviewTest dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+The optional [live speech check](tests/e2e/android_speech.py) uses the same test APK. Point `om` at a disposable OMS with Speech and a working model. Reverse its port and pipe a short-lived full-plane invitation to the runner. The two fixed voice previews and a synthetic turn use provider quota. The runner requires explicit measurements for both recognition passes, playback and interruption. A skipped test cannot satisfy it. Keep production credentials, invitations and recordings out of test assets.
+
+```sh
+adb -s "$serial" reverse tcp:49372 tcp:49372
+om --json pair create --planes full --ttl-secs 90 --label 'Speech check' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["uri"])' |
+  python3 tests/e2e/android_speech.py --serial "$serial"
+```
+
+The [audio lifetime checks](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/AudioLifetimeTest.kt) interrupt real playback while writes are pending, then hold a recording callback beyond the close deadline. Run them only on a muted emulator. Grant permission to the test APK separately from the app.
+
+```sh
+adb -s "$serial" emu avd hostmicoff
+adb -s "$serial" shell pm grant dev.omachine.roamie.bridge.test android.permission.RECORD_AUDIO
+adb -s "$serial" shell am instrument -w -e isolatedAudio 1 -e class dev.omachine.roamie.bridge.AudioLifetimeTest dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
+adb -s "$serial" shell pm revoke dev.omachine.roamie.bridge.test android.permission.RECORD_AUDIO
+```
+
+The same test APK can exercise the installed application. Use a muted Android emulator (`adb -s "$serial" emu avd hostmicoff`) with a disposable full pairing and Speech enabled. Grant microphone permission and open the main conversation with an empty composer. If you granted permission externally while the app was active, return to Home and resume Roamie to refresh its permission state. The test checks Android cancellation, slide to cancel, tap to record, disabled send on silence and microphone release on a direct switch to Overview. It returns to the application and checks that recording stays closed. It reads AppOps or the emulator's audio input count on Oreo. It never taps send.
+
+```sh
+adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.RecordingGesturesTest -e recordingGestures 1 dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Use the [keyboard focus check](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/KeyboardFocusTest.kt) on a disposable emulator with the main chat open. Tap blank space to enter touch mode. The probe uses Tab to focus the menu and compares the button face and all four corners with their initial colors in memory. It then opens the drawer, checks five Tab stops for hidden targets and closes it with Back.
+
+```sh
+adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.KeyboardFocusTest -e keyboardFocus 1 dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+On a disposable emulator, open a short main conversation with a single assistant reply that starts directly with a numbered list. Use three sentences of at least 30 characters each on separate lines beginning with `1. `, `2. ` and `3. `. Leave the list fully visible and dismiss the keyboard. The [layout test](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/ReplyLayoutTest.kt) checks both the reading width and the presence of visible text past the numbers. It discards the screenshot in memory. Repeat in both appearances and at 320 dp with 150% text.
+
+```sh
+adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.ReplyLayoutTest -e listReply 1 dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+### Standalone Android verification
+
+Run `npm run build:apk` here from a POSIX shell with Java 17, Node 22 and `ANDROID_HOME` set. This command finishes both Rust libraries and the matching UniFFI bindings before generating the Android project, assembling the release variant and verifying the APK. The [Android build settings](plugins/android-build.json) keep Expo and cargo-ndk on the same supported architectures. The same file defines the minimum Android version, required permissions and [permission exclusions](https://docs.expo.dev/guides/permissions/). Override the NDK location with `ANDROID_NDK_HOME` if necessary.
+
+[APK verification](../scripts/verify-android-apk.mjs) checks the package, build variant, minimum API, merged permissions, launcher and notification densities, both splash appearances, APK signature, bundled release JS, exact ABI set and [16 KB alignment](https://developer.android.com/guide/practices/page-sizes). The [permission check](../scripts/android-permissions.mjs) compares both requested and declared permissions to the app baseline and the same provider catalog Gradle built. A debug overlay is restricted to debug packages. Rebuild the catalog with the intended distribution before checking an external APK. The Rust library in each ABI must equal the current native output byte for byte, allowing the NDK strip step. Release builds must exclude the developer overlay and legacy broad storage permissions. Debug builds can use the developer overlay. Rebuild native artifacts after changing Rust. Comparing an APK to an old native directory alone cannot detect source changes. This check does not validate a store signing identity. To inspect a single-ABI development build, use `npm run verify:apk -- --debug --abi arm64-v8a`.
+
+On a disposable, unpaired emulator, run `python3 tests/e2e/android_welcome.py --serial emulator-5554`. The [welcome test](tests/e2e/android_welcome.py) changes language and appearance, restarts the app, rejects a share, then opens an invalid link from settings. It restores both choices on success. Repeat at 320 dp with 150% text and on a current image. Record a cold start with the app in dark mode and the system in light mode. Check for a light flash and verify that selecting the system setting again clears the override on the next launch.
+
+The [installed conversation test](tests/e2e/android_conversation.py) requires a fresh, unpaired emulator with English or Simplified Chinese selected. Use an isolated OMS with a working model and an idle test Bot whose recent history includes a visible or recently completed activity. Replace the example serial, port, independently verified machine ID and Bot name below. The script uses real model calls, sends synthetic messages, uses up to 24 half-screen swipes to search recent Bot activity, opens the activity sheet, checks the reading position on dismissal, sends one follow-up and verifies a launcher cold start from the Bot screen. If the first visible tool has a translated label, it taps the step to check the original name. Add `--require-tool-names` for a fixture with a known tool in view. The test leaves data intact. It fails if the model does not return the requested text. Pass `--artifacts NEW_DIRECTORY` only for synthetic data to retain screenshots.
+
+```sh
+serial=emulator-5554
+adb -s "$serial" install -r android/app/build/outputs/apk/release/app-release.apk
+adb -s "$serial" reverse tcp:49372 tcp:49372
+om --json pair create --planes full --ttl-secs 200 --label 'Emulator check' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["uri"])' |
+  python3 tests/e2e/android_conversation.py --serial "$serial" --machine-id "$machine_id" --bot Atlas
+```
+
+Run the [gesture test](tests/e2e/android_chat_gestures.py) from a paired, portrait emulator with a synthetic conversation and an empty draft. Keep a short left-aligned answer and a cached image in view. Pass the machine display name, exact answer and image filename. It checks cancellation, reply, focus after Back, both message menus, Tab inside the viewer and its nested actions, a photo quote, attachments, profile and return navigation. With a docked keyboard it also checks that replying reopens the keyboard after Back. A floating handwriting toolbar does not occupy the bottom inset. It does not submit a message. Supply a new private artifact directory to retain screenshots.
+
+```sh
+python3 tests/e2e/android_chat_gestures.py --serial "$serial" --machine "$display_name" \
+  --message "$short_answer" --photo "$image_filename" --artifacts "$capture_directory"
+```
+
+Use the [display scale test](tests/e2e/android_display_scale.py) on a dedicated emulator at default text size. Open a synthetic Bot with a short message in view and a saved text draft. It changes the system font scale, checks the visible text and draft, restores the original setting and cold starts the app.
+
+```sh
+python3 -B tests/e2e/android_display_scale.py --serial "$serial" \
+  --bot Atlas --message 'What should I bring?' --draft 'Proofnote26'
+```
+
+Run the [overlay navigation test](tests/e2e/android_overlay_routes.py) from an empty composer on a paired emulator with management access. It interrupts attachments, recording controls and Bot creation with a system share and an invalid link. It checks Back navigation and form retention without submitting anything.
+
+```sh
+python3 tests/e2e/android_overlay_routes.py --serial "$serial"
+```
+
+For the [closed draft test](tests/e2e/android_closed_bot_draft.py), open an empty disposable Bot, attach one synthetic photo without sending it and close the Bot from a second client. The test previews the attachment and cancels the discard prompt. The selection remains available.
+
+```sh
+python3 tests/e2e/android_closed_bot_draft.py --serial "$serial" --bot Atlas --photo "$image_filename"
+```
+
+Run the [Bot attachment test](tests/e2e/android_bot_attachments.py) with a paired test machine. Open an idle Bot from its directory and select a synthetic photo with no accompanying text. The test cancels a system share, checks both Back actions, then sends the photo and immediately leaves. It verifies the picture and the matching reply after reopening the Bot.
+
+```sh
+python3 tests/e2e/android_bot_attachments.py --serial "$serial" --bot "$bot_name" \
+  --photo "$image_filename" --artifacts "$capture_directory"
+```
+
+Run the [history test](tests/e2e/android_conversation_history.py) in a paired main or Bot conversation. Prepare short, uniquely labeled messages with exactly one more page of history. Start at the newest message with the keyboard closed. Supply the first visible message at the top of the initial page and the latest reply. The test checks the shallow drag, anchor position across the last page, size of the floating arrow and return to the live tail. It sends nothing.
+
+```sh
+python3 -B tests/e2e/android_conversation_history.py --serial "$serial" \
+  --anchor 'River 025' --latest 'River 223'
+```
+
+Run the [read-only channel test](tests/e2e/android_channels.py) from the paired main screen in portrait. Use a second source with 51–100 short, unique synthetic messages. Its last message should quote the first. Supply that source, the first text in the newest 50 messages and the quoted text. The test checks the missing reference, reading position during pagination, resolved quote and both return paths.
+
+```sh
+python3 -B tests/e2e/android_channels.py --serial "$serial" \
+  --source cli:walks --anchor 'Walk 07' --quote 'Walk 01'
+```
+
+### Apple build
+
+Use a Mac with full Xcode, the iPhone SDK, Swift 6, CocoaPods and the [Rust Apple targets](../ffi/README.md#apple). From this directory, run the following on a fresh generated tree.
+
+```sh
+npm ci
+npm run ffi:build -- ios
+npm run generate -- --platform ios
+(cd ios && pod install)
+npm run ios
+```
+
+The [config plugin](plugins/ios/index.cjs) registers the local binary pod, installs the early application delegate, embeds extensions, adds both permission locales and declares [required API reasons](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitypereasons). Never store customizations in the generated `ios` or `android` tree.
+
+Use a signing team with the app and extension identifiers, the Roamie App Group and, for APNs builds, the matching push entitlement. See the [distribution settings](modules/roamie-native-notifications/README.md). Supply only client configuration in the build. Review actual entitlements, privacy reports and provider settings in the archive before distribution.
+
+### iOS sharing and pairing
+
+The signed app and share extension need the same App Group. The extension saves a bounded local selection for review. Open Roamie within 15 minutes, select the intended recipient, then confirm. Each transfer moves through private writing, ready and claimed directories. Stale files are pruned on the next access. Only the app can redeem an invitation or send a message. Camera and pasteboard access require a user gesture. Each confirmation refers to one preview ID. A newer link waits for dismissal or completion of the open preview.
+
+### Apple notification path
+
+The containing app owns APNs registration and the pairing vault. The [service extension](targets/ios/notification-service/NotificationService.swift) only selects generic local text and retains one well-formed opaque hint. It cannot access the pairing credentials. The app delegate installs [the notification delegate before launch completes](https://developer.apple.com/documentation/usernotifications/unusernotificationcenter/delegate). Only the user-selected action queues an entry. The native client verifies it against the original encrypted installation and the paired machine.
+
+An address can be requested only after permission and an explicit choice of a trusted relay. Losing permission, a stale choice, a failed proof or a disabled channel cannot be shown as a confirmed registration. APNs device tokens go to the enrollment operation, never the JavaScript layer or preferences. The [relay](../../push-relay/README.md) must use the same application ID and APNs environment. No silent push or background microphone is requested.
+
+Run `npm test` to compare the Expo declarations with [the TypeScript bridge](src/bridge/client.ts), including argument order, nullability, names and event channels. The checks do not validate SDK linking or provider delivery.
+
+### Swift host checks
+
+Run `node scripts/test-ios-host.mjs` from `apps/roamie` on a Mac with Swift 6 and the Mac Catalyst SDK. This builds the current bindings, converts synthetic audio at five rates with AVFAudio, exercises the Swift runtime, one-shot sharing, progress expiry and streamed media with temporary storage, then checks platform APIs against the installed SDK. It never opens the computer's microphone.
+
+For live tests, pipe short-lived invitations from an isolated OMS directly to the same command. Never pass invitations in argv or write them to the repository. The test process consumes one URL per line.
+
+| Option | Required input | Observable result |
+| --- | --- | --- |
+| `--pairing-stdin runtime` | Full and Data-only links, in that order | Restore the selected pairing and its private draft after restarting. With an existing Bot, a delayed leave cannot close a newer observation. |
+| `--pairing-stdin voice` | One full link with Speech and a working model | Stop a pending voice preview from its own screen. Try a late stop during a synthetic two-turn conversation using provider quota. End an interruption before the new operation arrives. Deliver a late playback completion, mute, simulate device loss, then read a reply without recording. |
+
+The live voice probe substitutes the audio device only. Validate actual microphone access, routing, speaker echo, permissions and system interruption on physical phones. A Catalyst API check does not build or sign an iPhone app.
+
+## Where changes belong
+
+| Directory | Owns | Can use |
+| --- | --- | --- |
+| `src/app` | Composition and application lifecycle | Navigation, bridge and presentation |
+| `src/navigation` | Destinations, return behavior and feature composition | Features, bridge and presentation |
+| `src/features/<area>` | A screen and its transient state | Own feature, bridge, avatar, design and translations |
+| `src/avatar` | Luce rendering | Display inputs and presentation |
+| `src/design` and `src/i18n` | Reusable controls, tokens and language resources | Platform presentation APIs and local utilities |
+| `src/bridge` | Typed actions and current view data | Native modules and pure types |
+| `modules` and `targets` | Device capabilities, OS entries, work while JS is absent | Platform APIs and generated native bindings |
+
+The [conversation screen](src/features/chat/ChatScreen.tsx) composes five directories. [Timeline](src/features/chat/timeline/conversation.ts) projects history and delivery observations. [Media](src/features/chat/media/PhotoViewer.tsx) owns preview and file actions. [Messages](src/features/chat/messages/MessageBody.tsx) renders parts and gestures. [Composer](src/features/chat/composer/Composer.tsx) owns editing and capture controls. [Progress](src/features/chat/progress/TurnDetails.tsx) explains work and the scope of a stop request. Timeline and media are independent. Messages can use both. Composer and progress can consume messages. The [design check](../scripts/verify-ui.mjs) enforces the import directions.
+
+Run `npm run lint:design` when adding a page. The check follows local imports, re-exports, dynamic imports with literal paths, and type references. It rejects cycles, cross-feature shortcuts and direct use of native controls in features. Use the shared primitives, tokens and message catalog. Exercise new layouts with the keyboard open, large text and both languages.
+
+### Native lifecycle checks
+
+Use the same interruption on both platforms when changing a bridge operation.
+
+| Exercise | Android | iOS | Expected behavior |
+| --- | --- | --- | --- |
+| Cover the app during capture | [WindowPresence](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/WindowPresence.kt) | [DeviceLifecycle](modules/roamie-core-bridge/ios/System/DeviceLifecycle.swift) | Conceal the screen and stop capture. Regaining focus alone cannot reopen the microphone. |
+| Exit while a voice sample loads | [VoiceCoordinator](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/VoiceCoordinator.kt) | [VoiceCoordinator](modules/roamie-core-bridge/ios/Voice/VoiceCoordinator.swift) | Show Stop as soon as the request starts. Only the screen that requested the sample can stop it. A delayed cleanup leaves newer audio alone. |
+| Leave a Bot while loading history and reopen it | [BotFocus](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/BotFocus.kt) | [BotFocus](modules/roamie-core-bridge/ios/Runtime/BotFocus.swift) | A late page or dismissal cannot replace or close the new view. |
+| Dismiss a download or leave after sending a file | [MediaTransfer](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/MediaTransfer.kt) | [MediaStreams](modules/roamie-core-bridge/ios/Media/MediaStreams.swift) | Cancel an unwanted read. Let confirmed delivery finish. |
+| Close a host during startup | [RuntimeHost](modules/roamie-core-bridge/android/src/main/java/dev/omachine/roamie/bridge/RuntimeHost.kt) | [RuntimeHost](modules/roamie-core-bridge/ios/Runtime/RuntimeHost.swift) | Dispose of late resources and detach observers before reopening. |
+
+Keep platform scene and process state separate. A foreground view releases its own observers on exit. Only the native runtime owns the transport. See the [binding guide](../ffi/README.md) for command ownership, callbacks and cancellation.

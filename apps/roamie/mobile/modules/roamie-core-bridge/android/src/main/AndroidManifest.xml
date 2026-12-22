@@ -1,0 +1,58 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <application>
+        <activity android:name=".PairingScanner" android:exported="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar" />
+        <receiver android:name=".RoamieWidget" android:exported="false"
+                  android:label="@string/roamie_progress_channel">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/roamie_progress_widget"/>
+        </receiver>
+        <activity android:name=".ProgressEntryActivity" android:exported="false"
+                  android:excludeFromRecents="true" android:theme="@android:style/Theme.NoDisplay"/>
+        <provider android:name="androidx.startup.InitializationProvider"
+                  android:authorities="${applicationId}.androidx-startup" android:exported="false">
+            <meta-data android:name="dev.omachine.roamie.bridge.NotificationStartup" android:value="androidx.startup"/>
+        </provider>
+        <receiver android:name=".NotificationReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="dev.omachine.roamie.NOTIFICATION_EVENT"/>
+            </intent-filter>
+        </receiver>
+        <activity android:name=".RoamieNotificationActivity" android:exported="true" android:excludeFromRecents="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar.TranslucentDecor">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="roamie" android:host="notification" android:pathPrefix="/"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="dev.omachine.roamie.NOTIFICATION_OPEN"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
+        </activity>
+        <provider android:name=".RoamieFileProvider" android:authorities="${applicationId}.media"
+                  android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/roamie_files"/>
+        </provider>
+        <activity android:name=".RoamieShareActivity" android:exported="true" android:excludeFromRecents="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar.TranslucentDecor">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="om" android:host="p" android:pathPrefix="/" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

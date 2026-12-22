@@ -1,0 +1,53 @@
+[package]
+name = "o-machine-roamie-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Thin UniFFI bridge compiling o-machine-roamie-core into iOS .xcframework and Android .so shared across main app and OS extensions"
+
+[lib]
+name = "o_machine_roamie_ffi"
+path = "src/lib.rs"
+crate-type = ["staticlib", "cdylib", "rlib"]
+test = false
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+proto = { workspace = true, features = ["cancel"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+tokio-util.workspace = true
+zeroize.workspace = true
+uniffi.workspace = true
+thiserror.workspace = true
+o-machine-roamie-core.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+rustls-platform-verifier.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "process"] }
+tempfile.workspace = true
+sdk = { workspace = true, features = ["client"] }
+async-trait.workspace = true
+gateway = { path = "../../../crates/gateway", features = ["server", "client"] }
+kernel = { path = "../../../crates/kernel" }
+storage = { path = "../../../crates/storage" }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[lints]
+workspace = true

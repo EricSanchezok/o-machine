@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+    "core",
+    "ffi",
+    "scripts/bindgen",
+]
+
+[workspace.package]
+version = "0.1.2"
+edition = "2024"
+rust-version = "1.98"
+license = "MPL-2.0"
+repository = "https://github.com/EricSanchezok/o-machine"
+
+[workspace.dependencies]
+async-trait = "0.1.92"
+axum = { version = "0.8", default-features = false }
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+getrandom = "0.4"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "backup"] }
+tempfile = "3.27"
+zeroize = "1.9"
+uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
+jni = "0.22"
+rustls-platform-verifier = "0.7"
+indexmap = "2.15"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+mime = "0.3"
+png = "0.18"
+reqwest = { version = "0.13", default-features = false }
+sha2 = "0.11"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+o-machine-roamie-core = { path = "core" }
+proto = { path = "../../crates/proto" }
+sdk = { path = "../../crates/sdk", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+
+[profile.release]
+strip = "symbols"

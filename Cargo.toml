@@ -17,8 +17,11 @@ members = [
     "extensions/realtime",
     "extensions/embodied",
     "extensions/ops",
+    "extensions/push",
+    "extensions/speech",
     "apps/server",
     "apps/cli",
+    "apps/push-relay",
 ]
 
 [workspace.package]

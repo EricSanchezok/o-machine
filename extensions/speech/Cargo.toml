@@ -1,0 +1,53 @@
+[package]
+name = "om-ext-speech"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Machine-wide short-utterance recognition and synthesis for authorized O-Machine clients"
+
+[lib]
+test = false
+
+[[bin]]
+name = "oms-ext-speech"
+path = "src/bin/oms_ext_speech.rs"
+test = false
+required-features = ["host"]
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+required-features = ["host", "client"]
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+required-features = ["host", "client"]
+
+[features]
+default = ["host", "client"]
+client = ["sdk/client"]
+host = ["dep:async-trait", "dep:host", "dep:reqwest", "dep:tokio", "dep:tracing", "sdk/ext-daemon"]
+
+[dependencies]
+base64.workspace = true
+proto.workspace = true
+sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+async-trait = { workspace = true, optional = true }
+host = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true, features = ["json"] }
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "signal"] }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+toml.workspace = true
+
+[lints]
+workspace = true

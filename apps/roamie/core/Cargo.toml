@@ -1,0 +1,60 @@
+[package]
+name = "o-machine-roamie-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Pure-Rust, zero-GUI, offline-first mobile domain core for Roamie built directly over crates/proto and crates/sdk"
+
+[lib]
+name = "o_machine_roamie_core"
+path = "src/lib.rs"
+test = false
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+[dependencies]
+tokio = { workspace = true, features = ["sync"] }
+getrandom.workspace = true
+rusqlite.workspace = true
+zeroize.workspace = true
+indexmap.workspace = true
+image.workspace = true
+sha2.workspace = true
+mime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+proto = { workspace = true, features = ["verify"] }
+sdk = { workspace = true, features = ["client"] }
+# The service contracts compile without any host process, extension CLI or tool registration.
+om-ext-embodied = { path = "../../../extensions/embodied", default-features = false }
+om-ext-mcp = { path = "../../../extensions/mcp", default-features = false }
+om-ext-memory = { path = "../../../extensions/memory", default-features = false }
+om-ext-push = { path = "../../../extensions/push", default-features = false, features = ["ext-client"] }
+om-ext-scheduler = { path = "../../../extensions/scheduler", default-features = false }
+om-ext-todo = { path = "../../../extensions/todo", default-features = false }
+om-ext-speech = { path = "../../../extensions/speech", default-features = false, features = ["client"] }
+
+[dev-dependencies]
+om-ext-push = { path = "../../../extensions/push", default-features = false, features = ["host"] }
+toml = "1.2"
+png.workspace = true
+reqwest.workspace = true
+axum = { workspace = true, features = ["json"] }
+tempfile.workspace = true
+async-trait.workspace = true
+gateway = { path = "../../../crates/gateway", features = ["server", "client"] }
+kernel = { path = "../../../crates/kernel" }
+storage = { path = "../../../crates/storage" }
+
+[lints]
+workspace = true

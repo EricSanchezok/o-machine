@@ -170,6 +170,50 @@ jobs:
       - name: Run Homie web lint, UI anti-drift gate, typecheck, and build
         run: pnpm --dir apps/homie/web check
 
+  roamie-rust:
+    name: Roamie Rust Lint & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt, clippy
+      - name: Rust build cache (Roamie CI-isolated)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/roamie
+          prefix-key: v1-roamie-ci
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: Check Roamie Rust formatting
+        run: cargo fmt --manifest-path apps/roamie/Cargo.toml --all -- --check
+      - name: Run Roamie Clippy lints
+        run: cargo clippy --manifest-path apps/roamie/Cargo.toml --workspace --all-targets --all-features -- -D warnings
+      - name: Run Roamie Rust tests
+        run: cargo nextest run --manifest-path apps/roamie/Cargo.toml --workspace --all-features --no-fail-fast
+
+  roamie-mobile:
+    name: Roamie Mobile Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/roamie/mobile/package-lock.json
+      - name: Set up uv for brand icon verification
+        uses: astral-sh/setup-uv@v5
+      - name: Install Roamie mobile dependencies
+        run: npm --prefix apps/roamie/mobile ci
+      - name: Run Roamie mobile typecheck, UI gate, lint, unit tests, and brand check
+        run: npm --prefix apps/roamie/mobile run verify:mobile
+
   docker-check:
     name: Dockerfile Build Check (${{ matrix.name }})
     needs: workflow-lint
