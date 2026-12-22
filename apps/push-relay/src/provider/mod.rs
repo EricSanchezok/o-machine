@@ -108,7 +108,10 @@ impl Sender for Platforms {
         }
         if address.provider == Provider::Apns
             && (!address.token.len().is_multiple_of(2)
-                || !address.token.bytes().all(|c| c.is_ascii_hexdigit()))
+                || !address
+                    .token
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
         {
             return Err(Outcome::InvalidAddress);
         }

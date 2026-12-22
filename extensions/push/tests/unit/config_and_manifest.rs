@@ -2,8 +2,29 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use om_ext_push::relay::parse_origin;
+use om_ext_push::{
+    env::{DaemonAction, parse_cli_action_from},
+    relay::parse_origin,
+};
 use proto::ExtensionManifest;
+
+#[test]
+fn daemon_cli_action_handles_version_flags_and_rejects_unknown_args() {
+    assert_eq!(
+        parse_cli_action_from(["oms-ext-push"]),
+        Ok(DaemonAction::Run)
+    );
+    assert_eq!(
+        parse_cli_action_from(["oms-ext-push", "--version"]),
+        Ok(DaemonAction::PrintVersion)
+    );
+    assert_eq!(
+        parse_cli_action_from(["oms-ext-push", "-V"]),
+        Ok(DaemonAction::PrintVersion)
+    );
+    assert!(parse_cli_action_from(["oms-ext-push", "--version", "extra"]).is_err());
+    assert!(parse_cli_action_from(["oms-ext-push", "--unknown"]).is_err());
+}
 
 #[test]
 fn scoped_daemon_manifest_is_accepted() -> Result<(), Box<dyn std::error::Error>> {

@@ -104,7 +104,11 @@ impl Worker {
             return Some(Attempt::WaitUntil(due));
         }
         let Ok(credentials) = registry.credentials(registration).await else {
-            registry.suspend(Some(&device.source));
+            tracing::warn!(
+                source_id = %device.source,
+                "failed to load push route credentials; suspending affected installation"
+            );
+            registry.suspend_installation(device.installation);
             return None;
         };
         let origin = device.origin.clone();

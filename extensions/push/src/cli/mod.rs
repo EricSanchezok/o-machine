@@ -13,6 +13,7 @@ pub use ui::format_status;
 #[derive(Parser)]
 #[command(
     name = "om-push",
+    version,
     about = "Inspect mobile notification delivery on this OMS"
 )]
 pub struct PushCli {

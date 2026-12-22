@@ -8,14 +8,14 @@ pub mod contract;
 pub mod crypto;
 pub mod relay;
 
-#[cfg(feature = "cli")]
-pub mod cli;
 #[cfg(feature = "client")]
+pub mod cli;
+#[cfg(feature = "ext-client")]
 pub mod client;
-#[cfg(any(feature = "host", feature = "cli"))]
+#[cfg(any(feature = "host", feature = "client"))]
 pub mod env;
 
-#[cfg(any(feature = "client", feature = "host"))]
+#[cfg(any(feature = "ext-client", feature = "host"))]
 mod provider;
 
 #[cfg(feature = "host")]

@@ -44,6 +44,7 @@ pub struct PushService {
     source: Source,
     namespace: String,
     worker: Worker,
+    interactive_permits: Arc<Semaphore>,
 }
 
 impl PushService {
@@ -61,6 +62,7 @@ impl PushService {
             source,
             namespace,
             worker,
+            interactive_permits: Arc::new(Semaphore::new(6)),
         })
     }
 
@@ -101,18 +103,25 @@ impl PushService {
                 "Check the current relay before registering",
             ));
         }
-        let generation = self.worker.registry.lock().await.generation;
-        let _permit = self
-            .worker
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| unauthorized())?;
-        let verified = self
-            .worker
-            .relay
-            .post(&request.relay_origin, VERIFY_PATH, &request.grant)
-            .await;
+        let generation = tokio::select! {
+            biased;
+            () = ctx.cancel().cancelled() => return Err(cancelled()),
+            registry = self.worker.registry.lock() => registry.generation_for(source),
+        };
+        let permit = tokio::select! {
+            biased;
+            () = ctx.cancel().cancelled() => return Err(cancelled()),
+            permit = self.interactive_permits.acquire() => permit.map_err(|_| unauthorized())?,
+        };
+        let verified = tokio::select! {
+            biased;
+            () = ctx.cancel().cancelled() => return Err(cancelled()),
+            res = self
+                .worker
+                .relay
+                .post(&request.relay_origin, VERIFY_PATH, &request.grant) => res,
+        };
+        drop(permit);
         let Some(expiry) = verified
             .expires_at_ms
             .filter(|_| verified.outcome == Outcome::Accepted)
@@ -125,10 +134,16 @@ impl PushService {
         let now = now_ms();
         let device =
             Device::enroll(source.clone(), &request, expiry, now).ok_or_else(invalid_request)?;
-        let mut registry = self.worker.registry.lock().await;
-        if generation != registry.generation
+        let mut registry = tokio::select! {
+            biased;
+            () = ctx.cancel().cancelled() => return Err(cancelled()),
+            registry = self.worker.registry.lock() => registry,
+        };
+        if ctx.cancel().is_cancelled() {
+            return Err(cancelled());
+        }
+        if generation != registry.generation_for(source)
             || relay_origin(&ctx.config()).as_ref() != Some(&request.relay_origin)
-            || ctx.cancel().is_cancelled()
         {
             return Err(unauthorized());
         }
@@ -199,17 +214,36 @@ impl PushService {
         }
     }
 
-    async fn probe(&self, origin: Option<&str>) -> Value {
+    async fn probe(&self, origin: Option<&str>, ctx: &ExtensionCallContext) -> Result<Value> {
         let started = Instant::now();
         let ok = if let Some(origin) = origin {
-            self.worker.relay.healthy(origin).await
+            let _permit = tokio::select! {
+                biased;
+                () = ctx.cancel().cancelled() => return Err(cancelled()),
+                permit = self.interactive_permits.acquire() => {
+                    permit.map_err(|_| ExtensionHandlerError::unavailable("Push probe unavailable"))?
+                }
+            };
+            tokio::select! {
+                biased;
+                () = ctx.cancel().cancelled() => return Err(cancelled()),
+                ok = self.worker.relay.healthy(origin) => ok,
+            }
         } else {
+            if ctx.cancel().is_cancelled() {
+                return Err(cancelled());
+            }
             false
         };
-        json!({
-            "ok":ok,"latency_ms":started.elapsed().as_millis(),
-            "message":if ok {"Roamie relay v1 responded"} else {"Configure a reachable Roamie relay v1 origin"}
-        })
+        Ok(json!({
+            "ok": ok,
+            "latency_ms": started.elapsed().as_millis(),
+            "message": if ok {
+                "Roamie relay v1 responded"
+            } else {
+                "Configure a reachable Roamie relay v1 origin"
+            }
+        }))
     }
 }
 
@@ -261,8 +295,14 @@ impl ExtensionHandler for PushService {
                 continue;
             };
             let registration = device.registration;
-            if registry.save(device).await.is_err() {
-                return;
+            let source_id = device.source.clone();
+            if let Err(err) = registry.save(device).await {
+                tracing::warn!(
+                    source_id = %source_id,
+                    error = %err.message,
+                    "failed to persist queued push delivery; continuing fanout"
+                );
+                continue;
             }
             let cancel = ctx.cancel().clone();
             let worker = self.worker.clone();
@@ -281,6 +321,9 @@ impl ExtensionHandler for PushService {
         payload: Value,
         ctx: ExtensionCallContext,
     ) -> Result<Value> {
+        if ctx.cancel().is_cancelled() {
+            return Err(cancelled());
+        }
         if namespace != self.namespace {
             return Err(unauthorized());
         }
@@ -294,7 +337,12 @@ impl ExtensionHandler for PushService {
                 if payload != json!({}) {
                     return Err(invalid_request());
                 }
-                encode(self.status(source_id, &config).await)
+                let status = tokio::select! {
+                    biased;
+                    () = ctx.cancel().cancelled() => return Err(cancelled()),
+                    status = self.status(source_id, &config) => status,
+                };
+                encode(status)
             }
             contract::TEST_CONFIG => {
                 let probe: Probe = decode(payload)?;
@@ -306,7 +354,7 @@ impl ExtensionHandler for PushService {
                         "Waiting for the new relay configuration",
                     ));
                 }
-                Ok(self.probe(origin.as_deref()).await)
+                self.probe(origin.as_deref(), &ctx).await
             }
             contract::REGISTER => self.register(source_id, decode(payload)?, &ctx).await,
             _ => {
@@ -318,12 +366,20 @@ impl ExtensionHandler for PushService {
             action,
             contract::REGISTER | contract::UPDATE | contract::REMOVE
         ) {
-            let _ = ctx
-                .emit_signal(format!("{}.changed", self.namespace), json!({}))
-                .await;
+            let _ = tokio::select! {
+                biased;
+                () = ctx.cancel().cancelled() => Ok(()),
+                res = ctx.emit_signal(format!("{}.changed", self.namespace), json!({})) => {
+                    res.map(|_| ())
+                }
+            };
         }
         Ok(result)
     }
+}
+
+fn cancelled() -> ExtensionHandlerError {
+    ExtensionHandlerError::cancelled("Push request cancelled")
 }
 
 fn invalid_request() -> ExtensionHandlerError {

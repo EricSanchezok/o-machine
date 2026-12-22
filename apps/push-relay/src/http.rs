@@ -8,12 +8,14 @@
 use crate::{Alert, Sender, Store, now_ms, storage::Decision};
 use axum::{
     Json, Router,
+    body::{Body as HttpBodyBuf, Bytes, HttpBody as _},
     extract::{ConnectInfo, DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response as HttpResponse},
     routing::{get, post},
 };
+use futures_util::StreamExt as _;
 use om_ext_push::{
     crypto::{Hint, Secret},
     relay::{
@@ -21,8 +23,11 @@ use om_ext_push::{
         SendRequest,
     },
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
+
+const MAX_BODY_BYTES: usize = 8 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 struct Service {
@@ -43,8 +48,8 @@ pub fn router(store: Store, sender: Arc<dyn Sender>) -> Router {
         .route(relay::VERIFY_PATH, post(verify))
         .route(relay::SEND_PATH, post(send))
         .route(relay::REVOKE_PATH, post(revoke))
-        .route_layer(DefaultBodyLimit::max(8 * 1024))
         .route_layer(middleware::from_fn_with_state(service.clone(), admit))
+        .route_layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .route(
             "/health",
             get(|| async { ([("roamie-relay", "1"), ("cache-control", "no-store")], "ok") }),
@@ -59,22 +64,72 @@ async fn admit(
     next: Next,
 ) -> HttpResponse {
     if request.uri().query().is_some() {
-        return StatusCode::BAD_REQUEST.into_response();
+        return no_store(StatusCode::BAD_REQUEST.into_response());
+    }
+    if let Err(status) = check_declared_body_limit(&request) {
+        return no_store(status.into_response());
     }
     let Ok(_permit) = service.available.try_acquire() else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
+        return no_store(StatusCode::TOO_MANY_REQUESTS.into_response());
     };
-    match service.store.admit(peer.ip(), now_ms()).await {
-        Ok(true) => {}
-        Ok(false) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
-    let mut response = next.run(request).await;
+    let response = match tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let (parts, body) = request.into_parts();
+        let bytes = match read_bounded_body(body, MAX_BODY_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(status) => return status.into_response(),
+        };
+        match service.store.admit(peer.ip(), now_ms()).await {
+            Ok(true) => {}
+            Ok(false) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+        let request = Request::from_parts(parts, HttpBodyBuf::from(bytes));
+        next.run(request).await
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    no_store(response)
+}
+
+fn no_store(mut response: HttpResponse) -> HttpResponse {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+fn check_declared_body_limit(request: &Request) -> Result<(), StatusCode> {
+    for value in request.headers().get_all(header::CONTENT_LENGTH) {
+        let len = value
+            .to_str()
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        if len > MAX_BODY_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+    if request.body().size_hint().lower() > MAX_BODY_BYTES as u64 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(())
+}
+
+async fn read_bounded_body(body: HttpBodyBuf, limit: usize) -> Result<Bytes, StatusCode> {
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(bytes))
 }
 
 type Body<T> = Result<Json<T>, JsonRejection>;

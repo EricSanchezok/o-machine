@@ -9,8 +9,8 @@ use super::{DbResult, Limit, Store, active_until, charge_limits, verifies};
 use om_ext_push::{
     crypto::{Fingerprint, OpaqueId, Secret},
     relay::{
-        CHALLENGE_LIFETIME_MS, ChallengeRequest, ConfirmRequest, Grant, Language, Outcome,
-        ROUTE_LIFETIME_MS, Response, RevokeRequest,
+        Address, CHALLENGE_LIFETIME_MS, ChallengeRequest, ConfirmRequest, Grant, Language, Outcome,
+        Provider, ROUTE_LIFETIME_MS, Response, RevokeRequest,
     },
 };
 use rusqlite::{OptionalExtension as _, params};
@@ -24,7 +24,9 @@ impl Store {
         now: i64,
     ) -> DbResult<Outcome> {
         let address = self.sealer.seal(request.registration, &request.address)?;
-        let recipient = self.sealer.rate_key(&request.address.token)?;
+        let recipient = self
+            .sealer
+            .rate_key(&canonical_recipient(&request.address))?;
         let peer_key = self.sealer.peer_key(peer)?;
         let administrator = request.administrator.encoded();
         let sender = request.sender.encoded();
@@ -169,5 +171,23 @@ impl Store {
             Ok(Response::new(Outcome::Accepted))
         })
         .await
+    }
+}
+
+fn canonical_recipient(address: &Address) -> String {
+    let provider = match address.provider {
+        Provider::Apns => "apns",
+        Provider::Fcm => "fcm",
+        Provider::Huawei => "huawei",
+        Provider::Xiaomi => "xiaomi",
+        Provider::Honor => "honor",
+        Provider::Oppo => "oppo",
+        Provider::Vivo => "vivo",
+        Provider::UnifiedPush => "unified_push",
+    };
+    if address.provider == Provider::Apns {
+        format!("{provider}:{}", address.token.to_ascii_lowercase())
+    } else {
+        format!("{provider}:{}", address.token)
     }
 }

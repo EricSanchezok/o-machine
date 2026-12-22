@@ -12,7 +12,7 @@ use std::{
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(name = "roamie-push-relay", version, about)]
 struct Arguments {
     #[command(subcommand)]
     command: Command,

@@ -3,10 +3,11 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use om_ext_push::{
-    crypto::{Hint, OpaqueId, Secret},
+    crypto::{Hint, OpaqueId, Receipt, Secret},
     relay::{Address, Language, Provider},
 };
 use roamie_push_relay::{Alert, now_ms, provider::message};
+use serde_json::Value;
 use std::collections::HashMap;
 
 fn fixture(language: Language) -> (Address, Alert) {
@@ -40,6 +41,7 @@ fn fixed_visible_text_and_single_opaque_hint_on_apple_and_google() {
         let message = &google["message"];
         assert_eq!(apple["aps"]["alert"]["body"], language.body());
         assert_eq!(apple["aps"]["mutable-content"], 1);
+        assert!(apple["aps"].get("sound").is_none());
         assert!(apple["aps"].get("content-available").is_none());
         assert_eq!(apple["roamie_hint"], alert.hint);
         assert_eq!(message["notification"]["body"], language.body());
@@ -64,6 +66,37 @@ fn fixed_visible_text_and_single_opaque_hint_on_apple_and_google() {
 }
 
 #[test]
+fn apns_challenges_are_silent_while_activity_notifications_include_default_sound()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_, challenge_alert) = fixture(Language::En);
+    assert!(challenge_alert.hint.starts_with("c1."));
+    let silent = message::apns(&challenge_alert);
+    assert_eq!(silent["aps"]["alert"]["title"], Language::En.title());
+    assert_eq!(silent["aps"]["alert"]["body"], Language::En.body());
+    assert_eq!(silent["aps"]["mutable-content"], 1);
+    assert!(silent["aps"].get("sound").is_none());
+
+    let registration = OpaqueId::random();
+    let receipt = Receipt {
+        id: OpaqueId::random(),
+        expires_at_ms: now_ms() + 90_000,
+    };
+    let notification_alert = Alert {
+        language: Language::En,
+        delivery: registration,
+        expires_at_ms: now_ms() + 90_000,
+        hint: receipt.seal(registration, &Secret::generate())?.encoded(),
+    };
+    assert!(notification_alert.hint.starts_with("n1."));
+    let audible = message::apns(&notification_alert);
+    assert_eq!(audible["aps"]["alert"]["title"], Language::En.title());
+    assert_eq!(audible["aps"]["alert"]["body"], Language::En.body());
+    assert_eq!(audible["aps"]["mutable-content"], 1);
+    assert_eq!(audible["aps"]["sound"], "default");
+    Ok(())
+}
+
+#[test]
 fn firebase_target_kind_is_explicit_even_when_identifier_bytes_are_identical()
 -> serde_json::Result<()> {
     let (mut address, alert) = fixture(Language::En);
@@ -83,7 +116,8 @@ fn firebase_target_kind_is_explicit_even_when_identifier_bytes_are_identical()
 }
 
 #[test]
-fn oem_messages_bind_single_target_click_and_provider_specific_ttl_units() {
+fn oem_messages_bind_single_target_click_and_provider_specific_ttl_units()
+-> Result<(), Box<dyn std::error::Error>> {
     let (address, alert) = fixture(Language::ZhHans);
     let intent = format!(
         "intent://notification/{}#Intent;scheme=roamie;package=dev.omachine.roamie;action=android.intent.action.VIEW;end",
@@ -97,11 +131,20 @@ fn oem_messages_bind_single_target_click_and_provider_specific_ttl_units() {
     let oppo = message::oppo(&address, &alert, 90, "activity", Some("TEST"));
     let vivo = message::vivo(&address, &alert, 90, 0, None);
     assert_eq!(huawei["message"]["token"][0], address.token);
+    let huawei_data: Value = serde_json::from_str(
+        huawei["message"]["data"]
+            .as_str()
+            .ok_or("huawei message.data missing")?,
+    )?;
+    assert_eq!(huawei_data["roamie_hint"], alert.hint);
     assert_eq!(
         huawei["message"]["android"]["notification"]["click_action"]["intent"],
         intent
     );
     assert_eq!(honor["token"][0], address.token);
+    let honor_data: Value =
+        serde_json::from_str(honor["data"].as_str().ok_or("honor data missing")?)?;
+    assert_eq!(honor_data["roamie_hint"], alert.hint);
     assert_eq!(
         honor["android"]["notification"]["clickAction"]["intent"],
         intent
@@ -120,4 +163,5 @@ fn oem_messages_bind_single_target_click_and_provider_specific_ttl_units() {
     assert_eq!(vivo["skipContent"], intent);
     assert_eq!(vivo["timeToLive"], 900);
     assert!(vivo.get("category").is_none());
+    Ok(())
 }

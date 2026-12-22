@@ -23,7 +23,8 @@ type Result<T> = std::result::Result<T, ExtensionHandlerError>;
 pub(crate) struct Registry {
     client: OMachineClient,
     devices: BTreeMap<String, Device>,
-    pub(crate) generation: u64,
+    global_generation: u64,
+    source_generations: BTreeMap<SourceId, u64>,
 }
 
 impl Registry {
@@ -36,13 +37,27 @@ impl Registry {
         let mut registry = Self {
             client,
             devices: BTreeMap::new(),
-            generation: 0,
+            global_generation: 0,
+            source_generations: BTreeMap::new(),
         };
         for entry in entries {
-            let device: Device =
-                serde_json::from_value(entry.value).map_err(|_| storage_error())?;
+            let device: Device = match serde_json::from_value(entry.value) {
+                Ok(device) => device,
+                Err(err) => {
+                    tracing::warn!(
+                        key = %entry.key,
+                        error = %err,
+                        "skipping corrupt push device state entry on load"
+                    );
+                    continue;
+                }
+            };
             if entry.key != device_key(device.installation) {
-                return Err(storage_error());
+                tracing::warn!(
+                    key = %entry.key,
+                    "skipping push device state entry with mismatched installation key on load"
+                );
+                continue;
             }
             registry.devices.insert(entry.key, device);
         }
@@ -88,12 +103,35 @@ impl Registry {
             .ok_or_else(unauthorized)
     }
 
+    pub(crate) fn generation_for(&self, source: &SourceId) -> (u64, u64) {
+        (
+            self.global_generation,
+            self.source_generations.get(source).copied().unwrap_or(0),
+        )
+    }
+
+    fn bump_source_generation(&mut self, source: &SourceId) {
+        let generation = self.source_generations.entry(source.clone()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+    }
+
     pub(crate) fn suspend(&mut self, source: Option<&SourceId>) {
-        self.generation = self.generation.wrapping_add(1);
+        if let Some(source) = source {
+            self.bump_source_generation(source);
+        } else {
+            self.global_generation = self.global_generation.wrapping_add(1);
+            self.source_generations.clear();
+        }
         for device in self.devices.values_mut() {
             if source.is_none_or(|id| id == &device.source) {
                 device.suspend();
             }
+        }
+    }
+
+    pub(crate) fn suspend_installation(&mut self, installation: Fingerprint) {
+        if let Some(device) = self.devices.get_mut(&device_key(installation)) {
+            device.suspend();
         }
     }
 
@@ -187,8 +225,13 @@ impl Registry {
                 .await
                 .map_err(|_| storage_error())?;
             for entry in stored {
-                let owner: Device =
-                    serde_json::from_value(entry.value).map_err(|_| storage_error())?;
+                let Ok(owner) = serde_json::from_value::<Device>(entry.value) else {
+                    tracing::warn!(
+                        key = %entry.key,
+                        "skipping corrupt push device state entry during route recovery"
+                    );
+                    continue;
+                };
                 if owner.registration == device.registration
                     && (owner.source != device.source
                         || owner.installation != device.installation
@@ -209,9 +252,7 @@ impl Registry {
                 .get(&device_key(device.installation))
                 .await
                 .map_err(|_| storage_error())?
-                .map(serde_json::from_value::<Device>)
-                .transpose()
-                .map_err(|_| storage_error())?;
+                .and_then(|value| serde_json::from_value::<Device>(value).ok());
             if inserted && stored.is_none_or(|row| row.registration != device.registration) {
                 self.client
                     .secrets()
@@ -246,7 +287,7 @@ impl Registry {
         let result = self.client.state().set(&key, value).await;
         if result.is_err() {
             // An ambiguous write cannot leave the old address authorized in RAM.
-            self.suspend(Some(&device.source));
+            self.suspend_installation(device.installation);
             return Err(storage_error());
         }
         self.devices.insert(key, device);
@@ -263,7 +304,7 @@ impl Registry {
         // Stop delivery immediately. Keep the proof matchable until both
         // idempotent deletes succeed, even if either acknowledgement is lost.
         current.suspend();
-        self.generation = self.generation.wrapping_add(1);
+        self.bump_source_generation(&device.source);
         self.client
             .state()
             .delete(&key)

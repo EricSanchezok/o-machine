@@ -6,7 +6,11 @@
 //! No application credentials, live vendor calls or inference are needed.
 
 use async_trait::async_trait;
-use axum::{Json, Router, extract::State, routing::post};
+use axum::{
+    Json, Router,
+    extract::State,
+    routing::{get, post},
+};
 use gateway::{GatewayServer, ServerConfig};
 use kernel::{
     CancelToken, Kernel, KernelConfig, SystemClock,
@@ -24,6 +28,7 @@ use proto::{
     ExtensionConfigSnapshot, ExtensionManifest, PlaneAccess, SourceId, TokenPolicy, event::Source,
 };
 use sdk::{ClientConfig, ExtensionClient, OMachineClient};
+use serde_json::Value;
 use std::{
     sync::{
         Arc,
@@ -34,7 +39,7 @@ use std::{
 use storage::StorageBundle;
 use tokio::{
     net::TcpListener,
-    sync::mpsc,
+    sync::{Notify, Semaphore, mpsc, watch},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -61,6 +66,30 @@ impl Oracle for NoInference {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct RelayControls {
+    pub refuse_next: Arc<AtomicBool>,
+    pub pause_verify: Arc<AtomicBool>,
+    pub verify_entered: Arc<Notify>,
+    pub verify_release: Arc<Notify>,
+    pub pause_send: watch::Sender<bool>,
+    pub send_entered: Arc<Semaphore>,
+}
+
+impl Default for RelayControls {
+    fn default() -> Self {
+        let (pause_send, _) = watch::channel(false);
+        Self {
+            refuse_next: Arc::new(AtomicBool::new(false)),
+            pause_verify: Arc::new(AtomicBool::new(false)),
+            verify_entered: Arc::new(Notify::new()),
+            verify_release: Arc::new(Notify::new()),
+            pause_send,
+            send_entered: Arc::new(Semaphore::new(0)),
+        }
+    }
+}
+
 pub(super) struct Harness {
     pub kernel: Arc<Kernel>,
     pub service: Arc<PushService>,
@@ -72,6 +101,7 @@ pub(super) struct Harness {
     pub origin: String,
     pub received: mpsc::Receiver<SendRequest>,
     pub refuse_next: Arc<AtomicBool>,
+    pub controls: RelayControls,
     stop: CancelToken,
     server: GatewayServer,
     tasks: Vec<JoinHandle<()>>,
@@ -79,15 +109,33 @@ pub(super) struct Harness {
 
 const SIBLING: &str = "fixture-sibling";
 
+async fn verify_route(
+    State((_, controls)): State<(mpsc::Sender<SendRequest>, RelayControls)>,
+    Json(_): Json<Grant>,
+) -> Json<Response> {
+    if controls.pause_verify.load(Ordering::SeqCst) {
+        controls.verify_entered.notify_one();
+        controls.verify_release.notified().await;
+    }
+    Json(Response::active(
+        jiff::Timestamp::now().as_millisecond() + 300_000,
+    ))
+}
+
 async fn record(
-    State((tx, refuse_next)): State<(mpsc::Sender<SendRequest>, Arc<AtomicBool>)>,
+    State((tx, controls)): State<(mpsc::Sender<SendRequest>, RelayControls)>,
     Json(request): Json<SendRequest>,
 ) -> Json<Response> {
+    let mut rx = controls.pause_send.subscribe();
+    if *rx.borrow() {
+        controls.send_entered.add_permits(1);
+        let _ = rx.wait_for(|paused| !*paused).await;
+    }
     if tx.send(request).await.is_err() {
         return Json(Response::new(Outcome::Unknown));
     }
     Json(Response::new(
-        if refuse_next.swap(false, Ordering::SeqCst) {
+        if controls.refuse_next.swap(false, Ordering::SeqCst) {
             Outcome::Retryable
         } else {
             Outcome::Accepted
@@ -96,20 +144,14 @@ async fn record(
 }
 
 async fn start_relay(
-    refuse_next: Arc<AtomicBool>,
+    controls: RelayControls,
 ) -> TestResult<(String, mpsc::Receiver<SendRequest>, JoinHandle<()>)> {
-    let (tx, received) = mpsc::channel(16);
+    let (tx, received) = mpsc::channel(32);
     let relay = Router::new()
-        .route(
-            relay::VERIFY_PATH,
-            post(|Json(_): Json<Grant>| async {
-                Json(Response::active(
-                    jiff::Timestamp::now().as_millisecond() + 300_000,
-                ))
-            }),
-        )
+        .route("/health", get(|| async { ([("roamie-relay", "1")], "ok") }))
+        .route(relay::VERIFY_PATH, post(verify_route))
         .route(relay::SEND_PATH, post(record))
-        .with_state((tx, refuse_next));
+        .with_state((tx, controls));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let relay_task = tokio::spawn(async move {
@@ -127,8 +169,17 @@ impl Harness {
         storage: StorageBundle,
         old: Option<Register>,
     ) -> TestResult<Self> {
-        let refuse_next = Arc::new(AtomicBool::new(false));
-        let (origin, received, relay_task) = start_relay(refuse_next.clone()).await?;
+        Self::with_seeded_storage(storage, old, vec![]).await
+    }
+
+    pub(super) async fn with_seeded_storage(
+        storage: StorageBundle,
+        old: Option<Register>,
+        extra_state: Vec<(String, Value)>,
+    ) -> TestResult<Self> {
+        let controls = RelayControls::default();
+        let refuse_next = controls.refuse_next.clone();
+        let (origin, received, relay_task) = start_relay(controls.clone()).await?;
         let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
         let id = manifest.default_extension_id()?;
         let kernel = Arc::new(Kernel::with_clock(
@@ -170,16 +221,7 @@ impl Harness {
         let sibling = client(SIBLING)?;
         let other = client("fixture-other")?;
         let driver = client("fixture-broker")?;
-        if let Some(old) = old {
-            let now = jiff::Timestamp::now().as_millisecond();
-            let device = Device::enroll(source.clone(), &old, old.expires_at_ms, now)
-                .ok_or("invalid old registration")?;
-            let key = format!("devices.v1.{}", old.installation.fingerprint().encoded());
-            driver
-                .state()
-                .set(&key, serde_json::to_value(device)?)
-                .await?;
-        }
+        seed_state(&driver, &source, old, extra_state).await?;
         let service = Arc::new(
             PushService::open(Source::new(id.source_id(), "extension"), driver.clone())
                 .await
@@ -221,6 +263,7 @@ impl Harness {
             origin,
             received,
             refuse_next,
+            controls,
             stop,
             server,
             tasks: vec![relay_task, server_task, task],
@@ -230,6 +273,28 @@ impl Harness {
     pub(super) fn revoke_sibling(&self) {
         assert!(self.kernel.gateway().revoke_memory_token(SIBLING));
     }
+}
+
+async fn seed_state(
+    driver: &OMachineClient,
+    source: &SourceId,
+    old: Option<Register>,
+    extra_state: Vec<(String, Value)>,
+) -> TestResult {
+    if let Some(old) = old {
+        let now = jiff::Timestamp::now().as_millisecond();
+        let device = Device::enroll(source.clone(), &old, old.expires_at_ms, now)
+            .ok_or("invalid old registration")?;
+        let key = format!("devices.v1.{}", old.installation.fingerprint().encoded());
+        driver
+            .state()
+            .set(&key, serde_json::to_value(device)?)
+            .await?;
+    }
+    for (key, value) in extra_state {
+        driver.state().set(&key, value).await?;
+    }
+    Ok(())
 }
 
 impl Drop for Harness {

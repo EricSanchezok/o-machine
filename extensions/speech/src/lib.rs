@@ -20,6 +20,6 @@ mod handler;
 #[cfg(feature = "host")]
 pub use handler::SpeechService;
 #[cfg(feature = "host")]
-mod provider;
+pub mod provider;
 #[cfg(feature = "host")]
 mod readings;

@@ -12,13 +12,16 @@ use serde_json::{Value, json};
 pub const ANDROID_CHANNEL: &str = "roamie.activity";
 
 pub fn apns(alert: &Alert) -> Value {
+    let mut aps = json!({
+        "alert": {"title": alert.language.title(), "body": alert.language.body()},
+        "mutable-content": 1
+    });
+    if !alert.hint.starts_with("c1.") {
+        aps["sound"] = json!("default");
+    }
     json!({
-        "aps":{
-            "alert":{"title":alert.language.title(),"body":alert.language.body()},
-            "sound":"default",
-            "mutable-content":1
-        },
-        "roamie_hint":alert.hint
+        "aps": aps,
+        "roamie_hint": alert.hint
     })
 }
 
@@ -53,6 +56,7 @@ fn intent(address: &Address, alert: &Alert) -> String {
 pub fn huawei(address: &Address, alert: &Alert, ttl: u64) -> Value {
     json!({"validate_only":false,"message":{
         "token":[address.token],
+        "data":json!({"roamie_hint":alert.hint}).to_string(),
         "android":{"ttl":format!("{ttl}s"),"notification":{
             "title":alert.language.title(),"body":alert.language.body(),
             "click_action":{"type":1,"intent":intent(address,alert)}
@@ -63,6 +67,7 @@ pub fn huawei(address: &Address, alert: &Alert, ttl: u64) -> Value {
 pub fn honor(address: &Address, alert: &Alert, ttl: u64) -> Value {
     json!({
         "token":[address.token],
+        "data":json!({"roamie_hint":alert.hint}).to_string(),
         "android":{"ttl":format!("{ttl}s"),"notification":{
             "title":alert.language.title(),"body":alert.language.body(),
             "clickAction":{"type":1,"intent":intent(address,alert)}

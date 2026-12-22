@@ -20,18 +20,18 @@ const RECOGNITION_ENDPOINT: &str =
 const SYNTHESIS_ENDPOINT: &str =
     "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation";
 const RESULT_HOST: &str = "dashscope-result-bj.oss-cn-beijing.aliyuncs.com";
-pub(super) const RECOGNITION_MODEL: &str = "qwen3-asr-flash";
-pub(super) const SYNTHESIS_MODEL: &str = "qwen3-tts-flash";
-pub(super) const VOICES: [&str; 6] = ["Cherry", "Ethan", "Serena", "Chelsie", "Momo", "Vivian"];
+pub(crate) const RECOGNITION_MODEL: &str = "qwen3-asr-flash";
+pub(crate) const SYNTHESIS_MODEL: &str = "qwen3-tts-flash";
+pub(crate) const VOICES: [&str; 6] = ["Cherry", "Ethan", "Serena", "Chelsie", "Momo", "Vivian"];
 
 type Result<T> = std::result::Result<T, ExtensionHandlerError>;
 
-pub(super) struct DashScope {
+pub(crate) struct DashScope {
     http: Client,
 }
 
 impl DashScope {
-    pub(super) fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let http = Client::builder()
             .https_only(true)
             .redirect(Policy::none())
@@ -42,7 +42,7 @@ impl DashScope {
         Ok(Self { http })
     }
 
-    pub(super) async fn recognize(&self, key: &str, wave_base64: &str) -> Result<String> {
+    pub(crate) async fn recognize(&self, key: &str, wave_base64: &str) -> Result<String> {
         let response = self
             .post(
                 key,
@@ -75,7 +75,7 @@ impl DashScope {
         Ok(text.to_owned())
     }
 
-    pub(super) async fn synthesize(&self, key: &str, voice: &str, text: &str) -> Result<Vec<u8>> {
+    pub(crate) async fn synthesize(&self, key: &str, voice: &str, text: &str) -> Result<Vec<u8>> {
         let response = self
             .post(
                 key,
@@ -123,7 +123,7 @@ impl DashScope {
     }
 }
 
-pub(super) fn trusted_download(location: &str) -> Result<Url> {
+pub fn trusted_download(location: &str) -> Result<Url> {
     let mut url = Url::parse(location).map_err(|_| invalid_response())?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str() != Some(RESULT_HOST)

@@ -29,7 +29,7 @@ reload = "hot"
 key = "api_key"
 type = "string"
 title = "DashScope API key"
-description = "Mainland China Model Studio key, held in this extension's secret vault"
+description = "Mainland China Model Studio key, stored in the host-managed ext.vault"
 secret = true
 max_len = 512
 
