@@ -12,7 +12,7 @@ Harden the [local storage contract](0044-roamie-local-storage.md) before the app
 - Upgrade existing databases forward with a verified pre-migration snapshot. Keep staged bytes, history, profiles and queues in the durable database. Discard reproducible media on upgrade. Keep subsequent downloads under the cache root with per-pairing quotas, ordered eviction and independent recovery.
 - Cache absence, eviction or corruption must not prevent session recovery. Never reset a durable, foreign or newer database. Reclaim unused durable space explicitly during idle maintenance.
 - Distinguish a removed pairing from a live pairing with no results. Protect concurrent reads and deletion, including re-pairing the same channel. Never keep a database transaction open across a native credential read. Preserve serialization of native replacement against retirement.
-- Check Android user unlock state before resolving credential paths when supported. Preserve API 23 compatibility and private directory and file permissions. Never fall back to less protected storage.
+- Check Android user unlock state before resolving credential paths when supported (the Roamie Android app enforces `minSdkVersion: 26` in [android-build.json](../../apps/roamie/mobile/plugins/android-build.json), while the bridge's `CredentialDirectory` helper retains a pre-Direct-Boot API 23 fallback for library compatibility). Preserve private directory and file permissions and never fall back to less protected storage.
 - Reject malformed, duplicate and oversized supplied attachments before running a session operation. Preserve the active session on those errors. Verify exact ownership and completeness inside the enqueue transaction.
 
 ## Plan

@@ -18,9 +18,10 @@ const { installBindings, installEntry } = require('../../plugins/ios/entry.cjs')
 const { configureProject } = require('../../plugins/ios/project.cjs');
 const { extensions, writeResources } = require('../../plugins/ios/targets.cjs');
 const mobile = fileURLToPath(new URL('../../', import.meta.url));
+const { version } = JSON.parse(readFileSync(join(mobile, 'package.json'), 'utf8'));
 const group = 'com.apple.security.application-groups';
 const config = {
-  version: '0.1.1',
+  version,
   ios: {
     bundleIdentifier: 'dev.omachine.roamie',
     entitlements: { [group]: ['group.dev.omachine.roamie'] },

@@ -5,7 +5,7 @@
 Pod::Spec.new do |spec|
   spec.name = 'RoamieBindings'
   spec.module_name = 'o_machine_roamie_ffi'
-  spec.version = '0.1.1'
+  spec.version = '0.1.2'
   spec.summary = 'Roamie generated UniFFI bindings and Rust mobile library.'
   spec.author = 'O-Machine contributors'
   spec.homepage = 'https://github.com/EricSanchezok/o-machine'

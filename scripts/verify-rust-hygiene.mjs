@@ -46,7 +46,7 @@ const DIRECT_STD_ENV_RE =
 const PROD_SRC_RE = /^(?:crates\/[^/]+\/src\/|(?:apps|extensions)\/(?:[^/]+\/)*src\/)/;
 const ALLOWED_STD_ENV_SRC_RE =
   /^(?:apps\/(?:[^/]+\/)*src\/env\.rs|extensions\/(?:[^/]+\/)*src\/env\.rs|crates\/oracle\/src\/catalog\.rs)$/;
-const FORBIDDEN_LIB_ENV_SRC_RE = /^apps\/homie\/core\/src\/env\.rs$/;
+const FORBIDDEN_LIB_ENV_SRC_RE = /^apps\/(?:homie\/core|roamie\/(?:core|ffi))\/src\/env\.rs$/;
 const IN_MEMORY_STRUCT_RE = /\bpub(?:\s*\([^)]*\))?\s+struct\s+InMemory\w*\b/;
 const ENV_SPECS_EXPORT_RE = /\bpub\s+const\s+ENV_SPECS\b/;
 const ABBREVIATED_OM_ENV_RE =

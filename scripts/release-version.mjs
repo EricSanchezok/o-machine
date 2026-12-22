@@ -179,6 +179,23 @@ const HOMIE_CARGO_TOML = 'apps/homie/Cargo.toml';
 const HOMIE_CARGO_LOCK = 'apps/homie/Cargo.lock';
 const HOMIE_TAURI_CONF = 'apps/homie/desktop/tauri.conf.json';
 const HOMIE_WEB_PACKAGE = 'apps/homie/web/package.json';
+const ROAMIE_CARGO_TOML = 'apps/roamie/Cargo.toml';
+const ROAMIE_CARGO_LOCK = 'apps/roamie/Cargo.lock';
+const ROAMIE_MOBILE_PACKAGE = 'apps/roamie/mobile/package.json';
+const ROAMIE_MOBILE_PACKAGE_LOCK = 'apps/roamie/mobile/package-lock.json';
+const ROAMIE_PODSPECS = [
+  'apps/roamie/ffi/RoamieBindings.podspec',
+  'apps/roamie/mobile/modules/roamie-core-bridge/ios/RoamieCoreBridge.podspec',
+  'apps/roamie/mobile/modules/roamie-native-audio/ios/RoamieNativeAudio.podspec',
+];
+const ROAMIE_GRADLE_FILES = [
+  'apps/roamie/mobile/modules/roamie-core-bridge/android/build.gradle',
+  'apps/roamie/mobile/modules/roamie-native-audio/android/build.gradle',
+  'apps/roamie/mobile/modules/roamie-native-notifications/android/build.gradle',
+];
+
+const PODSPEC_VERSION_RE = /^([ \t]*(?:s|spec)\.version\s*=\s*)(['"])([^'"]+)\2/m;
+const GRADLE_VERSION_RE = /^([ \t]*version\s*=\s*)(['"])([^'"]+)\2/m;
 
 async function readClaudePluginVersions(repoRoot) {
   const out = [];
@@ -261,6 +278,124 @@ async function bumpHomieVersions(repoRoot, nextVersion) {
     const json = JSON.parse(await readFile(filePath, 'utf8'));
     json.version = nextVersion;
     await writeFile(filePath, `${JSON.stringify(json, null, 2)}\n`, 'utf8');
+  }
+}
+
+function readPatternVersion(text, pattern, fileLabel, description) {
+  const match = pattern.exec(text);
+  if (!match) {
+    throw new Error(`${fileLabel}: missing ${description}`);
+  }
+  return match[3].trim();
+}
+
+function replacePatternVersion(text, pattern, nextVersion, fileLabel, description) {
+  if (!pattern.test(text)) {
+    throw new Error(`${fileLabel}: cannot update ${description}`);
+  }
+  return text.replace(pattern, `$1$2${nextVersion}$2`);
+}
+
+async function readRoamieVersions(repoRoot) {
+  const out = [];
+
+  const cargoRaw = await readFile(path.join(repoRoot, ROAMIE_CARGO_TOML), 'utf8');
+  out.push({
+    rel: ROAMIE_CARGO_TOML,
+    version: readSectionVersion(cargoRaw, '[workspace.package]', ROAMIE_CARGO_TOML),
+  });
+
+  const pkgJson = JSON.parse(await readFile(path.join(repoRoot, ROAMIE_MOBILE_PACKAGE), 'utf8'));
+  if (typeof pkgJson.version !== 'string' || !pkgJson.version.trim()) {
+    throw new Error(`${ROAMIE_MOBILE_PACKAGE}: missing string 'version' field`);
+  }
+  out.push({ rel: ROAMIE_MOBILE_PACKAGE, version: pkgJson.version.trim() });
+
+  const lockJson = JSON.parse(
+    await readFile(path.join(repoRoot, ROAMIE_MOBILE_PACKAGE_LOCK), 'utf8'),
+  );
+  if (typeof lockJson.version !== 'string' || !lockJson.version.trim()) {
+    throw new Error(`${ROAMIE_MOBILE_PACKAGE_LOCK}: missing root string 'version' field`);
+  }
+  out.push({ rel: ROAMIE_MOBILE_PACKAGE_LOCK, version: lockJson.version.trim() });
+
+  const rootPkg = lockJson.packages?.[''];
+  if (typeof rootPkg?.version !== 'string' || !rootPkg.version.trim()) {
+    throw new Error(`${ROAMIE_MOBILE_PACKAGE_LOCK}: missing packages[""].version string field`);
+  }
+  out.push({
+    rel: `${ROAMIE_MOBILE_PACKAGE_LOCK}[packages[""]]`,
+    version: rootPkg.version.trim(),
+  });
+
+  for (const rel of ROAMIE_PODSPECS) {
+    const raw = await readFile(path.join(repoRoot, rel), 'utf8');
+    out.push({
+      rel,
+      version: readPatternVersion(raw, PODSPEC_VERSION_RE, rel, "podspec version ('s.version' / 'spec.version')"),
+    });
+  }
+
+  for (const rel of ROAMIE_GRADLE_FILES) {
+    const raw = await readFile(path.join(repoRoot, rel), 'utf8');
+    out.push({
+      rel,
+      version: readPatternVersion(raw, GRADLE_VERSION_RE, rel, "Gradle 'version = ...'"),
+    });
+  }
+
+  return out;
+}
+
+async function bumpRoamieVersions(repoRoot, nextVersion) {
+  const cargoPath = path.join(repoRoot, ROAMIE_CARGO_TOML);
+  const cargoRaw = await readFile(cargoPath, 'utf8');
+  const cargoUpdated = replaceSectionVersion(
+    cargoRaw,
+    '[workspace.package]',
+    nextVersion,
+    ROAMIE_CARGO_TOML,
+  );
+  await writeFile(cargoPath, cargoUpdated, 'utf8');
+
+  const pkgPath = path.join(repoRoot, ROAMIE_MOBILE_PACKAGE);
+  const pkgJson = JSON.parse(await readFile(pkgPath, 'utf8'));
+  pkgJson.version = nextVersion;
+  await writeFile(pkgPath, `${JSON.stringify(pkgJson, null, 2)}\n`, 'utf8');
+
+  const lockPath = path.join(repoRoot, ROAMIE_MOBILE_PACKAGE_LOCK);
+  const lockJson = JSON.parse(await readFile(lockPath, 'utf8'));
+  lockJson.version = nextVersion;
+  if (!lockJson.packages || typeof lockJson.packages[''] !== 'object' || lockJson.packages[''] === null) {
+    throw new Error(`${ROAMIE_MOBILE_PACKAGE_LOCK}: missing packages[""] object`);
+  }
+  lockJson.packages[''].version = nextVersion;
+  await writeFile(lockPath, `${JSON.stringify(lockJson, null, 2)}\n`, 'utf8');
+
+  for (const rel of ROAMIE_PODSPECS) {
+    const filePath = path.join(repoRoot, rel);
+    const raw = await readFile(filePath, 'utf8');
+    const updated = replacePatternVersion(
+      raw,
+      PODSPEC_VERSION_RE,
+      nextVersion,
+      rel,
+      "podspec version ('s.version' / 'spec.version')",
+    );
+    await writeFile(filePath, updated, 'utf8');
+  }
+
+  for (const rel of ROAMIE_GRADLE_FILES) {
+    const filePath = path.join(repoRoot, rel);
+    const raw = await readFile(filePath, 'utf8');
+    const updated = replacePatternVersion(
+      raw,
+      GRADLE_VERSION_RE,
+      nextVersion,
+      rel,
+      "Gradle 'version = ...'",
+    );
+    await writeFile(filePath, updated, 'utf8');
   }
 }
 
@@ -453,6 +588,16 @@ async function runCheck(flags) {
     }
   }
 
+  const roamieVersions = await readRoamieVersions(REPO_ROOT);
+  for (const entry of roamieVersions) {
+    parseSemVer(entry.version);
+    if (entry.version !== parsedWorkspace.version) {
+      throw new Error(
+        `version drift: ${entry.rel} has version '${entry.version}', expected workspace version '${parsedWorkspace.version}'`,
+      );
+    }
+  }
+
   const lockMembers = await readCargoLockWorkspaceVersions(REPO_ROOT, 'Cargo.lock');
   if (lockMembers.length === 0) {
     throw new Error('Cargo.lock contains zero workspace member entries');
@@ -473,6 +618,18 @@ async function runCheck(flags) {
     if (member.version !== parsedWorkspace.version) {
       throw new Error(
         `${HOMIE_CARGO_LOCK} drift: local package '${member.name}' has version '${member.version}', expected '${parsedWorkspace.version}' (run 'cargo update --manifest-path apps/homie/Cargo.toml --workspace')`,
+      );
+    }
+  }
+
+  const roamieLockMembers = await readCargoLockWorkspaceVersions(REPO_ROOT, ROAMIE_CARGO_LOCK);
+  if (roamieLockMembers.length === 0) {
+    throw new Error(`${ROAMIE_CARGO_LOCK} contains zero workspace member entries`);
+  }
+  for (const member of roamieLockMembers) {
+    if (member.version !== parsedWorkspace.version) {
+      throw new Error(
+        `${ROAMIE_CARGO_LOCK} drift: local package '${member.name}' has version '${member.version}', expected '${parsedWorkspace.version}' (run 'cargo update --manifest-path apps/roamie/Cargo.toml --workspace')`,
       );
     }
   }
@@ -498,7 +655,7 @@ async function runCheck(flags) {
   }
 
   console.log(
-    `release-version check OK (workspace=${parsedWorkspace.version}, extensions=${extensions.length}, homie=ok${typeof flags.tag === 'string' ? `, tag=${flags.tag}` : ''})`,
+    `release-version check OK (workspace=${parsedWorkspace.version}, extensions=${extensions.length}, homie=ok, roamie=ok${typeof flags.tag === 'string' ? `, tag=${flags.tag}` : ''})`,
   );
 }
 
@@ -545,6 +702,7 @@ async function runBump(positionals, flags) {
 
   await bumpClaudePluginVersions(REPO_ROOT, info.version);
   await bumpHomieVersions(REPO_ROOT, info.version);
+  await bumpRoamieVersions(REPO_ROOT, info.version);
 
   if (!flags['skip-cargo-lock']) {
     execFileSync('cargo', ['update', '--workspace'], {
@@ -552,6 +710,10 @@ async function runBump(positionals, flags) {
       stdio: ['ignore', 'inherit', 'inherit'],
     });
     execFileSync('cargo', ['update', '--manifest-path', HOMIE_CARGO_TOML, '--workspace'], {
+      cwd: REPO_ROOT,
+      stdio: ['ignore', 'inherit', 'inherit'],
+    });
+    execFileSync('cargo', ['update', '--manifest-path', ROAMIE_CARGO_TOML, '--workspace'], {
       cwd: REPO_ROOT,
       stdio: ['ignore', 'inherit', 'inherit'],
     });
@@ -575,7 +737,7 @@ async function runBump(positionals, flags) {
   await writeFile(changelogPath, updatedChangelog, 'utf8');
 
   console.log(
-    `bumped workspace + ${manifests.length} extensions + .claude-plugin + apps/homie + Cargo.lock + CHANGELOG.md -> v${info.version} (prev=${prevTag || 'none'})`,
+    `bumped workspace + ${manifests.length} extensions + .claude-plugin + apps/homie + apps/roamie + Cargo.lock + CHANGELOG.md -> v${info.version} (prev=${prevTag || 'none'})`,
   );
 }
 
@@ -614,13 +776,38 @@ async function runSelfCheck() {
     throw new Error(`unexpected prerelease SemVer parse: ${JSON.stringify(pre)}`);
   }
 
-  // 3. Round-trip test build-extension-bundle.mjs keygen -> pack -> index -> verify.
+  // 3. Round-trip test Roamie version manifest bump + build-extension-bundle.mjs
+  //    (both CLI-bearing and daemon-only extensions) keygen -> pack -> index -> verify.
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'om-release-selfcheck-'));
   try {
+    const roamieTmp = path.join(tmpDir, 'roamie-repo');
+    for (const rel of [
+      ROAMIE_CARGO_TOML,
+      ROAMIE_MOBILE_PACKAGE,
+      ROAMIE_MOBILE_PACKAGE_LOCK,
+      ...ROAMIE_PODSPECS,
+      ...ROAMIE_GRADLE_FILES,
+    ]) {
+      const dst = path.join(roamieTmp, rel);
+      await mkdir(path.dirname(dst), { recursive: true });
+      await writeFile(dst, await readFile(path.join(REPO_ROOT, rel), 'utf8'), 'utf8');
+    }
+    await bumpRoamieVersions(roamieTmp, '9.9.9-selfcheck.1');
+    const bumpedRoamie = await readRoamieVersions(roamieTmp);
+    for (const entry of bumpedRoamie) {
+      if (entry.version !== '9.9.9-selfcheck.1') {
+        throw new Error(
+          `roamie bump self-check failed: ${entry.rel} has '${entry.version}', expected '9.9.9-selfcheck.1'`,
+        );
+      }
+    }
+
     const extDir = path.join(tmpDir, 'ext');
+    const daemonOnlyExtDir = path.join(tmpDir, 'ext-daemon-only');
     const targetDir = path.join(tmpDir, 'target');
     const outDir = path.join(tmpDir, 'dist');
     await mkdir(extDir, { recursive: true });
+    await mkdir(daemonOnlyExtDir, { recursive: true });
     await mkdir(targetDir, { recursive: true });
     await mkdir(outDir, { recursive: true });
 
@@ -653,31 +840,63 @@ async function runSelfCheck() {
       ].join('\n'),
       'utf8',
     );
+    await writeFile(
+      path.join(daemonOnlyExtDir, 'extension.toml'),
+      [
+        'schema_version = 2',
+        '',
+        '[extension]',
+        'package = "omachine/selfcheck-daemon"',
+        'version = "0.1.0-alpha.1"',
+        'name = "Self Check Daemon Only"',
+        'description = "Ephemeral signing self-check without companion CLI"',
+        'protocol = "om-ext/1"',
+        'api_level = 1',
+        '',
+        '[contracts]',
+        'provides = ["selfcheck-daemon@1.0"]',
+        '',
+        '[runtime]',
+        'command = "bin/oms-ext-selfcheck-daemon"',
+        'args = []',
+        '',
+        '[permissions]',
+        'upcalls = ["control"]',
+        'control_provide = ["$self"]',
+        'syscalls = []',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
     await writeFile(path.join(targetDir, 'oms-ext-selfcheck'), '#!/bin/sh\necho ok\n', 'utf8');
     await writeFile(path.join(targetDir, 'om-selfcheck'), '#!/bin/sh\necho ok\n', 'utf8');
+    await writeFile(path.join(targetDir, 'oms-ext-selfcheck-daemon'), '#!/bin/sh\necho ok\n', 'utf8');
     await chmod(path.join(targetDir, 'oms-ext-selfcheck'), 0o755);
     await chmod(path.join(targetDir, 'om-selfcheck'), 0o755);
+    await chmod(path.join(targetDir, 'oms-ext-selfcheck-daemon'), 0o755);
 
     const bundler = path.join(REPO_ROOT, 'scripts/build-extension-bundle.mjs');
     const keyJson = JSON.parse(
       execFileSync(process.execPath, [bundler, 'keygen', '--json'], { encoding: 'utf8' }),
     );
-    execFileSync(
-      process.execPath,
-      [
-        bundler,
-        'pack',
-        '--ext-dir',
-        extDir,
-        '--platform',
-        'linux-x86_64',
-        '--target-dir',
-        targetDir,
-        '--out-dir',
-        outDir,
-      ],
-      { stdio: 'pipe' },
-    );
+    for (const dir of [extDir, daemonOnlyExtDir]) {
+      execFileSync(
+        process.execPath,
+        [
+          bundler,
+          'pack',
+          '--ext-dir',
+          dir,
+          '--platform',
+          'linux-x86_64',
+          '--target-dir',
+          targetDir,
+          '--out-dir',
+          outDir,
+        ],
+        { stdio: 'pipe' },
+      );
+    }
     const registryPath = path.join(outDir, 'registry.json');
     execFileSync(
       process.execPath,
@@ -714,7 +933,7 @@ async function runSelfCheck() {
         '--public-key',
         keyJson.public_key,
         '--expected-extensions',
-        '1',
+        '2',
       ],
       { stdio: 'pipe' },
     );
@@ -722,7 +941,9 @@ async function runSelfCheck() {
     await rm(tmpDir, { recursive: true, force: true });
   }
 
-  console.log(`release-version self-check OK (trust_root=${trust.key_id}, bundle_sign_verify=ok)`);
+  console.log(
+    `release-version self-check OK (trust_root=${trust.key_id}, roamie_bump=ok, bundle_sign_verify=ok)`,
+  );
 }
 
 async function main() {
