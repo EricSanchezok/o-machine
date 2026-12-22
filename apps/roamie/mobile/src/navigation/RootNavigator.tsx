@@ -252,6 +252,11 @@ function ConversationNavigator({
   }, [home.active, stack]);
   const [menu, setMenu] = useState(false);
   const [messageTarget, setMessageTarget] = useState<string>();
+  // The expanded voice page unmounts when collapsed. Keep only the starting
+  // event ID with this conversation so reopening it keeps the same captions.
+  const [lastEventBeforeCall, setLastEventBeforeCall] = useState(
+    () => home.session.messages.at(-1)?.event_id,
+  );
   const clearTarget = useCallback(() => setMessageTarget(undefined), []);
   const route = stack.at(-1);
   const sharing = entry?.kind === 'share';
@@ -383,6 +388,8 @@ function ConversationNavigator({
         return (
           <VoiceScreen
             home={home}
+            lastEventBeforeCall={lastEventBeforeCall}
+            onCallStart={() => setLastEventBeforeCall(home.session.messages.at(-1)?.event_id)}
             visible={visible && !sharing}
             minimize={back}
             end={() => {

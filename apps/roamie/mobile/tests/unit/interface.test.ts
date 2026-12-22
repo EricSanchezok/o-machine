@@ -8,7 +8,44 @@ import test from 'node:test';
 import { URL } from 'node:url';
 import config from '../../app.config';
 import { palettes, size, typography } from '../../src/design/tokens';
+import { callLayout } from '../../src/features/voice/callLayout';
 import { fileTypeLabel, formatBytes, selectLanguage, translator } from '../../src/i18n/locale';
+
+test('split calls prioritize the countdown and the latest reply, even with larger text', () => {
+  const full = callLayout(412, 668, 1);
+  assert.equal(full.captionCount, 2);
+  assert.equal(full.captionLines, 5);
+  for (const fontScale of [1, 1.35]) {
+    const pane = callLayout(412, 260, fontScale);
+    assert.equal(pane.captionCount, 1);
+    assert.ok(pane.captionLines >= 2);
+    assert.equal(pane.avatarSize, pane.idleAvatarSize);
+  }
+  const tiny = callLayout(360, 90, 1.5);
+  assert.equal(tiny.captionCount, 0);
+  assert.equal(tiny.avatarSize, 0);
+});
+
+test('the call layout never reserves a caption it cannot fit below the status', () => {
+  for (const width of [300, 411, 720]) {
+    for (const fontScale of [1, 1.35, 2]) {
+      const line = Math.ceil(typography.body.lineHeight * fontScale);
+      for (let height = 0; height <= 900; height += 4) {
+        const { avatarSize, idleAvatarSize, captionCount, captionLines, gap, inset } = callLayout(
+          width,
+          height,
+          fontScale,
+        );
+        assert.ok(avatarSize >= 0 && idleAvatarSize >= 0 && idleAvatarSize <= height);
+        if (!captionCount) continue;
+        assert.ok(captionLines >= 1);
+        const face = avatarSize ? avatarSize + gap : 0;
+        const captions = captionCount * (gap + captionLines * line);
+        assert.ok(inset * 2 + face + 2 * line + captions <= height);
+      }
+    }
+  }
+});
 
 test('chooses the same supported language as the system extensions', () => {
   const cases = readFileSync(new URL('../shared/languages.tsv', import.meta.url), 'utf8')

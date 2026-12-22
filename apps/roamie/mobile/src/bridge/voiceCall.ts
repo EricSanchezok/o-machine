@@ -39,10 +39,14 @@ export function voiceCallStatus(
   return avatar === 'idle' ? 'inCall' : avatar;
 }
 
-export function recentCallCaptions(messages: readonly Message[], afterEventId?: string) {
+export function recentCallCaptions(
+  messages: readonly Message[],
+  afterEventId?: string,
+  limit: 0 | 1 | 2 = 2,
+) {
   const captions: { id: string; role: Message['role']; text: string }[] = [];
   const boundary = afterEventId === undefined ? undefined : BigInt(afterEventId);
-  for (let index = messages.length - 1; index >= 0 && captions.length < 2; index--) {
+  for (let index = messages.length - 1; index >= 0 && captions.length < limit; index--) {
     const message = messages[index];
     if (boundary !== undefined && BigInt(message.event_id) <= boundary) break;
     const text = message.parts

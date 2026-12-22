@@ -9,7 +9,7 @@ import MicOff from 'lucide-react-native/icons/mic-off';
 import Phone from 'lucide-react-native/icons/phone';
 import PhoneOff from 'lucide-react-native/icons/phone-off';
 import Shield from 'lucide-react-native/icons/shield';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { ScrollView, useWindowDimensions, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useAudio } from '../../bridge/audio';
@@ -22,40 +22,51 @@ import { Action, Row } from '../../design/primitives/Action';
 import { Page } from '../../design/primitives/Page';
 import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
-import { size, space } from '../../design/tokens';
+import { isNarrowColumn, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import { callLayout } from './callLayout';
 
 export function VoiceScreen({
   home,
+  lastEventBeforeCall,
+  onCallStart,
   visible,
   minimize,
   end,
 }: {
   home: ActiveHome;
+  lastEventBeforeCall: string | undefined;
+  onCallStart: () => void;
   visible: boolean;
   minimize: () => void;
   end: () => void;
 }) {
   const { t } = useLanguage();
-  const { width, height } = useWindowDimensions();
+  const { width, height, fontScale } = useWindowDimensions();
+  const [stageHeight, setStageHeight] = useState(() => height - size.bar * 3);
+  const layout = callLayout(width, stageHeight, fontScale);
   const { session } = home;
   const { run, busy } = useCommand();
   const audio = useAudio();
   const [openPanel, setOpenPanel] = useState<'privacy' | 'route'>();
-  const [beforeCall, setBeforeCall] = useState(() => session.messages.at(-1)?.event_id);
   const status = voiceCallStatus(session, audio) ?? (busy ? 'preparingMic' : null);
   const starting = status === 'preparingMic';
   const time = status === 'listening' ? recordingTime(audio) : null;
   const stage = starting || status === 'preparingVoice' ? 'waiting' : session.avatar;
   const active = status !== null && !audio.muted;
-  const captions = status ? recentCallCaptions(session.messages, beforeCall) : [];
+  const avatarSize = status ? layout.avatarSize : layout.idleAvatarSize;
+  const captionCount = status ? layout.captionCount : 0;
+  const captions = useMemo(
+    () => recentCallCaptions(session.messages, lastEventBeforeCall, captionCount),
+    [session.messages, lastEventBeforeCall, captionCount],
+  );
 
   function command(action: VoiceCommand, argument = '') {
     void run(() => native.voice(session.generation, action, argument));
   }
 
   function startCall() {
-    setBeforeCall(session.messages.at(-1)?.event_id);
+    onCallStart();
     command('hands_free');
   }
 
@@ -93,6 +104,7 @@ export function VoiceScreen({
         label={t(status ? 'endCall' : 'startCall')}
         tone="primary"
         icon={status ? PhoneOff : Phone}
+        iconOnly={!!status && isNarrowColumn(width, fontScale)}
         onPress={status ? end : startCall}
         style={{
           minHeight: size.bar,
@@ -140,20 +152,24 @@ export function VoiceScreen({
       }
     >
       <ScrollView
+        onLayout={({ nativeEvent }) => setStageHeight(nativeEvent.layout.height)}
         contentContainerStyle={{
           flexGrow: 1,
           alignItems: 'center',
           justifyContent: 'center',
-          padding: space.wide,
-          gap: space.large,
+          paddingHorizontal: space.regular,
+          paddingVertical: layout.inset,
+          gap: layout.gap,
         }}
       >
-        <RoamieAvatar
-          state={active ? stage : 'idle'}
-          level={active ? audio.level : 0}
-          visible={visible && !openPanel}
-          size={Math.min(width * 0.42, height * 0.3, size.thumbnail * 2)}
-        />
+        {avatarSize > 0 && (
+          <RoamieAvatar
+            state={active ? stage : 'idle'}
+            level={active ? audio.level : 0}
+            visible={visible && !openPanel}
+            size={avatarSize}
+          />
+        )}
         {status && (
           <Text
             variant="body"
@@ -170,7 +186,7 @@ export function VoiceScreen({
           <Text
             key={caption.id}
             variant="body"
-            numberOfLines={5}
+            numberOfLines={layout.captionLines}
             tone={caption.role === 'user' ? 'secondary' : 'ink'}
             style={{ textAlign: 'center' }}
           >

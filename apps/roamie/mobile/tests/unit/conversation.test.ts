@@ -72,6 +72,8 @@ test('call captions skip pre-call history and keep the latest two readable messa
     { id: '9007199254740995', role: 'assistant', text: '你好' },
   ];
   assert.deepEqual(recentCallCaptions(history), captions);
+  assert.deepEqual(recentCallCaptions(history, '9007199254740992', 0), []);
+  assert.deepEqual(recentCallCaptions(history, '9007199254740992', 1), captions.slice(-1));
   assert.deepEqual(recentCallCaptions(history, '9007199254740992'), captions);
   assert.deepEqual(recentCallCaptions(history, '9007199254740993'), captions.slice(1));
   assert.deepEqual(recentCallCaptions(history, '9007199254740995'), []);
