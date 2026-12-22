@@ -7,8 +7,8 @@
 use std::fmt::Write as _;
 
 use host::theme::{
-    ColorMode, muted, render_header, render_kv_table_for_width, render_table_for_width,
-    terminal_width, truncate_single_line, warning_badge,
+    ColorMode, accent, muted, render_header, render_kv_table_for_width, render_table_for_width,
+    success_badge, terminal_width, truncate_single_line, warning_badge,
 };
 use proto::capability::AgentExposure;
 use serde_json::Value;
@@ -85,6 +85,72 @@ const fn format_exposure(exposure: AgentExposure) -> &'static str {
         AgentExposure::Foreground => "foreground",
         AgentExposure::Bot => "bot",
         AgentExposure::Both => "both",
+    }
+}
+
+/// Formats a concise mutation receipt for `om mcp {add,update,enable,disable,reconnect,auth,pin-accept}`.
+///
+/// When a Streamable HTTP server with OAuth configuration enters `Ready` without stored OAuth
+/// tokens (deferred-401 servers that allow unauthenticated discovery), appends a next-step hint.
+#[must_use]
+pub fn render_server_mutation(
+    verb: &str,
+    server: &McpServerSummary,
+    oauth_configured: bool,
+    mode: ColorMode,
+) -> String {
+    let state = format_mcp_state(server.state);
+    match server.state {
+        McpServerState::Ready => {
+            let mut out = success_badge(
+                &format!(
+                    "{verb} MCP server '{}' (state={state}, tools={}).",
+                    server.name, server.tools_count
+                ),
+                mode,
+            );
+            if oauth_configured && server.transport_kind == "http" && !server.has_oauth_tokens {
+                let _ = write!(
+                    out,
+                    "\n{}",
+                    muted(
+                        &format!(
+                            "Run `om mcp auth {}` to authorize OAuth tools.",
+                            server.name
+                        ),
+                        mode
+                    )
+                );
+            }
+            out
+        }
+        McpServerState::NeedsAuth => warning_badge(
+            &format!(
+                "{verb} MCP server '{}' (state=needs_auth). Run: om mcp auth {}",
+                server.name, server.name
+            ),
+            mode,
+        ),
+        McpServerState::PinMismatch => warning_badge(
+            &format!(
+                "{verb} MCP server '{}' (state=pin_mismatch). Review tools and run: om mcp pin-accept {}",
+                server.name, server.name
+            ),
+            mode,
+        ),
+        _ => {
+            let err_suffix = server
+                .last_error
+                .as_deref()
+                .map_or_else(String::new, |e| format!(" — {e}"));
+            accent(
+                &format!(
+                    "{verb} MCP server '{}' (state={state}){err_suffix}.",
+                    server.name
+                ),
+                mode,
+            )
+        }
     }
 }
 

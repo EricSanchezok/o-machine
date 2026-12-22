@@ -642,7 +642,7 @@ impl McpManager {
             .begin_authorization(
                 &spec,
                 req,
-                cached_challenge.as_deref(),
+                cached_challenge.as_ref(),
                 &self.vault,
                 Some(invalid_grant_tx),
                 self.host.now_ms(),

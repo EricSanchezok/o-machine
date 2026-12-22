@@ -20,8 +20,12 @@ use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use proto::SourceId;
 use proto::capability::{CapabilityGroup, CapabilitySpec, encode_remote_capability_name};
 use proto::skill::RemoteSkillSpec;
-use rmcp::model::Tool;
-use rmcp::service::{Peer, QuitReason, RoleClient, RunningServiceCancellationToken, serve_client};
+use rmcp::ServiceError;
+use rmcp::model::{ProtocolVersion, Tool};
+use rmcp::service::{
+    ClientInitializeError, ClientLifecycleMode, Peer, QuitReason, RoleClient, RunningService,
+    RunningServiceCancellationToken, serve_client_with_lifecycle,
+};
 use rmcp::transport::TokioChildProcess;
 use rmcp::transport::auth::AuthClient;
 use rmcp::transport::streamable_http_client::{
@@ -38,6 +42,7 @@ use tracing::{info, warn};
 
 use crate::bridge::{
     MAX_RECENT_LOGS, McpClientHandler, McpLiveSlot, McpToolRuntime, ProgressHeartbeats,
+    RuntimeAuthEvent,
 };
 use crate::config::McpRuntimeConfig;
 use crate::contract::{
@@ -47,7 +52,7 @@ use crate::contract::{
     SIGNAL_CATALOG_CHANGED, SIGNAL_SERVER_STATE_CHANGED,
 };
 use crate::host_port::GatewayMcpHostPort;
-use crate::oauth::{build_auth_manager, restore_stored_oauth_credentials};
+use crate::oauth::{CachedAuthChallenge, build_auth_manager, restore_stored_oauth_credentials};
 use crate::schema::{
     ToolManifestEntry, compute_group_snapshot_sha256, compute_manifest_sha256,
     compute_skills_snapshot_sha256, normalize_mcp_input_schema, resolve_mcp_tool_effect,
@@ -294,7 +299,7 @@ pub(crate) struct ServerSnapshot {
     pub(crate) consecutive_failures: u32,
     pub(crate) next_retry_at_ms: Option<i64>,
     pub(crate) last_error: Option<String>,
-    pub(crate) cached_auth_challenge: Option<String>,
+    pub(crate) cached_auth_challenge: Option<CachedAuthChallenge>,
     pub(crate) stderr_tail: Arc<StdMutex<VecDeque<String>>>,
     pub(crate) recent_logs: Arc<StdMutex<VecDeque<McpLogEntry>>>,
 }
@@ -474,6 +479,7 @@ pub(crate) fn spawn_server_supervisor(
     )));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (invalid_grant_tx, invalid_grant_rx) = mpsc::unbounded_channel();
+    let (runtime_auth_tx, runtime_auth_rx) = mpsc::unbounded_channel();
     let shutdown = CancelToken::new();
 
     let actor = ServerActor {
@@ -485,6 +491,8 @@ pub(crate) fn spawn_server_supervisor(
         live_slot: Arc::new(McpLiveSlot::new()),
         progress: Arc::new(ProgressHeartbeats::new()),
         invalid_grant_tx: invalid_grant_tx.clone(),
+        runtime_auth_tx,
+        current_session_gen: 0,
         shutdown: shutdown.clone(),
         last_group_hash: None,
         last_skills_hash: None,
@@ -495,7 +503,7 @@ pub(crate) fn spawn_server_supervisor(
         pending_stderr_task: None,
     };
 
-    let task = tokio::spawn(actor.run(cmd_rx, invalid_grant_rx, initial_ack));
+    let task = tokio::spawn(actor.run(cmd_rx, invalid_grant_rx, runtime_auth_rx, initial_ack));
     ServerHandle {
         snapshot,
         cmd_tx,
@@ -521,6 +529,8 @@ struct ServerActor {
     live_slot: Arc<McpLiveSlot>,
     progress: Arc<ProgressHeartbeats>,
     invalid_grant_tx: mpsc::UnboundedSender<String>,
+    runtime_auth_tx: mpsc::UnboundedSender<RuntimeAuthEvent>,
+    current_session_gen: u64,
     shutdown: CancelToken,
     last_group_hash: Option<String>,
     last_skills_hash: Option<String>,
@@ -536,6 +546,7 @@ impl ServerActor {
         mut self,
         mut cmd_rx: mpsc::UnboundedReceiver<SupervisorCommand>,
         mut invalid_grant_rx: mpsc::UnboundedReceiver<String>,
+        mut runtime_auth_rx: mpsc::UnboundedReceiver<RuntimeAuthEvent>,
         initial_ack: Option<oneshot::Sender<McpServerSummary>>,
     ) {
         let mut retry_at: Option<Instant> = None;
@@ -590,6 +601,11 @@ impl ServerActor {
                     );
                 }
 
+                Some(auth_ev) = runtime_auth_rx.recv() => {
+                    self.handle_runtime_auth_event(auth_ev, &mut retry_at, &mut debounce_deadline)
+                        .await;
+                }
+
                 res = async {
                     if let Some(active) = self.active.as_mut() {
                         Some((&mut active.exit_task).await)
@@ -618,7 +634,8 @@ impl ServerActor {
                     let now = Instant::now();
                     if let Some(dl) = debounce_deadline && now >= dl {
                         debounce_deadline = None;
-                        self.refresh_active_catalog().await;
+                        self.refresh_active_catalog(&mut retry_at, &mut debounce_deadline)
+                            .await;
                     }
                     if let Some(rt) = retry_at && now >= rt {
                         retry_at = None;
@@ -657,11 +674,19 @@ impl ServerActor {
     ) -> bool {
         match cmd {
             SupervisorCommand::Reconcile { spec, ack } => {
+                let transport_target_changed = transport_target_key(&self.spec.transport)
+                    != transport_target_key(&spec.transport);
                 self.spec = *spec;
-                self.snapshot
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .spec = self.spec.clone();
+                {
+                    let mut snap = self
+                        .snapshot
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    snap.spec = self.spec.clone();
+                    if transport_target_changed {
+                        snap.cached_auth_challenge = None;
+                    }
+                }
                 self.reset_and_reconnect(retry_at, debounce_deadline).await;
                 if let Some(tx) = ack {
                     let _ = tx.send(self.current_summary().await);
@@ -693,7 +718,10 @@ impl ServerActor {
                 false
             }
             SupervisorCommand::AcceptPin { ack } => {
-                let _ = ack.send(self.accept_current_manifest_pin().await);
+                let _ = ack.send(
+                    self.accept_current_manifest_pin(retry_at, debounce_deadline)
+                        .await,
+                );
                 false
             }
             SupervisorCommand::AuthCompleted { ack } => {
@@ -727,18 +755,79 @@ impl ServerActor {
             SupervisorCommand::ResyncSkills => {
                 if self.active.is_some() {
                     self.last_skills_hash = None;
-                    self.refresh_active_catalog().await;
+                    self.refresh_active_catalog(retry_at, debounce_deadline)
+                        .await;
                 }
                 false
             }
             SupervisorCommand::ConfigUpdated => {
                 if self.active.is_some() && self.spec.request_timeout_secs.is_none() {
                     self.last_group_hash = None;
-                    self.refresh_active_catalog().await;
+                    self.refresh_active_catalog(retry_at, debounce_deadline)
+                        .await;
                 }
                 false
             }
             SupervisorCommand::Shutdown => true,
+        }
+    }
+
+    async fn handle_runtime_auth_event(
+        &mut self,
+        event: RuntimeAuthEvent,
+        retry_at: &mut Option<Instant>,
+        debounce_deadline: &mut Option<Instant>,
+    ) {
+        if self.active.is_none() || event.session_gen != self.current_session_gen {
+            return;
+        }
+        let cached = event.challenge.map(|header| CachedAuthChallenge {
+            header,
+            from_tool_call: true,
+            insufficient_scope: event.insufficient_scope,
+        });
+        if event.insufficient_scope {
+            warn!(
+                server = %self.name,
+                tool = %event.tool_name,
+                has_challenge = cached.is_some(),
+                "MCP tool call reported insufficient OAuth scope; retaining active tools"
+            );
+            let mut snap = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ch) = cached {
+                snap.cached_auth_challenge = Some(ch);
+            }
+            snap.last_error = Some(format!(
+                "Additional OAuth scope required; run `om mcp auth {}`",
+                self.name
+            ));
+        } else {
+            warn!(
+                server = %self.name,
+                tool = %event.tool_name,
+                has_challenge = cached.is_some(),
+                "MCP tool call required OAuth authorization; unmounting tools and transitioning to needs_auth"
+            );
+            if let Some(ch) = cached {
+                self.snapshot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .cached_auth_challenge = Some(ch);
+            }
+            *retry_at = None;
+            *debounce_deadline = None;
+            self.disconnect_active(true).await;
+            self.set_state(
+                McpServerState::NeedsAuth,
+                Some(format!(
+                    "OAuth authorization required; run `om mcp auth {}`",
+                    self.name
+                )),
+                None,
+            );
         }
     }
 
@@ -757,6 +846,7 @@ impl ServerActor {
             .map_or(Duration::ZERO, |a| a.connected_at.elapsed());
         self.active = None;
         self.catalog_changed_rx = None;
+        self.current_session_gen = self.current_session_gen.saturating_add(1);
         self.live_slot.set(None);
         *debounce_deadline = None;
         if let Some(handle) = self.pending_stderr_task.take() {
@@ -765,7 +855,7 @@ impl ServerActor {
         if uptime >= HEALTHY_SESSION_RESET {
             self.consecutive_failures = 0;
         }
-        let reason = format!("MCP session closed ({exit_res:?})");
+        let reason = format_session_exit_reason(exit_res);
         *retry_at = Some(self.record_connect_failure(&reason).await);
     }
 
@@ -809,7 +899,9 @@ impl ServerActor {
             }
         };
 
-        self.live_slot.set(Some(peer.clone()));
+        self.current_session_gen = self.current_session_gen.saturating_add(1);
+        self.live_slot
+            .set(Some((self.current_session_gen, peer.clone())));
         self.catalog_changed_rx = Some(catalog_changed_rx);
         self.active = Some(ActiveSession {
             peer,
@@ -826,10 +918,28 @@ impl ServerActor {
             snap.next_retry_at_ms = None;
         }
 
-        if let Err(err) = self.sync_catalog_from_active().await {
-            warn!(server = %self.name, error = %err, "initial catalog discovery failed after connect");
-            self.disconnect_active(false).await;
-            return Some(self.record_connect_failure(&err.to_string()).await);
+        match self.sync_catalog_from_active().await {
+            Ok(()) => {}
+            Err(CatalogSyncError::NeedsAuth { challenge, message }) => {
+                warn!(
+                    server = %self.name,
+                    "initial catalog discovery required OAuth authorization; transitioning to needs_auth"
+                );
+                if let Some(ch) = challenge {
+                    self.snapshot
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cached_auth_challenge = Some(ch);
+                }
+                self.disconnect_active(true).await;
+                self.set_state(McpServerState::NeedsAuth, Some(message), None);
+                return None;
+            }
+            Err(CatalogSyncError::Other(err)) => {
+                warn!(server = %self.name, error = %err, "initial catalog discovery failed after connect");
+                self.disconnect_active(false).await;
+                return Some(self.record_connect_failure(&err.to_string()).await);
+            }
         }
 
         self.consecutive_failures = 0;
@@ -840,37 +950,14 @@ impl ServerActor {
         None
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn connect_stdio(
+    fn spawn_stdio_transport(
         &mut self,
-        handler: McpClientHandler,
-    ) -> std::result::Result<
-        (
-            Peer<RoleClient>,
-            RunningServiceCancellationToken,
-            JoinHandle<std::result::Result<QuitReason, tokio::task::JoinError>>,
-        ),
-        ConnectOutcome,
-    > {
-        let McpTransportSpec::Stdio {
-            command,
-            args,
-            cwd,
-            env,
-        } = &self.spec.transport
-        else {
-            return Err(ConnectOutcome::Transient(
-                "expected stdio transport".to_owned(),
-            ));
-        };
-
-        let secrets = self
-            .deps
-            .vault
-            .load_secrets(&self.name)
-            .await
-            .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
-
+        command: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        secret_env: &BTreeMap<String, String>,
+    ) -> std::result::Result<TokioChildProcess, ConnectOutcome> {
         let mut cmd = Command::new(command);
         cmd.args(args).env_clear();
         for (k, v) in self.deps.env.baseline() {
@@ -885,11 +972,11 @@ impl ServerActor {
                 .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
             cmd.env(k, expanded);
         }
-        for (k, v) in &secrets.secret_env {
+        for (k, v) in secret_env {
             cmd.env(k, v);
         }
 
-        let resolved_cwd = resolve_stdio_cwd(&self.deps.workspace_dir, cwd.as_deref())
+        let resolved_cwd = resolve_stdio_cwd(&self.deps.workspace_dir, cwd)
             .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
         cmd.current_dir(resolved_cwd);
 
@@ -908,8 +995,6 @@ impl ServerActor {
             })?;
 
         let runtime_cfg = self.runtime_config();
-        let handshake_timeout = self.effective_handshake_timeout();
-
         if let Some(stderr) = stderr_opt {
             if let Some(prev) = self.pending_stderr_task.take() {
                 prev.abort();
@@ -929,27 +1014,97 @@ impl ServerActor {
                 MAX_STDERR_LINE_BYTES,
             ));
         }
+        Ok(transport)
+    }
 
-        let running = match self
-            .shutdown
-            .run_until_cancelled(tokio::time::timeout(
-                handshake_timeout,
-                serve_client(handler, transport),
-            ))
+    async fn connect_stdio(
+        &mut self,
+        handler: McpClientHandler,
+    ) -> std::result::Result<
+        (
+            Peer<RoleClient>,
+            RunningServiceCancellationToken,
+            JoinHandle<std::result::Result<QuitReason, tokio::task::JoinError>>,
+        ),
+        ConnectOutcome,
+    > {
+        let (command, args, cwd, env) = match &self.spec.transport {
+            McpTransportSpec::Stdio {
+                command,
+                args,
+                cwd,
+                env,
+            } => (command.clone(), args.clone(), cwd.clone(), env.clone()),
+            McpTransportSpec::Http { .. } => {
+                return Err(ConnectOutcome::Transient(
+                    "expected stdio transport".to_owned(),
+                ));
+            }
+        };
+
+        let secrets = self
+            .deps
+            .vault
+            .load_secrets(&self.name)
             .await
-        {
-            Some(Ok(Ok(running))) => running,
-            Some(Ok(Err(err))) => {
+            .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
+
+        let handshake_timeout = self.effective_handshake_timeout();
+        let transport =
+            self.spawn_stdio_transport(&command, &args, cwd.as_deref(), &env, &secrets.secret_env)?;
+        let initial_outcome = serve_mcp_client(
+            &self.shutdown,
+            handshake_timeout,
+            handler.clone(),
+            transport,
+            auto_lifecycle_mode(),
+        )
+        .await;
+
+        let final_outcome = match initial_outcome {
+            ServeClientOutcome::Failed(ref err)
+                if matches!(err.as_ref(), ClientInitializeError::ConnectionClosed(_))
+                    && !self.shutdown.is_cancelled() =>
+            {
+                let reason = err.to_string();
+                warn!(
+                    server = %self.name,
+                    reason = %reason,
+                    "stdio MCP server closed connection during server/discover; respawning with legacy initialize"
+                );
+                let fallback_transport = self.spawn_stdio_transport(
+                    &command,
+                    &args,
+                    cwd.as_deref(),
+                    &env,
+                    &secrets.secret_env,
+                )?;
+                serve_mcp_client(
+                    &self.shutdown,
+                    handshake_timeout,
+                    handler,
+                    fallback_transport,
+                    ClientLifecycleMode::Initialize,
+                )
+                .await
+            }
+            other => other,
+        };
+
+        let running = match final_outcome {
+            ServeClientOutcome::Connected(running) => running,
+            ServeClientOutcome::Failed(err) => {
                 return Err(ConnectOutcome::Transient(format!(
-                    "MCP stdio initialize failed: {err}"
+                    "MCP stdio handshake failed: {}",
+                    format_client_initialize_error(&err)
                 )));
             }
-            Some(Err(_)) => {
+            ServeClientOutcome::TimedOut => {
                 return Err(ConnectOutcome::Transient(format!(
                     "MCP stdio handshake timed out after {handshake_timeout:?}"
                 )));
             }
-            None => {
+            ServeClientOutcome::Cancelled => {
                 return Err(ConnectOutcome::Transient(
                     "MCP stdio handshake cancelled by shutdown".to_owned(),
                 ));
@@ -1016,19 +1171,22 @@ impl ServerActor {
             .max_json_response_size(MAX_HTTP_PAYLOAD_BYTES)
             .max_error_response_size(MAX_HTTP_ERROR_BYTES);
 
-        let init_res = if has_static_auth {
+        let outcome = if has_static_auth {
             let transport = StreamableHttpClientTransport::with_client(reqwest_client, config);
-            self.shutdown
-                .run_until_cancelled(tokio::time::timeout(
-                    handshake_timeout,
-                    serve_client(handler, transport),
-                ))
-                .await
+            serve_mcp_client(
+                &self.shutdown,
+                handshake_timeout,
+                handler,
+                transport,
+                auto_lifecycle_mode(),
+            )
+            .await
         } else {
             let cred_store = self
                 .deps
                 .vault
                 .oauth_credential_store(&self.name, Some(self.invalid_grant_tx.clone()));
+            let cred_store_for_restore = cred_store.clone();
             let mut auth_manager = build_auth_manager(
                 url,
                 oauth.as_ref(),
@@ -1037,46 +1195,69 @@ impl ServerActor {
             )
             .await
             .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
+            let cached_challenge = self
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cached_auth_challenge
+                .clone();
             let _ = restore_stored_oauth_credentials(
                 &mut auth_manager,
+                &cred_store_for_restore,
                 oauth.as_ref(),
                 secrets.oauth_client_secret.as_deref(),
+                cached_challenge.as_ref().map(|c| c.header.as_str()),
             )
             .await
             .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
             let auth_client = AuthClient::new(reqwest_client, auth_manager);
             let transport = StreamableHttpClientTransport::with_client(auth_client, config);
-            self.shutdown
-                .run_until_cancelled(tokio::time::timeout(
-                    handshake_timeout,
-                    serve_client(handler, transport),
-                ))
-                .await
+            serve_mcp_client(
+                &self.shutdown,
+                handshake_timeout,
+                handler,
+                transport,
+                auto_lifecycle_mode(),
+            )
+            .await
         };
 
-        let running = match init_res {
-            Some(Ok(Ok(running))) => running,
-            Some(Ok(Err(err))) if err.is_authorization_required() => {
-                let challenge = err.auth_challenge().map(str::to_owned);
-                return Err(ConnectOutcome::NeedsAuth {
-                    challenge,
-                    message: format!(
+        let running = match outcome {
+            ServeClientOutcome::Connected(running) => running,
+            ServeClientOutcome::Failed(err)
+                if err.is_authorization_required() || err.auth_challenge().is_some() =>
+            {
+                let insufficient_scope = !err.is_authorization_required();
+                let challenge = err.auth_challenge().map(|header| CachedAuthChallenge {
+                    header: header.to_owned(),
+                    from_tool_call: false,
+                    insufficient_scope,
+                });
+                let message = if insufficient_scope {
+                    format!(
+                        "Additional OAuth scope required; run `om mcp auth {}`",
+                        self.name
+                    )
+                } else {
+                    format!(
                         "OAuth authorization required; run `om mcp auth {}`",
                         self.name
-                    ),
-                });
+                    )
+                };
+                return Err(ConnectOutcome::NeedsAuth { challenge, message });
             }
-            Some(Ok(Err(err))) => {
+            ServeClientOutcome::Failed(err) => {
                 return Err(ConnectOutcome::Transient(format!(
-                    "MCP HTTP initialize failed: {err}"
+                    "MCP HTTP handshake failed: {}",
+                    format_client_initialize_error(&err)
                 )));
             }
-            Some(Err(_)) => {
+            ServeClientOutcome::TimedOut => {
                 return Err(ConnectOutcome::Transient(format!(
                     "MCP HTTP handshake timed out after {handshake_timeout:?}"
                 )));
             }
-            None => {
+            ServeClientOutcome::Cancelled => {
                 return Err(ConnectOutcome::Transient(
                     "MCP HTTP handshake cancelled by shutdown".to_owned(),
                 ));
@@ -1089,33 +1270,82 @@ impl ServerActor {
         Ok((peer, cancel_token, exit_task))
     }
 
-    async fn refresh_active_catalog(&mut self) {
-        if let Err(err) = self.sync_catalog_from_active().await {
-            warn!(server = %self.name, error = %err, "MCP catalog refresh failed");
+    async fn refresh_active_catalog(
+        &mut self,
+        retry_at: &mut Option<Instant>,
+        debounce_deadline: &mut Option<Instant>,
+    ) {
+        match self.sync_catalog_from_active().await {
+            Ok(()) => {}
+            Err(CatalogSyncError::NeedsAuth { challenge, message }) => {
+                warn!(
+                    server = %self.name,
+                    "MCP catalog refresh required OAuth authorization; transitioning to needs_auth"
+                );
+                if let Some(ch) = challenge {
+                    self.snapshot
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cached_auth_challenge = Some(ch);
+                }
+                *retry_at = None;
+                *debounce_deadline = None;
+                self.disconnect_active(true).await;
+                self.set_state(McpServerState::NeedsAuth, Some(message), None);
+            }
+            Err(CatalogSyncError::Other(err)) => {
+                warn!(server = %self.name, error = %err, "MCP catalog refresh failed");
+            }
         }
     }
 
-    async fn await_discovery_rpc<T, E: std::fmt::Display>(
+    async fn await_discovery_rpc<T>(
         &self,
         op: &str,
         timeout: Duration,
-        fut: impl std::future::Future<Output = std::result::Result<T, E>>,
-    ) -> Result<T> {
+        fut: impl std::future::Future<Output = std::result::Result<T, ServiceError>>,
+    ) -> std::result::Result<T, CatalogSyncError> {
         match self
             .shutdown
             .run_until_cancelled(tokio::time::timeout(timeout, fut))
             .await
         {
             Some(Ok(Ok(val))) => Ok(val),
-            Some(Ok(Err(err))) => Err(McpError::Transport(format!("{op} failed: {err}"))),
-            Some(Err(_)) => Err(McpError::Transport(format!(
+            Some(Ok(Err(err)))
+                if err.is_authorization_required() || err.auth_challenge().is_some() =>
+            {
+                let insufficient_scope = !err.is_authorization_required();
+                let challenge = err.auth_challenge().map(|header| CachedAuthChallenge {
+                    header: header.to_owned(),
+                    from_tool_call: false,
+                    insufficient_scope,
+                });
+                let message = if insufficient_scope {
+                    format!(
+                        "Additional OAuth scope required; run `om mcp auth {}`",
+                        self.name
+                    )
+                } else {
+                    format!(
+                        "OAuth authorization required; run `om mcp auth {}`",
+                        self.name
+                    )
+                };
+                Err(CatalogSyncError::NeedsAuth { challenge, message })
+            }
+            Some(Ok(Err(err))) => Err(CatalogSyncError::Other(McpError::Transport(format!(
+                "{op} failed: {err}"
+            )))),
+            Some(Err(_)) => Err(CatalogSyncError::Other(McpError::Transport(format!(
                 "{op} timed out after {timeout:?}"
-            ))),
-            None => Err(McpError::Transport(format!("{op} cancelled by shutdown"))),
+            )))),
+            None => Err(CatalogSyncError::Other(McpError::Transport(format!(
+                "{op} cancelled by shutdown"
+            )))),
         }
     }
 
-    async fn sync_catalog_from_active(&mut self) -> Result<()> {
+    async fn sync_catalog_from_active(&mut self) -> std::result::Result<(), CatalogSyncError> {
         let Some(active) = self.active.as_ref() else {
             return Ok(());
         };
@@ -1300,6 +1530,7 @@ impl ServerActor {
                 &prepared.specs,
                 &self.live_slot,
                 &self.progress,
+                &self.runtime_auth_tx,
                 effective_timeout,
             );
             let entries: Vec<CapabilitySpec> =
@@ -1423,7 +1654,11 @@ impl ServerActor {
         }
     }
 
-    async fn accept_current_manifest_pin(&mut self) -> Result<McpServerSummary> {
+    async fn accept_current_manifest_pin(
+        &mut self,
+        retry_at: &mut Option<Instant>,
+        debounce_deadline: &mut Option<Instant>,
+    ) -> Result<McpServerSummary> {
         let current = self
             .snapshot
             .read()
@@ -1441,7 +1676,23 @@ impl ServerActor {
         self.last_group_hash = None;
         self.last_skills_hash = None;
         if self.active.is_some() {
-            self.sync_catalog_from_active().await?;
+            match self.sync_catalog_from_active().await {
+                Ok(()) => {}
+                Err(CatalogSyncError::NeedsAuth { challenge, message }) => {
+                    if let Some(ch) = challenge {
+                        self.snapshot
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .cached_auth_challenge = Some(ch);
+                    }
+                    *retry_at = None;
+                    *debounce_deadline = None;
+                    self.disconnect_active(true).await;
+                    self.set_state(McpServerState::NeedsAuth, Some(message.clone()), None);
+                    return Err(McpError::AuthRequired(message));
+                }
+                Err(CatalogSyncError::Other(err)) => return Err(err),
+            }
         } else {
             let mut snap = self
                 .snapshot
@@ -1524,6 +1775,7 @@ impl ServerActor {
     }
 
     async fn disconnect_active(&mut self, unregister: bool) {
+        self.current_session_gen = self.current_session_gen.saturating_add(1);
         self.live_slot.set(None);
         self.catalog_changed_rx = None;
         if let Some(mut active) = self.active.take() {
@@ -1641,10 +1893,96 @@ impl ServerActor {
 
 enum ConnectOutcome {
     NeedsAuth {
-        challenge: Option<String>,
+        challenge: Option<CachedAuthChallenge>,
         message: String,
     },
     Transient(String),
+}
+
+enum CatalogSyncError {
+    NeedsAuth {
+        challenge: Option<CachedAuthChallenge>,
+        message: String,
+    },
+    Other(McpError),
+}
+
+impl From<McpError> for CatalogSyncError {
+    fn from(err: McpError) -> Self {
+        Self::Other(err)
+    }
+}
+
+enum ServeClientOutcome<S: rmcp::service::Service<RoleClient>> {
+    Connected(RunningService<RoleClient, S>),
+    Failed(Box<ClientInitializeError>),
+    TimedOut,
+    Cancelled,
+}
+
+fn auto_lifecycle_mode() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+    }
+}
+
+async fn serve_mcp_client<T, E, A>(
+    shutdown: &CancelToken,
+    handshake_timeout: Duration,
+    handler: McpClientHandler,
+    transport: T,
+    lifecycle: ClientLifecycleMode,
+) -> ServeClientOutcome<McpClientHandler>
+where
+    T: rmcp::transport::IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match shutdown
+        .run_until_cancelled(tokio::time::timeout(
+            handshake_timeout,
+            serve_client_with_lifecycle(handler, transport, lifecycle),
+        ))
+        .await
+    {
+        Some(Ok(Ok(running))) => ServeClientOutcome::Connected(running),
+        Some(Ok(Err(err))) => ServeClientOutcome::Failed(Box::new(err)),
+        Some(Err(_)) => ServeClientOutcome::TimedOut,
+        None => ServeClientOutcome::Cancelled,
+    }
+}
+
+fn format_client_initialize_error(err: &ClientInitializeError) -> String {
+    match err {
+        ClientInitializeError::LegacyFallbackFailed { discover, fallback } => format!(
+            "server/discover failed ({}); legacy initialize fallback also failed ({})",
+            format_client_initialize_error(discover),
+            format_client_initialize_error(fallback),
+        ),
+        other => other.to_string(),
+    }
+}
+
+fn format_session_exit_reason(
+    exit_res: &std::result::Result<
+        std::result::Result<QuitReason, tokio::task::JoinError>,
+        tokio::task::JoinError,
+    >,
+) -> String {
+    match exit_res {
+        Ok(Ok(QuitReason::Closed)) => "MCP session closed by upstream".to_owned(),
+        Ok(Ok(QuitReason::Cancelled)) => "MCP session cancelled".to_owned(),
+        Ok(Ok(QuitReason::JoinError(err))) => format!("MCP session task failed: {err}"),
+        Ok(Ok(_)) => "MCP session ended unexpectedly".to_owned(),
+        Ok(Err(err)) | Err(err) => format!("MCP session monitor failed: {err}"),
+    }
+}
+
+fn transport_target_key(transport: &McpTransportSpec) -> (&'static str, &str) {
+    match transport {
+        McpTransportSpec::Stdio { command, .. } => ("stdio", command.as_str()),
+        McpTransportSpec::Http { url, .. } => ("http", url.as_str()),
+    }
 }
 
 enum PinEvaluation {
@@ -1803,6 +2141,7 @@ fn build_tool_runtimes(
     specs: &[(String, CapabilitySpec)],
     live_slot: &Arc<McpLiveSlot>,
     progress: &Arc<ProgressHeartbeats>,
+    runtime_auth_tx: &mpsc::UnboundedSender<RuntimeAuthEvent>,
     request_timeout: Option<Duration>,
 ) -> HashMap<String, Arc<McpToolRuntime>> {
     specs
@@ -1814,6 +2153,7 @@ fn build_tool_runtimes(
                 server_name.to_owned(),
                 Arc::clone(live_slot),
                 Arc::clone(progress),
+                runtime_auth_tx.clone(),
                 request_timeout,
             ));
             (runtime.spec().name.clone(), runtime)

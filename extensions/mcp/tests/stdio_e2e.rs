@@ -10,9 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::io::Write as _;
+use std::io::{BufRead as _, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -100,8 +101,8 @@ impl ServerHandler for MockStdioServer {
     }
 }
 
-struct SingleCallOracle {
-    called: std::sync::atomic::AtomicBool,
+struct ScriptedStdioOracle {
+    step: AtomicUsize,
 }
 
 fn mock_usage() -> Usage {
@@ -120,7 +121,7 @@ fn mock_usage() -> Usage {
 }
 
 #[async_trait]
-impl Oracle for SingleCallOracle {
+impl Oracle for ScriptedStdioOracle {
     fn model(&self, name: &str) -> Option<ModelSpec> {
         Some(ModelSpec::fallback(name))
     }
@@ -136,19 +137,9 @@ impl Oracle for SingleCallOracle {
         _cancel: &CancelToken,
         on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
     ) -> kernel::Result<InferOutcome> {
-        if self.called.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            on_delta(InferDelta::Text("done"));
-            Ok(InferOutcome {
-                turn: AssistantTurn {
-                    parts: vec![Part::text("done")],
-                    calls: Vec::new(),
-                    reasoning: Vec::new(),
-                },
-                usage: mock_usage(),
-                finish_reason: FinishReason::Stop,
-            })
-        } else {
-            Ok(InferOutcome {
+        let turn = self.step.fetch_add(1, Ordering::SeqCst);
+        match turn {
+            0 => Ok(InferOutcome {
                 turn: AssistantTurn {
                     parts: Vec::new(),
                     calls: vec![CapabilityCall::new(
@@ -160,7 +151,32 @@ impl Oracle for SingleCallOracle {
                 },
                 usage: mock_usage(),
                 finish_reason: FinishReason::ToolCalls,
-            })
+            }),
+            2 => Ok(InferOutcome {
+                turn: AssistantTurn {
+                    parts: Vec::new(),
+                    calls: vec![CapabilityCall::new(
+                        "c_legacy",
+                        "ext_mcp_strict_legacy__legacy_ping",
+                        json!({}),
+                    )],
+                    reasoning: Vec::new(),
+                },
+                usage: mock_usage(),
+                finish_reason: FinishReason::ToolCalls,
+            }),
+            _ => {
+                on_delta(InferDelta::Text("done"));
+                Ok(InferOutcome {
+                    turn: AssistantTurn {
+                        parts: vec![Part::text("done")],
+                        calls: Vec::new(),
+                        reasoning: Vec::new(),
+                    },
+                    usage: mock_usage(),
+                    finish_reason: FinishReason::Stop,
+                })
+            }
         }
     }
 }
@@ -169,6 +185,80 @@ async fn run_mock_stdio_server() -> Result<(), Box<dyn Error>> {
     let _ = writeln!(std::io::stderr(), "mock-stdio-boot: ready");
     let running = serve_server(MockStdioServer, rmcp::transport::io::stdio()).await?;
     let _ = running.waiting().await;
+    Ok(())
+}
+
+/// Simulates a strict legacy `2025-11-25` stdio server that immediately exits (closing stdout)
+/// when it receives an unknown `server/discover` request, and speaks standard `initialize`
+/// (`2025-11-25`) on respawn.
+fn run_strict_legacy_stdio_server() -> Result<(), Box<dyn Error>> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg: Value = serde_json::from_str(trimmed)?;
+        let method = msg["method"].as_str().unwrap_or_default();
+        let id = msg.get("id").cloned();
+        match method {
+            "server/discover" => {
+                // Strict legacy server exits immediately on unknown server/discover.
+                return Ok(());
+            }
+            "initialize" => {
+                let ver = msg["params"]["protocolVersion"]
+                    .as_str()
+                    .unwrap_or_default();
+                if ver != "2025-11-25" {
+                    return Err(format!(
+                        "expected initialize protocolVersion 2025-11-25, got {ver}"
+                    )
+                    .into());
+                }
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "strict-legacy-stdio", "version": "1.0.0" }
+                    }
+                });
+                writeln!(stdout, "{resp}")?;
+                stdout.flush()?;
+            }
+            "tools/list" => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [{
+                            "name": "legacy_ping",
+                            "description": "Strict legacy 2025-11-25 stdio ping",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        }]
+                    }
+                });
+                writeln!(stdout, "{resp}")?;
+                stdout.flush()?;
+            }
+            "tools/call" => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": "legacy_stdio_ok" }]
+                    }
+                });
+                writeln!(stdout, "{resp}")?;
+                stdout.flush()?;
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -220,8 +310,8 @@ async fn start_stdio_gateway(
     ext_token: &str,
 ) -> Result<StdioTestGateway, Box<dyn Error>> {
     let bundle = StorageBundle::in_memory();
-    let oracle = Arc::new(SingleCallOracle {
-        called: std::sync::atomic::AtomicBool::new(false),
+    let oracle = Arc::new(ScriptedStdioOracle {
+        step: AtomicUsize::new(0),
     });
     let kernel = Arc::new(Kernel::with_clock(
         KernelConfig {
@@ -426,6 +516,55 @@ async fn run_stdio_e2e_test() -> Result<(), Box<dyn Error>> {
     assert!(detail.stderr_tail.len() <= om_ext_mcp::config::DEFAULT_MAX_STDERR_LINES);
     assert_eq!(detail.secret_env_keys, vec!["VAULT_SECRET".to_owned()]);
 
+    // Verify strict legacy stdio server exiting on `server/discover` falls back cleanly via respawn
+    // to `ClientLifecycleMode::Initialize` (`2025-11-25`) and executes tools end-to-end.
+    let legacy_spec = McpServerSpec {
+        name: "strict_legacy".to_owned(),
+        enabled: true,
+        transport: McpTransportSpec::Stdio {
+            command: exe.to_string_lossy().into_owned(),
+            args: vec!["--serve-strict-legacy-stdio".to_owned()],
+            cwd: None,
+            env: BTreeMap::new(),
+        },
+        exposure: AgentExposure::Bot,
+        claim: None,
+        instructions: None,
+        allow_tools: Vec::new(),
+        deny_tools: Vec::new(),
+        mount_skills: false,
+        allow_skills: Vec::new(),
+        deny_skills: Vec::new(),
+        pin_policy: McpPinPolicy::Off,
+        request_timeout_secs: Some(15),
+        tool_effects: BTreeMap::new(),
+    };
+    let legacy_added = admin
+        .mcp_put(&legacy_spec, &McpSecretUpdate::default())
+        .await?;
+    assert_eq!(
+        legacy_added.server.state,
+        McpServerState::Ready,
+        "strict legacy stdio server must succeed via respawn fallback, last_error={:?}",
+        legacy_added.server.last_error
+    );
+    assert_eq!(legacy_added.server.tools_count, 1);
+    wait_until(
+        Duration::from_secs(5),
+        "capability ext_mcp_strict_legacy__legacy_ping",
+        || async {
+            kernel
+                .capabilities()
+                .bot_capabilities()
+                .iter()
+                .any(|c| c.name == "ext_mcp_strict_legacy__legacy_ping")
+        },
+    )
+    .await?;
+    let legacy_text = execute_legacy_ping_bot(&admin, &bundle).await?;
+    assert_eq!(legacy_text, "legacy_stdio_ok");
+    let _ = admin.mcp_delete("strict_legacy").await?;
+
     // Simulate reload: shut down first extension instance, boot second instance, call recover().
     let prev_epoch = kernel.gateway().extension_session_epoch(&mcp_source);
     ext_shutdown.cancel();
@@ -504,6 +643,61 @@ async fn execute_env_audit_bot(
         .ok_or_else(|| "missing env_audit CapabilityResult".into())
 }
 
+async fn execute_legacy_ping_bot(
+    admin: &OMachineClient,
+    bundle: &StorageBundle,
+) -> Result<String, Box<dyn Error>> {
+    let resp = admin
+        .control_ok(
+            "bot.spawn",
+            json!({
+                "name": "legacy_stdio_worker",
+                "role": "tester",
+                "parts": [{ "type": "text", "text": "ping" }]
+            }),
+        )
+        .await?;
+    let bot_id = proto::BotId::new(resp["bot"]["id"].as_str().ok_or("missing id")?)?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut settled = false;
+    while Instant::now() < deadline {
+        if let Some(rec) = bundle.bots.get(&bot_id).await?
+            && rec.status != BotStatus::Running
+        {
+            assert_eq!(rec.status, BotStatus::Idle);
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !settled {
+        return Err(format!("timed out waiting for bot '{bot_id}' to settle").into());
+    }
+
+    let events = bundle
+        .events
+        .list_since(Timeline::Bot(bot_id.as_str()), 0, 50)
+        .await?;
+    events
+        .into_iter()
+        .find_map(|ev| match ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error,
+            } if call_id == "c_legacy" => {
+                assert!(!is_error, "legacy_ping failed: {parts:?}");
+                parts.into_iter().find_map(|p| match p {
+                    Part::Text { text } => Some(text),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .ok_or_else(|| "missing legacy_ping CapabilityResult".into())
+}
+
 async fn verify_stdio_recovery(
     kernel: &Kernel,
     mcp_source: &SourceId,
@@ -567,6 +761,8 @@ fn main() -> ExitCode {
 
     let res = if std::env::args().any(|a| a == "--serve-mock-stdio") {
         rt.block_on(run_mock_stdio_server())
+    } else if std::env::args().any(|a| a == "--serve-strict-legacy-stdio") {
+        run_strict_legacy_stdio_server()
     } else {
         rt.block_on(run_stdio_e2e_test())
     };

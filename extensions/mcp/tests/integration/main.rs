@@ -9,6 +9,8 @@
 //! cooperative cancellation (`bot.stop` -> `CapabilityCancel` -> `notifications/cancelled`),
 //! anti-rug-pull manifest pinning (`warn` vs `strict`), and headless OAuth 2.1 PKCE relay.
 
+mod lifecycle_oauth;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -289,6 +291,10 @@ struct ExtensionHarness {
     bundle: StorageBundle,
     admin: OMachineClient,
     manager: Arc<McpManager>,
+    endpoint: String,
+    ext_token: String,
+    workspace: std::path::PathBuf,
+    handshake_timeout_override: Option<Duration>,
     ext_shutdown: CancelToken,
     ext_task: JoinHandle<()>,
     server: GatewayServer,
@@ -359,7 +365,7 @@ impl ExtensionHarness {
         let manager = Arc::new(McpManager::new(
             host_port,
             McpManagerConfig {
-                workspace_dir: workspace,
+                workspace_dir: workspace.clone(),
                 env: McpEnvSnapshot::default(),
                 handshake_timeout_override,
             },
@@ -390,11 +396,70 @@ impl ExtensionHarness {
             bundle,
             admin,
             manager,
+            endpoint,
+            ext_token: ext_token.to_owned(),
+            workspace,
+            handshake_timeout_override,
             ext_shutdown,
             ext_task,
             server,
             server_task,
         })
+    }
+
+    async fn restart_extension(&mut self) -> Result<usize, Box<dyn Error>> {
+        let mcp_source = SourceId::new("ext:mcp")?;
+        let prev_epoch = self.kernel.gateway().extension_session_epoch(&mcp_source);
+
+        self.ext_shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut self.ext_task).await;
+        self.manager.shutdown().await;
+
+        let ext_om = OMachineClient::new(ClientConfig::new(&self.endpoint, &self.ext_token))?;
+        let registration = ExtensionRegistration::new(Source::new(mcp_source.clone(), "extension"))
+            .with_name("MCP Bridge")
+            .with_version(env!("CARGO_PKG_VERSION"))
+            .with_platform(proto::current_platform_target())
+            .with_signal_specs(McpManager::signal_specs())
+            .with_control_services(McpManager::control_services());
+        let ext_client = ExtensionClient::connect(ext_om.clone(), registration);
+        let host_port = Arc::new(GatewayMcpHostPort::new(
+            mcp_source.clone(),
+            ext_om,
+            ext_client.sender(),
+        ));
+        let manager = Arc::new(McpManager::new(
+            host_port,
+            McpManagerConfig {
+                workspace_dir: self.workspace.clone(),
+                env: McpEnvSnapshot::default(),
+                handshake_timeout_override: self.handshake_timeout_override,
+            },
+        ));
+        let ext_shutdown = CancelToken::new();
+        let mgr_for_loop = Arc::clone(&manager);
+        let shutdown_for_loop = ext_shutdown.clone();
+        let ext_task = tokio::spawn(async move {
+            ext_client.run(mgr_for_loop, shutdown_for_loop).await;
+        });
+
+        let kernel = Arc::clone(&self.kernel);
+        let admin = self.admin.clone();
+        wait_until(
+            Duration::from_secs(5),
+            "restarted MCP extension registration on WS /v1/extension",
+            || async {
+                let epoch = kernel.gateway().extension_session_epoch(&mcp_source);
+                epoch.is_some() && epoch != prev_epoch && admin.mcp_list().await.is_ok()
+            },
+        )
+        .await?;
+
+        let recovered = manager.recover().await?;
+        self.manager = manager;
+        self.ext_shutdown = ext_shutdown;
+        self.ext_task = ext_task;
+        Ok(recovered)
     }
 
     async fn shutdown(self) {

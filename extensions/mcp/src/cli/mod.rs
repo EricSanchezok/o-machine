@@ -25,15 +25,15 @@ use tokio::net::TcpListener;
 use zeroize::Zeroize as _;
 
 use crate::cli::ui::{
-    format_mcp_state, print_json, print_mcp_server_detail, print_mcp_servers_table,
-    print_mcp_status,
+    print_json, print_mcp_server_detail, print_mcp_servers_table, print_mcp_status,
+    render_server_mutation,
 };
 use crate::client::McpControlClient as _;
 use crate::contract::{
     McpAuthBeginRequest, McpAuthCompleteRequest, McpError, McpExportFormat, McpExportRequest,
     McpOAuthPatch, McpOAuthSpec, McpPinPolicy, McpSecretUpdate, McpServerPatchRequest,
-    McpServerSpec, McpServerState, McpServerSummary, McpTransportPatch, McpTransportSpec,
-    PatchValue, Result, parse_import_manifest, validate_secret_update, validate_server_spec,
+    McpServerSpec, McpServerSummary, McpTransportPatch, McpTransportSpec, PatchValue, Result,
+    parse_import_manifest, validate_secret_update, validate_server_spec,
 };
 use crate::env::{detect_color_mode, is_json_env_set};
 
@@ -97,7 +97,7 @@ pub struct McpNameArgs {
     pub name: String,
 }
 
-/// CLI selector for Stage-1 capability exposure tier.
+/// CLI selector for agent capability exposure tier.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ExposureArg {
     /// Mount on specialist Bots only (recommended default).
@@ -186,13 +186,13 @@ pub struct McpAddArgs {
     /// Read secret HTTP header value(s) from files (`NAME=PATH`; repeatable).
     #[arg(long = "secret-header-file", value_name = "NAME=PATH")]
     pub secret_header_files: Vec<String>,
-    /// Stage-1 agent exposure tier (`bot`, `foreground`, or `both`; defaults to `bot`).
+    /// Agent exposure tier (`bot`, `foreground`, or `both`; defaults to `bot`).
     #[arg(long, value_enum, default_value_t = ExposureArg::Bot)]
     pub exposure: ExposureArg,
-    /// Optional explicit Foreground `Zone 0B` capability claim summary.
+    /// Optional explicit capability summary shown to the Foreground agent.
     #[arg(long)]
     pub claim: Option<String>,
-    /// Optional explicit Bot `Zone B0C` instructions override.
+    /// Optional explicit usage instructions override shown to Bots.
     #[arg(long)]
     pub instructions: Option<String>,
     /// Allow only specific raw MCP tool name(s) (repeatable).
@@ -330,7 +330,7 @@ pub struct McpUpdateArgs {
     /// Disable the server without deleting its config or secrets.
     #[arg(long, conflicts_with = "enable")]
     pub disable: bool,
-    /// Update Stage-1 agent exposure tier (`bot`, `foreground`, or `both`).
+    /// Update agent exposure tier (`bot`, `foreground`, or `both`).
     #[arg(long, value_enum)]
     pub exposure: Option<ExposureArg>,
     /// Update anti-rug-pull manifest pinning policy (`warn`, `strict`, or `off`).
@@ -355,16 +355,16 @@ pub struct McpUpdateArgs {
     /// Clear all explicit per-tool `CapabilityEffect` overrides back to automatic detection.
     #[arg(long, conflicts_with_all = ["tool_effects", "unset_tool_effects"])]
     pub clear_tool_effects: bool,
-    /// Set explicit Foreground `Zone 0B` claim override.
+    /// Set explicit capability summary override shown to the Foreground agent.
     #[arg(long, conflicts_with = "clear_claim")]
     pub claim: Option<String>,
-    /// Clear explicit Foreground `Zone 0B` claim override.
+    /// Clear explicit capability summary override.
     #[arg(long, conflicts_with = "claim")]
     pub clear_claim: bool,
-    /// Set explicit Bot `Zone B0C` instructions override.
+    /// Set explicit usage instructions override shown to Bots.
     #[arg(long, conflicts_with = "clear_instructions")]
     pub instructions: Option<String>,
-    /// Clear explicit Bot `Zone B0C` instructions override.
+    /// Clear explicit usage instructions override.
     #[arg(long, conflicts_with = "instructions")]
     pub clear_instructions: bool,
     /// Replace `allow_tools` allowlist (repeatable).
@@ -611,22 +611,22 @@ async fn run_command(client: &OMachineClient, cmd: McpCommand, json_out: bool) -
                 .mcp_set_enabled(&args.name, true)
                 .await
                 .map_err(map_gw)?;
-            emit_server_mutation("Enabled", &server, json_out)?;
+            emit_server_mutation("Enabled", &server, false, json_out)?;
         }
         McpCommand::Disable(args) => {
             let server = client
                 .mcp_set_enabled(&args.name, false)
                 .await
                 .map_err(map_gw)?;
-            emit_server_mutation("Disabled", &server, json_out)?;
+            emit_server_mutation("Disabled", &server, false, json_out)?;
         }
         McpCommand::Reconnect(args) => {
             let server = client.mcp_reconnect(&args.name).await.map_err(map_gw)?;
-            emit_server_mutation("Reconnected", &server, json_out)?;
+            emit_server_mutation("Reconnected", &server, false, json_out)?;
         }
         McpCommand::PinAccept(args) => {
             let server = client.mcp_pin_accept(&args.name).await.map_err(map_gw)?;
-            emit_server_mutation("Accepted manifest pin for", &server, json_out)?;
+            emit_server_mutation("Accepted manifest pin for", &server, false, json_out)?;
         }
         McpCommand::Logout(args) => run_mcp_logout(client, &args.name, json_out).await?,
         McpCommand::Auth(args) => run_mcp_auth(client, &args, json_out).await?,
@@ -686,13 +686,17 @@ async fn run_mcp_add(client: &OMachineClient, args: &McpAddArgs, json_out: bool)
     let (spec, secrets) = build_spec_and_secrets_from_add(args)?;
     validate_server_spec(&spec)?;
     validate_secret_update(&secrets)?;
+    let oauth_configured = matches!(
+        &spec.transport,
+        McpTransportSpec::Http { oauth: Some(_), .. }
+    );
     let res = client.mcp_put(&spec, &secrets).await.map_err(map_gw)?;
     if json_out {
         print_json(&res)?;
         return Ok(());
     }
     let verb = if res.created { "Added" } else { "Updated" };
-    emit_server_mutation(verb, &res.server, false)
+    emit_server_mutation(verb, &res.server, oauth_configured, false)
 }
 
 async fn run_mcp_update(
@@ -708,8 +712,15 @@ async fn run_mcp_update(
         ));
     }
     validate_secret_update(&patch.secrets)?;
+    let oauth_configured = matches!(
+        &patch.transport,
+        Some(McpTransportPatch::Http {
+            oauth: PatchValue::Set(_),
+            ..
+        })
+    );
     let server = client.mcp_patch(&patch).await.map_err(map_gw)?;
-    emit_server_mutation("Updated", &server, json_out)
+    emit_server_mutation("Updated", &server, oauth_configured, json_out)
 }
 
 async fn run_mcp_export(
@@ -876,72 +887,26 @@ async fn run_mcp_auth(client: &OMachineClient, args: &McpAuthArgs, json_out: boo
     if json_out {
         print_json(&completed)?;
     } else {
-        emit_server_mutation("Authorized", &completed.server, false)?;
+        emit_server_mutation("Authorized", &completed.server, false, false)?;
     }
     Ok(())
 }
 
-fn emit_server_mutation(verb: &str, server: &McpServerSummary, json_out: bool) -> Result<()> {
+fn emit_server_mutation(
+    verb: &str,
+    server: &McpServerSummary,
+    oauth_configured: bool,
+    json_out: bool,
+) -> Result<()> {
     if json_out {
         print_json(&json!({ "server": server }))?;
         return Ok(());
     }
     let mode = detect_color_mode();
-    let state = format_mcp_state(server.state);
-    match server.state {
-        McpServerState::Ready => {
-            println!(
-                "{}",
-                success_badge(
-                    &format!(
-                        "{verb} MCP server '{}' (state={state}, tools={}).",
-                        server.name, server.tools_count
-                    ),
-                    mode
-                )
-            );
-        }
-        McpServerState::NeedsAuth => {
-            println!(
-                "{}",
-                warning_badge(
-                    &format!(
-                        "{verb} MCP server '{}' (state=needs_auth). Run: om mcp auth {}",
-                        server.name, server.name
-                    ),
-                    mode
-                )
-            );
-        }
-        McpServerState::PinMismatch => {
-            println!(
-                "{}",
-                warning_badge(
-                    &format!(
-                        "{verb} MCP server '{}' (state=pin_mismatch). Review tools and run: om mcp pin-accept {}",
-                        server.name, server.name
-                    ),
-                    mode
-                )
-            );
-        }
-        _ => {
-            let err_suffix = server
-                .last_error
-                .as_deref()
-                .map_or_else(String::new, |e| format!(" — {e}"));
-            println!(
-                "{}",
-                accent(
-                    &format!(
-                        "{verb} MCP server '{}' (state={state}){err_suffix}.",
-                        server.name
-                    ),
-                    mode
-                )
-            );
-        }
-    }
+    println!(
+        "{}",
+        render_server_mutation(verb, server, oauth_configured, mode)
+    );
     Ok(())
 }
 
