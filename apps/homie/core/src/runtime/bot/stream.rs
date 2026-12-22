@@ -224,7 +224,7 @@ fn handle_bot_signal_event(
                 let (maybe_snap, uncached) = {
                     let mut guard = shared.write_state();
                     if let Some(thread) = guard.bots.open_thread_mut(bot_id.as_str()) {
-                        let uncached = thread.ingest_events(std::slice::from_ref(&event), None);
+                        let uncached = thread.ingest_live_event(&event);
                         (Some(thread.snapshot()), uncached)
                     } else {
                         (None, Vec::new())
