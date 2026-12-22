@@ -4529,6 +4529,9 @@ async fn scenario_18_review_regressions_coalesce_leak_source_matching_and_expire
     // 3. Switching `overlap_policy` away from `Coalesce` on an expired coalesced one-shot `At`
     //    or `Signal` job without supplying a new future trigger MUST fail cleanly instead of
     //    re-arming a stale past timestamp into `next_fire_at_ms`.
+    // Pause timer dispatch before seeding pending jobs. The admin RPCs stay live,
+    // so only the update under test can consume or change their pending state.
+    h.manager.on_disconnected(true).await;
     let mut expired_coal_at = seed_custom_source_job(
         "job_exp_coal_at",
         "Expired coalesced one-shot at",
@@ -4620,6 +4623,15 @@ async fn scenario_18_review_regressions_coalesce_leak_source_matching_and_expire
             .is_err(),
         "switching overlap_policy away from Coalesce on an expired one-shot Signal job without a new trigger must fail"
     );
+    let unchanged_signal = h
+        .admin
+        .scheduler_job_get(&JobGetRequest {
+            job_id: Some("job_exp_coal_sig".to_owned()),
+            ..JobGetRequest::default()
+        })
+        .await?;
+    assert!(unchanged_signal.job.pending_coalesce);
+    assert_eq!(unchanged_signal.job.next_fire_at_ms, None);
 
     h.shutdown().await;
     Ok(())
