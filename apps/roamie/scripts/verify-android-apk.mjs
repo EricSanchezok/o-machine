@@ -12,11 +12,25 @@ import build from "../mobile/plugins/android-build.json" with { type: "json" };
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { debug: { type: "boolean" }, abi: { type: "string" } },
+  options: {
+    debug: { type: "boolean" },
+    abi: { type: "string" },
+    "expected-cert-sha256": { type: "string" },
+    "expected-providers": { type: "string" },
+    "expected-relay-origin": { type: "string" },
+  },
 });
 if (positionals.length > 1 || (values.abi && !build.architectures.includes(values.abi))) {
-  throw new Error("Usage: node scripts/verify-android-apk.mjs [--debug] [--abi NAME] [APK]");
+  throw new Error(
+    "Usage: node scripts/verify-android-apk.mjs [--debug] [--abi NAME] [--expected-cert-sha256 HEX] [--expected-providers CSV] [--expected-relay-origin URL] [APK]",
+  );
 }
+const expectedCertSha256 =
+  values["expected-cert-sha256"] ?? process.env.OMACHINE_ROAMIE_EXPECTED_CERT_SHA256;
+const expectedProviders =
+  values["expected-providers"] ?? process.env.OMACHINE_ROAMIE_EXPECTED_PROVIDERS;
+const expectedRelayOrigin =
+  values["expected-relay-origin"] ?? process.env.OMACHINE_ROAMIE_EXPECTED_RELAY_ORIGIN;
 const variant = values.debug ? "debug" : "release";
 const apk = positionals[0] ? resolve(positionals[0])
   : join(workspace, "mobile/android/app/build/outputs/apk", variant, `app-${variant}.apk`);
@@ -64,8 +78,53 @@ function checkManifest() {
   }
   const catalog = join(workspace, "mobile/android/roamie-notifications/providers.json");
   const providers = JSON.parse(readFileSync(catalog, "utf8"));
+  if (expectedProviders !== undefined) {
+    const wanted = expectedProviders
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .sort();
+    const actual = [...providers].sort();
+    if (JSON.stringify(actual) !== JSON.stringify(wanted)) {
+      throw new Error(
+        `Expected notification providers [${wanted.join(", ")}], got [${actual.join(", ")}]`,
+      );
+    }
+  }
+  if (expectedRelayOrigin !== undefined) {
+    const distributionKt = readFileSync(
+      join(workspace, "mobile/android/roamie-notifications/Distribution.kt"),
+      "utf8",
+    );
+    if (!distributionKt.includes(JSON.stringify(expectedRelayOrigin))) {
+      throw new Error(`Expected Distribution.kt to trust relay origin ${expectedRelayOrigin}`);
+    }
+  }
   const permissions = capture(join(sdkTools, "aapt2"), ["dump", "permissions", apk]);
   verifyAndroidPermissions(permissions, providers, Boolean(values.debug));
+}
+
+function normalizeFingerprint(raw) {
+  const hex = raw.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
+  if (hex.length !== 64) {
+    throw new Error(`Invalid SHA-256 certificate fingerprint: ${raw}`);
+  }
+  return hex;
+}
+
+function checkSignature() {
+  const output = capture(join(sdkTools, "apksigner"), ["verify", "--print-certs", apk]);
+  if (!expectedCertSha256) return;
+  const expected = normalizeFingerprint(expectedCertSha256);
+  const digests = [...output.matchAll(/certificate SHA-256 digest:\s*([0-9a-fA-F:]+)/g)].map(
+    (match) => normalizeFingerprint(match[1]),
+  );
+  if (!digests.length || !digests.includes(expected)) {
+    throw new Error(
+      `APK signing certificate SHA-256 mismatch (expected ${expected}, got [${digests.join(", ")}])`,
+    );
+  }
+  console.log(`Verified APK signing certificate SHA-256: ${expected}`);
 }
 
 // Expo generates these resources. Check the merged APK too, since a manifest
@@ -119,7 +178,7 @@ function checkContents(scratch) {
   console.log(`Verified ${libraries.length} libraries for ${architectures.join(", ")}`);
 }
 
-run(join(sdkTools, "apksigner"), ["verify", apk]);
+checkSignature();
 run(join(sdkTools, "zipalign"), ["-c", "-P", "16", "4", apk]);
 checkManifest();
 checkArtwork();

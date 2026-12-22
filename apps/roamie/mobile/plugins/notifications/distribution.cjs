@@ -27,9 +27,23 @@ function requireFields(value, allowed) {
   }
 }
 
-function readDistribution(root) {
-  const file = path.join(root, 'notification-distribution.local.json');
-  return parseDistribution(fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {});
+function resolveDistributionPath(root, env = process.env) {
+  const localFile = path.join(root, 'notification-distribution.local.json');
+  if (fs.existsSync(localFile)) return localFile;
+  const configured = env.OMACHINE_ROAMIE_NOTIFICATION_DISTRIBUTION?.trim();
+  if (!configured) return null;
+  const resolved = path.isAbsolute(configured) ? configured : path.resolve(root, configured);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(
+      `OMACHINE_ROAMIE_NOTIFICATION_DISTRIBUTION points to missing file: ${configured}`,
+    );
+  }
+  return resolved;
+}
+
+function readDistribution(root, env = process.env) {
+  const file = resolveDistributionPath(root, env);
+  return parseDistribution(file ? JSON.parse(fs.readFileSync(file, 'utf8')) : {});
 }
 
 function parseDistribution(input) {

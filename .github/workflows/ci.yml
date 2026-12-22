@@ -232,6 +232,9 @@ jobs:
           - name: o-machine-browser
             dockerfile: deploy/Dockerfile.browser
             target: runtime
+          - name: o-machine-push-relay
+            dockerfile: deploy/Dockerfile.push-relay
+            target: runtime
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

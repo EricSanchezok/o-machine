@@ -4,12 +4,13 @@ The optional `push@1.0` service runs as a supervised extension. Its only clients
 
 ## Operator setup
 
-Build the two binaries with `cargo build -p om-ext-push --bins` and package the extension with the [bundle tool](../../scripts/build-extension-bundle.mjs). Install the bundle with `om ext install`. Configure the origin of a [relay](../../apps/push-relay/README.md) that serves the matching signed app. Replace the example origin with the distributor's endpoint or the deployment you operate.
+Build the two binaries with `cargo build -p om-ext-push --bins` and package the extension with the [bundle tool](../../scripts/build-extension-bundle.mjs). Install the bundle with `om ext install`. By default, `relay_origin` points at the official Roamie relay (`https://push.omachine.sanchezcloud.net`). To point at a self-hosted [relay](../../apps/push-relay/README.md) that serves a matching signed app, override `relay_origin` (or set it empty to disable remote delivery):
 
 ```sh
-om ext config push set relay_origin=https://relay.example
 om ext config push test
 om push status
+# Optional: override for a self-hosted relay
+om ext config push set relay_origin=https://relay.example
 ```
 
 An empty origin disables delivery. The only allowed HTTP origins are numeric loopback addresses for local testing. These requests stay on the device even when a system proxy is configured. The health probe verifies the versioned relay response. It cannot establish provider approval or device reachability. The transport refuses redirects. Moving to another origin requires fresh enrollment. No provider key belongs in OMS.

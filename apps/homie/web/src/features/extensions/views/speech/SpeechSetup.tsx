@@ -46,6 +46,9 @@ export function SpeechSetup({ extension, onSaved }: Props) {
   const namespace = controlNamespaces.length === 1 ? controlNamespaces[0] : undefined;
   const [config, setConfig] = useState<Configuration>();
   const [status, setStatus] = useState<Status>();
+  const [statusPending, setStatusPending] = useState(() =>
+    Boolean(namespace && extension.connected),
+  );
   const [edits, setEdits] = useState<Edits>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -67,8 +70,12 @@ export function SpeechSetup({ extension, onSaved }: Props) {
 
   useEffect(() => {
     setStatus(undefined);
-    if (!namespace || !extension.connected) return;
+    if (!namespace || !extension.connected) {
+      setStatusPending(false);
+      return;
+    }
     let active = true;
+    setStatusPending(true);
     void callExtensionJson<Status>(namespace, 'status')
       .then((reply) => {
         if (
@@ -78,7 +85,10 @@ export function SpeechSetup({ extension, onSaved }: Props) {
         )
           setStatus(reply);
       })
-      .catch(() => {}); // Configuration remains available while the daemon is offline.
+      .catch(() => {}) // Configuration remains available while the daemon is offline.
+      .finally(() => {
+        if (active) setStatusPending(false);
+      });
     return () => {
       active = false;
     };
@@ -105,8 +115,17 @@ export function SpeechSetup({ extension, onSaved }: Props) {
     !voice && !config.values.voice && status?.revision === config.revision
       ? voices.find((option) => option.value === status.voice)?.label
       : undefined;
+  const awaitingSavedVoice =
+    statusPending && Boolean(voice) && edits.voice === undefined && !customVoice;
+  const selectVoices =
+    awaitingSavedVoice && !voices.some((option) => option.value === voice)
+      ? [{ value: voice, label: voice }, ...voices]
+      : voices;
   const typedVoice =
-    customVoice || (voice ? !voices.some((option) => option.value === voice) : requiresVoice);
+    customVoice ||
+    (voice
+      ? !awaitingSavedVoice && !selectVoices.some((option) => option.value === voice)
+      : requiresVoice);
 
   function update(changes: Edits) {
     setEdits((previous) => ({ ...previous, ...changes }));
@@ -297,7 +316,7 @@ export function SpeechSetup({ extension, onSaved }: Props) {
                           label: defaultVoice ? `默认 · ${defaultVoice}` : '跟随服务默认音色',
                         },
                       ]),
-                  ...voices.map(({ value, label }) => ({ value: `id:${value}`, label })),
+                  ...selectVoices.map(({ value, label }) => ({ value: `id:${value}`, label })),
                   { value: 'custom', label: '自定义音色' },
                 ]}
                 onValueChange={(value) => {

@@ -21,28 +21,28 @@ fn build_capture(sample_count: usize, amplitude: i16) -> Vec<u8> {
 
 #[test]
 fn trusted_download_enforces_dashscope_allowlist_and_upgrades_to_https() {
-    let secure_url =
-        "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/2026/sample.wav?Expires=123";
-    let parsed = trusted_download(secure_url);
-    assert!(
-        parsed.is_some(),
-        "valid https result URL should be accepted"
-    );
-    assert_eq!(
-        parsed.map(|u| u.as_str().to_owned()).as_deref(),
-        Some(secure_url)
-    );
+    for accepted in [
+        "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/2026/sample.wav?Expires=123",
+        "https://dashscope-result-wlcb.oss-cn-wulanchabu.aliyuncs.com/2026/sample.wav?Expires=123",
+        "https://dashscope-result-wlcb-acdr-1.oss-cn-wulanchabu-acdr-1.aliyuncs.com/2026/sample.wav?Expires=123",
+        "https://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com/2026/sample.wav",
+    ] {
+        let parsed = trusted_download(accepted);
+        assert_eq!(
+            parsed.map(|u| u.as_str().to_owned()).as_deref(),
+            Some(accepted),
+            "valid DashScope China OSS result URL should be accepted: {accepted}"
+        );
+    }
 
     let cleartext_url =
-        "http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/2026/sample.WAV?sig=abc";
+        "http://dashscope-result-wlcb.oss-cn-wulanchabu.aliyuncs.com/2026/sample.WAV?sig=abc";
     let upgraded = trusted_download(cleartext_url);
-    assert!(
-        upgraded.is_some(),
-        "valid http result URL should upgrade to https"
-    );
     assert_eq!(
         upgraded.map(|u| u.as_str().to_owned()).as_deref(),
-        Some("https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/2026/sample.WAV?sig=abc")
+        Some(
+            "https://dashscope-result-wlcb.oss-cn-wulanchabu.aliyuncs.com/2026/sample.WAV?sig=abc"
+        )
     );
 
     for rejected in [
@@ -54,6 +54,14 @@ fn trusted_download_enforces_dashscope_allowlist_and_upgrades_to_https() {
         "https://[::1]/audio.wav",
         "https://169.254.169.254/latest/meta-data/audio.wav",
         "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com.evil.example/audio.wav",
+        "https://evil.oss-cn-beijing.aliyuncs.com/audio.wav",
+        "https://dashscope-result-.oss-cn-beijing.aliyuncs.com/audio.wav",
+        "https://dashscope-result-bj.oss-cn-.aliyuncs.com/audio.wav",
+        "https://dashscope-result--bj.oss-cn-beijing.aliyuncs.com/audio.wav",
+        "https://dashscope-result-bj-.oss-cn-beijing.aliyuncs.com/audio.wav",
+        "https://dashscope-result-bj.oss-cn-beijing-.aliyuncs.com/audio.wav",
+        "https://sub.dashscope-result-bj.oss-cn-beijing.aliyuncs.com/audio.wav",
+        "https://dashscope-result-sgp.oss-ap-southeast-1.aliyuncs.com/audio.wav",
         "https://evil.example/audio.wav",
         "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com:8443/audio.wav",
         "http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com:443/audio.wav",

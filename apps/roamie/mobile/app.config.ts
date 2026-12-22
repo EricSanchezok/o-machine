@@ -59,6 +59,7 @@ const config: ExpoConfig = {
       },
     ],
     './plugins/notifications/index.cjs',
+    './plugins/android-signing.cjs',
     './plugins/ios/index.cjs',
     ['expo-navigation-bar', { enforceContrast: false }],
     ['expo-localization', { supportedLocales: ['en', 'zh-Hans'] }],

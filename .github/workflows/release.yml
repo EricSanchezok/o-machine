@@ -241,7 +241,7 @@ jobs:
           # 3. Stage Linux daemon binaries for zero-recompile container packaging
           if [[ "${PLATFORM}" == linux-* ]]; then
             mkdir -p linux-container-bins
-            cp target/release/oms target/release/om target/release/oms-ext-ops target/release/oms-ext-workspace target/release/oms-ext-browser linux-container-bins/
+            cp target/release/oms target/release/om target/release/oms-ext-ops target/release/oms-ext-workspace target/release/oms-ext-browser target/release/roamie-push-relay linux-container-bins/
           fi
 
           # 4. Stage lean `oms-ext-workspace` sidecar binary for `build-homie` (zero recompile)
@@ -428,114 +428,104 @@ jobs:
   build-roamie-android:
     name: Build Roamie (android)
     needs: [preflight]
+    if: needs.preflight.outputs.is_tag_release == 'true'
+    runs-on: ubuntu-22.04
+    environment: release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Materialize official Android signing keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ROAMIE_ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ROAMIE_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ROAMIE_ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64:-}" ] || [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ]; then
+            echo "Error: ROAMIE_ANDROID_KEYSTORE_{B64,PASSWORD} and ROAMIE_ANDROID_KEY_ALIAS must be configured in the 'release' environment." >&2
+            exit 1
+          fi
+          umask 077
+          printf '%s' "${KEYSTORE_B64}" | base64 -d > "${RUNNER_TEMP}/roamie-release.jks"
+          chmod 0600 "${RUNNER_TEMP}/roamie-release.jks"
+
+      - name: Build, sign, and verify official Roamie Android APK
+        uses: ./.github/actions/build-roamie-android
+        with:
+          release_tag: ${{ needs.preflight.outputs.tag }}
+          distribution_file: notification-distribution.official.json
+          keystore_path: ${{ runner.temp }}/roamie-release.jks
+          keystore_password: ${{ secrets.ROAMIE_ANDROID_KEYSTORE_PASSWORD }}
+          key_alias: ${{ secrets.ROAMIE_ANDROID_KEY_ALIAS }}
+          expected_cert_sha256: "1B:2F:4A:24:E5:15:16:7E:14:0A:6C:5B:6C:8D:2E:EA:1F:50:66:98:BC:C1:16:52:22:A0:77:80:7E:02:90:DC"
+          expected_providers: "fcm,huawei"
+          expected_relay_origin: "https://push.omachine.sanchezcloud.net"
+
+      - name: Remove temporary Android signing keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/roamie-release.jks"
+
+  build-roamie-android-dryrun:
+    name: Build Roamie (android dry-run)
+    needs: [preflight]
+    if: needs.preflight.outputs.is_tag_release != 'true'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Free runner disk space
-        shell: bash
-        run: |
-          set -euo pipefail
-          df -h
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          NDK_VERSION="$(python3 -c 'import json; print(json.load(open("apps/roamie/mobile/plugins/android-build.json"))["ndkVersion"])')"
-          test -n "${NDK_VERSION}"
-          if [ -d /usr/local/lib/android/sdk/ndk ]; then
-            for ndk_dir in /usr/local/lib/android/sdk/ndk/*; do
-              [ -e "${ndk_dir}" ] || continue
-              if [ "$(basename "${ndk_dir}")" != "${NDK_VERSION}" ]; then
-                sudo rm -rf "${ndk_dir}"
-              fi
-            done
-          fi
-          df -h
-
-      - name: Set up JDK 17
+      - name: Set up JDK 17 for ephemeral dry-run keystore
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/roamie/mobile/package-lock.json
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-
-      - name: Install pinned Android SDK, Build-Tools, NDK, and CMake
+      - name: Generate ephemeral PKCS12 keystore for dry-run signing verification
+        id: ephemeral_ks
         shell: bash
         run: |
           set -euo pipefail
-          BUILD_TOOLS="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("apps/roamie/mobile/plugins/android-build.json","utf8")).buildToolsVersion)')"
-          NDK_VERSION="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("apps/roamie/mobile/plugins/android-build.json","utf8")).ndkVersion)')"
-          COMPILE_SDK="${BUILD_TOOLS%%.*}"
-          yes | sdkmanager --licenses >/dev/null || [ "${PIPESTATUS[1]}" -eq 0 ]
-          sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-${COMPILE_SDK}" \
-            "build-tools;${BUILD_TOOLS}" \
-            "ndk;${NDK_VERSION}" \
-            "cmake;3.22.1"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          umask 077
+          KS_PATH="${RUNNER_TEMP}/roamie-dryrun.jks"
+          KS_PASS="$(openssl rand -hex 24)"
+          echo "::add-mask::${KS_PASS}"
+          keytool -genkeypair -v \
+            -storetype PKCS12 \
+            -keystore "${KS_PATH}" \
+            -alias roamie-dryrun \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 2 \
+            -dname "CN=O-Machine Roamie Dry-Run, O=O-Machine" \
+            -storepass "${KS_PASS}" >/dev/null
+          SHA256="$(keytool -list -v -keystore "${KS_PATH}" -alias roamie-dryrun -storepass "${KS_PASS}" \
+            | awk '/SHA256:/ { print $2; exit }')"
+          test -n "${SHA256}"
+          {
+            echo "keystore_path=${KS_PATH}"
+            echo "keystore_password=${KS_PASS}"
+            echo "cert_sha256=${SHA256}"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Install pinned Rust toolchain (Android targets)
-        uses: dtolnay/rust-toolchain@master
+      - name: Build, sign, and verify dry-run Roamie Android APK
+        uses: ./.github/actions/build-roamie-android
         with:
-          toolchain: "1.98.1"
-          targets: aarch64-linux-android,x86_64-linux-android
+          release_tag: ${{ needs.preflight.outputs.tag }}
+          distribution_file: notification-distribution.official.json
+          keystore_path: ${{ steps.ephemeral_ks.outputs.keystore_path }}
+          keystore_password: ${{ steps.ephemeral_ks.outputs.keystore_password }}
+          key_alias: roamie-dryrun
+          expected_cert_sha256: ${{ steps.ephemeral_ks.outputs.cert_sha256 }}
+          expected_providers: "fcm,huawei"
+          expected_relay_origin: "https://push.omachine.sanchezcloud.net"
 
-      - name: Rust build cache (Roamie Android release-isolated)
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/roamie
-          prefix-key: v1-roamie-android-release
-
-      - name: Install pinned cargo-ndk (SHA-256 verified)
+      - name: Remove ephemeral Android signing keystore
+        if: always()
         shell: bash
-        run: |
-          set -euo pipefail
-          curl -fsSL https://github.com/bbqsrc/cargo-ndk/releases/download/v4.1.2/cargo-ndk-x86_64-unknown-linux-musl-v4.1.2.tgz -o /tmp/cargo-ndk.tgz
-          echo "dc148bebbfcd7d5355e9858530d5a69c20ce69cf3268c54b9f63c60cb4c9a966  /tmp/cargo-ndk.tgz" | sha256sum -c -
-          tar -xzf /tmp/cargo-ndk.tgz -C /tmp cargo-ndk-x86_64-unknown-linux-musl-v4.1.2/cargo-ndk
-          sudo install -m 0755 /tmp/cargo-ndk-x86_64-unknown-linux-musl-v4.1.2/cargo-ndk /usr/local/bin/cargo-ndk
-          rm -rf /tmp/cargo-ndk.tgz /tmp/cargo-ndk-x86_64-unknown-linux-musl-v4.1.2
-          cargo ndk --version
-
-      - name: Install Roamie mobile dependencies
-        shell: bash
-        run: npm --prefix apps/roamie/mobile ci
-
-      - name: Build and verify Roamie Android release APK
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf apps/roamie/target/native/android
-          npm --prefix apps/roamie/mobile run build:apk
-
-      - name: Stage Roamie Android release APK
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
-        run: |
-          set -euo pipefail
-          APK_SRC="apps/roamie/mobile/android/app/build/outputs/apk/release/app-release.apk"
-          test -s "${APK_SRC}" || { echo "Missing Roamie release APK: ${APK_SRC}" >&2; exit 1; }
-          mkdir -p dist/roamie
-          cp "${APK_SRC}" "dist/roamie/o-machine-roamie-${RELEASE_TAG}-android.apk"
-          ls -lh dist/roamie/
-
-      - name: Upload Roamie Android release artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: roamie-android
-          path: dist/roamie/
-          retention-days: 7
+        run: rm -f "${RUNNER_TEMP}/roamie-dryrun.jks"
 
   build-roamie-ios:
     name: Build Roamie (ios-xcframework)
@@ -780,7 +770,7 @@ jobs:
 
   verify-dryrun:
     name: Assemble & Verify Dry-Run (No Publish)
-    needs: [preflight, build-artifacts, build-homie, build-roamie-android, build-roamie-ios]
+    needs: [preflight, build-artifacts, build-homie, build-roamie-android-dryrun, build-roamie-ios]
     if: needs.preflight.outputs.is_tag_release != 'true'
     runs-on: ubuntu-latest
     steps:
@@ -985,6 +975,24 @@ jobs:
             artifact_platform: linux-aarch64
             platform: linux/arm64
             runner: ubuntu-22.04-arm
+          - name: o-machine-push-relay
+            dockerfile: deploy/Dockerfile.push-relay
+            target: runtime
+            tag_suffix: ""
+            binaries: "roamie-push-relay"
+            arch: amd64
+            artifact_platform: linux-x86_64
+            platform: linux/amd64
+            runner: ubuntu-22.04
+          - name: o-machine-push-relay
+            dockerfile: deploy/Dockerfile.push-relay
+            target: runtime
+            tag_suffix: ""
+            binaries: "roamie-push-relay"
+            arch: arm64
+            artifact_platform: linux-aarch64
+            platform: linux/arm64
+            runner: ubuntu-22.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -1135,6 +1143,7 @@ jobs:
           merge_image workspace o-machine-workspace "" "${DOCKER_ALIAS}"
           merge_image workspace_slim o-machine-workspace "-slim" "${SLIM_ALIAS}"
           merge_image browser o-machine-browser "" "${DOCKER_ALIAS}"
+          merge_image push_relay o-machine-push-relay "" "${DOCKER_ALIAS}"
 
       - name: Attest SLSA Build Provenance (o-machine-server)
         uses: actions/attest-build-provenance@v2
@@ -1162,6 +1171,13 @@ jobs:
         with:
           subject-name: ghcr.io/${{ steps.merge.outputs.owner_lower }}/o-machine-browser
           subject-digest: ${{ steps.merge.outputs.browser_digest }}
+          push-to-registry: true
+
+      - name: Attest SLSA Build Provenance (o-machine-push-relay)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ steps.merge.outputs.owner_lower }}/o-machine-push-relay
+          subject-digest: ${{ steps.merge.outputs.push_relay_digest }}
           push-to-registry: true
 
   finalize-release:
