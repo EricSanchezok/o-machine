@@ -266,6 +266,18 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             }
         }
 
+        AsyncFunction("requestInitialNotifications") { (promise: Promise) in
+            self.perform(promise) { device in
+                try await device.notifications.requestInitialPermission()
+                return nil
+            }
+        }
+        AsyncFunction("deferNotifications") { (generation: String, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.notifications.deferReminder(generation: generation)
+                return nil
+            }
+        }
         AsyncFunction("notificationSettings") { (generation: String, promise: Promise) in
             self.perform(promise) { try await $0.notifications.settings(generation: generation) }
         }

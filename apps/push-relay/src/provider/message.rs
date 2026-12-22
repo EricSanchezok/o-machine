@@ -59,6 +59,7 @@ pub fn huawei(address: &Address, alert: &Alert, ttl: u64) -> Value {
         "data":json!({"roamie_hint":alert.hint}).to_string(),
         "android":{"ttl":format!("{ttl}s"),"notification":{
             "title":alert.language.title(),"body":alert.language.body(),
+            "channel_id":ANDROID_CHANNEL,"foreground_show":!alert.hint.starts_with("c1."),
             "click_action":{"type":1,"intent":intent(address,alert)}
         }}
     }})

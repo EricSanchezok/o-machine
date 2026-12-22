@@ -35,6 +35,42 @@ final class NotificationConsent {
         } ?? [:]
     }
 
+    private static let reminderInterval = 3.0 * 24 * 60 * 60 * 1000
+
+    // Never reuse a grant on another pairing or after this onboarding flow ends.
+    private var grantedAt: TimeInterval?
+    private var firstPairing: String?
+
+    func hasInitialGrant(_ instance: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard let grantedAt, (0...1800).contains(now - grantedAt) else { return false }
+        if firstPairing == nil { firstPairing = instance }
+        return firstPairing == instance
+    }
+
+    func recordSystemGrant(_ granted: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        grantedAt = granted ? now : nil
+        firstPairing = nil
+        preferences.set(Date().timeIntervalSince1970 * 1000, forKey: "notifications.requested")
+    }
+
+    func reminderAt(_ instance: String, permitted: Bool) -> Double {
+        let reminder = preferences.double(forKey: "notifications." + instance)
+        if reminder != 0 || permitted { return reminder }
+        let requested = preferences.double(forKey: "notifications.requested")
+        return requested > 0 ? requested + Self.reminderInterval : 0
+    }
+
+    func deferReminder(_ instance: String) {
+        grantedAt = nil
+        preferences.set(Date().timeIntervalSince1970 * 1000 + Self.reminderInterval,
+                        forKey: "notifications." + instance)
+    }
+
+    func disableReminder(_ instance: String) {
+        grantedAt = nil
+        preferences.set(-1, forKey: "notifications." + instance)
+    }
+
     var isEmpty: Bool { choices.isEmpty }
 
     func choice(for instance: String) -> NotificationChoice? { choices[instance] }
@@ -43,6 +79,8 @@ final class NotificationConsent {
         if let existing = choices[instance], existing.namespace != namespace {
             throw HostFailure.notificationDisableFirst
         }
+        grantedAt = nil
+        preferences.removeObject(forKey: "notifications." + instance)
         let choice = NotificationChoice(id: UUID(), namespace: namespace, phase: .requesting,
                                         changedAt: Date(), chinese: chinese)
         choices[instance] = choice
@@ -58,6 +96,7 @@ final class NotificationConsent {
     }
 
     func forget(_ instance: String) {
+        preferences.removeObject(forKey: "notifications." + instance)
         choices.removeValue(forKey: instance)
         persist()
     }

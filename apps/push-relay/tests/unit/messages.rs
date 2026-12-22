@@ -131,6 +131,9 @@ fn oem_messages_bind_single_target_click_and_provider_specific_ttl_units()
     let oppo = message::oppo(&address, &alert, 90, "activity", Some("TEST"));
     let vivo = message::vivo(&address, &alert, 90, 0, None);
     assert_eq!(huawei["message"]["token"][0], address.token);
+    let notification = &huawei["message"]["android"]["notification"];
+    assert_eq!(notification["foreground_show"], false);
+    assert_eq!(notification["channel_id"], message::ANDROID_CHANNEL);
     let huawei_data: Value = serde_json::from_str(
         huawei["message"]["data"]
             .as_str()

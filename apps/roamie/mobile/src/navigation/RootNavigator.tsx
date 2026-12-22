@@ -66,6 +66,14 @@ export function RootNavigator(props: NavigatorProps) {
   }, [hasActiveSession]);
   const canChoose = home.machines.some(isSelectableMachine);
   const offered = useRef<string | null>(null);
+  const requestedNotifications = useRef(false);
+  useEffect(() => {
+    if (!visible || entry || requestedNotifications.current || home.session?.voice.mode) return;
+    requestedNotifications.current = true;
+    void native.requestInitialNotifications().catch(() => {
+      requestedNotifications.current = false;
+    });
+  }, [visible, entry, home.session?.voice.mode]);
   const { t } = useLanguage();
   const { showDialog, confirmation } = useDialogHost();
   const report = useCallback(
@@ -432,6 +440,7 @@ function ConversationNavigator({
               Keyboard.dismiss();
               setMenu(true);
             }}
+            notifications={() => open('notifications')}
             details={() => open('profile')}
             activity={() => open('activity')}
             voice={() => open('voice')}

@@ -26,8 +26,32 @@ internal class NotificationCoordinator(
     private val origins get() = NotificationTransports.trustedOrigins
     private val alerts get() = DeviceAlerts(context)
 
+    // A new system grant can activate the first unambiguous, signed route.
+    // Existing OS permission alone is not consent to enroll another pairing.
+    suspend fun requestInitialPermission(request: suspend () -> Unit) {
+        if (origins.isEmpty() || NotificationTransports.automatic(context).isEmpty()) return
+        val preferences = context.devicePreferences
+        if (preferences.contains("notifications.requested") || alerts.permitted()) return
+        if (!host.isForeground()) return
+        alerts.ensureChannel()
+        try {
+            request()
+        } catch (failure: HostFailure) {
+            if (failure.code != "permission_required") throw failure
+        }
+        consent.recordSystemGrant(alerts.permitted())
+        host.refreshPermissions()
+        changed()
+    }
+
+    suspend fun defer(generation: String) = host.withSession(generation) { session ->
+        consent.recordReminder(session.pairingInstanceId(), dismissed = true)
+        changed()
+    }
+
     suspend fun settings(generation: String): String = host.withSession(generation) { session ->
-        val choice = consent.get(session.pairingInstanceId())
+        val instance = session.pairingInstanceId()
+        val choice = consent.get(instance)
         val directory = try {
             JSONObject(session.notificationDirectory(origins))
         } catch (failure: Exception) {
@@ -39,7 +63,10 @@ internal class NotificationCoordinator(
         val providerState = if (choice?.expired() == true) {
             if (choice.simplifiedChinese != null) "refresh" else "failed"
         } else choice?.phase
-        directory.put("permitted", alerts.permitted())
+        val permitted = alerts.permitted()
+        directory.put("permitted", permitted)
+            .put("initialGrant", consent.hasInitialGrant(instance))
+            .put("reminderAt", consent.reminderAt(instance, permitted))
             .put("automatic", JSONArray(NotificationTransports.automatic(context)))
             .put("distributors", JSONArray(distributors)).put("transport", providerState)
             .put("selectedNamespace", choice?.namespace)
@@ -68,6 +95,7 @@ internal class NotificationCoordinator(
             }
             val candidates = if (distributor != null) listOf(NotificationTransports.UNIFIED)
                 else NotificationTransports.automatic(context)
+            consent.recordReminder(id, dismissed = false)
             if (!request(id, namespace, distributor, candidates)) throw HostFailure("notification_unsupported")
         }
     }
@@ -198,6 +226,7 @@ internal class NotificationCoordinator(
             val revoked = session.disableNotifications()
             refreshing.remove(id)
             consent.forget(context, id)
+            consent.disableReminder(id)
             changed()
             revoked
         }

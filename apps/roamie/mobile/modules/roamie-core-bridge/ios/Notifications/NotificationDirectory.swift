@@ -39,9 +39,12 @@ struct NotificationDirectory {
         guard trusted else { throw HostFailure.notificationRelay }
     }
 
-    func display(choice: NotificationChoice?, permitted: Bool, supported: Bool) throws -> String {
+    func display(choice: NotificationChoice?, permitted: Bool, supported: Bool,
+                 initialGrant: Bool = false, reminderAt: Double = 0) throws -> String {
         var result = value
         result["permitted"] = permitted
+        result["initialGrant"] = initialGrant
+        result["reminderAt"] = reminderAt
         result["automatic"] = supported ? ["apns"] : []
         result["distributors"] = [String]()
         if let choice {

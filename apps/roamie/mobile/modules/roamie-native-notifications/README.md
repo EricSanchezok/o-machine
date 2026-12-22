@@ -1,6 +1,6 @@
 # Notification distributions
 
-Settings → Notifications opts a paired machine in on this phone. Installation, permission and relay proof are separate. The default app ships without a provider project or a production relay. Users can continue chatting in the foreground. A trusted build and a matching [relay deployment](../../../../push-relay/README.md) enable delivery. The [broker](../../../../../extensions/push/README.md) decides when a given installation can receive an alert.
+Roamie requests notification permission on first use when the build has a supported system channel. A fresh grant enables an unambiguous trusted route for the first pairing during onboarding. The offer to activate automatically expires after 30 minutes or on process exit. Existing system permission, multiple choices and independent distributors require an in-app choice. The main conversation offers setup and retry. Dismiss the offer for three days or turn off this pairing in Settings → Notifications. A proof can complete automatically in the foreground or through a tap. If none arrives, retry after 45 seconds. A retry replaces the pending proof and keeps any verified route during rotation. The default app ships without a provider project or a production relay. Users can continue chatting in the foreground. A trusted build and a matching [relay deployment](../../../../push-relay/README.md) enable delivery. The [broker](../../../../../extensions/push/README.md) decides when a given installation can receive an alert.
 
 ## Build inputs
 

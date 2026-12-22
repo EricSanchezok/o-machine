@@ -78,7 +78,11 @@ fn distributor(received: mpsc::Sender<String>, revoked: mpsc::Sender<()>) -> Rou
                     challenge: Secret::generate(),
                 };
                 let _ = challenges.send(hint.encoded()).await;
-                Json(Response::new(Outcome::Accepted))
+                Json(Response::new(if request.address.token == "lost-reply" {
+                    Outcome::Unknown
+                } else {
+                    Outcome::Accepted
+                }))
             }),
         )
         .route(relay::CONFIRM_PATH, post(|| async { active() }))

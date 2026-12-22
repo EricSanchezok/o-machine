@@ -33,6 +33,9 @@ pub struct PushSnapshot {
     pub provider: Option<PushProvider>,
     pub preferences: PushPreferences,
     pub expires_at_ms: Option<i64>,
+    /// A new challenge can supersede an unacknowledged one after this time.
+    #[serde(default)]
+    pub verification_retry_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

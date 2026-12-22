@@ -39,13 +39,29 @@ final class NotificationCoordinator {
         }
     }
 
+    func requestInitialPermission() async throws {
+        guard supported, host.state.application == .foreground,
+              await center.notificationSettings().authorizationStatus == .notDetermined else { return }
+        let granted = try await center.requestAuthorization(options: [.alert, .sound])
+        consent.recordSystemGrant(granted)
+        try await host.update { $0.device.notificationsPermitted = granted }
+        changed?()
+    }
+
+    func deferReminder(generation: String) async throws {
+        let instance = try await host.session(generation).pairingInstanceId()
+        consent.deferReminder(instance)
+        changed?()
+    }
+
     func settings(generation: String) async throws -> String {
         try await host.withSession(generation) { session in
             let directory = try await NotificationDirectory.load(session: session, origins: origins)
             let instance = try await session.pairingInstanceId()
             let permission = await permitted()
             return try directory.display(choice: consent.choice(for: instance), permitted: permission,
-                                         supported: supported)
+                                         supported: supported, initialGrant: consent.hasInitialGrant(instance),
+                                         reminderAt: consent.reminderAt(instance, permitted: permission))
         }
     }
 
@@ -172,6 +188,7 @@ final class NotificationCoordinator {
         let pending = await delivered(for: instance)
         let revoked = try await session.disableNotifications()
         forget(instance, notices: pending)
+        consent.disableReminder(instance)
         return revoked
     }
 

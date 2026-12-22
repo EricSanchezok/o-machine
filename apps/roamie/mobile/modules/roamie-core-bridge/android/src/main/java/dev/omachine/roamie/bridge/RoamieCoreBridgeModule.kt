@@ -54,8 +54,8 @@ class RoamieCoreBridgeModule : Module() {
         (appContext.currentActivity as? ComponentActivity)?.let(window::attach)
     }
 
-    private suspend fun requirePermission(name: String) = withContext(Dispatchers.Main) {
-        window.guardPermissionRequest {
+    private suspend fun requirePermission(name: String, waitForLaunch: Boolean = false) = withContext(Dispatchers.Main) {
+        window.guardPermissionRequest(waitForLaunch) {
             if (application.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED)
                 return@guardPermissionRequest
             val manager = appContext.permissions ?: throw HostFailure("permission_required")
@@ -220,6 +220,18 @@ class RoamieCoreBridgeModule : Module() {
                     runtime.abandonBlockedOutbox(pairing, expectedCount.toULong())
                 }
             }
+        }
+        AsyncFunction("requestInitialNotifications") Coroutine { ->
+            deviceOperation {
+                notifications.requestInitialPermission {
+                    if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        requirePermission(Manifest.permission.POST_NOTIFICATIONS, waitForLaunch = true)
+                    }
+                }
+            }
+        }
+        AsyncFunction("deferNotifications") Coroutine { generation: String ->
+            deviceOperation { notifications.defer(generation) }
         }
         AsyncFunction("notificationSettings") Coroutine { generation: String ->
             deviceOperation { notifications.settings(generation) }

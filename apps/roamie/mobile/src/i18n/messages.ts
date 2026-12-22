@@ -603,7 +603,18 @@ export const messages = {
   ],
   notificationEnable: ['Turn on notifications', '开启通知'],
   notificationDisable: ['Turn off notifications', '关闭通知'],
-  notificationRetry: ['Retry registration', '重试登记'],
+  notificationRetry: ['Try again', '重新尝试'],
+  notificationOffer: ['Get notified when replies arrive', '有新回复时通知我'],
+  notificationResume: ['Finish turning on notifications', '继续开启通知'],
+  notificationLater: ['Remind me later', '稍后提醒'],
+  notificationDelayed: [
+    'No confirmation yet. Check that notifications are allowed, then try again.',
+    '还未收到确认。请检查系统通知权限，然后重试。',
+  ],
+  notificationUncertain: [
+    'No response from the relay yet. We’ll keep checking for a confirmation.',
+    '暂时联系不上推送服务，正在等候确认。',
+  ],
   notificationDisableFirst: [
     'Turn off notifications before changing the relay or delivery channel.',
     '请先关闭通知，再切换中继或推送渠道。',
@@ -647,10 +658,10 @@ export const messages = {
     'System notifications are off. Allow them in device settings to receive alerts.',
     '系统通知已关闭。请在设备设置中允许通知。',
   ],
-  notificationWorking: ['Requesting a delivery address…', '正在申请推送地址…'],
+  notificationWorking: ['Connecting to notification service…', '正在连接推送服务…'],
   notificationVerify: [
-    'Waiting for verification. Open the verification notification if one appears.',
-    '等待验证。如果收到验证通知，请点开它。',
+    'Checking delivery… Keep Roamie open, or tap the alert if it appears.',
+    '正在确认通知能否送达。保持页面打开即可，若收到通知也可轻点确认。',
   ],
   notificationRenew: [
     'Register again to keep receiving notifications.',

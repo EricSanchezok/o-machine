@@ -29,10 +29,13 @@ export type NotificationDirectory = {
     provider: string | null;
     preferences: NotificationPreferences;
     expires_at_ms: number | null;
+    verification_retry_at_ms?: number | null;
   };
   instances: { namespace: string; trusted_origin: string | null; configured: boolean }[];
   offline?: boolean;
   permitted: boolean;
+  initialGrant?: boolean;
+  reminderAt?: number;
   automatic: string[];
   distributors: string[];
   transport?: 'requesting' | 'ready' | 'refresh' | 'failed';
@@ -41,12 +44,16 @@ export type NotificationDirectory = {
   selectedNamespace?: string;
 };
 
-function registrationMessage(directory: NotificationDirectory) {
+function registrationMessage(directory: NotificationDirectory, retryDue: boolean) {
   if (!directory.permitted) return 'notificationPermission';
-  if (directory.transport === 'failed') return 'notificationFailed';
   if (directory.transport === 'requesting') return 'notificationWorking';
-  if (directory.device.registration === 'registering') return 'notificationVerify';
+  if (directory.device.registration === 'registering') {
+    if (retryDue) return 'notificationDelayed';
+    return directory.transport === 'failed' ? 'notificationUncertain' : 'notificationVerify';
+  }
+  // A late challenge may have proven the route after an ambiguous SDK result.
   if (directory.device.registration === 'registered') return 'notificationReady';
+  if (directory.transport === 'failed') return 'notificationFailed';
   return 'notificationRenew';
 }
 
@@ -63,7 +70,7 @@ function channelProblem(directory: NotificationDirectory, compatible: boolean, a
   return undefined;
 }
 
-export function notificationOptions(directory: NotificationDirectory) {
+export function notificationOptions(directory: NotificationDirectory, now = Date.now()) {
   const { device, transport, selectedProvider, selectedNamespace, selectedDistributor } = directory;
   const bound = !!(selectedProvider || device.namespace);
   const brokers = directory.instances.filter((instance) => instance.trusted_origin !== null);
@@ -72,11 +79,18 @@ export function notificationOptions(directory: NotificationDirectory) {
   if (directory.automatic.length) channels.push(null);
   channels.push(...directory.distributors);
   const compatible = brokers.some((item) => !lockedNamespace || item.namespace === lockedNamespace);
-  const available = bound ? channels.includes(selectedDistributor ?? null) : channels.length > 0;
+  const provider = selectedProvider ?? device.provider;
+  const available = !bound
+    ? channels.length > 0
+    : provider === 'unified_push'
+      ? !!selectedDistributor && directory.distributors.includes(selectedDistributor)
+      : provider !== null && directory.automatic.includes(provider);
+  const retry = device.verification_retry_at_ms;
+  const retryDue = retry != null && retry <= now;
   const unavailable = channelProblem(directory, compatible, available);
   return {
     unavailable,
-    message: unavailable ?? registrationMessage(directory),
+    message: unavailable ?? registrationMessage(directory, retryDue),
     bound,
     brokers,
     lockedNamespace,
@@ -85,8 +99,34 @@ export function notificationOptions(directory: NotificationDirectory) {
     registered: device.registration === 'registered' && directory.permitted && !unavailable,
     pending:
       transport === 'requesting' ||
-      (device.registration === 'registering' && transport !== 'failed'),
+      (directory.permitted &&
+        device.registration === 'registering' &&
+        !retryDue &&
+        (retry != null || transport !== 'failed')),
   } as const;
+}
+
+export type NotificationOffer = 'automatic' | 'enable' | 'settings' | 'retry' | 'choose';
+
+export function notificationOffer(
+  directory: NotificationDirectory,
+  now = Date.now(),
+): NotificationOffer | undefined {
+  const reminder = directory.reminderAt ?? 0;
+  const view = notificationOptions(directory, now);
+  if (
+    reminder < 0 ||
+    reminder > now ||
+    view.unavailable ||
+    view.pending ||
+    view.registered ||
+    directory.device.registration === 'unavailable'
+  )
+    return;
+  if (!directory.permitted && directory.reminderAt !== undefined && reminder > 0) return 'settings';
+  if (view.bound) return 'retry';
+  if (view.brokers.length !== 1 || !directory.automatic.length) return 'choose';
+  return directory.initialGrant && directory.permitted ? 'automatic' : 'enable';
 }
 
 export function toggleBot(followed: string[], id: string): string[] {

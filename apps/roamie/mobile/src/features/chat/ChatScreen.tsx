@@ -17,6 +17,7 @@ import { Composer } from './composer/Composer';
 import { useEditor } from './composer/useEditor';
 import { PhotoViewer } from './media/PhotoViewer';
 import type { SelectedMessagePhoto } from './messages/MessageGesture';
+import { NotificationOffer } from './NotificationOffer';
 import { conversationRows } from './timeline/conversation';
 import { messageParts } from './timeline/messageParts';
 import { quoteLookup } from './timeline/messageText';
@@ -26,8 +27,9 @@ import { useConversationList } from './timeline/useConversationList';
 // visual references, the boundary with Activity and event-level replies.
 export function ChatScreen({
   preferences,
+  notifications,
   ...conversation
-}: ConversationProps & { preferences: DevicePreferences }) {
+}: ConversationProps & { preferences: DevicePreferences; notifications: () => void }) {
   const { home, locate, voice } = conversation;
   const { session, machine, uploads } = home;
   const { generation, environment, messages } = session;
@@ -81,6 +83,19 @@ export function ChatScreen({
         {callStatus && !constrained && (
           <CallStrip generation={generation} status={callStatus} voice={voice} />
         )}
+        {conversation.visible &&
+          machine.control &&
+          !callStatus &&
+          !constrained &&
+          !selected &&
+          status === 'connected' &&
+          session.voice.capture.state === 'idle' && (
+            <NotificationOffer
+              key={generation}
+              generation={generation}
+              openSettings={notifications}
+            />
+          )}
         <Composer
           {...editor}
           bot={null}

@@ -25,6 +25,12 @@ export function useNotifications(generation: string) {
       resumed.remove();
     };
   }, [refresh]);
+  const retryAt = value?.device.verification_retry_at_ms;
+  useEffect(() => {
+    if (retryAt == null || retryAt <= Date.now()) return;
+    const timer = setTimeout(refresh, Math.min(45_000, retryAt - Date.now()) + 100);
+    return () => clearTimeout(timer);
+  }, [refresh, retryAt]);
   async function save(preferences: NotificationPreferences) {
     await native.updateNotificationPreferences(generation, JSON.stringify(preferences));
     refresh();

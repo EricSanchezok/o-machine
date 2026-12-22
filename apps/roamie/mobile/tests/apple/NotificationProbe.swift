@@ -12,7 +12,18 @@ enum NotificationProbe {
         defer { preferences.removePersistentDomain(forName: suite) }
 
         let consent = NotificationConsent(preferences)
+        consent.recordSystemGrant(true, now: 10)
+        precondition(consent.hasInitialGrant("one", now: 10))
+        precondition(!consent.hasInitialGrant("two", now: 11))
+        precondition(!consent.hasInitialGrant("one", now: 1811))
+        precondition(!NotificationConsent(preferences).hasInitialGrant("one", now: 12))
+        consent.deferReminder("one")
+        precondition(consent.reminderAt("one", permitted: true) > Date().timeIntervalSince1970 * 1000)
+        precondition(consent.reminderAt("two", permitted: true) == 0)
+        consent.disableReminder("one")
+        precondition(NotificationConsent(preferences).reminderAt("one", permitted: true) == -1)
         let old = try consent.request(for: "one", namespace: "daily", chinese: false)
+        precondition(!consent.hasInitialGrant("one", now: 13) && consent.reminderAt("one", permitted: true) == 0)
         precondition(old.displayedPhase(now: old.changedAt.addingTimeInterval(20)) == .requesting)
         precondition(old.displayedPhase(now: old.changedAt.addingTimeInterval(31)) == .failed)
         do {

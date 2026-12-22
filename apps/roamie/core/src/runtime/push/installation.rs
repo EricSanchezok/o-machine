@@ -14,7 +14,7 @@ use crate::{
 use om_ext_push::{
     contract::{Preferences, Proof},
     crypto::{OpaqueId, Secret},
-    relay::{Address, Grant, Language, Provider, RevokeRequest},
+    relay::{Address, CHALLENGE_LIFETIME_MS, Grant, Language, Provider, RevokeRequest},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -71,6 +71,12 @@ impl Route {
 
     pub(super) fn matches(&self, address: &Address, language: Language) -> RuntimeResult<bool> {
         Ok(self.language == language && self.address_fingerprint == fingerprint(address)?)
+    }
+
+    pub(super) fn verification_retry_at_ms(&self) -> i64 {
+        const RESEND_DELAY_MS: i64 = 45_000;
+        self.challenge_until
+            .saturating_sub(CHALLENGE_LIFETIME_MS - RESEND_DELAY_MS)
     }
 
     pub(super) fn pending_at(&self, now: i64) -> bool {
@@ -171,6 +177,8 @@ pub(super) fn snapshot(
         PushRegistrationState::Unavailable
     } else if !permitted {
         PushRegistrationState::PermissionRequired
+    } else if pending.is_some_and(|route| route.confirmed_until.is_some()) {
+        PushRegistrationState::RenewalRequired
     } else if pending.is_some() {
         PushRegistrationState::Registering
     } else if expires.is_some_and(|until| until > now) {
@@ -189,5 +197,8 @@ pub(super) fn snapshot(
             .map(|device| device.preferences.clone())
             .unwrap_or_default(),
         expires_at_ms: expires,
+        verification_retry_at_ms: pending
+            .filter(|route| route.confirmed_until.is_none())
+            .map(Route::verification_retry_at_ms),
     }
 }

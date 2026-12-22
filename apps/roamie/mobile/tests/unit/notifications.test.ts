@@ -8,6 +8,7 @@ import {
   adjustTime,
   clockTime,
   type NotificationDirectory,
+  notificationOffer,
   notificationOptions,
   toggleBot,
 } from '../../src/bridge/notifications';
@@ -75,6 +76,49 @@ test('system permission, platform request, proof and registered device are separ
   value.permitted = false;
   assert.equal(notificationOptions(value).message, 'notificationPermission');
   assert.equal(notificationOptions(value).registered, false);
+});
+
+test('a stalled challenge becomes retryable and a late proof still wins', () => {
+  const current = directory();
+  current.automatic = ['huawei'];
+  current.selectedProvider = 'huawei';
+  current.selectedNamespace = 'push';
+  current.transport = 'ready';
+  current.device.registration = 'registering';
+  current.device.verification_retry_at_ms = 45000;
+  assert.equal(notificationOffer(current, 44999), undefined);
+  assert.equal(notificationOptions(current, 44999).message, 'notificationVerify');
+  current.transport = 'failed';
+  assert.equal(notificationOptions(current, 44999).message, 'notificationUncertain');
+  assert.equal(notificationOptions(current, 45000).message, 'notificationDelayed');
+  assert.equal(notificationOffer(current, 45000), 'retry');
+  current.device.registration = 'registered';
+  assert.equal(notificationOptions(current, 45001).message, 'notificationReady');
+  assert.equal(notificationOffer(current, 45001), undefined);
+});
+
+test('only a new grant on one trusted automatic route activates without another tap', () => {
+  const current = directory();
+  current.automatic = ['huawei'];
+  assert.equal(notificationOffer(current), 'enable');
+  current.initialGrant = true;
+  assert.equal(notificationOffer(current), 'automatic');
+  current.instances.push({ ...current.instances[0], namespace: 'team' });
+  assert.equal(notificationOffer(current), 'choose');
+  current.instances.pop();
+  current.reminderAt = 1234;
+  assert.equal(notificationOffer(current, 1233), undefined);
+  current.permitted = false;
+  assert.equal(notificationOffer(current, 1234), 'settings');
+  current.reminderAt = -1;
+  assert.equal(notificationOffer(current, Number.MAX_SAFE_INTEGER), undefined);
+  current.reminderAt = 0;
+  current.permitted = true;
+  current.automatic = [];
+  assert.equal(notificationOffer(current), 'choose');
+  current.selectedProvider = 'huawei';
+  current.automatic = ['fcm'];
+  assert.equal(notificationOptions(current).unavailable, 'notificationNoChannel');
 });
 
 test('a local grant cannot advertise delivery through a replacement relay or offline service', () => {

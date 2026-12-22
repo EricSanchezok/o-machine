@@ -33,6 +33,8 @@ declare class CoreBridge extends NativeModule<Events> {
   initialize(): Promise<DevicePreferences>;
   readHome(): Promise<string>;
   nextEntry(): Promise<ExternalEntry | null>;
+  requestInitialNotifications(): Promise<void>;
+  deferNotifications(generation: string): Promise<void>;
   notificationSettings(generation: string): Promise<string>;
   enableNotifications(
     generation: string,

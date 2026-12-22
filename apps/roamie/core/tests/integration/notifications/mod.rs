@@ -50,6 +50,29 @@ fn target(origin: &str, token: &str) -> PushEnrollment {
 }
 
 #[tokio::test]
+async fn lost_relay_response_can_still_complete_with_late_device_proof() -> TestResult {
+    let mut machine = Machine::start().await?;
+    let root = tempfile::tempdir()?;
+    let runtime = open(&layout(root.path())?, Arc::default(), permitted()).await?;
+    let pairing = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
+    let session = runtime.activate(&pairing).await?;
+    wait_until(&runtime, |_| true).await?;
+    let origin = machine.relay.origin.clone();
+    let result = session.enroll_push(target(&origin, "lost-reply")).await;
+    assert_eq!(result, Err(RuntimeError::Interrupted));
+    let pending = session.push_snapshot().await?;
+    assert_eq!(pending.registration, PushRegistrationState::Registering);
+    assert!(pending.verification_retry_at_ms.is_some());
+    let hint = machine.relay.receive().await?;
+    runtime.accept_notification(&hint, vec![origin]).await?;
+    let verified = session.push_snapshot().await?;
+    assert_eq!(verified.registration, PushRegistrationState::Registered);
+    assert!(verified.verification_retry_at_ms.is_none());
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn trust_and_platform_permission_precede_address_submission_and_pending_survives_restart()
 -> TestResult {
     let mut machine = Machine::start().await?;
@@ -91,10 +114,13 @@ async fn trust_and_platform_permission_precede_address_submission_and_pending_su
         .enroll_push(target(&machine.relay.origin, "fake-address"))
         .await?;
     let challenge = machine.relay.receive().await?;
-    assert_eq!(
-        session.push_snapshot().await?.registration,
-        PushRegistrationState::Registering
-    );
+    let snapshot = session.push_snapshot().await?;
+    assert!(snapshot.verification_retry_at_ms.is_some());
+    session
+        .enroll_push(target(&machine.relay.origin, "fake-address"))
+        .await?;
+    assert!(machine.relay.inbound.try_recv().is_err());
+    assert_eq!(snapshot.registration, PushRegistrationState::Registering);
     assert!(!serde_json::to_string(&session.push_snapshot().await?)?.contains("fake-address"));
     assert!(
         vault
