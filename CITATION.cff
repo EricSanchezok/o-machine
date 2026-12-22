@@ -10,7 +10,8 @@ license: MPL-2.0
 repository-code: "https://github.com/EricSanchezok/o-machine"
 url: "https://github.com/EricSanchezok/o-machine/releases/tag/v0.1.0"
 preferred-citation:
-  type: unpublished
+  type: generic
+  status: preprint
   title: "O-Machine: Asynchronous Agent Harnesses for Persistent Intelligence"
   authors:
     - given-names: Xiaohang
@@ -28,5 +29,6 @@ preferred-citation:
     - given-names: Weinan
       family-names: Zhang
   year: 2026
-  notes: Preprint
-  url: "https://github.com/EricSanchezok/o-machine/blob/main/docs/paper/o-machine.pdf"
+  notes: "arXiv:2612.34304 [cs.AI]"
+  doi: "10.48550/arXiv.2612.34304"
+  url: "https://arxiv.org/abs/2612.34304"
