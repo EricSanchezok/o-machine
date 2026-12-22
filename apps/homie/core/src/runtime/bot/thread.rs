@@ -165,6 +165,9 @@ impl BotThreadState {
 
     pub(crate) fn clear_optimistic_user(&mut self) {
         self.optimistic_user = None;
+        if self.detail.status != BotRunState::Running && self.live_process.is_none() {
+            self.live_turn_started_at_ms = None;
+        }
     }
 
     pub(in crate::runtime) fn clear_local_attachment_urls(&mut self) {
@@ -220,6 +223,7 @@ impl BotThreadState {
         let mut tail_saw_user = false;
         let mut tail_saw_assistant = false;
         let mut tail_saw_visible_assistant = false;
+        let mut tail_saw_terminal_assistant = false;
         let mut tail_committed_call_ids = HashSet::new();
 
         for ev in events {
@@ -231,6 +235,9 @@ impl BotThreadState {
                         tail_saw_assistant = true;
                         if turn.parts.iter().any(is_visible_part) {
                             tail_saw_visible_assistant = true;
+                        }
+                        if turn.calls.is_empty() {
+                            tail_saw_terminal_assistant = true;
                         }
                         for call in &turn.calls {
                             tail_committed_call_ids.insert(call.call_id.clone());
@@ -250,15 +257,23 @@ impl BotThreadState {
         if tail_saw_user {
             self.optimistic_user = None;
         }
-        if tail_saw_assistant || !tail_committed_call_ids.is_empty() {
-            self.prune_committed_live_items(tail_saw_assistant, &tail_committed_call_ids);
+
+        let latest_is_terminal_assistant = self.latest_event_is_terminal_assistant();
+        let initial_terminal_assistant = prev_max_id.is_none() && latest_is_terminal_assistant;
+        let prune_reasoning =
+            (prev_max_id.is_some() && tail_saw_assistant) || initial_terminal_assistant;
+        if prune_reasoning || !tail_committed_call_ids.is_empty() {
+            self.prune_committed_live_items(prune_reasoning, &tail_committed_call_ids);
         }
 
         if self.detail.status != BotRunState::Running {
             self.idle_watermark_event_id = self.committed.keys().next_back().copied();
             self.live_turn_started_at_ms = None;
         } else if prev_max_id.is_none() || tail_saw_user || tail_saw_assistant {
-            if prev_max_id.is_some() && tail_saw_visible_assistant {
+            if (prev_max_id.is_some()
+                && (tail_saw_visible_assistant || tail_saw_terminal_assistant))
+                || initial_terminal_assistant
+            {
                 self.live_text.clear();
                 self.live_reasoning_started = None;
             }
@@ -267,9 +282,8 @@ impl BotThreadState {
                 if let Some(ref mut block) = self.live_process {
                     block.started_at_ms = Some(anchor);
                 }
-            } else if prev_max_id.is_some()
-                && tail_saw_assistant
-                && self.latest_event_is_terminal_assistant()
+            } else if initial_terminal_assistant
+                || (tail_saw_assistant && latest_is_terminal_assistant)
             {
                 self.live_turn_started_at_ms = None;
                 if self
@@ -289,26 +303,33 @@ impl BotThreadState {
     /// Ingests one live `Signal::EventAppended` for this Bot, resetting or advancing the active
     /// work-block clock strictly from the newly committed causal boundary.
     pub fn ingest_live_event(&mut self, event: &Event) -> Vec<BlobId> {
+        let prev_max_id = self.committed.keys().next_back().copied();
+        let is_new_tail = prev_max_id.is_none_or(|max_id| event.id > max_id);
         self.committed.insert(event.id, event.clone());
-        let is_user = matches!(event.kind, EventKind::User { .. });
 
-        match &event.kind {
-            EventKind::User { .. } => {
-                self.optimistic_user = None;
-                self.live_turn_started_at_ms = Some(event.created_at);
-                if let Some(ref mut block) = self.live_process {
-                    block.started_at_ms = Some(event.created_at);
+        if is_new_tail {
+            let is_user = matches!(event.kind, EventKind::User { .. });
+
+            match &event.kind {
+                EventKind::User { .. } => {
+                    self.optimistic_user = None;
+                    self.live_turn_started_at_ms = Some(event.created_at);
+                    if let Some(ref mut block) = self.live_process {
+                        block.started_at_ms = Some(event.created_at);
+                    }
                 }
-            }
-            EventKind::Assistant(turn) => {
-                let committed_call_ids: HashSet<String> =
-                    turn.calls.iter().map(|c| c.call_id.clone()).collect();
-                self.prune_committed_live_items(true, &committed_call_ids);
-                if turn.parts.iter().any(is_visible_part) {
-                    self.live_text.clear();
-                    self.live_reasoning_started = None;
+                EventKind::Assistant(turn) => {
+                    let committed_call_ids: HashSet<String> =
+                        turn.calls.iter().map(|c| c.call_id.clone()).collect();
+                    self.prune_committed_live_items(true, &committed_call_ids);
+                    let has_visible = turn.parts.iter().any(is_visible_part);
+                    if has_visible || turn.calls.is_empty() {
+                        self.live_text.clear();
+                        self.live_reasoning_started = None;
+                    }
                     if turn.calls.is_empty() {
-                        // Terminal assistant reply: never carry its timestamp into a future turn.
+                        // Terminal assistant turn (visible or silent): never carry its timestamp
+                        // into a future turn.
                         self.live_turn_started_at_ms = None;
                         if self
                             .live_process
@@ -317,7 +338,7 @@ impl BotThreadState {
                         {
                             self.live_process = None;
                         }
-                    } else {
+                    } else if has_visible {
                         // Intermediate narrative beat with continuing tool calls: advance the
                         // next work block's clock anchor cleanly to this beat.
                         self.live_turn_started_at_ms = Some(event.created_at);
@@ -326,16 +347,20 @@ impl BotThreadState {
                         }
                     }
                 }
+                EventKind::CapabilityResult { call_id, .. } => {
+                    let committed_call_ids = HashSet::from([call_id.clone()]);
+                    self.prune_committed_live_items(false, &committed_call_ids);
+                }
             }
-            EventKind::CapabilityResult { call_id, .. } => {
-                let committed_call_ids = HashSet::from([call_id.clone()]);
-                self.prune_committed_live_items(false, &committed_call_ids);
-            }
-        }
 
-        if !is_user && self.detail.status != BotRunState::Running {
-            self.idle_watermark_event_id = self.committed.keys().next_back().copied();
-            self.live_turn_started_at_ms = None;
+            if !is_user
+                && self.detail.status != BotRunState::Running
+                && self.live_turn_started_at_ms.is_none()
+                && self.live_process.is_none()
+            {
+                self.idle_watermark_event_id = self.committed.keys().next_back().copied();
+                self.live_turn_started_at_ms = None;
+            }
         }
 
         self.rebuild_projected_committed();
@@ -429,12 +454,14 @@ impl BotThreadState {
         let is_active = self.detail.status == BotRunState::Running
             || self.live_process.is_some()
             || !self.live_text.is_empty();
-        let can_merge_orphan = self.idle_watermark_event_id.is_none_or(|wm| {
-            messages
-                .last()
-                .and_then(|msg| msg.event_id)
-                .is_some_and(|id| id > wm)
-        });
+        let latest_is_terminal = self.latest_event_is_terminal_assistant();
+        let can_merge_orphan = !latest_is_terminal
+            && self.idle_watermark_event_id.is_none_or(|wm| {
+                messages
+                    .last()
+                    .and_then(|msg| msg.event_id)
+                    .is_some_and(|id| id > wm)
+            });
         let mut live_process = if is_active {
             if can_merge_orphan {
                 merge_orphan_process_into_live(&mut messages, self.live_process.clone())
@@ -448,7 +475,7 @@ impl BotThreadState {
         if self.detail.status == BotRunState::Running
             && live_process.is_none()
             && self.live_text.is_empty()
-            && !self.latest_event_is_terminal_assistant()
+            && !latest_is_terminal
         {
             live_process = Some(BotProcessBlock {
                 turn_id: self.live_turn_id,
@@ -501,13 +528,13 @@ impl BotThreadState {
         let turn_slice = &tail[start_idx..];
 
         for ev in turn_slice.iter().rev() {
-            if let EventKind::Assistant(turn) = &ev.kind
-                && turn.parts.iter().any(is_visible_part)
-            {
+            if let EventKind::Assistant(turn) = &ev.kind {
                 if turn.calls.is_empty() {
                     return None;
                 }
-                return Some(ev.created_at);
+                if turn.parts.iter().any(is_visible_part) {
+                    return Some(ev.created_at);
+                }
             }
         }
         turn_slice.first().map(|ev| ev.created_at)

@@ -28,7 +28,7 @@ function formatBlockDuration(ms: number | null): string | null {
   if (ms === null || !Number.isFinite(ms) || ms <= 0) return null;
   if (ms < 1_000) return `${(ms / 1_000).toFixed(1)}s`;
   const totalSec = ms / 1_000;
-  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+  if (Math.round(totalSec * 10) < 600) return `${totalSec.toFixed(1)}s`;
   return formatMinutesAndHours(Math.round(totalSec));
 }
 

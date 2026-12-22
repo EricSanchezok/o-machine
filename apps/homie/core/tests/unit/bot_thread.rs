@@ -1165,6 +1165,23 @@ fn live_intermediate_beat_advances_clock_and_terminal_reply_clears_anchor() -> T
         25_000,
     )?);
     assert!(thread.snapshot().live_process.is_none());
+
+    // A subsequent stream frame must never inherit the prior terminal reply's timestamp (25_000).
+    assert!(thread.apply_stream_frame(
+        6,
+        &StreamFrame::Reasoning {
+            text: "next turn thinking".to_owned(),
+        },
+    ));
+    let next_started = thread
+        .snapshot()
+        .live_process
+        .and_then(|b| b.started_at_ms)
+        .ok_or("expected fresh started_at_ms after terminal reply")?;
+    assert!(
+        next_started > 25_000,
+        "subsequent stream frame must not inherit prior terminal timestamp ({next_started})"
+    );
     Ok(())
 }
 
@@ -1216,6 +1233,520 @@ fn project_bot_timeline_does_not_bleed_terminal_assistant_timestamp_into_subsequ
     assert_eq!(
         today_block.duration_ms, None,
         "terminal assistant timestamp from prior turn must never produce a multi-hour duration"
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_duplicate_live_user_on_idle_bot_does_not_leak_clock() -> TestResult {
+    const DAY_MS: i64 = 86_400_000;
+    let t_yesterday: i64 = 1_700_000_000_000;
+    let t_today: i64 = t_yesterday + DAY_MS;
+
+    let mut idle_detail = sample_bot_detail(BotRunState::Idle);
+    idle_detail.updated_at_ms = t_yesterday + 5_000;
+    let mut idle_thread = BotThreadState::new(idle_detail, "control:homie-mac".to_owned());
+    let old_user = bot_event(
+        12,
+        None,
+        EventKind::User {
+            parts: vec![Part::text("昨日快问")],
+        },
+        t_yesterday,
+    )?;
+    let old_reply = bot_event(
+        13,
+        None,
+        EventKind::Assistant(AssistantTurn {
+            reasoning: vec![],
+            parts: vec![Part::text("昨日快答")],
+            calls: vec![],
+        }),
+        t_yesterday + 5_000,
+    )?;
+    let _ = idle_thread.ingest_events(&[old_user.clone(), old_reply], Some(false));
+    let _ = idle_thread.ingest_live_event(&old_user);
+
+    idle_thread.update_live_summary(None, None, BotRunState::Running, None, t_today);
+    assert!(idle_thread.apply_stream_frame(
+        21,
+        &StreamFrame::Reasoning {
+            text: "waking up today".to_owned(),
+        },
+    ));
+    let woken_start = idle_thread
+        .snapshot()
+        .live_process
+        .and_then(|b| b.started_at_ms)
+        .ok_or("expected live started_at_ms on woken Bot")?;
+    assert!(
+        woken_start > t_yesterday + 60_000,
+        "stale duplicate User event on Idle Bot must not leak yesterday's timestamp ({woken_start})"
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_duplicate_live_events_mid_turn_do_not_rewind_clock_or_wipe_live_text() -> TestResult {
+    let mut active = BotThreadState::new(
+        sample_bot_detail(BotRunState::Running),
+        "control:homie-mac".to_owned(),
+    );
+    let beat_user = bot_event(
+        12,
+        None,
+        EventKind::User {
+            parts: vec![Part::text("执行两步排查")],
+        },
+        10_000,
+    )?;
+    let beat_1 = bot_event(
+        13,
+        None,
+        EventKind::Assistant(AssistantTurn {
+            reasoning: vec![reasoning("beat 1")],
+            parts: vec![Part::text("先跑第一步")],
+            calls: vec![call("c1", "ext_ws__exec", "step1")],
+        }),
+        15_000,
+    )?;
+    let _ = active.ingest_events(
+        &[
+            beat_user.clone(),
+            beat_1.clone(),
+            cap_ok(14, "c1", "ok", 16_000)?,
+        ],
+        Some(false),
+    );
+    assert!(active.apply_stream_frame(
+        30,
+        &StreamFrame::Reasoning {
+            text: "beat 2 reasoning".to_owned(),
+        },
+    ));
+    assert!(active.apply_stream_frame(
+        30,
+        &StreamFrame::Text {
+            text: "正在汇总第二步结果".to_owned(),
+        },
+    ));
+    assert_eq!(
+        active.snapshot().live_process.and_then(|b| b.started_at_ms),
+        Some(15_000)
+    );
+
+    let _ = active.ingest_live_event(&beat_user);
+    let _ = active.ingest_live_event(&beat_1);
+
+    let after_dups = active.snapshot();
+    assert_eq!(
+        after_dups.live_text, "正在汇总第二步结果",
+        "duplicate EventAppended(Assistant) must not wipe Beat 2's live_text"
+    );
+    let live = after_dups
+        .live_process
+        .ok_or("expected active Beat 2 live process block")?;
+    assert_eq!(
+        live.started_at_ms,
+        Some(15_000),
+        "duplicate EventAppended(User) must not rewind Beat 2's clock anchor"
+    );
+    assert!(
+        live.items.iter().any(|item| matches!(
+            item,
+            BotProcessItem::Reasoning { text, .. } if text == "beat 2 reasoning"
+        )),
+        "duplicate EventAppended(Assistant) must not prune Beat 2's live reasoning"
+    );
+    Ok(())
+}
+
+#[test]
+fn live_events_arriving_before_running_status_preserve_turn_anchor_and_orphan_merge() -> TestResult
+{
+    const DAY_MS: i64 = 86_400_000;
+    let t_yesterday: i64 = 1_700_000_000_000;
+    let t_today: i64 = t_yesterday + DAY_MS;
+
+    let mut idle_detail = sample_bot_detail(BotRunState::Idle);
+    idle_detail.updated_at_ms = t_yesterday + 5_000;
+    let mut thread = BotThreadState::new(idle_detail, "control:homie-mac".to_owned());
+    let _ = thread.ingest_events(
+        &[
+            bot_event(
+                10,
+                None,
+                EventKind::User {
+                    parts: vec![Part::text("昨日巡检")],
+                },
+                t_yesterday,
+            )?,
+            bot_event(
+                11,
+                None,
+                EventKind::Assistant(AssistantTurn {
+                    reasoning: vec![],
+                    parts: vec![Part::text("昨日完成")],
+                    calls: vec![],
+                }),
+                t_yesterday + 5_000,
+            )?,
+        ],
+        Some(false),
+    );
+
+    // Per-Bot WS delivers User + Step 1 Assistant(calls) + CapabilityResult BEFORE Control WS
+    // delivers `BotStatusChanged(Running)`.
+    let _ = thread.ingest_live_event(&bot_event(
+        12,
+        None,
+        EventKind::User {
+            parts: vec![Part::text("今日巡检")],
+        },
+        t_today,
+    )?);
+    let _ = thread.ingest_live_event(&bot_event(
+        13,
+        None,
+        EventKind::Assistant(AssistantTurn {
+            reasoning: vec![reasoning("step 1 checking")],
+            parts: vec![],
+            calls: vec![call("c1", "ext_ws__exec", "status")],
+        }),
+        t_today + 500,
+    )?);
+    let _ = thread.ingest_live_event(&cap_ok(14, "c1", "ok", t_today + 700)?);
+
+    // Control WS now catches up with `Running`, and Step 2 begins streaming.
+    thread.update_live_summary(None, None, BotRunState::Running, None, t_today + 800);
+    assert!(thread.apply_stream_frame(
+        20,
+        &StreamFrame::Reasoning {
+            text: "step 2 analyzing".to_owned(),
+        },
+    ));
+
+    let snap = thread.snapshot();
+    assert_eq!(
+        snap.messages.len(),
+        3,
+        "Step 1 committed orphan must merge into today's live process block instead of being water-marked as idle"
+    );
+    let live = snap
+        .live_process
+        .ok_or("expected merged live process block")?;
+    assert_eq!(
+        live.started_at_ms,
+        Some(t_today),
+        "live clock must keep today's User anchor across the two-socket race"
+    );
+    assert_eq!(live.items.len(), 3);
+    assert!(matches!(
+        &live.items[1],
+        BotProcessItem::ToolCall { call } if call.call_id == "c1" && call.status == BotToolStatus::Ok
+    ));
+    assert!(matches!(
+        &live.items[2],
+        BotProcessItem::Reasoning { text, .. } if text == "step 2 analyzing"
+    ));
+    Ok(())
+}
+
+#[test]
+fn silent_terminal_assistant_live_event_clears_live_state_and_anchor() -> TestResult {
+    let mut live_thread = BotThreadState::new(
+        sample_bot_detail(BotRunState::Running),
+        "control:homie-mac".to_owned(),
+    );
+    let _ = live_thread.ingest_live_event(&bot_event(
+        1,
+        None,
+        EventKind::User {
+            parts: vec![Part::text("静默执行")],
+        },
+        10_000,
+    )?);
+    assert!(live_thread.apply_stream_frame(
+        5,
+        &StreamFrame::Reasoning {
+            text: "thinking".to_owned(),
+        },
+    ));
+    assert!(live_thread.apply_stream_frame(
+        5,
+        &StreamFrame::Text {
+            text: "partial draft".to_owned(),
+        },
+    ));
+    let _ = live_thread.ingest_live_event(&bot_event(
+        2,
+        None,
+        EventKind::Assistant(AssistantTurn {
+            reasoning: vec![reasoning("finished without visible text")],
+            parts: vec![],
+            calls: vec![],
+        }),
+        14_000,
+    )?);
+    let snap = live_thread.snapshot();
+    assert!(
+        snap.live_text.is_empty(),
+        "silent terminal AssistantTurn must clear live_text"
+    );
+    assert!(
+        snap.live_process.is_none(),
+        "silent terminal AssistantTurn must clear live_process"
+    );
+    assert!(live_thread.apply_stream_frame(
+        6,
+        &StreamFrame::Reasoning {
+            text: "next turn".to_owned(),
+        },
+    ));
+    let next_start = live_thread
+        .snapshot()
+        .live_process
+        .and_then(|b| b.started_at_ms)
+        .ok_or("expected fresh anchor after silent terminal turn")?;
+    assert!(
+        next_start > 14_000,
+        "silent terminal turn must clear live_turn_started_at_ms ({next_start})"
+    );
+    Ok(())
+}
+
+#[test]
+fn silent_terminal_assistant_reconnect_clears_stale_live_state() -> TestResult {
+    let mut reconnect = BotThreadState::new(
+        sample_bot_detail(BotRunState::Running),
+        "control:homie-mac".to_owned(),
+    );
+    let _ = reconnect.ingest_events(
+        &[
+            bot_event(
+                1,
+                None,
+                EventKind::User {
+                    parts: vec![Part::text("断线重连任务")],
+                },
+                10_000,
+            )?,
+            bot_event(
+                2,
+                None,
+                EventKind::Assistant(AssistantTurn {
+                    reasoning: vec![],
+                    parts: vec![],
+                    calls: vec![call("c1", "talk", "foreground")],
+                }),
+                11_000,
+            )?,
+            cap_ok(3, "c1", "delivered", 12_000)?,
+        ],
+        Some(false),
+    );
+    assert!(reconnect.apply_stream_frame(
+        7,
+        &StreamFrame::Text {
+            text: "stale text before disconnect".to_owned(),
+        },
+    ));
+    let _ = reconnect.ingest_events(
+        &[bot_event(
+            4,
+            None,
+            EventKind::Assistant(AssistantTurn {
+                reasoning: vec![],
+                parts: vec![],
+                calls: vec![],
+            }),
+            14_000,
+        )?],
+        Some(false),
+    );
+    let after_rehydrate = reconnect.snapshot();
+    assert!(after_rehydrate.live_text.is_empty());
+    assert!(after_rehydrate.live_process.is_none());
+    Ok(())
+}
+
+#[test]
+fn silent_terminal_assistant_bounds_active_turn_clock_anchor() -> TestResult {
+    const DAY_MS: i64 = 86_400_000;
+    let t_yesterday: i64 = 1_700_000_000_000;
+    let t_today: i64 = t_yesterday + DAY_MS;
+
+    let mut bounded_detail = sample_bot_detail(BotRunState::Running);
+    bounded_detail.updated_at_ms = t_today + 1_000;
+    let mut bounded = BotThreadState::new(bounded_detail, "control:homie-mac".to_owned());
+    let _ = bounded.ingest_events(
+        &[
+            bot_event(
+                10,
+                None,
+                EventKind::User {
+                    parts: vec![Part::text("昨日")],
+                },
+                t_yesterday,
+            )?,
+            bot_event(
+                11,
+                None,
+                EventKind::Assistant(AssistantTurn {
+                    reasoning: vec![],
+                    parts: vec![],
+                    calls: vec![],
+                }),
+                t_yesterday + 2_000,
+            )?,
+            bot_event(
+                12,
+                None,
+                EventKind::Assistant(AssistantTurn {
+                    reasoning: vec![],
+                    parts: vec![],
+                    calls: vec![call("c-now", "ext_ws__exec", "pwd")],
+                }),
+                t_today,
+            )?,
+        ],
+        Some(false),
+    );
+    let bounded_start = bounded
+        .snapshot()
+        .live_process
+        .and_then(|b| b.started_at_ms)
+        .ok_or("expected active live process block")?;
+    assert!(
+        bounded_start >= t_today,
+        "silent terminal AssistantTurn must prevent clock anchor from leaking back to yesterday ({bounded_start})"
+    );
+    Ok(())
+}
+
+#[test]
+fn initial_open_preserves_live_reasoning_during_history_fetch() -> TestResult {
+    const DAY_MS: i64 = 86_400_000;
+    let t_yesterday: i64 = 1_700_000_000_000;
+    let t_today: i64 = t_yesterday + DAY_MS;
+
+    let mut detail = sample_bot_detail(BotRunState::Running);
+    detail.updated_at_ms = t_today + 3_000;
+    let mut thread = BotThreadState::new(detail, "control:homie-mac".to_owned());
+    assert!(thread.apply_stream_frame(
+        42,
+        &StreamFrame::Reasoning {
+            text: "today live reasoning during open_bot".to_owned(),
+        },
+    ));
+    let _ = thread.ingest_events(
+        &[
+            bot_event(
+                10,
+                None,
+                EventKind::User {
+                    parts: vec![Part::text("昨日巡检")],
+                },
+                t_yesterday,
+            )?,
+            bot_event(
+                11,
+                None,
+                EventKind::Assistant(AssistantTurn {
+                    reasoning: vec![],
+                    parts: vec![Part::text("昨日完成")],
+                    calls: vec![],
+                }),
+                t_yesterday + 10_000,
+            )?,
+            bot_event(
+                12,
+                None,
+                EventKind::User {
+                    parts: vec![Part::text("今日巡检")],
+                },
+                t_today,
+            )?,
+            bot_event(
+                13,
+                None,
+                EventKind::Assistant(AssistantTurn {
+                    reasoning: vec![],
+                    parts: vec![],
+                    calls: vec![call("c-1", "ext_ws__exec", "status")],
+                }),
+                t_today + 1_000,
+            )?,
+            cap_ok(14, "c-1", "ok", t_today + 1_500)?,
+        ],
+        Some(true),
+    );
+    let live = thread
+        .snapshot()
+        .live_process
+        .ok_or("expected active merged live process block")?;
+    assert_eq!(live.started_at_ms, Some(t_today));
+    assert!(
+        live.items.iter().any(|item| matches!(
+            item,
+            BotProcessItem::Reasoning { text, .. } if text == "today live reasoning during open_bot"
+        )),
+        "initial open_bot history page must not wipe live StreamFrame::Reasoning arriving during await"
+    );
+    Ok(())
+}
+
+#[test]
+fn initial_open_clears_live_state_when_latest_event_is_terminal_assistant() -> TestResult {
+    let t_today: i64 = 1_700_086_400_000;
+
+    let mut settled = BotThreadState::new(
+        sample_bot_detail(BotRunState::Running),
+        "control:homie-mac".to_owned(),
+    );
+    assert!(settled.apply_stream_frame(
+        50,
+        &StreamFrame::Reasoning {
+            text: "almost done".to_owned(),
+        },
+    ));
+    assert!(settled.apply_stream_frame(
+        50,
+        &StreamFrame::Text {
+            text: "最终结论".to_owned(),
+        },
+    ));
+    let _ = settled.ingest_events(
+        &[
+            bot_event(
+                1,
+                None,
+                EventKind::User {
+                    parts: vec![Part::text("给个结论")],
+                },
+                t_today,
+            )?,
+            bot_event(
+                2,
+                None,
+                EventKind::Assistant(AssistantTurn {
+                    reasoning: vec![reasoning("almost done")],
+                    parts: vec![Part::text("最终结论")],
+                    calls: vec![],
+                }),
+                t_today + 2_000,
+            )?,
+        ],
+        Some(false),
+    );
+    let settled_snap = settled.snapshot();
+    assert!(
+        settled_snap.live_text.is_empty(),
+        "initial open_bot ending on terminal Assistant must clear captured live_text"
+    );
+    assert!(
+        settled_snap.live_process.is_none(),
+        "initial open_bot ending on terminal Assistant must clear captured live_process"
     );
     Ok(())
 }
