@@ -5,7 +5,7 @@
 Pod::Spec.new do |spec|
   spec.name = 'RoamieNativeAudio'
   spec.module_name = 'RoamieNativeAudio'
-  spec.version = '0.1.2'
+  spec.version = '0.1.3'
   spec.summary = 'Roamie microphone, output graph and hardware routing.'
   spec.author = 'O-Machine contributors'
   spec.homepage = 'https://github.com/EricSanchezok/o-machine'

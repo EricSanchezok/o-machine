@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v0.1.3] - 2026-12-22
+
+### Features
+
+- **roamie, speech, push**: add the Roamie mobile companion (`apps/roamie`) with shared `speech@1.0` (`om-ext-speech`) and `push@1.0` (`om-ext-push`) extensions, standalone `roamie-push-relay` binary, Android release APK, and iOS XCFramework release bundle (#31) (`e06ae4f`)
+- **messages**: carry versioned message presentations across `proto`, `storage`, `kernel`, `gateway`, and `sdk` with per-reader format negotiation, unified Signal projection, cancel-safe asset pinning, bounded client downloads, and SQLite recovery (Spec 0055, ADR 0080) (`c7f3272`)
+- **transport**: add optional Iroh 1.7 QUIC NAT-traversal transport (`OMACHINE_IROH_ENABLED`) with direct/relay dialing, pairing profile support, and failover hardening (ADR 0055) (`ea55716`, `aaad9bd`, `280efa8`, `0e1c3ce`)
+
+### Fixes
+
+- **mcp**: auto-negotiate MCP `2026-07-28` discovery and `2025-11-25` legacy initialize lifecycles (with strict-legacy stdio respawn), handle deferred 401/403 runtime and discovery challenges with generation-guarded teardown and Agent-Native diagnostics, append Google OAuth offline/consent parameters, union 403 `insufficient_scope` grants, detect public PKCE `client_id` rotation, and zeroize extracted refresh tokens (`02b3e3d`)
+- **homie**: anchor Bot live elapsed timer on active turn (#30) (`cdd4cb6`) and publish routable pairing tickets with session-bound local media (`18013d8`)
+- **embodied**: serialize control admission, recover failed dialogue deliveries, ignore replayed dialogue before updating pending speech, revoke suspended directives on halt during a Brain turn, keep notifications distinct across restarts, preserve active lease assignments, and allow fresh handoffs after actuation settles (`d8f3a4f`, `63e75ff`, `5355e35`, `df4df77`, `94e88f1`, `a3187ac`)
+- **roamie**: align iOS FFI builds with `RoamieBindings.podspec`'s `IPHONEOS_DEPLOYMENT_TARGET` (`16.4`) across device and simulator targets (`3678dfb`)
+
+### Release, Docs & Other Changes
+
+- **release**: harden Roamie Android/iOS release builds (SHA-256-verified `cargo-ndk` v4.1.2, `setup-android@v4`, runner disk cleanup, pinned CMake, direct `build-ffi.mjs ios`) and extend `preflight` CI wait timeout to 20 minutes (`3788976`)
+- **docs**: publish the O-Machine preprint as the preferred citation (#36) (`7c2b9f9`) and showcase distributed extensions on the homepage (#29) (`2a7557f`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.2...v0.1.3
+
 ## [v0.1.2] - 2026-12-19
 
 ### Features

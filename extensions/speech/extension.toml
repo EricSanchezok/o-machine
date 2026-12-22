@@ -2,7 +2,7 @@ schema_version = 2
 
 [extension]
 package = "omachine/speech"
-version = "0.1.2"
+version = "0.1.3"
 name = "Speech"
 description = "Short-utterance speech recognition and synthesis with one shared voice"
 protocol = "om-ext/1"

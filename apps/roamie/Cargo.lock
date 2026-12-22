@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "gateway"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1444,7 +1444,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "host"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "rand 0.10.5",
  "serde",
@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "o-machine-roamie-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "o-machine-roamie-ffi"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "gateway",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-embodied"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "host",
  "proto",
@@ -2853,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-mcp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "host",
  "proto",
@@ -2868,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-memory"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "host",
  "proto",
@@ -2880,7 +2880,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-push"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2904,7 +2904,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-scheduler"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "host",
  "proto",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-speech"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.23.1",
  "proto",
@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-todo"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "host",
  "proto",
@@ -3238,7 +3238,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3538,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "roamie-bindgen"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "host",
  "uniffi",
@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "sdk"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "gateway",
@@ -4066,7 +4066,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storage"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "bytes",
