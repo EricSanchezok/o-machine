@@ -41,13 +41,15 @@ use crate::runtime::{
     Envelope, LiveConfig, LiveConfigSnapshot, PriorityInbox, TurnDeps, TurnHost, TurnOutcome,
     TurnSurface, compute_usage_pct, estimate_context_tokens, estimate_parts_tokens,
     exceeds_compaction_watermark, flatten_parts_text, format_source_header, prepend_attribution,
-    run_turn, validate_non_empty_parts,
+    run_turn, validate_message_parts,
 };
 use crate::signal::SignalBus;
 use crate::skill::SkillRegistry;
+use crate::store::presentation::InboxPresentation;
 use crate::store::{
     AppendOutcome, BlobStore, BotAnchor, BotPage, BotPatch, BotPolicy, BotQuery, BotRecord,
-    BotStatus, BotStore, BotSummary, EventStore, NewEvent, Timeline, load_uncompacted_events,
+    BotStatus, BotStore, BotSummary, EventStore, NewEvent, Timeline, append_pinned_event,
+    load_uncompacted_events,
 };
 use crate::telemetry::{RuntimeMetrics, Telemetry, TelemetryEntry, Usage, UsageSummary};
 
@@ -177,6 +179,11 @@ enum IdempotencyState {
     InFlight(watch::Sender<Option<bool>>),
     /// Envelope has been accepted into the Bot's inbox and is awaiting durable tape commit.
     Accepted,
+}
+
+enum TalkPresentation {
+    Reserve,
+    Reserved(Option<InboxPresentation>),
 }
 
 struct ExternalCallSlot {
@@ -718,7 +725,7 @@ impl BotPool {
             ));
         }
         if let Some(parts) = req.parts.as_deref() {
-            validate_non_empty_parts(parts)?;
+            validate_message_parts(parts)?;
         }
         let policy = match req.policy {
             Some(raw) => raw.normalize().map_err(KernelError::InvalidArgument)?,
@@ -747,6 +754,13 @@ impl BotPool {
             validate_model_and_effort(self.oracle.as_ref(), effective_model, effective_effort)?;
         }
 
+        // Atomically validate and pin the presentation + declared assets before persisting the Bot,
+        // preventing orphan Bots and sweep races between create and initial delivery.
+        let presentation = match req.parts.as_deref() {
+            Some(parts) => InboxPresentation::reserve(Arc::clone(&self.blobs), parts).await?,
+            None => None,
+        };
+
         let now = self.clock.now_ms();
         let seq = self.next_id_seq.fetch_add(1, Ordering::Relaxed);
         let id = BotId::new(format!("bot_{now}_{seq}"))?;
@@ -774,22 +788,16 @@ impl BotPool {
             created_at: now,
             updated_at: now,
         };
-        self.bots.create(&record).await?;
-        self.refresh_roster().await?;
-        self.publish_bot_updated(&record);
-        tracing::info!(
-            bot_id = %id,
-            name = %record.name,
-            in_roster = record.policy.in_roster,
-            model = ?record.model,
-            reasoning_effort = ?record.reasoning_effort,
-            labels_count = record.labels.len(),
-            "bot spawned"
-        );
+        if let Err(err) = self.persist_spawned_bot(&record).await {
+            if let Some(presentation) = presentation {
+                presentation.finish(false).await;
+            }
+            return Err(err);
+        }
 
         if let Some(parts) = req.parts {
             let _ = self
-                .talk(sender, &id, parts, Priority::Normal, None)
+                .talk_with_presentation(sender, &id, parts, Priority::Normal, presentation)
                 .await?;
             return self
                 .bots
@@ -798,6 +806,22 @@ impl BotPool {
                 .ok_or(KernelError::BotNotFound(id));
         }
         Ok(record)
+    }
+
+    async fn persist_spawned_bot(&self, record: &BotRecord) -> Result<()> {
+        self.bots.create(record).await?;
+        self.refresh_roster().await?;
+        self.publish_bot_updated(record);
+        tracing::info!(
+            bot_id = %record.id,
+            name = %record.name,
+            in_roster = record.policy.in_roster,
+            model = ?record.model,
+            reasoning_effort = ?record.reasoning_effort,
+            labels_count = record.labels.len(),
+            "bot spawned"
+        );
+        Ok(())
     }
 
     /// Partially updates a non-`Closed` Bot's profile (`name`, `role`, `instructions`, `model`,
@@ -871,46 +895,120 @@ impl BotPool {
         priority: Priority,
         idempotency_key: Option<String>,
     ) -> Result<bool> {
-        if self.shutdown.is_cancelled() {
-            return Err(KernelError::ShuttingDown);
-        }
-        validate_non_empty_parts(&parts)?;
-
-        let normalized_key = normalize_bot_idempotency_key(idempotency_key)?;
-        let (sender_header, sender_source, next_hop) = self.validate_sender(sender, bot_id)?;
-
-        // Singleflight idempotency claim: concurrent same-key callers await the leader's outcome
-        // instead of returning a premature `delivered: true` that could later roll back.
-        let mut idem_guard = PendingIdempotencyGuard::new(self, None);
-        if let Some(ref key) = normalized_key {
-            match self.claim_idempotency_key(bot_id, key).await? {
-                IdempotencyClaim::Deduplicated => return Ok(false),
-                IdempotencyClaim::Leader(outcome_tx) => {
-                    idem_guard.arm((bot_id.clone(), key.clone()), outcome_tx);
-                }
-            }
-            if self
-                .events
-                .contains_idempotency_key(Timeline::Bot(bot_id.as_str()), key)
-                .await?
-            {
-                idem_guard.finish_deduplicated();
-                return Ok(false);
-            }
-        }
-
-        let envelope = Envelope {
-            source: Some(sender_source),
-            parts: prepend_attribution(&sender_header, parts),
+        self.deliver_talk(
+            sender,
+            bot_id,
+            parts,
             priority,
-            channel_event_id: None,
-            idempotency_key: normalized_key,
-            hop: next_hop,
+            idempotency_key,
+            TalkPresentation::Reserve,
+        )
+        .await
+    }
+
+    /// Delivers `parts` using a presentation reservation already pinned before `create`/`patch`.
+    pub(crate) async fn talk_with_presentation(
+        self: &Arc<Self>,
+        sender: &BotSender,
+        bot_id: &BotId,
+        parts: Vec<Part>,
+        priority: Priority,
+        presentation: Option<InboxPresentation>,
+    ) -> Result<bool> {
+        self.deliver_talk(
+            sender,
+            bot_id,
+            parts,
+            priority,
+            None,
+            TalkPresentation::Reserved(presentation),
+        )
+        .await
+    }
+
+    async fn deliver_talk(
+        self: &Arc<Self>,
+        sender: &BotSender,
+        bot_id: &BotId,
+        parts: Vec<Part>,
+        priority: Priority,
+        idempotency_key: Option<String>,
+        reservation: TalkPresentation,
+    ) -> Result<bool> {
+        let (already_reserved, mut presentation) = match reservation {
+            TalkPresentation::Reserve => (false, None),
+            TalkPresentation::Reserved(pres) => (true, pres),
         };
 
-        self.activate_or_enqueue(bot_id, envelope, &mut idem_guard)
-            .await?;
-        Ok(true)
+        let setup = async {
+            if self.shutdown.is_cancelled() {
+                return Err(KernelError::ShuttingDown);
+            }
+            validate_message_parts(&parts)?;
+
+            let normalized_key = normalize_bot_idempotency_key(idempotency_key)?;
+            let (sender_header, sender_source, next_hop) = self.validate_sender(sender, bot_id)?;
+
+            // Singleflight idempotency claim: concurrent same-key callers await the leader's outcome
+            // instead of returning a premature `delivered: true` that could later roll back.
+            let mut idem_guard = PendingIdempotencyGuard::new(self, None);
+            if let Some(ref key) = normalized_key {
+                match self.claim_idempotency_key(bot_id, key).await? {
+                    IdempotencyClaim::Deduplicated => return Ok(None),
+                    IdempotencyClaim::Leader(outcome_tx) => {
+                        idem_guard.arm((bot_id.clone(), key.clone()), outcome_tx);
+                    }
+                }
+                if self
+                    .events
+                    .contains_idempotency_key(Timeline::Bot(bot_id.as_str()), key)
+                    .await?
+                {
+                    idem_guard.finish_deduplicated();
+                    return Ok(None);
+                }
+            }
+
+            if !already_reserved {
+                presentation = InboxPresentation::reserve(Arc::clone(&self.blobs), &parts).await?;
+            }
+            Ok(Some((
+                Envelope {
+                    source: Some(sender_source),
+                    parts: prepend_attribution(&sender_header, parts),
+                    priority,
+                    channel_event_id: None,
+                    idempotency_key: normalized_key,
+                    hop: next_hop,
+                },
+                idem_guard,
+            )))
+        }
+        .await;
+
+        let (envelope, mut idem_guard) = match setup {
+            Ok(Some(ready)) => ready,
+            Ok(None) => {
+                if let Some(presentation) = presentation {
+                    presentation.finish(false).await;
+                }
+                return Ok(false);
+            }
+            Err(err) => {
+                if let Some(presentation) = presentation {
+                    presentation.finish(false).await;
+                }
+                return Err(err);
+            }
+        };
+
+        let delivery = self
+            .activate_or_enqueue(bot_id, envelope, &mut idem_guard)
+            .await;
+        if let Some(presentation) = presentation {
+            presentation.finish(delivery.is_ok()).await;
+        }
+        delivery.map(|()| true)
     }
 
     async fn claim_idempotency_key(&self, bot_id: &BotId, key: &str) -> Result<IdempotencyClaim> {
@@ -1816,7 +1914,8 @@ impl BotPool {
             };
             let draft = NewEvent::bot(bot_id.clone(), env.source, kind, false)
                 .with_idempotency_key(env.idempotency_key.clone());
-            let appended = self.events.append(draft).await;
+            let appended =
+                append_pinned_event(self.events.as_ref(), self.blobs.as_ref(), draft).await;
             self.release_pending_idempotency(bot_id, env.idempotency_key.as_deref());
             if let Ok(AppendOutcome::Created(ev)) = appended {
                 latest_anchor = Some(BotAnchor {
@@ -2553,7 +2652,9 @@ impl<'a> BotTurnHost<'a> {
             };
             let draft = NewEvent::bot(self.record.id.clone(), env.source, kind, false)
                 .with_idempotency_key(env.idempotency_key.clone());
-            let outcome = self.pool.events.append(draft).await;
+            let outcome =
+                append_pinned_event(self.pool.events.as_ref(), self.pool.blobs.as_ref(), draft)
+                    .await;
             self.pool
                 .release_pending_idempotency(&self.record.id, env.idempotency_key.as_deref());
             let AppendOutcome::Created(ev) = outcome? else {
@@ -2644,15 +2745,8 @@ impl TurnHost for BotTurnHost<'_> {
         kind: EventKind,
         interrupted: bool,
     ) -> Result<Option<Event>> {
-        let ev = self
-            .pool
-            .events
-            .append(NewEvent::bot(
-                self.record.id.clone(),
-                None,
-                kind,
-                interrupted,
-            ))
+        let draft = NewEvent::bot(self.record.id.clone(), None, kind, interrupted);
+        let ev = append_pinned_event(self.pool.events.as_ref(), self.pool.blobs.as_ref(), draft)
             .await?
             .into_event();
         self.pool

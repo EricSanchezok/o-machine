@@ -644,8 +644,10 @@ async fn record_and_append_item<H: TurnHost>(
     Ok(event)
 }
 
-/// Rejects empty `parts` slices or slices containing only blank whitespace text parts.
-pub(crate) fn validate_non_empty_parts(parts: &[Part]) -> Result<()> {
+/// Check message content and fallback text before prepending any sender attribution.
+pub(crate) fn validate_message_parts(parts: &[Part]) -> Result<()> {
+    proto::Presentation::from_message(parts)
+        .map_err(|reason| KernelError::InvalidArgument(reason.to_owned()))?;
     let has_content = parts.iter().any(|part| match part {
         Part::Text { text } => !text.trim().is_empty(),
         Part::Blob { .. } | Part::Data { .. } => true,

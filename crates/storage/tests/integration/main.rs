@@ -10,6 +10,10 @@ mod conformance;
 mod fs_secret;
 #[cfg(feature = "in-memory")]
 mod in_memory;
+#[cfg(any(feature = "in-memory", all(feature = "sqlite", feature = "fs")))]
+mod oracle;
+#[cfg(all(feature = "sqlite", feature = "fs"))]
+mod presentation;
 #[cfg(all(feature = "sqlite", feature = "fs"))]
 mod sqlite_fs;
 

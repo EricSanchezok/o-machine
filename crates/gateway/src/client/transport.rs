@@ -9,7 +9,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::stream;
 use http::header::CONTENT_LENGTH;
 use http::{HeaderMap, Method, StatusCode};
@@ -64,6 +64,7 @@ pub(super) struct HttpRequestSpec {
     pub(super) path_and_query: String,
     pub(super) headers: HeaderMap,
     pub(super) body: HttpRequestBody,
+    pub(super) max_response_bytes: Option<usize>,
 }
 
 impl HttpRequestSpec {
@@ -73,6 +74,7 @@ impl HttpRequestSpec {
             path_and_query: path_and_query.into(),
             headers: HeaderMap::new(),
             body: HttpRequestBody::Empty,
+            max_response_bytes: None,
         }
     }
 
@@ -82,6 +84,7 @@ impl HttpRequestSpec {
             path_and_query: path_and_query.into(),
             headers: HeaderMap::new(),
             body: HttpRequestBody::Empty,
+            max_response_bytes: None,
         }
     }
 
@@ -91,8 +94,21 @@ impl HttpRequestSpec {
             path_and_query: path_and_query.into(),
             headers: HeaderMap::new(),
             body,
+            max_response_bytes: None,
         }
     }
+}
+
+pub(super) fn check_response_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<()> {
+    if let Some(len) = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && len > max_bytes as u64
+    {
+        return Err(GatewayError::PayloadTooLarge { max_bytes });
+    }
+    Ok(())
 }
 
 pub(super) struct HttpResponseData {
@@ -252,10 +268,29 @@ impl ClientTransport {
                 ))),
         };
 
-        let resp = req.send().await.map_err(|err| map_reqwest_err(&err))?;
+        let mut resp = req.send().await.map_err(|err| map_reqwest_err(&err))?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let body = resp.bytes().await.map_err(|err| map_reqwest_err(&err))?;
+        let body = match spec.max_response_bytes {
+            None => resp.bytes().await.map_err(|err| map_reqwest_err(&err))?,
+            Some(max_bytes) => {
+                check_response_content_length(&headers, max_bytes)?;
+                if resp
+                    .content_length()
+                    .is_some_and(|len| len > max_bytes as u64)
+                {
+                    return Err(GatewayError::PayloadTooLarge { max_bytes });
+                }
+                let mut buf = BytesMut::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|err| map_reqwest_err(&err))? {
+                    if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+                        return Err(GatewayError::PayloadTooLarge { max_bytes });
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                buf.freeze()
+            }
+        };
         Ok(HttpResponseData {
             status,
             headers,

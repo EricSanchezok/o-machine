@@ -8,14 +8,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-use proto::Actor;
-use proto::SignalContract;
-use proto::SourceId;
 use proto::permissions::is_valid_signal_name;
 use proto::signal::{
     MAX_SIGNAL_DESCRIPTION_BYTES, MAX_SIGNAL_SCHEMA_BYTES, MAX_SIGNAL_SPECS_PER_EXTENSION,
     RuntimeChangeKind, SignalFilter, SignalSpec, SignalSummary,
 };
+use proto::{Actor, PresentationFormats, SignalContract, SourceId};
 
 use crate::cancel::CancelToken;
 use crate::error::{KernelError, Result};
@@ -31,6 +29,7 @@ pub struct SignalSession {
     gateway: Arc<Gateway>,
     source_id: SourceId,
     revoked: CancelToken,
+    presentation_formats: Arc<PresentationFormats>,
     closed: bool,
 }
 
@@ -56,9 +55,14 @@ impl SignalSession {
         &self.revoked
     }
 
-    /// Validates `filter` and builds a replacement [`SignalSubscription`] bound to this session.
+    /// Validates `filter` and builds a replacement [`SignalSubscription`] bound to this session,
+    /// retaining its negotiated [`PresentationFormats`].
     pub fn resubscribe(&self, filter: SignalFilter) -> Result<SignalSubscription> {
-        self.gateway.resubscribe_signals(&self.source_id, filter)
+        self.gateway.resubscribe_signals_with_formats(
+            &self.source_id,
+            filter,
+            Arc::clone(&self.presentation_formats),
+        )
     }
 
     /// Explicitly disconnects this signal session and decrements `active_signal_sessions`.
@@ -223,12 +227,26 @@ impl Gateway {
     /// Opens a non-exclusive Control Plane signal stream (`WS /v1/signal`) backed by an RAII
     /// [`SignalSession`] handle tracking `RuntimeMetrics::active_signal_sessions`.
     ///
+    /// Defaults to legacy text-only presentation projection; use
+    /// [`Gateway::open_signal_stream_with_formats`] to negotiate presentation formats.
+    ///
     /// Requires an operator or paired-device token with `planes.control == true` and rejects
     /// extension tokens (extensions use least-privilege `WS /v1/extension`).
     pub fn open_signal_stream(
         self: &Arc<Self>,
         token: &str,
         filter: SignalFilter,
+    ) -> Result<(SignalSession, SignalSubscription)> {
+        self.open_signal_stream_with_formats(token, filter, PresentationFormats::default())
+    }
+
+    /// Opens a non-exclusive Control Plane signal stream (`WS /v1/signal`) with negotiated
+    /// [`PresentationFormats`] gated by `auth.policy.allows_presentations()`.
+    pub fn open_signal_stream_with_formats(
+        self: &Arc<Self>,
+        token: &str,
+        filter: SignalFilter,
+        formats: PresentationFormats,
     ) -> Result<(SignalSession, SignalSubscription)> {
         let auth = self
             .tokens
@@ -240,31 +258,57 @@ impl Gateway {
             )));
         }
         filter.validate().map_err(KernelError::InvalidArgument)?;
+        let presentation_formats = Arc::new(if auth.policy.allows_presentations() {
+            formats
+        } else {
+            PresentationFormats::default()
+        });
         let actor = auth.policy.to_actor();
-        let sub = self.signals.subscribe_for(filter, Some(actor));
+        let sub = self
+            .signals
+            .subscribe_for(filter, Some(actor))
+            .with_presentation_formats(Arc::clone(&presentation_formats));
         self.metrics.inc_active_signal_sessions();
         let session = SignalSession {
             gateway: Arc::clone(self),
             source_id: auth.policy.source_id,
             revoked: auth.revoked,
+            presentation_formats,
             closed: false,
         };
         Ok((session, sub))
     }
 
-    /// Replaces the [`SignalFilter`] on an already-authenticated Control Plane signal stream.
+    /// Replaces the [`SignalFilter`] on an already-authenticated Control Plane signal stream
+    /// with default legacy text-only presentation projection.
     pub fn resubscribe_signals(
         &self,
         source_id: &SourceId,
         filter: SignalFilter,
     ) -> Result<SignalSubscription> {
-        filter.validate().map_err(KernelError::InvalidArgument)?;
-        Ok(self.signals.subscribe_for(
+        self.resubscribe_signals_with_formats(
+            source_id,
             filter,
-            Some(Actor::Control {
-                source_id: source_id.clone(),
-            }),
-        ))
+            Arc::new(PresentationFormats::default()),
+        )
+    }
+
+    fn resubscribe_signals_with_formats(
+        &self,
+        source_id: &SourceId,
+        filter: SignalFilter,
+        presentation_formats: Arc<PresentationFormats>,
+    ) -> Result<SignalSubscription> {
+        filter.validate().map_err(KernelError::InvalidArgument)?;
+        Ok(self
+            .signals
+            .subscribe_for(
+                filter,
+                Some(Actor::Control {
+                    source_id: source_id.clone(),
+                }),
+            )
+            .with_presentation_formats(presentation_formats))
     }
 
     pub(super) fn validate_remote_signal_specs(

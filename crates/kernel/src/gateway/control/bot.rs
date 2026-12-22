@@ -6,29 +6,39 @@
 
 use proto::control::{BotSpawnRequest, BotTalkReceipt, BotTalkRequest};
 use proto::event::Source;
-use proto::{SyscallScope, Value};
+use proto::{PresentationFormats, SyscallScope, Value};
 use serde_json::json;
 
 use super::required_str;
 use crate::bot::{BotPool, BotSender};
 use crate::error::{KernelError, Result};
-use crate::gateway::Gateway;
 use crate::gateway::auth::TokenPolicy;
 use crate::gateway::data::RESERVED_SOURCE_LABEL_KEY;
-use crate::store::{BotPatch, BotQuery, BotStatus};
+use crate::gateway::{Gateway, authorize_message_parts};
+use crate::store::{BotPatch, BotQuery, BotRecord, BotStatus};
 
 pub(super) async fn dispatch(
     gw: &Gateway,
     policy: &TokenPolicy,
     op: &str,
     payload: Value,
+    formats: &PresentationFormats,
 ) -> Result<Value> {
     match op {
         "bot.roster" => Ok(json!({ "bots": gw.bots.roster_snapshot().as_ref() })),
-        "bot.get" => handle_get(gw, &payload).await,
+        "bot.get" => {
+            let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
+            Ok(bot_response(gw.bots.get(&id).await?, formats))
+        }
         "bot.query" => handle_query(gw, payload).await,
-        "bot.spawn" => handle_spawn(gw, policy, payload).await,
-        "bot.patch" => handle_patch(gw, policy, payload).await,
+        "bot.spawn" => {
+            let bot = handle_spawn(gw, policy, payload).await?;
+            Ok(bot_response(Some(bot), formats))
+        }
+        "bot.patch" => {
+            let bot = handle_patch(gw, policy, payload).await?;
+            Ok(bot_response(Some(bot), formats))
+        }
         "bot.talk" => handle_talk(gw, policy, payload).await,
         "bot.stop" => {
             let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
@@ -38,7 +48,7 @@ pub(super) async fn dispatch(
         "bot.close" => {
             let id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
             let bot = gw.bots.close(&id).await?;
-            Ok(json!({ "bot": bot }))
+            Ok(bot_response(Some(bot), formats))
         }
         _ => Err(KernelError::InvalidArgument(format!(
             "unknown bot op '{op}'"
@@ -46,10 +56,11 @@ pub(super) async fn dispatch(
     }
 }
 
-async fn handle_get(gw: &Gateway, payload: &Value) -> Result<Value> {
-    let id = BotPool::parse_bot_id(required_str(payload, "bot_id")?)?;
-    let bot = gw.bots.get(&id).await?;
-    Ok(json!({ "bot": bot }))
+fn bot_response(mut bot: Option<BotRecord>, formats: &PresentationFormats) -> Value {
+    if let Some(anchor) = bot.as_mut().and_then(|record| record.anchor.as_mut()) {
+        formats.project_parts(&mut anchor.parts);
+    }
+    json!({ "bot": bot })
 }
 
 async fn handle_query(gw: &Gateway, mut payload: Value) -> Result<Value> {
@@ -65,15 +76,17 @@ async fn handle_query(gw: &Gateway, mut payload: Value) -> Result<Value> {
     Ok(serde_json::to_value(page).unwrap_or_else(|_| json!({})))
 }
 
-async fn handle_spawn(gw: &Gateway, policy: &TokenPolicy, payload: Value) -> Result<Value> {
+async fn handle_spawn(gw: &Gateway, policy: &TokenPolicy, payload: Value) -> Result<BotRecord> {
     let req: BotSpawnRequest = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid bot.spawn payload: {e}")))?;
     let sender = bot_sender_from_policy(policy);
-    let bot = gw.bots.spawn(&sender, req).await?;
-    Ok(json!({ "bot": bot }))
+    if let Some(parts) = &req.parts {
+        authorize_message_parts(parts, policy.allows_presentations())?;
+    }
+    gw.bots.spawn(&sender, req).await
 }
 
-async fn handle_patch(gw: &Gateway, policy: &TokenPolicy, mut payload: Value) -> Result<Value> {
+async fn handle_patch(gw: &Gateway, policy: &TokenPolicy, mut payload: Value) -> Result<BotRecord> {
     let bot_id = BotPool::parse_bot_id(required_str(&payload, "bot_id")?)?;
     if let Some(obj) = payload.as_object_mut() {
         obj.remove("bot_id");
@@ -81,8 +94,7 @@ async fn handle_patch(gw: &Gateway, policy: &TokenPolicy, mut payload: Value) ->
     let patch: BotPatch = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid bot.patch payload: {e}")))?;
     let sender = bot_sender_from_policy(policy);
-    let bot = gw.bots.patch(&sender, &bot_id, patch).await?;
-    Ok(json!({ "bot": bot }))
+    gw.bots.patch(&sender, &bot_id, patch).await
 }
 
 async fn handle_talk(gw: &Gateway, policy: &TokenPolicy, mut payload: Value) -> Result<Value> {
@@ -98,6 +110,7 @@ async fn handle_talk(gw: &Gateway, policy: &TokenPolicy, mut payload: Value) -> 
     }
     let req: BotTalkRequest = serde_json::from_value(payload)
         .map_err(|e| KernelError::InvalidArgument(format!("invalid bot.talk payload: {e}")))?;
+    authorize_message_parts(&req.parts, policy.allows_presentations())?;
     if let Some(perms) = &policy.extension
         && !perms.allows_syscall(SyscallScope::BotControl)
     {

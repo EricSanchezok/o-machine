@@ -4,16 +4,13 @@
 
 //! Conformance and live `Kernel` smoke suite for the `in_memory` reference backend.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use kernel::gateway::TokenPolicy;
-use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
+use kernel::oracle::FinishReason;
 use kernel::store::{BlobStore, EventStore, Timeline};
-use kernel::telemetry::Usage;
-use kernel::{CancelToken, Kernel, KernelConfig, ManualClock};
+use kernel::{Kernel, KernelConfig, ManualClock};
 use proto::SourceId;
 use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, BlobData, Part, Priority, Source};
@@ -23,6 +20,7 @@ use storage::InMemoryStorage;
 
 use crate::TestResult;
 use crate::conformance;
+use crate::oracle::ScriptedOracle;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn event_store_conformance() -> TestResult {
@@ -54,72 +52,6 @@ async fn blob_store_conformance() -> TestResult {
 async fn telemetry_conformance() -> TestResult {
     let storage = InMemoryStorage::new();
     conformance::telemetry::run(storage.telemetry).await
-}
-
-struct ScriptedOracle {
-    turns: Mutex<VecDeque<(AssistantTurn, FinishReason)>>,
-}
-
-impl ScriptedOracle {
-    fn new(turns: Vec<(AssistantTurn, FinishReason)>) -> Self {
-        Self {
-            turns: Mutex::new(VecDeque::from(turns)),
-        }
-    }
-}
-
-#[async_trait]
-impl Oracle for ScriptedOracle {
-    fn model(&self, name: &str) -> Option<ModelSpec> {
-        Some(ModelSpec::fallback(name))
-    }
-
-    fn models(&self) -> Vec<ModelSpec> {
-        vec![ModelSpec::fallback("fg-smoke")]
-    }
-
-    async fn infer(
-        &self,
-        req: InferRequest<'_>,
-        _blobs: &dyn BlobStore,
-        _cancel: &CancelToken,
-        on_delta: &(dyn for<'d> Fn(InferDelta<'d>) + Send + Sync),
-    ) -> kernel::Result<InferOutcome> {
-        let (turn, finish_reason) = self
-            .turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front()
-            .unwrap_or((
-                AssistantTurn {
-                    parts: vec![Part::text("done")],
-                    reasoning: Vec::new(),
-                    calls: Vec::new(),
-                },
-                FinishReason::Stop,
-            ));
-        for part in &turn.parts {
-            if let Part::Text { text } = part {
-                on_delta(InferDelta::Text(text));
-            }
-        }
-        Ok(InferOutcome {
-            turn,
-            usage: Usage {
-                model: req.model.to_owned(),
-                vendor: "scripted".to_owned(),
-                input_tokens: 20,
-                cached_read_tokens: 0,
-                cached_write_tokens: 0,
-                output_tokens: 10,
-                reasoning_tokens: 0,
-                cost_usd: Some(0.01),
-                ttft_ms: Some(1),
-                latency_ms: 5,
-            },
-            finish_reason,
-        })
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

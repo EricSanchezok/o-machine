@@ -48,10 +48,24 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
-    HEADER_BLOB_NAME, HEADER_BLOB_PINNED, HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, IpNet,
-    PATH_BLOBS, PATH_CONTROL, PATH_DATA, PATH_EXTENSION, PATH_HEALTHZ, PATH_IDENTITY, PATH_LIVEZ,
-    PATH_PAIR_REDEEM, PATH_READYZ, PATH_SIGNAL, resolve_client_ip_from_xff_bytes,
+    HEADER_BLOB_NAME, HEADER_BLOB_PINNED, HEADER_MACHINE_ID, HEADER_PRESENTATION_FORMATS,
+    HEADER_PROFILE_VERSION, IpNet, PATH_BLOBS, PATH_CONTROL, PATH_DATA, PATH_EXTENSION,
+    PATH_HEALTHZ, PATH_IDENTITY, PATH_LIVEZ, PATH_PAIR_REDEEM, PATH_READYZ, PATH_SIGNAL,
+    resolve_client_ip_from_xff_bytes,
 };
+
+/// Missing, duplicated or invalid advertisements all select the legacy response.
+fn presentation_formats(headers: &HeaderMap) -> proto::PresentationFormats {
+    let mut values = headers.get_all(HEADER_PRESENTATION_FORMATS).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or_default(),
+        _ => proto::PresentationFormats::default(),
+    }
+}
 
 /// Default WebSocket Ping heartbeat interval (`20s`).
 pub const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(20);
@@ -388,6 +402,7 @@ fn build_cors_layer(origins: Option<&[String]>) -> Option<CorsLayer> {
             RANGE,
             IF_NONE_MATCH,
             HeaderName::from_static(HEADER_BLOB_NAME),
+            HeaderName::from_static(HEADER_PRESENTATION_FORMATS),
         ])
         .expose_headers([
             HeaderName::from_static(HEADER_MACHINE_ID),

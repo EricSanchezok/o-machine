@@ -22,11 +22,14 @@ use proto::control::{
     MAX_CONTROL_ACTIONS_PER_SERVICE, MAX_CONTROL_DESCRIPTION_BYTES, MAX_CONTROL_SCHEMA_BYTES,
     MAX_CONTROL_SERVICES_PER_EXTENSION,
 };
-use proto::event::BlobData;
+use proto::event::{BlobData, Part};
 use proto::permissions::is_valid_control_action;
 use proto::signal::{RuntimeChangeKind, Signal};
 use proto::wire::{ControlRequest, ControlResponse};
-use proto::{AgentExposure, BlobId, Bytes, ExtensionId, InterfaceContract, SourceId, SyscallScope};
+use proto::{
+    AgentExposure, BlobId, Bytes, ExtensionId, InterfaceContract, PresentationFormats, SourceId,
+    SyscallScope,
+};
 use serde_json::json;
 
 use crate::bot::BotPool;
@@ -131,6 +134,8 @@ pub struct Gateway {
     identity_op_lock: tokio::sync::Mutex<()>,
     config_op_lock: tokio::sync::Mutex<()>,
     data_plane: RwLock<DataPlaneState>,
+    input_key_locks: [tokio::sync::Mutex<()>; 64],
+    input_key_hasher: std::hash::RandomState,
     extension_plane: RwLock<ExtensionPlaneState>,
     extension_supervisor: RwLock<Option<Weak<dyn ExtensionSupervisor>>>,
     inference_limiter: ExtensionInferenceLimiter,
@@ -193,6 +198,8 @@ impl Gateway {
             identity_op_lock: tokio::sync::Mutex::new(()),
             config_op_lock: tokio::sync::Mutex::new(()),
             data_plane: RwLock::new(DataPlaneState::default()),
+            input_key_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            input_key_hasher: std::hash::RandomState::new(),
             extension_plane: RwLock::new(ExtensionPlaneState::default()),
             extension_supervisor: RwLock::new(None),
             inference_limiter: ExtensionInferenceLimiter::default(),
@@ -953,22 +960,27 @@ impl Gateway {
         req: ControlRequest,
         cancel: &CancelToken,
     ) -> ControlResponse {
+        self.handle_control_with_formats(token, req, PresentationFormats::default(), cancel)
+            .await
+    }
+
+    /// Apply the authenticated reader's negotiated formats to message responses only.
+    pub async fn handle_control_with_formats(
+        &self,
+        token: &str,
+        req: ControlRequest,
+        mut formats: PresentationFormats,
+        cancel: &CancelToken,
+    ) -> ControlResponse {
         let caller = match self.require_control_permission_with_revocation(token, &req.op) {
             Ok(auth) => auth,
             Err(err) => return control_error_response(&err),
         };
 
-        match dispatch_control_op(
-            self,
-            &caller,
-            cancel,
-            &req.op,
-            req.payload,
-            req.parent_call_id.as_deref(),
-            req.parent_signal_id.as_deref(),
-        )
-        .await
-        {
+        if !caller.policy.allows_presentations() {
+            formats = PresentationFormats::default();
+        }
+        match dispatch_control_op(self, &caller, cancel, req, &formats).await {
             Ok(payload) => ControlResponse { ok: true, payload },
             Err(err) => control_error_response(&err),
         }
@@ -990,6 +1002,16 @@ impl Gateway {
             auth.policy.source_id
         )))
     }
+}
+
+/// Reject unauthorized submissions before resolving even the document's metadata.
+fn authorize_message_parts(parts: &[Part], allows_presentations: bool) -> Result<()> {
+    if !allows_presentations && parts.iter().any(Part::is_presentation) {
+        return Err(KernelError::Unauthorized(
+            "sending a presentation requires control and blob access".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn control_error_response(err: &KernelError) -> ControlResponse {

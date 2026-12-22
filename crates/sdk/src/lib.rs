@@ -21,7 +21,7 @@
 //!   `CLI_ENV_SPECS`, `print_cli_error`) for `om-<id>` external subcommands.
 
 pub use proto;
-pub use proto::CapabilityOutput;
+pub use proto::{CapabilityOutput, Presentation, PresentationDocument, PresentationFormats};
 
 #[cfg(feature = "client")]
 pub use gateway::protocol::{

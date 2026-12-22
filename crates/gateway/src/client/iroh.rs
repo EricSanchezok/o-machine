@@ -11,7 +11,7 @@ use std::str::FromStr as _;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{FutureExt as _, TryStreamExt as _};
 use http::header::{CONNECTION, CONTENT_LENGTH, HOST};
 use http::{HeaderValue, Request};
@@ -26,7 +26,10 @@ use proto::{ConnectionTransport, IROH_ALPN, IrohEndpointUri, IrohRelayMode};
 use tokio::sync::OnceCell;
 use tokio::time::{Instant, timeout_at};
 
-use super::transport::{HttpRequestBody, HttpRequestSpec, HttpResponseData, upload_chunks};
+use super::transport::{
+    HttpRequestBody, HttpRequestSpec, HttpResponseData, check_response_content_length,
+    upload_chunks,
+};
 use crate::error::{GatewayError, Result};
 use crate::iroh_io::{IrohBiStream, build_iroh_relay_mode};
 
@@ -170,6 +173,7 @@ impl IrohClientDialer {
             let _ = conn.await;
         });
 
+        let max_response_bytes = spec.max_response_bytes;
         let http_req = build_hyper_request(spec)?;
         timeout_at(deadline, async {
             let resp = sender
@@ -181,15 +185,35 @@ impl IrohClientDialer {
                 })?;
             let status = resp.status();
             let headers = resp.headers().clone();
-            let body = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|err| GatewayError::Http {
-                    status: 0,
-                    message: format!("read Iroh HTTP response body failed: {err}"),
-                })?
-                .to_bytes();
+            let body = match max_response_bytes {
+                None => resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|err| GatewayError::Http {
+                        status: 0,
+                        message: format!("read Iroh HTTP response body failed: {err}"),
+                    })?
+                    .to_bytes(),
+                Some(max_bytes) => {
+                    check_response_content_length(&headers, max_bytes)?;
+                    let mut incoming = resp.into_body();
+                    let mut buf = BytesMut::new();
+                    while let Some(frame) = incoming.frame().await {
+                        let frame = frame.map_err(|err| GatewayError::Http {
+                            status: 0,
+                            message: format!("read Iroh HTTP response body failed: {err}"),
+                        })?;
+                        if let Ok(chunk) = frame.into_data() {
+                            if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+                                return Err(GatewayError::PayloadTooLarge { max_bytes });
+                            }
+                            buf.extend_from_slice(&chunk);
+                        }
+                    }
+                    buf.freeze()
+                }
+            };
             Ok::<HttpResponseData, GatewayError>(HttpResponseData {
                 status,
                 headers,

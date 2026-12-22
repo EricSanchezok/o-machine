@@ -6,7 +6,6 @@
 //! SHA-256 incremental tree uploader (`SkillsApi::put_tree`).
 
 use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write as _;
 
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt as _};
@@ -14,12 +13,11 @@ use proto::BlobId;
 use proto::cancel::CancelToken;
 use proto::event::BlobData;
 use proto::skill::{
-    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, SKILL_DIGEST_PREFIX,
-    SKILL_ENTRY_FILE, SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord,
-    is_valid_skill_file_path, is_valid_skill_name,
+    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_FILES, MAX_SKILL_TOTAL_BYTES, SKILL_ENTRY_FILE,
+    SkillListResponse, SkillPutFile, SkillPutRequest, SkillRecord, is_valid_skill_file_path,
+    is_valid_skill_name,
 };
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 
 use super::{decode_field, decode_value};
 use crate::client::OMachineClient;
@@ -227,7 +225,7 @@ fn validate_and_hash_tree(files: Vec<LocalSkillFile>) -> Result<Vec<HashedSkillF
 
     let mut out = Vec::with_capacity(by_path.len());
     for (_, file) in by_path {
-        let blob_id = compute_content_blob_id(&file.bytes)?;
+        let blob_id = BlobId::from_content(&file.bytes);
         out.push(HashedSkillFile { file, blob_id });
     }
     Ok(out)
@@ -268,14 +266,4 @@ async fn upload_missing_blobs(
         res?;
     }
     Ok(count)
-}
-
-fn compute_content_blob_id(bytes: &[u8]) -> Result<BlobId> {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(SKILL_DIGEST_PREFIX.len() + digest.len() * 2);
-    out.push_str(SKILL_DIGEST_PREFIX);
-    for b in digest {
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    BlobId::new(out).map_err(|err| GatewayError::Codec(format!("invalid blob digest: {err}")))
 }

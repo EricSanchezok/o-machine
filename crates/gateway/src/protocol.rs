@@ -54,6 +54,8 @@ pub const HEADER_MACHINE_ID: &str = "x-o-machine-id";
 /// Response header advertising the monotonically increasing version number of the server's active
 /// [`proto::identity::SignedIdentityProfile`] as a zero-RTT cache-invalidation hint.
 pub const HEADER_PROFILE_VERSION: &str = "x-o-machine-profile-version";
+/// Comma-separated supported v1 presentation formats on Data, Signal and Control requests.
+pub const HEADER_PRESENTATION_FORMATS: &str = "x-o-machine-presentation-v1";
 
 /// Parsed result of inspecting client `Sec-WebSocket-Protocol` offer headers.
 #[derive(Clone, PartialEq, Eq)]

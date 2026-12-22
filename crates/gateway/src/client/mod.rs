@@ -34,7 +34,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
-use crate::protocol::{HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, PATH_CONTROL, PATH_HEALTHZ};
+use crate::protocol::{
+    HEADER_MACHINE_ID, HEADER_PRESENTATION_FORMATS, HEADER_PROFILE_VERSION, PATH_CONTROL,
+    PATH_HEALTHZ,
+};
 use endpoints::{EndpointPool, ensure_endpoint_transport_allowed};
 use transport::{ClientTransport, HttpRequestBody, HttpRequestSpec, HttpResponseData};
 
@@ -81,6 +84,7 @@ pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use extension::{
     ExtensionConnection, ExtensionEvent, ExtensionSender, ResilientExtensionConnection,
 };
+pub use proto::{Presentation, PresentationDocument, PresentationFormats};
 pub use signal::{ResilientSignalConnection, SignalConnection, SignalStreamEvent};
 
 /// Exponential Backoff with Full Jitter reconnection policy for resilient WebSocket clients.
@@ -162,6 +166,8 @@ pub struct ClientConfig {
     pub token: String,
     /// Preferred WebSocket wire codec negotiated via `Sec-WebSocket-Protocol` (`Json` default).
     pub codec: CodecKind,
+    /// Supported presentation formats (empty by default). Never grants additional permissions.
+    pub presentation_formats: PresentationFormats,
     /// When `true`, sends the bearer token via browser-style `Sec-WebSocket-Protocol: <codec>, bearer.<token>`.
     pub auth_via_subprotocol: bool,
     /// Explicitly permits transmitting bearer tokens over non-loopback plaintext `http://`/`ws://`
@@ -195,6 +201,16 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    fn advertise_presentations(&self, headers: &mut HeaderMap) -> Result<()> {
+        if let Some(value) = self.presentation_formats.header_value() {
+            let header = HeaderValue::from_str(&value).map_err(|err| {
+                GatewayError::InvalidArgument(format!("invalid presentation formats: {err}"))
+            })?;
+            headers.insert(HEADER_PRESENTATION_FORMATS, header);
+        }
+        Ok(())
+    }
+
     /// Creates a [`ClientConfig`] targeting a single endpoint URL with production defaults.
     pub fn new(endpoint: impl Into<String>, token: impl Into<String>) -> Self {
         Self::with_endpoints(vec![endpoint.into()], token)
@@ -207,6 +223,7 @@ impl ClientConfig {
             expected_machine_id: None,
             token: token.into(),
             codec: CodecKind::Json,
+            presentation_formats: PresentationFormats::default(),
             auth_via_subprotocol: false,
             allow_insecure_http: false,
             known_profile_version: 0,
@@ -232,6 +249,7 @@ impl fmt::Debug for ClientConfig {
             .field("expected_machine_id", &self.expected_machine_id)
             .field("token", &"[REDACTED]")
             .field("codec", &self.codec)
+            .field("presentation_formats", &self.presentation_formats)
             .field("auth_via_subprotocol", &self.auth_via_subprotocol)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("known_profile_version", &self.known_profile_version)
@@ -564,6 +582,7 @@ impl OMachineClient {
                 let expected_mid = expected_mid.clone();
                 async move {
                     let mut req = HttpRequestSpec::post(PATH_CONTROL, HttpRequestBody::Bytes(body));
+                    self.config.advertise_presentations(&mut req.headers)?;
                     req.headers.insert(AUTHORIZATION, auth_header);
                     req.headers
                         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));

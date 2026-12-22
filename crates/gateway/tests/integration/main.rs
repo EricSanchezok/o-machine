@@ -18,5 +18,6 @@ mod http_failover;
 mod identity_and_pairing;
 #[cfg(all(feature = "iroh-server", feature = "iroh-client"))]
 mod iroh_transport;
+mod presentation;
 mod resilience;
 mod signal_plane;
