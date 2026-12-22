@@ -103,3 +103,73 @@ async fn third_party_status_is_bounded_and_a_preview_cannot_substitute_another_v
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn reading_pins_identity_and_retires_after_an_uncertain_response() -> TestResult {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use om_ext_speech::{ReadingMode, SpeechReader};
+
+    let wave = STANDARD.encode(
+        b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0data\x02\0\0\0\x10\0",
+    );
+    let router = Router::new().route(
+        "/v1/control",
+        post(move |Json(request): Json<Value>| {
+            let wave = wave.clone();
+            async move {
+                let input = &request["payload"];
+                let op = request["op"].as_str().unwrap_or_default();
+                let second = input["block"] == 1;
+                let mut payload = json!({
+                    "voice":"Original", "revision":12, "wave_base64":wave, "more": !second
+                });
+                if op == "original.synthesize" {
+                    assert_eq!(input["revision"], 12);
+                    assert_eq!(input["text"], "Hello");
+                    assert!(input.get("block").is_none());
+                    payload.as_object_mut().map(|fields| fields.remove("more"));
+                } else {
+                    assert!(op.ends_with(".synthesize_next"));
+                    if second {
+                        assert_eq!(input["revision"], 12);
+                        assert!(input.get("text").is_none());
+                        match op {
+                            "voice.synthesize_next" => payload["voice"] = json!("Changed"),
+                            "revision.synthesize_next" => payload["revision"] = json!(15),
+                            "cancelled.synthesize_next" => return Json(json!({"ok": false})),
+                            _ => {}
+                        }
+                    } else {
+                        assert_eq!(input["block"], 0);
+                        assert_eq!(input["text"], "Hello");
+                        assert!(input.get("revision").is_none());
+                    }
+                }
+                Json(json!({"ok": true, "payload":payload}))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = OMachineClient::new(ClientConfig::new(endpoint, "test-fixture"))?;
+    for name in ["original", "progressive", "voice", "revision", "cancelled"] {
+        let mode = if name == "original" {
+            ReadingMode::WholeParts { revision: 12 }
+        } else {
+            ReadingMode::Progressive
+        };
+        let mut reader =
+            SpeechReader::new(name.into(), "b".repeat(32), vec!["Hello".into()], mode)?;
+        assert!(reader.next_wave(&client).await?.is_some());
+        let second = reader.next_wave(&client).await;
+        match name {
+            "original" => assert!(second?.is_none()),
+            "progressive" => assert!(second?.is_some()),
+            _ => assert!(second.is_err()),
+        }
+        assert!(reader.next_wave(&client).await?.is_none());
+    }
+    server.abort();
+    Ok(())
+}

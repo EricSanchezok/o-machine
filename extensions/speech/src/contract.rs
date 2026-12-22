@@ -10,6 +10,9 @@ pub const INTERFACE: &str = "speech@1.1";
 pub const STATUS: &str = "status";
 pub const RECOGNIZE: &str = "recognize";
 pub const SYNTHESIZE: &str = "synthesize";
+/// Optional. Discover this action independently of the required 1.1 actions.
+pub const SYNTHESIZE_NEXT: &str = "synthesize_next";
+pub const MAX_BLOCKS_PER_PART: usize = 32;
 pub const PREVIEW: &str = "preview";
 pub const ACTIONS: [&str; 4] = [STATUS, RECOGNIZE, SYNTHESIZE, PREVIEW];
 pub const MAX_TEXT_CHARACTERS: usize = 120;
@@ -113,12 +116,21 @@ pub(crate) struct SynthesisRequest {
 }
 
 /// An unpredictable, client-generated, per-reading identifier. Indices start at zero.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReadingPart {
     pub id: String,
     pub index: usize,
     pub count: usize,
+}
+
+impl ReadingPart {
+    pub fn is_valid(&self) -> bool {
+        self.id.len() == 32
+            && self.id.bytes().all(|c| c.is_ascii_hexdigit())
+            && (1..=MAX_READING_PARTS).contains(&self.count)
+            && self.index < self.count
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
@@ -145,6 +157,26 @@ pub(crate) struct SynthesizedAudio {
     pub wave_base64: String,
     pub revision: u64,
     pub voice: String,
+}
+
+/// Only block zero carries text. The first block of the first part may
+/// select the currently loaded revision. All subsequent requests must pin it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NextBlockRequest {
+    pub reading: ReadingPart,
+    pub block: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AudioBlock {
+    #[serde(flatten)]
+    pub audio: SynthesizedAudio,
+    pub more: bool,
 }
 
 pub fn valid_synthesis_speed(speed: f64) -> bool {

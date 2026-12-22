@@ -80,14 +80,13 @@ internal class AudioTurn(
     }
 }
 
-/** At most one part ahead of the device. An interruption also cancels the in-flight request. */
+/** Fetch one block ahead. Cancelling the turn cancels the in-flight pull. */
 internal suspend fun playReading(reading: SpeechReading, output: SpeechOutput) = coroutineScope {
-    val count = reading.partCount()
-    var part = async { reading.synthesizePart(0u) }
-    for (index in 0u until count) {
-        val audio = part.await()
-        if (index + 1u < count) part = async { reading.synthesizePart(index + 1u) }
+    var audio = reading.nextWave()
+    while (audio != null) {
+        val next = async { reading.nextWave() }
         output.play(audio)
+        audio = next.await()
     }
     output.drain()
 }

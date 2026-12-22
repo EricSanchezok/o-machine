@@ -11,7 +11,7 @@ pub mod wave;
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "client")]
-pub use client::SpeechClient;
+pub use client::{ReadingMode, SpeechClient, SpeechReader};
 
 #[cfg(feature = "host")]
 pub mod env;

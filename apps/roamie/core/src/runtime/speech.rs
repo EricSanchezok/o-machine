@@ -20,7 +20,10 @@ use crate::{
         voice::{SpeechAvailability, SpeechPlaybackState, SpeechRecognitionState},
     },
 };
-use om_ext_speech::{ACTIONS, INTERFACE, PreviewLanguage, ReadingPart, SpeechClient, SpeechState};
+use om_ext_speech::{
+    ACTIONS, INTERFACE, PreviewLanguage, ReadingMode, SYNTHESIZE_NEXT, SpeechClient, SpeechReader,
+    SpeechState,
+};
 use sdk::OMachineClient;
 
 /// Runtime facts for opening the microphone or starting playback. Looking up a
@@ -157,26 +160,34 @@ impl SessionHandle {
                 ))
             })
             .await?;
-        let utterances = split_for_reading(&parts.join("\n"))?;
-        let (namespace, revision) = self
+        let selected = &namespace;
+        let mode = self
             .control(|client| async move {
-                require_service(&client, &namespace).await?;
-                let status = SpeechClient::new(&client, &namespace)?.status().await?;
+                let service = require_service(&client, selected).await?;
+                if service
+                    .actions
+                    .iter()
+                    .any(|action| action == SYNTHESIZE_NEXT)
+                {
+                    return Ok(ReadingMode::Progressive);
+                }
+                let status = SpeechClient::new(&client, selected)?.status().await?;
                 if status.synthesis_state != SpeechState::Configured {
                     return Err(RoamieError::SpeechUnavailable.into());
                 }
-                Ok((namespace, status.revision))
+                Ok(ReadingMode::WholeParts {
+                    revision: status.revision,
+                })
             })
             .await?;
+        let utterances = split_for_reading(&parts.join("\n"), mode)?;
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        let reading_id = format!("{:032x}", u128::from_le_bytes(random));
         Ok(SpeechReading {
-            reading_id: format!("{:032x}", u128::from_le_bytes(random)),
             session: self.clone(),
-            namespace,
             operation,
-            revision,
-            utterances,
+            reader: SpeechReader::new(namespace, reading_id, utterances, mode)?,
             hands_free,
         })
     }
@@ -193,28 +204,31 @@ async fn require_service(
         .ok_or(RoamieError::StaleOperation.into())
 }
 
-/// An immutable, operation-scoped reading. The UI cannot pass arbitrary text for playback.
+/// A serial, operation-scoped reading. The device can pull audio for this
+/// message only. The same session must still own the playback after each pull.
 pub struct SpeechReading {
-    reading_id: String,
     session: SessionHandle,
-    namespace: String,
     operation: VoiceOperationId,
-    revision: u64,
-    utterances: Vec<String>,
+    reader: SpeechReader,
     pub hands_free: bool,
 }
 
 impl SpeechReading {
-    pub fn part_count(&self) -> usize {
-        self.utterances.len()
+    pub async fn next_wave(&mut self) -> RuntimeResult<Option<Vec<u8>>> {
+        if self.reader.is_finished() {
+            return Ok(None);
+        }
+        self.require_playback().await?;
+        let reader = &mut self.reader;
+        let wave = self
+            .session
+            .control(|client| async move { Ok(reader.next_wave(&client).await?) })
+            .await?;
+        self.require_playback().await?;
+        Ok(wave)
     }
 
-    pub async fn synthesize_part(&self, index: usize) -> RuntimeResult<Vec<u8>> {
-        let text = self
-            .utterances
-            .get(index)
-            .ok_or(RoamieError::InvalidTransition)?
-            .clone();
+    async fn require_playback(&self) -> RuntimeResult<()> {
         let operation = self.operation;
         self.session.call(move |session, _| {
             let playback = session.stored.chat()?.voice_snapshot().playback;
@@ -222,21 +236,6 @@ impl SpeechReading {
                 return Err(RoamieError::StaleOperation.into());
             }
             Ok(())
-        }).await?;
-        self.session
-            .control(|client| async move {
-                Ok(SpeechClient::new(&client, &self.namespace)?
-                    .synthesize(
-                        text,
-                        self.revision,
-                        Some(ReadingPart {
-                            id: self.reading_id.clone(),
-                            index,
-                            count: self.part_count(),
-                        }),
-                    )
-                    .await?)
-            })
-            .await
+        }).await
     }
 }

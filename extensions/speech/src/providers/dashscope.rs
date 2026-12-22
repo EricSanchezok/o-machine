@@ -7,6 +7,8 @@
 //! <https://help.aliyun.com/zh/model-studio/qwen-tts-api>
 //! <https://help.aliyun.com/zh/model-studio/qwen-tts-voice-list>
 
+pub(super) mod events;
+
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 
@@ -36,22 +38,25 @@ pub(super) fn recognition(client: &Client, model: &str, encoded: &str) -> Reques
         }))
 }
 
-pub(super) async fn synthesize(
-    client: &Client,
-    plan: &SynthesisPlan,
-    key: Option<&str>,
-    text: &str,
-) -> Result<Vec<u8>> {
-    let request = client
+pub(super) fn synthesis(client: &Client, plan: &SynthesisPlan, text: &str) -> RequestBuilder {
+    client
         .post(
             "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
         )
         .json(&json!({
             "model": plan.model,
             "input": {"text": text, "voice": plan.voice, "language_type":"Auto"}
-        }));
+        }))
+}
+
+pub(super) async fn synthesize(
+    client: &Client,
+    plan: &SynthesisPlan,
+    key: Option<&str>,
+    text: &str,
+) -> Result<Vec<u8>> {
     let response = send_json(
-        request,
+        synthesis(client, plan, text),
         key,
         wave::MAX_PLAYBACK_BYTES.div_ceil(3) * 4 + 16_384,
     )

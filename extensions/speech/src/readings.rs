@@ -12,7 +12,7 @@ use std::{
 
 use sdk::ExtensionHandlerError;
 
-use super::{MAX_READING_PARTS, ReadingPart, route::SynthesisPlan};
+use super::{ReadingPart, route::SynthesisPlan};
 
 const MAX_ACTIVE_READINGS: usize = 64;
 const MAX_READINGS_PER_ACTOR: usize = 8;
@@ -29,14 +29,14 @@ struct Reading {
     in_flight: Option<Arc<()>>,
 }
 
-#[derive(Default)]
-pub(super) struct ActiveReadings(Mutex<Vec<Reading>>);
+#[derive(Clone, Default)]
+pub(super) struct ActiveReadings(Arc<Mutex<Vec<Reading>>>);
 
 /// A dropped provider future retires its sequence. Ticket identity fences a late
 /// completion from a new reading even if a client reuses the same ID.
-pub(super) struct ReadingPartGuard<'a> {
+pub(super) struct ReadingPartGuard {
     pub(super) plan: SynthesisPlan,
-    readings: &'a ActiveReadings,
+    readings: ActiveReadings,
     ticket: Option<Arc<()>>,
 }
 
@@ -54,11 +54,11 @@ impl ActiveReadings {
         revision: u64,
         current_revision: u64,
         current_plan: Result<SynthesisPlan>,
-    ) -> Result<ReadingPartGuard<'_>> {
+    ) -> Result<ReadingPartGuard> {
         let Some(part) = part else {
             return Ok(ReadingPartGuard {
                 plan: current(revision, current_revision, current_plan?)?,
-                readings: self,
+                readings: self.clone(),
                 ticket: None,
             });
         };
@@ -72,11 +72,7 @@ impl ActiveReadings {
             .iter()
             .position(|reading| reading.actor == actor && reading.next.id == part.id)
             .map(|index| entries.remove(index));
-        if part.id.len() != 32
-            || !part.id.bytes().all(|c| c.is_ascii_hexdigit())
-            || !(1..=MAX_READING_PARTS).contains(&part.count)
-            || part.index >= part.count
-        {
+        if !part.is_valid() {
             return Err(ExtensionHandlerError::invalid_argument(
                 "Invalid reading part",
             ));
@@ -97,25 +93,21 @@ impl ActiveReadings {
         } else {
             return Err(stale());
         };
-        let ticket = if part.count > 1 {
-            make_room(&mut entries, actor)?;
-            let ticket = Arc::new(());
-            entries.push(Reading {
-                actor: actor.to_owned(),
-                next: part,
-                plan: plan.clone(),
-                revision,
-                last_activity: Instant::now(),
-                in_flight: Some(ticket.clone()),
-            });
-            Some(ticket)
-        } else {
-            None
-        };
+        // A one-part reading can itself span multiple audio blocks.
+        make_room(&mut entries, actor)?;
+        let ticket = Arc::new(());
+        entries.push(Reading {
+            actor: actor.to_owned(),
+            next: part,
+            plan: plan.clone(),
+            revision,
+            last_activity: Instant::now(),
+            in_flight: Some(ticket.clone()),
+        });
         Ok(ReadingPartGuard {
             plan,
-            readings: self,
-            ticket,
+            readings: self.clone(),
+            ticket: Some(ticket),
         })
     }
 }
@@ -142,7 +134,20 @@ fn make_room(entries: &mut Vec<Reading>, actor: &str) -> Result<()> {
     Ok(())
 }
 
-impl ReadingPartGuard<'_> {
+impl ReadingPartGuard {
+    pub(super) fn check_active(&self) -> Result<()> {
+        if let Some(ticket) = &self.ticket
+            && !self
+                .readings
+                .entries()?
+                .iter()
+                .any(|reading| reading.owns(ticket))
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
     pub(super) fn complete(mut self) -> Result<String> {
         if let Some(ticket) = self.ticket.take() {
             let mut entries = self.readings.entries()?;
@@ -163,7 +168,7 @@ impl ReadingPartGuard<'_> {
     }
 }
 
-impl Drop for ReadingPartGuard<'_> {
+impl Drop for ReadingPartGuard {
     fn drop(&mut self) {
         if let Some(ticket) = &self.ticket
             && let Ok(mut entries) = self.readings.entries()

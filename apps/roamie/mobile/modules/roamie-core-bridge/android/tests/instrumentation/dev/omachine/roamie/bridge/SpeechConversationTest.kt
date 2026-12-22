@@ -92,6 +92,8 @@ class SpeechConversationTest {
         }
         val endOfSpeech = elapsedRealtimeNanos()
         val transcript = recognize(session, speech, first.operationId, utterance)
+        val recognized = elapsedRealtimeNanos()
+        report("recognition_ms", (recognized - endOfSpeech) / 1_000_000)
         // A greeting may be omitted or punctuated differently. Require a phrase
         // from this preview, including words beyond the initial "Hello".
         val englishWords = transcript.lowercase().split(Regex("[^a-z]+")).toSet()
@@ -101,24 +103,25 @@ class SpeechConversationTest {
         assertTrue("English preview not recognized", englishMatches >= 2)
         session.submitTranscript(first.operationId, localId(), transcript)
         val play = effects.receive() as VoiceEffect.PlayReply
-        val response = session.prepareReading(speech, play.operationId).use { reading ->
+        val committed = elapsedRealtimeNanos()
+        report("transcript_to_reply_ms", (committed - recognized) / 1_000_000)
+        val interruption = session.prepareReading(speech, play.operationId).use { reading ->
             assertTrue(reading.handsFree())
-            reading.synthesizePart(0u)
-        }
-        assertTrue(response.size > 44)
-        report("end_to_first_wave_ms", (elapsedRealtimeNanos() - endOfSpeech) / 1_000_000)
-        val interruption = coroutineScope {
-            val firstOutput = CompletableDeferred<Long>()
-            SpeechOutput(forCall = true) { firstOutput.complete(elapsedRealtimeNanos()) }.use { output ->
-                val playback = launch(Dispatchers.IO) { output.play(response); output.drain() }
-                report("end_to_output_meter_ms", (firstOutput.await() - endOfSpeech) / 1_000_000)
-                assertTrue("No active playout to interrupt", playback.isActive)
-                detect(chinese, CaptureMode.BARGE_IN) {
-                    val onset = elapsedRealtimeNanos()
-                    output.stop()
-                    report("onset_to_stop_us", (elapsedRealtimeNanos() - onset) / 1_000)
-                    playback.join()
-                    session.voice(VoiceAction.SpeechDuringPlayback(play.operationId))
+            coroutineScope {
+                val firstOutput = CompletableDeferred<Long>()
+                SpeechOutput(forCall = true) { firstOutput.complete(elapsedRealtimeNanos()) }.use { output ->
+                    val playback = launch(Dispatchers.IO) { playReading(reading, output) }
+                    val outputAt = firstOutput.await()
+                    report("reply_to_output_meter_ms", (outputAt - committed) / 1_000_000)
+                    report("end_to_output_meter_ms", (outputAt - endOfSpeech) / 1_000_000)
+                    assertTrue("No active playout to interrupt", playback.isActive)
+                    detect(chinese, CaptureMode.BARGE_IN) {
+                        val onset = elapsedRealtimeNanos()
+                        output.stop()
+                        report("onset_to_stop_us", (elapsedRealtimeNanos() - onset) / 1_000)
+                        playback.cancelAndJoin()
+                        session.voice(VoiceAction.SpeechDuringPlayback(play.operationId))
+                    }
                 }
             }
         }

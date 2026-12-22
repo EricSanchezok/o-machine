@@ -42,14 +42,25 @@ Build `om-ext-speech` with default features disabled and the `client` feature. D
 | `status` | Empty object | Loaded revision, provider labels, model IDs, separate recognition and synthesis states, voice IDs, localized labels and optional speed. `configured` requires both directions. |
 | `recognize` | `wave_base64`, canonical mono PCM16 WAVE at 16 kHz, 100 ms to 30 s | Final non-empty `text` |
 | `synthesize` | `text` up to 120 characters, initial `revision`, optional `reading` | `wave_base64`, 24 kHz mono PCM16 WAVE up to 25 s, voice and revision |
+| `synthesize_next` (optional) | `reading`, zero-based `block`, `text` on block zero only, pinned `revision` after the first response | One canonical WAVE, voice, revision and `more` within this part |
 | `preview` | Advertised `voice`, `language` of `en` or `zh-Hans`, optional `revision` and supported `synthesis_speed` | Same audio format, fixed sample with no setting change |
 
 Use a fresh 32-hex-digit ID for each multi-part reading. Send `reading = {id, index, count}` in order from index zero with the original revision. Await each reply before sending the next part. The destination, model, voice and speed stay fixed for that reading. Each part uses the current credential. A stale sequence, failed synthesis, cancellation or continuation against a disabled or different destination requires starting over.
 
 The service admits three provider calls at once with a 28-second deadline per operation. A reading has at most 32 parts. Up to eight readings per actor and 64 in total may remain open. At capacity, a new reading can replace only the same actor's oldest idle reading. Idle readings expire after 90 seconds. A restart clears them all.
 
+### Progressive playback
+
+Keep the four required 1.1 actions for discovery. Only choose `ReadingMode::Progressive` if the selected instance also lists `synthesize_next`. Otherwise choose `ReadingMode::WholeParts` with the loaded status revision. [SpeechReader](src/client/reading.rs) takes the namespace, a fresh reading ID, the ordered text parts and that mode. Pull `next_wave` serially with the same authenticated client. Stop when it returns no audio. Discard the reader after an interruption or failure.
+
+The initial pull can omit the revision. Pass the returned revision on every later pull. While `more` is true, increment `block`, keep the same `reading` and omit text. When it is false, advance the part index and start the new part at block zero. Each part yields at most 32 nonempty blocks totaling at most 25 seconds. Only the original actor can advance. A waiting stream releases its response and provider slot after four idle seconds or the original 28-second deadline, whichever is earlier. Do not repeat a lost pull or fall back to a second provider call after submission.
+
+For the stock DashScope voice model, the [event reader](src/providers/dashscope/events.rs) accepts [streamed audio](https://help.aliyun.com/zh/model-studio/qwen-tts-api) and requires a successful terminal event. Custom DashScope models keep the download path. Compatible providers may supply an ordinary or streamed mono PCM16 WAVE at 24 kHz. Only the canonical header permits early playback. Extra metadata goes through complete-file validation. [Playback](src/providers/playback.rs) rewrites block lengths from actual samples and enforces the total across blocks.
+
+### Shared preferences
+
 For shared preferences, verify the supervised owner's redacted `ext.config.get` against the loaded revision. Patch only changed, editable `voice` and `synthesis_speed` fields. Read back both saved and active revisions. A stored setting can precede its effective version. The host has no conditional write. Report observable conflicts and reload instead of retrying writes automatically.
 
 ## Verification
 
-Run `cargo test -p om-ext-speech --all-features`. The [HTTP fixture](tests/integration/compatible.rs) exercises both operations without external services. The ignored `mandarin_and_english_round_trip` test uses two synthetic phrases, incurs usage and needs a process-scoped DashScope test credential. See [the acceptance contract](../../docs/specs/0056-speech-providers.md) for client coverage.
+Run `cargo test -p om-ext-speech --all-features`. The [HTTP fixture](tests/integration/compatible.rs) exercises both operations without external services. The [progressive tests](tests/integration/progressive.rs) withhold the end of the waveform until the first block is playable, then verify every sample. The ignored `mandarin_and_english_round_trip` and `progressive_mandarin_and_english` tests use synthetic phrases, incur usage and need a process-scoped DashScope test credential. See [the acceptance contract](../../docs/specs/0056-speech-providers.md) for client coverage.

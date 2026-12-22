@@ -145,7 +145,7 @@ adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.Phot
 
 The optional [live speech check](tests/e2e/android_speech.py) uses the same test APK. Point `om` at a disposable OMS with a single Speech service. Reverse its port and pipe a short-lived full-plane invitation to the runner. Keep production credentials, invitations and recordings out of test assets.
 
-Use `--preview-only` to check the selected voice, audio format and unchanged revision with synthesis alone. Omit the flag to test the complete conversation with a bilingual voice, recognition and a working model. The two fixed preview phrases and a synthetic turn use provider quota. The full runner requires measurements for both recognition passes, playback and interruption. A skipped test cannot satisfy it.
+Use `--preview-only` to check the selected voice, audio format and unchanged revision with synthesis alone. Omit the flag to test the complete conversation with a bilingual voice, recognition and a working model. The two fixed preview phrases and a synthetic turn use provider quota. The full runner requires both recognition passes and separate timings from the speech end signal to recognition, transcript to committed reply, and reply to the first output meter. It measures the detection interval separately from the local stop after detection. A meter does not measure physical sound. Use the same fixed reply when comparing negotiated and whole-part services. A skipped test cannot satisfy it.
 
 ```sh
 adb -s "$serial" reverse tcp:49372 tcp:49372

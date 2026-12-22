@@ -4656,6 +4656,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "futures-util",
  "host",
  "proto",
  "reqwest 0.13.5",

@@ -7,6 +7,8 @@
 pub(super) mod compatible;
 pub(super) mod dashscope;
 mod download;
+mod playback;
+pub(crate) use playback::Playback;
 
 use std::time::Duration;
 
@@ -19,6 +21,8 @@ use crate::{
     route::{Destination, SynthesisPlan},
     wave,
 };
+
+pub(crate) const PROVIDER_TIMEOUT: Duration = Duration::from_secs(28);
 
 type Result<T> = std::result::Result<T, ExtensionHandlerError>;
 
@@ -102,7 +106,8 @@ impl Providers {
         let audio = match &plan.destination {
             Destination::DashScope => dashscope::synthesize(client, plan, key, text).await?,
             Destination::OpenAiCompatible(base) => {
-                compatible::synthesize(client, base, plan, key, text).await?
+                let request = compatible::synthesis(client, base, plan, text)?;
+                send(request, key, wave::MAX_PLAYBACK_BYTES).await?
             }
         };
         wave::normalize_download(&audio).map_err(|_| invalid_response())
@@ -115,15 +120,16 @@ async fn send_json(request: RequestBuilder, key: Option<&str>, limit: usize) -> 
 }
 
 async fn send(request: RequestBuilder, key: Option<&str>, limit: usize) -> Result<Vec<u8>> {
+    let response = open(request, key, limit).await?;
+    bounded_body(response, limit).await
+}
+
+async fn open(request: RequestBuilder, key: Option<&str>, limit: usize) -> Result<Response> {
     let request = match key {
         Some(token) => request.bearer_auth(token),
         None => request,
     };
     let response = request.send().await.map_err(|_| unavailable())?;
-    bounded_body(response, limit).await
-}
-
-async fn bounded_body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     match response.status().as_u16() {
         200 => {}
         401 | 403 => {
@@ -146,6 +152,10 @@ async fn bounded_body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     {
         return Err(invalid_response());
     }
+    Ok(response)
+}
+
+async fn bounded_body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
         if chunk.len() > limit - bytes.len() {

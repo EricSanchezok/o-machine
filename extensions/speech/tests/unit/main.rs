@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 mod configuration;
+mod dashscope_events;
 mod provider_and_wave;
 mod readings;
 
@@ -19,7 +20,10 @@ fn installed_instance_uses_its_own_namespace() -> TestResult {
         .map_err(|e| e.message)?;
     let registration = service.registration();
     assert_eq!(registration.control_services[0].namespace, "studio-voice");
-    assert_eq!(registration.control_services[0].actions.len(), 4);
+    let actions = &registration.control_services[0].actions;
+    let advertised = |name: &str| actions.iter().any(|action| action.name == name);
+    assert!(om_ext_speech::ACTIONS.into_iter().all(advertised));
+    assert!(advertised(om_ext_speech::SYNTHESIZE_NEXT));
     Ok(())
 }
 

@@ -6,12 +6,12 @@
 //! gets the speaker moving while the next phrase synthesizes.
 
 use super::{RoamieError, RuntimeError, RuntimeResult};
-use om_ext_speech::{MAX_READING_PARTS, MAX_TEXT_CHARACTERS};
+use om_ext_speech::{MAX_READING_PARTS, MAX_TEXT_CHARACTERS, ReadingMode};
 
 const OPENING_WEIGHT: usize = 48;
 const MIN_CLAUSE_WEIGHT: usize = 12;
 
-pub fn split_for_reading(text: &str) -> RuntimeResult<Vec<String>> {
+pub fn split_for_reading(text: &str, mode: ReadingMode) -> RuntimeResult<Vec<String>> {
     let mut remaining = text.trim();
     if remaining.is_empty() {
         return Err(RoamieError::EmptyMessage.into());
@@ -26,9 +26,13 @@ pub fn split_for_reading(text: &str) -> RuntimeResult<Vec<String>> {
         remaining = remaining[end..].trim_start();
     }
 
+    // A streaming provider can start speaking without an extra request.
     // Never shrink the original reading budget to buy a quicker first sound.
     // Leave short answers and the last available slot alone.
-    if parts.len() < MAX_READING_PARTS && weight(&parts[0]) > OPENING_WEIGHT {
+    if matches!(mode, ReadingMode::WholeParts { .. })
+        && parts.len() < MAX_READING_PARTS
+        && weight(&parts[0]) > OPENING_WEIGHT
+    {
         let first = &parts[0];
         let end = phrase_boundary(first, OPENING_WEIGHT);
         let tail = first[end..].trim_start();

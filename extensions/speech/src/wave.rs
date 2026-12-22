@@ -129,10 +129,46 @@ pub fn normalize_download(bytes: &[u8]) -> Result<Vec<u8>, InvalidWave> {
     if cursor != bytes.len() || samples.is_empty() || !samples.len().is_multiple_of(2) {
         return Err(InvalidWave);
     }
+    playback_wave(samples)
+}
+
+/// Apply the canonical header to actual samples, never to a provider-supplied length.
+#[cfg(feature = "host")]
+pub(crate) fn playback_wave(samples: &[u8]) -> Result<Vec<u8>, InvalidWave> {
+    if samples.is_empty()
+        || !samples.len().is_multiple_of(2)
+        || samples.len() > MAX_PLAYBACK_BYTES - HEADER_BYTES
+    {
+        return Err(InvalidWave);
+    }
     let mut wave = Vec::with_capacity(HEADER_BYTES + samples.len());
     wave.extend_from_slice(&header(PLAYBACK_RATE, samples.len())?);
     wave.extend_from_slice(samples);
     Ok(wave)
+}
+
+/// Only the exact PCM layout can be played incrementally. Files with metadata
+/// or another header layout go through whole-file validation instead.
+#[cfg(feature = "host")]
+pub(crate) fn stream_length(bytes: &[u8]) -> Result<Option<usize>, InvalidWave> {
+    let prefix = bytes.get(..HEADER_BYTES).ok_or(InvalidWave)?;
+    let declared = length_at(prefix, 4)?;
+    let samples = length_at(prefix, 40)?;
+    let expected = header(PLAYBACK_RATE, 0)?;
+    if prefix[..4] != expected[..4] || prefix[8..40] != expected[8..40] {
+        return Err(InvalidWave);
+    }
+    if samples >= 0x7fff_0000 && declared >= 0x7fff_0000 {
+        return Ok(None);
+    }
+    if samples == 0
+        || !samples.is_multiple_of(2)
+        || samples > MAX_PLAYBACK_BYTES - HEADER_BYTES
+        || declared != samples + 36
+    {
+        return Err(InvalidWave);
+    }
+    Ok(Some(samples + HEADER_BYTES))
 }
 
 #[cfg(feature = "host")]

@@ -8,7 +8,7 @@ mod route;
 #[path = "../../src/readings.rs"]
 mod sequence;
 
-use om_ext_speech::{MAX_READING_PARTS, ReadingPart};
+use om_ext_speech::ReadingPart;
 use route::{Destination, SynthesisPlan};
 use sequence::ActiveReadings;
 
@@ -89,8 +89,10 @@ fn overlapping_requests_cannot_revive_an_aborted_reading_or_advance_its_replacem
     let first = readings
         .begin_part("phone", Some(part(2, 0)), 1, 1, Ok(plan("Cherry")))
         .map_err(|e| e.message)?;
+    assert!(first.check_active().is_ok());
     assert!(synthesize(&readings, "phone", 2, 1).is_err());
     synthesize(&readings, "phone", 2, 0)?;
+    assert!(first.check_active().is_err());
     assert!(first.complete().is_err());
     synthesize(&readings, "phone", 2, 1)?;
     Ok(())

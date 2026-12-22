@@ -12,8 +12,8 @@ use reqwest::{
 };
 use serde_json::json;
 
-use super::{Result, send, unavailable};
-use crate::{route::SynthesisPlan, wave};
+use super::{Result, unavailable};
+use crate::route::SynthesisPlan;
 
 pub(crate) fn base_url(input: &str) -> Option<Url> {
     let (scheme, rest) = input.split_once("://")?;
@@ -67,13 +67,12 @@ pub(super) fn recognition(
         .multipart(form))
 }
 
-pub(super) async fn synthesize(
+pub(super) fn synthesis(
     client: &Client,
     base: &Url,
     plan: &SynthesisPlan,
-    key: Option<&str>,
     text: &str,
-) -> Result<Vec<u8>> {
+) -> Result<RequestBuilder> {
     let mut body = json!({
         "model": plan.model,
         "voice": plan.voice,
@@ -85,8 +84,7 @@ pub(super) async fn synthesize(
     {
         body["speed"] = json!(speed);
     }
-    let request = client
+    Ok(client
         .post(base.join("audio/speech").map_err(|_| unavailable())?)
-        .json(&body);
-    send(request, key, wave::MAX_PLAYBACK_BYTES).await
+        .json(&body))
 }

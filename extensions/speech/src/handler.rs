@@ -2,10 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use std::time::Duration;
+mod progressive;
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use progressive::PendingPlaybacks;
 use proto::{
     ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, InterfaceContract, Value,
     actor::Actor, event::Source, permissions::resolve_extension_control_namespace,
@@ -20,10 +23,10 @@ use crate::{
     config::{self, Route, Synthesis},
     contract::{
         ACTIONS, INTERFACE, MAX_TEXT_CHARACTERS, PREVIEW, PreviewLanguage, PreviewRequest,
-        RECOGNIZE, RecognitionRequest, STATUS, SYNTHESIZE, SynthesisRequest, SynthesizedAudio,
-        Transcript, valid_utterance,
+        RECOGNIZE, RecognitionRequest, STATUS, SYNTHESIZE, SYNTHESIZE_NEXT, SynthesisRequest,
+        SynthesizedAudio, Transcript, valid_utterance,
     },
-    providers::Providers,
+    providers::{PROVIDER_TIMEOUT, Providers},
     readings::ActiveReadings,
     wave,
 };
@@ -34,7 +37,8 @@ pub struct SpeechService {
     source: Source,
     namespace: String,
     providers: Providers,
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
+    pending: PendingPlaybacks,
     readings: ActiveReadings,
 }
 
@@ -46,7 +50,8 @@ impl SpeechService {
             source,
             namespace,
             providers: Providers::new()?,
-            permits: Semaphore::new(3),
+            permits: Arc::new(Semaphore::new(3)),
+            pending: PendingPlaybacks::default(),
             readings: ActiveReadings::default(),
         })
     }
@@ -79,7 +84,8 @@ impl SpeechService {
                 "Speech requires authenticated Control access",
             ));
         };
-        if namespace != self.namespace || !ACTIONS.contains(&action) {
+        if namespace != self.namespace || !(ACTIONS.contains(&action) || action == SYNTHESIZE_NEXT)
+        {
             return Err(ExtensionHandlerError::not_found("Unknown Speech operation"));
         }
         if action == STATUS {
@@ -88,12 +94,17 @@ impl SpeechService {
             }
             return encode(config::status(config));
         }
+        if action == SYNTHESIZE_NEXT {
+            return self
+                .synthesize_next(&actor.label(), decode(payload)?, config)
+                .await;
+        }
         let _permit = self
             .permits
             .try_acquire()
             .map_err(|_| ExtensionHandlerError::unavailable("Speech is busy"))?;
         tokio::time::timeout(
-            Duration::from_secs(28),
+            PROVIDER_TIMEOUT,
             self.perform(action, payload, config, &actor.label()),
         )
         .await
@@ -238,14 +249,15 @@ fn actions() -> Vec<ControlActionSpec> {
             "wave_base64": {"type": "string", "maxLength": wave::MAX_CAPTURE_BYTES.div_ceil(3) * 4}
         }),
     );
-    let reading = schema(
+    let mut reading = schema(
         &["id", "index", "count"],
         json!({
-            "id": {"type": "string", "pattern": "^[0-9a-fA-F]{32}$"},
-            "index": {"type": "integer", "minimum": 0, "maximum": crate::MAX_READING_PARTS - 1},
-            "count": {"type": "integer", "minimum": 1, "maximum": crate::MAX_READING_PARTS}
+            "id": {"type": "string", "pattern": "^[0-9a-fA-F]{32}$", "description": "Fresh random identifier shared by every part of one reading."},
+            "index": {"type": "integer", "minimum": 0, "maximum": crate::MAX_READING_PARTS - 1, "description": "Zero-based part in the reading."},
+            "count": {"type": "integer", "minimum": 1, "maximum": crate::MAX_READING_PARTS, "description": "Total parts in the reading."}
         }),
     );
+    reading["description"] = json!("The original reading identifier and part position.");
     let synthesis = schema(
         &["text", "revision"],
         json!({
@@ -283,6 +295,16 @@ fn actions() -> Vec<ControlActionSpec> {
             "Synthesize one utterance using the loaded voice",
         )
         .with_input_schema(synthesis),
+        ControlActionSpec::new(
+            SYNTHESIZE_NEXT,
+            "Read one audio block. Send text only for block zero of each part. While more is true request the next block with the returned revision. Never replay a lost request.",
+        )
+        .with_input_schema(schema(&["reading", "block"], json!({
+            "reading": reading,
+            "block": {"type": "integer", "minimum": 0, "maximum": crate::MAX_BLOCKS_PER_PART - 1, "description": "Zero-based audio block within this part."},
+            "text": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT_CHARACTERS, "description": "The part to read, only on block zero."},
+            "revision": {"type": "integer", "minimum": 0, "description": "Loaded revision from the first response. Only the very first request may omit it."}
+        }))),
         ControlActionSpec::new(PREVIEW, "Hear a sample without changing the shared voice")
             .with_input_schema(preview),
     ]

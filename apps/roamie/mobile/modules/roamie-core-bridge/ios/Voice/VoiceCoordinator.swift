@@ -357,18 +357,14 @@ final class VoiceCoordinator {
         }
     }
 
-    /// Fetch one part ahead of playout. Exiting the group cancels any pending part.
+    /// Fetch one block ahead. Leaving the scope cancels the pending pull.
     private func playReading(_ reading: SpeechReading, turn: VoiceTurn) async throws {
-        let count = reading.partCount()
-        guard count > 0 else { throw HostFailure.audioFailure }
-        try await withThrowingTaskGroup(of: Data.self) { parts in
-            parts.addTask { try await reading.synthesizePart(index: 0) }
-            for index in 0..<count {
-                try Task.checkCancellation()
-                guard let wave = try await parts.next() else { throw HostFailure.audioFailure }
-                if index + 1 < count { parts.addTask { try await reading.synthesizePart(index: index + 1) } }
-                try await play(wave, turn: turn)
-            }
+        var pending = try await reading.nextWave()
+        while let wave = pending {
+            try Task.checkCancellation()
+            async let next = reading.nextWave()
+            try await play(wave, turn: turn)
+            pending = try await next
         }
     }
 

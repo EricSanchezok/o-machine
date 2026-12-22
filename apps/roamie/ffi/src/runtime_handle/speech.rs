@@ -4,27 +4,33 @@
 
 //! Native-only audio transfers. The JavaScript boundary receives settings and meter levels.
 
-use crate::{BridgeError, SessionHandle, executor::execute, types::ResolvedSpeech};
+use crate::{
+    BridgeError, SessionHandle,
+    executor::{Cursor, execute},
+    types::ResolvedSpeech,
+};
 use o_machine_roamie_core::{RoamieError, runtime};
 use std::sync::Arc;
 
 #[derive(uniffi::Object)]
 pub struct SpeechReading {
-    reading: runtime::SpeechReading,
+    cursor: Arc<Cursor<runtime::SpeechReading>>,
+    hands_free: bool,
 }
 
 #[uniffi::export]
 impl SpeechReading {
-    pub fn part_count(&self) -> u32 {
-        u32::try_from(self.reading.part_count()).unwrap_or_default()
-    }
-
     pub fn hands_free(&self) -> bool {
-        self.reading.hands_free
+        self.hands_free
     }
 
-    pub async fn synthesize_part(self: Arc<Self>, index: u32) -> Result<Vec<u8>, BridgeError> {
-        execute(async move { self.reading.synthesize_part(index as usize).await }).await
+    pub async fn next_wave(self: Arc<Self>) -> Result<Option<Vec<u8>>, BridgeError> {
+        execute(async move {
+            self.cursor
+                .read(async |reading| reading.next_wave().await)
+                .await
+        })
+        .await
     }
 }
 
@@ -94,7 +100,10 @@ impl SessionHandle {
             let reading = session
                 .prepare_reading(namespace, operation_id.try_into()?)
                 .await?;
-            Ok(Arc::new(SpeechReading { reading }))
+            Ok(Arc::new(SpeechReading {
+                hands_free: reading.hands_free,
+                cursor: Cursor::new(reading),
+            }))
         })
         .await
     }

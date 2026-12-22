@@ -47,7 +47,8 @@ tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true
-tokio = { workspace = true, features = ["full"] }
+futures-util.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
 toml.workspace = true
 
 [lints]

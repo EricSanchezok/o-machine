@@ -13,6 +13,7 @@ PACKAGE = "dev.omachine.roamie.bridge.test"
 INVITATION = "cache/speech-test-invitation"
 REQUIRED = {
     "english_keywords", "mandarin_keywords", "end_to_output_meter_ms",
+    "recognition_ms", "transcript_to_reply_ms", "reply_to_output_meter_ms",
     "HANDS_FREE_attack_ms", "BARGE_IN_attack_ms", "onset_to_stop_us",
 }
 
