@@ -7,7 +7,7 @@
 //! - Upcall #3 (`Hook`): `BeforeInfer` named hooks `recall_self`, `recall_shared`, `recall_bot`
 //! - Upcall #4 (`Signal`): `Events` (coreference + debounce extension), `Turns` (Foreground Warm
 //!   Path debounce), & `Bots` (`BotMetaCache` invalidation + milestone ingestion)
-//! - Upcall #5 (`Control`): 16 live `memory.*` RPCs including `test_config`, `search(explain)`, `acl.*`, `dream`, `models`, `export`, `graph`, `entity.list`, and `episode.list`
+//! - Upcall #5 (`Control`): 18 live `memory.*` RPCs including `test_config`, `search(explain)`, `acl.*`, `dream`, `models`, `model.{set,delete}`, `export`, `graph`, `entity.list`, and `episode.list`
 //! - Live hot configuration reconciliation via `on_config_changed`.
 
 use std::fmt::Write as _;
@@ -26,7 +26,7 @@ use proto::hook::{
     BeforeInferOutput, BeforeInferPayload, HookFailurePolicy, HookInput, HookMeta, HookOutput,
     HookPoint,
 };
-use proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION;
+use proto::runtime::{MAX_SLOT_BYTES_PER_EXTENSION, MAX_SLOTS_PER_EXTENSION, StaticSlot};
 use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
 use proto::time::{format_utc_date, format_utc_rfc3339, parse_utc_date_or_rfc3339_ms};
 use proto::wire::ExtensionRegistration;
@@ -47,25 +47,31 @@ use crate::config::MemoryRuntimeConfig;
 use crate::contract::{
     BANK_SELF_PRIVATE, CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_DREAM,
     CONTROL_ENTITY_LIST, CONTROL_EPISODE_LIST, CONTROL_EXPORT, CONTROL_FORGET, CONTROL_GRAPH,
-    CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER, CONTROL_SEARCH,
-    CONTROL_STATUS, CONTROL_TEST_CONFIG, EmbedderMode, HOOK_RECALL_BOT, HOOK_RECALL_SELF,
-    HOOK_RECALL_SHARED, MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest,
+    CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODEL_DELETE, CONTROL_MODEL_SET, CONTROL_MODELS,
+    CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG,
+    DEFAULT_MENTAL_MODEL_SLOT_BYTES, EmbedderMode, HOOK_RECALL_BOT, HOOK_RECALL_SELF,
+    HOOK_RECALL_SHARED, MAX_MENTAL_MODEL_PROMPT_BYTES, MEMORY_CAPABILITY_GROUP,
+    MEMORY_CONTROL_NAMESPACE, MIN_MENTAL_MODEL_SLOT_BYTES, MemoryAclGetRequest,
     MemoryAclGetResponse, MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse,
     MemoryConfigTestReport, MemoryDreamRequest, MemoryEntityListRequest, MemoryEpisodeListRequest,
     MemoryError, MemoryExportRequest, MemoryForgetRequest, MemoryForgetResponse,
     MemoryGraphRequest, MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest,
-    MemoryModelsResponse, MemoryOrigin, MemoryRememberRequest, MemoryRememberResponse,
-    MemorySearchRequest, MemoryStatusReport, ProviderStatus, RerankerMode, Result,
-    SIGNAL_DREAM_COMPLETED, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, TOOL_DRILL_DOWN,
-    TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
+    MemoryModelDeleteRequest, MemoryModelDeleteResponse, MemoryModelSetRequest,
+    MemoryModelSetResponse, MemoryModelsResponse, MemoryOrigin, MemoryRememberRequest,
+    MemoryRememberResponse, MemorySearchRequest, MemoryStatusReport, MentalModelRecord,
+    ProviderStatus, RerankerMode, Result, SIGNAL_DREAM_COMPLETED, SIGNAL_FORGOTTEN,
+    SIGNAL_INGESTED, SIGNAL_UPDATED, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
+    validate_mental_model_slug,
 };
-use crate::dream::{Dreamer, DreamerInit, GatewaySlotPublisher, SlotPublisher};
+use crate::dream::{
+    Dreamer, DreamerInit, GatewaySlotPublisher, SlotPublisher, clamp_markdown_bytes,
+};
 use crate::embed::{Embedder, Reranker};
 use crate::export::export_memory_markdown;
 use crate::model::{LocalOnnxEmbedder, LocalOnnxReranker, ModelRuntimeCoordinator};
 use crate::observer::{GatewayTextGenerator, TextGenerator, WarmObserver, WarmObserverInit};
 use crate::recall::{RecallEngine, RecallQuery, pack_recalled_memory_xml};
-use crate::util::{current_unix_ms, format_utc_datetime};
+use crate::util::{current_unix_ms, format_utc_datetime, sha256_hex};
 
 const BEFORE_INFER_HOOK_TIMEOUT_MS: u64 = 2_000;
 const BEFORE_INFER_EMBED_TIMEOUT: Duration = Duration::from_millis(800);
@@ -94,6 +100,12 @@ pub struct MemoryManagerInit {
     pub observer: Option<Arc<WarmObserver>>,
     /// Optional non-blocking Cold Path sleep-time `Dreamer` (`Some` in production).
     pub dreamer: Option<Arc<Dreamer>>,
+    /// Optional kernel `StaticSlot` publisher used by `memory.model.{set,delete}` for synchronous
+    /// slot updates and deletion (`Some` in production).
+    pub slots: Option<Arc<dyn SlotPublisher>>,
+    /// Optional shared lock serializing `memory.model.{set,delete}` against `Dreamer` Stage 3
+    /// commits (defaults to a fresh lock when `None`).
+    pub model_sync_lock: Option<Arc<tokio::sync::Mutex<()>>>,
     /// Standalone fallback configuration used only when host declarative config is unavailable.
     pub fallback_config: MemoryRuntimeConfig,
 }
@@ -162,6 +174,8 @@ pub struct MemoryManager {
     coordinator: Option<Arc<ModelRuntimeCoordinator>>,
     observer: Option<Arc<WarmObserver>>,
     dreamer: Option<Arc<Dreamer>>,
+    slots: Option<Arc<dyn SlotPublisher>>,
+    model_sync_lock: Arc<tokio::sync::Mutex<()>>,
     touch_worker: AccessTouchWorker,
     acl: Arc<BankAclResolver>,
     recall: Arc<RecallEngine>,
@@ -203,6 +217,10 @@ impl MemoryManager {
             coordinator: init.coordinator,
             observer: init.observer,
             dreamer: init.dreamer,
+            slots: init.slots,
+            model_sync_lock: init
+                .model_sync_lock
+                .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(()))),
             touch_worker,
             acl: init.acl,
             recall,
@@ -241,6 +259,7 @@ impl MemoryManager {
         let generator: Arc<dyn TextGenerator> =
             Arc::new(GatewayTextGenerator::new(omachine.clone()));
         let slots: Arc<dyn SlotPublisher> = Arc::new(GatewaySlotPublisher::new(omachine.clone()));
+        let model_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
         let observer = Arc::new(WarmObserver::spawn(WarmObserverInit {
             omachine: omachine.clone(),
             own_source_id: own_source_id.clone(),
@@ -257,9 +276,10 @@ impl MemoryManager {
             backend: Arc::clone(&backend),
             embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
             generator,
-            slots,
+            slots: Arc::clone(&slots),
             observer: Some(Arc::clone(&observer)),
             coordinator: Some(Arc::clone(&coordinator)),
+            model_sync_lock: Some(Arc::clone(&model_sync_lock)),
             initial_config: fallback_config.clone(),
         }));
         Self::new(MemoryManagerInit {
@@ -272,6 +292,8 @@ impl MemoryManager {
             acl,
             observer: Some(observer),
             dreamer: Some(dreamer),
+            slots: Some(slots),
+            model_sync_lock: Some(model_sync_lock),
             fallback_config,
         })
     }
@@ -406,7 +428,7 @@ surface: proto::InvocationSurface::Direct,
                         "type": "object",
                         "properties": {
                             "content": { "type": "string", "description": "Self-contained narrative statement with resolved names and dates" },
-                            "bank": { "type": "string", "description": "Optional target hierarchical bank path (e.g. 'self/private', 'self/prefs', 'self/projects/<name>', 'work/<team>', 'share/<topic>')" },
+                            "bank": { "type": "string", "description": "Optional target hierarchical bank path (e.g. 'self/private', 'self/prefs', 'peer/<name>', 'self/projects/<name>', 'work/<team>', 'share/<topic>')" },
                             "kind": { "type": "string", "enum": ["world", "experience", "observation"], "default": "world", "description": "'world' for objective facts/state, 'experience' for preferences/decisions/outcomes, 'observation' for synthesized patterns" },
                             "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional concise lowercase tags for filtering" },
                             "entities": { "type": "array", "items": { "type": "string" }, "description": "Optional canonical entity names (people, projects, services) linked in memory" },
@@ -492,7 +514,7 @@ requires: Vec::new(),
         ]
     }
 
-    /// Declares the self-described `memory.*` Control Plane service (`16` live actions).
+    /// Declares the self-described `memory.*` Control Plane service (`18` live actions).
     #[must_use]
     pub fn control_services() -> Vec<ControlServiceSpec> {
         let mut spec = ControlServiceSpec::new(MEMORY_CONTROL_NAMESPACE)
@@ -547,6 +569,14 @@ requires: Vec::new(),
                     ControlActionSpec::new(
                         CONTROL_MODELS,
                         "List standing compiled mental models, dirty flags, and StaticSlot byte utilization",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_MODEL_SET,
+                        "Create or update a standing mental model definition and per-model StaticSlot byte budget",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_MODEL_DELETE,
+                        "Delete a standing mental model and remove its projected kernel StaticSlot",
                     ),
                     ControlActionSpec::new(
                         CONTROL_EXPORT,
@@ -1236,9 +1266,144 @@ requires: Vec::new(),
     async fn handle_control_models(&self) -> Result<Value> {
         let models = self.backend.list_mental_models().await?;
         let total_slot_bytes: usize = models.iter().map(|m| m.compiled_md.len()).sum();
+        let reserved_slot_bytes: usize = models.iter().map(|m| m.max_bytes).sum();
         encode_json(&MemoryModelsResponse {
             models,
             total_slot_bytes,
+            reserved_slot_bytes,
+            max_slot_bytes: MAX_SLOT_BYTES_PER_EXTENSION,
+        })
+    }
+
+    async fn handle_control_model_set(&self, payload: Value) -> Result<Value> {
+        let req: MemoryModelSetRequest = decode_args(CONTROL_MODEL_SET, payload)?;
+        let slug = req.slug.trim().to_owned();
+        validate_mental_model_slug(&slug)?;
+
+        let _guard = self.model_sync_lock.lock().await;
+        let existing_models = self.backend.list_mental_models().await?;
+        let existing = existing_models.iter().find(|m| m.slug == slug);
+
+        let bank_pattern = match req.bank_pattern.as_deref() {
+            Some(pat) => pat.trim().to_owned(),
+            None => existing.map(|m| m.bank_pattern.clone()).ok_or_else(|| {
+                MemoryError::InvalidArgument(
+                    "missing required field 'bank_pattern' when creating a new mental model"
+                        .to_owned(),
+                )
+            })?,
+        };
+        validate_bank_pattern(&bank_pattern)?;
+
+        let query_prompt = match req.query_prompt.as_deref() {
+            Some(prompt) => prompt.trim().to_owned(),
+            None => existing.map(|m| m.query_prompt.clone()).ok_or_else(|| {
+                MemoryError::InvalidArgument(
+                    "missing required field 'query_prompt' when creating a new mental model"
+                        .to_owned(),
+                )
+            })?,
+        };
+        if query_prompt.is_empty() || query_prompt.len() > MAX_MENTAL_MODEL_PROMPT_BYTES {
+            return Err(MemoryError::InvalidArgument(format!(
+                "mental model 'query_prompt' must be 1..={MAX_MENTAL_MODEL_PROMPT_BYTES} non-whitespace UTF-8 bytes"
+            )));
+        }
+
+        let exposure = req
+            .exposure
+            .or_else(|| existing.map(|m| m.exposure))
+            .unwrap_or(AgentExposure::Foreground);
+        let max_bytes = req
+            .max_bytes
+            .or_else(|| existing.map(|m| m.max_bytes))
+            .unwrap_or(DEFAULT_MENTAL_MODEL_SLOT_BYTES);
+        if !(MIN_MENTAL_MODEL_SLOT_BYTES..=MAX_SLOT_BYTES_PER_EXTENSION).contains(&max_bytes) {
+            return Err(MemoryError::InvalidArgument(format!(
+                "mental model 'max_bytes' ({max_bytes}) must be within {MIN_MENTAL_MODEL_SLOT_BYTES}..={MAX_SLOT_BYTES_PER_EXTENSION}"
+            )));
+        }
+
+        let next_count = existing_models
+            .len()
+            .saturating_add(usize::from(existing.is_none()));
+        if next_count > MAX_SLOTS_PER_EXTENSION {
+            return Err(MemoryError::InvalidArgument(format!(
+                "standing mental models ({next_count}) would exceed kernel quota of {MAX_SLOTS_PER_EXTENSION} slots"
+            )));
+        }
+        let other_bytes: usize = existing_models
+            .iter()
+            .filter(|m| m.slug != slug)
+            .map(|m| m.max_bytes)
+            .sum();
+        let projected_reserved = other_bytes.saturating_add(max_bytes);
+        if projected_reserved > MAX_SLOT_BYTES_PER_EXTENSION {
+            return Err(MemoryError::InvalidArgument(format!(
+                "total reserved mental model budget ({projected_reserved} bytes) exceeds extension StaticSlot quota of {MAX_SLOT_BYTES_PER_EXTENSION} bytes (other models reserve {other_bytes} bytes; shrink another model's max_bytes or delete an unused model first)"
+            )));
+        }
+
+        let (candidate, slot_action) = build_model_set_transition(
+            slug,
+            bank_pattern,
+            exposure,
+            query_prompt,
+            max_bytes,
+            existing,
+        );
+
+        if let Some(ref slots) = self.slots {
+            match slot_action {
+                SlotSyncAction::None => {}
+                SlotSyncAction::Delete => {
+                    let _ = slots.delete_slot(&candidate.slug).await?;
+                }
+                SlotSyncAction::Put(ref slot) => {
+                    slots.put_slot(slot).await?;
+                }
+            }
+        }
+
+        let outcome = self.backend.upsert_mental_model(&candidate).await?;
+        encode_json(&MemoryModelSetResponse {
+            model: outcome.model,
+            created: outcome.created,
+            reserved_slot_bytes: outcome.reserved_slot_bytes,
+            max_slot_bytes: MAX_SLOT_BYTES_PER_EXTENSION,
+        })
+    }
+
+    async fn handle_control_model_delete(&self, payload: Value) -> Result<Value> {
+        let req: MemoryModelDeleteRequest = decode_args(CONTROL_MODEL_DELETE, payload)?;
+        let slug = req.slug.trim().to_owned();
+        validate_mental_model_slug(&slug)?;
+
+        let _guard = self.model_sync_lock.lock().await;
+        let existing = self.backend.get_mental_model(&slug).await?;
+        let (deleted, slot_deleted) = if existing.is_some() {
+            let slot_removed = if let Some(ref slots) = self.slots {
+                slots.delete_slot(&slug).await?
+            } else {
+                false
+            };
+            let row_removed = self.backend.delete_mental_model(&slug).await?;
+            (row_removed, slot_removed)
+        } else {
+            (false, false)
+        };
+        let reserved_slot_bytes: usize = self
+            .backend
+            .list_mental_models()
+            .await?
+            .iter()
+            .map(|m| m.max_bytes)
+            .sum();
+        encode_json(&MemoryModelDeleteResponse {
+            slug,
+            deleted,
+            slot_deleted,
+            reserved_slot_bytes,
             max_slot_bytes: MAX_SLOT_BYTES_PER_EXTENSION,
         })
     }
@@ -1491,6 +1656,8 @@ impl ExtensionHandler for MemoryManager {
             }
             CONTROL_DREAM => self.handle_control_dream(payload).await,
             CONTROL_MODELS => self.handle_control_models().await,
+            CONTROL_MODEL_SET => self.handle_control_model_set(payload).await,
+            CONTROL_MODEL_DELETE => self.handle_control_model_delete(payload).await,
             CONTROL_EXPORT => self.handle_control_export(payload).await,
             CONTROL_GRAPH => {
                 let req: MemoryGraphRequest = decode_args(CONTROL_GRAPH, payload)?;
@@ -1518,6 +1685,117 @@ impl ExtensionHandler for MemoryManager {
         }
         res.map_err(ExtensionHandlerError::from)
     }
+}
+
+enum SlotSyncAction {
+    None,
+    Delete,
+    Put(StaticSlot),
+}
+
+fn build_model_set_transition(
+    slug: String,
+    bank_pattern: String,
+    exposure: AgentExposure,
+    query_prompt: String,
+    max_bytes: usize,
+    existing: Option<&MentalModelRecord>,
+) -> (MentalModelRecord, SlotSyncAction) {
+    let Some(prev) = existing else {
+        return (
+            MentalModelRecord {
+                slug,
+                bank_pattern,
+                exposure,
+                query_prompt,
+                max_bytes,
+                compiled_md: String::new(),
+                content_sha256: String::new(),
+                source_ids: Vec::new(),
+                dirty: true,
+                updated_at_ms: 0,
+            },
+            SlotSyncAction::None,
+        );
+    };
+
+    let pattern_changed = prev.bank_pattern != bank_pattern;
+    let exposure_changed = prev.exposure != exposure;
+    let prompt_changed = prev.query_prompt != query_prompt;
+    let budget_changed = prev.max_bytes != max_bytes;
+
+    if pattern_changed {
+        let action = if prev.compiled_md.is_empty() && prev.content_sha256.is_empty() {
+            SlotSyncAction::None
+        } else {
+            SlotSyncAction::Delete
+        };
+        return (
+            MentalModelRecord {
+                slug,
+                bank_pattern,
+                exposure,
+                query_prompt,
+                max_bytes,
+                compiled_md: String::new(),
+                content_sha256: String::new(),
+                source_ids: Vec::new(),
+                dirty: true,
+                updated_at_ms: 0,
+            },
+            action,
+        );
+    }
+
+    if !prev.compiled_md.is_empty() && (exposure_changed || prev.compiled_md.len() > max_bytes) {
+        let clamped = clamp_markdown_bytes(&prev.compiled_md, max_bytes);
+        let new_sha = if clamped.is_empty() {
+            String::new()
+        } else {
+            sha256_hex(clamped.as_bytes())
+        };
+        let action = if clamped.is_empty() {
+            SlotSyncAction::Delete
+        } else {
+            SlotSyncAction::Put(StaticSlot::new(&slug, &clamped).with_exposure(exposure))
+        };
+        let updated_at_ms = if clamped.is_empty() {
+            0
+        } else {
+            prev.updated_at_ms
+        };
+        return (
+            MentalModelRecord {
+                slug,
+                bank_pattern,
+                exposure,
+                query_prompt,
+                max_bytes,
+                compiled_md: clamped,
+                content_sha256: new_sha,
+                source_ids: prev.source_ids.clone(),
+                dirty: prev.dirty || prompt_changed || budget_changed,
+                updated_at_ms,
+            },
+            action,
+        );
+    }
+
+    (
+        MentalModelRecord {
+            slug,
+            bank_pattern,
+            exposure,
+            query_prompt,
+            max_bytes,
+            compiled_md: prev.compiled_md.clone(),
+            content_sha256: prev.content_sha256.clone(),
+            source_ids: prev.source_ids.clone(),
+            dirty: prev.dirty || prompt_changed || budget_changed || exposure_changed,
+            updated_at_ms: prev.updated_at_ms,
+        },
+        SlotSyncAction::None,
+    )
 }
 
 #[derive(Debug, Deserialize)]

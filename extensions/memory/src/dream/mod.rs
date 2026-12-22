@@ -5,7 +5,7 @@
 //! Cold Path sleep-time consolidation (`Dreamer`): idle-triggered, 24-hour periodic, and manual
 //! (`memory.dream`) 4-stage pipeline performing reasoning-first bi-temporal conflict supersession,
 //! reversible same-kind entity alias consolidation, observation clustering, diff-gated `StaticSlot`
-//! compilation (`<= 8 KiB`), and `memory.dream.completed` broadcast.
+//! compilation (`<= 16 KiB`), and `memory.dream.completed` broadcast.
 
 pub mod conflict;
 pub mod consolidate;
@@ -41,7 +41,7 @@ pub use consolidate::{
 };
 pub use mental_model::{
     GatewaySlotPublisher, MentalModelStageStats, SlotPublisher, build_mental_model_request,
-    clamp_markdown_bytes, run_mental_model_compilation, slot_budget_for_slug,
+    clamp_markdown_bytes, run_mental_model_compilation,
 };
 
 pub(crate) async fn race_cancel<T>(
@@ -79,6 +79,9 @@ pub struct DreamerInit {
     pub observer: Option<Arc<WarmObserver>>,
     /// Optional ONNX backfill coordinator notified when synthesized observations lack embeddings.
     pub coordinator: Option<Arc<ModelRuntimeCoordinator>>,
+    /// Optional shared lock serializing Stage 3 mental model commit/slot sync against concurrent
+    /// `memory.model.{set,delete}` Control Plane mutations.
+    pub model_sync_lock: Option<Arc<Mutex<()>>>,
     /// Initial validated runtime configuration (`mode`, `dream_idle_mins`, `cluster_min_items`, `model`).
     pub initial_config: MemoryRuntimeConfig,
 }
@@ -126,6 +129,9 @@ impl Dreamer {
             slots: init.slots,
             observer: init.observer,
             coordinator: init.coordinator,
+            model_sync_lock: init
+                .model_sync_lock
+                .unwrap_or_else(|| Arc::new(Mutex::new(()))),
             config: init.initial_config,
             last_activity_ms: Arc::clone(&last_activity_ms),
             has_pending_bot_tape: Arc::clone(&has_pending_bot_tape),
@@ -217,6 +223,7 @@ struct DreamerWorker {
     slots: Arc<dyn SlotPublisher>,
     observer: Option<Arc<WarmObserver>>,
     coordinator: Option<Arc<ModelRuntimeCoordinator>>,
+    model_sync_lock: Arc<Mutex<()>>,
     config: MemoryRuntimeConfig,
     last_activity_ms: Arc<AtomicI64>,
     has_pending_bot_tape: Arc<AtomicBool>,
@@ -460,7 +467,7 @@ impl DreamerWorker {
             coordinator.notify_backfill();
         }
 
-        // Stage 3: Diff-gated Mental Model compilation & StaticSlot projection (<= 8 KiB).
+        // Stage 3: Diff-gated Mental Model compilation & StaticSlot projection (<= 16 KiB).
         let model_stats = run_mental_model_compilation(
             self.backend.as_ref(),
             self.generator.as_ref(),
@@ -469,6 +476,7 @@ impl DreamerWorker {
             req.force_compile,
             now_ms,
             &self.cancel,
+            Some(self.model_sync_lock.as_ref()),
         )
         .await?;
 

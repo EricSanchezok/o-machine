@@ -1828,11 +1828,23 @@ async fn hardening_transcript_gating_and_static_slot_quotas() -> TestResult {
     .await;
     assert!(ext_put.ok);
     assert_eq!(ext_put.payload["slots_count"], 1);
+    let within_16k = control_on(
+        gw,
+        "tok-prompt",
+        "slot.put",
+        json!({ "slot_id": "profile", "content": "x".repeat(12_000) }),
+    )
+    .await;
+    assert!(within_16k.ok);
+    assert_eq!(within_16k.payload["slots_count"], 2);
     let too_big = control_on(
         gw,
         "tok-prompt",
         "slot.put",
-        json!({ "slot_id": "huge", "content": "x".repeat(9_000) }),
+        json!({
+            "slot_id": "huge",
+            "content": "x".repeat(proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION),
+        }),
     )
     .await;
     assert!(!too_big.ok && too_big.payload["code"] == "invalid_argument");

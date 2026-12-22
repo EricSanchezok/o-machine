@@ -25,19 +25,19 @@ use crate::backend::cache::VectorCache;
 use crate::backend::graph::{DEFAULT_SPREAD_HOPS, GraphCache};
 use crate::backend::migrations::apply_migrations;
 use crate::backend::sqlite_cold::{
-    find_conflict_candidates_sync, find_observation_clusters_sync,
-    list_entity_alias_candidates_sync, list_memories_for_bank_pattern_sync,
+    delete_mental_model_tx, find_conflict_candidates_sync, find_observation_clusters_sync,
+    get_mental_model_sync, list_entity_alias_candidates_sync, list_memories_for_bank_pattern_sync,
     list_mental_models_sync, list_recent_memories_since_sync, merge_entity_into_tx,
     propagate_observation_provenance_tx, record_rejected_entity_pairs_tx, save_mental_model_tx,
-    seed_default_mental_models,
+    upsert_mental_model_tx,
 };
 use crate::backend::sqlite_viz::{list_entities_sync, list_episodes_sync, query_graph_sync};
 use crate::backend::tokenize::{normalize_alias, normalize_content, tokenize_for_fts};
 use crate::backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
     EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit, MemoryBackend,
-    ObservationCluster, StreamCursor, UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
-    is_hub_entity,
+    ObservationCluster, StreamCursor, UnembeddedMemory, UpsertMentalModelOutcome, WriteMemoryInput,
+    WriteMemoryOutcome, is_hub_entity,
 };
 use crate::bank::{bank_pattern_matches, validate_bank_path, validate_bank_pattern};
 use crate::contract::{
@@ -98,12 +98,12 @@ impl SqliteBackend {
             MemoryError::Storage(format!("open sqlite writer '{}': {err}", db_path.display()))
         })?;
 
+        let db_path_for_migrate = db_path.clone();
         let (schema_version, vector_cache, graph_cache, known_banks) = writer
             .call(
                 move |conn| -> Result<(u32, VectorCache, GraphCache, BTreeSet<String>)> {
                     configure_writer_connection(conn)?;
-                    let version = apply_migrations(conn)?;
-                    seed_default_mental_models(conn)?;
+                    let version = apply_migrations(conn, &db_path_for_migrate)?;
                     let (vcache, gcache, banks) = hydrate_caches(conn)?;
                     Ok((version, vcache, gcache, banks))
                 },
@@ -1040,6 +1040,12 @@ impl MemoryBackend for SqliteBackend {
         self.read_with(|conn| list_mental_models_sync(conn)).await
     }
 
+    async fn get_mental_model(&self, slug: &str) -> Result<Option<MentalModelRecord>> {
+        let slug = slug.to_owned();
+        self.read_with(move |conn| get_mental_model_sync(conn, &slug))
+            .await
+    }
+
     async fn save_mental_model(&self, model: &MentalModelRecord) -> Result<()> {
         let model = model.clone();
         self.writer
@@ -1052,6 +1058,47 @@ impl MemoryBackend for SqliteBackend {
                 save_mental_model_tx(&tx, &model)?;
                 tx.commit()
                     .map_err(|err| MemoryError::Storage(format!("commit save_mental_model: {err}")))
+            })
+            .await
+            .map_err(map_writer_err)
+    }
+
+    async fn upsert_mental_model(
+        &self,
+        model: &MentalModelRecord,
+    ) -> Result<UpsertMentalModelOutcome> {
+        let model = model.clone();
+        self.writer
+            .call(move |conn| -> Result<UpsertMentalModelOutcome> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        MemoryError::Storage(format!("begin upsert_mental_model tx: {err}"))
+                    })?;
+                let outcome = upsert_mental_model_tx(&tx, &model)?;
+                tx.commit().map_err(|err| {
+                    MemoryError::Storage(format!("commit upsert_mental_model: {err}"))
+                })?;
+                Ok(outcome)
+            })
+            .await
+            .map_err(map_writer_err)
+    }
+
+    async fn delete_mental_model(&self, slug: &str) -> Result<bool> {
+        let slug = slug.to_owned();
+        self.writer
+            .call(move |conn| -> Result<bool> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        MemoryError::Storage(format!("begin delete_mental_model tx: {err}"))
+                    })?;
+                let deleted = delete_mental_model_tx(&tx, &slug)?;
+                tx.commit().map_err(|err| {
+                    MemoryError::Storage(format!("commit delete_mental_model: {err}"))
+                })?;
+                Ok(deleted)
             })
             .await
             .map_err(map_writer_err)

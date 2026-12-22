@@ -291,6 +291,17 @@ pub struct ObservationCluster {
     pub memories: Vec<MemoryRecord>,
 }
 
+/// Outcome of [`MemoryBackend::upsert_mental_model`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpsertMentalModelOutcome {
+    /// Resulting persisted standing mental model.
+    pub model: MentalModelRecord,
+    /// `true` when newly inserted, `false` when an existing slug was updated.
+    pub created: bool,
+    /// Aggregate reserved `max_bytes` across all standing mental models after commit.
+    pub reserved_slot_bytes: usize,
+}
+
 /// Async storage and indexing abstraction isolating `extensions/memory` from concrete persistence
 /// backends (built-in [`SqliteBackend`] by default; optional external sidecars pluggable later).
 #[async_trait]
@@ -435,8 +446,21 @@ pub trait MemoryBackend: Send + Sync {
     /// Lists all standing mental models ordered lexicographically by `slug`.
     async fn list_mental_models(&self) -> Result<Vec<MentalModelRecord>>;
 
+    /// Loads one standing mental model by exact relative `slug`.
+    async fn get_mental_model(&self, slug: &str) -> Result<Option<MentalModelRecord>>;
+
     /// Persists an updated [`MentalModelRecord`] (compiled Markdown, SHA-256, `source_ids`, `dirty`).
     async fn save_mental_model(&self, model: &MentalModelRecord) -> Result<()>;
+
+    /// Atomically validates and creates or updates a standing mental model, enforcing per-model
+    /// byte bounds, `MAX_SLOTS_PER_EXTENSION`, and aggregate `sum(max_bytes) <= MAX_SLOT_BYTES_PER_EXTENSION`.
+    async fn upsert_mental_model(
+        &self,
+        model: &MentalModelRecord,
+    ) -> Result<UpsertMentalModelOutcome>;
+
+    /// Deletes a standing mental model by exact relative `slug`, returning `true` if one existed.
+    async fn delete_mental_model(&self, slug: &str) -> Result<bool>;
 
     /// Lists active non-`Observation` memories strictly after the composite `(since_ingested_ms,
     /// since_id)` cursor, ordered chronologically (`ingested_at_ms ASC, id ASC`) so same-ms batches

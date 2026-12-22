@@ -52,7 +52,7 @@ pub use backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
     EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit,
     MAX_ITEMS_PER_CLUSTER, MemoryBackend, ObservationCluster, SqliteBackend, StreamCursor,
-    UnembeddedMemory, WriteMemoryInput, WriteMemoryOutcome,
+    UnembeddedMemory, UpsertMentalModelOutcome, WriteMemoryInput, WriteMemoryOutcome,
 };
 pub use bank::{
     bank_pattern_matches, bot_private_bank, is_bot_bank, is_self_bank, is_shared_bank,
@@ -68,29 +68,34 @@ pub use config::{
     MemoryRuntimeConfig,
 };
 pub use contract::{
-    BANK_BOT_PREFIX, BANK_SELF_PREFS, BANK_SELF_PRIVATE, BANK_WORK_PREFIX, BankAclGrantInput,
-    BankAclRule, BankPermission, BankSummary, CONFIG_KEY_CLUSTER_MIN_ITEMS,
+    BANK_BOT_PREFIX, BANK_PEER_PREFIX, BANK_SELF_PREFS, BANK_SELF_PRIVATE, BANK_WORK_PREFIX,
+    BankAclGrantInput, BankAclRule, BankPermission, BankSummary, CONFIG_KEY_CLUSTER_MIN_ITEMS,
     CONFIG_KEY_DREAM_IDLE_MINS, CONFIG_KEY_EMBEDDER, CONFIG_KEY_HF_ENDPOINT,
     CONFIG_KEY_MAX_INJECT_BYTES, CONFIG_KEY_MODE, CONFIG_KEY_MODEL, CONFIG_KEY_MODEL_SLOT,
     CONFIG_KEY_REASONING_EFFORT, CONFIG_KEY_RECENCY_ALPHA, CONFIG_KEY_RERANKER,
     CONFIG_KEY_WARM_DEBOUNCE_SECS, CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST,
     CONTROL_DREAM, CONTROL_ENTITY_LIST, CONTROL_EPISODE_LIST, CONTROL_EXPORT, CONTROL_FORGET,
-    CONTROL_GRAPH, CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER, CONTROL_SEARCH,
-    CONTROL_STATUS, CONTROL_TEST_CONFIG, EdgeKind, EmbedderMode, EntitySummary, EpisodeRecord,
+    CONTROL_GRAPH, CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODEL_DELETE, CONTROL_MODEL_SET,
+    CONTROL_MODELS, CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG,
+    DEFAULT_MENTAL_MODEL_SLOT_BYTES, EdgeKind, EmbedderMode, EntitySummary, EpisodeRecord,
     HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED, MAX_BANK_PATH_LEN,
-    MAX_MEMORY_CONTENT_BYTES, MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES,
-    MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE, MEMORY_EXTENSION_ID, MemoryAclGetRequest,
-    MemoryAclGetResponse, MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse,
-    MemoryConfigTestReport, MemoryDetail, MemoryDreamReport, MemoryDreamRequest, MemoryEdgeRecord,
-    MemoryEntityLink, MemoryEntityListRequest, MemoryEntityListResponse, MemoryEpisodeListRequest,
+    MAX_MEMORY_CONTENT_BYTES, MAX_MENTAL_MODEL_PROMPT_BYTES, MAX_MENTAL_MODEL_SLUG_LEN,
+    MAX_PEER_PROFILES_SLOT_BYTES, MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES,
+    MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE, MEMORY_EXTENSION_ID,
+    MIN_MENTAL_MODEL_SLOT_BYTES, MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest,
+    MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport, MemoryDetail,
+    MemoryDreamReport, MemoryDreamRequest, MemoryEdgeRecord, MemoryEntityLink,
+    MemoryEntityListRequest, MemoryEntityListResponse, MemoryEpisodeListRequest,
     MemoryEpisodeListResponse, MemoryError, MemoryExportRequest, MemoryExportResponse,
     MemoryForgetRequest, MemoryForgetResponse, MemoryGraphRequest, MemoryGraphResponse, MemoryHit,
     MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest, MemoryListResponse,
-    MemoryMode, MemoryModelsResponse, MemoryOrigin, MemoryRecord, MemoryRememberRequest,
-    MemoryRememberResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatusReport,
-    MentalModelRecord, ProviderStatus, RecallExplain, RerankerMode, Result, SIGNAL_DREAM_COMPLETED,
-    SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE,
-    TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
+    MemoryMode, MemoryModelDeleteRequest, MemoryModelDeleteResponse, MemoryModelSetRequest,
+    MemoryModelSetResponse, MemoryModelsResponse, MemoryOrigin, MemoryRecord,
+    MemoryRememberRequest, MemoryRememberResponse, MemorySearchRequest, MemorySearchResponse,
+    MemoryStatusReport, MentalModelRecord, ProviderStatus, RecallExplain, RerankerMode, Result,
+    SIGNAL_DREAM_COMPLETED, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, SLOT_PEER_PROFILES,
+    SLOT_SELF_PREFS, SLOT_SELF_PRIVATE, TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
+    validate_mental_model_slug,
 };
 #[cfg(feature = "host")]
 pub use dream::{
@@ -100,7 +105,7 @@ pub use dream::{
     build_entity_merge_request, build_mental_model_request, build_observation_request,
     clamp_markdown_bytes, parse_conflict_response, parse_entity_merge_response,
     parse_observation_response, run_conflict_resolution, run_entity_and_observation_consolidation,
-    run_mental_model_compilation, slot_budget_for_slug,
+    run_mental_model_compilation,
 };
 #[cfg(feature = "host")]
 pub use embed::{

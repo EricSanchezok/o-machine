@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use host::theme::{ColorMode, print_json, terminal_width};
-use proto::BotId;
+use proto::{AgentExposure, BotId};
 use sdk::cli::ExtensionCliTarget;
 use sdk::{GatewayError, OMachineClient};
 
@@ -19,7 +19,8 @@ use crate::contract::{
     BankAclGrantInput, BankPermission, EdgeKind, MemoryAclGetRequest, MemoryAclSetRequest,
     MemoryDreamRequest, MemoryEntityListRequest, MemoryEpisodeListRequest, MemoryError,
     MemoryExportRequest, MemoryForgetRequest, MemoryGraphRequest, MemoryInspectRequest, MemoryKind,
-    MemoryListRequest, MemoryRememberRequest, MemorySearchRequest, Result,
+    MemoryListRequest, MemoryModelDeleteRequest, MemoryModelSetRequest, MemoryRememberRequest,
+    MemorySearchRequest, Result,
 };
 use crate::env::{detect_color_mode, is_json_env_set};
 
@@ -66,8 +67,8 @@ pub enum MemoryCommand {
     Banks,
     /// Run immediate Cold Path sleep-time consolidation (`memory.dream`).
     Dream(DreamArgs),
-    /// Inspect standing compiled mental models and `StaticSlot` byte utilization.
-    Models,
+    /// Inspect or manage standing compiled mental models and `StaticSlot` budgets.
+    Models(ModelsArgs),
     /// Export standing mental models and memories as Markdown.
     Export(ExportArgs),
     /// List canonical entities and aliases linked to memories.
@@ -87,6 +88,47 @@ pub enum GraphFormat {
     Mermaid,
     /// Graphviz `digraph memory_graph` ready to pipe into `dot -Tsvg`.
     Dot,
+}
+
+/// Arguments for `om memory models` (defaults to listing models when no subcommand is given).
+#[derive(Debug, Args)]
+pub struct ModelsArgs {
+    /// Optional model management subcommand (`list`, `set`, `delete`).
+    #[command(subcommand)]
+    pub action: Option<ModelsCommand>,
+}
+
+/// Subcommands under `om memory models`.
+#[derive(Debug, Subcommand)]
+pub enum ModelsCommand {
+    /// List standing compiled mental models and `StaticSlot` byte utilization.
+    List,
+    /// Create or update a standing mental model definition and byte budget (`memory.model.set`).
+    Set(ModelSetArgs),
+    /// Delete a standing mental model and remove its projected kernel `StaticSlot` (`memory.model.delete`).
+    Delete {
+        /// Relative `StaticSlot` slug (e.g. `work_omachine`).
+        slug: String,
+    },
+}
+
+/// Arguments for `om memory models set`.
+#[derive(Debug, Args)]
+pub struct ModelSetArgs {
+    /// Relative `StaticSlot` slug (`1..=64` lowercase ASCII `[a-z0-9_-]`).
+    pub slug: String,
+    /// Bank path or `<prefix>/*` pattern feeding this model (required on create).
+    #[arg(long)]
+    pub bank: Option<String>,
+    /// Stage-1 `StaticSlot` exposure (`foreground`, `bot`, `both`; defaults to `foreground` on create).
+    #[arg(long)]
+    pub exposure: Option<String>,
+    /// Per-model UTF-8 byte ceiling (`256..=16384`; defaults to `2048` on create).
+    #[arg(long = "max-bytes")]
+    pub max_bytes: Option<usize>,
+    /// Standing compilation instructions guiding the model summary (required on create).
+    #[arg(long)]
+    pub prompt: Option<String>,
 }
 
 /// Arguments for `om memory dream`.
@@ -328,7 +370,7 @@ pub async fn dispatch(cli: MemoryCli) -> Result<()> {
         MemoryCommand::Acl { action } => run_acl(&client, action, json_mode, color).await,
         MemoryCommand::Banks => run_banks(&client, json_mode, color).await,
         MemoryCommand::Dream(args) => run_dream(&client, &args, json_mode, color).await,
-        MemoryCommand::Models => run_models(&client, json_mode, color).await,
+        MemoryCommand::Models(args) => run_models(&client, args, json_mode, color).await,
         MemoryCommand::Export(args) => run_export(&client, &args, json_mode, color).await,
         MemoryCommand::Entities(args) => run_entities(&client, &args, json_mode, color).await,
         MemoryCommand::Episodes(args) => run_episodes(&client, &args, json_mode, color).await,
@@ -615,13 +657,69 @@ async fn run_dream(
     Ok(())
 }
 
-async fn run_models(client: &OMachineClient, json_mode: bool, color: ColorMode) -> Result<()> {
-    let resp = client.memory_models().await.map_err(map_gateway_err)?;
-    if json_mode {
-        return emit_json(&resp);
+async fn run_models(
+    client: &OMachineClient,
+    args: ModelsArgs,
+    json_mode: bool,
+    color: ColorMode,
+) -> Result<()> {
+    match args.action {
+        None | Some(ModelsCommand::List) => {
+            let resp = client.memory_models().await.map_err(map_gateway_err)?;
+            if json_mode {
+                return emit_json(&resp);
+            }
+            println!("{}", ui::render_models(&resp, color, terminal_width()));
+            Ok(())
+        }
+        Some(ModelsCommand::Set(set_args)) => {
+            let exposure = set_args
+                .exposure
+                .as_deref()
+                .map(parse_exposure_arg)
+                .transpose()?;
+            let resp = client
+                .memory_model_set(&MemoryModelSetRequest {
+                    slug: set_args.slug,
+                    bank_pattern: set_args.bank,
+                    exposure,
+                    query_prompt: set_args.prompt,
+                    max_bytes: set_args.max_bytes,
+                })
+                .await
+                .map_err(map_gateway_err)?;
+            if json_mode {
+                return emit_json(&resp);
+            }
+            println!("{}", ui::render_model_set(&resp, color, terminal_width()));
+            Ok(())
+        }
+        Some(ModelsCommand::Delete { slug }) => {
+            let resp = client
+                .memory_model_delete(&MemoryModelDeleteRequest { slug })
+                .await
+                .map_err(map_gateway_err)?;
+            if json_mode {
+                return emit_json(&resp);
+            }
+            println!(
+                "{}",
+                ui::render_model_delete(&resp, color, terminal_width())
+            );
+            Ok(())
+        }
     }
-    println!("{}", ui::render_models(&resp, color, terminal_width()));
-    Ok(())
+}
+
+fn parse_exposure_arg(raw: &str) -> Result<AgentExposure> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "foreground" => Ok(AgentExposure::Foreground),
+        "bot" => Ok(AgentExposure::Bot),
+        "both" => Ok(AgentExposure::Both),
+        other => Err(MemoryError::InvalidArgument(format!(
+            "invalid --exposure '{other}' (expected 'foreground', 'bot', or 'both')"
+        ))),
+    }
 }
 
 async fn run_export(

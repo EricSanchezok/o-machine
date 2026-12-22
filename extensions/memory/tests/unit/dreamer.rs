@@ -16,11 +16,11 @@ use om_ext_memory::{
     ConflictRelation, Dreamer, DreamerInit, EdgeKind, EmbeddingCalibration, EpisodeRecord,
     MAX_OBSERVATION_PROMPT_BYTES, MemoryBackend as _, MemoryDreamRequest, MemoryError,
     MemoryExportRequest, MemoryKind, MemoryMode, MemoryOrigin, MemoryRecord, MemoryRuntimeConfig,
-    MentalModelRecord, ObservationCluster, Result as MemoryResult, SLOT_SELF_PREFS,
-    SLOT_SELF_PRIVATE, SlotPublisher, SqliteBackend, TextGenerator, WriteMemoryInput,
-    build_observation_request, clamp_markdown_bytes, export_memory_markdown,
-    parse_conflict_response, parse_entity_merge_response, parse_observation_response,
-    run_conflict_resolution, run_entity_and_observation_consolidation,
+    MentalModelRecord, ObservationCluster, Result as MemoryResult, SLOT_PEER_PROFILES,
+    SLOT_SELF_PREFS, SLOT_SELF_PRIVATE, SlotPublisher, SqliteBackend, TextGenerator,
+    WriteMemoryInput, build_mental_model_request, build_observation_request, clamp_markdown_bytes,
+    export_memory_markdown, parse_conflict_response, parse_entity_merge_response,
+    parse_observation_response, run_conflict_resolution, run_entity_and_observation_consolidation,
     run_mental_model_compilation,
 };
 use proto::AgentExposure;
@@ -377,7 +377,7 @@ async fn consolidation_merges_same_kind_aliases_synthesizes_observations_and_is_
 }
 
 #[tokio::test]
-async fn mental_model_compiler_enforces_diff_gate_8kib_quota_deletion_and_export() -> TestResult {
+async fn mental_model_compiler_enforces_diff_gate_16kib_quota_deletion_and_export() -> TestResult {
     let dir = tempdir()?;
     let backend = Arc::new(SqliteBackend::open(dir.path().join("models.db")).await?);
     let t0 = 1_796_600_000_000_i64;
@@ -422,12 +422,20 @@ async fn mental_model_compiler_enforces_diff_gate_8kib_quota_deletion_and_export
         false,
         t0 + 2_000,
         &cancel,
+        None,
     )
     .await?;
     assert_eq!(
         (s1.models_recompiled, s1.slots_updated, s1.slots_deleted),
         (2, 2, 0)
     );
+    // Already-empty `peer_profiles` clears `dirty` cleanly without inflating `models_recompiled` or `updated_at_ms`.
+    let peer_model = backend
+        .get_mental_model(SLOT_PEER_PROFILES)
+        .await?
+        .ok_or("missing peer_profiles")?;
+    assert!(!peer_model.dirty);
+    assert_eq!(peer_model.updated_at_ms, 0);
     let puts = slots.puts();
     assert_eq!(puts.len(), 2);
     assert_eq!(
@@ -470,9 +478,17 @@ async fn verify_diff_gate_and_force_republish(
     generator.push(Ok(
         "## Profile\n- Based in Shanghai, building O-Machine".to_owned()
     ));
-    let s2 =
-        run_mental_model_compilation(backend, generator, slots, target, false, t0 + 3_000, cancel)
-            .await?;
+    let s2 = run_mental_model_compilation(
+        backend,
+        generator,
+        slots,
+        target,
+        false,
+        t0 + 3_000,
+        cancel,
+        None,
+    )
+    .await?;
     assert_eq!((s2.models_recompiled, s2.slots_updated), (2, 0));
     assert_eq!(slots.puts().len(), 2);
 
@@ -483,9 +499,17 @@ async fn verify_diff_gate_and_force_republish(
     generator.push(Ok(
         "## Profile\n- Based in Shanghai, building O-Machine".to_owned()
     ));
-    let s3 =
-        run_mental_model_compilation(backend, generator, slots, target, true, t0 + 3_500, cancel)
-            .await?;
+    let s3 = run_mental_model_compilation(
+        backend,
+        generator,
+        slots,
+        target,
+        true,
+        t0 + 3_500,
+        cancel,
+        None,
+    )
+    .await?;
     assert_eq!((s3.models_recompiled, s3.slots_updated), (2, 2));
     assert_eq!(slots.puts().len(), 4);
     Ok(())
@@ -555,6 +579,7 @@ async fn verify_export_and_slot_deletion(
         slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
         observer: None,
         coordinator: None,
+        model_sync_lock: None,
         initial_config: MemoryRuntimeConfig::default(),
     });
     assert_eq!(
@@ -584,6 +609,7 @@ async fn sleep_only_dreamer_does_not_retrigger_repeatedly_while_idle() -> TestRe
         slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
         observer: None,
         coordinator: None,
+        model_sync_lock: None,
         initial_config: MemoryRuntimeConfig {
             mode: MemoryMode::SleepOnly,
             dream_idle_mins: 0,
@@ -736,6 +762,7 @@ async fn dreamer_enforces_last_dream_ms_cooldown_and_honors_auto_daily_due() -> 
         slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
         observer: None,
         coordinator: None,
+        model_sync_lock: None,
         initial_config: MemoryRuntimeConfig {
             mode: MemoryMode::Auto,
             dream_idle_mins: 1,
@@ -836,6 +863,7 @@ async fn dreamer_failure_backoff_suppresses_retries_and_resets_on_config_change(
         slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
         observer: None,
         coordinator: None,
+        model_sync_lock: None,
         initial_config: cfg.clone(),
     });
 
@@ -901,7 +929,7 @@ async fn mental_model_budget_zero_clears_dirty_flag_for_convergence() -> TestRes
             ..prefs
         })
         .await?;
-    assert_eq!(backend.stats().await?.mental_models_dirty, 1);
+    assert_eq!(backend.stats().await?.mental_models_dirty, 2);
 
     let generator = QueueGenerator::new(Vec::new());
     let slots = RecordingSlotPublisher::default();
@@ -915,6 +943,7 @@ async fn mental_model_budget_zero_clears_dirty_flag_for_convergence() -> TestRes
         false,
         t0 + 3_000,
         &cancel,
+        None,
     )
     .await?;
 
@@ -1131,4 +1160,113 @@ fn observation_prompt_respects_utf8_byte_ceiling() {
     assert!(user.len() <= MAX_OBSERVATION_PROMPT_BYTES);
     assert!(user.contains("BANK: work/o-machine"));
     assert!(user.contains("SUPPORTING_MEMORIES:"));
+}
+
+#[test]
+fn mental_model_prompt_includes_source_bank_for_wildcard_attribution() {
+    let t0 = 1_796_600_000_000_i64;
+    let model = MentalModelRecord {
+        slug: SLOT_PEER_PROFILES.to_owned(),
+        bank_pattern: "peer/*".to_owned(),
+        exposure: AgentExposure::Foreground,
+        query_prompt: "Group key people by bank.".to_owned(),
+        max_bytes: 6_144,
+        compiled_md: String::new(),
+        content_sha256: String::new(),
+        source_ids: Vec::new(),
+        dirty: true,
+        updated_at_ms: 0,
+    };
+    let memories = vec![MemoryRecord {
+        id: "mem_p1".to_owned(),
+        bank: "peer/eric".to_owned(),
+        kind: MemoryKind::World,
+        content: "Eric plans a late-December Yunnan trip.".to_owned(),
+        tags: vec!["travel".to_owned()],
+        origin: MemoryOrigin::Explicit,
+        source_actor: "foreground".to_owned(),
+        confidence: 1.0,
+        access_count: 1,
+        last_accessed_ms: None,
+        valid_from_ms: Some(t0),
+        valid_to_ms: None,
+        superseded_by: None,
+        ingested_at_ms: t0,
+        episode_id: None,
+        stream_key: None,
+        start_event_id: None,
+        end_event_id: None,
+        has_embedding: false,
+    }];
+    let req = build_mental_model_request(
+        &model,
+        &memories,
+        6_144,
+        &proto::InferenceTarget::Slot(proto::ModelSlot::Utility),
+    );
+    let user = req.parts[0].as_text().unwrap_or_default();
+    assert!(user.contains("| peer/eric | world | explicit]"));
+}
+
+#[tokio::test]
+async fn mental_model_compilation_discards_stale_output_when_deleted_mid_generation() -> TestResult
+{
+    struct DeleteMidGenerationGenerator {
+        backend: Arc<SqliteBackend>,
+        slug: String,
+    }
+
+    #[async_trait]
+    impl TextGenerator for DeleteMidGenerationGenerator {
+        async fn generate(&self, _req: InferenceGenerateRequest) -> MemoryResult<String> {
+            let _ = self.backend.delete_mental_model(&self.slug).await?;
+            Ok("## Should Never Resurrect".to_owned())
+        }
+    }
+
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("race_delete.db")).await?);
+    let t0 = 1_796_600_000_000_i64;
+    backend
+        .remember(write_input(
+            "peer/eric",
+            "Eric lives in Shanghai.",
+            MemoryOrigin::Explicit,
+            t0,
+            &["Eric"],
+            &[],
+        ))
+        .await?;
+
+    let generator = DeleteMidGenerationGenerator {
+        backend: Arc::clone(&backend),
+        slug: SLOT_PEER_PROFILES.to_owned(),
+    };
+    let slots = RecordingSlotPublisher::default();
+    let sync_lock = tokio::sync::Mutex::new(());
+    let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+
+    let stats = run_mental_model_compilation(
+        backend.as_ref(),
+        &generator,
+        &slots,
+        &target,
+        false,
+        t0 + 1_000,
+        &cancel,
+        Some(&sync_lock),
+    )
+    .await?;
+
+    assert_eq!(stats.models_recompiled, 0);
+    assert_eq!(stats.slots_updated, 0);
+    assert!(slots.puts().is_empty());
+    assert!(
+        backend
+            .get_mental_model(SLOT_PEER_PROFILES)
+            .await?
+            .is_none()
+    );
+    Ok(())
 }

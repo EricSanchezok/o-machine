@@ -66,7 +66,7 @@ pub struct KernelConfig {
     /// Host-configured static `Zone 0C` / `Zone B0D` system-prompt slots (ordered by `slot_id`;
     /// hot-updatable live via [`Kernel::upsert_static_slot`] or Control Plane `"slot.*"`).
     pub static_slots: Vec<StaticSlot>,
-    /// Maximum total UTF-8 bytes rendered from `static_slots` (`32 KiB` default).
+    /// Maximum total UTF-8 bytes rendered from `static_slots` (`96 KiB` default).
     pub max_static_slot_bytes: usize,
     /// Maximum per-turn UTF-8 bytes accepted from dynamic `BeforeInfer` hooks (`16 KiB` default).
     pub max_dynamic_hook_bytes: usize,
@@ -131,7 +131,7 @@ impl Default for KernelConfig {
             arbiter_model: None,
             arbiter_reasoning_effort: None,
             static_slots: Vec::new(),
-            max_static_slot_bytes: 32 * 1024,
+            max_static_slot_bytes: 96 * 1024,
             max_dynamic_hook_bytes: 16 * 1024,
             capability_idle_timeout: Duration::from_mins(3),
             stuck_warn_threshold: 3,

@@ -28,8 +28,8 @@ pub const DEFAULT_MEDIA_KEEP_RECENT_TURNS: usize = 2;
 /// Maximum number of `ext:<id>:*` static prompt slots a single extension may maintain.
 pub const MAX_SLOTS_PER_EXTENSION: usize = 16;
 
-/// Maximum aggregate UTF-8 byte length across all `ext:<id>:*` static prompt slots of one extension (`8 KiB`).
-pub const MAX_SLOT_BYTES_PER_EXTENSION: usize = 8_192;
+/// Maximum aggregate UTF-8 byte length across all `ext:<id>:*` static prompt slots of one extension (`16 KiB`).
+pub const MAX_SLOT_BYTES_PER_EXTENSION: usize = 16_384;
 
 /// Default maximum number of concurrent speculative Foreground trajectories (`4`).
 pub const DEFAULT_FOREGROUND_MAX_CONCURRENT_TRAJECTORIES: usize = 4;

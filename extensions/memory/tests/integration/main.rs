@@ -405,17 +405,18 @@ fn build_test_manager(
             debounce_override,
         }))
     });
+    let slots: Arc<dyn SlotPublisher> = Arc::new(GatewaySlotPublisher::new(ext_omachine.clone()));
+    let model_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
     let dreamer = enable_dreamer.then(|| {
-        let slots: Arc<dyn SlotPublisher> =
-            Arc::new(GatewaySlotPublisher::new(ext_omachine.clone()));
         Arc::new(Dreamer::spawn(DreamerInit {
             omachine: Some(ext_omachine.clone()),
             backend: Arc::clone(&backend) as Arc<dyn om_ext_memory::MemoryBackend>,
             embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
             generator,
-            slots,
+            slots: Arc::clone(&slots),
             observer: observer.clone(),
             coordinator: None,
+            model_sync_lock: Some(Arc::clone(&model_sync_lock)),
             initial_config: fallback_config.clone(),
         }))
     });
@@ -429,6 +430,8 @@ fn build_test_manager(
         acl,
         observer,
         dreamer,
+        slots: Some(slots),
+        model_sync_lock: Some(model_sync_lock),
         fallback_config,
     }))
 }
@@ -714,7 +717,7 @@ async fn extension_plane_e2e_remember_before_infer_memoization_drill_down_and_fo
     let probe = h.admin.memory_test_config().await?;
     assert!(probe.ok);
     assert_eq!(probe.backend, "sqlite");
-    assert_eq!(probe.schema_version, 1);
+    assert_eq!(probe.schema_version, 2);
     assert_eq!(h.admin.memory_status().await?.active_memories, 0);
 
     let mem_id = seed_foreground_memory_and_verify_control_rpcs(&h).await?;
