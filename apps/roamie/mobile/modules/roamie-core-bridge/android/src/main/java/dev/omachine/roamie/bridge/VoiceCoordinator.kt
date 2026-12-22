@@ -35,9 +35,10 @@ internal class VoiceCoordinator(
     @Volatile private var muted = false
     @Volatile private var active: AudioTurn? = null
     @Volatile private var level = 0.0
+    private val consumer: Job
 
     init {
-        scope.launch {
+        consumer = scope.launch {
             for (work in queue) {
                 try { work() }
                 catch (error: Exception) {
@@ -216,7 +217,7 @@ internal class VoiceCoordinator(
                 val capture = checkNotNull(turn.capture)
                 turn.capture = null
                 val data = try {
-                    capture.use { it.finishWave() }
+                    capture.finishAndClose { it.finishWave() }
                 } catch (error: BridgeException.Failed) {
                     if (error.failure.code != FailureCode.INVALID_ATTACHMENT) throw error
                     fail(turn, "audio_empty")
@@ -277,12 +278,12 @@ internal class VoiceCoordinator(
 
     private fun startMicrophone(turn: AudioTurn, mode: CaptureMode) {
         routes.acquire()
-        val capture = SpeechCapture(mode)
+        val capture = GuardedCapture(SpeechCapture(mode))
         turn.capture = capture
         var frames = 0
         turn.microphone = Microphone.start(onFrame = { pcm, echoControlled ->
             if (turn !== active) return@start false
-            val observation = capture.acceptFrame(pcm, echoControlled)
+            val observation = capture.useIfOpen { it.acceptFrame(pcm, echoControlled) } ?: return@start false
             if (turn !== active) return@start false
             if (++frames % 3 == 0 && turn.output == null) updateLevel(observation.level)
             val signal = observation.signal
@@ -384,9 +385,12 @@ internal class VoiceCoordinator(
         }
     }
 
-    fun shutdown() {
+    suspend fun shutdown() {
         suspendAudio()
         queue.close()
+        consumer.join()
+        scope.coroutineContext[Job]?.children?.toList()?.forEach { it.cancelAndJoin() }
+        scope.cancel()
     }
 
     private fun updateLevel(value: Double) {

@@ -11,6 +11,8 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class MediaImportTest {
     @Test fun providerNamesAreLabelsAndPackageInstallersNeverOpen() {
@@ -48,6 +50,43 @@ class MediaImportTest {
             writer.finish()
             assertFailsWith<MediaIoFailure> { writer.write(3u, 3u, byteArrayOf(4)) }
             assertContentEquals(byteArrayOf(1, 2, 3), target.readBytes())
+        }
+    }
+
+    @Test fun photoOptimizationEligibilityFollowsResolvedMimeType() {
+        assertTrue(isOptimizablePhoto("image/jpeg"))
+        assertTrue(isOptimizablePhoto("image/png"))
+        assertTrue(isOptimizablePhoto("image/webp"))
+        assertFalse(isOptimizablePhoto("image/gif"))
+        assertFalse(isOptimizablePhoto("application/pdf"))
+        assertFalse(isOptimizablePhoto("application/octet-stream"))
+    }
+
+    @Test fun sweepingTemporaryMediaClearsPlaintextPreviewsAndOrphansWhileSparingActiveFiles() {
+        val root = Files.createTempDirectory("roamie-sweep").toFile()
+        try {
+            val previewDir = File(root, "roamie-previews").apply { mkdirs() }
+            val attachDir = File(root, "roamie-attachments").apply { mkdirs() }
+            val decryptedPreview = File(previewDir, "view.pdf").apply { writeText("secret") }
+            val activeCamera = File(previewDir, "camera-1.jpg").apply { writeText("camera") }
+            val orphanAttachment = File(attachDir, "picked-orphan.bin").apply { writeText("orphan") }
+            val activeAttachment = File(attachDir, "picked-live.bin").apply { writeText("live") }
+            val copyingAttachment = File(attachDir, "picked-copy.bin").apply { writeText("copy") }
+
+            sweepTemporaryFiles(
+                previewDir = previewDir,
+                attachmentDir = attachDir,
+                referenced = setOf(canonicalFile(activeAttachment)),
+                inFlight = setOf(canonicalFile(activeCamera), canonicalFile(copyingAttachment)),
+            )
+
+            assertFalse(decryptedPreview.exists())
+            assertFalse(orphanAttachment.exists())
+            assertTrue(activeCamera.exists())
+            assertTrue(activeAttachment.exists())
+            assertTrue(copyingAttachment.exists())
+        } finally {
+            root.deleteRecursively()
         }
     }
 

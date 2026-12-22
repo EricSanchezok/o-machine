@@ -84,6 +84,30 @@ struct MediaProbe {
         print("Expired, oversized, replaced and symbolic file inputs were rejected")
         try await checkProviders(in: root)
         try checkStreams(root: root, content: content)
+        try checkPreviewExtensions()
+    }
+
+    static func checkPreviewExtensions() throws {
+        let cases: [(String, String?, String)] = [
+            ("text/plain; charset=utf-8", nil, "txt"),
+            (" Text/Plain ; charset=utf-8 ", nil, "txt"),
+            ("application/pdf; name=report.pdf", nil, "pdf"),
+            ("application/octet-stream", nil, "bin"),
+            ("application/octet-stream; name=x", "../nested\\report.CSV", "csv"),
+            ("application/octet-stream", "README", "bin"),
+            ("application/octet-stream", "odd.a-b", "bin"),
+            ("application/octet-stream", "run.sh", "bin"),
+            ("application/octet-stream", "evil.app", "bin"),
+            ("application/octet-stream", "setup.exe", "bin"),
+        ]
+        for (mime, name, expected) in cases {
+            let actual = try PrivateMedia.previewExtension(mime: mime, name: name)
+            precondition(actual == expected, "Expected \(expected) for \(mime) / \(name ?? "nil"), got \(actual)")
+        }
+        for blocked in ["application/x-mach-binary", "application/x-msdos-program", "application/x-sh"] {
+            try expectRejected { _ = try PrivateMedia.previewExtension(mime: blocked, name: "safe.txt") }
+        }
+        print("Parameterized MIME types, octet-stream fallbacks and executable rejections passed")
     }
 
     @MainActor

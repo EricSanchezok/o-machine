@@ -14,6 +14,29 @@ import uniffi.o_machine_roamie_ffi.SpeechCapture
 import uniffi.o_machine_roamie_ffi.SpeechReading
 import uniffi.o_machine_roamie_ffi.VoiceAction
 
+/** Serializes audio-thread frame ingestion against coordinator finish/close,
+ * preventing use-after-close if the microphone reader outlives stopAndAwait(). */
+internal class GuardedCapture<T : AutoCloseable>(private val handle: T) : AutoCloseable {
+    private val lock = Any()
+    private var closed = false
+
+    fun <R> useIfOpen(action: (T) -> R): R? = synchronized(lock) {
+        if (closed) null else action(handle)
+    }
+
+    fun <R> finishAndClose(action: (T) -> R): R = synchronized(lock) {
+        if (closed) throw HostFailure("audio_failure")
+        closed = true
+        handle.use(action)
+    }
+
+    override fun close() = synchronized(lock) {
+        if (closed) return
+        closed = true
+        handle.close()
+    }
+}
+
 internal class AudioTurn(
     val generation: String,
     operation: String?,
@@ -25,7 +48,7 @@ internal class AudioTurn(
         private set
     var interrupted = false
     private var endRequested = false
-    var capture: SpeechCapture? = null
+    var capture: GuardedCapture<SpeechCapture>? = null
     @Volatile var microphone: Microphone? = null
     @Volatile var output: SpeechOutput? = null
     @Volatile var work: Job? = null

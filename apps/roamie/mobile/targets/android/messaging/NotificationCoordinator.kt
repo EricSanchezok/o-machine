@@ -22,6 +22,7 @@ internal class NotificationCoordinator(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val consent = NotificationConsent(context)
     private val changes = Mutex()
+    private val refreshing = mutableSetOf<String>()
     private val origins get() = NotificationTransports.trustedOrigins
     private val alerts get() = DeviceAlerts(context)
 
@@ -35,7 +36,9 @@ internal class NotificationCoordinator(
                 .put("instances", JSONArray()).put("offline", true)
         }
         val distributors = NotificationTransports.distributors(context)
-        val providerState = if (choice?.expired() == true) "failed" else choice?.phase
+        val providerState = if (choice?.expired() == true) {
+            if (choice.simplifiedChinese != null) "refresh" else "failed"
+        } else choice?.phase
         directory.put("permitted", alerts.permitted())
             .put("automatic", JSONArray(NotificationTransports.automatic(context)))
             .put("distributors", JSONArray(distributors)).put("transport", providerState)
@@ -69,9 +72,21 @@ internal class NotificationCoordinator(
         }
     }
 
-    private fun request(instance: String, namespace: String, distributor: String?, candidates: List<String>): Boolean {
+    private fun request(
+        instance: String,
+        namespace: String,
+        distributor: String?,
+        candidates: List<String>,
+        refresh: Boolean = false,
+        previousLanguage: Boolean? = null,
+    ): Boolean {
+        if (refresh) refreshing.add(instance) else refreshing.remove(instance)
+        val failurePhase = if (refresh) "refresh" else "failed"
         for (provider in candidates) {
-            val choice = NotificationConsent.Choice(instance, namespace, provider, distributor, "requesting")
+            val choice = NotificationConsent.Choice(
+                instance, namespace, provider, distributor, "requesting",
+                simplifiedChinese = previousLanguage,
+            )
             consent.save(choice)
             val started = runCatching {
                 NotificationTransports.register(context, provider, instance, distributor)
@@ -80,12 +95,21 @@ internal class NotificationCoordinator(
                 changed()
                 scope.launch {
                     delay(30_100)
-                    if (consent.get(instance)?.expired() == true) changed()
+                    changes.withLock {
+                        val current = consent.get(instance)
+                        if (current?.expired() == true) {
+                            if (refreshing.remove(instance) || current.simplifiedChinese != null) {
+                                consent.save(current.copy(phase = "refresh", changedAt = System.currentTimeMillis()))
+                            }
+                            changed()
+                        }
+                    }
                 }
                 return true
             }
-            consent.save(choice.copy(phase = "failed"))
+            consent.save(choice.copy(phase = failurePhase))
         }
+        refreshing.remove(instance)
         changed()
         return false
     }
@@ -95,39 +119,57 @@ internal class NotificationCoordinator(
             changes.withLock {
                 val current = consent.get(choice.instance) ?: return@withLock
                 if (choice.provider != current.provider || choice.namespace != current.namespace) return@withLock
+                val isRefresh = refreshing.contains(current.instance) ||
+                    current.phase == "ready" || current.phase == "refresh" ||
+                    (current.phase == "requesting" && current.simplifiedChinese != null)
                 if (kind == PlatformEvents.FAILED && current.phase == "requesting" && current.distributor == null) {
                     val remaining = NotificationTransports.automatic(context)
                         .dropWhile { it != current.provider }.drop(1)
-                    if (remaining.isNotEmpty() && request(current.instance, current.namespace, null, remaining)) {
+                    if (remaining.isNotEmpty() && request(
+                            current.instance,
+                            current.namespace,
+                            null,
+                            remaining,
+                            refresh = isRefresh,
+                            previousLanguage = current.simplifiedChinese,
+                        )) {
                         return@withLock
                     }
                 }
+                val failurePhase = if (isRefresh) "refresh" else "failed"
                 val simplifiedChinese = context.useSimplifiedChinese()
                 val phase = when {
-                    kind != PlatformEvents.ADDRESS || address == null -> "failed"
+                    kind != PlatformEvents.ADDRESS || address == null -> failurePhase
                     !host.isForeground() || !alerts.permitted() -> "refresh"
-                    else -> submitAddress(current, address, simplifiedChinese)
+                    else -> submitAddress(current, address, simplifiedChinese, failurePhase)
                 }
+                refreshing.remove(current.instance)
+                val savedLanguage = if (phase == "ready") simplifiedChinese else current.simplifiedChinese
                 consent.save(current.copy(phase = phase, changedAt = System.currentTimeMillis(),
-                    simplifiedChinese = simplifiedChinese))
+                    simplifiedChinese = savedLanguage))
                 changed()
             }
         }
     }
 
     private suspend fun submitAddress(
-        choice: NotificationConsent.Choice, address: String, simplifiedChinese: Boolean,
+        choice: NotificationConsent.Choice,
+        address: String,
+        simplifiedChinese: Boolean,
+        failurePhase: String,
     ): String {
         return try {
-            val active = host.current().currentSession() ?: return "refresh"
-            active.use { session ->
-                if (session.pairingInstanceId() != choice.instance) return "refresh"
-                session.enrollNotifications(choice.namespace, origins, address, simplifiedChinese)
+            host.withRuntime { worker ->
+                val active = worker.currentSession() ?: return@withRuntime "refresh"
+                active.use { session ->
+                    if (session.pairingInstanceId() != choice.instance) return@withRuntime "refresh"
+                    session.enrollNotifications(choice.namespace, origins, address, simplifiedChinese)
+                }
+                "ready"
             }
-            "ready"
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) { "failed" }
+        } catch (_: Exception) { failurePhase }
     }
 
     fun confirmIfVisible(instance: String, hint: String): Boolean {
@@ -145,7 +187,7 @@ internal class NotificationCoordinator(
     suspend fun resolve(hint: String): String = changes.withLock {
         if (!host.isForeground()) throw HostFailure("operation_cancelled")
         host.refreshPermissions()
-        val result = host.current().acceptNotification(hint, origins)
+        val result = host.withRuntime { it.acceptNotification(hint, origins) }
         changed()
         result
     }
@@ -154,13 +196,17 @@ internal class NotificationCoordinator(
         host.withSession(generation) { session ->
             val id = session.pairingInstanceId()
             val revoked = session.disableNotifications()
+            refreshing.remove(id)
             consent.forget(context, id)
             changed()
             revoked
         }
     }
 
-    suspend fun forget(instance: String) = changes.withLock { consent.forget(context, instance) }
+    suspend fun forget(instance: String) = changes.withLock {
+        refreshing.remove(instance)
+        consent.forget(context, instance)
+    }
 
     /** Called on an authenticated foreground transition, never by a timer while asleep. */
     fun refresh() {
@@ -168,15 +214,24 @@ internal class NotificationCoordinator(
         scope.launch {
             try {
                 changes.withLock {
-                    val active = host.current().currentSession() ?: return@withLock
-                    active.use { session ->
-                        val choice = consent.get(session.pairingInstanceId()) ?: return@withLock
-                        if (!alerts.permitted() || !host.isForeground()) return@withLock
-                        val elapsed = System.currentTimeMillis() - choice.changedAt
-                        if (choice.phase == "refresh" || (choice.phase == "ready" &&
-                            (choice.simplifiedChinese != context.useSimplifiedChinese() || elapsed !in 0..86_400_000))) {
-                            request(choice.instance, choice.namespace, choice.distributor, listOf(choice.provider))
-                        }
+                    val choice = host.withRuntime { worker ->
+                        val active = worker.currentSession() ?: return@withRuntime null
+                        active.use { session -> consent.get(session.pairingInstanceId()) }
+                    } ?: return@withLock
+                    if (!alerts.permitted() || !host.isForeground()) return@withLock
+                    val elapsed = System.currentTimeMillis() - choice.changedAt
+                    val expiredRefresh = choice.phase == "requesting" && choice.expired() &&
+                        choice.simplifiedChinese != null
+                    if (choice.phase == "refresh" || expiredRefresh || (choice.phase == "ready" &&
+                        (choice.simplifiedChinese != context.useSimplifiedChinese() || elapsed !in 0..86_400_000))) {
+                        request(
+                            choice.instance,
+                            choice.namespace,
+                            choice.distributor,
+                            listOf(choice.provider),
+                            refresh = true,
+                            previousLanguage = choice.simplifiedChinese,
+                        )
                     }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
@@ -184,5 +239,7 @@ internal class NotificationCoordinator(
         }
     }
 
-    fun close() { scope.cancel() }
+    suspend fun shutdown() {
+        scope.coroutineContext[Job]?.cancelAndJoin()
+    }
 }

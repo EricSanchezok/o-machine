@@ -84,8 +84,7 @@ class RoamieCoreBridgeModule : Module() {
                 } else if (purpose == "viewer" && mime != null && name != null) {
                     view.bind(fit = true) {
                         host.withSession(generation) { session ->
-                            val image = media.photo(session, kind, id, mime, name)
-                            try { image.decode() } finally { image.file.delete() }
+                            media.withPhoto(session, kind, id, mime, name) { image -> image.decode() }
                         }
                     }
                 } else {
@@ -115,19 +114,29 @@ class RoamieCoreBridgeModule : Module() {
             notifications = NotificationCoordinator(application, host) { emit("notifications", emptyMap<String, Any>()) }
             NotificationReceiver.coordinator = notifications
             host.onConnected = { notifications.refresh() }
+            host.onForeground = { media.sweepTemporary() }
             Incoming.notify = { emit("entry", emptyMap<String, Any>()) }
         }
         OnDestroy {
             closed = true
             main.post { window.detach() }
             Incoming.notify = null
-            if (NotificationReceiver.coordinator === notifications) NotificationReceiver.coordinator = null
-            host.onConnected = null
-            notifications.close()
-            input.close()
-            speech.shutdown()
-            bots.shutdown()
-            host.shutdown()
+            if (::notifications.isInitialized && NotificationReceiver.coordinator === notifications) {
+                NotificationReceiver.coordinator = null
+            }
+            if (::input.isInitialized) input.close()
+            val botsJob = bots.shutdown()
+            if (::host.isInitialized) {
+                host.onConnected = null
+                host.onForeground = null
+                val notificationsRef = if (::notifications.isInitialized) notifications else null
+                val speechRef = if (::speech.isInitialized) speech else null
+                host.shutdown {
+                    notificationsRef?.shutdown()
+                    speechRef?.shutdown()
+                    botsJob.join()
+                }
+            }
         }
         OnActivityEntersForeground { main.post { if (!closed) observeWindow() } }
         OnActivityResult { _, payload -> input.onResult(payload) }
@@ -144,7 +153,7 @@ class RoamieCoreBridgeModule : Module() {
                     "voiceInput" to preferences.getString("voiceInput", "dictation"))
             }
         }
-        AsyncFunction("readHome") Coroutine { -> deviceOperation { host.current().homeView() } }
+        AsyncFunction("readHome") Coroutine { -> deviceOperation { host.withRuntime { it.homeView() } } }
         AsyncFunction("nextEntry") { Incoming.next() }
         AsyncFunction("resolveShare") Coroutine { id: String, generation: String?, bot: String?, original: Boolean ->
             deviceOperation {
@@ -200,6 +209,7 @@ class RoamieCoreBridgeModule : Module() {
                 speech.suspendAudio()
                 bots.clear()
                 host.withPairing(instance) { runtime, pairing -> runtime.removePairing(pairing) }
+                media.sweepTemporary()
                 notifications.forget(instance)
             }
         }
@@ -240,7 +250,7 @@ class RoamieCoreBridgeModule : Module() {
             }
         }
         AsyncFunction("unpinProgress") Coroutine { reference: String ->
-            deviceOperation { host.current().unpinProgress(reference) }
+            deviceOperation { host.withRuntime { it.unpinProgress(reference) } }
         }
         AsyncFunction("resolveDestination") Coroutine { id: String, open: Boolean ->
             deviceOperation {
@@ -249,19 +259,22 @@ class RoamieCoreBridgeModule : Module() {
                 if (!host.isForeground()) throw HostFailure("operation_cancelled")
                 when (entry) {
                     is ConversationEntry.Notification -> notifications.resolve(entry.hint)
-                    is ConversationEntry.Progress -> host.current().openProgress(entry.reference)
+                    is ConversationEntry.Progress -> host.withRuntime { it.openProgress(entry.reference) }
                 }
             }
         }
         AsyncFunction("mediaCacheBytes") Coroutine { instance: String ->
-            deviceOperation { host.current().mediaCacheBytes(instance).toDouble() }
+            deviceOperation { host.withRuntime { it.mediaCacheBytes(instance).toDouble() } }
         }
         AsyncFunction("clearMediaCache") Coroutine { instance: String ->
-            deviceOperation { host.current().clearMediaCache(instance) }
+            deviceOperation {
+                host.withRuntime { it.clearMediaCache(instance) }
+                media.sweepTemporary()
+            }
         }
         AsyncFunction("openDraft") Coroutine { instance: String, bot: String? ->
             deviceOperation {
-                val draft = host.current().openComposition(instance, bot)
+                val draft = host.withRuntime { it.openComposition(instance, bot) }
                 mapOf(
                     "revision" to draft.revision,
                     "text" to draft.content.text,
@@ -271,7 +284,7 @@ class RoamieCoreBridgeModule : Module() {
             }
         }
         AsyncFunction("saveDraft") Coroutine { instance: String, bot: String?, revision: String, text: String, replyTo: String? ->
-            deviceOperation { host.current().saveComposition(instance, bot, revision, text, replyTo) }
+            deviceOperation { host.withRuntime { it.saveComposition(instance, bot, revision, text, replyTo) } }
         }
         AsyncFunction("screenAction") Coroutine { generation: String, request: String ->
             deviceOperation { host.withSession(generation) { it.screenAction(request) } }
@@ -302,6 +315,7 @@ class RoamieCoreBridgeModule : Module() {
                             // The OS needs the grant until paste. Use the same
                             // expiring preview directory as an external viewer.
                             temporary = null
+                            media.releasePreview(photo.file, delete = false)
                         }
                         "save" -> {
                             val destination = input.saveImage(photo.mime, "Roamie.${photo.file.extension}")
@@ -311,7 +325,7 @@ class RoamieCoreBridgeModule : Module() {
                         }
                         else -> throw HostFailure("invalid_attachment")
                     }
-                } finally { temporary?.file?.delete() }
+                } finally { temporary?.let { media.releasePreview(it.file, delete = true) } }
             }
         }
         AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, files: List<String>, original: Boolean ->

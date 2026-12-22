@@ -22,6 +22,52 @@ import java.io.File
 
 private const val RETAINED_MESSAGES_UNDER_PRESSURE = 24u
 
+/** Refcounts active borrows of a runtime handle so shutdown cancels work immediately
+ * while close() waits until every in-flight caller exits. */
+internal class RuntimeLease<T>(
+    private val resource: T,
+    private val onShutdown: suspend (T) -> Unit,
+    private val onClose: (T) -> Unit,
+) {
+    private val lock = Any()
+    private var active = 1
+    private var retiring = false
+    private val drained = CompletableDeferred<Unit>()
+
+    fun tryBorrow(): T? = synchronized(lock) {
+        if (retiring || active <= 0) return null
+        active++
+        resource
+    }
+
+    fun releaseBorrow() {
+        val finished = synchronized(lock) {
+            check(active > 0)
+            active--
+            active == 0
+        }
+        if (finished) drained.complete(Unit)
+    }
+
+    suspend fun retire() = withContext(NonCancellable) {
+        val shouldRetire = synchronized(lock) {
+            if (retiring) false
+            else {
+                retiring = true
+                true
+            }
+        }
+        if (!shouldRetire) return@withContext
+        try {
+            runCatching { onShutdown(resource) }
+        } finally {
+            releaseBorrow()
+        }
+        drained.await()
+        onClose(resource)
+    }
+}
+
 /** Own the process worker and its single status subscription across screen changes. */
 internal class RuntimeHost(
     private val context: Application,
@@ -50,14 +96,15 @@ internal class RuntimeHost(
             }
         }
     }
-    @Volatile private var runtime: RoamieRuntimeHandle? = null
+    @Volatile private var lease: RuntimeLease<RoamieRuntimeHandle>? = null
     @Volatile private var applicationState = ApplicationState.FOREGROUND
     @Volatile var speechAvailable = false
     @Volatile var onConnected: (() -> Unit)? = null
+    @Volatile var onForeground: (() -> Unit)? = null
     private var status: StatusSubscription? = null
     private var observer: Job? = null
     private var observedPath: Network? = null
-    private var destroyed = false
+    @Volatile private var destroyed = false
 
     private fun facts(): HostState {
         val voice = if (speechAvailable) SpeechAvailability.ONLINE_ONLY else SpeechAvailability.UNAVAILABLE
@@ -71,7 +118,7 @@ internal class RuntimeHost(
     }
 
     suspend fun initialize() = lifecycle.withLock {
-        if (runtime != null) return@withLock
+        if (lease != null) return@withLock
         if (destroyed) throw HostFailure("closed")
         RoamieAndroid.initialize(context)
         val root = context.noBackupFilesDir.canonicalFile
@@ -81,6 +128,7 @@ internal class RuntimeHost(
         val worker = NativeSecretVault(AndroidSecretVault(context)).use { vault ->
             RoamieRuntimeHandle.open(directories, vault, facts(), defaultRuntimeConfig(), audio)
         }
+        val created = RuntimeLease(worker, { it.shutdown() }, { it.close() })
         try {
             context.registerComponentCallbacks(memoryCallbacks)
             connectivity?.registerDefaultNetworkCallback(networkCallback)
@@ -98,11 +146,14 @@ internal class RuntimeHost(
             }
             val subscription = worker.subscribe()
             status = subscription
-            runtime = worker
+            lease = created
             observer = observe(subscription)
         } catch (failure: Throwable) {
-            runtime = null
-            withContext(NonCancellable) { release(worker) }
+            lease = null
+            withContext(NonCancellable) {
+                detachObservers()
+                created.retire()
+            }
             throw failure
         }
     }
@@ -135,38 +186,59 @@ internal class RuntimeHost(
         }
     }
 
-    fun current(): RoamieRuntimeHandle = runtime ?: throw HostFailure("unavailable")
-    fun isForeground(): Boolean = applicationState == ApplicationState.FOREGROUND
-
-    suspend fun <T> withSession(generation: String, action: suspend (SessionHandle) -> T): T {
-        val worker = current()
-        val session = worker.currentSession() ?: throw HostFailure("stale_session")
-        return session.use {
-            if (it.id().generation != generation) throw HostFailure("stale_session")
-            val value = action(it)
-            if (worker.status().version?.sessionId?.generation != generation) throw HostFailure("stale_session")
-            value
+    suspend fun <T> withRuntime(action: suspend (RoamieRuntimeHandle) -> T): T {
+        val current = lease ?: throw HostFailure(if (destroyed) "closed" else "unavailable")
+        val worker = current.tryBorrow() ?: throw HostFailure("closed")
+        try {
+            return action(worker)
+        } finally {
+            current.releaseBorrow()
         }
     }
+
+    private suspend fun tryWithRuntime(action: suspend (RoamieRuntimeHandle) -> Unit) {
+        val current = lease ?: return
+        val worker = current.tryBorrow() ?: return
+        try {
+            action(worker)
+        } finally {
+            current.releaseBorrow()
+        }
+    }
+
+    fun isForeground(): Boolean = applicationState == ApplicationState.FOREGROUND
+
+    suspend fun <T> withSession(generation: String, action: suspend (SessionHandle) -> T): T =
+        withRuntime { worker ->
+            val session = worker.currentSession() ?: throw HostFailure("stale_session")
+            session.use {
+                if (it.id().generation != generation) throw HostFailure("stale_session")
+                val value = action(it)
+                if (worker.status().version?.sessionId?.generation != generation) throw HostFailure("stale_session")
+                value
+            }
+        }
 
     /** Resolve the exact installation while holding the selection lock and release every FFI handle. */
     suspend fun withPairing(
         instance: String,
         action: suspend (RoamieRuntimeHandle, PairingHandle) -> Unit,
     ) = lifecycle.withLock {
-        val worker = current()
-        val pairings = worker.pairings()
-        try {
-            val pairing = pairings.firstOrNull { it.instanceId() == instance } ?: throw HostFailure("pairing_removed")
-            action(worker, pairing)
-            changed()
-        } finally { pairings.forEach { it.close() } }
+        withRuntime { worker ->
+            val pairings = worker.pairings()
+            try {
+                val pairing = pairings.firstOrNull { it.instanceId() == instance } ?: throw HostFailure("pairing_removed")
+                action(worker, pairing)
+                changed()
+            } finally { pairings.forEach { it.close() } }
+        }
     }
 
     suspend fun redeem(uri: String) = lifecycle.withLock {
-        val worker = current()
-        worker.pair(uri, MobilePlatform.ANDROID, null).use { worker.activate(it).close() }
-        changed()
+        withRuntime { worker ->
+            worker.pair(uri, MobilePlatform.ANDROID, null).use { worker.activate(it).close() }
+            changed()
+        }
     }
 
     private fun changeDefaultNetwork(network: Network?) {
@@ -174,13 +246,14 @@ internal class RuntimeHost(
         // here can miss a loss or mistake the next connection for the previous one.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             lifecycle.withLock {
-                val worker = runtime ?: return@withLock
-                if (observedPath == network) return@withLock
-                observedPath = network
-                try {
-                    worker.updateHost(facts())
-                    if (network != null) worker.onNetworkPathChanged()
-                } catch (_: BridgeException) { changed() }
+                tryWithRuntime { worker ->
+                    if (observedPath == network) return@tryWithRuntime
+                    observedPath = network
+                    try {
+                        worker.updateHost(facts())
+                        if (network != null) worker.onNetworkPathChanged()
+                    } catch (_: BridgeException) { changed() }
+                }
             }
         }
     }
@@ -188,9 +261,10 @@ internal class RuntimeHost(
     private fun trimHistory() {
         scope.launch {
             lifecycle.withLock {
-                val worker = runtime ?: return@withLock
-                try { worker.onMemoryWarning(RETAINED_MESSAGES_UNDER_PRESSURE) }
-                catch (_: BridgeException.Failed) { changed() }
+                tryWithRuntime { worker ->
+                    try { worker.onMemoryWarning(RETAINED_MESSAGES_UNDER_PRESSURE) }
+                    catch (_: BridgeException.Failed) { changed() }
+                }
             }
         }
     }
@@ -199,24 +273,26 @@ internal class RuntimeHost(
         if (applicationState == next) return
         applicationState = next
         scope.launch {
+            if (next == ApplicationState.FOREGROUND) runCatching { onForeground?.invoke() }
             lifecycle.withLock {
-                val worker = runtime ?: return@withLock
-                try {
-                    worker.updateHost(facts())
-                    if (isForeground() && context.getSystemService(UserManager::class.java)?.isUserUnlocked == true) {
-                        worker.onUnlocked()
-                        ProgressSurfaces.refresh(context)
-                    }
-                } catch (_: BridgeException) { changed() }
+                tryWithRuntime { worker ->
+                    try {
+                        worker.updateHost(facts())
+                        if (isForeground() && context.getSystemService(UserManager::class.java)?.isUserUnlocked == true) {
+                            worker.onUnlocked()
+                            ProgressSurfaces.refresh(context)
+                        }
+                    } catch (_: BridgeException) { changed() }
+                }
             }
         }
     }
 
     suspend fun refreshPermissions() = lifecycle.withLock {
-        current().updateHost(facts())
+        withRuntime { it.updateHost(facts()) }
     }
 
-    private suspend fun release(worker: RoamieRuntimeHandle) {
+    private suspend fun detachObservers() {
         context.unregisterComponentCallbacks(memoryCallbacks)
         runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
         status?.cancel()
@@ -224,17 +300,25 @@ internal class RuntimeHost(
         observer = null
         status?.close()
         status = null
-        runCatching { worker.shutdown() }
-        worker.close()
     }
 
-    fun shutdown() = scope.launch {
-        lifecycle.withLock {
-            destroyed = true
-            val worker = runtime
-            runtime = null
-            if (worker != null) release(worker)
+    fun shutdown(beforeRelease: suspend () -> Unit = {}): Job {
+        destroyed = true
+        return scope.launch {
+            try {
+                withContext(NonCancellable) {
+                    runCatching { beforeRelease() }
+                }
+                val previous = lifecycle.withLock {
+                    val current = lease
+                    lease = null
+                    if (current != null) detachObservers()
+                    current
+                }
+                previous?.retire()
+            } finally {
+                scope.cancel()
+            }
         }
-        scope.cancel()
     }
 }

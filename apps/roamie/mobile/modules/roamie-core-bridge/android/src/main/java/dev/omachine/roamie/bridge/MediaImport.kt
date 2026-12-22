@@ -16,6 +16,28 @@ internal const val MAX_IMPORT_BYTES = 50L * 1024 * 1024
 
 private val mimePattern = Regex("[a-z0-9.+_-]+/[a-z0-9.+_-]+")
 private val directionalControls = Regex("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+private val optimizablePhotoMimes = setOf("image/jpeg", "image/png", "image/webp")
+
+internal fun isOptimizablePhoto(mime: String): Boolean = mime in optimizablePhotoMimes
+
+internal fun canonicalFile(file: File): File =
+    runCatching { file.canonicalFile }.getOrElse { file.absoluteFile }
+
+/** Sweep plaintext preview files and orphaned attachment files while sparing active references. */
+internal fun sweepTemporaryFiles(
+    previewDir: File,
+    attachmentDir: File,
+    referenced: Set<File>,
+    inFlight: Set<File>,
+) {
+    for (file in previewDir.listFiles().orEmpty()) {
+        if (canonicalFile(file) !in inFlight) file.delete()
+    }
+    for (file in attachmentDir.listFiles().orEmpty()) {
+        val key = canonicalFile(file)
+        if (key !in referenced && key !in inFlight) file.delete()
+    }
+}
 
 internal fun mediaType(value: String?): String =
     value?.takeIf { it.length <= 128 }?.substringBefore(';')?.trim()?.lowercase()

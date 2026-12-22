@@ -177,7 +177,9 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             self.perform(promise) { device in
                 let presenter = try self.presenter()
                 try await device.runtime.withSession(generation) { session in
-                    let file = try await device.media.preview(session: session, kind: kind, id: id, mime: mime)
+                    let file = try await device.media.preview(
+                        session: session, kind: kind, id: id, mime: mime, name: name
+                    )
                     guard (try? device.runtime.session(generation)) != nil else {
                         try? FileManager.default.removeItem(at: file)
                         throw HostFailure.staleSession
@@ -352,7 +354,12 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 let result = try await action(device)
                 promise.resolve(result)
             } catch {
-                let code = error is ImportFailure ? "invalid_attachment" : HostFailure.code(for: error)
+                let code: String
+                switch error {
+                case ImportFailure.tooLarge: code = "media_too_large"
+                case is ImportFailure: code = "invalid_attachment"
+                default: code = HostFailure.code(for: error)
+                }
                 promise.reject(code, "Roamie could not complete the request.")
             }
         }

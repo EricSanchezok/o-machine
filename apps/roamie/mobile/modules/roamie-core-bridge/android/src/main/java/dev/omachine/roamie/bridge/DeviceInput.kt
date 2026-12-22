@@ -81,14 +81,12 @@ internal class DeviceInput(private val files: PrivateMedia, private val activity
 
     suspend fun pick(source: String): List<Map<String, Any>> {
         if (source == "camera") {
-            val capture = files.createPhoto()
-            try {
+            return files.withCameraPhoto { capture ->
                 val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
                     .putExtra(MediaStore.EXTRA_OUTPUT, files.uri(capture))
                     .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                if (launch(intent) == null) return emptyList()
-                return listOf(files.importCamera(capture))
-            } finally { capture.delete() }
+                if (launch(intent) == null) emptyList() else listOf(files.importCamera(capture))
+            }
         }
         if (source != "photo" && source != "file") throw HostFailure("invalid_attachment")
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -100,7 +98,7 @@ internal class DeviceInput(private val files: PrivateMedia, private val activity
         val clips = result.clipData
         val uris = if (clips == null) listOfNotNull(result.data)
             else (0 until clips.itemCount).map { clips.getItemAt(it).uri }
-        return files.importDocuments(uris.distinct(), source == "photo")
+        return files.importDocuments(uris.distinct(), allowPhotoOptimization = source == "photo")
     }
 
     private companion object { const val REQUEST = 47102 }

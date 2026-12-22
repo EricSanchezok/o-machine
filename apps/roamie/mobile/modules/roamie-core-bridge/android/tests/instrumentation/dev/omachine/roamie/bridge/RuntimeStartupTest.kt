@@ -50,12 +50,12 @@ class RuntimeStartupTest {
                     val failure = runCatching { host.initialize() }.exceptionOrNull()
                     assertTrue(failure === refused)
                     assertEquals(0, application.callbacks)
-                    assertTrue(runCatching { host.current() }.exceptionOrNull() is HostFailure)
+                    assertTrue(runCatching { host.withRuntime { it } }.exceptionOrNull() is HostFailure)
                     host.initialize()
                     host.initialize()
                     assertEquals(2, application.attempts)
                     assertEquals(1, application.callbacks)
-                    assertTrue(JSONObject(host.current().homeView()).isNull("session"))
+                    assertTrue(JSONObject(host.withRuntime { it.homeView() }).isNull("session"))
                 }
             } finally {
                 host.shutdown().join()
@@ -71,7 +71,7 @@ class RuntimeStartupTest {
             try {
                 withTimeout(15_000) {
                     host.initialize()
-                    val home = JSONObject(host.current().homeView())
+                    val home = JSONObject(host.withRuntime { it.homeView() })
                     assertEquals(0, home.getJSONArray("machines").length())
                     assertTrue(home.isNull("active"))
                     assertTrue(home.isNull("session"))

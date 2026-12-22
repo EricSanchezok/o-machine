@@ -161,9 +161,42 @@ actor PrivateMedia {
         return uploads
     }
 
+    static func previewExtension(mime: String, name: String? = nil) throws -> String {
+        let normalized = mime.split(separator: ";", maxSplits: 1).first
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        guard !normalized.isEmpty, let type = UTType(mimeType: normalized),
+              !type.conforms(to: .executable), !type.conforms(to: .application) else {
+            throw HostFailure.invalidAttachment
+        }
+        if let ext = type.preferredFilenameExtension {
+            guard !ext.isEmpty, ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+                throw HostFailure.invalidAttachment
+            }
+            return ext
+        }
+        guard type == .data else { throw HostFailure.invalidAttachment }
+        return fallbackExtension(from: name)
+    }
+
+    private static func fallbackExtension(from name: String?) -> String {
+        guard let name else { return "bin" }
+        let label = ImportedFile.label(name)
+        let candidate = URL(fileURLWithPath: label).pathExtension.lowercased()
+        guard !candidate.isEmpty, candidate.count <= 10,
+              candidate.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            return "bin"
+        }
+        if let hinted = UTType(filenameExtension: candidate),
+           hinted.conforms(to: .executable) || hinted.conforms(to: .application) ||
+           hinted.conforms(to: .script) || hinted.conforms(to: .bundle) ||
+           hinted.conforms(to: .package) {
+            return "bin"
+        }
+        return candidate
+    }
+
     func photo(session: SessionHandle, kind: String, id: String, mime: String) async throws -> PreviewPhoto {
-        let type = mime.split(separator: ";", maxSplits: 1).first.map(String.init) ?? ""
-        let file = try await preview(session: session, kind: kind, id: id, mime: type)
+        let file = try await preview(session: session, kind: kind, id: id, mime: mime)
         do {
             let image = try PreviewPhoto(file: file)
             guard let actual = UTType(filenameExtension: file.pathExtension),
@@ -175,12 +208,13 @@ actor PrivateMedia {
         }
     }
 
-    func preview(session: SessionHandle, kind: String, id: String, mime: String) async throws -> URL {
+    func preview(session: SessionHandle, kind: String, id: String, mime: String,
+                 name: String? = nil) async throws -> URL {
         let file = files[id]
-        let sourceType = kind == "local" ? file?.mime : mime
-        guard let sourceType, let type = UTType(mimeType: sourceType), let ext = type.preferredFilenameExtension,
-              !type.conforms(to: .executable), !type.conforms(to: .application),
-              ext.allSatisfy({ $0.isLetter || $0.isNumber }) else { throw HostFailure.invalidAttachment }
+        guard let sourceType = kind == "local" ? file?.mime : mime else {
+            throw HostFailure.invalidAttachment
+        }
+        let ext = try Self.previewExtension(mime: sourceType, name: kind == "local" ? file?.name : name)
         let destination = previews.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
         do {
             switch kind {

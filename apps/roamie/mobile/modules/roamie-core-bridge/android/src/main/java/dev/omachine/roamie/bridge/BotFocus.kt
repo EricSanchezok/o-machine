@@ -166,7 +166,7 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
         Unit
     }
 
-    fun shutdown() {
+    fun shutdown(): Job =
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             selection.withLock {
                 val previous = opening
@@ -175,5 +175,4 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
                 previous?.leave()
             }
         }
-    }
 }

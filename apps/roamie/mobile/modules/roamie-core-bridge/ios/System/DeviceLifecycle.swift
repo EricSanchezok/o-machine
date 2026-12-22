@@ -83,6 +83,8 @@ final class DeviceLifecycle: NSObject {
         }
     }
 
+    private static let coverMarkSize: CGFloat = 120
+
     /// Cover before the switcher becomes visible. Reconcile new scene or modal
     /// windows during backgrounding without installing duplicate covers.
     private func coverTaskPreview() {
@@ -94,7 +96,7 @@ final class DeviceLifecycle: NSObject {
                 window.bringSubviewToFront(cover)
                 continue
             }
-            let cover = UIImageView(frame: window.bounds)
+            let cover = UIView(frame: window.bounds)
             cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             switch UserDefaults.standard.string(forKey: "appearance") {
             case "light": cover.overrideUserInterfaceStyle = .light
@@ -102,9 +104,17 @@ final class DeviceLifecycle: NSObject {
             default: break
             }
             cover.backgroundColor = UIColor(named: "SplashScreenBackground") ?? .systemBackground
-            cover.contentMode = .center
-            cover.image = UIImage(named: "SplashScreenLogo")
             cover.isUserInteractionEnabled = false
+            let mark = UIImageView(image: UIImage(named: "SplashScreenLogo"))
+            mark.contentMode = .scaleAspectFit
+            mark.translatesAutoresizingMaskIntoConstraints = false
+            cover.addSubview(mark)
+            NSLayoutConstraint.activate([
+                mark.centerXAnchor.constraint(equalTo: cover.centerXAnchor),
+                mark.centerYAnchor.constraint(equalTo: cover.centerYAnchor),
+                mark.widthAnchor.constraint(equalToConstant: Self.coverMarkSize),
+                mark.heightAnchor.constraint(equalToConstant: Self.coverMarkSize),
+            ])
             window.addSubview(cover)
             snapshotCovers.append(cover)
         }

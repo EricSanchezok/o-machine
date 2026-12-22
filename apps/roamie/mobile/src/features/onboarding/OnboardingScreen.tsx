@@ -29,6 +29,7 @@ import { useTheme } from '../../design/Theme';
 import { motion, radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
+import { settlePairingPreview } from './pairing';
 
 type PairingSource = 'scan' | 'paste' | 'link';
 
@@ -128,15 +129,17 @@ export function OnboardingScreen({
 
   function resolve(accept: boolean) {
     if (!preview) return;
+    const current = preview;
     void run(async () => {
-      pending.current = null;
-      setPreview(null);
-      try {
-        await native.resolvePairing(preview.id, accept);
-        if (accept) paired();
-      } finally {
-        if (preview.fromLink) consumeLink();
-      }
+      await settlePairingPreview(current, accept, {
+        clearPending: () => {
+          pending.current = null;
+          setPreview(null);
+        },
+        consumeLink,
+        resolvePairing: (id, accepted) => native.resolvePairing(id, accepted),
+        paired,
+      });
     });
   }
   return (

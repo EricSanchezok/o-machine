@@ -137,6 +137,9 @@ final class MediaPicker: NSObject, UINavigationControllerDelegate, UIImagePicker
                     attributes: [.posixPermissions: 0o700, .protectionKey: FileProtectionType.complete])
                 let contents = try await load(directory)
                 pending.resume(returning: ImportBatch(contents: contents, directory: directory))
+            } catch ImportFailure.tooLarge {
+                try? FileManager.default.removeItem(at: directory)
+                pending.resume(throwing: ImportFailure.tooLarge)
             } catch {
                 try? FileManager.default.removeItem(at: directory)
                 pending.resume(throwing: HostFailure.invalidAttachment)

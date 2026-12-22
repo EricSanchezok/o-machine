@@ -44,7 +44,7 @@ class RoamieShareActivity : ComponentActivity() {
                     listOfNotNull(input.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
                 else input.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
                 require(text.isNotBlank() || items.isNotEmpty())
-                val files = Incoming.files(application).importDocuments(items, photo = input.type?.startsWith("image/") == true)
+                val files = Incoming.files(application).importDocuments(items, allowPhotoOptimization = true)
                 Incoming.post(SharedContent(text, files))
             }
             else -> throw IllegalArgumentException()
