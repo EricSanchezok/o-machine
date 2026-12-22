@@ -18,7 +18,7 @@ from android_conversation import BOTS, PACKAGE, Device, enabled, home, named
 CREATE_BOT = ("Create Bot", "创建 Bot")
 BOT_NAME = ("Bot name", "Bot 名称")
 PICK_PHOTOS = ("Choose photos", "选择照片")
-RECORD = ("Start recording", "开始录音", "Allow microphone access", "允许使用麦克风")
+RECORD = ("Cancel recording", "取消录音", "Allow microphone access", "允许使用麦克风")
 SHARE_TEXT = "UnsentOverlayCheck"
 
 

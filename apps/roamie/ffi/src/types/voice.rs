@@ -89,6 +89,9 @@ pub enum VoiceAction {
     PlaybackFinished {
         operation_id: String,
     },
+    ResumeListening {
+        operation_id: String,
+    },
     Failed {
         operation_id: String,
     },
@@ -116,6 +119,9 @@ impl TryFrom<VoiceAction> for runtime::VoiceAction {
             }
             VoiceAction::PlaybackFinished { operation_id } => {
                 Self::PlaybackFinished(operation_id.try_into()?)
+            }
+            VoiceAction::ResumeListening { operation_id } => {
+                Self::ResumeListening(operation_id.try_into()?)
             }
             VoiceAction::Failed { operation_id } => Self::Failed(operation_id.try_into()?),
             VoiceAction::Interrupt => Self::Interrupt,

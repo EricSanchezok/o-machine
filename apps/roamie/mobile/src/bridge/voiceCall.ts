@@ -2,17 +2,31 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import type { Message, Session, VoiceStage } from './types';
+import type { AudioState, Message, Session, VoiceStage } from './types';
 
-export type CallStatus = 'muted' | 'inCall' | Exclude<VoiceStage, 'idle'>;
+export type CallStatus =
+  | 'muted'
+  | 'inCall'
+  | 'preparingVoice'
+  | 'trySpeakingAgain'
+  | 'readAloudMissed'
+  | Exclude<VoiceStage, 'idle'>;
 
 export function voiceCallStatus(
   { voice, avatar }: Pick<Session, 'voice' | 'avatar'>,
-  muted: boolean,
+  { muted, playing, notice }: Pick<AudioState, 'muted' | 'playing' | 'notice'>,
 ): CallStatus | null {
   // Muting releases the capture session. The call can still be resumed.
   if (muted) return 'muted';
   if (voice.mode !== 'hands_free') return null;
+  if (avatar === 'speaking' && !playing) return 'preparingVoice';
+  if (
+    avatar === 'listening' &&
+    voice.capture.state === 'listening' &&
+    !voice.capture.speech_detected &&
+    notice
+  )
+    return notice === 'recognition' ? 'trySpeakingAgain' : 'readAloudMissed';
   return avatar === 'idle' ? 'inCall' : avatar;
 }
 

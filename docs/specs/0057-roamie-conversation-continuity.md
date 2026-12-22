@@ -26,4 +26,6 @@ Exercise consent and cooldown across launches, unpair and re-pair, denying permi
 
 ## Evidence
 
+[Capture tests](../../apps/roamie/core/tests/unit/capture.rs) exercise low-volume speech, false starts, pre-roll and duration. [Voice transitions](../../apps/roamie/core/tests/unit/voice_interaction.rs) exercise recovery without reopening stale calls. [The Android speech probe](../../apps/roamie/mobile/tests/e2e/android_speech.py) separates onset, device stop and response timing. Synthetic audio on Android and the Swift host does not establish speaker echo behavior or cloud provider latency.
+
 See the [mobile host](../../apps/roamie/mobile/README.md) for platform checks and the [notification contract](0052-mobile-notifications.md) for deployment boundaries.

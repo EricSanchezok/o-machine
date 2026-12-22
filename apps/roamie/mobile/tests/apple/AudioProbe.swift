@@ -12,20 +12,28 @@ import o_machine_roamie_ffi
 @main
 struct AudioProbe {
     static func main() throws {
+        let file = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+        let speech = file.withUnsafeBytes { bytes in
+            stride(from: 44, to: file.count, by: 2).map { offset in
+                Float(bytes.loadUnaligned(fromByteOffset: offset, as: Int16.self)) / 32768
+            }
+        }
         for rate in [8_000.0, 16_000, 24_000, 44_100, 48_000] {
-            try detect(rate: rate)
+            try detect(rate: rate, speech: speech)
         }
         try playback()
         print("Speech endpointing, interrupted input and playback buffers passed")
     }
 
-    private static func detect(rate: Double) throws {
+    private static func detect(rate: Double, speech: [Float]) throws {
         let source = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
         let input = try InputConverter(source: source)
         let capture = SpeechCapture(mode: .bargeIn)
         var signals: [SpeechSignal] = []
         var position = 0
         var finished = false
+        var paused = false
+        var elapsedMs = 0
         var frames = 0
         let chunks = [257, 101, 512, 420, 129, 89]
         for index in 0..<600 {
@@ -35,7 +43,12 @@ struct AudioProbe {
             buffer.frameLength = buffer.frameCapacity
             for i in 0..<count {
                 let t = Double(position + i) / rate
-                let sample: Float = t >= 0.4 && t < 1.2 ? Float(sin(2 * .pi * 440 * t) * 0.3) : 0
+                let offset = (t - 0.40) * 16_000
+                let n = Int(floor(offset))
+                var sample: Float = 0
+                if n >= 0 && n + 1 < speech.count {
+                    sample = speech[n] + Float(offset - Double(n)) * (speech[n + 1] - speech[n])
+                }
                 for channel in 0..<2 { buffer.floatChannelData![channel][i] = sample }
             }
             position += count
@@ -43,13 +56,15 @@ struct AudioProbe {
                 precondition(frame.count == 640)
                 frames += 1
                 let value = try capture.acceptFrame(pcm: frame, echoControlled: true)
+                paused = paused || value.pausePlayback
+                elapsedMs = Int(value.elapsedMs)
                 if value.signal != .none { signals.append(value.signal) }
                 return value.signal != .end
             }
         }
-        precondition(signals == [.start, .end] && (90...96).contains(frames))
+        precondition(paused && signals == [.start, .end] && (50...100).contains(frames))
         let utterance = try capture.finishWave()
-        precondition(utterance.count > 49_000 && utterance.count < 57_000)
+        precondition(utterance.count == 44 + elapsedMs * 32 && elapsedMs >= 900)
         input.discard()
         print("Converted", Int(rate), "Hz into", frames, "frames")
     }

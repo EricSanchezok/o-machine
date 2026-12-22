@@ -21,7 +21,7 @@ private final class VirtualDevice: VoiceHardware {
     private var suspended: CheckedContinuation<Void, Never>?
 
     func select(_ id: String) throws { currentRoute = id }
-    func start(playing: Bool, onFrame: InputHandler?, onFailure: @escaping @Sendable () -> Void) throws {
+    func start(playing: Bool, forCall: Bool, onFrame: InputHandler?, onFailure: @escaping @Sendable () -> Void) throws {
         precondition(input == nil && suspended == nil)
         if onFrame != nil { starts += 1 }
         input = onFrame
@@ -35,6 +35,8 @@ private final class VirtualDevice: VoiceHardware {
         audio.samples.clearSamples()
         await withCheckedContinuation { suspended = $0 }
     }
+    private(set) var pauses: [Bool] = []
+    func setPlaybackPaused(_ paused: Bool) { pauses.append(paused) }
     func stopPlayback() {
         let previous = suspended
         suspended = nil
@@ -209,7 +211,7 @@ struct VoiceProbe {
         print("First hands-free reply reached the Swift output")
         try device.speak(chinese)
         try await waitUntil { device.outputs == 2 }
-        precondition(device.starts == 3)
+        precondition(device.starts == 3 && device.pauses.contains(true))
         try await voice.command(generation: id, action: "mute", argument: "")
         precondition(device.input == nil)
         print("Early end, late playback and interruption retained one recording")
@@ -225,9 +227,16 @@ struct VoiceProbe {
         try await voice.command(generation: id, action: "read", argument: event)
         try await waitUntil { device.outputs == 3 }
         precondition(device.starts == microphones && device.input == nil)
-        device.stopPlayback()
-        try await Task.sleep(for: .milliseconds(200))
-        precondition(device.input == nil && failure == nil)
+        // A reply can have more than one phrase. Complete all queued buffers and
+        // wait for the state transition before issuing the next microphone command.
+        for _ in 0..<600 {
+            if case .idle = try await session.voiceSnapshot().playback { break }
+            device.stopPlayback()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard case .idle = try await session.voiceSnapshot().playback else { throw HostFailure.audioTimeout }
+        let outputCount = device.outputs
+        precondition(device.input == nil && failure == nil && device.starts == microphones)
         print("Manual playback left input closed after a system interruption")
 
         voice.recordingIntent.update("older", active: true)
@@ -257,7 +266,7 @@ struct VoiceProbe {
             try await Task.sleep(for: .milliseconds(50))
         }
         let finished = try await session.snapshot().voice
-        precondition(finished.mode == nil && failure == nil && device.outputs == 3)
+        precondition(finished.mode == nil && failure == nil && device.outputs == outputCount)
         print("Only the current recording could finish, without starting hands-free playback")
     }
 }

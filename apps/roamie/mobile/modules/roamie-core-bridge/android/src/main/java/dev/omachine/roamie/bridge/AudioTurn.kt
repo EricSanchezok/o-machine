@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import uniffi.o_machine_roamie_ffi.CaptureObservation
 import uniffi.o_machine_roamie_ffi.SpeechCapture
 import uniffi.o_machine_roamie_ffi.SpeechReading
 import uniffi.o_machine_roamie_ffi.VoiceAction
@@ -41,6 +42,7 @@ internal class AudioTurn(
     val generation: String,
     operation: String?,
     val previewOwner: String? = null,
+    val handsFree: Boolean = false,
 ) {
     val preview: Boolean get() = previewOwner != null
     val playbackClaimed = AtomicBoolean()
@@ -49,6 +51,8 @@ internal class AudioTurn(
     var interrupted = false
     private var endRequested = false
     var capture: GuardedCapture<SpeechCapture>? = null
+    @Volatile var observation: CaptureObservation? = null
+    @Volatile var playing = false
     @Volatile var microphone: Microphone? = null
     @Volatile var output: SpeechOutput? = null
     @Volatile var work: Job? = null

@@ -50,7 +50,7 @@ A separate [Signal subscription](core/src/runtime/bot/mod.rs) refreshes Bot acti
 
 The [connection limits](../../docs/decisions/0060-roamie-runtime-capacity.md) allow four concurrent interactive requests, four network downloads and two cancellation requests. `cancel_turn` and Bot `stop` share the reserved cancellation slots. Saturating one class returns `AtCapacity` for that class. Cache hits need no network slot.
 
-Dispatch [audio callbacks](core/src/runtime/voice.rs) with the original handle and operation ID. Use `submit_transcript` or `submit_recording` for the result. An audio request is a one-shot effect. Never replay it from a snapshot. A hands-free wait expires without starting another recording.
+Dispatch [audio callbacks](core/src/runtime/voice.rs) with the original handle and operation ID. Use `submit_transcript` or `submit_recording` for the result. An audio request is a one-shot effect. Never replay it from a snapshot. An unanswered hands-free reply wait expires without starting another recording. A recoverable failure of the current recognition or playback may return a still-eligible hands-free session to listening. Follow the [native capture contract](ffi/README.md) for sample time, tentative pauses and the recording limit.
 
 ### Bot management and execution
 

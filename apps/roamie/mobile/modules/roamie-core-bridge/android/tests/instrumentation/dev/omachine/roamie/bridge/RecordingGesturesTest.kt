@@ -50,19 +50,26 @@ class RecordingGesturesTest {
         hold(slide = true)
 
         tap("recording-control")
-        await("Allow microphone access before running the probe") { find("start-recording")?.isEnabled == true }
-        assertFalse(microphoneActive())
-        tap("start-recording")
         await("Tap recording did not open") { find("cancel-recording")?.isEnabled == true && microphoneActive() }
         assertFalse("Silence cannot be sent", checkNotNull(find("send-recording")).isEnabled)
         tap("cancel-recording")
         await("Tap recording still active") { find("recording-control")?.isEnabled == true && !microphoneActive() }
 
+        if (InstrumentationRegistry.getArguments().getString("recordingLimit") == "1") {
+            tap("recording-control")
+            await("The microphone did not reopen") { microphoneActive() }
+            await("Countdown did not appear", 35_000) { find("recording-countdown") != null }
+            await("Capture did not close at its limit", 15_000) {
+                find("recording-finished") != null && !microphoneActive()
+            }
+            assertFalse("The full but silent clip cannot be sent", checkNotNull(find("send-recording")).isEnabled)
+            tap("cancel-recording")
+            await("Could not discard the stopped clip") { find("recording-control")?.isEnabled == true }
+        }
+
         // Go straight to Overview. Going Home first would also pause the Activity
         // and hide the regression on launchers which keep the task alive.
         tap("recording-control")
-        await("Reopen microphone sheet") { find("start-recording")?.isEnabled == true }
-        tap("start-recording")
         await("Second recording did not start") { find("cancel-recording") != null && microphoneActive() }
         check(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS))
         await("Overview left the microphone open") { !microphoneActive() }
@@ -143,8 +150,8 @@ class RecordingGesturesTest {
         return null
     }
 
-    private fun await(message: String, condition: () -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 7_000
+    private fun await(message: String, timeout: Long = 7_000, condition: () -> Boolean) {
+        val deadline = SystemClock.uptimeMillis() + timeout
         while (!condition()) {
             assertTrue(message, SystemClock.uptimeMillis() < deadline)
             SystemClock.sleep(70)

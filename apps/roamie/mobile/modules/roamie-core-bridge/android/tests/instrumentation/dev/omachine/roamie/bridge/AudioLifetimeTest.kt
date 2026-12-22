@@ -13,6 +13,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -27,7 +28,7 @@ class AudioLifetimeTest {
             repeat(12) {
                 val playing = CountDownLatch(1)
                 val wave = silentWave()
-                SpeechOutput { playing.countDown() }.use { output ->
+                SpeechOutput(forCall = false) { playing.countDown() }.use { output ->
                     val writer = launch(Dispatchers.IO) { output.play(wave) }
                     assertTrue(playing.await(3, TimeUnit.SECONDS))
                     val drain = launch(Dispatchers.IO) { output.drain() }
@@ -40,6 +41,29 @@ class AudioLifetimeTest {
                     output.play(late)
                     assertTrue(late.all { it == 0.toByte() })
                 }
+            }
+        }
+    }
+
+    @Test fun tentativeSpeechDoesNotConsumeOrDiscardQueuedPlayback() = runBlocking {
+        withTimeout(10_000) {
+            val playing = CountDownLatch(1)
+            val resumed = CountDownLatch(1)
+            SpeechOutput(forCall = true) {
+                if (playing.count != 0L) playing.countDown() else resumed.countDown()
+            }.use { output ->
+                output.setPaused(true)
+                val writer = launch(Dispatchers.IO) { output.play(silentWave()); output.drain() }
+                delay(250)
+                assertTrue(playing.count == 1L && writer.isActive)
+                output.setPaused(false)
+                assertTrue(playing.await(2, TimeUnit.SECONDS))
+                output.setPaused(true)
+                delay(250)
+                assertTrue(writer.isActive)
+                output.setPaused(false)
+                writer.join()
+                assertTrue(resumed.count == 0L)
             }
         }
     }

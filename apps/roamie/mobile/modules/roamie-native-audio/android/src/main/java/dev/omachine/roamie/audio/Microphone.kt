@@ -11,6 +11,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.os.Process
 import kotlin.concurrent.thread
 
@@ -28,6 +29,7 @@ class Microphone private constructor(
         val frame = input.samples
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            var frames = 0
             while (active) {
                 var position = 0
                 while (position < frame.size && active) {
@@ -39,6 +41,13 @@ class Microphone private constructor(
                     position += count
                 }
                 if (!active) break
+                // A competing recorder can receive exclusive input while our reads
+                // keep returning zeros. Do not leave an apparently live call hanging.
+                if (Build.VERSION.SDK_INT >= 29 && ++frames % 25 == 0 &&
+                    recorder.activeRecordingConfiguration?.isClientSilenced == true) {
+                    if (active) onFailure()
+                    break
+                }
                 if (!onFrame(input.encoded(), echoControlled)) break
             }
         } catch (_: Exception) {

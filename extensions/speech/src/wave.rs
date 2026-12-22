@@ -10,7 +10,10 @@ use thiserror::Error;
 pub const CAPTURE_RATE: u32 = 16_000;
 pub const PLAYBACK_RATE: u32 = 24_000;
 pub const HEADER_BYTES: usize = 44;
-pub const MAX_CAPTURE_BYTES: usize = HEADER_BYTES + 30 * 16_000 * 2;
+pub const MIN_CAPTURE_MS: u32 = 100;
+pub const MAX_CAPTURE_MS: u32 = 30_000;
+const BYTES_PER_MS: usize = CAPTURE_RATE as usize * 2 / 1000;
+pub const MAX_CAPTURE_BYTES: usize = HEADER_BYTES + MAX_CAPTURE_MS as usize * BYTES_PER_MS;
 pub const MAX_PLAYBACK_BYTES: usize = HEADER_BYTES + 25 * 24_000 * 2;
 
 #[derive(Error, Debug, PartialEq, Eq)]
@@ -28,15 +31,19 @@ pub fn finalize_capture(bytes: &mut [u8]) -> Result<(), InvalidWave> {
     check_capture(bytes)
 }
 
+/// Eligibility for an explicitly recorded clip. Automatic speech detection is a client policy.
+pub fn has_audible_samples(pcm: &[u8]) -> bool {
+    pcm.as_chunks::<2>()
+        .0
+        .iter()
+        .any(|pair| i16::from_le_bytes(*pair).unsigned_abs() >= 16)
+}
+
 pub fn check_capture(bytes: &[u8]) -> Result<(), InvalidWave> {
     check_header(bytes, CAPTURE_RATE, MAX_CAPTURE_BYTES)?;
     // Do not send accidental taps, silent buffers, or captures shorter than 100 ms.
-    if bytes.len() < HEADER_BYTES + 3200
-        || bytes[HEADER_BYTES..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .all(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs() < 16)
+    if bytes.len() < HEADER_BYTES + MIN_CAPTURE_MS as usize * BYTES_PER_MS
+        || !has_audible_samples(&bytes[HEADER_BYTES..])
     {
         return Err(InvalidWave);
     }

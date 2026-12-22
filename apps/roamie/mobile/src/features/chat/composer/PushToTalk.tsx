@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import Check from 'lucide-react-native/icons/check';
 import Mic from 'lucide-react-native/icons/mic';
-import Square from 'lucide-react-native/icons/square';
+import X from 'lucide-react-native/icons/x';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, type GestureResponderEvent, Keyboard, useWindowDimensions } from 'react-native';
 import { native } from '../../../bridge/client';
@@ -15,6 +16,7 @@ import { Sheet } from '../../../design/primitives/Sheet';
 import { Text } from '../../../design/primitives/Text';
 import { size } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
+import { RecordingMeter } from './RecordingMeter';
 
 let nextRecording = 0;
 export type RecordingState = 'idle' | 'release' | 'releaseCancel' | 'tap';
@@ -51,12 +53,12 @@ export function PushToTalk({
   const { busy, run, report } = useCommand();
   const origin = useRef({ x: 0, y: 0 });
   const recording = useRef<Recording | null>(null);
-  const [review, setReview] = useState(false);
+  const [permissionOpen, setPermissionOpen] = useState(false);
   const dictation = input === 'dictation';
   const label = t(dictation ? 'dictate' : 'voiceNote');
 
   const reset = useCallback(() => {
-    setReview(false);
+    setPermissionOpen(false);
     if (!recording.current) return;
     // Invalidate permission requests before waiting on a native command.
     native.updateRecordingIntent(recording.current.id, false);
@@ -77,7 +79,7 @@ export function PushToTalk({
       if (value !== 'active' && recording.current) cancel();
     });
     const audio = native.addListener('audio', (event) => {
-      // The navigation host displays the failure after the recording sheet closes.
+      // The navigation host owns the one error surface.
       const turn = recording.current;
       if (!turn) return;
       if (event.interruptedRecording ? event.interruptedRecording === turn.id : event.error)
@@ -90,23 +92,20 @@ export function PushToTalk({
     };
   }, [cancel]);
 
-  function showControls() {
+  function explainPermission() {
     Keyboard.dismiss();
-    setReview(true);
+    setPermissionOpen(true);
   }
 
   async function requestAccess() {
-    try {
-      await native.requestMicrophonePermission();
-    } catch (error) {
-      setReview(false);
-      throw error;
-    }
+    setPermissionOpen(false);
+    await native.requestMicrophonePermission();
   }
 
   function start(gesture: Recording['gesture']) {
     if (!microphonePermitted || recording.current || disabled || AppState.currentState !== 'active')
       return;
+    if (gesture === 'hold') native.touchFeedback('hold');
     const id = `${generation}/${++nextRecording}`;
     native.updateRecordingIntent(id, true);
     const turn = { id, gesture, started: native.voice(generation, input, id) };
@@ -146,83 +145,83 @@ export function PushToTalk({
     );
   }
 
+  const tapping = state === 'tap';
+  const holding = state === 'release' || state === 'releaseCancel';
+
   return (
     <>
-      <Action
-        testID="recording-control"
-        label={label}
-        accessibilityHint={t('recordingHint')}
-        icon={Mic}
-        iconOnly
-        disabled={disabled}
-        insetIcon
-        tone={state === 'idle' ? 'surface' : 'primary'}
-        pressRetentionOffset={{ top: height, bottom: height, left: width, right: width }}
-        onPressIn={({ nativeEvent }) => {
-          origin.current = { x: nativeEvent.pageX, y: nativeEvent.pageY };
-        }}
-        onPress={(event) => {
-          // Moving before the long-press threshold can still produce a press.
-          if (!outside(event)) showControls();
-        }}
-        onLongPress={microphonePermitted ? () => start('hold') : showControls}
-        delayLongPress={220}
-        onTouchMove={(event) => {
-          if (recording.current?.gesture === 'hold')
-            feedback(outside(event) ? 'releaseCancel' : 'release');
-        }}
-        onTouchCancel={cancel}
-        onTouchEnd={(event) => {
-          if (recording.current?.gesture !== 'hold') return;
-          if (outside(event) || AppState.currentState !== 'active') cancel();
-          else send();
-        }}
-      />
-      {review && (
-        <Sheet title={t(dictation ? 'useDictation' : 'recordOnly')} dismiss={cancel}>
-          {state === 'tap' ? (
-            <>
-              <Text accessibilityLiveRegion="polite" tone="live">
-                {t(
-                  capture.state !== 'listening'
-                    ? 'loading'
-                    : capture.speech_detected
-                      ? 'voiceDetected'
-                      : 'listening',
-                )}
-              </Text>
-              <Action
-                testID="cancel-recording"
-                label={t('cancelRecording')}
-                tone="surface"
-                onPress={cancel}
-              />
-              <Action
-                testID="send-recording"
-                label={t(dictation ? 'sendDictation' : 'sendRecording')}
-                icon={Square}
-                tone="primary"
-                disabled={capture.state !== 'listening' || !capture.speech_detected}
-                onPress={send}
-              />
-            </>
-          ) : (
-            <>
-              <Text>{t(dictation ? 'recordingTextNotice' : 'recordingAudioNotice')}</Text>
-              <Text tone="secondary" variant="detail">
-                {t('recordingShortcut')}
-              </Text>
-              <Action
-                icon={Mic}
-                testID={microphonePermitted ? 'start-recording' : 'allow-microphone'}
-                label={t(microphonePermitted ? 'record' : 'enableMicrophone')}
-                tone="primary"
-                busy={busy}
-                disabled={disabled || busy}
-                onPress={microphonePermitted ? () => start('tap') : () => run(requestAccess)}
-              />
-            </>
-          )}
+      {tapping && (
+        <Action
+          testID="cancel-recording"
+          label={t('cancelRecording')}
+          icon={X}
+          tone="surface"
+          iconOnly
+          insetIcon
+          onPress={cancel}
+        />
+      )}
+      {state !== 'idle' && <RecordingMeter cancelling={state === 'releaseCancel'} />}
+      {tapping ? (
+        <Action
+          testID="send-recording"
+          label={t(dictation ? 'sendDictation' : 'sendRecording')}
+          icon={Check}
+          tone="primary"
+          iconOnly
+          insetIcon
+          disabled={capture.state !== 'listening' || !capture.speech_detected}
+          onPress={send}
+        />
+      ) : (
+        <Action
+          testID="recording-control"
+          label={label}
+          accessibilityHint={t('recordingHint')}
+          icon={Mic}
+          iconOnly
+          disabled={disabled && !holding}
+          insetIcon
+          tone={holding ? 'primary' : 'surface'}
+          pressRetentionOffset={{ top: height, bottom: height, left: width, right: width }}
+          onPressIn={({ nativeEvent }) => {
+            origin.current = { x: nativeEvent.pageX, y: nativeEvent.pageY };
+          }}
+          onPress={(event) => {
+            if (outside(event)) return;
+            if (microphonePermitted) start('tap');
+            else explainPermission();
+          }}
+          onLongPress={microphonePermitted ? () => start('hold') : explainPermission}
+          delayLongPress={220}
+          onTouchMove={(event) => {
+            if (recording.current?.gesture !== 'hold') return;
+            const next = outside(event) ? 'releaseCancel' : 'release';
+            if (next !== state) {
+              native.touchFeedback('threshold');
+              feedback(next);
+            }
+          }}
+          onTouchCancel={cancel}
+          onTouchEnd={(event) => {
+            if (recording.current?.gesture !== 'hold') return;
+            if (outside(event) || AppState.currentState !== 'active') cancel();
+            else send();
+          }}
+        />
+      )}
+      {permissionOpen && (
+        <Sheet title={label} dismiss={cancel}>
+          <Text>{t(dictation ? 'recordingTextNotice' : 'recordingAudioNotice')}</Text>
+          <Action
+            icon={Mic}
+            testID="allow-microphone"
+            label={t('enableMicrophone')}
+            tone="primary"
+            busy={busy}
+            disabled={disabled || busy}
+            onPress={() => run(requestAccess)}
+          />
         </Sheet>
       )}
     </>

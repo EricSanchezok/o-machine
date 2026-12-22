@@ -22,11 +22,11 @@ final class AudioRoutes {
     var onChange: (() -> Void)?
     var onInterruption: (() -> Void)?
 
-    func activate(recording: Bool) throws {
+    func activate(recording: Bool, forCall: Bool) throws {
         self.recording = recording
         if recording {
             guard session.recordPermission == .granted else { throw AudioFailure.unavailable }
-            try session.setCategory(.playAndRecord, mode: .voiceChat)
+            try session.setCategory(.playAndRecord, mode: forCall ? .voiceChat : .default)
             try? session.setPreferredIOBufferDuration(0.02)
         } else {
             // Manual readings and previews must not open a hardware input.
@@ -35,8 +35,13 @@ final class AudioRoutes {
         try session.setActive(true)
         activated = true
         refresh()
-        if recording && available.contains(where: { $0.id == preferred }) {
+        if forCall && available.contains(where: { $0.id == preferred }) {
             try select(preferred)
+            // A temporary override yields to newly connected private accessories.
+            if preferred == "auto", session.currentRoute.outputs.first?.portType == .builtInReceiver {
+                try? session.overrideOutputAudioPort(.speaker)
+                refresh()
+            }
         }
         let id = UUID()
         activation = id

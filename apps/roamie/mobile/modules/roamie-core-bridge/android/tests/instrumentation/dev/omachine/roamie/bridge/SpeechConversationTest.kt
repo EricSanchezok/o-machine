@@ -109,7 +109,7 @@ class SpeechConversationTest {
         report("end_to_first_wave_ms", (elapsedRealtimeNanos() - endOfSpeech) / 1_000_000)
         val interruption = coroutineScope {
             val firstOutput = CompletableDeferred<Long>()
-            SpeechOutput { firstOutput.complete(elapsedRealtimeNanos()) }.use { output ->
+            SpeechOutput(forCall = true) { firstOutput.complete(elapsedRealtimeNanos()) }.use { output ->
                 val playback = launch(Dispatchers.IO) { output.play(response); output.drain() }
                 report("end_to_output_meter_ms", (firstOutput.await() - endOfSpeech) / 1_000_000)
                 assertTrue("No active playout to interrupt", playback.isActive)

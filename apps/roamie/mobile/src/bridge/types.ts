@@ -170,6 +170,11 @@ export type AudioState = {
   level: number;
   muted: boolean;
   previewOwner?: string;
+  recordingId?: string;
+  elapsedMs?: number;
+  limitMs?: number;
+  playing?: boolean;
+  notice?: 'recognition' | 'playback';
   route: string;
   interruptedRecording?: string;
   error?: string;

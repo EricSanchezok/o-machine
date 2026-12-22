@@ -22,6 +22,7 @@ name = "integration"
 path = "tests/integration/main.rs"
 
 [dependencies]
+earshot = "=2.0.0"
 tokio = { workspace = true, features = ["sync"] }
 getrandom.workspace = true
 rusqlite.workspace = true

@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { useSyncExternalStore } from 'react';
+import { recordingTime } from './recording';
 import type { AudioState } from './types';
 
 // The navigation host owns the native listener. Screens can mount mid-call.
@@ -27,6 +28,21 @@ export function useAudio() {
 
 export function usePreviewOwner() {
   return useSyncExternalStore(observe, () => latest.previewOwner);
+}
+
+export function useRecordingCountdown() {
+  return useSyncExternalStore(observe, () => {
+    const time = recordingTime(latest);
+    return time?.countdown ? time.seconds : null;
+  });
+}
+
+export function usePlaying() {
+  return useSyncExternalStore(observe, () => latest.playing === true);
+}
+
+export function useCallNotice() {
+  return useSyncExternalStore(observe, () => latest.notice);
 }
 
 export function useMuted() {

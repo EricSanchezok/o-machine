@@ -19,8 +19,9 @@ public protocol VoiceHardware: AnyObject {
     var onChange: (() -> Void)? { get set }
     var onInterruption: (() -> Void)? { get set }
     func select(_ id: String) throws
-    func start(playing: Bool, onFrame: InputHandler?, onFailure: @escaping @Sendable () -> Void) throws
+    func start(playing: Bool, forCall: Bool, onFrame: InputHandler?, onFailure: @escaping @Sendable () -> Void) throws
     func play(_ wave: Data, meter: @escaping @MainActor (Double) -> Void) async throws
+    func setPlaybackPaused(_ paused: Bool)
     func stopPlayback()
     func stop(resetRoute: Bool)
 }

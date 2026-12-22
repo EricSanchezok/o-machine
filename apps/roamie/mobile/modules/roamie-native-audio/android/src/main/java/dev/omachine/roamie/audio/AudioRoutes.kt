@@ -20,30 +20,39 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit, private val 
     private val manager = checkNotNull(context.getSystemService(AudioManager::class.java))
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var focus: AudioFocusRequest? = null
+    @Volatile private var callActive = false
+    @Volatile private var automaticSpeaker = false
     private var previousMode = AudioManager.MODE_NORMAL
     private var previousSpeaker = false
     private var preferred: String? = null
     private val changes = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) {
-            if (focus != null) onChange()
+            if (focus == null) return
+            if (automaticSpeaker && added.any(::isPrivateOutput)) {
+                automaticSpeaker = false
+                restoreRoute()
+            }
+            onChange()
         }
 
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
             if (focus == null) return
-            val privateRouteLost = removed.any { it.isSink && kind(it) in setOf("wired", "bluetooth") }
-            if (privateRouteLost) onLoss() else onChange()
+            if (removed.any(::isPrivateOutput)) onLoss() else onChange()
         }
     }
 
     private fun kind(device: AudioDeviceInfo): String? = when (device.type) {
         AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
         AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
-        AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET,
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET,
         AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_HEARING_AID -> "bluetooth"
         AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET,
         AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> "wired"
         else -> null
     }
+
+    private fun isPrivateOutput(device: AudioDeviceInfo): Boolean =
+        device.isSink && kind(device) in setOf("wired", "bluetooth")
 
     @Suppress("DEPRECATION")
     fun available(): List<AudioRoute> {
@@ -63,7 +72,8 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit, private val 
     @Suppress("DEPRECATION")
     fun select(id: String) {
         require(available().any { it.id == id })
-        if (focus != null) {
+        automaticSpeaker = false
+        if (focus != null && callActive) {
             if (Build.VERSION.SDK_INT >= 31) {
                 val target = manager.availableCommunicationDevices.first { it.id.toString() == id }
                 check(manager.setCommunicationDevice(target))
@@ -77,11 +87,11 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit, private val 
     }
 
     @Suppress("DEPRECATION")
-    fun acquire() {
+    fun acquire(forCall: Boolean) {
         if (focus != null) return
         lateinit var request: AudioFocusRequest
         request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(speechAttributes())
+            .setAudioAttributes(speechAttributes(forCall))
             .setWillPauseWhenDucked(true)
             .setOnAudioFocusChangeListener({ reason ->
                 if (focus === request && reason < 0) onLoss()
@@ -91,9 +101,13 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit, private val 
         check(manager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
         focus = request
         try {
-            manager.mode = AudioManager.MODE_IN_COMMUNICATION
+            callActive = forCall
+            if (forCall) {
+                manager.mode = AudioManager.MODE_IN_COMMUNICATION
+                val choice = preferred?.takeIf { id -> available().any { it.id == id } }
+                if (choice != null) select(choice) else preferSpeakerIfAlone()
+            }
             manager.registerAudioDeviceCallback(changes, handler)
-            preferred?.takeIf { id -> available().any { it.id == id } }?.let(::select)
             onChange()
         } catch (failure: Exception) {
             release()
@@ -102,15 +116,35 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit, private val 
     }
 
     @Suppress("DEPRECATION")
-    fun release() {
-        val request = focus ?: return
-        focus = null
-        runCatching { manager.unregisterAudioDeviceCallback(changes) }
+    private fun preferSpeakerIfAlone() {
+        if (manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any(::isPrivateOutput)) return
+        if (Build.VERSION.SDK_INT >= 31) {
+            val speaker = manager.availableCommunicationDevices.firstOrNull { kind(it) == "speaker" }
+            if (speaker != null) automaticSpeaker = manager.setCommunicationDevice(speaker)
+        } else {
+            manager.isSpeakerphoneOn = true
+            automaticSpeaker = true
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun restoreRoute() {
         runCatching {
             if (Build.VERSION.SDK_INT >= 31) manager.clearCommunicationDevice()
             else manager.isSpeakerphoneOn = previousSpeaker
         }
-        runCatching { manager.mode = previousMode }
+    }
+
+    fun release() {
+        val request = focus ?: return
+        focus = null
+        runCatching { manager.unregisterAudioDeviceCallback(changes) }
+        if (callActive) {
+            callActive = false
+            automaticSpeaker = false
+            restoreRoute()
+            runCatching { manager.mode = previousMode }
+        }
         runCatching { manager.abandonAudioFocusRequest(request) }
     }
 

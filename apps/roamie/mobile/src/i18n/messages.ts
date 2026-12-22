@@ -317,10 +317,18 @@ export const messages = {
   recordOnly: ['Send original recording', '发送原声消息'],
   useDictation: ['Transcribe and send text', '转成文字后发送'],
   cancelRecording: ['Cancel recording', '取消录音'],
-  voiceDetected: ['Recording… Finish when you’re ready.', '正在录音，说完后可以发送。'],
+  preparingMic: ['Getting ready…', '准备中…'],
+  recordingRemaining: ['{count}s left', '还剩 {count} 秒'],
+  recordingStopped: ['Recorded · {duration}', '已录完 · {duration}'],
+  trySpeakingAgain: ['I missed that. Please say it again.', '没听清，请再说一次'],
+  readAloudMissed: [
+    'Couldn’t play the reply. It’s in the chat.',
+    '这条回复没能朗读，可以在对话里查看',
+  ],
+  preparingVoice: ['Getting ready to speak…', '准备回答…'],
   recordingHint: [
-    'Tap for recording controls or hold to talk.',
-    '点按打开录音控制，也可以按住说话。',
+    'Tap to record or hold to talk. Slide away to cancel.',
+    '轻点录音，或按住说话，滑开取消。',
   ],
   recordingTextNotice: [
     'Record up to 30 seconds. When you send, this machine’s speech provider transcribes the audio. Only the text appears in the chat.',
@@ -404,7 +412,7 @@ export const messages = {
   notConfigured: ['Not configured', '未配置'],
   aboutRoamie: ['About Roamie', '关于 Roamie'],
   appVersion: ['Version {version}', '版本 {version}'],
-  artworkLicenses: ['Avatar and icon licenses', '头像与图标许可'],
+  openSourceLicenses: ['Open-source licenses', '开源许可'],
 
   // Voice controls
   audioInterrupted: [

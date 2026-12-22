@@ -232,64 +232,72 @@ export function Composer(props: ComposerProps) {
             paddingHorizontal: space.hair,
           }}
         >
-          {!showSelection && selection ? (
-            <Action
-              iconOnly
-              insetIcon={!files.length}
-              tone="surface"
-              icon={files.length ? Paperclip : Reply}
-              label={selection}
-              testID="review-selection"
-              style={files.length ? { paddingHorizontal: space.small, gap: space.tiny } : undefined}
-              onPress={reviewSelection}
-            >
-              {files.length ? (
-                <Text variant="caption" numberOfLines={1}>
-                  {files.length}
-                </Text>
-              ) : null}
-            </Action>
-          ) : (
-            control &&
-            !locked && (
-              <Action
-                label={t('add')}
-                iconOnly
-                insetIcon
-                icon={Plus}
-                tone="surface"
-                disabled={disabled}
-                busy={picking}
-                testID="add-attachment"
-                style={stacked ? { position: 'absolute', bottom: 0, left: space.hair } : undefined}
-                onPress={() => {
-                  Keyboard.dismiss();
-                  setSheet('add');
+          {!recording && (
+            <>
+              {!showSelection && selection ? (
+                <Action
+                  iconOnly
+                  insetIcon={!files.length}
+                  tone="surface"
+                  icon={files.length ? Paperclip : Reply}
+                  label={selection}
+                  testID="review-selection"
+                  style={
+                    files.length ? { paddingHorizontal: space.small, gap: space.tiny } : undefined
+                  }
+                  onPress={reviewSelection}
+                >
+                  {files.length ? (
+                    <Text variant="caption" numberOfLines={1}>
+                      {files.length}
+                    </Text>
+                  ) : null}
+                </Action>
+              ) : (
+                control &&
+                !locked && (
+                  <Action
+                    label={t('add')}
+                    iconOnly
+                    insetIcon
+                    icon={Plus}
+                    tone="surface"
+                    disabled={disabled}
+                    busy={picking}
+                    testID="add-attachment"
+                    style={
+                      stacked ? { position: 'absolute', bottom: 0, left: space.hair } : undefined
+                    }
+                    onPress={() => {
+                      Keyboard.dismiss();
+                      setSheet('add');
+                    }}
+                  />
+                )
+              )}
+              <Field
+                label={props.placeholder}
+                placeholder={shortHint ? t('messageHint') : props.placeholder}
+                value={text}
+                onChangeText={props.change}
+                embedded
+                multiline
+                testID="composer"
+                focusRequest={props.focusRequest}
+                maxLength={draftTextLimit}
+                editable={!disabled && !locked}
+                style={{
+                  flex: stacked ? undefined : 1,
+                  alignSelf: stacked ? 'stretch' : undefined,
+                  minHeight: size.action,
+                  maxHeight: size.action * (constrained ? 1 : compact ? 1.75 : 3),
+                  paddingVertical: space.small,
+                  paddingLeft: !stacked && control && !locked ? 0 : space.regular,
+                  paddingRight: stacked ? space.regular : space.tiny,
                 }}
               />
-            )
+            </>
           )}
-          <Field
-            label={props.placeholder}
-            placeholder={shortHint ? t('messageHint') : props.placeholder}
-            value={text}
-            onChangeText={props.change}
-            embedded
-            multiline
-            testID="composer"
-            focusRequest={props.focusRequest}
-            maxLength={draftTextLimit}
-            editable={!disabled && !locked}
-            style={{
-              flex: stacked ? undefined : 1,
-              alignSelf: stacked ? 'stretch' : undefined,
-              minHeight: size.action,
-              maxHeight: size.action * (constrained ? 1 : compact ? 1.75 : 3),
-              paddingVertical: space.small,
-              paddingLeft: !stacked && control && !locked ? 0 : space.regular,
-              paddingRight: stacked ? space.regular : space.tiny,
-            }}
-          />
           {props.stopBot && !hasMessage && !locked ? (
             <Action
               iconOnly

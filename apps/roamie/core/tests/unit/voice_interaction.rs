@@ -87,6 +87,29 @@ fn hands_free_speaks_only_a_new_attributable_reply_and_reopens_once() -> TestRes
 }
 
 #[test]
+fn skipping_a_failed_reading_cannot_replay_it_or_reopen_a_muted_call() -> TestResult {
+    let (mut chat, id) = awaiting_reply()?;
+    let message = live(reply(&id, 12, Some(8)));
+    let Some(VoiceEffect::PlayReply { operation_id, .. }) =
+        chat.apply_data_frame(message.clone(), &id)?
+    else {
+        return Err("missing playback".into());
+    };
+    assert!(matches!(
+        chat.resume_listening(operation_id, &id)?,
+        VoiceEffect::StartCapture { .. }
+    ));
+    assert_eq!(chat.apply_data_frame(message, &id)?, None);
+    chat.interrupt_voice(&id)?;
+    assert_eq!(
+        chat.resume_listening(operation_id, &id),
+        Err(RoamieError::StaleOperation)
+    );
+    assert_eq!(chat.snapshot().voice, VoiceSnapshot::default());
+    Ok(())
+}
+
+#[test]
 fn interrupting_playback_consumes_the_old_operation_and_keeps_the_first_onset() -> TestResult {
     let (mut chat, id) = awaiting_reply()?;
     let Some(VoiceEffect::PlayReply { operation_id, .. }) =

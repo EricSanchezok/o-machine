@@ -15,6 +15,7 @@ import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useAudio } from '../../bridge/audio';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
+import { recordingTime } from '../../bridge/recording';
 import type { ActiveHome, VoiceCommand } from '../../bridge/types';
 import { recentCallCaptions, voiceCallStatus } from '../../bridge/voiceCall';
 import { Action, Row } from '../../design/primitives/Action';
@@ -42,7 +43,9 @@ export function VoiceScreen({
   const audio = useAudio();
   const [openPanel, setOpenPanel] = useState<'privacy' | 'route'>();
   const [beforeCall, setBeforeCall] = useState(() => session.messages.at(-1)?.event_id);
-  const status = voiceCallStatus(session, audio.muted);
+  const status = voiceCallStatus(session, audio);
+  const time = status === 'listening' ? recordingTime(audio) : null;
+  const stage = status === 'preparingVoice' ? 'waiting' : session.avatar;
   const active = status !== null && !audio.muted;
   const captions = status ? recentCallCaptions(session.messages, beforeCall) : [];
 
@@ -148,7 +151,7 @@ export function VoiceScreen({
         }}
       >
         <RoamieAvatar
-          state={active ? session.avatar : 'idle'}
+          state={active ? stage : 'idle'}
           level={active ? audio.level : 0}
           visible={visible && !openPanel}
           size={Math.min(width * 0.42, height * 0.3, size.thumbnail * 2)}
@@ -156,11 +159,13 @@ export function VoiceScreen({
         {status && (
           <Text
             variant="body"
-            tone="secondary"
+            tone={time?.countdown ? 'danger' : 'secondary'}
             accessibilityLiveRegion="polite"
             style={{ textAlign: 'center' }}
           >
-            {t(status === 'speaking' ? 'interruptHint' : status)}
+            {time?.countdown
+              ? t('recordingRemaining', { count: time.seconds })
+              : t(status === 'speaking' ? 'interruptHint' : status)}
           </Text>
         )}
         {captions.map((caption) => (

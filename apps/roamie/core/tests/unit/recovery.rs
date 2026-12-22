@@ -16,6 +16,50 @@ use proto::SourceId;
 use super::fixtures::{TestResult, ack, echo, online, replay, reply, send, session};
 
 #[test]
+fn only_the_live_hands_free_transcription_can_return_to_listening() -> TestResult {
+    let (mut chat, id) = session()?;
+    for mode in [
+        VoiceInteractionMode::PushToTalk,
+        VoiceInteractionMode::HandsFree,
+    ] {
+        let VoiceEffect::StartCapture { operation_id, .. } =
+            chat.start_voice_capture(mode, VoiceInputFormat::Dictation, &id)?
+        else {
+            return Err("expected capture".into());
+        };
+        assert_eq!(
+            chat.resume_listening(operation_id, &id),
+            Err(RoamieError::StaleOperation)
+        );
+        chat.finish_voice_capture(operation_id, &id)?;
+        if mode == VoiceInteractionMode::HandsFree {
+            let VoiceEffect::StartCapture {
+                operation_id: next, ..
+            } = chat.resume_listening(operation_id, &id)?
+            else {
+                return Err("a lost transcript must leave the call open".into());
+            };
+            assert_ne!(next, operation_id);
+            assert_eq!(
+                chat.submit_transcript(operation_id, LocalMessageId::new(55)?, "late".into(), &id),
+                Err(RoamieError::StaleOperation)
+            );
+            assert!(chat.snapshot().chat.outbox.is_empty());
+        }
+        assert_eq!(
+            chat.resume_listening(operation_id, &id),
+            Err(RoamieError::StaleOperation)
+        );
+        chat.interrupt_voice(&id)?;
+        assert_eq!(
+            chat.resume_listening(operation_id, &id),
+            Err(RoamieError::StaleOperation)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn process_restart_restores_only_durable_progress_and_stable_send_intents() -> TestResult {
     let (mut chat, id) = session()?;
     super::fixtures::commit_page(&mut chat, None, vec![reply(&id, 90, None)], false, &id)?;

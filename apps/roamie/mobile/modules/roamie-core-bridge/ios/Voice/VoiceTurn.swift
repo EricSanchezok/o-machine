@@ -11,13 +11,17 @@ final class VoiceTurn {
     let session: SessionHandle
     var operation: String?
     var capture: SpeechCapture?
+    var observation: CaptureObservation?
+    var playing = false
+    let handsFree: Bool
     var task: Task<Void, Never>?
     var interrupted = false
     var endedBeforeAdoption = false
     let previewOwner: String?
     var preview: Bool { previewOwner != nil }
 
-    init(session: SessionHandle, operation: String?, previewOwner: String? = nil) {
+    init(session: SessionHandle, operation: String?, previewOwner: String? = nil, handsFree: Bool = false) {
+        self.handsFree = handsFree
         self.session = session
         self.operation = operation
         self.previewOwner = previewOwner

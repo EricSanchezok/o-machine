@@ -5,7 +5,9 @@
 //! Provider credentials and URLs stay on OMS. Read-aloud can access only the text
 //! the voice state machine has already authorized for that operation.
 
+mod phrases;
 mod settings;
+pub use phrases::split_for_reading;
 pub use settings::{SpeechDirectory, SpeechProfile};
 
 use super::{RuntimeError, RuntimeResult, SessionHandle, extension::instances};
@@ -18,10 +20,7 @@ use crate::{
         voice::{SpeechAvailability, SpeechPlaybackState, SpeechRecognitionState},
     },
 };
-use om_ext_speech::{
-    ACTIONS, INTERFACE, MAX_READING_PARTS, MAX_TEXT_CHARACTERS, PreviewLanguage, ReadingPart,
-    SpeechClient, SpeechState,
-};
+use om_ext_speech::{ACTIONS, INTERFACE, PreviewLanguage, ReadingPart, SpeechClient, SpeechState};
 use sdk::OMachineClient;
 
 /// Runtime facts for opening the microphone or starting playback. Looking up a
@@ -240,41 +239,4 @@ impl SpeechReading {
             })
             .await
     }
-}
-
-/// Break on sentence boundaries, then words. Leave headroom for slower spoken Chinese.
-/// Reject an oversized reading as a whole before any provider call.
-pub fn split_for_reading(text: &str) -> RuntimeResult<Vec<String>> {
-    let mut remaining = text.trim();
-    let mut parts = Vec::new();
-    while !remaining.is_empty() {
-        if parts.len() == MAX_READING_PARTS {
-            return Err(RuntimeError::AtCapacity);
-        }
-        let mut weight = 0;
-        let mut end = 0;
-        let mut sentence = None;
-        let mut space = None;
-        for (offset, character) in remaining.char_indices() {
-            weight += if character.is_ascii() { 1 } else { 2 };
-            if weight > MAX_TEXT_CHARACTERS {
-                break;
-            }
-            end = offset + character.len_utf8();
-            if matches!(character, '。' | '！' | '？' | '?' | '!' | '.' | '\n') {
-                sentence = Some(end);
-            } else if character.is_whitespace() || matches!(character, ',' | '，' | '、') {
-                space = Some(end);
-            }
-        }
-        if end < remaining.len() {
-            end = sentence.or(space).unwrap_or(end);
-        }
-        parts.push(remaining[..end].trim().to_owned());
-        remaining = remaining[end..].trim_start();
-    }
-    if parts.is_empty() {
-        return Err(RoamieError::EmptyMessage.into());
-    }
-    Ok(parts)
 }
