@@ -7,6 +7,8 @@ package dev.omachine.roamie.bridge
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
+import android.view.View
+import android.view.ViewGroup
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.runner.lifecycle.ActivityLifecycleCallback
@@ -61,8 +63,21 @@ class ConversationTaskTest {
                         }.exceptionOrNull()
                         assertEquals("operation_cancelled", (cancelled as? HostFailure)?.code)
                         assertEquals(ApplicationState.FOREGROUND, changes.last())
+                        val root = activity.window.decorView as ViewGroup
+                        val content = root.getChildAt(0)
+                        val original = content.importantForAccessibility
                         activity.onUserLeaveHint()
                         assertEquals(ApplicationState.BACKGROUND, changes.last())
+                        assertTrue(root.findViewById<View>(R.id.roamie_task_cover) != null)
+                        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+                            content.importantForAccessibility)
+
+                        // The launcher can return while the same window retains focus.
+                        window.onPause(activity)
+                        window.onResume(activity)
+                        assertEquals(ApplicationState.FOREGROUND, changes.last())
+                        assertTrue(root.findViewById<View>(R.id.roamie_task_cover) == null)
+                        assertEquals(original, content.importantForAccessibility)
                     } finally {
                         window.detach()
                     }

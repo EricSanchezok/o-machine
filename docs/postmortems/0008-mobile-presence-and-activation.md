@@ -20,6 +20,8 @@ A privacy rule designed for Overview also applied to visible windows. A test of 
 
 A second issue emerged during installed-device checks. On Home, the foreground lease could outlive the visible conversation long enough to suppress an alert. Conversely, a notification tap could arrive before foreground restoration and consume its one-use ID too early. Restoring a second historical task could also resume two React activities and crash the host on pause. All three cases require testing transitions between states.
 
+A rapid return from Overview also revealed that the launcher can pause and resume the conversation while retaining window focus. The cover then stayed in front of the chat. Tests could still locate the composer through the accessibility tree. The installed [recording gesture test](../../apps/roamie/mobile/modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/RecordingGesturesTest.kt) now checks for the absence of the cover on return. Activity tests exercise accessibility hiding and restoration.
+
 ## Guardrails
 
 - [Activity restoration tests](../../apps/roamie/mobile/modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/ConversationTaskTest.kt) verify a single host and prompt cancellation. [System entry tests](../../apps/roamie/mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/IncomingTest.kt) verify delayed claims.

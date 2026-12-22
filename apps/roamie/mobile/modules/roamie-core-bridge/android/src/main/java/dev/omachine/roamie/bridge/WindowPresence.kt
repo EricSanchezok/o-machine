@@ -64,7 +64,18 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
     private val access = MutableStateFlow(WindowAccess.HIDDEN)
     private val observed = mutableSetOf<View>()
     private val covers = mutableMapOf<ViewGroup, View>()
+    private val coveredContent = mutableMapOf<View, Int>()
     private val refresh = Runnable { activity?.let(::update) }
+    // Overview can pause and resume a still-focused Activity. Its final launcher
+    // broadcast may be queued behind onResume. Check the returning window at the
+    // next frame, before exposing any content, and never resume from a timer.
+    private val restoreFocusedWindow = Runnable {
+        val owner = activity ?: return@Runnable
+        if (coveredByLauncher && started && resumed && !leavingFullScreen && owner.hasWindowFocus()) {
+            coveredByLauncher = false
+            update(owner)
+        }
+    }
     private val focus = ViewTreeObserver.OnWindowFocusChangeListener { gained ->
         if (gained) coveredByLauncher = false
         // Focus may move between our own windows within one frame.
@@ -134,6 +145,7 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
         started = false
         resumed = false
         previous.window.decorView.removeCallbacks(refresh)
+        previous.window.decorView.removeCallbacks(restoreFocusedWindow)
         for (root in observed) root.viewTreeObserver.removeOnWindowFocusChangeListener(focus)
         observed.clear()
         uncover()
@@ -151,11 +163,13 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
     override fun onResume(owner: LifecycleOwner) {
         leavingFullScreen = false
         resumed = true
+        if (coveredByLauncher) activity?.window?.decorView?.postOnAnimation(restoreFocusedWindow)
         refresh.run()
     }
 
     override fun onPause(owner: LifecycleOwner) {
         resumed = false
+        activity?.window?.decorView?.removeCallbacks(restoreFocusedWindow)
         refresh.run()
     }
 
@@ -207,6 +221,12 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
     private fun uncover() {
         for ((root, cover) in covers) root.removeView(cover)
         covers.clear()
+        for ((view, importance) in coveredContent) {
+            if (view.importantForAccessibility == View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) {
+                view.importantForAccessibility = importance
+            }
+        }
+        coveredContent.clear()
     }
 
     private fun hide() {
@@ -222,12 +242,20 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
         owner.theme.resolveAttribute(R.attr.roamieBrandMark, mark, true)
         for (root in observed) {
             if (root !is ViewGroup || root in covers) continue
+            // The overlay blocks touches. Also remove the conversation from the
+            // accessibility tree while covered, without changing its layout.
+            for (index in 0 until root.childCount) {
+                val child = root.getChildAt(index)
+                coveredContent[child] = child.importantForAccessibility
+                child.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            }
             val cover = ImageView(owner).apply {
+                id = R.id.roamie_task_cover
                 scaleType = ImageView.ScaleType.CENTER
                 setBackgroundResource(canvas)
                 if (mark.resourceId != 0) setImageResource(mark.resourceId)
                 contentDescription = owner.localized().getString(R.string.roamie_resume)
-                isClickable = true
+                setOnClickListener { restoreFocusedWindow.run() }
             }
             root.addView(cover, LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
             covers[root] = cover

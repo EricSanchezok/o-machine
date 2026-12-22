@@ -85,7 +85,8 @@ class RecordingGesturesTest {
         await("Overview left the microphone open") { !microphoneActive() }
         shellOutput("am start -W -n dev.omachine.roamie/.MainActivity")
         await("Returning from Overview did not close the interrupted recording") {
-            find("recording-control")?.isEnabled == true && find("cancel-recording") == null
+            find("roamie_task_cover") == null && find("recording-control")?.isEnabled == true &&
+                find("cancel-recording") == null
         }
         assertFalse("Resuming the app reopened the microphone", microphoneActive())
     }
@@ -155,7 +156,7 @@ class RecordingGesturesTest {
 
     private fun find(id: String, node: AccessibilityNodeInfo? = automation.rootInActiveWindow): AccessibilityNodeInfo? {
         if (node == null || node.packageName?.toString() != ROAMIE_PACKAGE) return null
-        if (node.viewIdResourceName == id && node.isVisibleToUser) return node
+        if (node.viewIdResourceName?.substringAfterLast('/') == id && node.isVisibleToUser) return node
         for (index in 0 until node.childCount) find(id, node.getChild(index))?.let { return it }
         return null
     }
