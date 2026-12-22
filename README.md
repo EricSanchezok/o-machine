@@ -7,7 +7,7 @@
   <a href="apps/homie/README.md">Homie</a> ·
   <a href="#one-agent-many-machines">Architecture</a> ·
   <a href="#make-it-yours">Extensions</a> ·
-  <a href="docs/paper/o-machine.pdf">Paper</a>
+  <a href="https://arxiv.org/abs/2612.34304">Paper</a>
 </p>
 
 <picture>
@@ -122,7 +122,7 @@ Local and remote extensions connect to the kernel over the same protocol, `om-ex
 
 ## Research
 
-**[O-Machine: Asynchronous Agent Harnesses for Persistent Intelligence](docs/paper/o-machine.pdf)** · *Preprint, 2026*<br>Xiaohang Nie, Zhengxi Yu, Youling Xiang, Zihan Guo, Hanwen Zhu, Yuanjian Zhou, and Weinan Zhang
+**[O-Machine: Asynchronous Agent Harnesses for Persistent Intelligence](https://arxiv.org/abs/2612.34304)** · *arXiv:2612.34304* · [PDF](docs/paper/o-machine.pdf)<br>Xiaohang Nie, Zhengxi Yu, Youling Xiang, Zihan Guo, Hanwen Zhu, Yuanjian Zhou, and Weinan Zhang
 
 **When is it worth starting two tasks at once?** Planning both trips in parallel saves time if you want both itineraries. How much work goes to waste if you change your mind?
 
@@ -135,13 +135,16 @@ Use **Cite this repository** to cite the paper. [CITATION.cff](CITATION.cff) als
 <summary>BibTeX</summary>
 
 ```bibtex
-@unpublished{nie2026omachine,
-  title  = {{O-Machine}: Asynchronous Agent Harnesses for Persistent Intelligence},
-  author = {Nie, Xiaohang and Yu, Zhengxi and Xiang, Youling and Guo, Zihan and
-            Zhu, Hanwen and Zhou, Yuanjian and Zhang, Weinan},
-  year   = {2026},
-  note   = {Preprint},
-  url    = {https://github.com/EricSanchezok/o-machine/blob/main/docs/paper/o-machine.pdf}
+@misc{nie2026omachine,
+  title         = {{O-Machine}: Asynchronous Agent Harnesses for Persistent Intelligence},
+  author        = {Nie, Xiaohang and Yu, Zhengxi and Xiang, Youling and Guo, Zihan and
+                   Zhu, Hanwen and Zhou, Yuanjian and Zhang, Weinan},
+  year          = {2026},
+  eprint        = {2612.34304},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI},
+  doi           = {10.48550/arXiv.2612.34304},
+  url           = {https://arxiv.org/abs/2612.34304}
 }
 ```
 
