@@ -289,6 +289,20 @@ async fn iroh_pairing_control_and_blob_streaming_roundtrip() -> TestResult {
     assert_eq!(total, expected_len);
     assert_eq!(slice.as_ref(), &payload[100..=199]);
 
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(640, 240).write_to(&mut png, image::ImageFormat::Png)?;
+    let blobs = paired.client.blobs();
+    let photo = blobs
+        .upload(BlobData::new("image/png", None, png.into_inner()))
+        .await?;
+    assert!(blobs.inspect(&photo.id).await?.supports_previews);
+    let thumbnail = blobs
+        .download_preview(&photo.id, gateway::protocol::BlobPreview::Thumbnail)
+        .await?
+        .ok_or("missing thumbnail over Iroh")?;
+    let decoded = image::load_from_memory(&thumbnail.bytes)?;
+    assert_eq!((decoded.width(), decoded.height()), (384, 144));
+
     rig.shutdown().await
 }
 

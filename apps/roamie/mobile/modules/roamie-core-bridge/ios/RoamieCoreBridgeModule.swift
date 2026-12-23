@@ -30,13 +30,20 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                     guard let device = self?.device else { return nil }
                     return try await device.runtime.withSession(generation) { session in
                         if purpose == "viewer", let mime, name != nil {
+                            if kind == "blob" {
+                                let token = MediaCancellation()
+                                let bytes = try await withTaskCancellationHandler {
+                                    try await session.viewerPhotoPreview(blobId: id, cancellation: token)
+                                } onCancel: { token.cancel() }
+                                if let bytes { return UIImage(data: bytes) }
+                            }
                             let photo = try await device.media.photo(session: session, kind: kind, id: id, mime: mime)
                             defer { try? FileManager.default.removeItem(at: photo.file) }
                             let image = try await photo.decode()
                             return UIImage(cgImage: image)
                         }
                         let data = try await device.media.thumbnail(
-                            session: session, kind: kind, id: id, allowDownload: purpose == "timeline"
+                            session: session, kind: kind, id: id, purpose: purpose
                         )
                         return data.flatMap { UIImage(data: $0) }
                     }

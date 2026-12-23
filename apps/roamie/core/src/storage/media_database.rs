@@ -18,7 +18,7 @@ use super::{
 };
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"RMED");
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const SCHEMA: &str = include_str!("media_schema.sql");
 
 impl LocalStore {
@@ -69,7 +69,21 @@ fn open_media_database(path: &Path) -> StorageResult<Connection> {
         database.execute_batch("PRAGMA auto_vacuum = FULL")?;
         let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !initialized(&transaction)? {
+            let version: i32 =
+                transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if version == 1 {
+                transaction.execute_batch(
+                    "ALTER TABLE media_cache RENAME TO originals; DROP INDEX media_eviction_order;",
+                )?;
+            }
             transaction.execute_batch(SCHEMA)?;
+            if version == 1 {
+                transaction.execute_batch(
+                    "INSERT INTO media_cache(sequence,pairing_id,blob_id,rendition,content)
+                    SELECT sequence,pairing_id,blob_id,'original',content FROM originals;
+                    DROP TABLE originals;",
+                )?;
+            }
             transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -94,6 +108,9 @@ fn initialized(database: &Connection) -> StorageResult<bool> {
     }
     if version > SCHEMA_VERSION {
         return Err(StorageError::UpgradeRequired);
+    }
+    if version == 1 && has_media {
+        return Ok(false);
     }
     if version != SCHEMA_VERSION || !has_media {
         return Err(StorageError::Corrupt);

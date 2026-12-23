@@ -34,11 +34,12 @@ export function bindPreview(
 export function schedulePhotoDownload(
   source: ThumbnailRequest,
   update: (change: PreviewChange) => void,
+  purpose: NonNullable<ThumbnailRequest['purpose']> = 'timeline',
 ) {
   const timer = setTimeout(() => {
     update((current) => {
       if (current.source !== source || current.ratio) return current;
-      return { source: { ...source, purpose: 'timeline', requestId: nextRequestId(source) } };
+      return { source: { ...source, purpose, requestId: nextRequestId(source) } };
     });
   }, 200);
   return () => clearTimeout(timer);

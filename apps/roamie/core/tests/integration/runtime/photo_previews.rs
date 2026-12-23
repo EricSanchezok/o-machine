@@ -36,16 +36,16 @@ async fn visible_photos_fill_the_cache_once_then_render_offline() -> TestResult 
 
         let path = format!("{PATH_BLOBS}/{id}");
         connected.next_reply(&path, Reply::Forward)?;
-        connected.next_reply(&path, Reply::CorruptBody)?;
+        connected.next_reply(&format!("{path}/previews/thumbnail"), Reply::CorruptBody)?;
         assert_eq!(
             session.visible_photo_thumbnail(id.clone()).await,
             Err(RuntimeError::Protocol)
         );
         assert_eq!(session.clear_media_cache().await?, 0);
 
-        // One HEAD and one range must be enough even for two visible references.
+        // One HEAD and one thumbnail must be enough even for two visible references.
         connected.next_reply(&path, Reply::Forward)?;
-        connected.next_reply(&path, Reply::Forward)?;
+        connected.next_reply(&format!("{path}/previews/thumbnail"), Reply::Forward)?;
         connected.next_reply(&path, Reply::Reject(StatusCode::NOT_FOUND))?;
         let (first, second) = tokio::join!(
             session.visible_photo_thumbnail(id.clone()),
@@ -86,7 +86,7 @@ async fn automatic_previews_skip_empty_non_image_and_oversized_sources_before_an
                 .await?
                 .id;
             let path = format!("{PATH_BLOBS}/{id}");
-            connected.next_reply(&path, Reply::Forward)?;
+            connected.next_reply(&path, Reply::LegacyHead)?;
             connected.next_reply(&path, Reply::Reject(StatusCode::NOT_FOUND))?;
             assert_eq!(
                 connected
@@ -115,7 +115,7 @@ async fn an_obsolete_photo_read_cannot_publish_to_a_replacement_session() -> Tes
             .id;
         let path = format!("{PATH_BLOBS}/{id}");
         connected.next_reply(&path, Reply::Forward)?;
-        let held = connected.hold_reply(&path, Reply::Forward)?;
+        let held = connected.hold_reply(&format!("{path}/previews/thumbnail"), Reply::Forward)?;
         let handle = connected.session.clone();
         let download = tokio::spawn(async move { handle.visible_photo_thumbnail(id).await });
         held.arrived.await?;
@@ -163,6 +163,77 @@ async fn a_slow_preview_leaves_the_cache_decoder_and_explicit_opens_available() 
         let _ = held.release.send(());
         assert_eq!(session.clear_media_cache().await?, 1);
         assert!(session.visible_photo_thumbnail(other).await?.is_some());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn library_does_not_fall_back_to_legacy_originals_but_a_timeline_tile_can() -> TestResult {
+    with_responses(async |connected| {
+        let id = upload_photo(&connected, 100).await?;
+        let path = format!("{PATH_BLOBS}/{id}");
+        let session = &connected.session;
+        connected.next_reply(&path, Reply::LegacyHead)?;
+        connected.next_reply(&path, Reply::Reject(StatusCode::FORBIDDEN))?;
+        assert!(session.library_photo_thumbnail(id.clone()).await?.is_none());
+        assert_eq!(session.clear_media_cache().await?, 0);
+        assert_eq!(
+            session.library_photo_thumbnail(id.clone()).await,
+            Err(RuntimeError::PermissionDenied)
+        );
+        connected.next_reply(&path, Reply::LegacyHead)?;
+        let preview = session
+            .visible_photo_thumbnail(id.clone())
+            .await?
+            .ok_or("missing legacy photo")?;
+        assert_eq!(
+            session.library_photo_thumbnail(id.clone()).await?,
+            Some(preview)
+        );
+        assert!(session.viewer_photo_preview(id).await?.is_none());
+        assert_eq!(session.clear_media_cache().await?, 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn preview_sizes_coalesce_independently_and_only_an_original_can_satisfy_export() -> TestResult
+{
+    with_responses(async |connected| {
+        let id = upload_photo(&connected, 1400).await?;
+        let path = format!("{PATH_BLOBS}/{id}");
+        let session = &connected.session;
+        let tiny = session
+            .library_photo_thumbnail(id.clone())
+            .await?
+            .ok_or("no thumbnail")?;
+        let viewer_path = format!("{path}/previews/viewer");
+        connected.next_reply(&viewer_path, Reply::Forward)?;
+        connected.next_reply(&viewer_path, Reply::Reject(StatusCode::NOT_FOUND))?;
+        let (left, right) = tokio::join!(
+            session.viewer_photo_preview(id.clone()),
+            session.viewer_photo_preview(id.clone())
+        );
+        let large = left?.ok_or("no viewer image")?;
+        assert_eq!(right?.as_ref(), Some(&large));
+        assert_eq!(image::load_from_memory(&tiny)?.width(), 384);
+        assert_eq!(image::load_from_memory(&large)?.width(), 1280);
+        connected.next_reply(&path, Reply::Forward)?;
+        connected.next_reply(&path, Reply::Reject(StatusCode::NOT_FOUND))?;
+        let (first, second) = tokio::join!(session.media(id.clone()), session.media(id.clone()));
+        let original = first?;
+        assert_eq!(second?, original);
+        assert_eq!(BlobId::from_content(&original), id);
+        assert_eq!(image::load_from_memory(&original)?.width(), 1400);
+        let mut offline = host();
+        offline.network = NetworkState::Offline;
+        connected.runtime.update_host(offline).await?;
+        let local = connected.runtime.current_session().ok_or("lost session")?;
+        assert_eq!(local.viewer_photo_preview(id.clone()).await?, Some(large));
+        assert_eq!(local.library_photo_thumbnail(id).await?, Some(tiny));
+        assert_eq!(local.clear_media_cache().await?, 3);
         Ok(())
     })
     .await

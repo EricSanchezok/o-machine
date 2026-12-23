@@ -200,3 +200,29 @@ fn cache_reports_only_current_payloads_for_the_selected_pairing() -> TestResult 
     assert_eq!(store.media_cache_bytes(&second)?, 5);
     Ok(())
 }
+
+#[test]
+fn v1_cache_upgrade_keeps_originals_and_detects_corrupted_payloads() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let directories = layout(root.path())?;
+    let mut store = LocalStore::open(&directories)?;
+    let pairing = register(&mut store, &identity(1)?)?;
+    let data = b"verified original";
+    let blob = BlobId::from_content(data);
+    store.cache_media(&pairing, &blob, data, 100)?;
+    let db = Connection::open(cache_path(root.path()))?;
+    db.execute_batch("ALTER TABLE media_cache RENAME TO before_upgrade;
+        DROP INDEX media_eviction_order;
+        CREATE TABLE media_cache(sequence INTEGER PRIMARY KEY,pairing_id BLOB NOT NULL,blob_id TEXT NOT NULL,content BLOB NOT NULL, UNIQUE(pairing_id,blob_id)) STRICT;
+        CREATE INDEX media_eviction_order ON media_cache(pairing_id,sequence);
+        INSERT INTO media_cache SELECT sequence,pairing_id,blob_id,content FROM before_upgrade;
+        DROP TABLE before_upgrade;
+        PRAGMA user_version=1;")?;
+    assert_eq!(store.cached_media(&pairing, &blob)?, Some(data.to_vec()));
+    db.execute(
+        "UPDATE media_cache SET content=X'4142' WHERE rendition='original'",
+        [],
+    )?;
+    assert_eq!(store.cached_media(&pairing, &blob)?, None);
+    Ok(())
+}

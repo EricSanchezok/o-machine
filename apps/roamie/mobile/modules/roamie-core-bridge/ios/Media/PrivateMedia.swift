@@ -90,7 +90,7 @@ actor PrivateMedia {
         return data
     }
 
-    func thumbnail(session: SessionHandle, kind: String, id: String, allowDownload: Bool) async throws -> Data? {
+    func thumbnail(session: SessionHandle, kind: String, id: String, purpose: String?) async throws -> Data? {
         switch kind {
         case "local":
             guard let file = files[id], file.bytes <= 8 * 1024 * 1024, file.mime.hasPrefix("image/") else {
@@ -98,10 +98,15 @@ actor PrivateMedia {
             }
             return try await photoThumbnail(bytes: read(file))
         case "blob":
-            guard allowDownload else { return try await session.cachedPhotoThumbnail(blobId: id) }
+            guard purpose == "timeline" || purpose == "library" else {
+                return try await session.cachedPhotoThumbnail(blobId: id)
+            }
             let token = MediaCancellation()
             return try await withTaskCancellationHandler {
-                try await session.visiblePhotoThumbnail(blobId: id, cancellation: token)
+                if purpose == "library" {
+                    return try await session.libraryPhotoThumbnail(blobId: id, cancellation: token)
+                }
+                return try await session.visiblePhotoThumbnail(blobId: id, cancellation: token)
             } onCancel: { token.cancel() }
         default: return nil
         }

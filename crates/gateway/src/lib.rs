@@ -54,9 +54,9 @@ pub use server::{
 
 #[cfg(feature = "client")]
 pub use client::{
-    AgentExposure, BlobChunk, BlobDisposition, BlobPresignReceipt, BlobPresignRequest,
-    BlobSweepReport, BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer,
-    BotPolicyPatch, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi,
+    AgentExposure, BlobChunk, BlobDisposition, BlobInspection, BlobPresignReceipt,
+    BlobPresignRequest, BlobSweepReport, BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy,
+    BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi,
     CapabilityGroupSummary, CapabilitySelector, CapabilitySnapshot, CatalogModelSummary,
     CatalogProviderSummary, CatalogRefreshResult, ChannelLedgerSummary, ClientConfig, ConfigApi,
     ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,

@@ -20,6 +20,7 @@ import { bindPreview, loadedPreview, schedulePhotoDownload } from './photoPrevie
 export function PhotoTile({
   photo,
   allowDownload = false,
+  surface = 'timeline',
   square,
   open,
   alternatives,
@@ -28,6 +29,7 @@ export function PhotoTile({
 }: {
   photo: Photo;
   allowDownload?: boolean;
+  surface?: 'timeline' | 'library';
   square?: number;
   open?: (origin?: PhotoAnchor) => void;
   alternatives?: ActionAlternatives;
@@ -45,11 +47,11 @@ export function PhotoTile({
   const binding = bindPreview(photo, eligible, preview);
   if (binding !== preview) setPreview(binding);
   const { source, ratio } = binding;
-  const automatic = source.purpose === 'timeline';
+  const automatic = source.purpose === surface;
   const needsDownload = eligible && !automatic && !ratio;
   useEffect(() => {
-    if (needsDownload) return schedulePhotoDownload(source, setPreview);
-  }, [needsDownload, source]);
+    if (needsDownload) return schedulePhotoDownload(source, setPreview, surface);
+  }, [needsDownload, source, surface]);
   const loading = automatic && ratio === undefined;
   const unavailable = automatic && ratio === 0;
   const [focused, setFocused] = useState(false);

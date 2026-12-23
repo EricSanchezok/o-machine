@@ -17,6 +17,8 @@ server = [
     "dep:kernel",
     "proto/cancel",
     "dep:axum",
+    "dep:image",
+    "proto/verify",
     "dep:tower-http",
     "dep:futures-util",
     "tokio/net",
@@ -70,6 +72,7 @@ http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 iroh = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }

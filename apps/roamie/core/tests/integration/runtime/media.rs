@@ -232,7 +232,7 @@ async fn offline_photo_and_original_file_keep_distinct_bytes_across_restart() ->
                 .await
                 .is_err()
         );
-        assert_eq!(reopened.clear_media_cache(pairing.instance_id()).await?, 2);
+        assert_eq!(reopened.clear_media_cache(pairing.instance_id()).await?, 3);
         assert_eq!(reopened.media_cache_bytes(pairing.instance_id()).await?, 0);
         assert!(
             session

@@ -10,12 +10,41 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::{LocalStore, Pairing, StorageError, StorageResult};
 
+/// Derivatives share quota and eviction with originals, never their lookup key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Rendition {
+    Original,
+    Thumbnail,
+    Viewer,
+}
+
+impl Rendition {
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Thumbnail => "thumbnail-v1",
+            Self::Viewer => "viewer-v1",
+        }
+    }
+}
+
 impl LocalStore {
     /// Evict the oldest writes until the per-pairing byte budget is met.
     pub fn cache_media(
         &mut self,
         pairing: &Pairing,
         blob_id: &BlobId,
+        content: &[u8],
+        byte_budget: usize,
+    ) -> StorageResult<()> {
+        self.cache_rendition(pairing, blob_id, Rendition::Original, content, byte_budget)
+    }
+
+    pub(crate) fn cache_rendition(
+        &mut self,
+        pairing: &Pairing,
+        blob_id: &BlobId,
+        rendition: Rendition,
         content: &[u8],
         byte_budget: usize,
     ) -> StorageResult<()> {
@@ -29,9 +58,10 @@ impl LocalStore {
         self.with_media_database(|database| {
             let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
             pairing.require_current(&self.connection)?;
+            let digest = (rendition!=Rendition::Original).then(|| BlobId::from_content(content).to_string());
             transaction.execute(
-                "INSERT OR REPLACE INTO media_cache(pairing_id, blob_id, content) VALUES (?1, ?2, ?3)",
-                params![pairing.id, blob_id.as_str(), content],
+                "INSERT OR REPLACE INTO media_cache(pairing_id, blob_id, rendition, digest, content) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![pairing.id, blob_id.as_str(), rendition.key(), digest, content],
             )?;
             transaction.execute(
                 "DELETE FROM media_cache WHERE sequence IN (
@@ -52,28 +82,74 @@ impl LocalStore {
         pairing: &Pairing,
         blob_id: &BlobId,
     ) -> StorageResult<Option<Vec<u8>>> {
-        self.cached_media_with_limit(pairing, blob_id, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+        self.cached_rendition(
+            pairing,
+            blob_id,
+            &[(Rendition::Original, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)],
+        )
+        .map(|item| item.map(|(_, bytes)| bytes))
     }
 
-    /// Skip large originals in SQLite before allocating a preview buffer.
-    pub(crate) fn cached_media_with_limit(
+    /// Try candidates in preference order using one connection. Reject an
+    /// oversized or damaged entry before passing any bytes to a native decoder.
+    pub(crate) fn cached_rendition(
+        &self,
+        pairing: &Pairing,
+        blob_id: &BlobId,
+        choices: &[(Rendition, usize)],
+    ) -> StorageResult<Option<(Rendition, Vec<u8>)>> {
+        pairing.require_current(&self.connection)?;
+        let item = self.with_media_database(|database| {
+            let mut select = database.prepare(
+                "SELECT content, digest FROM media_cache
+                 WHERE pairing_id=?1 AND blob_id=?2 AND rendition=?3 AND length(content)<=?4",
+            )?;
+            for &(rendition, max_bytes) in choices {
+                let entry = select
+                    .query_row(
+                        params![
+                            pairing.id,
+                            blob_id.as_str(),
+                            rendition.key(),
+                            i64::try_from(max_bytes).unwrap_or(i64::MAX)
+                        ],
+                        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
+                    )
+                    .optional()?;
+                let Some((bytes, digest)) = entry else {
+                    continue;
+                };
+                let valid = match rendition {
+                    Rendition::Original => {
+                        !proto::id::is_valid_sha256_digest(blob_id.as_str())
+                            || BlobId::from_content(&bytes) == *blob_id
+                    }
+                    _ => digest.as_deref() == Some(BlobId::from_content(&bytes).as_str()),
+                };
+                if valid {
+                    return Ok(Some((rendition, bytes)));
+                }
+            }
+            Ok(None)
+        })?;
+        pairing.require_current(&self.connection)?;
+        Ok(item)
+    }
+
+    /// Let the file viewer consume an original once instead of allocating a
+    /// second copy just to decide whether a remote preview is necessary.
+    pub(crate) fn has_cached_original(
         &self,
         pairing: &Pairing,
         blob_id: &BlobId,
         max_bytes: usize,
-    ) -> StorageResult<Option<Vec<u8>>> {
+    ) -> StorageResult<bool> {
         pairing.require_current(&self.connection)?;
-        let item = self.with_media_database(|database| {
-            Ok(database
-                .query_row(
-                    "SELECT content FROM media_cache WHERE pairing_id=?1 AND blob_id=?2 AND length(content)<=?3",
-                    params![pairing.id, blob_id.as_str(), i64::try_from(max_bytes).unwrap_or(i64::MAX)],
-                    |row| row.get(0),
-                )
-                .optional()?)
-        })?;
-        pairing.require_current(&self.connection)?;
-        Ok(item)
+        self.with_media_database(|database|{
+            Ok(database.prepare("SELECT 1 FROM media_cache
+                WHERE pairing_id=?1 AND blob_id=?2 AND rendition='original' AND length(content)<=?3")?
+                .exists(params![pairing.id,blob_id.as_str(),i64::try_from(max_bytes).unwrap_or(i64::MAX)])?)
+        })
     }
 
     /// Logical payload bytes for this pairing. Excludes the durable outbox and

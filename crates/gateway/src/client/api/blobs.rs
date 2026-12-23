@@ -6,7 +6,9 @@
 //! (`blob.sweep`) domain sub-client.
 
 mod download;
+mod preview;
 pub use download::BlobChunk;
+pub use preview::BlobInspection;
 
 use std::sync::Arc;
 
@@ -164,6 +166,11 @@ impl BlobsApi<'_> {
 
     /// Inspects blob metadata (`HEAD /v1/blobs/{id}`) without downloading payload bytes.
     pub async fn head(&self, id: &BlobId) -> Result<BlobMeta> {
+        Ok(self.inspect(id).await?.metadata)
+    }
+
+    /// Inspect the original and negotiate optional preview support without a body.
+    pub async fn inspect(&self, id: &BlobId) -> Result<BlobInspection> {
         let id_owned = id.clone();
         let auth_header = bearer_header_value(&self.0.config.token)?;
         let expected_mid = self.0.config.expected_machine_id.clone();
@@ -182,7 +189,16 @@ impl BlobsApi<'_> {
                         verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
                         let ver = parse_profile_version_header(&resp.headers);
                         let resp = check_http_response(resp)?;
-                        Ok((parse_blob_meta_headers(&id_owned, &resp.headers), ver))
+                        let supports_previews =
+                            header_str(&resp.headers, crate::protocol::HEADER_BLOB_PREVIEWS)
+                                == Some(crate::protocol::BLOB_PREVIEW_VERSION);
+                        Ok((
+                            BlobInspection {
+                                metadata: parse_blob_meta_headers(&id_owned, &resp.headers),
+                                supports_previews,
+                            },
+                            ver,
+                        ))
                     }
                 },
             )

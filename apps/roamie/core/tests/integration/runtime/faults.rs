@@ -41,6 +41,7 @@ pub(super) enum Reply {
     WrongMachine,
     Control(serde_json::Value),
     CorruptBody,
+    LegacyHead,
 }
 
 struct PlannedReply {
@@ -104,6 +105,13 @@ impl Responses {
                     .header("content-type", "application/json")
                     .body(Body::from(value.to_string()))
                     .unwrap_or_default();
+            }
+            Reply::LegacyHead => {
+                let mut response = next.run(request).await;
+                response
+                    .headers_mut()
+                    .remove(gateway::protocol::HEADER_BLOB_PREVIEWS);
+                return response;
             }
             Reply::CorruptBody => {
                 let (parts, body) = next.run(request).await.into_parts();

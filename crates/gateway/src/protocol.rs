@@ -34,6 +34,53 @@ pub const PATH_IDENTITY: &str = "/v1/identity";
 /// Single-use pairing ticket redemption endpoint (`POST`).
 pub const PATH_PAIR_REDEEM: &str = "/v1/pair/redeem";
 
+/// The two negotiated still-image renditions. Originals retain the normal blob path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlobPreview {
+    /// Compact grid and timeline image.
+    Thumbnail,
+    /// Fitted viewer image.
+    Viewer,
+}
+
+impl BlobPreview {
+    /// Longest decoded edge, in pixels.
+    #[must_use]
+    pub const fn max_edge(self) -> u32 {
+        match self {
+            Self::Thumbnail => 384,
+            Self::Viewer => 1280,
+        }
+    }
+
+    /// Upper bound on encoded response bytes before allocation.
+    #[must_use]
+    pub const fn max_bytes(self) -> usize {
+        match self {
+            Self::Thumbnail => 640 * 1024,
+            Self::Viewer => 6 * 1024 * 1024,
+        }
+    }
+
+    /// Versioned cache and path component.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Thumbnail => "thumbnail",
+            Self::Viewer => "viewer",
+        }
+    }
+}
+
+/// Advertised on the authenticated original HEAD response.
+pub const HEADER_BLOB_PREVIEWS: &str = "x-blob-previews";
+/// Original address bound to a derivative.
+pub const HEADER_BLOB_SOURCE: &str = "x-blob-source";
+/// Size class bound to the derivative.
+pub const HEADER_BLOB_PREVIEW: &str = "x-blob-preview";
+/// Rendition encoding and size contract.
+pub const BLOB_PREVIEW_VERSION: &str = "v1";
+
 /// Default human-readable JSON WebSocket subprotocol identifier.
 pub const SUBPROTOCOL_JSON: &str = "o-machine.v1";
 /// Gzip-compressed binary JSON WebSocket subprotocol identifier.

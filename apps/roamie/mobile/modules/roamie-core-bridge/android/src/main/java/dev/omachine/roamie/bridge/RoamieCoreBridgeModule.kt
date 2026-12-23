@@ -91,7 +91,14 @@ class RoamieCoreBridgeModule : Module() {
                 } else if (purpose == "viewer" && mime != null && name != null) {
                     view.bind(source) {
                         host.withSession(generation) { session ->
-                            media.withPhoto(session, kind, id, mime, name) { image -> image.decode() }
+                            val preview = if (kind == "blob") {
+                                withMediaCancellation { token -> session.viewerPhotoPreview(id, token) }
+                            } else null
+                            if (preview != null) {
+                                BitmapFactory.decodeByteArray(preview, 0, preview.size)
+                            } else {
+                                media.withPhoto(session, kind, id, mime, name) { image -> image.decode() }
+                            }
                         }
                     }
                 } else {
@@ -99,10 +106,10 @@ class RoamieCoreBridgeModule : Module() {
                         host.withSession(generation) { session ->
                             when (kind) {
                                 "local" -> media.thumbnail(id)
-                                "blob" -> if (purpose == "timeline") {
-                                    withMediaCancellation { token -> session.visiblePhotoThumbnail(id, token) }
-                                } else {
-                                    session.cachedPhotoThumbnail(id)
+                                "blob" -> when (purpose) {
+                                    "timeline" -> withMediaCancellation { token -> session.visiblePhotoThumbnail(id, token) }
+                                    "library" -> withMediaCancellation { token -> session.libraryPhotoThumbnail(id, token) }
+                                    else -> session.cachedPhotoThumbnail(id)
                                 }
                                 else -> null
                             }?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }

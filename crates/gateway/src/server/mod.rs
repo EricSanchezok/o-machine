@@ -160,6 +160,7 @@ pub(super) struct ServerState {
     pub(super) kernel: Arc<Kernel>,
     pub(super) config: Arc<ServerConfig>,
     pub(super) limiter: Arc<RateLimiter>,
+    previews: Arc<blobs::previews::Previews>,
     pub(super) ws_permits: Option<Arc<Semaphore>>,
     pub(super) shutdown: CancelToken,
 }
@@ -251,6 +252,7 @@ impl GatewayServer {
                 kernel,
                 config: Arc::new(config),
                 limiter,
+                previews: Arc::default(),
                 ws_permits,
                 shutdown,
             },
@@ -298,6 +300,10 @@ impl GatewayServer {
             .route(
                 &blob_item_path,
                 get(blobs::handle_download).head(blobs::handle_head),
+            )
+            .route(
+                &format!("{blob_item_path}/previews/{{kind}}"),
+                get(blobs::previews::handle),
             )
             .route(PATH_DATA, get(data::handle_ws_upgrade))
             .route(PATH_SIGNAL, get(signal::handle_ws_upgrade))

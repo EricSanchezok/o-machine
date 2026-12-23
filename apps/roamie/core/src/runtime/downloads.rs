@@ -8,13 +8,25 @@ use super::{
     RoamieRuntime, RuntimeError, RuntimeResult, SessionHandle, blob::validate_blob_path,
     control::RequestClass, image_compress::MAX_THUMBNAIL_SOURCE,
 };
-use crate::storage::StorageError;
+use crate::storage::{Rendition, StorageError};
 use proto::BlobId;
 pub use sdk::BlobChunk as MediaChunk;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 mod photos;
 
 const RANGE_BYTES: usize = 512 * 1024;
+
+/// Only in-flight work for this session can be shared. A cancelled owner
+/// releases its guard and a waiter rechecks the verified cache.
+#[derive(Default)]
+pub(super) struct DownloadLocks {
+    pending: HashMap<(BlobId, Rendition), Weak<Mutex<()>>>,
+}
 
 impl RoamieRuntime {
     pub async fn media_cache_bytes(&self, instance: String) -> RuntimeResult<u64> {
@@ -65,11 +77,32 @@ impl SessionHandle {
             .await
     }
 
-    async fn read_cached_media(
+    async fn download_lock(
         &self,
         id: &BlobId,
-        max_bytes: usize,
-    ) -> RuntimeResult<Option<Vec<u8>>> {
+        rendition: Rendition,
+    ) -> RuntimeResult<OwnedMutexGuard<()>> {
+        let key = (id.clone(), rendition);
+        let slot = self
+            .call(move |session, _| {
+                let pending = &mut session.downloads.pending;
+                pending.retain(|_, slot| slot.strong_count() > 0);
+                if let Some(slot) = pending.get(&key).and_then(Weak::upgrade) {
+                    return Ok(slot);
+                }
+                let slot = Arc::new(Mutex::new(()));
+                pending.insert(key, Arc::downgrade(&slot));
+                Ok(slot)
+            })
+            .await?;
+        Ok(slot.lock_owned().await)
+    }
+
+    async fn read_cached_media<const N: usize>(
+        &self,
+        id: &BlobId,
+        choices: [(Rendition, usize); N],
+    ) -> RuntimeResult<Option<(Rendition, Vec<u8>)>> {
         let lookup = id.clone();
         self.call(move |session, resources| {
             session
@@ -79,7 +112,7 @@ impl SessionHandle {
                 .require_authenticated()?;
             match resources
                 .store
-                .cached_media_with_limit(&session.pairing, &lookup, max_bytes)
+                .cached_rendition(&session.pairing, &lookup, &choices)
             {
                 Ok(hit) => Ok(hit),
                 Err(StorageError::PairingRemoved) => Err(StorageError::PairingRemoved.into()),
@@ -96,7 +129,11 @@ impl SessionHandle {
         id: BlobId,
         mut consume: impl FnMut(MediaChunk<'_>) -> std::io::Result<()> + Send,
     ) -> RuntimeResult<()> {
-        if let Some(cached) = self.read_cached_media(&id, MAX_THUMBNAIL_SOURCE).await? {
+        let _owner = self.download_lock(&id, Rendition::Original).await?;
+        if let Some((_, cached)) = self
+            .read_cached_media(&id, [(Rendition::Original, MAX_THUMBNAIL_SOURCE)])
+            .await?
+        {
             for (index, bytes) in cached.chunks(RANGE_BYTES).enumerate() {
                 consume(MediaChunk {
                     offset: index * RANGE_BYTES,
@@ -132,15 +169,20 @@ impl SessionHandle {
         })
         .await?;
         if let Some(bytes) = cache {
-            self.remember_download(id, bytes).await?;
+            self.remember_download(id, Rendition::Original, bytes)
+                .await?;
         }
         Ok(())
     }
 
     /// Read a downloaded blob offline when present. A cache write failure cannot lose a successful fetch.
     pub async fn media(&self, id: BlobId) -> RuntimeResult<Vec<u8>> {
-        if let Some(bytes) = self
-            .read_cached_media(&id, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+        let _owner = self.download_lock(&id, Rendition::Original).await?;
+        if let Some((_, bytes)) = self
+            .read_cached_media(
+                &id,
+                [(Rendition::Original, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)],
+            )
             .await?
         {
             return Ok(bytes);
@@ -156,20 +198,29 @@ impl SessionHandle {
             Ok(())
         })
         .await?;
-        self.remember_download(id, content).await
+        self.remember_download(id, Rendition::Original, content)
+            .await
     }
 
-    async fn remember_download(&self, id: BlobId, content: Vec<u8>) -> RuntimeResult<Vec<u8>> {
+    async fn remember_download(
+        &self,
+        id: BlobId,
+        rendition: Rendition,
+        content: Vec<u8>,
+    ) -> RuntimeResult<Vec<u8>> {
         self.call(move |session, resources| {
-            session
-                .stored
-                .chat()?
-                .environment()
-                .require_delivery_connection()?;
+            let environment = session.stored.chat()?.environment();
+            // Local thumbnails can also be produced from an offline original.
+            if rendition == Rendition::Thumbnail {
+                environment.require_authenticated()?;
+            } else {
+                environment.require_delivery_connection()?;
+            }
             if content.len() <= resources.config.media_budget_bytes
-                && let Err(StorageError::PairingRemoved) = resources.store.cache_media(
+                && let Err(StorageError::PairingRemoved) = resources.store.cache_rendition(
                     &session.pairing,
                     &id,
+                    rendition,
                     &content,
                     resources.config.media_budget_bytes,
                 )

@@ -24,7 +24,10 @@ export function blobPhoto(generation: string, blob: BlobInfo, fallback: string):
   };
 }
 
-export type ThumbnailRequest = PhotoIdentity & { requestId: string; purpose?: 'timeline' };
+export type ThumbnailRequest = PhotoIdentity & {
+  requestId: string;
+  purpose?: 'timeline' | 'library';
+};
 export type PhotoSource =
   ThumbnailRequest | (PhotoIdentity & { purpose?: 'gallery' }) | (Photo & { purpose: 'viewer' });
 
