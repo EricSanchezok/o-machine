@@ -16,6 +16,7 @@ pub(crate) const MAX_STREAM_BYTES: usize = MAX_EVENT_BYTES + 128 * 1024;
 #[derive(Default)]
 pub(crate) struct AudioEvents {
     pending: Vec<u8>,
+    decoded_total: usize,
     stopped: bool,
 }
 
@@ -76,15 +77,21 @@ impl AudioEvents {
                 return Err(InvalidWave);
             }
             if let Some(encoded) = output.audio.and_then(|audio| audio.data) {
-                let space = MAX_PLAYBACK_BYTES
-                    .checked_sub(decoded.len())
-                    .ok_or(InvalidWave)?;
+                let used = self.decoded_total.max(decoded.len());
+                let space = MAX_PLAYBACK_BYTES.checked_sub(used).ok_or(InvalidWave)?;
                 if encoded.len() > space.div_ceil(3) * 4 {
                     return Err(InvalidWave);
                 }
+                let before = decoded.len();
                 STANDARD
                     .decode_vec(&encoded, decoded)
                     .map_err(|_| InvalidWave)?;
+                let added = decoded.len() - before;
+                self.decoded_total = self
+                    .decoded_total
+                    .checked_add(added)
+                    .filter(|&total| total <= MAX_PLAYBACK_BYTES)
+                    .ok_or(InvalidWave)?;
                 if decoded.len() > MAX_PLAYBACK_BYTES {
                     return Err(InvalidWave);
                 }

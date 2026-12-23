@@ -22,44 +22,75 @@ use tokio::{
 use super::{Result, SpeechService, encode, invalid_request};
 use crate::{
     AudioBlock, MAX_BLOCKS_PER_PART, NextBlockRequest, ReadingPart, SynthesizedAudio,
-    config::Synthesis, providers::Playback, readings::ReadingPartGuard, valid_utterance,
+    config::Synthesis, providers::SynthesisStream, readings::ReadingPartGuard, valid_utterance,
 };
 
 const MAX_IDLE: Duration = Duration::from_secs(4);
 
-struct ActivePlayback {
+struct ActiveStream {
     actor: String,
     reading: ReadingPart,
     revision: u64,
     next_block: usize,
     deadline: Instant,
     part: ReadingPartGuard,
-    response: Playback,
+    stream: SynthesisStream,
     _permit: OwnedSemaphorePermit,
 }
 
-struct Paused {
-    active: ActivePlayback,
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct WaitingStream {
+    active: ActiveStream,
     expires: Instant,
-    expiry_task: JoinHandle<()>,
+    expiry_task: AbortOnDrop,
 }
 
 #[derive(Default)]
-pub(super) struct PendingPlaybacks(Arc<Mutex<Vec<Paused>>>);
+pub(super) struct WaitingStreams(Arc<Mutex<Vec<WaitingStream>>>);
 
-impl PendingPlaybacks {
-    fn resume(&self, actor: &str, request: &NextBlockRequest) -> Result<ActivePlayback> {
-        let mut entries = self.0.lock().map_err(|_| expired())?;
-        let position = entries
-            .iter()
-            .position(|entry| {
-                entry.active.actor == actor && entry.active.reading.id == request.reading.id
+impl WaitingStreams {
+    /// Evict any waiting stream for `(actor, reading_id)` and drop it outside the lock.
+    /// Returns `true` if a waiting stream was removed.
+    pub(super) fn discard(&self, actor: &str, reading_id: &str) -> bool {
+        let removed = {
+            let Ok(mut entries) = self.0.lock() else {
+                return false;
+            };
+            drain_matching(&mut entries, |entry| {
+                entry.active.actor == actor && entry.active.reading.id == reading_id
             })
-            .ok_or_else(expired)?;
-        let paused = entries.swap_remove(position);
-        paused.expiry_task.abort();
-        let active = paused.active;
-        if paused.expires <= Instant::now()
+        };
+        let existed = !removed.is_empty();
+        drop(removed);
+        existed
+    }
+
+    fn take(&self, actor: &str, request: &NextBlockRequest) -> Result<ActiveStream> {
+        let waiting = {
+            let mut entries = self.0.lock().map_err(|_| expired())?;
+            let position = entries
+                .iter()
+                .position(|entry| {
+                    entry.active.actor == actor && entry.active.reading.id == request.reading.id
+                })
+                .ok_or_else(expired)?;
+            entries.swap_remove(position)
+        };
+        // Mutex is released before aborting the expiry timer or dropping a rejected stream.
+        let WaitingStream {
+            active,
+            expires,
+            expiry_task,
+        } = waiting;
+        drop(expiry_task);
+        if expires <= Instant::now()
             || active.reading != request.reading
             || Some(active.revision) != request.revision
             || active.next_block != request.block
@@ -70,27 +101,56 @@ impl PendingPlaybacks {
         Ok(active)
     }
 
-    fn pause(&self, active: ActivePlayback) -> Result<()> {
+    fn park(&self, active: ActiveStream) -> Result<()> {
         let expires = active.deadline.min(Instant::now() + MAX_IDLE);
-        let mut entries = self.0.lock().map_err(|_| expired())?;
-        let pending = Arc::downgrade(&self.0);
-        // A disconnected phone may never call us again. Release its socket,
-        // reading ticket and quota even in a completely idle service.
-        let expiry_task = tokio::spawn(async move {
-            sleep_until(expires).await;
-            if let Some(queue) = pending.upgrade()
-                && let Ok(mut paused) = queue.lock()
-            {
-                paused.retain(|item| item.expires > Instant::now());
-            }
-        });
-        entries.push(Paused {
-            active,
-            expires,
-            expiry_task,
-        });
+        if expires <= Instant::now() {
+            return Err(expired());
+        }
+        let evicted = {
+            let mut entries = self.0.lock().map_err(|_| expired())?;
+            let evicted = drain_matching(&mut entries, |entry| {
+                entry.active.actor == active.actor && entry.active.reading.id == active.reading.id
+            });
+            let queue = Arc::downgrade(&self.0);
+            // A disconnected phone may never call us again. Release its socket,
+            // reading ticket and quota even in a completely idle service.
+            let expiry_task = tokio::spawn(async move {
+                sleep_until(expires).await;
+                let expired_entries = {
+                    let Some(queue) = queue.upgrade() else {
+                        return;
+                    };
+                    let Ok(mut waiting) = queue.lock() else {
+                        return;
+                    };
+                    let now = Instant::now();
+                    drain_matching(&mut waiting, |item| item.expires <= now)
+                };
+                drop(expired_entries);
+            });
+            entries.push(WaitingStream {
+                active,
+                expires,
+                expiry_task: AbortOnDrop(expiry_task),
+            });
+            evicted
+        };
+        drop(evicted);
         Ok(())
     }
+}
+
+fn drain_matching<T>(entries: &mut Vec<T>, mut predicate: impl FnMut(&T) -> bool) -> Vec<T> {
+    let mut removed = Vec::new();
+    let mut index = 0;
+    while index < entries.len() {
+        if predicate(&entries[index]) {
+            removed.push(entries.swap_remove(index));
+        } else {
+            index += 1;
+        }
+    }
+    removed
 }
 
 impl SpeechService {
@@ -101,7 +161,8 @@ impl SpeechService {
         config: &ExtensionConfigSnapshot,
     ) -> Result<Value> {
         let synthesis = Synthesis::resolve(config);
-        let mut active = if request.block == 0 {
+        let starting = request.block == 0;
+        let mut active = if starting {
             let text = request
                 .text
                 .filter(|text| valid_utterance(text))
@@ -111,6 +172,13 @@ impl SpeechService {
                 None if request.reading.index == 0 => config.revision,
                 None => return Err(invalid_request()),
             };
+            // Evict any waiting stream for this reading before acquiring a permit.
+            // If one existed, this block-0 request is an invalid replay or overlap
+            // of an active part; dropping it immediately retires the reading,
+            // socket, and permit.
+            if self.waiting.discard(actor, &request.reading.id) {
+                return Err(expired());
+            }
             let permit = self
                 .permits
                 .clone()
@@ -124,35 +192,44 @@ impl SpeechService {
                 synthesis.plan(),
             )?;
             let deadline = Instant::now() + super::PROVIDER_TIMEOUT;
-            let response = timeout_at(
+            let stream = timeout_at(
                 deadline,
-                self.providers
-                    .start_playback(&part.plan, synthesis.route.connection()?.key, &text),
+                self.providers.start_synthesis_stream(
+                    &part.plan,
+                    synthesis.route.connection()?.key,
+                    &text,
+                ),
             )
             .await
-            .map_err(|_| expired())??;
-            ActivePlayback {
+            .map_err(|_| ExtensionHandlerError::unavailable("Speech request timed out"))??;
+            ActiveStream {
                 actor: actor.to_owned(),
                 reading: request.reading,
                 revision,
                 next_block: 0,
                 deadline,
                 part,
-                response,
+                stream,
                 _permit: permit,
             }
         } else {
-            let active = self.pending.resume(actor, &request)?;
+            let active = self.waiting.take(actor, &request)?;
             active.part.check_active()?;
             if active.part.plan.destination != synthesis.plan()?.destination {
                 return Err(expired());
             }
             active
         };
-        let wave = timeout_at(active.deadline, active.response.next_wave())
+        let wave = timeout_at(active.deadline, active.stream.next_wave())
             .await
-            .map_err(|_| expired())??;
-        let more = active.response.has_more();
+            .map_err(|_| {
+                if starting {
+                    ExtensionHandlerError::unavailable("Speech request timed out")
+                } else {
+                    expired()
+                }
+            })??;
+        let more = active.stream.has_more();
         let revision = active.revision;
         let voice = if more {
             active.part.check_active()?;
@@ -161,7 +238,7 @@ impl SpeechService {
                 return Err(expired());
             }
             let voice = active.part.plan.voice.clone();
-            self.pending.pause(active)?;
+            self.waiting.park(active)?;
             voice
         } else {
             active.part.complete()?

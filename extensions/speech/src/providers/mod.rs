@@ -8,7 +8,7 @@ pub(super) mod compatible;
 pub(super) mod dashscope;
 mod download;
 mod playback;
-pub(crate) use playback::Playback;
+pub(crate) use playback::SynthesisStream;
 
 use std::time::Duration;
 

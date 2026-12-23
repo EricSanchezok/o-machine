@@ -5,6 +5,7 @@
 #[path = "../../src/providers/dashscope/events.rs"]
 mod events;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use events::{AudioEvents, MAX_EVENT_BYTES, MAX_STREAM_BYTES};
 use om_ext_speech::wave::InvalidWave;
 
@@ -65,4 +66,18 @@ fn missing_stop_invalid_payloads_and_post_stop_data_are_rejected() {
     let mut decoder = AudioEvents::default();
     assert!(decoder.push(RECORD, &mut full).is_err());
     assert!(MAX_STREAM_BYTES > RECORD.len());
+
+    // Cumulative decoded size remains bounded even when the caller drains emitted PCM.
+    let chunk = format!(
+        "data:{{\"output\":{{\"audio\":{{\"data\":\"{}\"}}}}}}\n",
+        STANDARD.encode(vec![0u8; 300_000])
+    );
+    let mut drained = AudioEvents::default();
+    let mut scratch = Vec::new();
+    for _ in 0..4 {
+        assert!(drained.push(chunk.as_bytes(), &mut scratch).is_ok());
+        scratch.clear();
+    }
+    assert!(drained.push(chunk.as_bytes(), &mut scratch).is_err());
+    assert!(scratch.is_empty());
 }

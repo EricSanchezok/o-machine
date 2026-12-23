@@ -9,8 +9,8 @@ use sdk::{GatewayError, OMachineClient};
 
 use super::{SpeechClient, playback};
 use crate::{
-    AudioBlock, MAX_BLOCKS_PER_PART, MAX_VOICE_BYTES, NextBlockRequest, ReadingPart,
-    SYNTHESIZE_NEXT, valid_id, valid_utterance, wave,
+    AudioBlock, MAX_BLOCKS_PER_PART, MAX_VOICE_BYTES, NextBlockRequest, ReadingPart, SYNTHESIZE,
+    SYNTHESIZE_NEXT, SynthesisRequest, SynthesizedAudio, valid_id, valid_utterance, wave,
 };
 
 #[derive(Clone, Copy)]
@@ -29,11 +29,17 @@ struct Position {
     voice: Option<String>,
 }
 
+enum ReaderState {
+    Active(Position),
+    Completed,
+    Retired,
+}
+
 pub struct SpeechReader {
     namespace: String,
     mode: ReadingMode,
     parts: Vec<String>,
-    next: Option<Position>,
+    state: ReaderState,
 }
 
 impl SpeechReader {
@@ -43,6 +49,9 @@ impl SpeechReader {
         parts: Vec<String>,
         mode: ReadingMode,
     ) -> sdk::Result<Self> {
+        if !proto::permissions::is_valid_control_namespace(&namespace) {
+            return Err(GatewayError::Codec("invalid speech namespace".into()));
+        }
         let reading = ReadingPart {
             id,
             index: 0,
@@ -66,29 +75,46 @@ impl SpeechReader {
             namespace,
             mode,
             parts,
-            next: Some(first),
+            state: ReaderState::Active(first),
         })
     }
 
+    /// True only after every part and block completed normally.
+    /// Returns `false` while active and after a failure or mid-flight cancellation.
     pub fn is_finished(&self) -> bool {
-        self.next.is_none()
+        matches!(self.state, ReaderState::Completed)
     }
 
     /// Pull one playable WAVE. Use the same authenticated connection for the
-    /// entire reading. After failure, cancellation or completion there is no next pull.
+    /// entire reading. After failure or cancellation the reader stays retired
+    /// and further pulls fail instead of reporting completion.
     pub async fn next_wave(&mut self, client: &OMachineClient) -> sdk::Result<Option<Vec<u8>>> {
-        let Some(mut position) = self.next.take() else {
-            return Ok(None);
+        let mut position = match std::mem::replace(&mut self.state, ReaderState::Retired) {
+            ReaderState::Active(position) => position,
+            ReaderState::Completed => {
+                self.state = ReaderState::Completed;
+                return Ok(None);
+            }
+            ReaderState::Retired => {
+                return Err(GatewayError::Codec("speech reading retired".into()));
+            }
         };
         let service = SpeechClient::new(client, &self.namespace)?;
         let text = &self.parts[position.reading.index];
-        let (wave, more) = match self.mode {
-            ReadingMode::WholeParts { revision } => (
-                service
-                    .synthesize(text.clone(), revision, Some(position.reading.clone()))
-                    .await?,
-                false,
-            ),
+        let (audio, more) = match self.mode {
+            ReadingMode::WholeParts { revision } => {
+                let audio: SynthesizedAudio = service
+                    .call(
+                        SYNTHESIZE,
+                        SynthesisRequest {
+                            text: text.clone(),
+                            revision,
+                            reading: Some(position.reading.clone()),
+                        },
+                    )
+                    .await?;
+                (audio, false)
+            }
             ReadingMode::Progressive => {
                 let response: AudioBlock = service
                     .call(
@@ -101,23 +127,23 @@ impl SpeechReader {
                         },
                     )
                     .await?;
-                let audio = response.audio;
-                if position
-                    .revision
-                    .is_some_and(|revision| revision != audio.revision)
-                    || !valid_id(&audio.voice, MAX_VOICE_BYTES)
-                    || position
-                        .voice
-                        .as_ref()
-                        .is_some_and(|voice| voice != &audio.voice)
-                {
-                    return Err(GatewayError::Codec("speech reading changed".into()));
-                }
-                position.revision = Some(audio.revision);
-                position.voice = Some(audio.voice);
-                (playback(&audio.wave_base64)?, response.more)
+                (response.audio, response.more)
             }
         };
+        if position
+            .revision
+            .is_some_and(|revision| revision != audio.revision)
+            || !valid_id(&audio.voice, MAX_VOICE_BYTES)
+            || position
+                .voice
+                .as_ref()
+                .is_some_and(|voice| voice != &audio.voice)
+        {
+            return Err(GatewayError::Codec("speech reading changed".into()));
+        }
+        position.revision = Some(audio.revision);
+        position.voice = Some(audio.voice);
+        let wave = playback(&audio.wave_base64)?;
         position.received_pcm += wave.len() - wave::HEADER_BYTES;
         if position.received_pcm > wave::MAX_PLAYBACK_BYTES - wave::HEADER_BYTES
             || (more && position.block + 1 >= MAX_BLOCKS_PER_PART)
@@ -131,9 +157,11 @@ impl SpeechReader {
             position.block = 0;
             position.received_pcm = 0;
         }
-        if position.reading.index < self.parts.len() {
-            self.next = Some(position);
-        }
+        self.state = if position.reading.index < self.parts.len() {
+            ReaderState::Active(position)
+        } else {
+            ReaderState::Completed
+        };
         Ok(Some(wave))
     }
 }

@@ -75,7 +75,7 @@ impl<'a> SpeechClient<'a> {
                 },
             )
             .await?;
-        if audio.revision != revision {
+        if audio.revision != revision || !valid_id(&audio.voice, MAX_VOICE_BYTES) {
             return Err(GatewayError::Codec("speech revision changed".into()));
         }
         playback(&audio.wave_base64)

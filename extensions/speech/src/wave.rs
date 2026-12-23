@@ -147,10 +147,18 @@ pub(crate) fn playback_wave(samples: &[u8]) -> Result<Vec<u8>, InvalidWave> {
     Ok(wave)
 }
 
+/// Canonical 24 kHz mono PCM16 header length for incremental streaming.
+#[cfg(feature = "host")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamWaveLength {
+    Exact(usize),
+    Unbounded,
+}
+
 /// Only the exact PCM layout can be played incrementally. Files with metadata
 /// or another header layout go through whole-file validation instead.
 #[cfg(feature = "host")]
-pub(crate) fn stream_length(bytes: &[u8]) -> Result<Option<usize>, InvalidWave> {
+pub(crate) fn stream_length(bytes: &[u8]) -> Result<StreamWaveLength, InvalidWave> {
     let prefix = bytes.get(..HEADER_BYTES).ok_or(InvalidWave)?;
     let declared = length_at(prefix, 4)?;
     let samples = length_at(prefix, 40)?;
@@ -159,7 +167,7 @@ pub(crate) fn stream_length(bytes: &[u8]) -> Result<Option<usize>, InvalidWave> 
         return Err(InvalidWave);
     }
     if samples >= 0x7fff_0000 && declared >= 0x7fff_0000 {
-        return Ok(None);
+        return Ok(StreamWaveLength::Unbounded);
     }
     if samples == 0
         || !samples.is_multiple_of(2)
@@ -168,7 +176,7 @@ pub(crate) fn stream_length(bytes: &[u8]) -> Result<Option<usize>, InvalidWave> 
     {
         return Err(InvalidWave);
     }
-    Ok(Some(samples + HEADER_BYTES))
+    Ok(StreamWaveLength::Exact(samples + HEADER_BYTES))
 }
 
 #[cfg(feature = "host")]

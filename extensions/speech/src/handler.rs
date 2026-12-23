@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use progressive::PendingPlaybacks;
+use progressive::WaitingStreams;
 use proto::{
     ControlActionSpec, ControlServiceSpec, ExtensionConfigSnapshot, InterfaceContract, Value,
     actor::Actor, event::Source, permissions::resolve_extension_control_namespace,
@@ -38,7 +38,7 @@ pub struct SpeechService {
     namespace: String,
     providers: Providers,
     permits: Arc<Semaphore>,
-    pending: PendingPlaybacks,
+    waiting: WaitingStreams,
     readings: ActiveReadings,
 }
 
@@ -51,7 +51,7 @@ impl SpeechService {
             namespace,
             providers: Providers::new()?,
             permits: Arc::new(Semaphore::new(3)),
-            pending: PendingPlaybacks::default(),
+            waiting: WaitingStreams::default(),
             readings: ActiveReadings::default(),
         })
     }
@@ -140,6 +140,14 @@ impl SpeechService {
                 let request: SynthesisRequest = decode(payload)?;
                 if !valid_utterance(&request.text) {
                     return Err(invalid_request());
+                }
+                if let Some(reading) = &request.reading
+                    && self.waiting.discard(actor, &reading.id)
+                {
+                    return Err(ExtensionHandlerError::new(
+                        "revision_changed",
+                        "Refresh Speech settings before continuing",
+                    ));
                 }
                 let synthesis = Synthesis::resolve(config);
                 let part = self.readings.begin_part(
