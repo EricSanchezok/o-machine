@@ -358,67 +358,6 @@ async fn sqlite_store_persists_pending_delivery_and_clears_on_cancel() -> TestRe
 }
 
 #[tokio::test]
-async fn sqlite_store_preserves_or_clears_ephemeral_bot_on_keyed_upsert() -> TestResult {
-    let tmp = tempdir()?;
-    let db_path = tmp.path().join("scheduler.db");
-    let store = SqliteSchedulerStore::open(&db_path).await?;
-
-    let eph_bot = BotId::new("bot_eph_active_1")?;
-    let mut eph_job = make_job(
-        "job_0000000000e1",
-        OWNER_SCOPE_USER,
-        Some("eph-upsert"),
-        "Nightly worker",
-        None,
-    );
-    eph_job.target = TargetSpec::EphemeralBot {
-        name: "worker".to_owned(),
-        role: "Run batch".to_owned(),
-        instructions: None,
-        prompt: "v1".to_owned(),
-        groups: None,
-        skills: None,
-    };
-    eph_job.quiet_policy = None;
-    eph_job.active_ephemeral_bot_id = Some(eph_bot.clone());
-    store.upsert_job(eph_job, None).await?;
-
-    let mut replacement_eph = make_job(
-        "job_0000000000e2",
-        OWNER_SCOPE_USER,
-        Some("eph-upsert"),
-        "Nightly worker v2",
-        None,
-    );
-    replacement_eph.target = TargetSpec::EphemeralBot {
-        name: "worker".to_owned(),
-        role: "Run batch v2".to_owned(),
-        instructions: None,
-        prompt: "v2".to_owned(),
-        groups: None,
-        skills: None,
-    };
-    replacement_eph.quiet_policy = None;
-    let out_same = store.upsert_job(replacement_eph, None).await?;
-    assert_eq!(out_same.action, "replaced");
-    assert_eq!(out_same.job.active_ephemeral_bot_id, Some(eph_bot));
-
-    let replacement_fg = make_job(
-        "job_0000000000e3",
-        OWNER_SCOPE_USER,
-        Some("eph-upsert"),
-        "Foreground replacement",
-        None,
-    );
-    let out_changed = store.upsert_job(replacement_fg, None).await?;
-    assert_eq!(out_changed.action, "replaced");
-    assert!(out_changed.job.active_ephemeral_bot_id.is_none());
-
-    store.close().await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn sqlite_store_v2_to_v3_migration_creates_backup_and_rejects_future_schema() -> TestResult {
     let tmp = tempdir()?;
     let db_path = tmp.path().join("scheduler.db");

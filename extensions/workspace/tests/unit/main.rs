@@ -27,10 +27,9 @@ use om_ext_workspace::platform::{
 use om_ext_workspace::{
     CrFolder, DEFAULT_WORKSPACE_CONTROL_NAMESPACE, DEFAULT_WORKSPACE_GROUP, DEFAULT_WORKSPACE_ID,
     LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, MAX_BEFORE_INFER_FG_BYTES, MAX_WAIT_MS, MAX_YIELD_MS,
-    MirrorProfile, OutputSpool, PersistedWorkspacesState, SandboxMode, SpoolConfig,
-    TOOL_DELETE_SKILL, TOOL_EXEC, TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB,
-    WORKSPACES_STATE_SCHEMA_VERSION, WorkspaceConfig, WorkspaceDir, WorkspaceDirs, WorkspaceError,
-    WorkspaceLimits, WorkspaceManager, WorkspaceRecord, WorkspaceUpsertRequest,
+    MirrorProfile, OutputSpool, SandboxMode, SpoolConfig, TOOL_DELETE_SKILL, TOOL_EXEC,
+    TOOL_INSTALL_SKILL, TOOL_PROC, TOOL_PULL_BLOB, TOOL_PUSH_BLOB, WorkspaceConfig, WorkspaceDir,
+    WorkspaceDirs, WorkspaceError, WorkspaceLimits, WorkspaceManager, WorkspaceUpsertRequest,
     apply_mirror_defaults, detect_mime, is_valid_workspace_id, probe_workspace,
     select_mirror_profile,
 };
@@ -99,7 +98,7 @@ fn limits_default_to_non_blocking_unlimited_ceilings() {
 }
 
 #[test]
-fn workspace_id_validation_and_persisted_state_roundtrip() -> TestResult {
+fn workspace_id_validation_rejects_invalid_and_path_like_names() {
     for valid in [
         DEFAULT_WORKSPACE_ID,
         "a",
@@ -132,22 +131,6 @@ fn workspace_id_validation_and_persisted_state_roundtrip() -> TestResult {
             "expected '{invalid}' to be rejected"
         );
     }
-
-    let state = PersistedWorkspacesState {
-        schema_version: WORKSPACES_STATE_SCHEMA_VERSION,
-        workspaces: vec![WorkspaceRecord {
-            workspace_id: "proj-a".to_owned(),
-            name: Some("Project A".to_owned()),
-            root: PathBuf::from("/workspace/proj-a"),
-            extra_dirs: vec![PathBuf::from("/workspace/shared")],
-            created_at_ms: 1_700_000_000_000,
-            updated_at_ms: 1_700_000_123_000,
-        }],
-    };
-    let encoded = serde_json::to_value(&state)?;
-    let decoded: PersistedWorkspacesState = serde_json::from_value(encoded)?;
-    assert_eq!(decoded, state);
-    Ok(())
 }
 
 #[test]

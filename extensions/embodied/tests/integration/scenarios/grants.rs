@@ -247,17 +247,16 @@ async fn scenario_10_bot_labels_zero_rtt_and_k2_interface_reflection() -> TestRe
         .admin
         .embodied_body_token_create("label_arm")
         .await?;
-    let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, {
-        let mut handshake = make_handshake(
+    let body = MockWsBody::connect(
+        harness.ws_addr,
+        &tok.bearer_token,
+        make_handshake(
             "label_arm",
             false,
             vec![ActionMode::DiscreteChoice],
             Vec::new(),
-        );
-        handshake.directive_params_schema =
-            Some(json!({"type":"object","properties":{"distance":{"type":"integer"}}}));
-        handshake
-    })
+        ),
+    )
     .await?;
     assert!(
         wait_until(Duration::from_secs(3), || async {

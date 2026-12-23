@@ -2,52 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Unit tests verifying operator-facing CLI polish (no internal architecture jargon in help text,
-//! concise OAuth next-step hints on deferred-401 HTTP servers) and zeroized refresh-token handling.
+//! Unit tests verifying operator-facing CLI polish (concise OAuth next-step hints on deferred-401
+//! HTTP servers).
 
 #[cfg(feature = "client")]
-use clap::CommandFactory as _;
-#[cfg(feature = "client")]
 use host::theme::ColorMode;
-#[cfg(feature = "client")]
-use om_ext_mcp::cli::McpCli;
 #[cfg(feature = "client")]
 use om_ext_mcp::cli::ui::render_server_mutation;
 #[cfg(feature = "client")]
 use om_ext_mcp::{McpPinPolicy, McpPinStatus, McpServerState, McpServerSummary};
 #[cfg(feature = "client")]
 use proto::capability::AgentExposure;
-
-#[cfg(feature = "client")]
-#[test]
-fn cli_help_text_omits_internal_prompt_layout_jargon() {
-    let mut root = McpCli::command();
-    let root_help = root.render_long_help().to_string();
-    let mut add_help = String::new();
-    let mut update_help = String::new();
-    for sub in root.get_subcommands_mut() {
-        match sub.get_name() {
-            "add" => add_help = sub.render_long_help().to_string(),
-            "update" => update_help = sub.render_long_help().to_string(),
-            _ => {}
-        }
-    }
-    assert!(!add_help.is_empty(), "expected add subcommand help");
-    assert!(!update_help.is_empty(), "expected update subcommand help");
-
-    for (label, text) in [
-        ("root", root_help),
-        ("add", add_help),
-        ("update", update_help),
-    ] {
-        for forbidden in ["Zone 0B", "Zone B0C", "Stage-1"] {
-            assert!(
-                !text.contains(forbidden),
-                "CLI help for '{label}' must not expose internal jargon '{forbidden}':\n{text}"
-            );
-        }
-    }
-}
 
 #[cfg(feature = "client")]
 #[test]

@@ -865,8 +865,7 @@ async fn ws_exec_and_proc_cooperatively_detach_on_high_priority_and_hard_cancel_
 
     // 3. ws__proc(wait_ms=60000) also cooperatively detaches on Priority::High, returning
     //    state=running + handoff=detached and preserving notify_on_exit!
-    let captured_before_proc = oracle.take_captured().len();
-    let _ = captured_before_proc;
+    let _ = oracle.take_captured();
     {
         let mut turns = oracle
             .turns

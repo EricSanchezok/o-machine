@@ -241,7 +241,6 @@ impl ScriptedOracle {
         self.max_context_tokens.store(limit, Ordering::Release);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_route_aliases(&self, aliases: impl IntoIterator<Item = impl Into<String>>) {
         let mut sorted: Vec<String> = aliases.into_iter().map(Into::into).collect();
         sorted.sort();
@@ -252,7 +251,6 @@ impl ScriptedOracle {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = sorted;
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_model_override(&self, id: impl Into<String>, spec: Option<ModelSpec>) {
         self.spec_overrides
             .lock()

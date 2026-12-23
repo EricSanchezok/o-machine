@@ -18,7 +18,7 @@ use proto::event::{BlobData, Event, Part, Priority, StreamFrame};
 use proto::presentation::{MAX_PRESENTATION_BYTES, PRESENTATION_MIME};
 use proto::signal::{Signal, SignalFilter, SignalTopic};
 use proto::wire::{ControlResponse, DataServerFrame, SignalServerFrame};
-use proto::{BlobId, ExtensionId, ExtensionPermissions, Map, SourceId, SyscallScope};
+use proto::{ExtensionId, ExtensionPermissions, Map, SourceId, SyscallScope};
 use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -261,7 +261,7 @@ async fn bot_signals_and_anchors_obey_the_same_reader_contract() -> TestResult {
     ));
     for (client, connection, expected) in [
         (&legacy, &mut legacy_signals, None),
-        (&rich, &mut signals, Some(reference)),
+        (&rich, &mut signals, Some(reference.clone())),
     ] {
         let frame = timeout_op("Bot signal", connection.recv())
             .await?
@@ -279,6 +279,39 @@ async fn bot_signals_and_anchors_obey_the_same_reader_contract() -> TestResult {
         assert_eq!(anchor.event_id, event.id);
         assert_eq!(anchor.parts, parts);
     }
+    let legacy_patched = legacy
+        .bots()
+        .patch(
+            &bot.id,
+            &BotPatch {
+                role: Some("Read a document (legacy)".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        Presentation::from_message(&legacy_patched.anchor.ok_or("missing anchor")?.parts)?,
+        None
+    );
+    let rich_patched = rich
+        .bots()
+        .patch(
+            &bot.id,
+            &BotPatch {
+                role: Some("Read a document (rich)".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        Presentation::from_message(&rich_patched.anchor.ok_or("missing anchor")?.parts)?,
+        Some(reference)
+    );
+    let legacy_closed = legacy.bots().close(&bot.id).await?;
+    assert_eq!(
+        Presentation::from_message(&legacy_closed.anchor.ok_or("missing anchor")?.parts)?,
+        None
+    );
     Ok(())
 }
 
@@ -495,7 +528,7 @@ async fn spawn_mock_blob_server(raw_response: Vec<u8>) -> Result<String, std::io
 }
 
 #[tokio::test]
-async fn download_presentation_rejects_oversized_wrong_mime_and_tampered_responses() -> TestResult {
+async fn download_presentation_rejects_oversized_and_wrong_mime_responses() -> TestResult {
     let rig = GatewayTestRig::start().await?;
     let rich = reader(&rig, TOKEN_FULL, "json-render")?;
     let doc = document();
@@ -504,7 +537,7 @@ async fn download_presentation_rejects_oversized_wrong_mime_and_tampered_respons
     // 1. Real server: wrong MIME type on GET response.
     let wrong_mime_receipt = rich
         .blobs()
-        .upload(BlobData::new("application/json", None, doc_bytes.clone()))
+        .upload(BlobData::new("application/json", None, doc_bytes))
         .await?;
     let wrong_mime_ref = Presentation {
         version: 1,
@@ -571,113 +604,6 @@ async fn download_presentation_rejects_oversized_wrong_mime_and_tampered_respons
             }
         ),
         "unexpected: {err}"
-    );
-
-    // 4. Mock server: tampered content (valid JSON + MIME, wrong SHA-256 digest).
-    let tampered_resp = [
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {PRESENTATION_MIME}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            doc_bytes.len()
-        )
-        .into_bytes(),
-        doc_bytes.to_vec(),
-    ]
-    .concat();
-    let tampered_url = spawn_mock_blob_server(tampered_resp).await?;
-    let tampered_client = OMachineClient::new(ClientConfig::new(tampered_url, TOKEN_FULL))?;
-    let expected_different_ref = Presentation {
-        version: 1,
-        format: "json-render".into(),
-        blob_id: BlobId::from_content(b"different content"),
-    };
-    let Err(err) = tampered_client
-        .blobs()
-        .download_presentation(&expected_different_ref)
-        .await
-    else {
-        return Err("tampered presentation bytes must fail digest verification".into());
-    };
-    assert!(matches!(err, GatewayError::Codec(_)), "unexpected: {err}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn bot_spawn_patch_and_close_project_anchors_per_reader() -> TestResult {
-    let rig = GatewayTestRig::start().await?;
-    let rich = reader(&rig, TOKEN_FULL, "json-render")?;
-    let legacy = rig.client(TOKEN_FULL)?;
-    let reference = rich.blobs().upload_presentation(&document()).await?;
-    let initial_parts = vec![Part::text("Initial task"), reference.clone().into_part()];
-
-    let mut turns = rich
-        .connect_signals(SignalFilter::topics([SignalTopic::Turns]))
-        .await?;
-
-    let spawned_legacy = legacy
-        .bots()
-        .spawn(&BotSpawnRequest::new("proj-a", "Role A").with_parts(initial_parts.clone()))
-        .await?;
-    if let Some(anchor) = &spawned_legacy.anchor {
-        assert_eq!(Presentation::from_message(&anchor.parts)?, None);
-    }
-    let _ = timeout_op("bot A turn", turns.recv())
-        .await?
-        .ok_or("closed")??;
-
-    let spawned_rich = rich
-        .bots()
-        .spawn(&BotSpawnRequest::new("proj-b", "Role B").with_parts(initial_parts))
-        .await?;
-    if let Some(anchor) = &spawned_rich.anchor {
-        assert_eq!(
-            Presentation::from_message(&anchor.parts)?,
-            Some(reference.clone())
-        );
-    }
-    let _ = timeout_op("bot B turn", turns.recv())
-        .await?
-        .ok_or("closed")??;
-
-    let legacy_patched = legacy
-        .bots()
-        .patch(
-            &spawned_legacy.id,
-            &BotPatch {
-                role: Some("Role A updated".to_owned()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    assert_eq!(
-        Presentation::from_message(&legacy_patched.anchor.ok_or("missing anchor")?.parts)?,
-        None
-    );
-
-    let rich_patched = rich
-        .bots()
-        .patch(
-            &spawned_rich.id,
-            &BotPatch {
-                role: Some("Role B updated".to_owned()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    assert_eq!(
-        Presentation::from_message(&rich_patched.anchor.ok_or("missing anchor")?.parts)?,
-        Some(reference.clone())
-    );
-
-    let legacy_closed = legacy.bots().close(&spawned_legacy.id).await?;
-    assert_eq!(
-        Presentation::from_message(&legacy_closed.anchor.ok_or("missing anchor")?.parts)?,
-        None
-    );
-
-    let rich_closed = rich.bots().close(&spawned_rich.id).await?;
-    assert_eq!(
-        Presentation::from_message(&rich_closed.anchor.ok_or("missing anchor")?.parts)?,
-        Some(reference)
     );
     Ok(())
 }

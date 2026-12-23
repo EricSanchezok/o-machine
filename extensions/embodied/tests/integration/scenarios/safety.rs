@@ -27,173 +27,13 @@ use crate::harness::{
 
 use crate::harness::coordination::{simple_perception, standard_options};
 
-/// Scenario 3: Explicit `require_safety_unlock = true`, operator `unlock`/`lock`,
-/// and operator `emergency_stop` (`PausedByHuman`).
-#[allow(clippy::too_many_lines)]
-#[tokio::test]
-async fn scenario_3_safety_unlock_kill_switch_and_realtime_floor_control() -> TestResult {
-    let tmp = tempdir()?;
-    let harness = EmbodiedHarness::start(tmp.path(), EmbodiedRuntimeConfig::default()).await?;
-
-    harness
-        .admin
-        .embodied_body_upsert(&BodyUpsertRequest {
-            body_id: "arm_safe".to_owned(),
-            display_name: Some("6-DOF Manipulator".to_owned()),
-            transport: BodyTransportSpec::ReverseWs,
-            default_cerebellum_id: None,
-            cerebellum_disabled: true,
-            force_require_safety_unlock: false,
-            hysteresis_override: None,
-            max_rate_hz_override: None,
-            ..Default::default()
-        })
-        .await?;
-    let tok = harness.admin.embodied_body_token_create("arm_safe").await?;
-    let body = MockWsBody::connect(
-        harness.ws_addr,
-        &tok.bearer_token,
-        make_handshake(
-            "arm_safe",
-            true,
-            vec![ActionMode::DiscreteChoice],
-            Vec::new(),
-        ),
-    )
-    .await?;
-
-    assert!(
-        wait_until(Duration::from_secs(3), || async {
-            harness
-                .admin
-                .embodied_body_get("arm_safe")
-                .await
-                .is_ok_and(|b| b.online)
-        })
-        .await
-    );
-
-    let cap_attach =
-        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
-    let cap_dir = encode_remote_capability_name(
-        &harness.ext_source,
-        DEFAULT_EMBODIED_GROUP,
-        TOOL_SET_DIRECTIVE,
-    );
-
-    // Bot attaches -> SafetyLocked -> set_directive MUST fail with [safety_locked]!
-    harness.oracle.push_turn(vec![
-        CapabilityCall::new("c1", cap_attach, json!({ "body_id": "arm_safe" })),
-        CapabilityCall::new("c2", cap_dir.clone(), json!({ "intent": "Move joints" })),
-    ]);
-
-    let bot = harness
-        .kernel
-        .bots()
-        .spawn(
-            &BotSender::Agent(Caller::Foreground),
-            BotSpawnRequest::new("arm-operator", "Control arm_safe")
-                .with_parts(vec![Part::text("Attach and try moving.")]),
-        )
-        .await?;
-    let events = harness.wait_bot_idle(&bot.id).await?;
-    let saw_safety_locked = events.iter().any(|e| {
-        if let EventKind::CapabilityResult {
-            call_id,
-            parts,
-            is_error,
-            ..
-        } = &e.kind
-        {
-            call_id == "c2"
-                && *is_error
-                && parts
-                    .iter()
-                    .any(|p| matches!(p, Part::Text { text } if text.contains("safety_locked")))
-        } else {
-            false
-        }
-    });
-    assert!(
-        saw_safety_locked,
-        "set_directive must be blocked while SafetyLocked"
-    );
-
-    let snap = harness.admin.embodied_session_inspect("arm_safe").await?;
-    assert_eq!(snap.state, SessionState::SafetyLocked);
-    assert!(snap.safety_locked);
-
-    // Operator explicitly unlocks -> ReadyIdle -> set_directive succeeds!
-    let unlocked = harness
-        .admin
-        .embodied_body_unlock(&BodySafetyLockRequest {
-            body_id: "arm_safe".to_owned(),
-            reason: Some("workcell clear".to_owned()),
-        })
-        .await?;
-    assert_eq!(unlocked.state, SessionState::ReadyIdle);
-    assert!(!unlocked.safety_locked);
-    assert!(
-        wait_until(Duration::from_secs(2), || async {
-            body.controls
-                .lock()
-                .await
-                .iter()
-                .any(|cmd| cmd.mode == BodyControlMode::Release)
-        })
-        .await
-    );
-
-    harness.oracle.push_turn(vec![CapabilityCall::new(
-        "c3",
-        cap_dir,
-        json!({ "intent": "Pick cube cleanly" }),
-    )]);
-    harness
-        .admin
-        .bots()
-        .talk(&proto::control::BotTalkRequest {
-            bot_id: bot.id.clone(),
-            parts: vec![Part::text("Unlocked, set directive now.")],
-            priority: proto::event::Priority::Normal,
-            idempotency_key: None,
-        })
-        .await?;
-    let events2 = harness.wait_bot_idle(&bot.id).await?;
-    assert!(events2.iter().any(|e| matches!(
-        &e.kind,
-        EventKind::CapabilityResult { call_id, is_error: false, .. } if call_id == "c3"
-    )));
-
-    // Operator global kill-switch -> PausedByHuman + body.control(EmergencyHold)!
-    let stop_resp = harness
-        .admin
-        .embodied_session_emergency_stop(&SessionEmergencyStopRequest {
-            body_id: Some("arm_safe".to_owned()),
-            reason: Some("e-stop button pressed".to_owned()),
-        })
-        .await?;
-    assert_eq!(stop_resp.stopped_bodies, vec!["arm_safe".to_owned()]);
-    assert!(
-        wait_until(Duration::from_secs(3), || async {
-            body.controls
-                .lock()
-                .await
-                .iter()
-                .any(|s| s.mode == BodyControlMode::EmergencyHold)
-        })
-        .await
-    );
-
-    body.disconnect().await;
-    harness.shutdown().await;
-    Ok(())
-}
-
 /// Scenario 15:
+/// - Body-declared `require_safety_unlock = true` (without operator override) starts `SafetyLocked`,
+///   blocks `set_directive` with `safety_locked`, and unlocks to `ReadyIdle` with `BodyControlMode::Release`.
 /// - Superseding reconnect resets per-connection perception sequence & slot immediately (no deafness).
 /// - Operator safety lock cannot be cleared by `BodyEvent::SafetyLockChanged(false)`.
-/// - `EmergencyHold` cannot be cleared by `BodyEvent::HumanTakeover(false)` and rejects `set_directive`.
+/// - Operator `emergency_stop` sends `BodyControlMode::EmergencyHold`, latches `PausedByHuman` against
+///   `BodyEvent::HumanTakeover(false)`, and `EmergencyHold` rejects `set_directive`.
 /// - `observe` omits S1 `options[]` and truncates oversized `state` into valid JSON.
 /// - `BodyProjectionTopic` drives urgency + `halt_cerebellum` -> `HaltedByEscalation` + operator safety lock.
 #[allow(clippy::too_many_lines)]
@@ -243,7 +83,7 @@ async fn scenario_15_hardening_invariants_supersede_safety_lock_topics_and_obser
             transport: BodyTransportSpec::ReverseWs,
             default_cerebellum_id: Some("djev_s15".to_owned()),
             cerebellum_disabled: false,
-            force_require_safety_unlock: true,
+            force_require_safety_unlock: false,
             hysteresis_override: None,
             max_rate_hz_override: Some(20),
             ..Default::default()
@@ -269,8 +109,8 @@ async fn scenario_15_hardening_invariants_supersede_safety_lock_topics_and_obser
         .await
     );
 
-    // Attach first (starts SafetyLocked because require_safety_unlock=true),
-    // then operator unlocks, then Bot sets directive.
+    // Attach first (starts SafetyLocked because body declared require_safety_unlock=true),
+    // verify set_directive is blocked while SafetyLocked, then operator unlocks, then Bot sets directive.
     let cap_attach =
         encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_ATTACH);
     let cap_dir = encode_remote_capability_name(
@@ -280,29 +120,70 @@ async fn scenario_15_hardening_invariants_supersede_safety_lock_topics_and_obser
     );
     let cap_observe =
         encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_OBSERVE);
-    harness.oracle.push_turn(vec![CapabilityCall::new(
-        "s15_a",
-        cap_attach,
-        json!({ "body_id": "hard_bot" }),
-    )]);
+    harness.oracle.push_turn(vec![
+        CapabilityCall::new("s15_a", cap_attach, json!({ "body_id": "hard_bot" })),
+        CapabilityCall::new(
+            "s15_dir_locked",
+            cap_dir.clone(),
+            json!({ "body_id": "hard_bot", "intent": "Move joints while locked" }),
+        ),
+    ]);
     let bot = harness
         .kernel
         .bots()
         .spawn(
             &BotSender::Agent(Caller::Foreground),
             BotSpawnRequest::new("s15-bot", "Hardening test bot")
-                .with_parts(vec![Part::text("Attach hard_bot.")]),
+                .with_parts(vec![Part::text("Attach hard_bot and try moving.")]),
         )
         .await?;
-    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let attach_events = harness.wait_bot_idle(&bot.id).await?;
+    let saw_safety_locked = attach_events.iter().any(|e| {
+        if let EventKind::CapabilityResult {
+            call_id,
+            parts,
+            is_error,
+            ..
+        } = &e.kind
+        {
+            call_id == "s15_dir_locked"
+                && *is_error
+                && parts
+                    .iter()
+                    .any(|p| matches!(p, Part::Text { text } if text.contains("safety_locked")))
+        } else {
+            false
+        }
+    });
+    assert!(
+        saw_safety_locked,
+        "set_directive must be blocked while SafetyLocked"
+    );
+    let snap = harness.admin.embodied_session_inspect("hard_bot").await?;
+    assert_eq!(snap.state, SessionState::SafetyLocked);
+    assert!(snap.safety_locked);
 
-    harness
+    let unlocked = harness
         .admin
         .embodied_body_unlock(&BodySafetyLockRequest {
             body_id: "hard_bot".to_owned(),
             reason: Some("start test".to_owned()),
         })
         .await?;
+    assert_eq!(unlocked.state, SessionState::ReadyIdle);
+    assert!(!unlocked.safety_locked);
+    assert!(
+        wait_until(Duration::from_secs(2), || async {
+            body1
+                .controls
+                .lock()
+                .await
+                .iter()
+                .any(|cmd| cmd.mode == BodyControlMode::Release)
+        })
+        .await,
+        "unlock must send BodyControlMode::Release to body1"
+    );
 
     harness.oracle.push_turn(vec![CapabilityCall::new(
         "s15_d",
@@ -320,7 +201,11 @@ async fn scenario_15_hardening_invariants_supersede_safety_lock_topics_and_obser
             None,
         )
         .await?;
-    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let unlock_dir_events = harness.wait_bot_idle(&bot.id).await?;
+    assert!(unlock_dir_events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::CapabilityResult { call_id, is_error: false, .. } if call_id == "s15_d"
+    )));
 
     // 1. Send seq=10 on conn1 -> executes.
     let mut p10 = simple_perception(10, "conn1 frame 10", None);
@@ -511,15 +396,28 @@ async fn scenario_15_hardening_invariants_supersede_safety_lock_topics_and_obser
     assert!(locked_snap.operator_safety_locked);
     assert!(!locked_snap.body_safety_locked);
 
-    // 5. Operator emergency_stop MUST NOT be bypassed by BodyEvent::HumanTakeover(false);
+    // 5. Operator emergency_stop sends EmergencyHold, MUST NOT be bypassed by BodyEvent::HumanTakeover(false);
     //    and EmergencyHold (from BodyEvent::Emergency) MUST reject set_directive.
-    harness
+    let stop_resp = harness
         .admin
         .embodied_session_emergency_stop(&SessionEmergencyStopRequest {
             body_id: Some("hard_bot".to_owned()),
             reason: Some("e-stop".to_owned()),
         })
         .await?;
+    assert_eq!(stop_resp.stopped_bodies, vec!["hard_bot".to_owned()]);
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            body2
+                .controls
+                .lock()
+                .await
+                .iter()
+                .any(|cmd| cmd.mode == BodyControlMode::EmergencyHold)
+        })
+        .await,
+        "emergency_stop must send BodyControlMode::EmergencyHold to body2"
+    );
     let _ = harness.wait_bot_idle(&bot.id).await?;
     body2
         .send_event(BodyEvent::HumanTakeover {

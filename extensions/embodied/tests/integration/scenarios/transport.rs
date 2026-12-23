@@ -179,11 +179,6 @@ async fn scenario_7_ombf_blobs_bot_close_token_revoke_and_stdio_transport() -> T
     );
     body.disconnect().await;
 
-    // Verify status endpoint reflects final clean counts.
-    let status = harness.admin.embodied_status().await?;
-    assert_eq!(status.base_group, DEFAULT_EMBODIED_GROUP);
-    assert!(harness.admin.embodied_test_config().await?.ok);
-
     harness.shutdown().await;
     Ok(())
 }

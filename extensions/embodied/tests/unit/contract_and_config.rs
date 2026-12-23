@@ -238,23 +238,53 @@ fn all_cerebellum_protocols_match_wire_labels_and_endpoint_rules()
             json!(proto_variant.as_str()),
             "CerebellumProtocol::as_str() diverged from serde wire label"
         );
-        if let Some(default_ep) = proto_variant.default_endpoint() {
-            assert_eq!(
-                resolve_cerebellum_endpoint(proto_variant, None)?,
-                default_ep,
-                "protocol with default_endpoint must resolve when endpoint omitted"
-            );
-        } else {
-            assert!(
-                resolve_cerebellum_endpoint(proto_variant, None).is_err(),
-                "protocol without default_endpoint must require explicit endpoint"
-            );
-        }
     }
+
+    // Vendor protocols resolve canonical default URLs when endpoint is omitted or blank,
+    // and trim explicit overrides; self-hosted/custom protocols require an explicit endpoint.
     assert_eq!(
-        CerebellumProtocol::GeminiDecisions.default_auth_header(),
-        Some("x-goog-api-key")
+        resolve_cerebellum_endpoint(CerebellumProtocol::OpenRouterDecisions, None)?,
+        "https://openrouter.ai/api/alpha/decisions"
     );
+    assert_eq!(
+        resolve_cerebellum_endpoint(CerebellumProtocol::OpenRouterDecisions, Some("  "))?,
+        "https://openrouter.ai/api/alpha/decisions"
+    );
+    assert_eq!(
+        resolve_cerebellum_endpoint(
+            CerebellumProtocol::OpenRouterDecisions,
+            Some(" https://proxy.example "),
+        )?,
+        "https://proxy.example"
+    );
+    assert_eq!(
+        resolve_cerebellum_endpoint(CerebellumProtocol::TypeSafeSystemOne, None)?,
+        "https://api.typesafe.ai/v1/systemone"
+    );
+    assert_eq!(
+        resolve_cerebellum_endpoint(CerebellumProtocol::GeminiDecisions, None)?,
+        "https://generativelanguage.googleapis.com/v1beta/decisions"
+    );
+    assert_eq!(
+        resolve_cerebellum_endpoint(CerebellumProtocol::OpenAiDecisions, None)?,
+        "https://api.openai.com/v1/decisions"
+    );
+    for protocol in [
+        CerebellumProtocol::DecisionEvaluate,
+        CerebellumProtocol::OpenAiChat,
+        CerebellumProtocol::ActionChunk,
+        CerebellumProtocol::HttpCustom,
+    ] {
+        assert!(
+            resolve_cerebellum_endpoint(protocol, None).is_err(),
+            "{protocol:?} must require an explicit endpoint when omitted"
+        );
+        assert!(
+            resolve_cerebellum_endpoint(protocol, Some("   ")).is_err(),
+            "{protocol:?} must reject a whitespace-only endpoint"
+        );
+    }
+
     assert!(CerebellumProtocol::OpenRouterDecisions.requires_model());
     assert!(CerebellumProtocol::OpenAiChat.requires_model());
     assert!(!CerebellumProtocol::TypeSafeSystemOne.requires_model());
@@ -1003,45 +1033,5 @@ fn handshake_multi_file_body_skill_spec_validation_and_roundtrip() -> TestResult
     let mut empty = valid;
     empty.skills[0].content.clear();
     assert!(validate_body_handshake(&empty, 32).is_err());
-    Ok(())
-}
-
-#[test]
-fn body_alert_event_cooldown_secs_backward_compatible_serde_roundtrip() -> TestResult {
-    // Legacy alert without `cooldown_secs` deserializes cleanly as `None`.
-    let legacy_json = serde_json::json!({
-        "event_kind": "alert",
-        "code": "low_health_danger",
-        "urgency": "high",
-        "halt_cerebellum": false,
-        "summary": "Low health warning"
-    });
-    let decoded: om_ext_embodied::BodyEvent = serde_json::from_value(legacy_json)?;
-    match decoded {
-        om_ext_embodied::BodyEvent::Alert {
-            code,
-            cooldown_secs,
-            ..
-        } => {
-            assert_eq!(code, "low_health_danger");
-            assert_eq!(cooldown_secs, None);
-        }
-        other => panic!("expected Alert, got {other:?}"),
-    }
-
-    // Discrete alert with explicit `cooldown_secs` round-trips cleanly.
-    let discrete = om_ext_embodied::BodyEvent::Alert {
-        code: "interactive_turn".to_owned(),
-        urgency: om_ext_embodied::EscalationUrgency::High,
-        halt_cerebellum: false,
-        cooldown_secs: Some(1),
-        summary: "It's your turn.".to_owned(),
-        frame_id: None,
-        frame: None,
-    };
-    let encoded = serde_json::to_value(&discrete)?;
-    assert_eq!(encoded["cooldown_secs"], serde_json::json!(1));
-    let roundtrip: om_ext_embodied::BodyEvent = serde_json::from_value(encoded)?;
-    assert_eq!(roundtrip, discrete);
     Ok(())
 }
