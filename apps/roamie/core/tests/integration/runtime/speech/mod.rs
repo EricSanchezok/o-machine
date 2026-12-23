@@ -5,6 +5,7 @@
 //! Exercise the mobile client, gateway and Speech daemon over their real transports.
 //! Only the host configuration store and its reload timing are simulated.
 
+mod reading;
 mod supervisor;
 
 use std::{

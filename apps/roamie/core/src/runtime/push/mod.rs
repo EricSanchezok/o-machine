@@ -109,6 +109,7 @@ impl SessionHandle {
                 .any(|(owner, instance)| broker.matches(owner, instance))
         {
             device.registration = PushRegistrationState::ServiceChanged;
+            device.verification_retry_at_ms = None;
         }
         let instances = services.into_iter().map(|(_, instance)| instance).collect();
         Ok(PushDirectory { device, instances })

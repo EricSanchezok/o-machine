@@ -4,6 +4,7 @@
 
 //! Reblock the recorder's 20 ms reads into Earshot's 16 ms windows. Keep a
 //! short confidence history, never an unbounded stream of microphone samples.
+//! See `docs/decisions/0083-local-speech-detection.md`.
 
 use earshot::{Detector, FRAME_SIZE};
 use zeroize::Zeroizing;
@@ -28,7 +29,7 @@ pub(super) struct SpeechDetector {
 impl SpeechDetector {
     pub(super) fn new() -> Self {
         Self {
-            model: Box::new(Detector::default()),
+            model: Detector::default_boxed(),
             samples: Zeroizing::new([0; FRAME_SIZE]),
             filled: 0,
             confidence: [0.0; SPEECH_WINDOWS as usize],
@@ -82,5 +83,18 @@ impl SpeechDetector {
 
     pub(super) fn ended(&self) -> bool {
         self.quiet_windows >= END_WINDOWS
+    }
+}
+
+impl Drop for SpeechDetector {
+    fn drop(&mut self) {
+        // Overwrite the model's internal 3-frame audio/feature context before
+        // releasing its heap allocation (under workspace `unsafe_code = "forbid"`).
+        let silence = [0_i16; FRAME_SIZE];
+        for _ in 0..3 {
+            let _ = self.model.predict(&silence[..]);
+        }
+        self.model.reset();
+        let _ = std::hint::black_box(&*self.model);
     }
 }

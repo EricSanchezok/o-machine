@@ -17,7 +17,9 @@ use crate::{
         chat::ChatPart,
         extension::ExtensionService,
         identifiers::VoiceOperationId,
-        voice::{SpeechAvailability, SpeechPlaybackState, SpeechRecognitionState},
+        voice::{
+            SpeechAvailability, SpeechPlaybackState, SpeechRecognitionState, VoiceInteractionMode,
+        },
     },
 };
 use om_ext_speech::{
@@ -127,7 +129,7 @@ impl SessionHandle {
         namespace: String,
         operation: VoiceOperationId,
     ) -> RuntimeResult<SpeechReading> {
-        let (parts, hands_free) = self
+        let parts = self
             .call(move |session, _| {
                 let chat = session.stored.chat()?;
                 let voice = chat.voice_snapshot();
@@ -154,10 +156,7 @@ impl SessionHandle {
                         _ => None,
                     })
                     .collect();
-                Ok((
-                    parts,
-                    voice.mode == Some(crate::contract::voice::VoiceInteractionMode::HandsFree),
-                ))
+                Ok(parts)
             })
             .await?;
         let selected = &namespace;
@@ -180,6 +179,18 @@ impl SessionHandle {
                 })
             })
             .await?;
+        let hands_free = self
+            .call(move |session, _| {
+                let voice = session.stored.chat()?.voice_snapshot();
+                if !matches!(
+                    voice.playback,
+                    SpeechPlaybackState::Playing { operation_id, .. } if operation_id == operation
+                ) {
+                    return Err(RoamieError::StaleOperation.into());
+                }
+                Ok(voice.mode == Some(VoiceInteractionMode::HandsFree))
+            })
+            .await?;
         let utterances = split_for_reading(&parts.join("\n"), mode)?;
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(|_| RuntimeError::RuntimeUnavailable)?;
@@ -188,6 +199,7 @@ impl SessionHandle {
             session: self.clone(),
             operation,
             reader: SpeechReader::new(namespace, reading_id, utterances, mode)?,
+            state: ReadingState::Active,
             hands_free,
         })
     }
@@ -204,20 +216,36 @@ async fn require_service(
         .ok_or(RoamieError::StaleOperation.into())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadingState {
+    Active,
+    Completed,
+    Retired,
+}
+
 /// A serial, operation-scoped reading. The device can pull audio for this
 /// message only. The same session must still own the playback after each pull.
 pub struct SpeechReading {
     session: SessionHandle,
     operation: VoiceOperationId,
     reader: SpeechReader,
+    state: ReadingState,
     pub hands_free: bool,
 }
 
 impl SpeechReading {
     pub async fn next_wave(&mut self) -> RuntimeResult<Option<Vec<u8>>> {
-        if self.reader.is_finished() {
-            return Ok(None);
+        match self.state {
+            ReadingState::Retired => return Err(RoamieError::OperationCancelled.into()),
+            ReadingState::Completed => {
+                self.require_playback().await?;
+                return Ok(None);
+            }
+            ReadingState::Active => {}
         }
+        // Mark retired before any `.await` so a dropped/aborted future or error
+        // can never look like a completed reading on a subsequent pull.
+        self.state = ReadingState::Retired;
         self.require_playback().await?;
         let reader = &mut self.reader;
         let wave = self
@@ -225,6 +253,11 @@ impl SpeechReading {
             .control(|client| async move { Ok(reader.next_wave(&client).await?) })
             .await?;
         self.require_playback().await?;
+        self.state = if wave.is_none() || self.reader.is_finished() {
+            ReadingState::Completed
+        } else {
+            ReadingState::Active
+        };
         Ok(wave)
     }
 

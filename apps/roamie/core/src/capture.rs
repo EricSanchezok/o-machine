@@ -4,6 +4,7 @@
 
 //! One local recording. Capture time comes exclusively from signed 16 kHz mono
 //! PCM frames. Unconfirmed speech stays inside a rolling, bounded pre-roll.
+//! See `docs/decisions/0083-local-speech-detection.md`.
 
 mod detector;
 
@@ -61,7 +62,11 @@ impl CaptureBuffer {
         Self {
             mode,
             detector: (mode != CaptureMode::Hold).then(SpeechDetector::new),
-            lead: Zeroizing::new(Vec::with_capacity(PRE_ROLL_FRAMES * FRAME_BYTES)),
+            lead: Zeroizing::new(if mode == CaptureMode::Hold {
+                Vec::new()
+            } else {
+                Vec::with_capacity(PRE_ROLL_FRAMES * FRAME_BYTES)
+            }),
             next_frame: 0,
             recording: Zeroizing::default(),
             started: false,

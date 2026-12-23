@@ -75,6 +75,7 @@ impl Route {
 
     pub(super) fn verification_retry_at_ms(&self) -> i64 {
         const RESEND_DELAY_MS: i64 = 45_000;
+        const _: () = assert!(RESEND_DELAY_MS < CHALLENGE_LIFETIME_MS);
         self.challenge_until
             .saturating_sub(CHALLENGE_LIFETIME_MS - RESEND_DELAY_MS)
     }
@@ -192,13 +193,18 @@ pub(super) fn snapshot(
         channel: pairing.channel().clone(),
         registration,
         namespace: installation.map(|device| device.broker.namespace.clone()),
-        provider: pending.or(active).map(|route| route.provider),
+        provider: pending
+            .or(active)
+            .or_else(|| installation.and_then(|device| device.pending.as_ref()))
+            .map(|route| route.provider),
         preferences: installation
             .map(|device| device.preferences.clone())
             .unwrap_or_default(),
         expires_at_ms: expires,
-        verification_retry_at_ms: pending
-            .filter(|route| route.confirmed_until.is_none())
-            .map(Route::verification_retry_at_ms),
+        verification_retry_at_ms: if registration == PushRegistrationState::Registering {
+            pending.map(Route::verification_retry_at_ms)
+        } else {
+            None
+        },
     }
 }

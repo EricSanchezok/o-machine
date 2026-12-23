@@ -24,13 +24,43 @@ impl SpeechReading {
         self.hands_free
     }
 
+    pub fn cancel(&self) {
+        self.cursor.cancel();
+    }
+
     pub async fn next_wave(self: Arc<Self>) -> Result<Option<Vec<u8>>, BridgeError> {
-        execute(async move {
-            self.cursor
-                .read(async |reading| reading.next_wave().await)
-                .await
+        struct CancelOnDrop {
+            cursor: Arc<Cursor<runtime::SpeechReading>>,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.cursor.cancel();
+                }
+            }
+        }
+        let mut cancel_on_drop = CancelOnDrop {
+            cursor: self.cursor.clone(),
+            armed: true,
+        };
+        let result = execute(async move {
+            let mut attempted = false;
+            let result = self
+                .cursor
+                .read(async |reading| {
+                    attempted = true;
+                    reading.next_wave().await
+                })
+                .await;
+            if attempted && result.is_err() {
+                self.cursor.cancel();
+            }
+            result
         })
-        .await
+        .await;
+        cancel_on_drop.armed = false;
+        result
     }
 }
 
