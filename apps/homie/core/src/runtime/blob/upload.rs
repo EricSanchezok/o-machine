@@ -15,7 +15,7 @@ use std::{
 use tokio::io::AsyncReadExt as _;
 
 use super::{DEFAULT_PRESIGN_TTL_SECS, StagedBlobUpload, UploadWorkerJob};
-use crate::contract::{BlobUploadStage, HomieEvent};
+use crate::contract::BlobUploadStage;
 use crate::runtime::{
     RuntimeState, SharedRuntime,
     chat::detect_attachment_mime,
@@ -127,20 +127,13 @@ async fn stream_upload_payload(
                 }
             };
             if should_emit {
-                let snapshot = {
-                    let mut guard = cb_shared.write_state();
-                    if let Some(entry) = guard.blob_uploads.get_mut(&cb_seq)
-                        && entry.attempt_gen == cb_attempt
-                        && entry.item.stage == BlobUploadStage::Uploading
-                    {
-                        entry.item.progress = mapped.max(entry.item.progress);
-                        Some(guard.blob_upload_snapshot())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(snap) = snapshot {
-                    cb_shared.emit(HomieEvent::BlobUploadsChanged(snap));
+                let mut guard = cb_shared.write_state();
+                if let Some(entry) = guard.blob_uploads.get_mut(&cb_seq)
+                    && entry.attempt_gen == cb_attempt
+                    && entry.item.stage == BlobUploadStage::Uploading
+                {
+                    entry.item.progress = mapped.max(entry.item.progress);
+                    cb_shared.publish_blob_uploads(&guard);
                 }
             }
         },
@@ -310,19 +303,12 @@ fn update_upload_if_current(
     job: &UploadWorkerJob,
     mutate: impl FnOnce(&mut StagedBlobUpload),
 ) {
-    let snapshot = {
-        let mut guard = shared.write_state();
-        if let Some(entry) = guard.blob_uploads.get_mut(&job.seq)
-            && entry.attempt_gen == job.attempt_gen
-        {
-            mutate(entry);
-            Some(guard.blob_upload_snapshot())
-        } else {
-            None
-        }
-    };
-    if let Some(snap) = snapshot {
-        shared.emit(HomieEvent::BlobUploadsChanged(snap));
+    let mut guard = shared.write_state();
+    if let Some(entry) = guard.blob_uploads.get_mut(&job.seq)
+        && entry.attempt_gen == job.attempt_gen
+    {
+        mutate(entry);
+        shared.publish_blob_uploads(&guard);
     }
 }
 

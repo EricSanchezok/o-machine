@@ -123,7 +123,6 @@ interface BotWorkspaceStoreState {
   draftReasoningEffort: OracleReasoningEffort | null;
   draftFocusSeq: number;
   draftTexts: Record<string, string>;
-  draftUploadIds: Record<string, string[]>;
   sidebarView: BotSidebarView;
   searchQuery: string;
   configSheetOpen: boolean;
@@ -139,9 +138,7 @@ interface BotWorkspaceStoreState {
   setDraftModel: (model: string | null) => void;
   setDraftReasoningEffort: (effort: OracleReasoningEffort | null) => void;
   setDraftText: (key: string, text: string) => void;
-  setDraftUploadIds: (key: string, uploadIds: string[]) => void;
-  clearDraft: (key: string) => void;
-  reconcileOnTabExit: (machine: string | null) => void;
+  reconcileOnTabExit: (machine: string | null, hasAttachments: boolean) => void;
   openArchivedView: (keepQuery?: boolean) => void;
   closeArchivedView: () => void;
   setSearchQuery: (query: string) => void;
@@ -164,7 +161,6 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
   draftReasoningEffort: null,
   draftFocusSeq: 0,
   draftTexts: loadPersistedDraftTexts(),
-  draftUploadIds: {},
   sidebarView: 'active',
   searchQuery: '',
   configSheetOpen: false,
@@ -208,33 +204,11 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
       return { draftTexts: next };
     }),
 
-  setDraftUploadIds: (key, uploadIds) =>
-    set((state) => {
-      const next = { ...state.draftUploadIds };
-      if (uploadIds.length > 0) {
-        next[key] = uploadIds;
-      } else {
-        delete next[key];
-      }
-      return { draftUploadIds: next };
-    }),
-
-  clearDraft: (key) =>
-    set((state) => {
-      const nextTexts = { ...state.draftTexts };
-      delete nextTexts[key];
-      persistDraftTexts(nextTexts);
-      const nextUploads = { ...state.draftUploadIds };
-      delete nextUploads[key];
-      return { draftTexts: nextTexts, draftUploadIds: nextUploads };
-    }),
-
-  reconcileOnTabExit: (machine) =>
+  reconcileOnTabExit: (machine, hasAttachments) =>
     set((state) => {
       if (state.mode !== 'draft') return state;
       const key = newBotDraftKey(machine);
       const hasText = Boolean(state.draftTexts[key]?.trim());
-      const hasAttachments = (state.draftUploadIds[key]?.length ?? 0) > 0;
       if (hasText || hasAttachments) {
         return state;
       }
@@ -285,7 +259,6 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
       draftProject: null,
       draftModel: null,
       draftReasoningEffort: null,
-      draftUploadIds: {},
       sidebarView: 'active',
       searchQuery: '',
       configSheetOpen: false,

@@ -11,6 +11,7 @@ use o_machine_homie_core::contract::{
     PetDockSide, PetOverlayState, PetSatelliteKind, PetSatellitePlacement, PetTrayMode,
     PetTrayPlacement, pet_tight_size_pt,
 };
+use o_machine_homie_core::error::HomieError;
 use tauri::{AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _};
 use tauri_plugin_dialog::DialogExt as _;
 
@@ -234,6 +235,7 @@ pub(crate) fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayStat
 /// paths into Domain 11 (`blob`) so compression and streaming upload start right away.
 pub(crate) async fn open_pet_composer(
     app: &AppHandle,
+    session: Option<String>,
     attachments: Vec<String>,
 ) -> PetOverlayState {
     if !attachments.is_empty() {
@@ -261,23 +263,33 @@ pub(crate) async fn open_pet_composer(
             }
         }
 
-        if !to_stage.is_empty()
-            && let Ok(staged) = runtime
-                .stage_blob_uploads(&BlobStageUploadsInput { paths: to_stage })
-                .await
-        {
-            app_state.with_pet_overlay(|ctrl| {
-                for item in staged {
-                    if !ctrl
-                        .state
+        if !to_stage.is_empty() {
+            let result = if session.is_some() {
+                runtime
+                    .stage_blob_uploads(&BlobStageUploadsInput {
+                        session,
+                        paths: to_stage,
+                    })
+                    .await
+            } else {
+                Err(HomieError::NotConnected)
+            };
+            match result {
+                Ok(staged) => app_state.with_pet_overlay(|ctrl| {
+                    // A native upload ID is minted once, independently of its file path.
+                    ctrl.state
                         .staged_upload_ids
-                        .iter()
-                        .any(|id| id == &item.upload_id)
-                    {
-                        ctrl.state.staged_upload_ids.push(item.upload_id);
-                    }
+                        .extend(staged.into_iter().map(|item| item.upload_id));
+                }),
+                Err(error) => {
+                    let message = match error {
+                        HomieError::NotConnected => "请连接后重新添加附件".to_owned(),
+                        HomieError::InvalidArgument(message) => message,
+                        _ => "暂时无法添加附件，请重试".to_owned(),
+                    };
+                    app.dialog().message(message).title("Homie").show(|_| {});
                 }
-            });
+            }
         }
     }
     set_pet_tray(app, PetTrayMode::Composer)
@@ -288,6 +300,7 @@ pub(crate) async fn open_pet_composer(
 /// compression/upload, and returns focus cleanly to `pet-tray`.
 pub(crate) async fn pick_pet_files(app: &AppHandle) -> PetOverlayState {
     let app_state = app.state::<HomieAppState>();
+    let session = app_state.runtime().machine_snapshot().session;
     let blur_guard = app_state.suspend_tray_blur();
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_files(move |picked| {
@@ -306,7 +319,7 @@ pub(crate) async fn pick_pet_files(app: &AppHandle) -> PetOverlayState {
         .into_iter()
         .map(|p| p.display().to_string())
         .collect();
-    let state = open_pet_composer(app, display_paths).await;
+    let state = open_pet_composer(app, session, display_paths).await;
     drop(blur_guard);
     focus_webview_window(app, WINDOW_PET_TRAY);
     state
@@ -369,13 +382,21 @@ pub(crate) fn clear_pet_attachments(app: &AppHandle, upload_id: Option<String>) 
 
 /// Prunes any `staged_upload_ids` that were consumed on send or cleared during a host switch.
 pub(crate) fn reconcile_pet_staged_uploads(app: &AppHandle, live_uploads: &[BlobUploadItem]) {
-    let maybe_next = app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
-        if ctrl.state.staged_upload_ids.is_empty() {
+    let app_state = app.state::<HomieAppState>();
+    let maybe_next = app_state.with_pet_overlay(|ctrl| {
+        if ctrl
+            .state
+            .staged_upload_ids
+            .iter()
+            .all(|id| live_uploads.iter().any(|item| item.upload_id == *id))
+        {
             return None;
         }
+        // A progress event queued before a file was picked may arrive after staging it.
+        let current = app_state.runtime().blob_upload_snapshot();
         let before = ctrl.state.staged_upload_ids.len();
         ctrl.state.staged_upload_ids.retain(|id| {
-            live_uploads
+            current
                 .iter()
                 .any(|item| item.upload_id.as_str() == id.as_str())
         });

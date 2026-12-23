@@ -2067,6 +2067,10 @@ error: string | null, };
 
 export type BlobStageUploadsInput = {
 /**
+ * Active session when the files were selected.
+ */
+session?: string,
+/**
  * Approved local file paths picked via native dialog or dropped onto a Homie window.
  */
 paths: Array<string>, };

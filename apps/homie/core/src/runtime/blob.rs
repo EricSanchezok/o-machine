@@ -11,11 +11,11 @@ use proto::event::Part;
 use proto::{BlobId, DEFAULT_MAX_BLOB_UPLOAD_BYTES};
 use sdk::OMachineClient;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use crate::contract::{
     AttachmentReference, BlobPresignInput, BlobPresignOutput, BlobStageUploadsInput,
-    BlobUploadItem, BlobUploadStage, ChatPart, ConnectionState, HomieEvent,
+    BlobUploadItem, BlobUploadStage, ChatPart, ConnectionState,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::HomieRuntime;
@@ -141,18 +141,14 @@ impl HomieRuntime {
             presigned_url: None,
             error: None,
         };
-        let snapshot = {
+        {
             let mut state = self.shared.write_state();
             if !self.shared.is_current_session(session.generation)
                 || state.connection != ConnectionState::Connected
             {
                 return Err(HomieError::NotConnected);
             }
-            if state.blob_uploads.len() >= MAX_STAGED_BLOB_UPLOADS {
-                return Err(HomieError::InvalidArgument(
-                    "remove an attachment before adding more files".into(),
-                ));
-            }
+            check_staging_capacity(state.blob_uploads.len(), 1)?;
             state.blob_uploads.insert(
                 seq,
                 StagedBlobUpload {
@@ -164,19 +160,22 @@ impl HomieRuntime {
                     cancel: CancelToken::new(),
                 },
             );
-            state.blob_upload_snapshot()
-        };
-        self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
+            self.shared.publish_blob_uploads(&state);
+        }
         Ok(item)
     }
 
     /// Validates approved local paths, registers them immediately in `RuntimeState.blob_uploads`,
-    /// emits `HomieEvent::BlobUploadsChanged`, and launches concurrent background image
+    /// emits the complete queue, and launches concurrent background image
     /// compression + streaming upload workers.
     pub async fn stage_blob_uploads(
         &self,
         input: &BlobStageUploadsInput,
     ) -> Result<Vec<BlobUploadItem>> {
+        let generation = self.shared.session_gen.load(Ordering::Acquire);
+        if let Some(expected) = input.session.as_deref() {
+            self.bound_session(Some(expected))?;
+        }
         let validated = self.validate_approved_upload_paths(&input.paths).await?;
         if validated.is_empty() {
             return Ok(Vec::new());
@@ -190,12 +189,12 @@ impl HomieRuntime {
 
         let mut created_items = Vec::with_capacity(prepared_entries.len());
         let mut jobs = Vec::with_capacity(prepared_entries.len());
-        let snapshot = {
+        {
             let mut guard = self.shared.write_state();
-            let current_session_gen = self
-                .shared
-                .session_gen
-                .load(std::sync::atomic::Ordering::Acquire);
+            if !self.shared.is_current_session(generation) {
+                return Err(HomieError::NotConnected);
+            }
+            check_staging_capacity(guard.blob_uploads.len(), prepared_entries.len())?;
             for inspected in prepared_entries {
                 let seq = self.shared.next_upload_seq();
                 let cancel = CancelToken::new();
@@ -217,9 +216,6 @@ impl HomieRuntime {
                     presigned_url: None,
                     error,
                 };
-                let session_gen = active_session
-                    .as_ref()
-                    .map_or(current_session_gen, |s| s.generation);
                 if stage == BlobUploadStage::Preparing
                     && let Some(ref session) = active_session
                 {
@@ -239,18 +235,15 @@ impl HomieRuntime {
                     StagedBlobUpload {
                         item,
                         canonical_path: Some(inspected.canonical),
-                        session_gen,
+                        session_gen: generation,
                         presigned_expires_at_ms: None,
                         attempt_gen: 1,
                         cancel,
                     },
                 );
             }
-            evict_excess_staged_uploads(&mut guard.blob_uploads, MAX_STAGED_BLOB_UPLOADS);
-            guard.blob_upload_snapshot()
-        };
-
-        self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
+            self.shared.publish_blob_uploads(&guard);
+        }
         for job in jobs {
             spawn_staged_upload_worker(Arc::clone(&self.shared), job);
         }
@@ -291,17 +284,15 @@ impl HomieRuntime {
         let Some(seq) = parse_upload_seq(upload_id) else {
             return;
         };
-        let removed_and_snap = {
+        let cancel = {
             let mut guard = self.shared.write_state();
-            guard
-                .blob_uploads
-                .remove(&seq)
-                .map(|entry| (entry.cancel, guard.blob_upload_snapshot()))
+            let Some(entry) = guard.blob_uploads.remove(&seq) else {
+                return;
+            };
+            self.shared.publish_blob_uploads(&guard);
+            entry.cancel
         };
-        if let Some((cancel, snapshot)) = removed_and_snap {
-            cancel.cancel();
-            self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
-        }
+        cancel.cancel();
     }
 
     /// Retries a failed staged attachment upload in place, preserving its `upload_id` and order.
@@ -315,7 +306,7 @@ impl HomieRuntime {
             .filter(|_| self.shared.read_state().connection == ConnectionState::Connected);
 
         let Some(session) = active_session else {
-            let (item, snapshot) = {
+            let item = {
                 let mut guard = self.shared.write_state();
                 let Some(entry) = guard.blob_uploads.get_mut(&seq) else {
                     return Err(HomieError::InvalidArgument(
@@ -325,14 +316,18 @@ impl HomieRuntime {
                 entry.item.stage = BlobUploadStage::Failed;
                 entry.item.progress = 0.0;
                 entry.item.error = Some("当前未连接到 O-Machine，连接后可点击重试".to_owned());
-                (entry.item.clone(), guard.blob_upload_snapshot())
+                let item = entry.item.clone();
+                self.shared.publish_blob_uploads(&guard);
+                item
             };
-            self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
             return Ok(item);
         };
 
-        let (item, snapshot, prev_cancel, job) = {
+        let (item, prev_cancel, job) = {
             let mut guard = self.shared.write_state();
+            if !self.shared.is_current_session(session.generation) {
+                return Err(HomieError::NotConnected);
+            }
             let Some(entry) = guard.blob_uploads.get_mut(&seq) else {
                 return Err(HomieError::InvalidArgument(
                     "attachment upload was not found or already removed".to_owned(),
@@ -364,12 +359,11 @@ impl HomieRuntime {
                 cancel: entry.cancel.clone(),
             };
             let item = entry.item.clone();
-            let snap = guard.blob_upload_snapshot();
-            (item, snap, old_cancel, job)
+            self.shared.publish_blob_uploads(&guard);
+            (item, old_cancel, job)
         };
 
         prev_cancel.cancel();
-        self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
         spawn_staged_upload_worker(Arc::clone(&self.shared), job);
         Ok(item)
     }
@@ -525,24 +519,21 @@ impl HomieRuntime {
             return;
         }
         let mut removed_cancels = Vec::new();
-        let maybe_snapshot = {
+        {
             let mut guard = self.shared.write_state();
-            let mut changed = false;
             for raw_id in upload_ids {
                 if let Some(seq) = parse_upload_seq(raw_id)
                     && let Some(entry) = guard.blob_uploads.remove(&seq)
                 {
                     removed_cancels.push(entry.cancel);
-                    changed = true;
                 }
             }
-            changed.then(|| guard.blob_upload_snapshot())
-        };
+            if !removed_cancels.is_empty() {
+                self.shared.publish_blob_uploads(&guard);
+            }
+        }
         for cancel in removed_cancels {
             cancel.cancel();
-        }
-        if let Some(snapshot) = maybe_snapshot {
-            self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
         }
     }
 }
@@ -600,28 +591,13 @@ fn parse_upload_seq(upload_id: &str) -> Option<u64> {
     upload_id.trim().strip_prefix("upl_")?.parse::<u64>().ok()
 }
 
-fn evict_excess_staged_uploads(
-    uploads: &mut std::collections::BTreeMap<u64, StagedBlobUpload>,
-    max_entries: usize,
-) {
-    while uploads.len() > max_entries {
-        let victim = uploads
-            .iter()
-            .find(|(_, entry)| {
-                matches!(
-                    entry.item.stage,
-                    BlobUploadStage::Ready | BlobUploadStage::Failed
-                )
-            })
-            .map(|(seq, _)| *seq)
-            .or_else(|| uploads.keys().next().copied());
-        let Some(seq) = victim else {
-            break;
-        };
-        if let Some(removed) = uploads.remove(&seq) {
-            removed.cancel.cancel();
-        }
+fn check_staging_capacity(staged: usize, incoming: usize) -> Result<()> {
+    if incoming > MAX_STAGED_BLOB_UPLOADS.saturating_sub(staged) {
+        return Err(HomieError::InvalidArgument(
+            "待发送的附件过多，请先发送或移除一些附件".into(),
+        ));
     }
+    Ok(())
 }
 
 fn parse_blob_id(raw: &str) -> Result<BlobId> {

@@ -11,7 +11,7 @@ import { VIEW_VARIANTS } from '@/design/motion';
 import { type CommandItemSpec, CommandMenu, HomieToaster, Skeleton } from '@/design/primitives';
 import { HOMIE_SKINS } from '@/design/skins';
 import { BotsView } from '@/features/bots/BotsView';
-import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
+import { newBotDraftKey, useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
 import { ChatView } from '@/features/chat/ChatView';
 import { ExtensionViewHost } from '@/features/extensions/views/ExtensionViewHost';
 import { resolveLiveExtensionNavItems } from '@/features/extensions/views/registry';
@@ -105,7 +105,8 @@ export function PanelSurface() {
   useEffect(() => {
     void homieBridge.setPanelChatActive(activeTab === 'chat');
     if (activeTab !== 'bots') {
-      useBotWorkspaceStore.getState().reconcileOnTabExit(activeMachine);
+      const staged = useHomieStore.getState().draftUploadIds[newBotDraftKey(activeMachine)];
+      useBotWorkspaceStore.getState().reconcileOnTabExit(activeMachine, Boolean(staged?.length));
       void useHomieStore
         .getState()
         .openBot(null)

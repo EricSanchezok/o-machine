@@ -430,7 +430,10 @@ pub(crate) async fn stage_and_wait_ready(
     use o_machine_homie_core::contract::{BlobStageUploadsInput, BlobUploadStage};
 
     let staged = runtime
-        .stage_blob_uploads(&BlobStageUploadsInput { paths })
+        .stage_blob_uploads(&BlobStageUploadsInput {
+            session: None,
+            paths,
+        })
         .await?;
     let ids: Vec<String> = staged.iter().map(|item| item.upload_id.clone()).collect();
     if !runtime

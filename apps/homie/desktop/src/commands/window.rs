@@ -10,9 +10,9 @@ use o_machine_homie_core::contract::{
     WindowPickDirectoryInput,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
-use tauri::{AppHandle, WebviewWindow};
+use tauri::{AppHandle, Manager as _, WebviewWindow};
 
-use crate::{drag, menu, windows};
+use crate::{app::HomieAppState, drag, menu, windows};
 
 /// Returns the current live visibility state of Box 2 (`panel`).
 #[tauri::command]
@@ -78,7 +78,12 @@ pub(crate) async fn homie_window_open_pet_composer(
     app: AppHandle,
     attachments: Vec<String>,
 ) -> PetOverlayState {
-    windows::open_pet_composer(&app, attachments).await
+    let session = app
+        .state::<HomieAppState>()
+        .runtime()
+        .machine_snapshot()
+        .session;
+    windows::open_pet_composer(&app, session, attachments).await
 }
 
 /// Opens a native OS file picker for Panel composers and registers selected paths in Rust.

@@ -11,6 +11,11 @@ import {
 } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
+import {
+  EMPTY_UPLOAD_IDS,
+  evaluateStagedAttachments,
+  resolveStagedUploads,
+} from '@/bridge/draftUploads';
 import type { BotDetail, BotProjectRef, OracleReasoningEffort } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
@@ -23,11 +28,7 @@ import {
   StopIcon,
   UrgentIcon,
 } from '@/design/icons';
-import {
-  ComposerAttachmentStrip,
-  evaluateStagedAttachments,
-  resolveStagedUploads,
-} from '@/design/MessageAttachments';
+import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
 import { SPRING_SNAPPY } from '@/design/motion';
 import { IconButton, Popover } from '@/design/primitives';
 import {
@@ -57,8 +58,6 @@ function compactModelLabel(model: string | null, fallbackLabel: string): string 
   return slash >= 0 ? model.slice(slash + 1) : model;
 }
 
-const EMPTY_UPLOAD_IDS: string[] = [];
-
 /**
  * IME-safe multimodal composer for specialist Bots (instant draft spawn & live thread talk)
  * with Codex-style inline Project (draft), Model, and Reasoning Effort pills and persisted drafts.
@@ -68,7 +67,7 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
   const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const oracle = useHomieStore((s) => s.oracle);
   const blobUploads = useHomieStore((s) => s.blobUploads);
-  const stageBlobUploads = useHomieStore((s) => s.stageBlobUploads);
+  const stageDraftFiles = useHomieStore((s) => s.stageDraftFiles);
   const cancelBlobUpload = useHomieStore((s) => s.cancelBlobUpload);
   const retryBlobUpload = useHomieStore((s) => s.retryBlobUpload);
   const spawnBot = useHomieStore((s) => s.spawnBot);
@@ -87,13 +86,11 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
   const draftReasoningEffort = useBotWorkspaceStore((s) => s.draftReasoningEffort);
   const draftFocusSeq = useBotWorkspaceStore((s) => s.draftFocusSeq);
   const draft = useBotWorkspaceStore((s) => s.draftTexts[draftKey] ?? '');
-  const uploadIds = useBotWorkspaceStore((s) => s.draftUploadIds[draftKey] ?? EMPTY_UPLOAD_IDS);
+  const uploadIds = useHomieStore((s) => s.draftUploadIds[draftKey] ?? EMPTY_UPLOAD_IDS);
   const setDraftProject = useBotWorkspaceStore((s) => s.setDraftProject);
   const setDraftModel = useBotWorkspaceStore((s) => s.setDraftModel);
   const setDraftReasoningEffort = useBotWorkspaceStore((s) => s.setDraftReasoningEffort);
   const setDraftText = useBotWorkspaceStore((s) => s.setDraftText);
-  const setDraftUploadIds = useBotWorkspaceStore((s) => s.setDraftUploadIds);
-  const clearDraft = useBotWorkspaceStore((s) => s.clearDraft);
   const selectBot = useBotWorkspaceStore((s) => s.selectBot);
 
   const stagedItems = useMemo(
@@ -158,29 +155,15 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
     textareaRef.current?.focus();
   }, [isDraft, draftFocusSeq]);
 
-  const stageIncomingPaths = useCallback(
-    async (paths: string[]) => {
-      if (paths.length === 0) return;
-      const curIds = useBotWorkspaceStore.getState().draftUploadIds[draftKey] ?? [];
-      const liveMap = useHomieStore.getState().blobUploads;
-      const existingPaths = new Set(
-        resolveStagedUploads(curIds, liveMap).map((it) => it.localPath),
-      );
-      const fresh = Array.from(
-        new Set(paths.map((p) => p.trim()).filter((p) => p.length > 0 && !existingPaths.has(p))),
-      );
-      if (fresh.length === 0) return;
+  const addFiles = useCallback(
+    async (paths?: string[]) => {
       try {
-        const created = await stageBlobUploads(fresh);
-        if (created.length > 0) {
-          const latestIds = useBotWorkspaceStore.getState().draftUploadIds[draftKey] ?? [];
-          setDraftUploadIds(draftKey, [...latestIds, ...created.map((it) => it.uploadId)]);
-        }
+        await stageDraftFiles(draftKey, paths);
       } catch (err) {
         toast.error(formatBridgeError(err));
       }
     },
-    [draftKey, setDraftUploadIds, stageBlobUploads],
+    [draftKey, stageDraftFiles],
   );
 
   useEffect(() => {
@@ -190,7 +173,7 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
     void homieBridge
       .onFileDrop(
         (paths) => {
-          void stageIncomingPaths(paths);
+          void addFiles(paths);
         },
         (hovering) => setDragHover(hovering),
       )
@@ -205,26 +188,10 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
       disposed = true;
       cleanup?.();
     };
-  }, [isArchived, loadingThread, stageIncomingPaths]);
-
-  async function handlePickFiles() {
-    if (loadingThread) return;
-    try {
-      const picked = await homieBridge.pickFiles();
-      if (picked.length > 0) {
-        await stageIncomingPaths(picked);
-      }
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    }
-  }
+  }, [isArchived, loadingThread, addFiles]);
 
   function handleRemoveUpload(uploadId: string) {
-    setDraftUploadIds(
-      draftKey,
-      uploadIds.filter((id) => id !== uploadId),
-    );
-    void cancelBlobUpload(uploadId);
+    void cancelBlobUpload(uploadId).catch((err) => toast.error(formatBridgeError(err)));
   }
 
   function handleRetryUpload(uploadId: string) {
@@ -326,7 +293,7 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
           urgent: running && urgent,
         });
       }
-      clearDraft(draftKey);
+      setDraftText(draftKey, '');
       setUrgent(false);
       requestAnimationFrame(() => {
         if (textareaRef.current) textareaRef.current.style.height = 'auto';
@@ -441,7 +408,7 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
               label="添加文件"
               tooltipSide="top"
               disabled={disabled}
-              onClick={() => void handlePickFiles()}
+              onClick={() => void addFiles()}
               className="h-7 w-7"
             >
               <PlusIcon className="h-3.5 w-3.5" />

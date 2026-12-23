@@ -239,25 +239,30 @@ impl SharedRuntime {
         self.next_upload_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// Send synchronously under the staging write lock. Concurrent workers
+    /// cannot publish an older snapshot after a removal or reconnect.
+    fn publish_blob_uploads(&self, state: &RuntimeState) {
+        self.emit(HomieEvent::BlobUploadsChanged(state.blob_upload_snapshot()));
+    }
+
     pub(crate) fn cancel_and_clear_blob_uploads(&self) {
         let removed: Vec<StagedBlobUpload> = {
             let mut guard = self.write_state();
             if guard.blob_uploads.is_empty() {
                 return;
             }
-            std::mem::take(&mut guard.blob_uploads)
-                .into_values()
-                .collect()
+            let removed = std::mem::take(&mut guard.blob_uploads);
+            self.publish_blob_uploads(&guard);
+            removed.into_values().collect()
         };
         for entry in removed {
             entry.cancel.cancel();
         }
-        self.emit(HomieEvent::BlobUploadsChanged(Vec::new()));
     }
 
     pub(crate) fn fail_prior_session_blob_uploads(&self, current_session_gen: u64, reason: &str) {
         let mut to_cancel = Vec::new();
-        let snapshot = {
+        {
             let mut guard = self.write_state();
             let mut changed = false;
             for entry in guard.blob_uploads.values_mut() {
@@ -284,12 +289,11 @@ impl SharedRuntime {
             if !changed {
                 return;
             }
-            guard.blob_upload_snapshot()
-        };
+            self.publish_blob_uploads(&guard);
+        }
         for cancel in to_cancel {
             cancel.cancel();
         }
-        self.emit(HomieEvent::BlobUploadsChanged(snapshot));
     }
 
     pub(crate) fn is_current_session(&self, generation: u64) -> bool {

@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
+import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { ChatMessage, ConversationAttachment } from '@/bridge/generated';
@@ -57,6 +57,8 @@ export function LibraryDetail({
   const target = { name, mime, session: reference.session, blobId: reference.blobId };
   const [source, setSource] = useState<ChatMessage>();
   const [pending, setPending] = useState<'save' | 'stage' | 'open' | 'source'>();
+  const activeAction = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => activeAction.current?.abort(), []);
   const attach = useHomieStore((s) => s.attachToChat);
   const photos = photo ? items.filter((i) => i.category === 'photo') : [];
   const position = photos.indexOf(item);
@@ -119,14 +121,15 @@ export function LibraryDetail({
   }
 
   async function act(action: NonNullable<typeof pending>) {
-    if (busy) return;
+    if (activeAction.current) return;
+    const actionScope = new AbortController();
+    activeAction.current = actionScope;
     advanceFrom.current = null;
     setPending(action);
     try {
       switch (action) {
         case 'stage':
-          await attach(reference);
-          close();
+          if ((await attach(reference, actionScope.signal)) && !actionScope.signal.aborted) close();
           break;
         case 'save':
           await triggerAttachmentDownload(target);
@@ -146,15 +149,17 @@ export function LibraryDetail({
           if (Number.isSafeInteger(id) && locate(id)) {
             close();
           } else {
-            setSource(await homieBridge.chatAttachmentSource(reference));
+            const message = await homieBridge.chatAttachmentSource(reference);
+            if (!actionScope.signal.aborted) setSource(message);
           }
           break;
         }
       }
     } catch (error) {
-      toast.error(formatBridgeError(error));
+      if (!actionScope.signal.aborted) toast.error(formatBridgeError(error));
     } finally {
-      setPending(undefined);
+      activeAction.current = null;
+      if (!actionScope.signal.aborted) setPending(undefined);
     }
   }
 

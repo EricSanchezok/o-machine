@@ -422,6 +422,7 @@ async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_re
     fs::write(&secret_file, b"super-secret-material")?;
     let err = runtime
         .stage_blob_uploads(&BlobStageUploadsInput {
+            session: None,
             paths: vec![secret_file.display().to_string()],
         })
         .await
@@ -478,6 +479,7 @@ async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_re
     fs::remove_file(&retry_file)?;
     let staged_missing = runtime
         .stage_blob_uploads(&BlobStageUploadsInput {
+            session: None,
             paths: vec![retry_file.display().to_string()],
         })
         .await;
@@ -926,6 +928,40 @@ async fn native_cache_hits_refresh_recency_and_bound_each_named_copy() -> TestRe
         path.parent(),
         std::path::Path::new(&other.opened_path).parent()
     );
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_staging_queue_never_evicts_files_from_another_unsent_draft() -> TestResult {
+    use o_machine_homie_core::{HomieLayout, HomieRuntime};
+    let dir = tempfile::tempdir()?;
+    let runtime = HomieRuntime::with_options(HomieLayout::new(dir.path()), None, None);
+    let paths = (0..130)
+        .map(|i| dir.path().join(format!("note-{i}.txt")))
+        .collect::<Vec<_>>();
+    for path in &paths {
+        fs::write(path, b"draft")?;
+    }
+    runtime.approve_attachment_paths(paths.clone());
+    let stage = |range: std::ops::Range<usize>| BlobStageUploadsInput {
+        session: None,
+        paths: paths[range]
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+    };
+    let first = runtime.stage_blob_uploads(&stage(0..127)).await?;
+    let overflow = runtime.stage_blob_uploads(&stage(127..129)).await;
+    assert!(matches!(overflow, Err(HomieError::InvalidArgument(_))));
+    assert_eq!(runtime.blob_upload_snapshot().len(), first.len());
+    assert!(runtime.stage_blob_uploads(&stage(127..128)).await.is_ok());
+    assert!(runtime.stage_blob_uploads(&stage(128..129)).await.is_err());
+    let full = runtime.blob_upload_snapshot();
+    assert_eq!(full.len(), 128);
+    assert_eq!(full[0].upload_id, first[0].upload_id);
+    runtime.cancel_blob_upload(&first[0].upload_id);
+    assert!(runtime.stage_blob_uploads(&stage(129..130)).await.is_ok());
     runtime.shutdown().await;
     Ok(())
 }

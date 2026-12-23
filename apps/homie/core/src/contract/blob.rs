@@ -88,6 +88,10 @@ impl fmt::Debug for BlobUploadItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobStageUploadsInput {
+    /// Active session when the files were selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Approved local file paths picked via native dialog or dropped onto a Homie window.
     pub paths: Vec<String>,
 }

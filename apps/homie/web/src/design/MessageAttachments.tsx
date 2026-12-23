@@ -1,6 +1,7 @@
 import { Tooltip } from '@base-ui/react/tooltip';
 import { AnimatePresence, motion } from 'motion/react';
 import { useContext, useEffect, useRef, useState } from 'react';
+import { evaluateStagedAttachments } from '@/bridge/draftUploads';
 import type { BlobUploadItem, ChatPart } from '@/bridge/generated';
 import {
   AttachmentSession,
@@ -22,52 +23,6 @@ const RING_RADIUS = 7.2;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
 export type AttachmentChatPart = Extract<ChatPart, { type: 'attachment' }>;
-
-export interface StagedAttachmentGate {
-  hasAttachments: boolean;
-  allReady: boolean;
-  hasPending: boolean;
-  hasFailed: boolean;
-  blockingReason: string | null;
-}
-
-/** Resolves ordered composer `uploadIds` against the live Domain 11 upload table. */
-export function resolveStagedUploads(
-  uploadIds: readonly string[],
-  byId: Readonly<Record<string, BlobUploadItem>>,
-): BlobUploadItem[] {
-  const out: BlobUploadItem[] = [];
-  for (const id of uploadIds) {
-    const item = byId[id];
-    if (item) out.push(item);
-  }
-  return out;
-}
-
-/** Evaluates whether all staged attachments have finished uploading and may be dispatched. */
-export function evaluateStagedAttachments(
-  items: readonly BlobUploadItem[],
-  expectedCount?: number,
-): StagedAttachmentGate {
-  const unresolvedCount = Math.max(0, (expectedCount ?? items.length) - items.length);
-  const hasAttachments = items.length > 0 || unresolvedCount > 0;
-  let hasPending = unresolvedCount > 0;
-  let hasFailed = false;
-  for (const item of items) {
-    if (item.stage === 'preparing' || item.stage === 'uploading') {
-      hasPending = true;
-    } else if (item.stage === 'failed') {
-      hasFailed = true;
-    }
-  }
-  const allReady = !hasPending && !hasFailed;
-  const blockingReason = hasFailed
-    ? '存在上传失败的附件，请重试或移除'
-    : hasPending
-      ? '附件上传完成后即可发送'
-      : null;
-  return { hasAttachments, allReady, hasPending, hasFailed, blockingReason };
-}
 
 function CircularUploadRing({
   progress = 0,

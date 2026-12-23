@@ -10,6 +10,12 @@ import {
 } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
+import {
+  CHAT_DRAFT,
+  EMPTY_UPLOAD_IDS,
+  evaluateStagedAttachments,
+  resolveStagedUploads,
+} from '@/bridge/draftUploads';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import {
@@ -21,11 +27,7 @@ import {
   StopIcon,
   UrgentIcon,
 } from '@/design/icons';
-import {
-  ComposerAttachmentStrip,
-  evaluateStagedAttachments,
-  resolveStagedUploads,
-} from '@/design/MessageAttachments';
+import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
 import { useTypingSignal } from '@/design/useTypingSignal';
@@ -45,14 +47,11 @@ export function ChatComposer({
   const sendMessage = useHomieStore((s) => s.sendMessage);
   const cancelTurn = useHomieStore((s) => s.cancelTurn);
   const interactAvatar = useHomieStore((s) => s.interactAvatar);
-  const stageBlobUploads = useHomieStore((s) => s.stageBlobUploads);
+  const stageDraftFiles = useHomieStore((s) => s.stageDraftFiles);
   const cancelBlobUpload = useHomieStore((s) => s.cancelBlobUpload);
   const retryBlobUpload = useHomieStore((s) => s.retryBlobUpload);
   const blobUploads = useHomieStore((s) => s.blobUploads);
-  const uploadIds = useHomieStore((s) => s.chatDraftUploadIds);
-  const addChatDraftUploadIds = useHomieStore((s) => s.addChatDraftUploadIds);
-  const removeChatDraftUploadId = useHomieStore((s) => s.removeChatDraftUploadId);
-  const clearChatDraftUploadIds = useHomieStore((s) => s.clearChatDraftUploadIds);
+  const uploadIds = useHomieStore((s) => s.draftUploadIds[CHAT_DRAFT] ?? EMPTY_UPLOAD_IDS);
   const activeCount = useHomieStore((s) => s.chat.activity.activeCount);
   const connection = useHomieStore((s) => s.machine.connection);
 
@@ -75,29 +74,15 @@ export function ChatComposer({
     [stagedItems, uploadIds.length],
   );
 
-  const stageIncomingPaths = useCallback(
-    async (paths: string[]) => {
-      if (paths.length === 0) return;
-      const storeState = useHomieStore.getState();
-      const existingPaths = new Set(
-        resolveStagedUploads(storeState.chatDraftUploadIds, storeState.blobUploads).map(
-          (it) => it.localPath,
-        ),
-      );
-      const fresh = Array.from(
-        new Set(paths.map((p) => p.trim()).filter((p) => p.length > 0 && !existingPaths.has(p))),
-      );
-      if (fresh.length === 0) return;
+  const addFiles = useCallback(
+    async (paths?: string[]) => {
       try {
-        const created = await stageBlobUploads(fresh);
-        if (created.length > 0) {
-          addChatDraftUploadIds(created.map((it) => it.uploadId));
-        }
+        await stageDraftFiles(CHAT_DRAFT, paths);
       } catch (err) {
         toast.error(formatBridgeError(err));
       }
     },
-    [addChatDraftUploadIds, stageBlobUploads],
+    [stageDraftFiles],
   );
 
   const handleTypingChange = useCallback(
@@ -122,7 +107,7 @@ export function ChatComposer({
     void homieBridge
       .onFileDrop(
         (paths) => {
-          void stageIncomingPaths(paths);
+          void addFiles(paths);
         },
         (hovering) => setDragHover(hovering),
       )
@@ -137,7 +122,7 @@ export function ChatComposer({
       disposed = true;
       cleanup?.();
     };
-  }, [stageIncomingPaths]);
+  }, [addFiles]);
 
   // Auto-grow textarea cleanly up to 5 lines.
   const adjustHeight = () => {
@@ -147,20 +132,8 @@ export function ChatComposer({
     el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
   };
 
-  async function handlePickFiles() {
-    try {
-      const picked = await homieBridge.pickFiles();
-      if (picked.length > 0) {
-        await stageIncomingPaths(picked);
-      }
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    }
-  }
-
   function handleRemoveUpload(uploadId: string) {
-    removeChatDraftUploadId(uploadId);
-    void cancelBlobUpload(uploadId);
+    void cancelBlobUpload(uploadId).catch((err) => toast.error(formatBridgeError(err)));
   }
 
   function handleRetryUpload(uploadId: string) {
@@ -180,7 +153,6 @@ export function ChatComposer({
         replyTo: replyTarget?.eventId ?? null,
       });
       setDraft('');
-      clearChatDraftUploadIds();
       setUrgent(false);
       onClearReplyTarget();
       requestAnimationFrame(() => {
@@ -278,7 +250,7 @@ export function ChatComposer({
           label="添加文件"
           tooltipSide="top"
           disabled={disabled}
-          onClick={() => void handlePickFiles()}
+          onClick={() => void addFiles()}
           className="h-8 w-8"
         >
           <PlusIcon className="h-4 w-4" />

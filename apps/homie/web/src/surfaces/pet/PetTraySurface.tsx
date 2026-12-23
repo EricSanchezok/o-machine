@@ -2,11 +2,11 @@ import { Tooltip } from '@base-ui/react/tooltip';
 import { AnimatePresence, MotionConfig } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
+import { evaluateStagedAttachments, resolveStagedUploads } from '@/bridge/draftUploads';
 import type { PetOverlayAlign, PetTrayMode, PetTrayPlacement } from '@/bridge/generated';
 import { useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { IconContext } from '@/design/icons';
-import { evaluateStagedAttachments, resolveStagedUploads } from '@/design/MessageAttachments';
 import { PetActionBar } from '@/surfaces/pet/PetActionBar';
 import { PetMiniComposer } from '@/surfaces/pet/PetMiniComposer';
 

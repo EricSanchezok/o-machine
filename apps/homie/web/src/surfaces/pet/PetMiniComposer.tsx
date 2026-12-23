@@ -2,10 +2,11 @@ import { Tooltip } from '@base-ui/react/tooltip';
 import { motion } from 'motion/react';
 import { type FormEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { formatBridgeError } from '@/bridge/client';
+import { evaluateStagedAttachments } from '@/bridge/draftUploads';
 import type { BlobUploadItem, ConnectionState, PetTrayPlacement } from '@/bridge/generated';
 import { cn } from '@/design/cn';
 import { ArrowUpIcon, PlusIcon, StopIcon } from '@/design/icons';
-import { ComposerAttachmentStrip, evaluateStagedAttachments } from '@/design/MessageAttachments';
+import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
 import { SPRING_SNAPPY } from '@/design/motion';
 import { useTypingSignal } from '@/design/useTypingSignal';
 
