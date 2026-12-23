@@ -7,6 +7,7 @@
 //! `SqliteTodoStore`, verifying all acceptance scenarios in Spec 0027
 //! (`docs/specs/0027-todo-extension.md`).
 
+mod completion;
 mod control_and_signals;
 mod exposure_and_linking;
 mod harness;

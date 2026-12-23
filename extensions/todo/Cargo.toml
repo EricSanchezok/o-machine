@@ -35,7 +35,9 @@ required-features = ["host", "client"]
 
 [features]
 default = ["host", "client"]
+control = []
 client = [
+    "control",
     "dep:clap",
     "sdk/ext-cli",
     "host/tui",

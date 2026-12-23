@@ -20,8 +20,10 @@ pub mod render;
 
 #[cfg(feature = "client")]
 pub mod cli;
-#[cfg(feature = "client")]
+#[cfg(feature = "control")]
 pub mod client;
+#[cfg(feature = "control")]
+pub mod completion;
 
 #[cfg(feature = "host")]
 mod handler;
@@ -30,7 +32,7 @@ mod service;
 #[cfg(feature = "host")]
 pub mod store;
 
-#[cfg(feature = "client")]
+#[cfg(feature = "control")]
 pub use client::TodoControlClient;
 pub use config::{
     DEFAULT_ARCHIVE_RETENTION_DAYS, DEFAULT_MAX_INJECT_BYTES, DEFAULT_MAX_ITEMS,
