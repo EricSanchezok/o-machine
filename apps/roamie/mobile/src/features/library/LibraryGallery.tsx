@@ -2,6 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import MessageCircle from 'lucide-react-native/icons/message-circle';
+import Paperclip from 'lucide-react-native/icons/paperclip';
 import { useEffect, useMemo } from 'react';
 import { blobPhoto } from '../../bridge/photo';
 import type { AttachmentPage, LibraryItem } from '../../bridge/types';
@@ -47,8 +49,24 @@ export function LibraryGallery({
       selection={selection}
       onSelect={onSelect}
       dismiss={dismiss}
-      useInChat={attach ? () => attach(selected) : undefined}
-      showInChat={() => showMessage(selected.position.event_id)}
+      menuActions={[
+        ...(attach
+          ? [
+              {
+                icon: Paperclip,
+                label: t('useInChat'),
+                testID: 'photo-attach',
+                onPress: () => attach(selected),
+              },
+            ]
+          : []),
+        {
+          icon: MessageCircle,
+          label: t('showInChat'),
+          testID: 'photo-source',
+          onPress: () => showMessage(selected.position.event_id),
+        },
+      ]}
     />
   );
 }

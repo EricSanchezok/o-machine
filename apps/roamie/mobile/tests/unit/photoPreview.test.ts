@@ -24,7 +24,7 @@ test('streaming updates keep a visible photo eligible without extending its dwel
     assert.equal(preview.source, cache);
   }
   t.mock.timers.tick(10);
-  assert.equal(preview.source.purpose, 'timeline');
+  assert.equal(preview.source.thumbnailPolicy, 'allowOriginal');
   assert.equal(loadedPreview(preview, { ...missing, requestId: cache.requestId }), preview);
   assert.equal(preview.ratio, undefined);
 });
@@ -57,7 +57,7 @@ test('revoking network access keeps a rendered preview without reauthorizing dow
   preview = loadedPreview(preview, { ...dimensions, requestId });
   const cached = bindPreview(photo, false, preview);
   assert.equal(cached.ratio, 1.5);
-  assert.equal(cached.source.purpose, undefined);
+  assert.equal(cached.source.thumbnailPolicy, 'cacheOnly');
   assert.equal(loadedPreview(cached, { ...missing, requestId }), cached);
   assert.equal(bindPreview(photo, true, cached), cached);
   for (const replacement of [{ generation: 'two' }, { kind: 'local' as const }, { id: 'other' }]) {

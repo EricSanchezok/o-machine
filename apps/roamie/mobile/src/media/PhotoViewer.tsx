@@ -4,10 +4,9 @@
 
 import { StatusBar } from 'expo-status-bar';
 import Ellipsis from 'lucide-react-native/icons/ellipsis';
-import Reply from 'lucide-react-native/icons/reply';
 import Scan from 'lucide-react-native/icons/scan';
 import X from 'lucide-react-native/icons/x';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
@@ -27,39 +26,37 @@ import { Text } from '../design/primitives/Text';
 import { useTheme } from '../design/Theme';
 import { motion, radius, size, space } from '../design/tokens';
 import { useLanguage } from '../i18n/Language';
-import { PhotoActions, PhotoStrip } from './PhotoActions';
+import { type PhotoAction, PhotoActions, PhotoStrip } from './PhotoActions';
 import {
   fittedSize,
   type PhotoAnchor,
   type PhotoOrigin,
   thumbnailTransform,
 } from './photoGeometry';
-import { hasSize, loadedPage, photoPages, requestOriginal } from './photoPages';
+import { hasSize, loadedPage, photoPages, requestOriginal, retryViewer } from './photoPages';
 import { usePhotoGestures } from './usePhotoGestures';
 
 // A system picker can background the app and replace its session. Keep the
 // selected identity and geometry, never a file handle or a stale generation.
 export type SelectedPhoto = { index: number; id: string; origin?: PhotoAnchor };
 
-export function PhotoViewer({
-  photos,
-  selection,
-  reply,
-  useInChat,
-  showInChat,
-  onSelect,
-  dismiss,
-}: {
+type Album = {
   photos: Photo[];
-  selection: SelectedPhoto;
-  reply?: () => void;
-  useInChat?: () => void;
-  showInChat?: () => void;
+  primaryAction?: PhotoAction;
+  menuActions?: readonly PhotoAction[];
   onSelect: (photo: SelectedPhoto) => void;
+};
+
+export function PhotoViewer({
+  selection,
+  dismiss,
+  ...album
+}: Album & {
+  selection: SelectedPhoto;
   dismiss: () => void;
 }) {
+  const { photos } = album;
   const { reduceMotion } = useTheme();
-  const [controls, setControls] = useState(true);
   const [options, setOptions] = useState(false);
   const [exit, setExit] = useState<{ target?: PhotoOrigin; finish: () => void }>();
   const progress = useSharedValue(reduceMotion ? 1 : 0);
@@ -92,35 +89,18 @@ export function PhotoViewer({
     if (!exit) setExit({ target: selection.origin?.measure(), finish: dismiss });
   }, [options, reduceMotion, exit, selection.origin, dismiss]);
   if (!photo) return null;
-  const page = (
-    <PhotoPage
-      photos={photos}
-      index={index}
-      origin={exit ? exit.target : selection.origin?.initial}
-      progress={progress}
-      controls={controls}
-      setControls={setControls}
-      options={options}
-      showOptions={() => setOptions(true)}
-      useInChat={useInChat}
-      showInChat={showInChat}
-      reply={
-        reply &&
-        (() => {
-          dismiss();
-          reply();
-        })
-      }
-      move={(next) => {
-        if (next !== index && photos[next]) onSelect({ index: next, id: photos[next].id });
-      }}
-      close={close}
-    />
-  );
   return (
     <Overlay dismiss={close}>
       <StatusBar style="light" />
-      {page}
+      <PhotoPage
+        {...album}
+        index={index}
+        origin={exit ? exit.target : selection.origin?.initial}
+        progress={progress}
+        options={options}
+        showOptions={() => setOptions(true)}
+        close={close}
+      />
     </Overlay>
   );
 }
@@ -130,48 +110,56 @@ function PhotoPage({
   index,
   origin,
   progress,
-  controls,
-  setControls,
   options,
   showOptions,
-  reply,
-  useInChat,
-  showInChat,
-  move,
+  primaryAction,
+  menuActions,
+  onSelect,
   close,
-}: {
-  photos: Photo[];
+}: Album & {
   index: number;
   origin?: PhotoOrigin;
   progress: SharedValue<number>;
-  controls: boolean;
-  setControls: (visible: boolean) => void;
   options: boolean;
   showOptions: () => void;
-  reply?: () => void;
-  useInChat?: () => void;
-  showInChat?: () => void;
-  move: (index: number) => void;
   close: () => void;
 }) {
+  const [controls, setControls] = useState(true);
+  function move(next: number) {
+    if (next !== index && photos[next]) onSelect({ index: next, id: photos[next].id });
+  }
   const { t } = useLanguage();
   const { colors, reduceMotion } = useTheme();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const [windowPages, setWindowPages] = useState(() => photoPages(photos, index));
-  const pages = photoPages(photos, index, windowPages);
-  if (pages !== windowPages) setWindowPages(pages);
-  const selection = pages[index - pages[0].index];
+  const pages = useMemo(() => photoPages(photos, index, windowPages), [photos, index, windowPages]);
+  // Commit the new five-page window before handling load events. The render
+  // path itself is pure, including when an album grows or a session changes.
+  useLayoutEffect(() => {
+    if (pages !== windowPages) {
+      setWindowPages((current) =>
+        current === windowPages ? pages : photoPages(photos, index, current),
+      );
+    }
+  }, [pages, windowPages, photos, index]);
+  const activePage = pages[index - pages[0].index];
+  const activeViewer = activePage.viewer;
   const photo = photos[index];
   const count = photos.length;
   const { name } = photo;
-  const loaded = hasSize(selection.image);
-  const dimensions = hasSize(selection.originalSize)
-    ? selection.originalSize
+  const loaded = hasSize(activePage.viewerSize);
+  const dimensions = hasSize(activePage.originalSize)
+    ? activePage.originalSize
     : loaded
-      ? selection.image
-      : selection.preview;
-  const loadOriginal = () => setWindowPages((current) => requestOriginal(current, index, photo));
+      ? activePage.viewerSize
+      : activePage.thumbnailSize;
+  function loadOriginal() {
+    if (activeViewer) setWindowPages((current) => requestOriginal(current, activeViewer));
+  }
+  function retry() {
+    if (activeViewer) setWindowPages((current) => retryViewer(current, activeViewer));
+  }
   const frame = { width, height };
   const inset = space.regular + Math.max(insets.left, insets.right);
   const stage = {
@@ -190,7 +178,7 @@ function PhotoPage({
     { index, photo: fitted, frame, ready: loaded, restingY, thumbnail, progress, reduceMotion },
     { previous, next, dismiss: close, toggleControls: () => setControls(!controls), setControls },
   );
-  const failed = !!selection.image && !loaded;
+  const failed = !!activePage.viewerSize && !loaded;
   // Dragging controls the whole overlay. Fade the two button rows separately
   // so their entrance never overrides the gesture's opacity during a pull.
   const buttonFade = reduceMotion
@@ -227,7 +215,7 @@ function PhotoPage({
           >
             {pages.map((page) => {
               const active = page.index === index;
-              const extent = hasSize(page.image) ? page.image : page.preview;
+              const extent = hasSize(page.viewerSize) ? page.viewerSize : page.thumbnailSize;
               const bounds = active ? fitted : fittedSize(hasSize(extent) ? extent : stage, stage);
               const viewer = page.viewer;
               return (
@@ -252,14 +240,16 @@ function PhotoPage({
                   >
                     <NativePhoto
                       style={StyleSheet.absoluteFill}
-                      source={page.gallery}
+                      source={page.thumbnail}
                       onPhotoLoad={({ nativeEvent }) =>
-                        setWindowPages((current) => loadedPage(current, page.gallery, nativeEvent))
+                        setWindowPages((current) =>
+                          loadedPage(current, page.thumbnail, nativeEvent),
+                        )
                       }
                     />
                     {viewer && (
                       <NativePhoto
-                        key={page.attempt}
+                        key={viewer.requestId}
                         style={StyleSheet.absoluteFill}
                         source={viewer}
                         onPhotoLoad={({ nativeEvent }) =>
@@ -280,7 +270,7 @@ function PhotoPage({
                           }}
                         />
                       )}
-                    {active && !hasSize(extent) && !page.image && (
+                    {active && !hasSize(extent) && !page.viewerSize && (
                       <ActivityIndicator style={StyleSheet.absoluteFill} color={colors.viewerInk} />
                     )}
                   </Animated.View>
@@ -336,7 +326,7 @@ function PhotoPage({
               testID="photo-options"
             />
           </Animated.View>
-          {failed && !hasSize(selection.preview) && (
+          {failed && !hasSize(activePage.thumbnailSize) && (
             <Text tone="viewerInk" style={{ textAlign: 'center' }}>
               {t('photoUnavailable')}
             </Text>
@@ -347,24 +337,14 @@ function PhotoPage({
             style={{ alignItems: 'center', gap: space.small }}
           >
             {failed && (
-              <Action
-                label={t('retry')}
-                tone="viewer"
-                onPress={() => {
-                  setWindowPages((current) =>
-                    current.map((page) =>
-                      page === selection ? { ...page, viewer: undefined, image: undefined } : page,
-                    ),
-                  );
-                }}
-              />
+              <Action label={t('retry')} tone="viewer" testID="photo-retry" onPress={retry} />
             )}
-            {selection.original && !hasSize(selection.originalSize) && (
+            {activePage.original && !hasSize(activePage.originalSize) && (
               <Action
                 testID="photo-original-status"
                 tone="viewer"
-                busy={!selection.originalSize}
-                label={t(selection.originalSize ? 'retryOriginal' : 'loadingOriginal')}
+                busy={!activePage.originalSize}
+                label={t(activePage.originalSize ? 'retryOriginal' : 'loadingOriginal')}
                 onPress={loadOriginal}
               />
             )}
@@ -372,20 +352,17 @@ function PhotoPage({
               <PhotoStrip
                 photos={photos}
                 available={pages
-                  .filter((page) => hasSize(page.preview) || hasSize(page.image))
+                  .filter((page) => hasSize(page.thumbnailSize) || hasSize(page.viewerSize))
                   .map((page) => page.index)}
                 index={index}
                 move={move}
               />
             )}
-            {reply && (
+            {primaryAction && (
               <Action
-                label={t('replyToPhoto')}
-                icon={Reply}
+                {...primaryAction}
                 tone="viewer"
-                testID="reply-to-photo"
                 style={{ width: '100%', maxWidth: size.column }}
-                onPress={reply}
               />
             )}
           </Animated.View>
@@ -394,11 +371,10 @@ function PhotoPage({
       {options && (
         <Overlay dismiss={close}>
           <PhotoActions
-            useInChat={useInChat}
-            showInChat={showInChat}
+            menuActions={menuActions}
             photo={photo}
             loadOriginal={
-              loaded && !selection.original && photo.kind === 'blob'
+              loaded && !activePage.original && photo.kind === 'blob'
                 ? () => {
                     close();
                     loadOriginal();

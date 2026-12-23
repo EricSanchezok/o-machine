@@ -12,7 +12,7 @@ import { View } from 'react-native';
 import { native, request } from '../bridge/client';
 import { failureTitle } from '../bridge/failure';
 import { useCommand } from '../bridge/operations';
-import { NativePhoto, type PhotoIdentity } from '../bridge/photo';
+import { cachedThumbnail, NativePhoto, type PhotoIdentity } from '../bridge/photo';
 import type { PendingFile, Upload } from '../bridge/types';
 import { Action, type ActionAlternatives } from '../design/primitives/Action';
 import { Text } from '../design/primitives/Text';
@@ -43,7 +43,7 @@ export function Attachment({
 }: Props) {
   const { colors } = useTheme();
   const { run, busy } = useCommand();
-  const source = useMemo(() => ({ generation, kind, id }), [generation, kind, id]);
+  const source = useMemo(() => cachedThumbnail({ generation, kind, id }), [generation, kind, id]);
   const [loaded, setLoaded] = useState<PhotoIdentity>();
   const thumbnailVisible = source === loaded;
   return (

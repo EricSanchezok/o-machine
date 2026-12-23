@@ -40,8 +40,7 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
         val previous = this.source
         this.source = source
         this.read = read
-        val purpose = source?.get("purpose")
-        image.scaleType = if (purpose == "viewer" || purpose == "original" || purpose == "gallery" || purpose == "selected") {
+        image.scaleType = if (source?.get("fit") == "contain") {
             ImageView.ScaleType.FIT_CENTER
         } else {
             ImageView.ScaleType.CENTER_CROP
@@ -49,7 +48,8 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
         // A change of download permission replaces the loader for future
         // attachments, but the displayed thumbnail already belongs to this tile.
         val displayed = (image.drawable as? BitmapDrawable)?.bitmap
-        if (displayed != null && source?.get("requestId") != null && previous?.get("requestId") != null &&
+        if (displayed != null && source?.get("rendition") == "thumbnail" &&
+            previous?.get("rendition") == "thumbnail" &&
             source["generation"] == previous["generation"] && source["kind"] == previous["kind"] &&
             source["id"] == previous["id"]
         ) {
@@ -88,7 +88,7 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
         if (!isAttachedToWindow) return
         val load = read ?: return
         loading = CoroutineScope(Dispatchers.Main.immediate).launch {
-            val thumbnail = try {
+            val bitmap = try {
                 withContext(Dispatchers.IO) {
                     load()
                 }
@@ -100,8 +100,8 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
             }
             // A failure from a retired read must not clear the new binding.
             if (!isActive) return@launch
-            image.setImageBitmap(thumbnail)
-            report(thumbnail)
+            image.setImageBitmap(bitmap)
+            report(bitmap)
         }
     }
 }

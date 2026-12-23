@@ -4,10 +4,10 @@
 
 import ImageIcon from 'lucide-react-native/icons/image';
 import ZoomIn from 'lucide-react-native/icons/zoom-in';
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Dimensions, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, withTiming } from 'react-native-reanimated';
-import { NativePhoto, type Photo } from '../bridge/photo';
+import { NativePhoto, type Photo, type ThumbnailPolicy } from '../bridge/photo';
 import { Action, type ActionAlternatives } from '../design/primitives/Action';
 import { PageCovered, RouteActive } from '../design/primitives/Overlay';
 import { Text } from '../design/primitives/Text';
@@ -20,7 +20,7 @@ import { bindPreview, loadedPreview, schedulePhotoDownload } from './photoPrevie
 export function PhotoTile({
   photo,
   allowDownload = false,
-  surface = 'timeline',
+  thumbnailPolicy = 'allowOriginal',
   square,
   open,
   onHold,
@@ -32,7 +32,7 @@ export function PhotoTile({
 }: {
   photo: Photo;
   allowDownload?: boolean;
-  surface?: 'timeline' | 'library';
+  thumbnailPolicy?: Exclude<ThumbnailPolicy, 'cacheOnly'>;
   square?: number;
   open?: (origin?: PhotoAnchor) => void;
   alternatives?: ActionAlternatives;
@@ -51,13 +51,15 @@ export function PhotoTile({
   const eligible = allowDownload && active && !covered && photo.kind === 'blob';
   const [preview, setPreview] = useState(() => bindPreview(photo, eligible));
   const binding = bindPreview(photo, eligible, preview);
-  if (binding !== preview) setPreview(binding);
+  useLayoutEffect(() => {
+    if (binding !== preview) setPreview(binding);
+  }, [binding, preview]);
   const { source, ratio } = binding;
-  const automatic = source.purpose === surface;
+  const automatic = source.thumbnailPolicy === thumbnailPolicy;
   const needsDownload = eligible && !automatic && !ratio;
   useEffect(() => {
-    if (needsDownload) return schedulePhotoDownload(source, setPreview, surface);
-  }, [needsDownload, source, surface]);
+    if (needsDownload) return schedulePhotoDownload(source, setPreview, thumbnailPolicy);
+  }, [needsDownload, source, thumbnailPolicy]);
   const loading = automatic && ratio === undefined;
   const unavailable = automatic && ratio === 0;
   const [focused, setFocused] = useState(false);

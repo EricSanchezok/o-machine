@@ -23,14 +23,15 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                     view.bind(nil)
                     return
                 }
-                let purpose = source?["purpose"]
+                let rendition = source?["rendition"]
+                let thumbnailPolicy = source?["thumbnailPolicy"]
                 let mime = source?["mime"]
                 let name = source?["name"]
                 view.bind(source) { [weak self] in
                     guard let device = self?.device else { return nil }
                     return try await device.runtime.withSession(generation) { session in
-                        if purpose == "viewer" || purpose == "original", let mime, let name {
-                            if kind == "blob", purpose == "viewer" {
+                        if rendition == "viewer" || rendition == "original", let mime, let name {
+                            if kind == "blob", rendition == "viewer" {
                                 let token = MediaCancellation()
                                 let bytes = try await withTaskCancellationHandler {
                                     try await session.viewerPhotoPreview(blobId: id, cancellation: token)
@@ -42,8 +43,9 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                             )
                             return UIImage(cgImage: try await PhotoDecoder.original(photo))
                         }
+                        guard rendition == "thumbnail" else { return nil }
                         let data = try await device.media.thumbnail(
-                            session: session, kind: kind, id: id, purpose: purpose
+                            session: session, kind: kind, id: id, policy: thumbnailPolicy
                         )
                         guard let data else { return nil }
                         return UIImage(cgImage: try await PhotoDecoder.preview(data))

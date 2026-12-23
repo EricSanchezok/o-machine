@@ -83,15 +83,16 @@ class RoamieCoreBridgeModule : Module() {
                 val generation = source?.get("generation")
                 val id = source?.get("id")
                 val kind = source?.get("kind")
-                val purpose = source?.get("purpose")
+                val rendition = source?.get("rendition")
+                val thumbnailPolicy = source?.get("thumbnailPolicy")
                 val mime = source?.get("mime")
                 val name = source?.get("name")
                 if (generation == null || id == null || kind == null) {
                     view.bind()
-                } else if ((purpose == "viewer" || purpose == "original") && mime != null && name != null) {
+                } else if ((rendition == "viewer" || rendition == "original") && mime != null && name != null) {
                     view.bind(source) {
                         host.withSession(generation) { session ->
-                            val preview = if (kind == "blob" && purpose == "viewer") {
+                            val preview = if (kind == "blob" && rendition == "viewer") {
                                 withMediaCancellation { token -> session.viewerPhotoPreview(id, token) }
                             } else null
                             if (preview != null) {
@@ -101,20 +102,22 @@ class RoamieCoreBridgeModule : Module() {
                             }
                         }
                     }
-                } else {
+                } else if (rendition == "thumbnail") {
                     view.bind(source) {
                         host.withSession(generation) { session ->
                             when (kind) {
                                 "local" -> media.thumbnail(id)
-                                "blob" -> when (purpose) {
-                                    "timeline" -> withMediaCancellation { token -> session.visiblePhotoThumbnail(id, token) }
-                                    "library", "selected" -> withMediaCancellation { token -> session.derivedPhotoThumbnail(id, token) }
+                                "blob" -> when (thumbnailPolicy) {
+                                    "allowOriginal" -> withMediaCancellation { token -> session.visiblePhotoThumbnail(id, token) }
+                                    "derived" -> withMediaCancellation { token -> session.derivedPhotoThumbnail(id, token) }
                                     else -> session.cachedPhotoThumbnail(id)
                                 }
                                 else -> null
                             }?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
                         }
                     }
+                } else {
+                    view.bind()
                 }
             }
             OnViewDestroys { view: NativePhotoView -> view.bind() }

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import type { PhotoIdentity, PhotoLoad, ThumbnailRequest } from '../bridge/photo';
+import type { PhotoIdentity, PhotoLoad, ThumbnailPolicy, ThumbnailRequest } from '../bridge/photo';
 
 type Preview = { source: ThumbnailRequest; ratio?: number };
 type PreviewChange = (current: Preview) => Preview;
@@ -22,9 +22,18 @@ export function bindPreview(
   const { generation, kind, id } = photo;
   const source = previous?.source;
   const samePhoto = source?.generation === generation && source.kind === kind && source.id === id;
-  if (previous && samePhoto && (allowDownload || !source.purpose)) return previous;
+  if (previous && samePhoto && (allowDownload || source.thumbnailPolicy === 'cacheOnly'))
+    return previous;
   return {
-    source: { generation, kind, id, requestId: nextRequestId(source) },
+    source: {
+      generation,
+      kind,
+      id,
+      fit: 'cover',
+      rendition: 'thumbnail',
+      thumbnailPolicy: 'cacheOnly',
+      requestId: nextRequestId(source),
+    },
     ratio: samePhoto && previous?.ratio ? previous.ratio : undefined,
   };
 }
@@ -34,12 +43,12 @@ export function bindPreview(
 export function schedulePhotoDownload(
   source: ThumbnailRequest,
   update: (change: PreviewChange) => void,
-  purpose: NonNullable<ThumbnailRequest['purpose']> = 'timeline',
+  thumbnailPolicy: Exclude<ThumbnailPolicy, 'cacheOnly'> = 'allowOriginal',
 ) {
   const timer = setTimeout(() => {
     update((current) => {
       if (current.source !== source || current.ratio) return current;
-      return { source: { ...source, purpose, requestId: nextRequestId(source) } };
+      return { source: { ...source, thumbnailPolicy, requestId: nextRequestId(source) } };
     });
   }, 200);
   return () => clearTimeout(timer);

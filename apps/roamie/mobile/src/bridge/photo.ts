@@ -24,20 +24,33 @@ export function blobPhoto(generation: string, blob: BlobInfo, fallback: string):
   };
 }
 
+// Rendering, network permission and request identity are independent.
+// Native thumbs may keep their bitmap as permission changes in the same session.
+export type ThumbnailPolicy = 'cacheOnly' | 'derived' | 'allowOriginal';
 export type ThumbnailRequest = PhotoIdentity & {
   requestId: string;
-  purpose?: 'timeline' | 'library';
+  rendition: 'thumbnail';
+  fit: 'cover' | 'contain';
+  thumbnailPolicy: ThumbnailPolicy;
 };
-export type GallerySource = PhotoIdentity & {
-  purpose: 'gallery' | 'selected';
+export type LargePhotoRequest = Photo & {
   requestId: string;
+  rendition: 'viewer' | 'original';
+  fit: 'contain';
 };
-export type PhotoSource =
-  | (PhotoIdentity & { purpose?: never })
-  | ThumbnailRequest
-  | GallerySource
-  | (Photo & { purpose: 'viewer' | 'original' });
+export type PhotoSource = ThumbnailRequest | LargePhotoRequest;
 
+export function cachedThumbnail({ generation, kind, id }: PhotoIdentity): ThumbnailRequest {
+  return {
+    generation,
+    kind,
+    id,
+    requestId: '0',
+    rendition: 'thumbnail',
+    fit: 'cover',
+    thumbnailPolicy: 'cacheOnly',
+  };
+}
 export type PhotoLoad = { width: number; height: number; requestId: string };
 
 export const NativePhoto = requireNativeView<

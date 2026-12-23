@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Photo } from '../../src/bridge/photo';
-import { loadedPage, photoPages, requestOriginal } from '../../src/media/photoPages';
+import { loadedPage, photoPages, requestOriginal, retryViewer } from '../../src/media/photoPages';
 
 const pictures: Photo[] = Array.from({ length: 10 }, (_, i) => ({
   generation: '1',
@@ -20,12 +20,12 @@ test('changing pages keeps previews and completed neighbors while bounding full 
   for (let index = 0; index < pictures.length; index++) {
     const old = pages.find((page) => page.index === index);
     assert.ok(old);
-    pages = loadedPage(pages, old.gallery, extent);
+    pages = loadedPage(pages, old.thumbnail, { ...extent, requestId: old.thumbnail.requestId });
     pages = photoPages(pictures, index, pages);
     const selected = pages.find((page) => page.index === index);
     assert.ok(selected?.viewer);
-    assert.equal(selected.gallery, old.gallery);
-    assert.deepEqual(selected.preview, extent);
+    assert.equal(selected.thumbnail, old.thumbnail);
+    assert.deepEqual(selected.thumbnailSize, extent);
     assert.equal(pages.length, 5);
     assert.equal(new Set(pages.map((page) => page.key)).size, 5);
     assert.ok(
@@ -33,10 +33,10 @@ test('changing pages keeps previews and completed neighbors while bounding full 
         (page) =>
           !page.viewer ||
           page.index === index ||
-          (!!page.image && Math.abs(page.index - index) === 1),
+          (!!page.viewerSize && Math.abs(page.index - index) === 1),
       ),
     );
-    pages = loadedPage(pages, selected.viewer, extent);
+    pages = loadedPage(pages, selected.viewer, { ...extent, requestId: selected.viewer.requestId });
     const next = photoPages(pictures, Math.max(0, index - 1), pages);
     assert.equal(next.find((page) => page.index === index)?.viewer, selected.viewer);
     assert.equal(photoPages(pictures, index, pages), pages);
@@ -47,54 +47,71 @@ test('an interrupted viewer cannot replace a newer request or another session', 
   const old = pages[0].viewer;
   assert.ok(old);
   const returned = photoPages(pictures, 0, photoPages(pictures, 1, pages));
-  assert.equal(loadedPage(returned, old, extent), returned);
+  assert.equal(loadedPage(returned, old, { ...extent, requestId: old.requestId }), returned);
   const replacement = photoPages(
     pictures.map((photo) => ({ ...photo, generation: '2' })),
     0,
     returned,
   );
-  assert.equal(loadedPage(replacement, pages[0].gallery, extent), replacement);
-  assert.equal(loadedPage(replacement, old, extent), replacement);
+  assert.equal(
+    loadedPage(replacement, pages[0].thumbnail, {
+      ...extent,
+      requestId: pages[0].thumbnail.requestId,
+    }),
+    replacement,
+  );
+  assert.equal(loadedPage(replacement, old, { ...extent, requestId: old.requestId }), replacement);
 });
 
 test('an original is explicit, cancellable on swipe, and never evicts the displayed preview', () => {
   const initial = photoPages(pictures, 0);
   const viewer = initial[0].viewer;
   assert.ok(viewer);
-  const preview = loadedPage(initial, viewer, extent);
-  const pages = requestOriginal(preview, 0, pictures[0]);
+  const preview = loadedPage(initial, viewer, { ...extent, requestId: viewer.requestId });
+  const pages = requestOriginal(preview, viewer);
   const original = pages[0].original;
   assert.ok(original);
-  const failed = loadedPage(pages, original, { width: 0, height: 0 });
+  const failed = loadedPage(pages, original, {
+    width: 0,
+    height: 0,
+    requestId: original.requestId,
+  });
   assert.equal(failed[0].viewer, viewer);
-  assert.equal(failed[0].image, preview[0].image);
-  const retry = requestOriginal(failed, 0, pictures[0]);
-  assert.equal(loadedPage(retry, original, extent), retry);
+  assert.equal(failed[0].viewerSize, preview[0].viewerSize);
+  const retry = requestOriginal(failed, viewer);
+  assert.equal(loadedPage(retry, original, { ...extent, requestId: original.requestId }), retry);
   const moved = photoPages(pictures, 1, retry);
   assert.equal(moved[0].viewer, viewer);
   assert.ok(moved.every((page) => !page.original && !page.originalSize));
-  assert.equal(loadedPage(moved, original, extent), moved);
+  assert.equal(loadedPage(moved, original, { ...extent, requestId: original.requestId }), moved);
 });
 
 test('a cache miss on a neighbor can only fetch a thumbnail after a deliberate selection', () => {
   const missing = { width: 0, height: 0 };
   const initial = photoPages(pictures, 0);
-  const waiting = photoPages(pictures, 0, loadedPage(initial, initial[1].gallery, missing));
-  assert.equal(waiting[1].gallery.purpose, 'gallery');
+  const waiting = photoPages(
+    pictures,
+    0,
+    loadedPage(initial, initial[1].thumbnail, {
+      ...missing,
+      requestId: initial[1].thumbnail.requestId,
+    }),
+  );
+  assert.equal(waiting[1].thumbnail.thumbnailPolicy, 'cacheOnly');
   const selected = photoPages(pictures, 1, waiting);
-  const request = selected[1].gallery;
-  assert.equal(request.purpose, 'selected');
-  assert.equal(selected.filter((page) => page.gallery.purpose === 'selected').length, 1);
+  const request = selected[1].thumbnail;
+  assert.equal(request.thumbnailPolicy, 'derived');
+  assert.equal(selected.filter((page) => page.thumbnail.thumbnailPolicy === 'derived').length, 1);
   assert.equal(
-    loadedPage(selected, request, { ...extent, requestId: waiting[1].gallery.requestId }),
+    loadedPage(selected, request, { ...extent, requestId: waiting[1].thumbnail.requestId }),
     selected,
   );
   const shown = loadedPage(selected, request, { ...extent, requestId: request.requestId });
-  assert.deepEqual(shown[1].preview, extent);
+  assert.deepEqual(shown[1].thumbnailSize, extent);
   const moved = photoPages(pictures, 2, shown);
-  assert.equal(moved[1].gallery.purpose, 'gallery');
-  assert.deepEqual(moved[1].preview, extent);
-  assert.equal(loadedPage(moved, request, missing), moved);
+  assert.equal(moved[1].thumbnail.thumbnailPolicy, 'cacheOnly');
+  assert.deepEqual(moved[1].thumbnailSize, extent);
+  assert.equal(loadedPage(moved, request, { ...missing, requestId: request.requestId }), moved);
   assert.equal(photoPages(pictures, 2, moved), moved);
 });
 
@@ -102,12 +119,59 @@ test('local photos and fully loaded viewers never start another network thumbnai
   const missing = { width: 0, height: 0 };
   const local = pictures.map((p) => ({ ...p, kind: 'local' as const }));
   const localPages = photoPages(local, 0);
-  const localMiss = loadedPage(localPages, localPages[0].gallery, missing);
-  assert.equal(photoPages(local, 0, localMiss)[0].gallery.purpose, 'gallery');
+  const localMiss = loadedPage(localPages, localPages[0].thumbnail, {
+    ...missing,
+    requestId: localPages[0].thumbnail.requestId,
+  });
+  assert.equal(photoPages(local, 0, localMiss)[0].thumbnail.thumbnailPolicy, 'cacheOnly');
   const initial = photoPages(pictures, 0);
   const viewer = initial[0].viewer;
   assert.ok(viewer);
-  const ready = loadedPage(initial, viewer, extent);
-  const miss = loadedPage(ready, ready[0].gallery, missing);
-  assert.equal(photoPages(pictures, 0, miss)[0].gallery.purpose, 'gallery');
+  const ready = loadedPage(initial, viewer, { ...extent, requestId: viewer.requestId });
+  const miss = loadedPage(ready, ready[0].thumbnail, {
+    ...missing,
+    requestId: ready[0].thumbnail.requestId,
+  });
+  assert.equal(photoPages(pictures, 0, miss)[0].thumbnail.thumbnailPolicy, 'cacheOnly');
+});
+
+test('a thumbnail arriving during viewer retry cannot swallow a tap or overwrite a newer result', () => {
+  const start = photoPages(pictures, 0);
+  const viewer = start[0].viewer;
+  assert.ok(viewer);
+  const failed = loadedPage(start, viewer, { width: 0, height: 0, requestId: viewer.requestId });
+  const afterThumbnail = loadedPage(failed, failed[0].thumbnail, {
+    ...extent,
+    requestId: failed[0].thumbnail.requestId,
+  });
+  assert.notEqual(afterThumbnail[0], failed[0]);
+  const retried = retryViewer(afterThumbnail, viewer);
+  const current = retried[0].viewer;
+  assert.ok(current);
+  assert.notEqual(current.requestId, viewer.requestId);
+  assert.equal(retried[0].viewerSize, undefined);
+  assert.deepEqual(retried[0].thumbnailSize, extent);
+  assert.equal(retryViewer(retried, viewer), retried);
+  assert.equal(loadedPage(retried, viewer, { ...extent, requestId: viewer.requestId }), retried);
+  assert.equal(loadedPage(retried, current, { ...extent, requestId: viewer.requestId }), retried);
+  const done = loadedPage(retried, current, { ...extent, requestId: current.requestId });
+  assert.deepEqual(done[0].viewerSize, extent);
+  assert.equal(retryViewer(done, current), done);
+});
+
+test('changing thumbnail eligibility never changes its fit or authorizes an adjacent original', () => {
+  const start = photoPages(pictures, 0);
+  const hit = loadedPage(start, start[0].thumbnail, {
+    width: 0,
+    height: 0,
+    requestId: start[0].thumbnail.requestId,
+  });
+  const active = photoPages(pictures, 0, hit);
+  assert.equal(active[0].thumbnail.thumbnailPolicy, 'derived');
+  assert.equal(active[0].thumbnail.fit, 'contain');
+  const moved = photoPages(pictures, 1, active);
+  assert.equal(moved[0].thumbnail.fit, 'contain');
+  assert.equal(moved[0].thumbnail.thumbnailPolicy, 'cacheOnly');
+  assert.ok(active[0].viewer);
+  assert.equal(requestOriginal(moved, active[0].viewer), moved);
 });

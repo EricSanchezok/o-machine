@@ -2,44 +2,62 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import type { GallerySource, Photo } from '../bridge/photo';
+import type {
+  LargePhotoRequest,
+  Photo,
+  PhotoLoad,
+  PhotoSource,
+  ThumbnailRequest,
+} from '../bridge/photo';
 import type { Extent } from './photoGeometry';
 
-type ViewerSource = Photo & { purpose: 'viewer' };
-type OriginalSource = Photo & { purpose: 'original' };
 type Page = {
   key: string;
   index: number;
-  gallery: GallerySource;
-  viewer?: ViewerSource;
-  original?: OriginalSource;
+  thumbnail: ThumbnailRequest;
+  thumbnailSize?: Extent;
+  viewer?: LargePhotoRequest;
+  viewerSize?: Extent;
+  original?: LargePhotoRequest;
   originalSize?: Extent;
-  preview?: Extent;
-  image?: Extent;
-  attempt: number;
+  revision: number;
 };
 
 export function hasSize(size?: Extent): size is Extent {
   return !!size && size.width > 0 && size.height > 0;
 }
 
-// A selection beyond the visible grid may have no cached image at all.
-// Only that page can request a thumbnail while its larger preview streams.
-// Revoke permission immediately on a page turn without unmounting the bitmap.
-function galleryBinding(page: Page, active: boolean): Page {
-  const { gallery, preview, image } = page;
-  const missing = preview !== undefined && !hasSize(preview);
-  const selected =
+// Neighbors are cache-only. A selected photo beyond the visible grid can
+// fetch its derivative after a miss, without triggering an original download.
+function thumbnailAccess(page: Page, active: boolean): Page {
+  const { thumbnail, thumbnailSize, viewerSize } = page;
+  const missing = !!thumbnailSize && !hasSize(thumbnailSize);
+  const needsDerivative =
     active &&
-    gallery.kind === 'blob' &&
-    !hasSize(image) &&
-    (missing || gallery.purpose === 'selected');
-  const purpose = selected ? 'selected' : 'gallery';
-  if (gallery.purpose === purpose) return page;
+    thumbnail.kind === 'blob' &&
+    !hasSize(viewerSize) &&
+    (missing || thumbnail.thumbnailPolicy === 'derived');
+  const thumbnailPolicy = needsDerivative ? 'derived' : 'cacheOnly';
+  if (thumbnail.thumbnailPolicy === thumbnailPolicy) return page;
+  const revision = page.revision + 1;
   return {
     ...page,
-    gallery: { ...gallery, purpose, requestId: String(Number(gallery.requestId) + 1) },
+    revision,
+    thumbnail: { ...thumbnail, thumbnailPolicy, requestId: String(revision) },
   };
+}
+
+function requestLarge(page: Page, photo: Photo, rendition: LargePhotoRequest['rendition']): Page {
+  const revision = page.revision + 1;
+  const request: LargePhotoRequest = {
+    ...photo,
+    rendition,
+    fit: 'contain',
+    requestId: String(revision),
+  };
+  return rendition === 'viewer'
+    ? { ...page, revision, viewer: request, viewerSize: undefined }
+    : { ...page, revision, original: request, originalSize: undefined };
 }
 
 // Keep at most five thumbnails, two completed neighbors and the selected viewer.
@@ -50,66 +68,67 @@ export function photoPages(photos: Photo[], index: number, previous: Page[] = []
     const { generation, kind, id } = photo;
     const key = JSON.stringify([generation, kind, id, position]);
     const cached = previous.find((page) => page.key === key);
-    const page = galleryBinding(
+    const active = position === index;
+    const page = thumbnailAccess(
       cached ?? {
         key,
         index: position,
-        gallery: { generation, kind, id, purpose: 'gallery', requestId: '0' },
-        attempt: 0,
+        revision: 0,
+        thumbnail: {
+          generation,
+          kind,
+          id,
+          rendition: 'thumbnail',
+          thumbnailPolicy: 'cacheOnly',
+          fit: 'contain',
+          requestId: '0',
+        },
       },
-      position === index,
+      active,
     );
-    if (position === index && !page.viewer) {
-      return {
-        ...page,
-        viewer: { ...photo, purpose: 'viewer' as const },
-        attempt: page.attempt + 1,
-      };
-    }
-    if (
-      position !== index &&
-      page.viewer &&
-      (!hasSize(page.image) || Math.abs(position - index) > 1)
-    ) {
+    if (active) return page.viewer ? page : requestLarge(page, photo, 'viewer');
+    if (page.viewer && (!hasSize(page.viewerSize) || Math.abs(position - index) > 1)) {
       return {
         ...page,
         viewer: undefined,
-        image: undefined,
+        viewerSize: undefined,
         original: undefined,
         originalSize: undefined,
       };
     }
-    if (position !== index && page.original) {
-      return { ...page, original: undefined, originalSize: undefined };
-    }
-    return page;
+    return page.original ? { ...page, original: undefined, originalSize: undefined } : page;
   });
   return pages.length === previous.length && pages.every((page, i) => page === previous[i])
     ? previous
     : pages;
 }
 
-// Only the active page may own an original. Leave the lower resolution
-// surfaces in place throughout a download, an error and an explicit retry.
-export function requestOriginal(pages: Page[], position: number, photo: Photo): Page[] {
-  return pages.map((page) =>
-    page.index === position
-      ? { ...page, original: { ...photo, purpose: 'original' }, originalSize: undefined }
-      : page,
-  );
+// Retry the exact failed read. A concurrent thumbnail completion can replace
+// the page, but a later viewer request must never be restarted by an old tap.
+export function retryViewer(pages: Page[], failed: LargePhotoRequest): Page[] {
+  const position = pages.findIndex((page) => page.viewer === failed);
+  if (position < 0) return pages;
+  const page = pages[position];
+  if (!page.viewerSize || hasSize(page.viewerSize)) return pages;
+  const next = pages.slice();
+  next[position] = requestLarge(page, failed, 'viewer');
+  return next;
 }
 
-export function loadedPage(
-  pages: Page[],
-  source: GallerySource | ViewerSource | OriginalSource,
-  size: Extent & { requestId?: string },
-): Page[] {
-  if ('requestId' in source && size.requestId !== undefined && size.requestId !== source.requestId)
-    return pages;
-  const slot = source.purpose === 'selected' ? 'gallery' : source.purpose;
+export function requestOriginal(pages: Page[], viewer: LargePhotoRequest): Page[] {
+  const position = pages.findIndex((page) => page.viewer === viewer);
+  if (position < 0 || !hasSize(pages[position].viewerSize)) return pages;
+  const next = pages.slice();
+  next[position] = requestLarge(pages[position], viewer, 'original');
+  return next;
+}
+
+export function loadedPage(pages: Page[], source: PhotoSource, size: PhotoLoad): Page[] {
+  if (size.requestId !== source.requestId) return pages;
+  const slot = source.rendition;
   const position = pages.findIndex((page) => page[slot] === source);
   if (position < 0) return pages;
-  const field = slot === 'gallery' ? 'preview' : slot === 'viewer' ? 'image' : 'originalSize';
+  const field = `${slot}Size` as const;
   const previous = pages[position][field];
   if (previous?.width === size.width && previous.height === size.height) return pages;
   const next = pages.slice();

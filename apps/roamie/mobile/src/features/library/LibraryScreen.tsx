@@ -259,7 +259,7 @@ function LibraryResults({
           disabled={busy}
           photo={blobPhoto(generation, item.blob, t('fileImage'))}
           square={edge}
-          surface="library"
+          thumbnailPolicy="derived"
           label={label}
           onHold={hold}
           alternatives={alternatives}

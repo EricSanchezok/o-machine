@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import Reply from 'lucide-react-native/icons/reply';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Keyboard } from 'react-native';
 import { useCallCountdown, useCallStatus } from '../../bridge/audio';
@@ -156,7 +157,19 @@ export function ChatScreen({
           )}
           selection={selection}
           onSelect={(photo) => setSelection({ ...photo, eventId: selected.event_id })}
-          reply={canReply ? () => reply(selected.event_id) : undefined}
+          primaryAction={
+            canReply
+              ? {
+                  label: t('replyToPhoto'),
+                  testID: 'reply-to-photo',
+                  icon: Reply,
+                  onPress: () => {
+                    setSelection(undefined);
+                    reply(selected.event_id);
+                  },
+                }
+              : undefined
+          }
           dismiss={() => setSelection(undefined)}
         />
       )}

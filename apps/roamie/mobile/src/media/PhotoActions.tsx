@@ -9,8 +9,6 @@ import Download from 'lucide-react-native/icons/download';
 import ExternalLink from 'lucide-react-native/icons/external-link';
 import ImageIcon from 'lucide-react-native/icons/image';
 import Maximize from 'lucide-react-native/icons/maximize';
-import MessageCircle from 'lucide-react-native/icons/message-circle';
-import Paperclip from 'lucide-react-native/icons/paperclip';
 import Share from 'lucide-react-native/icons/share';
 import { ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import Animated, { FadeInDown } from 'react-native-reanimated';
@@ -18,12 +16,20 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { native } from '../bridge/client';
 import { useCommand } from '../bridge/operations';
 import type { Photo } from '../bridge/photo';
+import type { Glyph } from '../design/glyphs';
 import { Action } from '../design/primitives/Action';
 import { OverlayBackdrop } from '../design/primitives/Overlay';
 import { useTheme } from '../design/Theme';
 import { motion, radius, size, space } from '../design/tokens';
 import { useLanguage } from '../i18n/Language';
 import { PhotoTile } from './PhotoTile';
+
+export type PhotoAction = {
+  label: string;
+  testID: string;
+  icon: Glyph;
+  onPress: () => void;
+};
 
 // Limit the strip to nearby, cache-only previews even in a large album.
 export function PhotoStrip({
@@ -107,15 +113,13 @@ export function PhotoActions({
   photo,
   loaded,
   loadOriginal,
-  useInChat,
-  showInChat,
+  menuActions,
   dismiss,
 }: {
   photo: Photo;
   loaded: boolean;
   loadOriginal?: () => void;
-  useInChat?: () => void;
-  showInChat?: () => void;
+  menuActions?: readonly PhotoAction[];
   dismiss: () => void;
 }) {
   const { t } = useLanguage();
@@ -173,24 +177,14 @@ export function PhotoActions({
                 style={{ justifyContent: 'flex-start', backgroundColor: undefined }}
               />
             )}
-            {useInChat && (
+            {menuActions?.map((action) => (
               <Action
+                key={action.testID}
+                {...action}
                 tone="viewer"
-                icon={Paperclip}
-                label={t('useInChat')}
-                onPress={useInChat}
                 style={{ justifyContent: 'flex-start', backgroundColor: undefined }}
               />
-            )}
-            {showInChat && (
-              <Action
-                tone="viewer"
-                icon={MessageCircle}
-                label={t('showInChat')}
-                onPress={showInChat}
-                style={{ justifyContent: 'flex-start', backgroundColor: undefined }}
-              />
-            )}
+            ))}
             {loaded && (
               <>
                 <Action

@@ -131,13 +131,15 @@ for (const [platform, source] of [
       [...(source + view).matchAll(/source\?(?:\.get\(|\[)"(\w+)"/g)].map((match) => match[1]),
     );
     assert.deepEqual([...keys].sort(), [
+      'fit',
       'generation',
       'id',
       'kind',
       'mime',
       'name',
-      'purpose',
+      'rendition',
       'requestId',
+      'thumbnailPolicy',
     ]);
     for (const key of keys) assert.match(declaration, new RegExp(`\\b${key}\\??:`));
     const emitted = [...view.matchAll(/"(\w+)"(?:\s+to\s+|:\s+)/g)].map((match) => match[1]);

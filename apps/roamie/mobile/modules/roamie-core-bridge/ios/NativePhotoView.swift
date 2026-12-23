@@ -18,12 +18,11 @@ class NativePhotoView: ExpoView {
         let previous = self.source
         self.source = source
         self.load = load
-        let purpose = source?["purpose"]
-        image.contentMode = purpose == "viewer" || purpose == "original" || purpose == "gallery" || purpose == "selected" ? .scaleAspectFit : .scaleAspectFill
+        image.contentMode = source?["fit"] == "contain" ? .scaleAspectFit : .scaleAspectFill
         // A permission change only replaces the loader for future attachments.
         // Never carry a displayed image across a change of session or photo.
         if let displayed = image.image, let source, let previous,
-           source["requestId"] != nil, previous["requestId"] != nil,
+           source["rendition"] == "thumbnail", previous["rendition"] == "thumbnail",
            source["generation"] == previous["generation"], source["kind"] == previous["kind"],
            source["id"] == previous["id"] {
             report(displayed)
@@ -47,9 +46,9 @@ class NativePhotoView: ExpoView {
         image.frame = bounds
     }
 
-    private func report(_ thumbnail: UIImage?) {
+    private func report(_ bitmap: UIImage?) {
         onPhotoLoad([
-            "width": thumbnail?.size.width ?? 0, "height": thumbnail?.size.height ?? 0,
+            "width": bitmap?.size.width ?? 0, "height": bitmap?.size.height ?? 0,
             "requestId": source?["requestId"] ?? "",
         ])
     }
@@ -59,10 +58,10 @@ class NativePhotoView: ExpoView {
         image.image = nil
         guard window != nil, let load else { return }
         loading = Task { [weak self] in
-            let thumbnail = try? await load()
+            let bitmap = try? await load()
             guard let self, !Task.isCancelled else { return }
-            image.image = thumbnail
-            report(thumbnail)
+            image.image = bitmap
+            report(bitmap)
         }
     }
 }
