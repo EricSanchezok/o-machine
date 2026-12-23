@@ -9,6 +9,7 @@ mod chat_and_blobs;
 mod harness;
 mod machine_and_session;
 mod oracle;
+mod preview_cache;
 mod workspace_sidecar;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

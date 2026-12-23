@@ -7,10 +7,17 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::{
+    extract::Request,
+    middleware::{self, Next},
+};
 use gateway::{ClientConfig, CreatePairingRequest, GatewayServer, OMachineClient, ServerConfig};
 use kernel::gateway::TokenPolicy;
 use kernel::oracle::{FinishReason, InferDelta, InferOutcome, InferRequest, ModelSpec, Oracle};
@@ -244,6 +251,17 @@ impl HomieTestRig {
     }
 
     pub(crate) async fn with_additional_endpoints(additional: Vec<String>) -> TestResult<Self> {
+        Self::start_server(additional, None).await
+    }
+
+    pub(crate) async fn counting_blob_reads(requests: Arc<AtomicUsize>) -> TestResult<Self> {
+        Self::start_server(Vec::new(), Some(requests)).await
+    }
+
+    async fn start_server(
+        additional: Vec<String>,
+        reads: Option<Arc<AtomicUsize>>,
+    ) -> TestResult<Self> {
         let oracle = Arc::new(ScriptedOracle::default());
         let deps =
             StorageBundle::in_memory().into_kernel_deps(Arc::clone(&oracle) as Arc<dyn Oracle>);
@@ -279,7 +297,23 @@ impl HomieTestRig {
 
         let server = GatewayServer::new(Arc::clone(&kernel), ServerConfig::default());
         let serve_handle = server.clone();
-        let server_task = tokio::spawn(async move { serve_handle.serve_listener(listener).await });
+        let server_task = tokio::spawn(async move {
+            let Some(counter) = reads else {
+                return serve_handle.serve_listener(listener).await;
+            };
+            let router = serve_handle.router().layer(middleware::from_fn(
+                move |req: Request, next: Next| {
+                    if matches!(req.method().as_str(), "HEAD" | "GET")
+                        && req.uri().path().starts_with("/v1/blobs/")
+                    {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    async move { next.run(req).await }
+                },
+            ));
+            axum::serve(listener, router).await?;
+            Ok(())
+        });
 
         Ok(Self {
             kernel,

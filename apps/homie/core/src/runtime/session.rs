@@ -38,6 +38,7 @@ pub(crate) struct ActiveSession {
     pub(crate) allow_insecure_http: bool,
     pub(crate) client: OMachineClient,
     pub(crate) blob_urls: super::SessionBlobUrls,
+    pub(super) previews: Arc<super::blob::SessionPreviews>,
     pub(crate) data_tx: mpsc::Sender<DataClientFrame>,
     pub(crate) cancel: CancelToken,
 }
@@ -127,6 +128,7 @@ pub(crate) fn prepare_session(
             allow_insecure_http: loaded.profile.allow_insecure_http,
             client,
             blob_urls: super::SessionBlobUrls::default(),
+            previews: Arc::default(),
             data_tx,
             cancel,
         },

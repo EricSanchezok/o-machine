@@ -31,6 +31,7 @@ const MAX_STAGED_BLOB_UPLOADS: usize = 128;
 
 mod filenames;
 mod native_cache;
+mod previews;
 mod protocol;
 mod transfer;
 mod upload;
@@ -41,6 +42,7 @@ pub use filenames::{
     is_macos_package_bundle, is_safe_native_open_extension, sanitize_download_filename,
 };
 pub use native_cache::prune_blob_cache_dir;
+pub(super) use previews::SessionPreviews;
 pub(super) use protocol::is_local_attachment_url;
 pub use protocol::{
     ProtocolBlobResponse, ProtocolByteRangeOutcome, SessionBlobUrls, parse_protocol_blob_id,

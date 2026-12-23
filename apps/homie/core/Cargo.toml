@@ -36,6 +36,7 @@ ts-rs.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 async-trait.workspace = true
 gateway = { path = "../../../crates/gateway", features = ["server", "client"] }
 kernel = { path = "../../../crates/kernel" }

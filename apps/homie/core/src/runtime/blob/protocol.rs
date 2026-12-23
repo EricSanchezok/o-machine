@@ -40,21 +40,10 @@ struct LocalBlobHandle {
 /// Resolves attachment URLs for one paired session. A new session owns a separate handle table.
 /// Capture this handle before requesting a presign receipt so a late reply cannot bind a URL
 /// to another machine.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SessionBlobUrls {
-    handles: Arc<Mutex<HashMap<String, LocalBlobHandle>>>,
-    thumbnails: Arc<tokio::sync::Semaphore>,
-    viewers: Arc<tokio::sync::Semaphore>,
-}
-
-impl Default for SessionBlobUrls {
-    fn default() -> Self {
-        Self {
-            handles: Arc::default(),
-            thumbnails: Arc::new(tokio::sync::Semaphore::new(3)),
-            viewers: Arc::new(tokio::sync::Semaphore::new(2)),
-        }
-    }
+    originals: Arc<Mutex<HashMap<String, LocalBlobHandle>>>,
+    previews: Arc<Mutex<HashMap<String, LocalBlobHandle>>>,
 }
 
 impl SessionBlobUrls {
@@ -68,11 +57,27 @@ impl SessionBlobUrls {
     }
 
     fn issue(&self, id: &BlobId, rendition: Rendition, expires_at_ms: i64) -> String {
-        let mut handles = self
-            .handles
+        let pool = match rendition {
+            Rendition::Original => &self.originals,
+            Rendition::Preview(_) => &self.previews,
+        };
+        let mut handles = pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
+        let origin = local_blob_protocol_origin();
+        // A repeated tile can keep its existing local grant. Original receipts
+        // always retain their independent lifetimes, including forced renewal.
+        if matches!(rendition, Rendition::Preview(_))
+            && let Some((handle, _)) = handles.iter().find(|(_, grant)| {
+                &grant.id == id
+                    && grant.rendition == rendition
+                    && grant.deadline > now + Duration::from_secs(10)
+                    && grant.expires_at_ms > now_epoch_ms().saturating_add(10_000)
+            })
+        {
+            return format!("{origin}{PROTOCOL_BLOB_PATH_PREFIX}{id}?handle={handle}");
+        }
         // Keep the latest entries after expiry so a retry can still prove its session and blob.
         if handles.len() >= MAX_LOCAL_HANDLES
             && let Some(oldest) = handles
@@ -92,12 +97,11 @@ impl SessionBlobUrls {
                 deadline: now + Duration::from_secs(super::DEFAULT_PRESIGN_TTL_SECS),
             },
         );
-        let origin = local_blob_protocol_origin();
         format!("{origin}{PROTOCOL_BLOB_PATH_PREFIX}{id}?handle={handle}")
     }
 
     pub(super) fn issued_for(&self, handle: &str, id: &BlobId) -> bool {
-        self.handles
+        self.originals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(handle)
@@ -111,16 +115,19 @@ impl SessionBlobUrls {
     }
 
     fn authorize(&self, handle: &str, id: &BlobId) -> Option<Rendition> {
-        self.handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(handle)
-            .filter(|grant| {
-                &grant.id == id
-                    && grant.deadline > Instant::now()
-                    && grant.expires_at_ms > now_epoch_ms()
+        [&self.originals, &self.previews]
+            .into_iter()
+            .find_map(|pool| {
+                pool.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(handle)
+                    .filter(|grant| {
+                        &grant.id == id
+                            && grant.deadline > Instant::now()
+                            && grant.expires_at_ms > now_epoch_ms()
+                    })
+                    .map(|grant| grant.rendition)
             })
-            .map(|grant| grant.rendition)
     }
 }
 
@@ -308,14 +315,14 @@ impl HomieRuntime {
         if !proto::id::is_valid_sha256_digest(id.as_str()) {
             return Err(HomieError::InvalidArgument("invalid preview source".into()));
         }
-        let kind = match input.size {
+        let size = match input.size {
             PreviewSize::Thumbnail => BlobPreview::Thumbnail,
             PreviewSize::Viewer => BlobPreview::Viewer,
         };
         let expiry = now_epoch_ms().saturating_add_unsigned(super::DEFAULT_PRESIGN_TTL_SECS * 1000);
         Ok(session
             .blob_urls
-            .issue(&id, Rendition::Preview(kind), expiry))
+            .issue(&id, Rendition::Preview(size), expiry))
     }
 
     /// Captures the current session's attachment resolver for native renderers.
@@ -377,18 +384,32 @@ impl HomieRuntime {
                 Rendition::Original => {
                     fetch_from_gateway(&session.client, &blob_id, is_head, range_header).await
                 }
-                Rendition::Preview(kind) => {
-                    let slots = match kind {
-                        BlobPreview::Thumbnail => &session.blob_urls.thumbnails,
-                        BlobPreview::Viewer => &session.blob_urls.viewers,
-                    };
-                    let Ok(_slot) = slots.acquire().await else {
-                        return ProtocolBlobResponse::error(503, "media unavailable");
-                    };
-                    if session.blob_urls.authorize(handle, &blob_id) != Some(rendition) {
+                Rendition::Preview(size) => {
+                    let authorized =
+                        || session.blob_urls.authorize(handle, &blob_id) == Some(rendition);
+                    let image = session
+                        .previews
+                        .read(&session.client, &blob_id, size, authorized)
+                        .await;
+                    if !authorized() {
                         return ProtocolBlobResponse::error(403, "preview expired");
                     }
-                    fetch_preview(&session.client, &blob_id, kind).await
+                    match image {
+                        Ok(Some(image)) => ProtocolBlobResponse {
+                            status: 200,
+                            content_type: image.mime,
+                            content_range: None,
+                            content_length: Some(image.bytes.len() as u64),
+                            accept_ranges: false,
+                            body: if is_head {
+                                Vec::new()
+                            } else {
+                                Vec::from(image.bytes)
+                            },
+                        },
+                        Ok(None) => ProtocolBlobResponse::error(404, "preview unavailable"),
+                        Err(error) => map_protocol_gateway_error(&error),
+                    }
                 }
             }
         };
@@ -396,48 +417,6 @@ impl HomieRuntime {
             Some(response) if self.shared.is_current_session(session.generation) => response,
             _ => ProtocolBlobResponse::error(403, "attachment session has ended"),
         }
-    }
-}
-
-// Never interpret an old server's original-file response as a preview. Verify
-// encoded bounds in the SDK and the advertised pixel bounds before WebView decode.
-async fn fetch_preview(
-    client: &OMachineClient,
-    id: &BlobId,
-    kind: BlobPreview,
-) -> ProtocolBlobResponse {
-    let blobs = client.blobs();
-    let unavailable = || ProtocolBlobResponse::error(404, "preview unavailable");
-    match blobs.inspect(id).await {
-        Ok(info) if info.supports_previews => {}
-        Ok(_) => return unavailable(),
-        Err(error) => return map_protocol_gateway_error(&error),
-    }
-    let image = match blobs.download_preview(id, kind).await {
-        Ok(Some(data)) => data,
-        Ok(None) => return unavailable(),
-        Err(error) => return map_protocol_gateway_error(&error),
-    };
-    let format = match image.mime.as_str() {
-        "image/png" => image::ImageFormat::Png,
-        "image/jpeg" => image::ImageFormat::Jpeg,
-        _ => return unavailable(),
-    };
-    let reader = image::ImageReader::with_format(std::io::Cursor::new(&image.bytes), format);
-    let limit = 1..=kind.max_edge();
-    if !reader
-        .into_dimensions()
-        .is_ok_and(|(width, height)| limit.contains(&width) && limit.contains(&height))
-    {
-        return unavailable();
-    }
-    ProtocolBlobResponse {
-        status: 200,
-        content_type: image.mime,
-        content_range: None,
-        content_length: Some(image.bytes.len() as u64),
-        accept_ranges: false,
-        body: image.bytes.to_vec(),
     }
 }
 

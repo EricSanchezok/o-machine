@@ -3813,6 +3813,7 @@ name = "o-machine-homie-core"
 version = "0.1.4"
 dependencies = [
  "async-trait",
+ "axum",
  "bytes",
  "gateway",
  "host",
