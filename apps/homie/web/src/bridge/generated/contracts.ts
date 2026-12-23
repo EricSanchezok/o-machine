@@ -268,7 +268,11 @@ export type ChatPart = { "type": "text",
 /**
  * UTF-8 Markdown content.
  */
-text: string, } | { "type": "attachment",
+text: string, } | { "type": "presentation",
+/**
+ * Content address of the presentation document.
+ */
+documentId: string, } | { "type": "attachment",
 /**
  * Content-addressed blob identifier.
  */

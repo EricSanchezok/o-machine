@@ -4,6 +4,24 @@
 
 // Keep each pair together. The gate verifies matching interpolation parameters.
 export const messages = {
+  // Interactive answers
+  answerUnavailable: ['Couldn’t open this view', '暂时无法打开'],
+  answerChanged: ['Reload to see the latest values', '重新加载以查看最新内容'],
+  answerContinue: ['Continue in chat', '继续聊'],
+  answerDraftFull: ['Edit your draft before adding more.', '请先整理一下当前草稿。'],
+  answerReset: ['Reset', '重置'],
+  answerEmpty: ['No matching data', '没有匹配的数据'],
+  answerRowCount: ['Showing {shown} of {total}', '已显示 {shown} 条，共 {total} 条'],
+  answerDecrease: ['Decrease {name}', '减少{name}'],
+  answerIncrease: ['Increase {name}', '增加{name}'],
+  answerText: ['Enter text', '输入内容'],
+  answerNumber: ['Enter a number', '输入数字'],
+  answerRange: ['Enter a value within the range', '请输入范围内的数值'],
+  answerReviewTask: ['Review task', '查看待办'],
+  answerConfirmTask: ['Mark this task as done?', '将这项待办标为完成？'],
+  answerCompleteTask: ['Mark as done', '标为完成'],
+  answerTaskDone: ['Task completed', '已完成'],
+  answerTaskUnavailable: ['Check the latest task in your list.', '请在待办清单中查看最新状态。'],
   // Navigation and actions
   appName: ['Roamie', 'Roamie'],
   back: ['Back', '返回'],

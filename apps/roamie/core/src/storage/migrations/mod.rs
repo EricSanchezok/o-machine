@@ -26,6 +26,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0006_progress.sql"),
     include_str!("sql/0007_pairing_denials.sql"),
     include_str!("sql/0008_attachments.sql"),
+    include_str!("sql/0009_answer_choices.sql"),
 ];
 
 pub(super) fn initialize(connection: &mut Connection, path: &Path) -> StorageResult<()> {
@@ -115,6 +116,9 @@ fn validate_schema(connection: &Connection, version: usize) -> StorageResult<()>
             "message_attachments",
             "attachment_backfill",
         ]);
+    }
+    if version >= 9 {
+        required.push("answer_choices");
     }
     let mut query = connection
         .prepare("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)")?;

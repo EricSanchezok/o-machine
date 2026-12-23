@@ -8,6 +8,8 @@
 //! (`machines.toml`) strictly from `0600` zeroized bearer secrets (`tokens/*.token`), kept 100%
 //! self-contained inside `apps/homie/core` with zero modifications to `crates/sdk` or `apps/cli`.
 
+mod answers;
+pub(crate) use answers::AnswerScope;
 pub mod machines;
 pub mod settings;
 
@@ -84,11 +86,21 @@ impl HomieStore {
         machines::write_token_file(&self.layout, &token_path, token)?;
 
         let mut cfg = self.load_machines()?;
-        cfg.machines.insert(valid.clone(), profile);
+        let previous = cfg.machines.insert(valid.clone(), profile);
         if make_active || cfg.active.is_none() {
             cfg.active = Some(valid.clone());
         }
         machines::save_machines_config(&self.layout, &cfg)?;
+        if let Some(old) = previous {
+            let scope = AnswerScope::for_pairing(&valid, &old);
+            if cfg
+                .machines
+                .get(&valid)
+                .is_some_and(|new| scope != AnswerScope::for_pairing(&valid, new))
+            {
+                self.remove_answer_choices(&scope)?;
+            }
+        }
         Ok(valid)
     }
 
@@ -139,9 +151,9 @@ impl HomieStore {
     pub fn remove_machine(&self, name: &str) -> Result<Option<String>> {
         let valid = validate_machine_name(name)?;
         let mut cfg = self.load_machines()?;
-        if cfg.machines.remove(valid).is_none() {
+        let Some(profile) = cfg.machines.remove(valid) else {
             return Err(HomieError::NotFound(format!("paired machine '{valid}'")));
-        }
+        };
         if cfg.active.as_deref() == Some(valid) {
             cfg.active = cfg.machines.keys().next().cloned();
         }
@@ -151,6 +163,7 @@ impl HomieStore {
         let ws_token_path = machines::workspace_token_file_path(&self.layout, valid)?;
         machines::delete_token_file_if_exists(&token_path)?;
         machines::delete_token_file_if_exists(&ws_token_path)?;
+        self.remove_answer_choices(&AnswerScope::for_pairing(valid, &profile))?;
         Ok(cfg.active)
     }
 

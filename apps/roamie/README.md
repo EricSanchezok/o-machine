@@ -96,6 +96,10 @@ Pass the original `MessageReference` in `SendMessageInput.reply_to`. Use a row's
 
 For an explicit read of another device, call `other_channels` and pass a returned entry to `read_only_page`. Start with `None` and a limit of 1 through 1000. Continue with `next_before` until it is absent. Keep the returned channel identity with its messages and discard the view on a session change. Other channels require Control access. They have no local delivery keys and never feed the paired conversation, speech or cancellation.
 
+#### Interactive answers
+
+[Interactive answers](../../extensions/ui/README.md) open in the visible conversation on a Control-enabled pairing. Roamie renders native controls in the main channel and Bot thread. A prepared card can work through network loss. Local choices are stored in the pairing database. Continue adds text to the current draft and leaves it editable. Reviewing a task requires a live connection.
+
 #### Compose and transfer attachments
 
 Select up to eight attachments in a new draft, counting both uploads and references to synchronized history. Pass original files directly to `enqueue`. For a photo, first call [`prepare_photo`](core/src/runtime/image_compress.rs) and enqueue its returned attachment with the original local IDs. The runtime serializes decoding off the executor thread. JPEG, PNG and WebP stills can be reduced toward 1 MiB and a 2048 pixel long edge. A smaller result preserves orientation, retains transparency with PNG and updates the MIME type and filename. A converted photo with an empty filename stem uses `photo` as the stem. An absent name stays absent. Animations, unsupported formats, uncertain decodes and unhelpful conversions keep their bytes. Inputs above 20 MiB bypass conversion. The upload limit still applies. Original bytes can contain location metadata.

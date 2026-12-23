@@ -25,6 +25,12 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    fs: {
+      allow: [
+        import.meta.dirname,
+        path.resolve(import.meta.dirname, '../../../extensions/ui/client'),
+      ],
+    },
     watch: {
       ignored: ['**/desktop/**', '**/core/**', '**/target/**'],
     },

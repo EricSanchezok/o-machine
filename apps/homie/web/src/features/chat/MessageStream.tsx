@@ -43,6 +43,7 @@ import {
 } from '@/design/motion';
 import { ScrollArea } from '@/design/primitives';
 import { formatMessageOrigin, UserMessageContent } from '@/design/UserMessageContent';
+import { MessageAnswer } from '@/features/answers/MessageAnswer';
 
 const MAX_QUOTE_PREVIEW_CHARS = 44;
 
@@ -363,7 +364,7 @@ function AssistantMessageBubble({
   for (const part of parts) {
     if (part.type === 'attachment') {
       attachments.push(part);
-    } else if (part.text.length > 0) {
+    } else if (part.type === 'text' && part.text.length > 0) {
       texts.push(part.text);
     }
   }
@@ -492,6 +493,7 @@ function MessageItem({
           />
         </div>
 
+        <MessageAnswer message={message} />
         {message.delivery.state === 'failed' ? (
           <div className="inline-flex max-w-[80%] items-center gap-1 pr-1 text-2xs text-err">
             <WarningIcon className="h-3 w-3 shrink-0" />
@@ -560,6 +562,7 @@ function MessageItem({
         ) : null}
       </div>
 
+      <MessageAnswer message={message} />
       {message.interrupted ? (
         <span className="mt-1 block pl-1 text-2xs text-muted select-none">已中止</span>
       ) : null}

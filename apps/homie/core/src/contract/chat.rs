@@ -63,6 +63,11 @@ pub enum ChatPart {
         /// UTF-8 Markdown content.
         text: String,
     },
+    /// A complete interactive answer. Resources are fetched only by the native runtime.
+    Presentation {
+        /// Content address of the presentation document.
+        document_id: String,
+    },
     /// Media or file attachment referencing `BlobStore` (resolved via `blob.presign` tickets).
     Attachment {
         /// Content-addressed blob identifier.

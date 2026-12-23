@@ -6,6 +6,7 @@
 //! (`machine`, `chat`, `bot`, `extension`, `workspace`, `avatar`, `settings`, `telemetry`,
 //! `oracle`, `blob`) and reactive [`HomieEvent`] broadcast streams.
 
+mod answers;
 mod attachments;
 mod avatar;
 mod blob;
@@ -649,6 +650,16 @@ impl HomieRuntime {
             || session.cancel.is_cancelled()
         {
             return Err(HomieError::NotConnected);
+        }
+        Ok(session)
+    }
+
+    fn control_session(&self, expected: Option<&str>) -> Result<ActiveSession> {
+        let session = self.bound_session(expected)?;
+        if !session.planes.control {
+            return Err(HomieError::InvalidArgument(
+                "This operation requires Control access".into(),
+            ));
         }
         Ok(session)
     }

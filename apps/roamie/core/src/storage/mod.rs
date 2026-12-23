@@ -6,6 +6,7 @@
 //! The domain never opens a database or accesses platform credentials.
 
 mod access;
+mod answer_choices;
 mod attachment_repo;
 mod bot_repo;
 mod codec;

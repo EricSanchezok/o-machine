@@ -210,7 +210,15 @@ fn v7_backfill_survives_restart_and_continues_past_the_live_window() -> TestResu
     store.commit_history_page(&mut session, None, page, false, &id)?;
     drop(store);
     let db = Connection::open(database_path(root.path()))?;
-    db.execute_batch("DROP TABLE message_attachments; DROP TABLE attachment_sources; DROP TABLE attachment_backfill; PRAGMA user_version=7;")?;
+    // Reconstruct the v7 database from a populated device. Remove every
+    // post-v7 table before replaying the real forward-only migrations.
+    db.execute_batch(
+        "DROP TABLE answer_choices;
+         DROP TABLE message_attachments;
+         DROP TABLE attachment_sources;
+         DROP TABLE attachment_backfill;
+         PRAGMA user_version=7;",
+    )?;
     let mut store = LocalStore::open(&dirs)?;
     let newest = read(&mut store, &pairing, &AttachmentQuery::default(), 10)?;
     assert_eq!(newest.items[0].position.event_id.get(), 150);

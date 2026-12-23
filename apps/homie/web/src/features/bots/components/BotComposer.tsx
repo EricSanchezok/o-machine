@@ -2,8 +2,10 @@ import { motion } from 'motion/react';
 import {
   type FormEvent,
   type KeyboardEvent,
+  type Ref,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -31,6 +33,7 @@ import {
 import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
 import { SPRING_SNAPPY } from '@/design/motion';
 import { IconButton, Popover } from '@/design/primitives';
+import type { ReplyEditor } from '@/features/answers/MessageAnswer';
 import {
   botDraftKey,
   newBotDraftKey,
@@ -44,6 +47,7 @@ import {
 import type { WorkspaceNodeInfo, WorkspaceProject } from '@/features/workspace/projects';
 
 export interface BotComposerProps {
+  ref?: Ref<ReplyEditor>;
   /** `true` when composing the initial message of a new unsaved Bot draft. */
   isDraft: boolean;
   /** Active Bot detail when chatting in an existing thread; `null` for draft or while loading. */
@@ -62,7 +66,7 @@ function compactModelLabel(model: string | null, fallbackLabel: string): string 
  * IME-safe multimodal composer for specialist Bots (instant draft spawn & live thread talk)
  * with Codex-style inline Project (draft), Model, and Reasoning Effort pills and persisted drafts.
  */
-export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerProps) {
+export function BotComposer({ ref, isDraft, detail, nodes, projects }: BotComposerProps) {
   const connection = useHomieStore((s) => s.machine.connection);
   const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const oracle = useHomieStore((s) => s.oracle);
@@ -116,6 +120,17 @@ export function BotComposer({ isDraft, detail, nodes, projects }: BotComposerPro
   const isArchived = !isDraft && detail?.status === 'closed';
   const running = !isDraft && detail?.status === 'running';
   const loadingThread = !isDraft && detail === null;
+  useImperativeHandle(
+    ref,
+    () => ({
+      append(message: string) {
+        if (sending || isDraft || isArchived || loadingThread) return;
+        setDraftText(draftKey, draft ? `${draft}\n${message}` : message);
+        textareaRef.current?.focus();
+      },
+    }),
+    [draft, draftKey, isArchived, isDraft, loadingThread, sending, setDraftText],
+  );
 
   const currentModel = isDraft ? draftModel : (detail?.model ?? null);
   const currentEffort = isDraft ? draftReasoningEffort : (detail?.reasoningEffort ?? null);

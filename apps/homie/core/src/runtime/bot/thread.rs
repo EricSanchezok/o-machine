@@ -1067,7 +1067,13 @@ fn project_parts(
                     presigned_url: presign_lookup(id.as_str()),
                 });
             }
-            Part::Data { .. } => {}
+            Part::Data { .. } => {
+                if let Some(document_id) = om_ext_ui::contract::document_id(part) {
+                    out.push(ChatPart::Presentation {
+                        document_id: document_id.to_string(),
+                    });
+                }
+            }
         }
     }
     out

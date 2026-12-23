@@ -7,6 +7,7 @@ mod blob_protocol;
 mod bots_and_extensions;
 mod chat_and_blobs;
 mod harness;
+mod interactive_answers;
 mod machine_and_session;
 mod oracle;
 mod preview_cache;

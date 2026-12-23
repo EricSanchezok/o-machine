@@ -211,6 +211,7 @@ pub enum ChatPart {
     Text { text: String },
     Blob { blob: UploadedBlob },
     Unsupported,
+    Presentation { document_id: String },
 }
 
 impl From<chat::ChatPart> for ChatPart {
@@ -219,6 +220,9 @@ impl From<chat::ChatPart> for ChatPart {
             chat::ChatPart::Text { text } => Self::Text { text },
             chat::ChatPart::Blob { blob } => Self::Blob { blob: blob.into() },
             chat::ChatPart::Unsupported => Self::Unsupported,
+            chat::ChatPart::Presentation { document_id } => Self::Presentation {
+                document_id: document_id.to_string(),
+            },
         }
     }
 }

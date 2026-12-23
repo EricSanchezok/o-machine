@@ -14,7 +14,10 @@ use o_machine_roamie_core::{
         chat::MessageReference,
         identifiers::{ChannelEventId, LocalAttachmentId, LocalMessageId, TurnId},
     },
-    runtime::{ModelSlot, RuntimeResult, ServiceOperation, SessionHandle as Session, UploadId},
+    runtime::{
+        AnswerRequest, CompletionReview, CompletionTarget, ModelSlot, RuntimeResult,
+        ServiceOperation, SessionHandle as Session, UploadId,
+    },
 };
 use proto::{
     SourceId,
@@ -26,6 +29,15 @@ use serde_json::json;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum ScreenAction {
+    ReviewTodo {
+        target: CompletionTarget,
+    },
+    ConfirmTodo {
+        review: CompletionReview,
+    },
+    InteractiveAnswer {
+        request: AnswerRequest,
+    },
     Attachments {
         query: AttachmentQuery,
     },
@@ -115,6 +127,14 @@ impl ScreenAction {
                         .change_shared_voice(namespace, revision, voice, synthesis_speed)
                         .await?,
                 )
+            }
+            Self::ReviewTodo { target } => encode(&session.review_todo(target).await?),
+            Self::ConfirmTodo { review } => {
+                session.confirm_todo(review).await?;
+                encode(&())
+            }
+            Self::InteractiveAnswer { request } => {
+                encode(&session.interactive_answer(request).await?)
             }
             Self::Attachments { query } => encode(&session.attachments(query, 36).await?),
             Self::EarlierMessages { before } => encode(&session.load_earlier(before, 50).await?),

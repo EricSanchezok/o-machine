@@ -2,8 +2,10 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   type FormEvent,
   type KeyboardEvent,
+  type Ref,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useMemo,
   useRef,
   useState,
@@ -31,15 +33,18 @@ import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
 import { useTypingSignal } from '@/design/useTypingSignal';
+import type { ReplyEditor } from '@/features/answers/MessageAnswer';
 import type { ChatReplyTarget } from '@/features/chat/MessageStream';
 
 export interface ChatComposerProps {
+  ref?: Ref<ReplyEditor>;
   replyTarget: ChatReplyTarget | null;
   onOpenLibrary?: () => void;
   onClearReplyTarget: () => void;
 }
 
 export function ChatComposer({
+  ref,
   replyTarget,
   onOpenLibrary,
   onClearReplyTarget,
@@ -125,12 +130,24 @@ export function ChatComposer({
   }, [addFiles]);
 
   // Auto-grow textarea cleanly up to 5 lines.
-  const adjustHeight = () => {
+  const adjustHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
-  };
+  }, []);
+  useImperativeHandle(
+    ref,
+    () => ({
+      append(message: string) {
+        if (sending) return;
+        setDraft((previous) => (previous ? `${previous}\n${message}` : message));
+        textareaRef.current?.focus();
+        requestAnimationFrame(adjustHeight);
+      },
+    }),
+    [adjustHeight, sending],
+  );
 
   function handleRemoveUpload(uploadId: string) {
     void cancelBlobUpload(uploadId).catch((err) => toast.error(formatBridgeError(err)));

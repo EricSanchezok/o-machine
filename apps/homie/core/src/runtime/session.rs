@@ -39,6 +39,8 @@ pub(crate) struct ActiveSession {
     pub(crate) client: OMachineClient,
     pub(crate) blob_urls: super::SessionBlobUrls,
     pub(super) previews: Arc<super::blob::SessionPreviews>,
+    pub(super) answers: Arc<om_ext_ui::client::AnswerSession>,
+    pub(super) choice_scope: crate::store::AnswerScope,
     pub(crate) data_tx: mpsc::Sender<DataClientFrame>,
     pub(crate) cancel: CancelToken,
 }
@@ -66,6 +68,9 @@ pub(crate) fn build_client_for_machine(
         loaded.profile.endpoints.clone(),
         loaded.token.as_str().to_owned(),
     );
+    if loaded.profile.planes.control {
+        cfg.presentation_formats = om_ext_ui::contract::formats();
+    }
     cfg.expected_machine_id
         .clone_from(&loaded.profile.machine_id);
     cfg.allow_insecure_http = loaded.profile.allow_insecure_http;
@@ -129,6 +134,8 @@ pub(crate) fn prepare_session(
             client,
             blob_urls: super::SessionBlobUrls::default(),
             previews: Arc::default(),
+            answers: Arc::default(),
+            choice_scope: crate::store::AnswerScope::for_pairing(&loaded.name, &loaded.profile),
             data_tx,
             cancel,
         },

@@ -42,6 +42,8 @@ pub const CMD_CHAT_CANCEL: &str = "homie_chat_cancel";
 pub const CMD_CHAT_LOAD_HISTORY: &str = "homie_chat_load_history";
 /// Search persisted `Timeline::Channel` messages via `event.search`.
 pub const CMD_CHAT_SEARCH: &str = "homie_chat_search";
+/// Open or update an interactive message on the active machine.
+pub const CMD_INTERACTIVE_ANSWER: &str = "homie_interactive_answer";
 /// Read one page of files in the active conversation.
 pub const CMD_CHAT_ATTACHMENTS: &str = "homie_chat_attachments";
 /// Resolve a library entry to its original message.
@@ -96,6 +98,10 @@ pub const CMD_EXTENSION_CONFIG_PATCH: &str = "homie_extension_config_patch";
 pub const CMD_EXTENSION_CONFIG_TEST: &str = "homie_extension_config_test";
 /// Invoke any live Control Plane `<namespace>.<action>` RPC (e.g. `memory.search`, `todo.list`).
 pub const CMD_EXTENSION_CONTROL_CALL: &str = "homie_extension_control_call";
+/// Resolve a single live task for confirmation.
+pub const CMD_REVIEW_TODO: &str = "homie_review_todo";
+/// Complete only the task the user just reviewed.
+pub const CMD_CONFIRM_TODO: &str = "homie_confirm_todo";
 /// Bind an ephemeral local `127.0.0.1` loopback listener for headless extension OAuth 2.1 PKCE.
 pub const CMD_EXTENSION_OAUTH_START_LOOPBACK: &str = "homie_extension_oauth_start_loopback";
 /// Await the single redirected callback URL captured by an active local loopback OAuth listener.
@@ -294,6 +300,7 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("CHAT_CANCEL", CMD_CHAT_CANCEL),
     ("CHAT_LOAD_HISTORY", CMD_CHAT_LOAD_HISTORY),
     ("CHAT_SEARCH", CMD_CHAT_SEARCH),
+    ("INTERACTIVE_ANSWER", CMD_INTERACTIVE_ANSWER),
     ("CHAT_ATTACHMENTS", CMD_CHAT_ATTACHMENTS),
     ("CHAT_ATTACHMENT_SOURCE", CMD_CHAT_ATTACHMENT_SOURCE),
     ("BOT_SNAPSHOT", CMD_BOT_SNAPSHOT),
@@ -317,6 +324,8 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("EXTENSION_CONFIG_PATCH", CMD_EXTENSION_CONFIG_PATCH),
     ("EXTENSION_CONFIG_TEST", CMD_EXTENSION_CONFIG_TEST),
     ("EXTENSION_CONTROL_CALL", CMD_EXTENSION_CONTROL_CALL),
+    ("REVIEW_TODO", CMD_REVIEW_TODO),
+    ("CONFIRM_TODO", CMD_CONFIRM_TODO),
     (
         "EXTENSION_OAUTH_START_LOOPBACK",
         CMD_EXTENSION_OAUTH_START_LOOPBACK,

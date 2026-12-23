@@ -221,6 +221,17 @@ impl Worker {
     ) -> RuntimeResult<SessionId> {
         match Session::open(pairing.clone(), &mut self.resources) {
             Ok(mut session) => {
+                // Transport retries rotate the callback generation. Keep verified
+                // documents only across a reopen of the same live pairing.
+                if let Some(previous) = self.selection.active()
+                    && previous.pairing == pairing
+                    && previous
+                        .stored
+                        .chat()
+                        .is_ok_and(|chat| chat.environment().require_authenticated().is_ok())
+                {
+                    session.answers = previous.answers.clone();
+                }
                 self.deactivate();
                 // Opening proves local recovery. Only a successful Data sync
                 // can clear retries for an ambiguous network delivery.

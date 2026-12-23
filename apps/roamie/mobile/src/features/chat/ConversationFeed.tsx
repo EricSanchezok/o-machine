@@ -101,8 +101,9 @@ export const ConversationFeed = memo(function ConversationFeed({
     returnEvent && session.messages.some((message) => message.event_id === returnEvent);
 
   const timeOffset = useSharedValue(0);
-  const live = visible && !constrained && status === 'connected';
-  const reading = live && !target && !selection && !referenced && !preview;
+  const showing = visible && !constrained;
+  const live = showing && status === 'connected';
+  const reading = showing && !target && !selection && !referenced && !preview;
   const arrivals = useArrivals(live && following && !reduceMotion ? rows : undefined);
 
   function select(value: MessageSelection) {
@@ -175,6 +176,7 @@ export const ConversationFeed = memo(function ConversationFeed({
                 generation={generation}
                 user={item.message.role === 'user'}
                 inViewport={reading && viewport.visibleKeys.has(item.key)}
+                connected={live}
                 parts={item.message.parts}
                 interrupted={item.message.interrupted}
                 quote={quote(item.quoteId)}

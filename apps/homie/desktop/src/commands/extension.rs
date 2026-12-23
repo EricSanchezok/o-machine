@@ -164,3 +164,29 @@ pub(crate) fn homie_extension_oauth_cancel_loopback(
 ) {
     state.oauth_loopback().cancel(&flow_id);
 }
+
+#[tauri::command]
+pub(crate) async fn homie_review_todo(
+    state: State<'_, HomieAppState>,
+    session: String,
+    target: o_machine_homie_core::CompletionTarget,
+) -> Result<o_machine_homie_core::CompletionReview, HomieErrorPayload> {
+    state
+        .runtime()
+        .review_todo(&session, target)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+#[tauri::command]
+pub(crate) async fn homie_confirm_todo(
+    state: State<'_, HomieAppState>,
+    session: String,
+    review: o_machine_homie_core::CompletionReview,
+) -> Result<(), HomieErrorPayload> {
+    state
+        .runtime()
+        .confirm_todo(&session, review)
+        .await
+        .map_err(|err| map_err(&err))
+}

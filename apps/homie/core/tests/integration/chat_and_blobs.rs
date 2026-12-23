@@ -37,7 +37,7 @@ fn assert_uploaded_png_attachment(parts: &[ChatPart]) -> TestResult {
             name,
             presigned_url,
         } => Some((blob_id, mime, name, presigned_url)),
-        ChatPart::Text { .. } => None,
+        ChatPart::Text { .. } | ChatPart::Presentation { .. } => None,
     });
     let (blob_id, mime, name, presigned_url) =
         attachment.ok_or("expected uploaded PNG attachment part")?;

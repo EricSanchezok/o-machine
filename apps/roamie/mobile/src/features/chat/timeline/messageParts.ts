@@ -15,8 +15,9 @@ export function messageParts(parts: readonly DisplayPart[], user: boolean, expan
   const ordered =
     user && indexed.length > 1
       ? [
-          ...indexed.filter(({ part }) => part.kind !== 'text'),
+          ...indexed.filter(({ part }) => part.kind !== 'text' && part.kind !== 'presentation'),
           ...indexed.filter(({ part }) => part.kind === 'text'),
+          ...indexed.filter(({ part }) => part.kind === 'presentation'),
         ]
       : indexed;
   const shown = expanded ? ordered : ordered.slice(0, initialPartLimit);

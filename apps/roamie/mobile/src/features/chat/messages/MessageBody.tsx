@@ -20,6 +20,7 @@ import { blobPhoto } from '../../../media/photoPreview';
 import { messageParts } from '../timeline/messageParts';
 import type { QuotePreview } from '../timeline/messageText';
 import type { DisplayPart } from '../timeline/outbox';
+import { InteractiveAnswer } from './answers/InteractiveAnswer';
 import { MessageGesture, type MessageInteraction } from './MessageGesture';
 import { QuotePill } from './QuotePill';
 import { StagedAttachment } from './StagedAttachment';
@@ -40,7 +41,7 @@ export function MessagePart({
   openPhoto,
 }: {
   generation: string;
-  part: DisplayPart;
+  part: Exclude<DisplayPart, { kind: 'presentation' }>;
   user: boolean;
   plain?: boolean;
   conversation?: 'main' | 'bot';
@@ -184,8 +185,10 @@ export function MessagePart({
 }
 
 export function MessageBody({
+  eventId,
   parts,
   inViewport = false,
+  connected = true,
   generation,
   user = false,
   plain = user,
@@ -196,6 +199,8 @@ export function MessageBody({
   interaction,
   inputMenu,
 }: {
+  eventId?: string;
+  connected?: boolean;
   parts: DisplayPart[];
   inViewport?: boolean;
   generation: string;
@@ -212,36 +217,50 @@ export function MessageBody({
   const [expanded, setExpanded] = useState(false);
   const [viewer, setViewer] = useState<SelectedPhoto>();
   const { visible, photos } = messageParts(parts, user, expanded);
+  const occurrence = eventId ?? interaction?.message.event_id;
   return (
     <View style={{ alignItems: user ? 'flex-end' : 'flex-start', gap: space.tiny }}>
       {quote && <QuotePill quote={quote} generation={generation} locate={locateQuote} />}
-      {visible.map(({ key, part, photo }) => (
-        <MessagePart
-          key={key}
-          generation={generation}
-          part={part}
-          inViewport={inViewport}
-          user={user}
-          plain={plain}
-          conversation={conversation}
-          interaction={interaction}
-          inputMenu={inputMenu}
-          lifted={!!photo && photo.index === interaction?.liftedPhoto}
-          openPhoto={
-            photo
-              ? (origin) => {
-                  if (interaction)
-                    interaction.openPhoto({
-                      ...photo,
-                      origin,
-                      eventId: interaction.message.event_id,
-                    });
-                  else setViewer({ ...photo, origin });
-                }
-              : undefined
-          }
-        />
-      ))}
+      {visible.map(({ key, part, photo }) =>
+        part.kind === 'presentation' ? (
+          occurrence && (
+            <InteractiveAnswer
+              key={`${generation}/${occurrence}/${part.document_id}`}
+              generation={generation}
+              eventId={occurrence}
+              documentId={part.document_id}
+              visible={inViewport}
+              connected={connected}
+            />
+          )
+        ) : (
+          <MessagePart
+            key={key}
+            generation={generation}
+            part={part}
+            inViewport={inViewport && connected}
+            user={user}
+            plain={plain}
+            conversation={conversation}
+            interaction={interaction}
+            inputMenu={inputMenu}
+            lifted={!!photo && photo.index === interaction?.liftedPhoto}
+            openPhoto={
+              photo
+                ? (origin) => {
+                    if (interaction)
+                      interaction.openPhoto({
+                        ...photo,
+                        origin,
+                        eventId: interaction.message.event_id,
+                      });
+                    else setViewer({ ...photo, origin });
+                  }
+                : undefined
+            }
+          />
+        ),
+      )}
       {visible.length < parts.length && (
         <Action label={t('more')} onPress={() => setExpanded(true)} />
       )}

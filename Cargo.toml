@@ -20,6 +20,7 @@ members = [
     "extensions/ops",
     "extensions/push",
     "extensions/speech",
+    "extensions/ui",
     "apps/server",
     "apps/cli",
     "apps/push-relay",

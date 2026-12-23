@@ -18,6 +18,7 @@ import { ConversationFeed, type ConversationProps } from './ConversationFeed';
 import { CallStrip, conversationStatus } from './ConversationHeader';
 import { Composer } from './composer/Composer';
 import { useEditor } from './composer/useEditor';
+import { AnswerDestination } from './messages/answers/InteractiveAnswer';
 import type { SelectedMessagePhoto } from './messages/MessageGesture';
 import { NotificationOffer } from './NotificationOffer';
 import { conversationTimeline } from './timeline/conversation';
@@ -111,16 +112,28 @@ export function ChatScreen({
   return (
     <>
       <Page scroll={false} title={compactTitle}>
-        <ConversationFeed
-          {...conversation}
-          openPhoto={openPhoto}
-          preview={conversation.visible ? selection : undefined}
-          viewport={viewport}
-          navigation={navigation}
-          preparingReply={preparingReply}
-          quote={quote}
-          reply={canReply ? reply : undefined}
-        />
+        <AnswerDestination
+          value={{
+            thread: 'main',
+            prepareReply: canReply
+              ? (text) => {
+                  if (editor.append(text)) setFocusRequest((current) => current + 1);
+                  else dialog(t('answerDraftFull'));
+                }
+              : undefined,
+          }}
+        >
+          <ConversationFeed
+            {...conversation}
+            openPhoto={openPhoto}
+            preview={conversation.visible ? selection : undefined}
+            viewport={viewport}
+            navigation={navigation}
+            preparingReply={preparingReply}
+            quote={quote}
+            reply={canReply ? reply : undefined}
+          />
+        </AnswerDestination>
         {callStatus && !constrained && (
           <CallStrip generation={generation} status={callStatus} voice={voice} />
         )}
