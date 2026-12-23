@@ -41,7 +41,7 @@ Every crate, test, specification, and architecture document in this repository s
 4. **Minimal public API surface (`pub(crate)` by default)**: Export `pub` only for canonical domain contracts, configuration structs, and active session handles. Keep internal mechanisms — loop parameter structs, lock managers, RAII guards, handoff state machines, init bundles, and built-in capability implementations — private or `pub(crate)`.
 5. **Atomic upstream-downstream co-evolution**: Whenever an upstream type, field, method signature, wire tag, or module name changes, update every downstream crate, test, `docs/specs/` record, `docs/` reference, and external architecture baseline in the **same atomic commit**. Partial renames and drift between design baselines and code are treated as blocking defects.
 
-Use the [blob client](architecture.md#extension-points) for attachment reads. Keep `BlobPreview` sizes distinct from original files. Prefer `HEADER_BLOB_PREVIEW_VERSION` for the capability and `HEADER_BLOB_PREVIEW_SIZE` for the returned size. Preserve the corresponding wire names and CORS exposure.
+Use the [blob client](architecture.md#extension-points) for attachment reads. Choose `download_to` for a synchronous chunk consumer or `download_to_writer` for asynchronous file output. Publish only after the transfer succeeds. Keep `BlobPreview` sizes distinct from original files. Prefer `HEADER_BLOB_PREVIEW_VERSION` for the capability and `HEADER_BLOB_PREVIEW_SIZE` for the returned size. Preserve the corresponding wire names and CORS exposure.
 
 ## Agent-Native model-facing surface
 

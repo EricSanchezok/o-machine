@@ -4,7 +4,7 @@
 
 //! Read only the current paired channel. A library scan never mutates the chat viewport.
 
-use proto::attachment::AttachmentCategory;
+use proto::AttachmentCategory;
 use proto::control::EventGetRequest;
 use proto::event::{Event, EventStream, Part};
 
@@ -45,16 +45,11 @@ fn matches_caption(parts: &[Part], needle: &str) -> bool {
 }
 
 impl HomieRuntime {
-    pub(super) fn attachment_session(&self, expected: Option<&str>) -> Result<ActiveSession> {
-        let session = self.active_session()?;
-        if expected.is_some_and(|id| id != session.generation.to_string())
-            || !self.shared.is_current_session(session.generation)
-        {
-            return Err(HomieError::NotConnected);
-        }
+    fn history_session(&self, expected: Option<&str>) -> Result<ActiveSession> {
+        let session = self.bound_session(expected)?;
         if !session.planes.control {
             return Err(HomieError::InvalidArgument(
-                "reading attachments requires Control access".into(),
+                "reading channel history requires Control access".into(),
             ));
         }
         Ok(session)
@@ -62,7 +57,7 @@ impl HomieRuntime {
 
     /// Scan one bounded history page, newest message first, with album parts in message order.
     pub async fn chat_attachments(&self, query: &AttachmentQuery) -> Result<AttachmentPage> {
-        let session = self.attachment_session(query.session.as_deref())?;
+        let session = self.history_session(query.session.as_deref())?;
         let needle = query.search.trim();
         if needle.chars().count() > 256 || needle.contains('\0') {
             return Err(HomieError::InvalidArgument(
@@ -152,7 +147,7 @@ impl HomieRuntime {
         &self,
         reference: &AttachmentReference,
     ) -> Result<(ActiveSession, Event)> {
-        let session = self.attachment_session(Some(&reference.session))?;
+        let session = self.history_session(Some(&reference.session))?;
         let request = EventGetRequest {
             timeline: format!("channel:{}", session.source_id),
             event_id: event_id(&reference.event_id)?,

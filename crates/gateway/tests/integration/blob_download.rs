@@ -336,3 +336,58 @@ async fn a_reframed_body_is_validated_before_delivery_and_restarts_without_a_pre
     server.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn async_writer_applies_backpressure_and_preserves_suffix_recovery() -> TestResult {
+    use tokio::io::AsyncReadExt as _;
+    let (listener, client) = fixture().await?;
+    let id = BlobId::from_content(b"abcdef");
+    let server = tokio::spawn(async move {
+        let (_, mut first) = request(&listener).await?;
+        first
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc")
+            .await?;
+        first.shutdown().await?;
+        let (headers, mut retry) = request(&listener).await?;
+        assert!(headers.contains("range: bytes=3-5\r\n"));
+        retry.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\ndef").await
+    });
+    let (mut writer, mut reader) = tokio::io::duplex(1);
+    let mut output = [0; 6];
+    let blobs = client.blobs();
+    let (meta, _) = tokio::try_join!(
+        async { blobs.download_to_writer(&id, 6, &mut writer).await },
+        async {
+            reader
+                .read_exact(&mut output)
+                .await
+                .map_err(GatewayError::Io)
+        },
+    )?;
+    assert_eq!(meta.size_bytes, 6);
+    assert_eq!(&output, b"abcdef");
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_closed_writer_aborts_without_reissuing_the_request() -> TestResult {
+    let (listener, client) = fixture().await?;
+    let server = tokio::spawn(async move {
+        let (_, mut response) = request(&listener).await?;
+        response
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+            .await
+    });
+    let (mut writer, reader) = tokio::io::duplex(1);
+    drop(reader);
+    assert!(matches!(
+        client
+            .blobs()
+            .download_to_writer(&BlobId::from_content(b"abc"), 3, &mut writer)
+            .await,
+        Err(GatewayError::Io(_))
+    ));
+    server.await??;
+    Ok(())
+}

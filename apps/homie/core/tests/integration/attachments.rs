@@ -252,3 +252,77 @@ async fn preview_handles_cannot_be_promoted_or_reused_after_reconnect() -> TestR
     runtime.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn data_only_can_use_known_chat_files_without_browsing_control_history() -> TestResult {
+    use o_machine_homie_core::{
+        HomieLayout, HomieRuntime,
+        contract::{PairMachineInput, SettingsPatchInput},
+    };
+    let rig = HomieTestRig::start().await?;
+    let admin = rig.admin_client()?;
+    let mut request = gateway::CreatePairingRequest::full_peer();
+    request.planes = proto::PlaneAccess::DATA_ONLY;
+    let ticket = admin.pairing().create(&request).await?;
+    let root = tempfile::tempdir()?;
+    let runtime = HomieRuntime::with_options(HomieLayout::new(root.path()), None, None);
+    let mut updates = runtime.subscribe();
+    let _ = runtime
+        .pair_machine(&PairMachineInput {
+            pairing_uri: ticket.uri,
+            machine_name: Some("display".into()),
+            label: None,
+            device_label: Some("Chat Display".into()),
+            allow_insecure_http: false,
+        })
+        .await?;
+    wait_for_connected(&runtime, &mut updates).await?;
+    assert!(
+        runtime
+            .chat_attachments(&AttachmentQuery::default())
+            .await
+            .is_err()
+    );
+    let receipt = admin
+        .blobs()
+        .upload(BlobData::new(
+            "text/plain",
+            Some("brief.txt".into()),
+            b"hello".to_vec(),
+        ))
+        .await?;
+    let blob_id = receipt.id.to_string();
+    let text = runtime
+        .read_blob_text(&BlobReadTextInput {
+            session: None,
+            blob_id: blob_id.clone(),
+            max_bytes: None,
+        })
+        .await?;
+    assert_eq!(text.text, "hello");
+    let opened = runtime
+        .prepare_native_blob_file(&BlobOpenNativeInput {
+            session: None,
+            blob_id: blob_id.clone(),
+            suggested_name: None,
+            mime: None,
+        })
+        .await?;
+    assert_eq!(std::fs::read(opened.opened_path)?, b"hello");
+    let downloads = tempfile::tempdir()?;
+    runtime.approve_download_directory(downloads.path());
+    let _ = runtime.patch_settings(&SettingsPatchInput {
+        download_dir: Some(downloads.path().display().to_string()),
+        ..SettingsPatchInput::default()
+    })?;
+    let download = runtime
+        .download_blob(&BlobDownloadInput {
+            session: None,
+            blob_id,
+            suggested_name: None,
+            mime: None,
+        })
+        .await?;
+    assert_eq!(std::fs::read(download.saved_path)?, b"hello");
+    Ok(())
+}

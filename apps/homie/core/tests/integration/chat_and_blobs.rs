@@ -881,3 +881,47 @@ async fn wait_for_idle_celebrate(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn native_cache_hits_refresh_recency_and_bound_each_named_copy() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (_dir, runtime, _rx) = rig.pair_fresh_homie("native").await?;
+    let receipt = rig
+        .admin_client()?
+        .blobs()
+        .upload(BlobData::new("text/plain", None, b"memo".to_vec()))
+        .await?;
+    let mut open = BlobOpenNativeInput {
+        session: None,
+        blob_id: receipt.id.to_string(),
+        suggested_name: Some("first.txt".into()),
+        mime: None,
+    };
+    let (first, second) = tokio::try_join!(
+        runtime.prepare_native_blob_file(&open),
+        runtime.prepare_native_blob_file(&open),
+    )?;
+    assert_eq!(first.opened_path, second.opened_path);
+    assert_eq!(fs::read(&first.opened_path)?, b"memo");
+    let path = std::path::Path::new(&second.opened_path);
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+    fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(old)?;
+    let (left, right) = tokio::try_join!(
+        runtime.prepare_native_blob_file(&open),
+        runtime.prepare_native_blob_file(&open)
+    )?;
+    assert_eq!(left.opened_path, right.opened_path);
+    assert!(fs::metadata(path)?.modified()? > old);
+
+    open.suggested_name = Some("other.txt".into());
+    let other = runtime.prepare_native_blob_file(&open).await?;
+    assert_ne!(
+        path.parent(),
+        std::path::Path::new(&other.opened_path).parent()
+    );
+    runtime.shutdown().await;
+    Ok(())
+}

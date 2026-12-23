@@ -9,7 +9,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use proto::BlobId;
+use proto::{BlobId, DEFAULT_MAX_BLOB_UPLOAD_BYTES};
 use rand::RngExt as _;
 use sdk::{BlobPresignReceipt, BlobPreview, ByteRange, GatewayError, OMachineClient};
 
@@ -303,7 +303,7 @@ impl HomieRuntime {
     /// Issue only a local capability. Neither direct nor Iroh previews expose a
     /// presign receipt to the `WebView`, and neither can be renewed as an original.
     pub fn blob_preview_url(&self, input: &BlobPreviewInput) -> Result<String> {
-        let session = self.attachment_session(Some(&input.session))?;
+        let session = self.blob_session(Some(&input.session))?;
         let id = super::parse_blob_id(&input.blob_id)?;
         if !proto::id::is_valid_sha256_digest(id.as_str()) {
             return Err(HomieError::InvalidArgument("invalid preview source".into()));
@@ -473,9 +473,12 @@ async fn fetch_from_gateway(
                 return ProtocolBlobResponse::range_not_satisfiable(meta.size_bytes);
             }
             ProtocolByteRangeOutcome::Range { start, end } => {
+                if end.saturating_sub(start) >= DEFAULT_MAX_BLOB_UPLOAD_BYTES as u64 {
+                    return ProtocolBlobResponse::error(413, "requested range too large");
+                }
                 return match blobs.download_range(blob_id, start, end).await {
                     Ok((slice, total_bytes)) => {
-                        let body = slice.to_vec();
+                        let body = Vec::from(slice);
                         let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
                         let actual_end = start.saturating_add(len).saturating_sub(1);
                         ProtocolBlobResponse {
@@ -496,9 +499,12 @@ async fn fetch_from_gateway(
         }
     }
 
-    match blobs.download(blob_id).await {
+    match blobs
+        .download_bounded(blob_id, DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+        .await
+    {
         Ok(blob) => {
-            let body = blob.bytes.to_vec();
+            let body = Vec::from(blob.bytes);
             let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
             ProtocolBlobResponse {
                 status: 200,
@@ -521,6 +527,9 @@ fn map_protocol_gateway_error(err: &GatewayError) -> ProtocolBlobResponse {
         }
         GatewayError::Unauthorized(msg) | GatewayError::Forbidden(msg) => {
             ProtocolBlobResponse::error(403, msg.clone())
+        }
+        GatewayError::PayloadTooLarge { .. } => {
+            ProtocolBlobResponse::error(413, "attachment too large")
         }
         GatewayError::InvalidArgument(msg) => ProtocolBlobResponse::error(400, msg.clone()),
         _ => ProtocolBlobResponse::error(502, err.to_string()),

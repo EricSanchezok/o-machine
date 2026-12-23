@@ -14,6 +14,7 @@ use proto::BlobId;
 use proto::event::BlobData;
 use proto::store::BlobMeta;
 use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::time::timeout;
 
 use super::{BlobsApi, parse_blob_meta_headers};
@@ -91,6 +92,29 @@ impl BlobsApi<'_> {
         max_bytes: usize,
         mut consume: impl FnMut(BlobChunk<'_>) -> std::io::Result<()> + Send,
     ) -> Result<BlobMeta> {
+        self.transfer_original(id, max_bytes, Destination::Chunks(&mut consume))
+            .await
+    }
+
+    /// Stream a verified original to an asynchronous writer with backpressure.
+    /// Keep the destination private until this returns successfully. Cancellation
+    /// or an error can leave a partial file. The caller owns durable publication.
+    pub async fn download_to_writer(
+        &self,
+        id: &BlobId,
+        max_bytes: usize,
+        writer: &mut (impl AsyncWrite + Unpin + Send),
+    ) -> Result<BlobMeta> {
+        self.transfer_original(id, max_bytes, Destination::Writer(writer))
+            .await
+    }
+
+    async fn transfer_original(
+        &self,
+        id: &BlobId,
+        max_bytes: usize,
+        mut destination: Destination<'_>,
+    ) -> Result<BlobMeta> {
         let (mut endpoint, mut response) = self.open_download(id, None).await?;
         let mut total = original_length(&response, max_bytes)?;
         let mut meta = parse_blob_meta_headers(id, &response.headers);
@@ -119,7 +143,7 @@ impl BlobsApi<'_> {
                                     "blob exceeds its declared length".to_owned(),
                                 ));
                             }
-                            deliver(&block, &mut offset, size, &mut consume)?;
+                            destination.deliver(&block, &mut offset, size).await?;
                         } else {
                             if block.len() > staging_limit - staged.len() {
                                 return Err(GatewayError::PayloadTooLarge {
@@ -166,18 +190,23 @@ impl BlobsApi<'_> {
                     }
                 }
             }
+            if BlobId::from_sha256(digest.finalize().into()) != *id {
+                return Err(GatewayError::Codec(
+                    "blob content address mismatch".to_owned(),
+                ));
+            }
+            if total.is_none() {
+                destination
+                    .deliver(&staged, &mut offset, staged.len())
+                    .await?;
+            }
+            if let Destination::Writer(writer) = destination {
+                writer.flush().await?;
+            }
             Ok(())
         })
         .await
         .map_err(|_| GatewayError::Timeout("blob transfer budget exhausted".to_owned()))??;
-        if BlobId::from_sha256(digest.finalize().into()) != *id {
-            return Err(GatewayError::Codec(
-                "blob content address mismatch".to_owned(),
-            ));
-        }
-        if total.is_none() {
-            deliver(&staged, &mut offset, staged.len(), &mut consume)?;
-        }
         meta.size_bytes = offset as u64;
         self.0.sync_identity_if_stale(version).await;
         Ok(meta)
@@ -285,21 +314,31 @@ fn original_length(response: &HttpResponseStream, max_bytes: usize) -> Result<Op
     Ok(Some(size))
 }
 
-fn deliver(
-    block: &[u8],
-    offset: &mut usize,
-    total_bytes: usize,
-    consume: &mut impl FnMut(BlobChunk<'_>) -> std::io::Result<()>,
-) -> Result<()> {
-    for bytes in block.chunks(256 * 1024) {
-        consume(BlobChunk {
-            offset: *offset,
-            total_bytes,
-            bytes,
-        })?;
-        *offset += bytes.len();
+enum Destination<'a> {
+    Chunks(&'a mut (dyn FnMut(BlobChunk<'_>) -> std::io::Result<()> + Send)),
+    Writer(&'a mut (dyn AsyncWrite + Unpin + Send)),
+}
+
+impl Destination<'_> {
+    async fn deliver(
+        &mut self,
+        block: &[u8],
+        offset: &mut usize,
+        total_bytes: usize,
+    ) -> Result<()> {
+        for bytes in block.chunks(256 * 1024) {
+            match self {
+                Self::Chunks(consume) => consume(BlobChunk {
+                    offset: *offset,
+                    total_bytes,
+                    bytes,
+                })?,
+                Self::Writer(writer) => writer.write_all(bytes).await?,
+            }
+            *offset += bytes.len();
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn content_length(headers: &HeaderMap) -> Result<u64> {

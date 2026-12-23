@@ -36,6 +36,7 @@ client = [
     "dep:webpki-roots",
     "dep:futures-util",
     "dep:rand",
+    "tokio/io-util",
     "tokio/net",
 ]
 iroh-server = [

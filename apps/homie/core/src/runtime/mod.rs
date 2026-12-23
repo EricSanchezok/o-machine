@@ -628,6 +628,19 @@ impl HomieRuntime {
             .ok_or(HomieError::NotConnected)
     }
 
+    /// A delayed renderer action can only use the generation that issued it.
+    /// Authorization for a particular operation belongs to its own plane.
+    fn bound_session(&self, expected: Option<&str>) -> Result<ActiveSession> {
+        let session = self.active_session()?;
+        if expected.is_some_and(|id| id != session.generation.to_string())
+            || !self.shared.is_current_session(session.generation)
+            || session.cancel.is_cancelled()
+        {
+            return Err(HomieError::NotConnected);
+        }
+        Ok(session)
+    }
+
     pub(crate) fn launch_session(
         &self,
         loaded: &LoadedMachine,
