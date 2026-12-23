@@ -17,7 +17,8 @@ const packages = new Set(Object.keys(require('./package.json').dependencies));
 const allowed = {
   app: ['app', 'navigation', 'bridge', 'design', 'i18n'],
   navigation: ['navigation', 'features', 'bridge', 'design', 'i18n', 'avatar'],
-  features: ['features', 'bridge', 'design', 'i18n', 'avatar'],
+  features: ['features', 'bridge', 'design', 'i18n', 'avatar', 'media'],
+  media: ['media', 'bridge', 'design', 'i18n'],
   bridge: ['bridge'],
   avatar: ['avatar', 'design', 'i18n'],
   design: ['design', 'i18n'],
@@ -28,9 +29,8 @@ const allowed = {
 // without importing a screen or reaching across into a sibling workflow.
 const chatDependencies = {
   timeline: ['timeline'],
-  media: ['media'],
-  messages: ['messages', 'timeline', 'media'],
-  composer: ['composer', 'timeline', 'media', 'messages'],
+  messages: ['messages', 'timeline'],
+  composer: ['composer', 'timeline', 'messages'],
   progress: ['progress', 'timeline', 'messages'],
 };
 

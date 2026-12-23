@@ -11,9 +11,9 @@ import { useTheme } from '../../../design/Theme';
 import { radius, size, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
 import { fileTypeLabel, formatBytes } from '../../../i18n/locale';
-import { Attachment } from '../media/Attachment';
-import { PhotoTile } from '../media/PhotoTile';
-import type { SelectedPhoto } from '../media/PhotoViewer';
+import { Attachment } from '../../../media/Attachment';
+import { PhotoTile } from '../../../media/PhotoTile';
+import type { SelectedPhoto } from '../../../media/PhotoViewer';
 
 type Props = {
   generation: string;

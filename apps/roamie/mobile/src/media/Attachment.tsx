@@ -9,17 +9,17 @@ import Play from 'lucide-react-native/icons/play';
 import RotateCw from 'lucide-react-native/icons/rotate-cw';
 import { type ReactNode, useMemo, useState } from 'react';
 import { View } from 'react-native';
-import { native, request } from '../../../bridge/client';
-import { failureTitle } from '../../../bridge/failure';
-import { useCommand } from '../../../bridge/operations';
-import { NativePhoto, type PhotoIdentity } from '../../../bridge/photo';
-import type { PendingFile, Upload } from '../../../bridge/types';
-import { Action, type ActionAlternatives } from '../../../design/primitives/Action';
-import { Text } from '../../../design/primitives/Text';
-import { useTheme } from '../../../design/Theme';
-import { radius, size, space } from '../../../design/tokens';
-import { useLanguage } from '../../../i18n/Language';
-import { formatBytes } from '../../../i18n/locale';
+import { native, request } from '../bridge/client';
+import { failureTitle } from '../bridge/failure';
+import { useCommand } from '../bridge/operations';
+import { NativePhoto, type PhotoIdentity } from '../bridge/photo';
+import type { PendingFile, Upload } from '../bridge/types';
+import { Action, type ActionAlternatives } from '../design/primitives/Action';
+import { Text } from '../design/primitives/Text';
+import { useTheme } from '../design/Theme';
+import { radius, size, space } from '../design/tokens';
+import { useLanguage } from '../i18n/Language';
+import { formatBytes } from '../i18n/locale';
 
 type Props = PhotoIdentity & {
   name: string;

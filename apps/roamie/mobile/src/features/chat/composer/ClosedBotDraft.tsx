@@ -13,7 +13,7 @@ import { Sheet } from '../../../design/primitives/Sheet';
 import { Text } from '../../../design/primitives/Text';
 import { space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
-import { PhotoViewer, type SelectedPhoto } from '../media/PhotoViewer';
+import { PhotoViewer, type SelectedPhoto } from '../../../media/PhotoViewer';
 import { DraftAttachments, draftPhotos } from './DraftAttachments';
 import type { useEditor } from './useEditor';
 

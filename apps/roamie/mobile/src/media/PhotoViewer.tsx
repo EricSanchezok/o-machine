@@ -7,7 +7,7 @@ import Ellipsis from 'lucide-react-native/icons/ellipsis';
 import Reply from 'lucide-react-native/icons/reply';
 import Scan from 'lucide-react-native/icons/scan';
 import X from 'lucide-react-native/icons/x';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
@@ -20,21 +20,21 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
-import { NativePhoto, type Photo } from '../../../bridge/photo';
-import { Action } from '../../../design/primitives/Action';
-import { Overlay } from '../../../design/primitives/Overlay';
-import { Text } from '../../../design/primitives/Text';
-import { useTheme } from '../../../design/Theme';
-import { motion, radius, size, space } from '../../../design/tokens';
-import { useLanguage } from '../../../i18n/Language';
+import { NativePhoto, type Photo } from '../bridge/photo';
+import { Action } from '../design/primitives/Action';
+import { Overlay } from '../design/primitives/Overlay';
+import { Text } from '../design/primitives/Text';
+import { useTheme } from '../design/Theme';
+import { motion, radius, size, space } from '../design/tokens';
+import { useLanguage } from '../i18n/Language';
 import { PhotoActions, PhotoStrip } from './PhotoActions';
 import {
-  type Extent,
   fittedSize,
   type PhotoAnchor,
   type PhotoOrigin,
   thumbnailTransform,
 } from './photoGeometry';
+import { hasSize, loadedPage, photoPages } from './photoPages';
 import { usePhotoGestures } from './usePhotoGestures';
 
 // A system picker can background the app and replace its session. Keep the
@@ -90,7 +90,6 @@ export function PhotoViewer({
   if (!photo) return null;
   const page = (
     <PhotoPage
-      key={`${photo.generation}/${photo.id}/${index}`}
       photos={photos}
       index={index}
       origin={exit ? exit.target : selection.origin?.initial}
@@ -117,22 +116,6 @@ export function PhotoViewer({
       <StatusBar style="light" />
       {page}
     </Overlay>
-  );
-}
-
-// Adjacent pages use fitted cache thumbnails. Only the selected photo is
-// explicitly opened and allowed to fetch the original.
-function GalleryPreview({ photo, offset = 0 }: { photo: Photo; offset?: number }) {
-  const { generation, kind, id } = photo;
-  const source = useMemo(
-    () => ({ generation, kind, id, purpose: 'gallery' as const }),
-    [generation, kind, id],
-  );
-  return (
-    <NativePhoto
-      source={source}
-      style={[StyleSheet.absoluteFill, { transform: [{ translateX: offset }] }]}
-    />
   );
 }
 
@@ -165,32 +148,34 @@ function PhotoPage({
   const { colors, reduceMotion } = useTheme();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
-  const [dimensions, setDimensions] = useState<Extent>();
-  const [attempt, setAttempt] = useState(0);
+  const [windowPages, setWindowPages] = useState(() => photoPages(photos, index));
+  const pages = photoPages(photos, index, windowPages);
+  if (pages !== windowPages) setWindowPages(pages);
+  const selection = pages[index - pages[0].index];
   const photo = photos[index];
   const count = photos.length;
-  const { generation, kind, id, mime, name } = photo;
-  const source = useMemo(
-    () => ({ generation, kind, id, mime, name, purpose: 'viewer' as const }),
-    [generation, kind, id, mime, name],
-  );
+  const { name } = photo;
+  const loaded = hasSize(selection.image);
+  const dimensions = loaded ? selection.image : selection.preview;
   const frame = { width, height };
   const inset = space.regular + Math.max(insets.left, insets.right);
   const stage = {
     width: Math.max(1, width - 2 * inset),
     height: Math.max(1, height - 2 * space.regular),
   };
-  const loaded = !!dimensions?.width && !!dimensions.height;
-  const fitted = fittedSize(loaded ? dimensions : (origin ?? stage), stage);
+  const fitted = fittedSize(hasSize(dimensions) ? dimensions : (origin ?? stage), stage);
   const thumbnail = thumbnailTransform(origin, fitted, frame);
-  const restingY = height > width && fitted.height < height - size.bar * 4 ? -size.bar / 2 : 0;
+  function restingOffset(imageHeight: number) {
+    return height > width && imageHeight < height - size.bar * 4 ? -size.bar / 2 : 0;
+  }
+  const restingY = restingOffset(fitted.height);
   const previous = index > 0 ? () => move(index - 1) : undefined;
   const next = index + 1 < count ? () => move(index + 1) : undefined;
   const gestures = usePhotoGestures(
-    { photo: fitted, frame, ready: loaded, restingY, thumbnail, progress, reduceMotion },
+    { index, photo: fitted, frame, ready: loaded, restingY, thumbnail, progress, reduceMotion },
     { previous, next, dismiss: close, toggleControls: () => setControls(!controls), setControls },
   );
-  const failed = !!dimensions && !loaded;
+  const failed = !!selection.image && !loaded;
   // Dragging controls the whole overlay. Fade the two button rows separately
   // so their entrance never overrides the gesture's opacity during a pull.
   const buttonFade = reduceMotion
@@ -225,28 +210,56 @@ function PhotoPage({
             ]}
             pointerEvents="none"
           >
-            {previous && <GalleryPreview photo={photos[index - 1]} offset={-width} />}
-            {next && <GalleryPreview photo={photos[index + 1]} offset={width} />}
-            <Animated.View
-              style={[
-                { ...fitted, overflow: 'hidden', borderRadius: radius.small },
-                gestures.image,
-              ]}
-            >
-              {!dimensions && <GalleryPreview photo={photo} />}
-              <NativePhoto
-                key={attempt}
-                style={StyleSheet.absoluteFill}
-                source={source}
-                onPhotoLoad={({ nativeEvent }) =>
-                  setDimensions({ width: nativeEvent.width, height: nativeEvent.height })
-                }
-              />
-            </Animated.View>
+            {pages.map((page) => {
+              const active = page.index === index;
+              const extent = hasSize(page.image) ? page.image : page.preview;
+              const bounds = active ? fitted : fittedSize(hasSize(extent) ? extent : stage, stage);
+              const viewer = page.viewer;
+              return (
+                <View
+                  key={page.key}
+                  style={[
+                    StyleSheet.absoluteFill,
+                    {
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      transform: [{ translateX: page.index * width }],
+                    },
+                  ]}
+                >
+                  <Animated.View
+                    style={[
+                      { ...bounds, overflow: 'hidden', borderRadius: radius.small },
+                      active
+                        ? gestures.image
+                        : { transform: [{ translateY: restingOffset(bounds.height) }] },
+                    ]}
+                  >
+                    <NativePhoto
+                      style={StyleSheet.absoluteFill}
+                      source={page.gallery}
+                      onPhotoLoad={({ nativeEvent }) =>
+                        setWindowPages((current) => loadedPage(current, page.gallery, nativeEvent))
+                      }
+                    />
+                    {viewer && (
+                      <NativePhoto
+                        key={page.attempt}
+                        style={StyleSheet.absoluteFill}
+                        source={viewer}
+                        onPhotoLoad={({ nativeEvent }) =>
+                          setWindowPages((current) => loadedPage(current, viewer, nativeEvent))
+                        }
+                      />
+                    )}
+                    {active && !hasSize(extent) && !page.image && (
+                      <ActivityIndicator style={StyleSheet.absoluteFill} color={colors.viewerInk} />
+                    )}
+                  </Animated.View>
+                </View>
+              );
+            })}
           </Animated.View>
-          {!dimensions && !origin && (
-            <ActivityIndicator style={StyleSheet.absoluteFill} color={colors.viewerInk} />
-          )}
         </View>
       </GestureDetector>
       {(controls || failed) && (
@@ -310,8 +323,11 @@ function PhotoPage({
                 label={t('retry')}
                 tone="viewer"
                 onPress={() => {
-                  setDimensions(undefined);
-                  setAttempt((current) => current + 1);
+                  setWindowPages((current) =>
+                    current.map((page) =>
+                      page === selection ? { ...page, viewer: undefined, image: undefined } : page,
+                    ),
+                  );
                 }}
               />
             )}

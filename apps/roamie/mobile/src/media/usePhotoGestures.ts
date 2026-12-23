@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useEffect } from 'react';
+import { useLayoutEffect } from 'react';
 import { Gesture } from 'react-native-gesture-handler';
 import {
   Easing,
@@ -13,7 +13,7 @@ import {
   withTiming,
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
-import { motion } from '../../../design/tokens';
+import { motion } from '../design/tokens';
 import {
   constrainPhoto,
   doubleTapZoom,
@@ -36,6 +36,7 @@ type Navigation = {
 
 export function usePhotoGestures(
   {
+    index,
     photo,
     frame,
     ready,
@@ -44,6 +45,7 @@ export function usePhotoGestures(
     progress,
     reduceMotion,
   }: {
+    index: number;
     photo: Extent;
     frame: Extent;
     ready: boolean;
@@ -58,23 +60,29 @@ export function usePhotoGestures(
   const start = useSharedValue(originalFit);
   const origin = useSharedValue({ x: 0, y: 0 });
   const down = useSharedValue({ x: 0, y: 0 });
-  const horizontal = useSharedValue(0);
+  const page = useSharedValue(index);
   const vertical = useSharedValue(0);
   const mode = useSharedValue<'idle' | 'page' | 'close' | 'zoom' | 'pan'>('idle');
   const duration = reduceMotion ? 0 : motion.reveal;
   const { width, height } = frame;
   const contentWidth = photo.width;
   const contentHeight = photo.height;
-  useEffect(() => {
-    position.value = constrainPhoto(
-      position.value,
-      { width: contentWidth, height: contentHeight },
-      { width, height },
-    );
-    horizontal.value = 0;
+  // The page origin doesn't move when the selected component changes.
+  // A late decode may constrain zoom but cannot cancel an in-flight swipe.
+  useLayoutEffect(() => {
+    page.value = index;
+    position.value = originalFit;
     vertical.value = 0;
     mode.value = 'idle';
-  }, [contentWidth, contentHeight, width, height, position, horizontal, vertical, mode]);
+  }, [index, page, position, vertical, mode]);
+  useLayoutEffect(() => {
+    if (position.value.scale > 1)
+      position.value = constrainPhoto(
+        position.value,
+        { width: contentWidth, height: contentHeight },
+        { width, height },
+      );
+  }, [contentWidth, contentHeight, width, height, position]);
 
   function toggleZoom(x = 0, y = 0) {
     'worklet';
@@ -103,7 +111,7 @@ export function usePhotoGestures(
     .enabled(ready)
     .onStart((event) => {
       mode.value = 'zoom';
-      horizontal.value = 0;
+      page.value = index;
       vertical.value = 0;
       start.value = position.value;
       origin.value = { x: event.focalX - width / 2, y: event.focalY - height / 2 };
@@ -153,7 +161,7 @@ export function usePhotoGestures(
         );
       } else if (mode.value === 'page') {
         const available = event.translationX > 0 ? previous : next;
-        horizontal.value = event.translationX * (available ? 1 : 0.18);
+        page.value = index - (event.translationX / width) * (available ? 1 : 0.18);
       } else if (mode.value === 'close') {
         vertical.value = event.translationY;
       }
@@ -161,12 +169,13 @@ export function usePhotoGestures(
     .onFinalize((event, success) => {
       const settle = { duration, easing: Easing.out(Easing.cubic) };
       if (mode.value === 'page') {
-        const move = horizontal.value > 0 ? previous : next;
-        if (success && move && shouldMovePhoto(horizontal.value, event.velocityX, width)) {
-          horizontal.value = withTiming(Math.sign(horizontal.value) * width, settle, (finished) => {
+        const distance = (index - page.value) * width;
+        const move = distance > 0 ? previous : next;
+        if (success && move && shouldMovePhoto(distance, event.velocityX, width)) {
+          page.value = withTiming(index - Math.sign(distance), settle, (finished) => {
             if (finished) scheduleOnRN(move);
           });
-        } else horizontal.value = withTiming(0, settle);
+        } else page.value = withTiming(index, settle);
       }
       if (mode.value === 'close') {
         const leave = success && shouldMovePhoto(vertical.value, event.velocityY, height);
@@ -183,7 +192,7 @@ export function usePhotoGestures(
   const chrome = useAnimatedStyle(() => ({
     opacity: progress.value * pull.value.controls,
   }));
-  const pages = useAnimatedStyle(() => ({ transform: [{ translateX: horizontal.value }] }));
+  const pages = useAnimatedStyle(() => ({ transform: [{ translateX: -page.value * width }] }));
   const image = useAnimatedStyle(() => {
     const current = position.value;
     const expanded = thumbnail ? progress.value : 1;

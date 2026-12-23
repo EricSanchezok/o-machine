@@ -20,7 +20,7 @@ import type { ActionAlternatives } from '../../../design/primitives/Action';
 import { useTheme } from '../../../design/Theme';
 import { motion, radius, size, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
-import type { SelectedPhoto } from '../media/PhotoViewer';
+import type { SelectedPhoto } from '../../../media/PhotoViewer';
 import { MessageTime } from './MessageTime';
 import {
   directionSlop,

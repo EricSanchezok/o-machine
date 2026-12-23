@@ -24,7 +24,7 @@ import { ToggleRow } from '../../design/primitives/ToggleRow';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatBytes } from '../../i18n/locale';
-import { Attachment } from './media/Attachment';
+import { Attachment } from '../../media/Attachment';
 
 type BotRecipient = { bot: Bot; label: string };
 

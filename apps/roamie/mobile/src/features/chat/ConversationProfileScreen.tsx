@@ -18,9 +18,9 @@ import { Text } from '../../design/primitives/Text';
 import { size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { fileTypeLabel } from '../../i18n/locale';
+import { PhotoTile } from '../../media/PhotoTile';
+import { PhotoViewer, type SelectedPhoto } from '../../media/PhotoViewer';
 import { conversationStatus } from './ConversationHeader';
-import { PhotoTile } from './media/PhotoTile';
-import { PhotoViewer, type SelectedPhoto } from './media/PhotoViewer';
 import { ProgressChoice } from './progress/ProgressChoice';
 
 type Props = {

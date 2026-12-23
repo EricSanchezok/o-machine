@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import type { PhotoIdentity, PhotoLoad, ThumbnailRequest } from '../../../bridge/photo';
+import type { PhotoIdentity, PhotoLoad, ThumbnailRequest } from '../bridge/photo';
 
 type Preview = { source: ThumbnailRequest; ratio?: number };
 type PreviewChange = (current: Preview) => Preview;

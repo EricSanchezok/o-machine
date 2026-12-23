@@ -5,11 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { PhotoIdentity } from '../../src/bridge/photo';
-import {
-  bindPreview,
-  loadedPreview,
-  schedulePhotoDownload,
-} from '../../src/features/chat/media/photoPreview';
+import { bindPreview, loadedPreview, schedulePhotoDownload } from '../../src/media/photoPreview';
 
 const photo: PhotoIdentity = { generation: 'one', kind: 'blob', id: 'picture' };
 const dimensions = { width: 600, height: 400 };

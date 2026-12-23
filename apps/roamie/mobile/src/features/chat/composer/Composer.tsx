@@ -36,7 +36,7 @@ import {
   space,
 } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
-import { PhotoViewer, type SelectedPhoto } from '../media/PhotoViewer';
+import { PhotoViewer, type SelectedPhoto } from '../../../media/PhotoViewer';
 import { QuotePill } from '../messages/QuotePill';
 import type { QuotePreview } from '../timeline/messageText';
 import { DraftAttachments, draftPhotos } from './DraftAttachments';

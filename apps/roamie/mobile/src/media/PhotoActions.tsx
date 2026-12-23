@@ -10,14 +10,14 @@ import ExternalLink from 'lucide-react-native/icons/external-link';
 import { ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import Animated, { FadeInDown } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { native } from '../../../bridge/client';
-import { useCommand } from '../../../bridge/operations';
-import type { Photo } from '../../../bridge/photo';
-import { Action } from '../../../design/primitives/Action';
-import { OverlayBackdrop } from '../../../design/primitives/Overlay';
-import { useTheme } from '../../../design/Theme';
-import { motion, radius, size, space } from '../../../design/tokens';
-import { useLanguage } from '../../../i18n/Language';
+import { native } from '../bridge/client';
+import { useCommand } from '../bridge/operations';
+import type { Photo } from '../bridge/photo';
+import { Action } from '../design/primitives/Action';
+import { OverlayBackdrop } from '../design/primitives/Overlay';
+import { useTheme } from '../design/Theme';
+import { motion, radius, size, space } from '../design/tokens';
+import { useLanguage } from '../i18n/Language';
 import { PhotoTile } from './PhotoTile';
 
 // Limit the strip to nearby, cache-only previews even in a large album.
