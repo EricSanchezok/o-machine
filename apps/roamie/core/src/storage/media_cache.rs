@@ -7,6 +7,7 @@
 
 use proto::BlobId;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use sdk::BlobPreview;
 
 use super::{LocalStore, Pairing, StorageError, StorageResult};
 
@@ -19,6 +20,14 @@ pub(crate) enum Rendition {
 }
 
 impl Rendition {
+    const fn max_bytes(self) -> usize {
+        match self {
+            Self::Original => proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES,
+            Self::Thumbnail => BlobPreview::Thumbnail.max_bytes(),
+            Self::Viewer => BlobPreview::Viewer.max_bytes(),
+        }
+    }
+
     const fn key(self) -> &'static str {
         match self {
             Self::Original => "original",
@@ -49,9 +58,7 @@ impl LocalStore {
         byte_budget: usize,
     ) -> StorageResult<()> {
         pairing.require_current(&self.connection)?;
-        if content.is_empty()
-            || content.len() > byte_budget.min(proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
-        {
+        if content.is_empty() || content.len() > byte_budget.min(rendition.max_bytes()) {
             return Err(StorageError::MediaTooLarge);
         }
         self.retry_media_cleanup()?;

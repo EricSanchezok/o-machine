@@ -1,0 +1,19 @@
+[package]
+name = "raster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Bounded raster decoding for O-Machine image consumers"
+
+[lib]
+test = false
+
+[dependencies]
+image.workspace = true
+zune-jpeg.workspace = true
+
+[lints]
+workspace = true

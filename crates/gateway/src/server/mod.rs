@@ -160,7 +160,7 @@ pub(super) struct ServerState {
     pub(super) kernel: Arc<Kernel>,
     pub(super) config: Arc<ServerConfig>,
     pub(super) limiter: Arc<RateLimiter>,
-    previews: Arc<blobs::previews::Previews>,
+    previews: Arc<blobs::previews::PreviewCache>,
     pub(super) ws_permits: Option<Arc<Semaphore>>,
     pub(super) shutdown: CancelToken,
 }

@@ -21,5 +21,6 @@ mod identity_and_pairing;
 #[cfg(all(feature = "iroh-server", feature = "iroh-client"))]
 mod iroh_transport;
 mod presentation;
+mod preview_cache;
 mod resilience;
 mod signal_plane;

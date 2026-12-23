@@ -15,6 +15,7 @@ repository = "https://github.com/EricSanchezok/o-machine"
 [workspace.dependencies]
 o-machine-homie-core = { path = "core" }
 proto = { path = "../../crates/proto" }
+raster = { path = "../../crates/raster" }
 host = { path = "../../crates/host", default-features = false }
 sdk = { path = "../../crates/sdk", default-features = false }
 

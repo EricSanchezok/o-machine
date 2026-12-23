@@ -20,6 +20,7 @@ sdk = { workspace = true, features = ["client"] }
 
 bytes.workspace = true
 image.workspace = true
+raster.workspace = true
 infer.workspace = true
 qrcode.workspace = true
 rand.workspace = true

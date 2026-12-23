@@ -182,3 +182,25 @@ async fn animations_mislabeled_and_unsupported_files_remain_byte_exact() -> Test
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn deep_color_thumbnails_fit_the_negotiated_read_budget() -> TestResult {
+    let mut image = image::DynamicImage::new_rgba16(384, 384);
+    let pixels = image.as_mut_rgba16().ok_or("missing rgba16 image")?;
+    let mut state = 7_u32;
+    for value in pixels.as_mut() {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *value = u16::try_from(state >> 16)?;
+    }
+    let mut encoded = Cursor::new(Vec::new());
+    image.write_to(&mut encoded, ImageFormat::Png)?;
+    assert!(encoded.get_ref().len() > sdk::BlobPreview::Thumbnail.max_bytes());
+    let tile = o_machine_roamie_core::runtime::photo_thumbnail(encoded.into_inner())
+        .await?
+        .ok_or("missing tile")?;
+    assert!(tile.len() <= sdk::BlobPreview::Thumbnail.max_bytes());
+    let decoded = image::load_from_memory(&tile)?;
+    assert_eq!(decoded.color(), image::ColorType::Rgba8);
+    assert_eq!(decoded.width(), 384);
+    Ok(())
+}

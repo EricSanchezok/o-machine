@@ -7,7 +7,6 @@
 //! progressive compression (`<= 1 MiB` target), never-bloat pass-through, and filename extension
 //! synchronization.
 
-use std::io::Cursor;
 use std::path::Path;
 
 use bytes::Bytes;
@@ -15,15 +14,15 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{
-    DynamicImage, ImageDecoder as _, ImageEncoder as _, ImageFormat, ImageReader, Limits, Rgb,
-    RgbImage,
-};
+use image::{DynamicImage, ImageEncoder as _, ImageFormat, Rgb, RgbImage};
+use raster::{AnimationPolicy, DecodeBudget};
 
 /// Hard pre-decode memory guard for source images (`32 MiB`, matching `crates/oracle`).
 const MAX_DECODE_SOURCE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_IMAGE_DIMENSION: u32 = 16_384;
-const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+const DECODE_BUDGET: DecodeBudget = DecodeBudget {
+    max_edge: 16_384,
+    max_bytes: 128 * 1024 * 1024,
+};
 
 /// Long-edge pixel cap (`2048px`) matching OpenAI/Gemini/Anthropic vision sweet spots while
 /// keeping Retina UI text razor-sharp.
@@ -71,31 +70,17 @@ pub fn optimize_image_for_upload(
         return passthrough(raw, detected_mime, name);
     }
 
-    let Ok(guessed) = ImageReader::new(Cursor::new(raw.as_ref())).with_guessed_format() else {
-        return passthrough(raw, detected_mime, name);
-    };
-    let Some(format) = guessed
-        .format()
+    let Some(format) = image::guess_format(&raw)
+        .ok()
         .or_else(|| ImageFormat::from_mime_type(detected_mime))
     else {
         return passthrough(raw, detected_mime, name);
     };
-    if format == ImageFormat::Gif || is_animated_image(format, raw.as_ref()) {
-        return passthrough(raw, detected_mime, name);
-    }
-
-    let mut reader = ImageReader::with_format(Cursor::new(raw.as_ref()), format);
-    reader.limits(decode_limits());
-    let Ok(mut decoder) = reader.into_decoder() else {
+    let Some(mut decoder) = DECODE_BUDGET.open(&raw, format, AnimationPolicy::Skip) else {
         return passthrough(raw, detected_mime, name);
     };
-
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let (orig_w, orig_h) = decoder.dimensions();
-    if orig_w == 0 || orig_h == 0 {
-        drop(decoder);
-        return passthrough(raw, detected_mime, name);
-    }
     let orig_max_edge = orig_w.max(orig_h);
 
     // Lossless fast-path: already upright, native web format, within edge & byte budgets.
@@ -173,83 +158,6 @@ const fn is_native_web_format(format: ImageFormat) -> bool {
         format,
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP
     )
-}
-
-fn decode_limits() -> Limits {
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
-    limits
-}
-
-fn is_animated_image(format: ImageFormat, raw: &[u8]) -> bool {
-    match format {
-        ImageFormat::WebP => is_animated_webp(raw),
-        ImageFormat::Png => is_animated_png(raw),
-        _ => false,
-    }
-}
-
-/// Detects animated WebP containers via RIFF `VP8X` animation flag (`0x02`) or `ANIM` chunk.
-fn is_animated_webp(raw: &[u8]) -> bool {
-    if raw.len() < 12 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WEBP" {
-        return false;
-    }
-    let mut offset = 12_usize;
-    while offset.saturating_add(8) <= raw.len() {
-        let fourcc = &raw[offset..offset + 4];
-        let chunk_len = u32::from_le_bytes([
-            raw[offset + 4],
-            raw[offset + 5],
-            raw[offset + 6],
-            raw[offset + 7],
-        ]) as usize;
-        let payload_start = offset + 8;
-        if fourcc == b"VP8X" && payload_start < raw.len() {
-            return (raw[payload_start] & 0x02) != 0;
-        }
-        if fourcc == b"ANIM" {
-            return true;
-        }
-        let padded = chunk_len.saturating_add(chunk_len & 1);
-        offset = match payload_start.checked_add(padded) {
-            Some(next) if next > offset => next,
-            _ => break,
-        };
-    }
-    false
-}
-
-/// Detects APNG containers by scanning PNG chunk headers before `IDAT` for an `acTL` chunk.
-fn is_animated_png(raw: &[u8]) -> bool {
-    if raw.len() < 8 || &raw[0..8] != b"\x89PNG\r\n\x1a\n" {
-        return false;
-    }
-    let mut offset = 8_usize;
-    while offset.saturating_add(12) <= raw.len() {
-        let chunk_len = u32::from_be_bytes([
-            raw[offset],
-            raw[offset + 1],
-            raw[offset + 2],
-            raw[offset + 3],
-        ]) as usize;
-        let kind = &raw[offset + 4..offset + 8];
-        if kind == b"acTL" {
-            return true;
-        }
-        if kind == b"IDAT" || kind == b"IEND" {
-            return false;
-        }
-        offset = match offset
-            .checked_add(12)
-            .and_then(|v| v.checked_add(chunk_len))
-        {
-            Some(next) if next > offset => next,
-            _ => break,
-        };
-    }
-    false
 }
 
 fn composite_rgba_on_white(rgba: &image::RgbaImage) -> RgbImage {

@@ -29,6 +29,7 @@ rusqlite.workspace = true
 zeroize.workspace = true
 indexmap.workspace = true
 image.workspace = true
+raster.workspace = true
 sha2.workspace = true
 mime.workspace = true
 serde.workspace = true

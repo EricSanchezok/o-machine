@@ -588,8 +588,9 @@ impl OMachineClient {
                     req.headers.insert(AUTHORIZATION, auth_header);
                     req.headers
                         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    let resp = self
-                        .send_authenticated_http(&base, req)
+                    // Keep concurrent Control queries from embedding a full
+                    // transport state machine per branch in their parent future.
+                    let resp = Box::pin(self.send_authenticated_http(&base, req))
                         .await
                         .map_err(|err| match err {
                             // Exceeding our reply budget after submission leaves the

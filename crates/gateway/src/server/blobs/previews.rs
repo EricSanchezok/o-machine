@@ -10,19 +10,16 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE};
+use axum::http::{
+    HeaderMap, HeaderValue, StatusCode,
+    header::{CACHE_CONTROL, CONTENT_TYPE, VARY},
+};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use image::{
-    DynamicImage, ImageDecoder, ImageFormat, Limits,
-    codecs::{
-        jpeg::{JpegDecoder, JpegEncoder},
-        png::PngDecoder,
-        webp::WebPDecoder,
-    },
-};
+use image::{DynamicImage, ImageFormat, codecs::jpeg::JpegEncoder};
 use kernel::gateway::BlobAccessGrant;
 use proto::{BlobId, store::BlobMeta};
+use raster::{AnimationPolicy, DecodeBudget};
 use tokio::sync::Semaphore;
 
 use super::{apply_cache_headers, authenticate_and_authorize_blob};
@@ -37,36 +34,54 @@ use crate::server::{
 };
 
 const MAX_SOURCE: u64 = 24 * 1024 * 1024;
-const MAX_DECODED: u64 = 80 * 1024 * 1024;
+const DECODE_BUDGET: DecodeBudget = DecodeBudget {
+    max_edge: 8192,
+    max_bytes: 80 * 1024 * 1024,
+};
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 256;
 
 #[derive(Clone)]
-struct Still {
+struct EncodedPreview {
     bytes: Bytes,
     mime: &'static str,
     etag: String,
 }
 
-struct Cached {
+#[derive(Clone)]
+enum PreviewOutcome {
+    Image(EncodedPreview),
+    Unsupported,
+}
+
+impl PreviewOutcome {
+    fn byte_size(&self) -> usize {
+        match self {
+            Self::Image(image) => image.bytes.len(),
+            Self::Unsupported => 0,
+        }
+    }
+}
+
+struct PreviewEntry {
     id: BlobId,
-    kind: BlobPreview,
-    still: Still,
+    size: BlobPreview,
+    outcome: PreviewOutcome,
 }
 
 /// An explicit open does not wait behind an album of thumbnails. Each lane
 /// coalesces misses by rechecking the cache once it owns the decoder.
-pub(in crate::server) struct Previews {
-    images: Mutex<VecDeque<Cached>>,
+pub(in crate::server) struct PreviewCache {
+    entries: Mutex<VecDeque<PreviewEntry>>,
     queue: Semaphore,
     thumbnails: Arc<Semaphore>,
     viewers: Arc<Semaphore>,
 }
 
-impl Default for Previews {
+impl Default for PreviewCache {
     fn default() -> Self {
         Self {
-            images: Mutex::default(),
+            entries: Mutex::default(),
             queue: Semaphore::new(24),
             thumbnails: Arc::new(Semaphore::new(1)),
             viewers: Arc::new(Semaphore::new(1)),
@@ -74,50 +89,52 @@ impl Default for Previews {
     }
 }
 
-impl Previews {
-    fn lookup(&self, id: &BlobId, kind: BlobPreview) -> Option<Still> {
-        let mut images = self
-            .images
+impl PreviewCache {
+    fn lookup(&self, id: &BlobId, size: BlobPreview) -> Option<PreviewOutcome> {
+        let mut entries = self
+            .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let index = images
+        let index = entries
             .iter()
-            .position(|image| image.id == *id && image.kind == kind)?;
-        let image = images.remove(index)?;
-        let still = image.still.clone();
-        images.push_back(image);
-        Some(still)
+            .position(|entry| entry.id == *id && entry.size == size)?;
+        let entry = entries.remove(index)?;
+        let outcome = entry.outcome.clone();
+        entries.push_back(entry);
+        Some(outcome)
     }
 
-    fn insert(&self, image: Cached) {
-        let mut images = self
-            .images
+    fn insert(&self, entry: PreviewEntry) {
+        let mut entries = self
+            .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut used = images
+        let mut used = entries
             .iter()
-            .map(|item| item.still.bytes.len())
+            .map(|item| item.outcome.byte_size())
             .sum::<usize>()
-            + image.still.bytes.len();
-        while images.len() >= CACHE_ENTRIES || used > CACHE_BYTES {
-            let Some(old) = images.pop_front() else { break };
-            used -= old.still.bytes.len();
+            + entry.outcome.byte_size();
+        while entries.len() >= CACHE_ENTRIES || used > CACHE_BYTES {
+            let Some(old) = entries.pop_front() else {
+                break;
+            };
+            used -= old.outcome.byte_size();
         }
-        images.push_back(image);
+        entries.push_back(entry);
     }
 
-    async fn render(
-        &self,
+    async fn get_or_render(
+        self: &Arc<Self>,
         state: &ServerState,
         grant: &BlobAccessGrant,
         meta: &BlobMeta,
-        kind: BlobPreview,
-    ) -> Result<Option<Still>> {
+        size: BlobPreview,
+    ) -> Result<PreviewOutcome> {
         let Some(format) = source_format(meta) else {
-            return Ok(None);
+            return Ok(PreviewOutcome::Unsupported);
         };
-        if let Some(hit) = self.lookup(&meta.id, kind) {
-            return Ok(Some(hit));
+        if let Some(hit) = self.lookup(&meta.id, size) {
+            return Ok(hit);
         }
         let _queued = self
             .queue
@@ -126,7 +143,7 @@ impl Previews {
                 retry_after_secs: Some(1),
                 message: "image preview queue is full".to_owned(),
             })?;
-        let lane = match kind {
+        let lane = match size {
             BlobPreview::Thumbnail => &self.thumbnails,
             BlobPreview::Viewer => &self.viewers,
         };
@@ -135,37 +152,41 @@ impl Previews {
             .acquire_owned()
             .await
             .map_err(|_| GatewayError::Closed("preview decoder is closed".to_owned()))?;
-        if let Some(hit) = self.lookup(&meta.id, kind) {
-            return Ok(Some(hit));
+        if let Some(hit) = self.lookup(&meta.id, size) {
+            return Ok(hit);
         }
-        let size = usize::try_from(meta.size_bytes)
+        let source_bytes = usize::try_from(meta.size_bytes)
             .map_err(|_| GatewayError::Codec("invalid preview size".to_owned()))?;
         let bytes = state
             .kernel
             .gateway()
-            .download_blob_range_granted(grant, &meta.id, 0, size)
+            .download_blob_range_granted(grant, &meta.id, 0, source_bytes)
             .await
             .map_err(|e| map_kernel_error(&e))?;
         let id = meta.id.clone();
-        let (result, _slot) = tokio::task::spawn_blocking(move || {
-            // Retain admission through decoding even after the request is cancelled.
-            let still = if bytes.len() == size && BlobId::from_content(&bytes) == id {
-                decode(&bytes, format, kind)
-            } else {
-                None
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            // Complete publication before another request can enter the lane,
+            // even if the original HTTP request disconnects during decoding.
+            let _slot = slot;
+            if bytes.len() != source_bytes || BlobId::from_content(&bytes) != id {
+                return Err(GatewayError::Codec(
+                    "preview source integrity check failed".to_owned(),
+                ));
+            }
+            let outcome = match encode_preview(&bytes, format, size) {
+                Some(preview) => PreviewOutcome::Image(preview),
+                None => PreviewOutcome::Unsupported,
             };
-            (still, slot)
+            cache.insert(PreviewEntry {
+                id,
+                size,
+                outcome: outcome.clone(),
+            });
+            Ok(outcome)
         })
         .await
-        .map_err(|_| GatewayError::Codec("image preview failed".to_owned()))?;
-        if let Some(still) = result.as_ref() {
-            self.insert(Cached {
-                id: meta.id.clone(),
-                kind,
-                still: still.clone(),
-            });
-        }
-        Ok(result)
+        .map_err(|_| GatewayError::Codec("image preview failed".to_owned()))?
     }
 }
 
@@ -182,57 +203,31 @@ fn source_format(meta: &BlobMeta) -> Option<ImageFormat> {
     }
 }
 
-fn decode(bytes: &[u8], format: ImageFormat, kind: BlobPreview) -> Option<Still> {
-    let input = Cursor::new(bytes);
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(MAX_DECODED);
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    let mut decoder: Box<dyn ImageDecoder> = match format {
-        ImageFormat::Jpeg => Box::new(JpegDecoder::new(input).ok()?),
-        ImageFormat::Png => {
-            let png = PngDecoder::with_limits(input, limits.clone()).ok()?;
-            if png.is_apng().ok()? {
-                return None;
-            }
-            Box::new(png)
-        }
-        ImageFormat::WebP => {
-            let webp = WebPDecoder::new(input).ok()?;
-            if webp.has_animation() {
-                return None;
-            }
-            Box::new(webp)
-        }
-        _ => return None,
-    };
-    decoder.set_limits(limits).ok()?;
+fn encode_preview(bytes: &[u8], format: ImageFormat, size: BlobPreview) -> Option<EncodedPreview> {
+    let mut decoder = DECODE_BUDGET.open(bytes, format, AnimationPolicy::Skip)?;
     let (width, height) = decoder.dimensions();
-    if width == 0
-        || height == 0
-        || u64::from(width) * u64::from(height) > 20 * 1024 * 1024
-        || decoder.total_bytes() > MAX_DECODED
-    {
-        return None;
-    }
     let orientation = decoder.orientation().ok()?;
     let mut image = DynamicImage::from_decoder(decoder).ok()?;
-    let edge = kind.max_edge();
+    let edge = size.max_edge();
     if width.max(height) > edge {
         image = image.thumbnail(edge, edge);
     }
     image.apply_orientation(orientation);
 
     let mut encoded = Vec::new();
-    let transparent =
-        image.color().has_alpha() && image.to_rgba8().pixels().any(|pixel| pixel[3] < 255);
+    if image.color().has_alpha() {
+        image = DynamicImage::ImageRgba8(image.into_rgba8());
+    }
+    let transparent = image
+        .as_rgba8()
+        .is_some_and(|rgba| rgba.pixels().any(|pixel| pixel[3] < 255));
     let mime = if transparent {
-        DynamicImage::ImageRgba8(image.into_rgba8())
+        image
             .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
             .ok()?;
         "image/png"
     } else {
-        let quality = match kind {
+        let quality = match size {
             BlobPreview::Thumbnail => 76,
             BlobPreview::Viewer => 86,
         };
@@ -241,11 +236,11 @@ fn decode(bytes: &[u8], format: ImageFormat, kind: BlobPreview) -> Option<Still>
             .ok()?;
         "image/jpeg"
     };
-    if encoded.len() > kind.max_bytes() {
+    if encoded.len() > size.max_bytes() {
         return None;
     }
     let etag = format!("\"{}\"", BlobId::from_content(&encoded));
-    Some(Still {
+    Some(EncodedPreview {
         bytes: Bytes::from(encoded),
         mime,
         etag,
@@ -262,7 +257,7 @@ pub(in crate::server) async fn handle(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let Some(kind) = BlobPreview::from_path(&raw_size) else {
+    let Some(size) = BlobPreview::from_path(&raw_size) else {
         return error_response(&GatewayError::NotFound("unknown preview size".to_owned()));
     };
     if !proto::id::is_valid_sha256_digest(&raw_id) {
@@ -280,13 +275,25 @@ pub(in crate::server) async fn handle(
         Ok(meta) => meta,
         Err(err) => return error_response(&map_kernel_error(&err)),
     };
-    let result = state.previews.render(&state, &grant, &meta, kind).await;
+    let result = state
+        .previews
+        .get_or_render(&state, &grant, &meta, size)
+        .await;
     if let Err(err) = gateway.check_blob_grant_active(&grant) {
         return error_response(&map_kernel_error(&err));
     }
-    let still = match result {
-        Ok(Some(image)) => image,
-        Ok(None) => return StatusCode::NO_CONTENT.into_response(),
+    let preview = match result {
+        Ok(PreviewOutcome::Image(image)) => image,
+        Ok(PreviewOutcome::Unsupported) => {
+            return (
+                StatusCode::NO_CONTENT,
+                [
+                    (CACHE_CONTROL, "private, no-store"),
+                    (VARY, "Authorization"),
+                ],
+            )
+                .into_response();
+        }
         Err(err) => return error_response(&err),
     };
     let Ok(source) = HeaderValue::from_str(id.as_str()) else {
@@ -294,14 +301,14 @@ pub(in crate::server) async fn handle(
             "invalid preview source".to_owned(),
         ));
     };
-    let mut response = still.bytes.into_response();
+    let mut response = preview.bytes.into_response();
     let headers = response.headers_mut();
-    apply_cache_headers(headers, &still.etag, meta.pinned, false);
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static(still.mime));
+    apply_cache_headers(headers, &preview.etag, meta.pinned, false);
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(preview.mime));
     headers.insert(HEADER_BLOB_SOURCE, source);
     headers.insert(
         HEADER_BLOB_PREVIEW_SIZE,
-        HeaderValue::from_static(kind.as_str()),
+        HeaderValue::from_static(size.as_str()),
     );
     headers.insert(
         HEADER_BLOB_PREVIEW_VERSION,

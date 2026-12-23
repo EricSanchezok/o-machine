@@ -36,7 +36,7 @@ impl BlobsApi<'_> {
     pub async fn download_preview(
         &self,
         id: &BlobId,
-        kind: BlobPreview,
+        size: BlobPreview,
     ) -> Result<Option<BlobData>> {
         super::validate_blob_id(id)?;
         let authorization = bearer_header_value(&self.0.config.token)?;
@@ -47,7 +47,7 @@ impl BlobsApi<'_> {
                 async move {
                     let mut req = HttpRequestSpec::get(format!(
                         "{PATH_BLOBS}/{id}/previews/{}",
-                        kind.as_str()
+                        size.as_str()
                     ));
                     req.headers.insert(AUTHORIZATION, authorization);
                     let response = self
@@ -56,7 +56,7 @@ impl BlobsApi<'_> {
                         .await?;
                     let version = parse_profile_version_header(&response.headers);
                     let response =
-                        collect_download(response, kind.max_bytes(), self.0.config.request_timeout)
+                        collect_download(response, size.max_bytes(), self.0.config.request_timeout)
                             .await?;
                     let response = check_http_response(response)?;
                     if response.status == StatusCode::NO_CONTENT {
@@ -70,7 +70,7 @@ impl BlobsApi<'_> {
                         || !matches!(mime, "image/png" | "image/jpeg")
                         || header_str(headers, HEADER_BLOB_PREVIEW_VERSION)
                             != Some(BLOB_PREVIEW_VERSION)
-                        || header_str(headers, HEADER_BLOB_PREVIEW_SIZE) != Some(kind.as_str())
+                        || header_str(headers, HEADER_BLOB_PREVIEW_SIZE) != Some(size.as_str())
                         || header_str(headers, HEADER_BLOB_SOURCE) != Some(id.as_str())
                         || header_str(headers, ETAG) != Some(digest.as_str())
                     {

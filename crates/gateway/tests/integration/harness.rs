@@ -190,9 +190,15 @@ impl GatewayTestRig {
     pub(crate) async fn start_with_config(
         server_config: ServerConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with_storage(server_config, StorageBundle::in_memory()).await
+    }
+
+    pub(crate) async fn start_with_storage(
+        server_config: ServerConfig,
+        storage: StorageBundle,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let oracle = Arc::new(ScriptedOracle::default());
-        let deps =
-            StorageBundle::in_memory().into_kernel_deps(Arc::clone(&oracle) as Arc<dyn Oracle>);
+        let deps = storage.into_kernel_deps(Arc::clone(&oracle) as Arc<dyn Oracle>);
         let kcfg = KernelConfig {
             default_model: "foreground".to_owned(),
             bot_model: Some("foreground".to_owned()),

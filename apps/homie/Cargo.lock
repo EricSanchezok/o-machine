@@ -1772,6 +1772,7 @@ dependencies = [
  "kernel",
  "proto",
  "rand 0.10.5",
+ "raster",
  "reqwest",
  "rustls",
  "serde",
@@ -3821,6 +3822,7 @@ dependencies = [
  "proto",
  "qrcode",
  "rand 0.10.5",
+ "raster",
  "sdk",
  "serde",
  "serde_json",
@@ -4713,6 +4715,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "raster"
+version = "0.1.4"
+dependencies = [
+ "image",
+ "zune-jpeg",
 ]
 
 [[package]]
