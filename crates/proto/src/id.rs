@@ -189,9 +189,13 @@ impl BlobId {
     pub fn from_content(bytes: &[u8]) -> Self {
         use sha2::{Digest as _, Sha256};
 
-        use std::fmt::Write as _;
+        Self::from_sha256(Sha256::digest(bytes).into())
+    }
 
-        let digest = Sha256::digest(bytes);
+    /// Construct the same address after hashing an incremental byte stream.
+    #[must_use]
+    pub fn from_sha256(digest: [u8; 32]) -> Self {
+        use std::fmt::Write as _;
         let mut address = String::with_capacity(SHA256_DIGEST_PREFIX.len() + digest.len() * 2);
         address.push_str(SHA256_DIGEST_PREFIX);
         for byte in digest {

@@ -112,7 +112,7 @@ Use `cached_photo_thumbnail` to read only the current pairing's cache. A [visibl
 
 Use the selected pairing's instance ID for `RoamieRuntime::media_cache_bytes` and `RoamieRuntime::clear_media_cache`. This lets a local confirmation survive transport recovery. A changed pairing invalidates the operation. Measure payload bytes separately from SQLite overhead, temporary viewer files and staged uploads. Clearing the cache preserves the outbox.
 
-For direct network consumption, `stream_media` supplies consecutive borrowed ranges with offsets and total size. Keep the callback short. Return an I/O error to stop. Commit temporary output only after the method succeeds, including its final content check. Discard partial output after cancellation, an error or a generation change.
+For direct network consumption, `stream_media` supplies consecutive borrowed blocks with offsets and total size. The SDK resumes interrupted reads from the last delivered offset and verifies the complete content address. Keep the callback short. Return an I/O error to stop. Commit temporary output only after the method succeeds, including its final content check. Discard partial output after cancellation, an error or a generation change.
 
 For a native player, request a [`media_link`](core/src/runtime/media_link.rs) and use `current_url` on demand. While the player is visible, await `renewed_url` in a loop to replace the URL before expiration. Drop the wait when hidden. Use `refresh` for an early refusal.
 

@@ -22,7 +22,6 @@ use crate::{
 };
 use proto::{BlobId, Bytes};
 use sdk::OMachineClient;
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::time::Instant;
 
@@ -36,16 +35,6 @@ pub(super) fn validate_blob_path(id: &BlobId) -> RuntimeResult<()> {
         return Err(RoamieError::InvalidAttachment.into());
     }
     Ok(())
-}
-
-pub(super) fn content_id(digest: &sha2::digest::Output<Sha256>) -> String {
-    use std::fmt::Write;
-    let mut value = String::with_capacity(71);
-    value.push_str("sha256:");
-    for byte in digest {
-        let _ = write!(value, "{byte:02x}");
-    }
-    value
 }
 
 pub(super) struct UploadResult {
@@ -87,7 +76,7 @@ pub(super) async fn upload_verified(
 ) -> RuntimeResult<VerifiedUpload> {
     let (body, expected_id) = tokio::task::spawn_blocking(move || {
         let body = media.into_blob(permit)?;
-        let expected_id = content_id(&Sha256::digest(&body.bytes));
+        let expected_id = BlobId::from_content(&body.bytes);
         Ok::<_, RuntimeError>((body, expected_id))
     })
     .await
@@ -97,7 +86,7 @@ pub(super) async fn upload_verified(
         && body.mime.starts_with("image/"))
     .then(|| body.bytes.clone());
     let receipt = client.blobs().upload_with_progress(body, progress).await?;
-    if receipt.id.as_str() != expected_id
+    if receipt.id != expected_id
         || usize::try_from(receipt.size_bytes).ok() != Some(expected)
         || receipt.mime.trim().is_empty()
     {

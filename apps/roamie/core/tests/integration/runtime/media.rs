@@ -28,7 +28,7 @@ use o_machine_roamie_core::{
 use std::sync::Arc;
 
 #[tokio::test]
-async fn range_progress_matches_delivered_bytes_and_corruption_never_enters_cache() -> TestResult {
+async fn stream_progress_matches_delivered_bytes_and_corruption_never_enters_cache() -> TestResult {
     with_responses(async |connected| {
         let bytes = [vec![1; 512 * 1024], vec![2; 512 * 1024], vec![3; 19]].concat();
         let id = connected.upload_blob(bytes.clone()).await?;
@@ -49,8 +49,6 @@ async fn range_progress_matches_delivered_bytes_and_corruption_never_enters_cach
         assert_eq!(read, bytes.len());
         assert_eq!(session.clear_media_cache().await?, 0);
         let path = format!("{PATH_BLOBS}/{id}");
-        connected.next_reply(&path, Reply::Forward)?; // HEAD
-        connected.next_reply(&path, Reply::Forward)?;
         connected.next_reply(&path, Reply::CorruptBody)?;
         assert_eq!(session.media(id.clone()).await, Err(RuntimeError::Protocol));
         assert_eq!(session.clear_media_cache().await?, 0);
@@ -93,8 +91,6 @@ async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ra
         );
         assert_eq!(session.clear_media_cache().await?, 0);
         let path = format!("{PATH_BLOBS}/{id}");
-        connected.next_reply(&path, Reply::Forward)?;
-        connected.next_reply(&path, Reply::Forward)?;
         connected.next_reply(&path, Reply::CorruptBody)?;
         assert_eq!(
             session.stream_preview(id.clone(), |_| Ok(())).await,
@@ -130,13 +126,11 @@ async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ra
 }
 
 #[tokio::test]
-async fn cancelling_a_download_after_the_first_range_never_publishes_partial_bytes() -> TestResult {
+async fn cancelling_a_download_during_the_body_never_publishes_partial_bytes() -> TestResult {
     with_responses(async |connected| {
         let id = connected.upload_blob(vec![8; 750_000]).await?;
         let path = format!("{PATH_BLOBS}/{id}");
-        connected.next_reply(&path, Reply::Forward)?;
-        connected.next_reply(&path, Reply::Forward)?;
-        let held = connected.hold_reply(&path, Reply::Forward)?;
+        let held = connected.hold_reply(&path, Reply::PauseBody)?;
         let session = connected.session.clone();
         let download = tokio::spawn(async move { session.media(id).await });
         held.arrived.await?;

@@ -49,17 +49,17 @@ pub type IdentityUpdateHook = Arc<dyn Fn(&SignedIdentityProfile, &[String]) + Se
 const IDENTITY_SYNC_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub use api::{
-    AgentExposure, BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport,
-    BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkReceipt,
-    BotTalkRequest, BotsApi, CapabilityGroupSummary, CapabilitySelector, CapabilitySnapshot,
-    CatalogModelSummary, CatalogProviderSummary, CatalogRefreshResult, ChannelLedgerSummary,
-    ConfigApi, ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec,
-    ConfigFieldType, ConfigReloadMode, ConfigSuggestionSource, ControlActionSpec,
-    ControlListRequest, ControlListScope, ControlServiceSpec, ControlServiceSummary,
-    CreatePairingRequest, CreateTokenRequest, CreatedPairingTicket, CreatedToken, DoctorCheck,
-    DoctorReport, DoctorStatus, DraftProviderProbe, EventAppendReceipt, EventAppendRequest,
-    EventAppendRole, EventGetRequest, EventGetResponse, EventPage, EventSearchPage,
-    EventSearchRequest, ExtensionConfigPatchRequest, ExtensionConfigPatchResult,
+    AgentExposure, BlobChunk, BlobDisposition, BlobPresignReceipt, BlobPresignRequest,
+    BlobSweepReport, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch,
+    BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi, CapabilityGroupSummary,
+    CapabilitySelector, CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary,
+    CatalogRefreshResult, ChannelLedgerSummary, ConfigApi, ConfigApplyAction, ConfigCondition,
+    ConfigEvaluation, ConfigFieldSpec, ConfigFieldType, ConfigReloadMode, ConfigSuggestionSource,
+    ControlActionSpec, ControlListRequest, ControlListScope, ControlServiceSpec,
+    ControlServiceSummary, CreatePairingRequest, CreateTokenRequest, CreatedPairingTicket,
+    CreatedToken, DoctorCheck, DoctorReport, DoctorStatus, DraftProviderProbe, EventAppendReceipt,
+    EventAppendRequest, EventAppendRole, EventGetRequest, EventGetResponse, EventPage,
+    EventSearchPage, EventSearchRequest, ExtensionConfigPatchRequest, ExtensionConfigPatchResult,
     ExtensionConfigSchema, ExtensionConfigSnapshot, ExtensionConfigTestRequest,
     ExtensionConfigTestResult, ExtensionConfigView, ExtensionManagement, ExtensionsApi,
     HOST_CONTROL_NAMESPACE, HookSelector, HostApi, IGNORED_SKILL_ENTRIES, IdentityApi,
@@ -841,12 +841,16 @@ pub(in crate::client) fn check_http_response(resp: HttpResponseData) -> Result<H
     if resp.status.is_success() {
         return Ok(resp);
     }
+    Err(http_response_error(&resp))
+}
+
+fn http_response_error(resp: &HttpResponseData) -> GatewayError {
     let status = resp.status.as_u16();
     let total_range = header_str(&resp.headers, CONTENT_RANGE).and_then(parse_content_range_total);
     let retry_after_secs =
         header_str(&resp.headers, RETRY_AFTER).and_then(|v| v.trim().parse::<u64>().ok());
     let text = String::from_utf8_lossy(&resp.body).into_owned();
-    let err = match status {
+    match status {
         401 => GatewayError::Unauthorized(text),
         403 => GatewayError::Forbidden(text),
         400 => GatewayError::InvalidArgument(text),
@@ -863,8 +867,7 @@ pub(in crate::client) fn check_http_response(resp: HttpResponseData) -> Result<H
             status,
             message: text,
         },
-    };
-    Err(err)
+    }
 }
 
 pub(super) fn parse_content_range_total(raw: &str) -> Option<u64> {

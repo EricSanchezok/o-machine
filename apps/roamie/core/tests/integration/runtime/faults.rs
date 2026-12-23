@@ -35,6 +35,7 @@ use std::{
 use tokio::sync::oneshot;
 
 pub(super) enum Reply {
+    PauseBody,
     Forward,
     Reject(StatusCode),
     WrongMachine,
@@ -74,12 +75,29 @@ impl Responses {
         let Some(PlannedReply { reply, barrier }) = plan else {
             return next.run(request).await;
         };
+        if matches!(reply, Reply::PauseBody)
+            && let Some((arrived, release)) = barrier
+        {
+            use futures_util::{StreamExt as _, stream};
+            let (parts, body) = next.run(request).await.into_parts();
+            let mut bytes = axum::body::to_bytes(body, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+                .await
+                .unwrap_or_default();
+            let prefix = bytes.split_to(bytes.len() / 2);
+            let chunks =
+                stream::iter([Ok::<_, std::io::Error>(prefix)]).chain(stream::once(async move {
+                    let _ = arrived.send(());
+                    let _ = release.await;
+                    Ok(bytes)
+                }));
+            return Response::from_parts(parts, Body::from_stream(chunks));
+        }
         if let Some((arrived, release)) = barrier {
             let _ = arrived.send(());
             let _ = release.await;
         }
         let (status, machine) = match reply {
-            Reply::Forward => return next.run(request).await,
+            Reply::Forward | Reply::PauseBody => return next.run(request).await,
             Reply::Control(value) => {
                 return Response::builder()
                     .header(HEADER_MACHINE_ID, id.as_str())

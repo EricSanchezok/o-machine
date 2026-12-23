@@ -29,14 +29,14 @@ pub use gateway::protocol::{
 };
 #[cfg(feature = "client")]
 pub use gateway::{
-    AgentExposure, BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport,
-    BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch,
-    BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi, CancelToken, CapabilityGroupSummary,
-    CapabilitySelector, CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary,
-    CatalogRefreshResult, ChannelLedgerSummary, ClientConfig, CodecKind, ConfigApi,
-    ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
-    ConfigReloadMode, ConfigSuggestionSource, ConnectionTransport, ControlActionSpec,
-    ControlCallMeta, ControlListRequest, ControlListScope, ControlServiceSpec,
+    AgentExposure, BlobChunk, BlobDisposition, BlobPresignReceipt, BlobPresignRequest,
+    BlobSweepReport, BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer,
+    BotPolicyPatch, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi, CancelToken,
+    CapabilityGroupSummary, CapabilitySelector, CapabilitySnapshot, CatalogModelSummary,
+    CatalogProviderSummary, CatalogRefreshResult, ChannelLedgerSummary, ClientConfig, CodecKind,
+    ConfigApi, ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec,
+    ConfigFieldType, ConfigReloadMode, ConfigSuggestionSource, ConnectionTransport,
+    ControlActionSpec, ControlCallMeta, ControlListRequest, ControlListScope, ControlServiceSpec,
     ControlServiceSummary, CreatePairingRequest, CreateTokenRequest, CreatedPairingTicket,
     CreatedToken, DataConnection, DataEvent, DoctorCheck, DoctorReport, DoctorStatus,
     DraftProviderProbe, EndpointTransport, EventAppendReceipt, EventAppendRequest, EventAppendRole,

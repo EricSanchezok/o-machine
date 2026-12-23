@@ -37,7 +37,6 @@ async fn downloads_leave_room_for_queries_and_cancel_survives_both_limits() -> T
         for number in 0..4 {
             let id = connected.upload_blob(vec![number]).await?;
             let path = format!("{PATH_BLOBS}/{id}");
-            connected.next_reply(&path, Reply::Forward)?; // HEAD
             let held = connected.hold_reply(&path, Reply::Forward)?;
             let handle = connected.session.clone();
             let task = tokio::spawn(async move { handle.media(id).await });

@@ -4,7 +4,6 @@
 
 //! Route native photo views through the pairing cache and bounded downloads.
 
-use super::read_verified_ranges;
 use crate::{
     runtime::{
         RuntimeResult, SessionHandle,
@@ -98,11 +97,13 @@ impl SessionHandle {
                         // if its complete, verified result cannot fit in memory.
                         return Ok(None);
                     }
-                    read_verified_ranges(&client, id, meta.size_bytes, |chunk| {
-                        bytes.extend_from_slice(chunk.bytes);
-                        Ok(())
-                    })
-                    .await?;
+                    client
+                        .blobs()
+                        .download_to(id, length, |chunk| {
+                            bytes.extend_from_slice(chunk.bytes);
+                            Ok(())
+                        })
+                        .await?;
                     Ok(Some(bytes))
                 },
             )

@@ -5,10 +5,12 @@
 //! Binary blob transfer (`/v1/blobs`), presigned tickets (`blob.presign`), and garbage collection
 //! (`blob.sweep`) domain sub-client.
 
+mod download;
+pub use download::BlobChunk;
+
 use std::sync::Arc;
 
-use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue};
 use proto::control::{BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport};
 use proto::event::BlobData;
@@ -20,8 +22,7 @@ use super::decode_value;
 use crate::client::transport::{HttpRequestBody, HttpRequestSpec, ProgressCallback};
 use crate::client::{
     BlobUploadReceipt, HttpPolicy, OMachineClient, bearer_header_value, check_http_response,
-    header_str, parse_content_range_total, parse_profile_version_header,
-    verify_response_machine_id,
+    header_str, parse_profile_version_header, verify_response_machine_id,
 };
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
@@ -73,16 +74,11 @@ impl BlobsApi<'_> {
         let blob = self
             .download_bounded(
                 &reference.blob_id,
-                Some(proto::presentation::MAX_PRESENTATION_BYTES),
+                proto::presentation::MAX_PRESENTATION_BYTES,
             )
             .await?;
         PresentationDocument::validate_metadata(&blob.mime, blob.bytes.len() as u64)
             .map_err(|reason| GatewayError::Codec(reason.to_owned()))?;
-        if BlobId::from_content(&blob.bytes) != reference.blob_id {
-            return Err(GatewayError::Codec(
-                "presentation content address mismatch".to_owned(),
-            ));
-        }
         let document = PresentationDocument::from_blob(&blob)
             .map_err(|reason| GatewayError::Codec(reason.to_owned()))?;
         if document.version != reference.version || document.format != reference.format {
@@ -193,88 +189,6 @@ impl BlobsApi<'_> {
             .await?;
         self.0.sync_identity_if_stale(advertised_ver).await;
         Ok(meta)
-    }
-
-    /// Downloads an entire binary asset (`GET /v1/blobs/{id}`).
-    pub async fn download(&self, id: &BlobId) -> Result<BlobData> {
-        self.download_bounded(id, None).await
-    }
-
-    async fn download_bounded(
-        &self,
-        id: &BlobId,
-        max_response_bytes: Option<usize>,
-    ) -> Result<BlobData> {
-        let id_owned = id.clone();
-        let auth_header = bearer_header_value(&self.0.config.token)?;
-        let expected_mid = self.0.config.expected_machine_id.clone();
-        let (blob, advertised_ver) = self
-            .0
-            .run_http(
-                HttpPolicy::AuthenticatedIdempotent,
-                move |transport, base| {
-                    let id_owned = id_owned.clone();
-                    let auth_header = auth_header.clone();
-                    let expected_mid = expected_mid.clone();
-                    async move {
-                        let mut req = HttpRequestSpec::get(format!("{PATH_BLOBS}/{id_owned}"));
-                        req.headers.insert(AUTHORIZATION, auth_header);
-                        req.max_response_bytes = max_response_bytes;
-                        let resp = transport.send_http(&base, req).await?;
-                        verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
-                        let ver = parse_profile_version_header(&resp.headers);
-                        let resp = check_http_response(resp)?;
-                        let mime = header_str(&resp.headers, CONTENT_TYPE)
-                            .unwrap_or("application/octet-stream")
-                            .to_owned();
-                        let name = header_str(&resp.headers, HEADER_BLOB_NAME)
-                            .map(percent_decode_utf8)
-                            .and_then(|decoded| sanitize_header_filename(&decoded));
-                        Ok((BlobData::new(mime, name, resp.body), ver))
-                    }
-                },
-            )
-            .await?;
-        self.0.sync_identity_if_stale(advertised_ver).await;
-        Ok(blob)
-    }
-
-    /// Downloads an inclusive byte range `[start, end]` (`GET /v1/blobs/{id}` with `Range`),
-    /// returning `(slice_bytes, total_blob_bytes)` for resumable downloads.
-    pub async fn download_range(&self, id: &BlobId, start: u64, end: u64) -> Result<(Bytes, u64)> {
-        let id_owned = id.clone();
-        let auth_header = bearer_header_value(&self.0.config.token)?;
-        let range_header = HeaderValue::from_str(&format!("bytes={start}-{end}"))
-            .map_err(|err| GatewayError::InvalidArgument(format!("invalid Range header: {err}")))?;
-        let expected_mid = self.0.config.expected_machine_id.clone();
-        let (result, advertised_ver) = self
-            .0
-            .run_http(
-                HttpPolicy::AuthenticatedIdempotent,
-                move |transport, base| {
-                    let id_owned = id_owned.clone();
-                    let auth_header = auth_header.clone();
-                    let range_header = range_header.clone();
-                    let expected_mid = expected_mid.clone();
-                    async move {
-                        let mut req = HttpRequestSpec::get(format!("{PATH_BLOBS}/{id_owned}"));
-                        req.headers.insert(AUTHORIZATION, auth_header);
-                        req.headers.insert(RANGE, range_header);
-                        let resp = transport.send_http(&base, req).await?;
-                        verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
-                        let ver = parse_profile_version_header(&resp.headers);
-                        let resp = check_http_response(resp)?;
-                        let total = header_str(&resp.headers, CONTENT_RANGE)
-                            .and_then(parse_content_range_total);
-                        let resolved_total = total
-                            .unwrap_or_else(|| u64::try_from(resp.body.len()).unwrap_or(u64::MAX));
-                        Ok(((resp.body, resolved_total), ver))
-                    }
-                },
-            )
-            .await?;
-        self.0.sync_identity_if_stale(advertised_ver).await;
-        Ok(result)
     }
 
     /// Mints a short-lived Ed25519-signed `?ticket=` download URL for `id` (`"blob.presign"`).

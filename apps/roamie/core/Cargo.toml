@@ -46,6 +46,7 @@ om-ext-todo = { path = "../../../extensions/todo", default-features = false }
 om-ext-speech = { path = "../../../extensions/speech", default-features = false, features = ["client"] }
 
 [dev-dependencies]
+futures-util = "0.3"
 om-ext-speech = { path = "../../../extensions/speech", default-features = false, features = ["host"] }
 om-ext-push = { path = "../../../extensions/push", default-features = false, features = ["host"] }
 toml = "1.2"

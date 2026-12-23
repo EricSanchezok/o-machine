@@ -10,6 +10,7 @@ use std::error::Error;
 
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
+mod blob_download;
 mod control_and_blobs;
 mod data_plane;
 mod extension_plane;

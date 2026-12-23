@@ -24,6 +24,7 @@ server = [
 client = [
     "proto/cancel",
     "proto/verify",
+    "dep:sha2",
     "dep:base64",
     "dep:http",
     "dep:reqwest",

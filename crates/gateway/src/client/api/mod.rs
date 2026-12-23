@@ -28,7 +28,7 @@ use serde_json::json;
 use super::{ControlCallMeta, OMachineClient};
 use crate::error::{GatewayError, Result};
 
-pub use blobs::BlobsApi;
+pub use blobs::{BlobChunk, BlobsApi};
 pub use bots::BotsApi;
 pub use extensions::ExtensionsApi;
 pub use host::HostApi;
