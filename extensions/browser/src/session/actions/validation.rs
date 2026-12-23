@@ -223,14 +223,22 @@ pub(super) fn validate_steps(steps: &[ActStep], tab: &OwnedTab, caller: Caller) 
     }
     for (index, step) in steps.iter().enumerate() {
         if let Err(error) = step.validate(tab, caller) {
-            let message = format!(
-                "steps[{index}] ({}) is invalid. {error} No steps ran.",
-                step.operation()
-            );
+            let describe = |reason: &str| {
+                format!(
+                    "steps[{index}] ({}) is invalid. {reason} No steps ran.",
+                    step.operation()
+                )
+            };
             return Err(match error {
-                BrowserError::Forbidden(_) => BrowserError::Forbidden(message),
-                BrowserError::Conflict { code, .. } => BrowserError::Conflict { code, message },
-                _ => BrowserError::InvalidArgument(message),
+                BrowserError::Forbidden(reason) => BrowserError::Forbidden(describe(&reason)),
+                BrowserError::Conflict { code, message } => BrowserError::Conflict {
+                    code,
+                    message: describe(&message),
+                },
+                BrowserError::InvalidArgument(reason) => {
+                    BrowserError::InvalidArgument(describe(&reason))
+                }
+                other => other,
             });
         }
     }

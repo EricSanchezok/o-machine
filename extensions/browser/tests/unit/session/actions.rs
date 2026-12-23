@@ -78,6 +78,14 @@ async fn malformed_later_steps_and_missing_baseline_prevent_any_input() -> TestR
         .is_err()
     );
 
+    let stale = serde_json::from_value(json!({"steps":[{"op":"click","ref":"e1"}]}))?;
+    let error = manager
+        .act(&bot, stale, None, &cancel)
+        .await
+        .err()
+        .ok_or("stale ref accepted")?;
+    assert_eq!(error.code(), "stale_snapshot");
+    assert_eq!(error.to_string().matches("stale_snapshot").count(), 1);
     backend.lock_state().fault = Some(BackendFault::ListTabs);
     let error = manager
         .act(&bot, click()?, None, &cancel)
@@ -86,6 +94,86 @@ async fn malformed_later_steps_and_missing_baseline_prevent_any_input() -> TestR
         .ok_or("lost baseline ignored")?;
     assert_eq!(error.code(), "backend_failed");
     assert!(backend.lock_state().recorded_actions.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_input_preserves_progress_and_popup_ownership() -> TestResult {
+    for (fault, stopped_at) in [
+        (BackendFault::CancelDuringClick, "steps[1] (click)"),
+        (BackendFault::CancelAfterClick, "steps[2] (press)"),
+    ] {
+        let tmp = tempdir()?;
+        let (manager, backend) = make_session(tmp.path(), BrowserLimits::default())?;
+        let bot = bot_actor("b_cancel")?;
+        let cancel = CancelToken::new();
+        open_page(&manager, &bot, &cancel).await?;
+        backend.lock_state().fault = Some(fault);
+        backend.lock_state().spawn_popup_on_click = true;
+        let request = serde_json::from_value(json!({"steps":[
+            {"op":"focus", "selector":"#start"},
+            {"op":"click", "selector":"#send"},
+            {"op":"press", "key":"Enter"}
+        ]}))?;
+        let error = manager
+            .act(&bot, request, None, &cancel)
+            .await
+            .err()
+            .ok_or("input continued")?;
+        assert_eq!(error.code(), "cancelled");
+        let detail = error.to_string();
+        assert!(detail.contains(stopped_at), "{detail}");
+        if fault == BackendFault::CancelDuringClick {
+            assert!(detail.contains("may have taken effect"), "{detail}");
+        } else {
+            assert!(detail.contains("not started"), "{detail}");
+        }
+        assert_eq!(backend.lock_state().recorded_actions.len(), 2);
+        assert_eq!(manager.reap_actor(&bot.label()).await.len(), 2);
+        assert!(backend.lock_state().tabs.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_blocked_snapshot_identifies_the_dialog_page_without_trusting_a_later_navigation()
+-> TestResult {
+    let tmp = tempdir()?;
+    let (manager, backend) = make_session(tmp.path(), BrowserLimits::default())?;
+    let bot = bot_actor("b_dialog")?;
+    let cancel = CancelToken::new();
+    let id = open_page(&manager, &bot, &cancel).await?;
+    let dialog =
+        || serde_json::from_value::<ActRequest>(json!({"steps":[{"op":"dialog","accept":true}]}));
+    backend.lock_state().fault = Some(BackendFault::DialogBlocked);
+    backend
+        .lock_state()
+        .tabs
+        .get_mut(&id)
+        .ok_or("tab missing")?
+        .1
+        .url = "https://example.org/next".to_owned();
+    let blocked = manager
+        .snapshot(&bot, SnapshotRequest::default(), None, &cancel)
+        .await
+        .err()
+        .ok_or("snapshot succeeded")?;
+    assert_eq!(blocked.code(), "dialog_blocked");
+    manager.act(&bot, dialog()?, None, &cancel).await?;
+    backend
+        .lock_state()
+        .tabs
+        .get_mut(&id)
+        .ok_or("tab missing")?
+        .1
+        .url = "https://other.example.org/".to_owned();
+    let changed = manager
+        .act(&bot, dialog()?, None, &cancel)
+        .await
+        .err()
+        .ok_or("stale dialog accepted")?;
+    assert_eq!(changed.code(), "navigation_changed");
+    assert_eq!(backend.lock_state().recorded_actions.len(), 1);
     Ok(())
 }
 

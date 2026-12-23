@@ -4408,6 +4408,7 @@ dependencies = [
  "clap",
  "cliclack",
  "data-encoding",
+ "futures-util",
  "gateway",
  "hkdf",
  "hmac 0.13.0",

@@ -436,7 +436,10 @@ impl PinchTabBackend {
         if resp.status().is_success() {
             return Ok(resp);
         }
-        Err(map_pinchtab_error(resp).await)
+        Err(cancel
+            .run_until_cancelled(map_pinchtab_error(resp))
+            .await
+            .unwrap_or(BrowserError::Cancelled))
     }
 
     async fn request_json(
@@ -447,10 +450,7 @@ impl PinchTabBackend {
         cancel: &CancelToken,
     ) -> Result<Value> {
         let resp = self.request(method, path, body, cancel).await?;
-        let text = tokio::select! {
-            () = cancel.cancelled() => return Err(BrowserError::Cancelled),
-            body = resp.text() => body.map_err(|_| BrowserError::Transport("The browser response was incomplete.".to_owned()))?,
-        };
+        let text = read_response_body(resp.text(), cancel).await?;
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
@@ -914,9 +914,7 @@ impl BrowserBackend for PinchTabBackend {
                 }
                 let resp = self.request(Method::GET, &path, None, cancel).await?;
                 let idpi_warning = extract_idpi_notice(resp.headers());
-                let body = resp.text().await.map_err(|err| {
-                    BrowserError::Transport(format!("read snapshot response: {err}"))
-                })?;
+                let body = read_response_body(resp.text(), cancel).await?;
                 let (title, url) = parse_snapshot_header(&body);
                 Ok(BackendSnapshot {
                     url,
@@ -930,9 +928,7 @@ impl BrowserBackend for PinchTabBackend {
                 let path = format!("/tabs/{tid}/text");
                 let resp = self.request(Method::GET, &path, None, cancel).await?;
                 let idpi_warning = extract_idpi_notice(resp.headers());
-                let val: Value = resp.json().await.map_err(|err| {
-                    BrowserError::Backend(format!("decode text snapshot JSON: {err}"))
-                })?;
+                let val: Value = read_response_body(resp.json(), cancel).await?;
                 let content = val
                     .get("text")
                     .and_then(Value::as_str)
@@ -981,9 +977,7 @@ impl BrowserBackend for PinchTabBackend {
                                 .to_owned()
                         },
                     );
-                let bytes = resp.bytes().await.map_err(|err| {
-                    BrowserError::Transport(format!("read screenshot bytes: {err}"))
-                })?;
+                let bytes = read_response_body(resp.bytes(), cancel).await?;
                 Ok(BackendSnapshot {
                     url: String::new(),
                     title: String::new(),
@@ -1001,10 +995,7 @@ impl BrowserBackend for PinchTabBackend {
                 }
                 let resp = self.request(Method::GET, &path, None, cancel).await?;
                 let idpi_warning = extract_idpi_notice(resp.headers());
-                let val: Value = resp
-                    .json()
-                    .await
-                    .map_err(|err| BrowserError::Backend(format!("decode capture JSON: {err}")))?;
+                let val: Value = read_response_body(resp.json(), cancel).await?;
                 let url = val
                     .get("url")
                     .and_then(Value::as_str)
@@ -1048,10 +1039,7 @@ impl BrowserBackend for PinchTabBackend {
                 let path = format!("/tabs/{tid}/pdf?raw=true");
                 let resp = self.request(Method::GET, &path, None, cancel).await?;
                 let idpi_warning = extract_idpi_notice(resp.headers());
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|err| BrowserError::Transport(format!("read pdf bytes: {err}")))?;
+                let bytes = read_response_body(resp.bytes(), cancel).await?;
                 Ok(BackendSnapshot {
                     url: String::new(),
                     title: String::new(),
@@ -1116,7 +1104,7 @@ impl BrowserBackend for PinchTabBackend {
             ActStep::Back | ActStep::Forward => {
                 let direction = step.operation();
                 let path = format!("/tabs/{}/{direction}", url_segment(tab_id));
-                let result = self.request_json(Method::POST, &path, None, cancel).await?;
+                let result = self.post_input(&path, None, cancel).await?;
                 if result["tabId"] != tab_id || !result["url"].is_string() {
                     return Err(unconfirmed_action());
                 }
@@ -1128,9 +1116,7 @@ impl BrowserBackend for PinchTabBackend {
             } => {
                 let path = format!("/tabs/{}/dialog", url_segment(tab_id));
                 let payload = json!({ "action": if *accept { "accept" } else { "dismiss" }, "text": prompt_text });
-                let result = self
-                    .request_json(Method::POST, &path, Some(payload), cancel)
-                    .await?;
+                let result = self.post_input(&path, Some(payload), cancel).await?;
                 if result["handled"] != true {
                     return Err(unconfirmed_action());
                 }
@@ -1182,9 +1168,7 @@ impl BrowserBackend for PinchTabBackend {
             }
         };
 
-        let result = self
-            .request_json(Method::POST, &path, Some(body), cancel)
-            .await;
+        let result = self.post_input(&path, Some(body), cancel).await;
         if let Some(copy_path) = cleanup_copy {
             let _ = tokio::fs::remove_file(copy_path).await;
         }
@@ -1217,10 +1201,7 @@ impl BrowserBackend for PinchTabBackend {
             .get(CONTENT_DISPOSITION)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_disposition_filename);
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| BrowserError::Transport(format!("read download payload: {err}")))?;
+        let bytes = read_response_body(resp.bytes(), cancel).await?;
         Ok(BackendDownload {
             bytes,
             content_type,
@@ -1533,6 +1514,23 @@ fn parse_handoff_status(
     Ok(status)
 }
 
+// A failed body read can include the private request URL in its error chain.
+async fn read_response_body<T>(
+    body: impl Future<Output = reqwest::Result<T>>,
+    cancel: &CancelToken,
+) -> Result<T> {
+    match cancel.run_until_cancelled(body).await {
+        None => Err(BrowserError::Cancelled),
+        Some(Ok(value)) => Ok(value),
+        Some(Err(error)) if error.is_decode() => Err(BrowserError::Backend(
+            "Invalid browser response.".to_owned(),
+        )),
+        Some(Err(_)) => Err(BrowserError::Transport(
+            "The browser response was incomplete.".to_owned(),
+        )),
+    }
+}
+
 // A backend message can echo a URL, input value or page text. Map known codes to
 // local recovery guidance and keep the response body out of tool errors.
 async fn map_pinchtab_error(response: Response) -> BrowserError {
@@ -1546,7 +1544,7 @@ async fn map_pinchtab_error(response: Response) -> BrowserError {
         },
         (StatusCode::CONFLICT, "navigation_changed") => BrowserError::Conflict {
             code: "navigation_changed".to_owned(),
-            message: "The page changed during the action. Check the destination before continuing."
+            message: "The page changed. Delivery is uncertain. Check the destination before repeating any input."
                 .to_owned(),
         },
         (
@@ -1566,9 +1564,10 @@ async fn map_pinchtab_error(response: Response) -> BrowserError {
                 .to_owned(),
         },
         (_, "action_failed" | "submit_post_state_failed") => unconfirmed_action(),
-        (_, "submit_pre_state_failed") => BrowserError::Backend(
-            "Could not read the page before clicking. No click was sent.".to_owned(),
-        ),
+        (_, "submit_pre_state_failed") => BrowserError::Conflict {
+            code: "action_not_sent".to_owned(),
+            message: "No click was sent. Take a fresh snapshot before choosing a target.".to_owned(),
+        },
         (_, "tab_not_found") => {
             BrowserError::NotFound("The tab closed. List open tabs to continue.".to_owned())
         }

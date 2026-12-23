@@ -39,6 +39,9 @@ enum BackendFault {
     ListTabs,
     ClearCookies,
     RestoreHandoff,
+    CancelDuringClick,
+    CancelAfterClick,
+    DialogBlocked,
 }
 
 #[derive(Default)]
@@ -171,7 +174,10 @@ impl BrowserBackend for MockBackend {
         Ok(())
     }
 
-    async fn list_tabs(&self, instance_id: &str, _cancel: &CancelToken) -> Result<Vec<BackendTab>> {
+    async fn list_tabs(&self, instance_id: &str, cancel: &CancelToken) -> Result<Vec<BackendTab>> {
+        if cancel.is_cancelled() {
+            return Err(BrowserError::Cancelled);
+        }
         let st = self.lock_state();
         if st.fault == Some(BackendFault::ListTabs) {
             return Err(BrowserError::Backend("tab list unavailable".to_owned()));
@@ -224,6 +230,12 @@ impl BrowserBackend for MockBackend {
         _cancel: &CancelToken,
     ) -> Result<BackendSnapshot> {
         let st = self.lock_state();
+        if st.fault == Some(BackendFault::DialogBlocked) {
+            return Err(BrowserError::Conflict {
+                code: "dialog_blocked".to_owned(),
+                message: "Handle the dialog.".to_owned(),
+            });
+        }
         let (_, tab) = st
             .tabs
             .get(tab_id)
@@ -280,7 +292,7 @@ impl BrowserBackend for MockBackend {
         &self,
         tab_id: &str,
         step: &ActStep,
-        _cancel: &CancelToken,
+        cancel: &CancelToken,
     ) -> Result<ActionEffect> {
         tokio::task::yield_now().await;
         let mut st = self.lock_state();
@@ -310,6 +322,17 @@ impl BrowserBackend for MockBackend {
             "https://github.com.evil.test/login".clone_into(&mut tab.url);
         }
         st.recorded_actions.push(step.clone());
+        if click
+            && matches!(
+                st.fault,
+                Some(BackendFault::CancelDuringClick | BackendFault::CancelAfterClick)
+            )
+        {
+            cancel.cancel();
+            if st.fault == Some(BackendFault::CancelDuringClick) {
+                return Err(BrowserError::Cancelled);
+            }
+        }
         Ok(if click {
             ActionEffect::ClickDispatched
         } else {

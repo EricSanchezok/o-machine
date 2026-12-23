@@ -396,17 +396,18 @@ impl SessionManager {
         }
         let owner = actor.label();
         let tab_id = self.resolve_owned_tab_id(&owner, req.tab.as_deref())?;
-        let _locked = self.lock_tab(&tab_id, Some(&owner), cancel).await?;
-        self.snapshot_locked(&tab_id, &req, blobs, cancel).await
+        let locked = self.lock_tab(&tab_id, Some(&owner), cancel).await?;
+        self.snapshot_locked(&locked.tab, &req, blobs, cancel).await
     }
 
     async fn snapshot_locked(
         &self,
-        tab_id: &str,
+        tab: &OwnedTab,
         req: &SnapshotRequest,
         blobs: Option<&dyn BlobBridge>,
         cancel: &CancelToken,
     ) -> Result<(SnapshotResponse, Option<Part>)> {
+        let tab_id = tab.tab_id.as_str();
         let has_refs = matches!(
             req.mode,
             SnapshotMode::Interactive | SnapshotMode::Full | SnapshotMode::Capture
@@ -414,7 +415,7 @@ impl SessionManager {
         if has_refs {
             self.set_refs_current(tab_id, false);
         }
-        let snap = self
+        let snap = match self
             .backend
             .snapshot(
                 tab_id,
@@ -425,7 +426,21 @@ impl SessionManager {
                 req.quality,
                 cancel,
             )
-            .await?;
+            .await
+        {
+            // A dialog can prevent page inspection immediately after a redirect.
+            // Observe its tab without allowing a later dialog on another page.
+            Err(error @ BrowserError::Conflict { .. }) if error.code() == "dialog_blocked" => {
+                self.set_refs_current(tab_id, false);
+                if let Ok(tabs) = self.backend.list_tabs(&tab.instance_id, cancel).await
+                    && let Some(page) = tabs.iter().find(|page| page.tab_id == tab_id)
+                {
+                    self.update_tab_meta(tab_id, &page.url, &page.title);
+                }
+                return Err(error);
+            }
+            other => other?,
+        };
 
         if !snap.url.is_empty() || !snap.title.is_empty() {
             self.update_tab_meta(tab_id, &snap.url, &snap.title);

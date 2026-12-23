@@ -614,10 +614,12 @@ async fn pinchtab_trusted_cidrs_parse_host_port_rules_and_startup_timeout_kills_
         "10.2.0.0/16".to_owned(),
         "oms-workspace:3000".to_owned(),
     ];
-    let start_err = BrowserManager::start(cfg, None).await;
+    let Err(start_err) = BrowserManager::start(cfg, None).await else {
+        return Err("prematurely exiting fake pinchtab must fail startup".into());
+    };
     assert!(
-        start_err.is_err(),
-        "prematurely exiting fake pinchtab must fail startup"
+        start_err.to_string().contains("exited prematurely"),
+        "expected child exit during startup, got: {start_err}"
     );
 
     let config_json_path = tmp_cfg
@@ -646,34 +648,21 @@ async fn pinchtab_trusted_cidrs_parse_host_port_rules_and_startup_timeout_kills_
 
     // 2. Verify a wedged PinchTab child that never becomes healthy is killed & cleared on startup timeout.
     let tmp_hang = tempdir()?;
-    let pid_file = tmp_hang.path().join("wedged.pid");
     let hang_bin = tmp_hang.path().join("fake-pinchtab-hang");
+    let pid_file = hang_bin.with_extension("pid");
     std::fs::write(
         &hang_bin,
-        format!(
-            "#!/bin/sh\necho $$ > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\nexec sleep 60\n",
-            pid = pid_file.display()
-        ),
+        "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 60\n",
     )?;
     std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755))?;
 
     let mut hang_cfg = BrowserConfig::new(tmp_hang.path().join("data"));
     hang_cfg.pinchtab_bin = hang_bin;
-    hang_cfg.startup_timeout = Some(Duration::from_millis(1_500));
+    // Allow the same launch budget as the other shell fixtures. On macOS
+    // concurrent script launches can take seconds before the first command.
+    hang_cfg.startup_timeout = Some(Duration::from_secs(5));
 
-    let start_task = tokio::spawn(BrowserManager::start(hang_cfg, None));
-    let pid_deadline = Instant::now() + Duration::from_secs(5);
-    while !pid_file.is_file() && Instant::now() < pid_deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let wedged_pid = std::fs::read_to_string(&pid_file)?.trim().to_owned();
-    assert!(
-        !wedged_pid.is_empty(),
-        "fake wedged pinchtab did not start and write PID"
-    );
-
-    let timeout_res = start_task.await?;
-    let Err(err) = timeout_res else {
+    let Err(err) = BrowserManager::start(hang_cfg, None).await else {
         return Err("expected wedged pinchtab startup to fail with timeout".into());
     };
     assert!(
@@ -682,12 +671,19 @@ async fn pinchtab_trusted_cidrs_parse_host_port_rules_and_startup_timeout_kills_
     );
 
     // Confirm the wedged OS process was actually killed and reaped.
+    // Read only after startup returns so a spawn failure is reported at its source.
+    let wedged_pid = std::fs::read_to_string(pid_file)
+        .map_err(|err| format!("wedged child did not record its PID before the timeout: {err}"))?
+        .trim()
+        .parse::<u32>()?
+        .to_string();
     let reap_deadline = Instant::now() + Duration::from_secs(5);
     let mut still_alive = true;
     while Instant::now() < reap_deadline {
         let status = std::process::Command::new("kill")
             .args(["-0", &wedged_pid])
-            .status()?;
+            .status()
+            .map_err(|err| format!("could not probe the wedged child: {err}"))?;
         if !status.success() {
             still_alive = false;
             break;

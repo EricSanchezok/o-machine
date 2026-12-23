@@ -5,12 +5,14 @@
 //! Exercise the HTTP adapter with deliberately incomplete or uncertain action receipts.
 //! All traffic, including the redirect destination, stays on the local test listener.
 
+mod endpoints;
+
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{OriginalUri, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -34,6 +36,20 @@ async fn reply(State(requests): State<Requests>, Json(action): Json<Value>) -> R
     let reply = match action["selector"].as_str() {
         Some("#redirect") => return Redirect::temporary("/unexpected").into_response(),
         Some("#malformed") => return "incomplete".into_response(),
+        Some("#navigated") => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"navigation_changed","error":"private page text"})),
+            )
+                .into_response();
+        }
+        Some("#before") => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"code":"submit_pre_state_failed"})),
+            )
+                .into_response();
+        }
         Some("#stale") => {
             return (
                 StatusCode::NOT_FOUND,
@@ -57,6 +73,14 @@ async fn reply(State(requests): State<Requests>, Json(action): Json<Value>) -> R
         _ => json!({"success":true, "result":{"focused":true}}),
     };
     Json(reply).into_response()
+}
+
+async fn uncertain(State(requests): State<Requests>, OriginalUri(uri): OriginalUri) -> Response {
+    requests.lock().await.push(json!(uri.path()));
+    if uri.path().ends_with("/dialog") {
+        return "incomplete".into_response();
+    }
+    (StatusCode::BAD_GATEWAY, "private page text").into_response()
 }
 
 fn routes(requests: Requests) -> Router {
@@ -90,6 +114,10 @@ fn routes(requests: Requests) -> Router {
             get(|| async { Json(json!({"enabled":true})) }),
         )
         .route("/tabs/page/action", post(reply))
+        .route("/tabs/page/back", post(uncertain))
+        .route("/tabs/page/forward", post(uncertain))
+        .route("/tabs/page/dialog", post(uncertain))
+        .route("/tabs/page/upload", post(uncertain))
         .route("/unexpected", post(reply))
         .route("/tabs/page/url", get(|| async { Json(json!({"url":URL})) }))
         .route(
@@ -101,7 +129,7 @@ fn routes(requests: Requests) -> Router {
 
 async fn start_backend(
     directory: &Path,
-    requests: Requests,
+    app: Router,
 ) -> Result<(Arc<BrowserManager>, TestServer), Box<dyn std::error::Error>> {
     let mut config = BrowserConfig::new(directory.join("data"));
     config.pinchtab_bin = directory.join("idle-test-child");
@@ -117,7 +145,6 @@ sleep 60
     let config_path = config.data_dir.join("pinchtab/config.json");
     let pid_path = config.pinchtab_bin.with_extension("pid");
     config.startup_timeout = Some(Duration::from_secs(5));
-    let app = routes(requests);
     let server = tokio::spawn(async move {
         // A successful health probe means the child has actually started.
         while !pid_path.exists() {
@@ -137,7 +164,7 @@ sleep 60
 #[tokio::test]
 async fn dropping_the_owner_releases_the_session_and_supervised_child() -> TestResult {
     let directory = tempdir()?;
-    let (manager, server) = start_backend(directory.path(), Requests::default()).await?;
+    let (manager, server) = start_backend(directory.path(), routes(Requests::default())).await?;
     let pid = std::fs::read_to_string(directory.path().join("idle-test-child.pid"))?
         .trim()
         .parse::<u32>()?;
@@ -175,7 +202,7 @@ async fn dropping_the_owner_releases_the_session_and_supervised_child() -> TestR
 async fn rejected_or_ambiguous_input_stops_the_sequence_without_another_dispatch() -> TestResult {
     let directory = tempdir()?;
     let requests = Requests::default();
-    let (manager, server) = start_backend(directory.path(), Arc::clone(&requests)).await?;
+    let (manager, server) = start_backend(directory.path(), routes(Arc::clone(&requests))).await?;
     let bot = Actor::Bot {
         id: BotId::new("b_http")?,
         name: "delivery".to_owned(),
@@ -202,6 +229,9 @@ async fn rejected_or_ambiguous_input_stops_the_sequence_without_another_dispatch
         ("click", "#incomplete", "action_unconfirmed"),
         ("click", "#uncertain", "action_unconfirmed"),
         ("click", "#stale", "not_found"),
+        ("click", "#before", "action_not_sent"),
+        ("fill", "#navigated", "navigation_changed"),
+        ("type", "#navigated", "navigation_changed"),
         ("insert_text", "#negative", "action_unconfirmed"),
         ("type", "#unfocused", "action_unconfirmed"),
         ("fill", "#warning", "action_unconfirmed"),

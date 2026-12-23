@@ -6,6 +6,8 @@
 
 mod validation;
 
+use std::time::Duration;
+
 use proto::Actor;
 use sdk::CancelToken;
 
@@ -47,7 +49,7 @@ impl SessionManager {
                 diff: req.snap_after == SnapAfter::Diff,
                 ..Default::default()
             };
-            match self.snapshot_locked(&tab_id, &snapshot, None, cancel).await {
+            match self.snapshot_locked(&locked.tab, &snapshot, None, cancel).await {
                 Ok((state, _)) => response.snapshot = Some(state),
                 Err(_) => response.warnings.push(
                     "The steps completed. Take a new snapshot to see the result. Do not repeat the steps.".to_owned(),
@@ -139,7 +141,7 @@ impl SessionManager {
         let mut opened_tab_ids = Vec::new();
         let mut warnings = Vec::new();
         // A failed step can still have opened a tab or navigated. Refresh even on that path.
-        if let Ok(after) = self.backend.list_tabs(&tab.instance_id, cancel).await {
+        if let Some(after) = self.tabs_after_input(&tab.instance_id, cancel).await {
             opened_tab_ids = self.reconcile_tabs(tab, &before, &after);
             if !after.iter().any(|page| page.tab_id == tab.tab_id) {
                 if self.forget_unavailable_tab(tab).await.is_err() {
@@ -161,6 +163,24 @@ impl SessionManager {
             warnings,
             snapshot: None,
         })
+    }
+
+    // Keep observing the same request under the instance lock if cancellation races
+    // the refresh. Bound the extra time spent accounting for popups after cancellation.
+    async fn tabs_after_input(
+        &self,
+        instance_id: &str,
+        cancel: &CancelToken,
+    ) -> Option<Vec<BackendTab>> {
+        let cleanup = CancelToken::new();
+        let refresh = self.backend.list_tabs(instance_id, &cleanup);
+        tokio::pin!(refresh);
+        tokio::select! {
+            result = &mut refresh => result.ok(),
+            () = cancel.cancelled() => {
+                tokio::time::timeout(Duration::from_secs(2), refresh).await.ok()?.ok()
+            }
+        }
     }
 
     fn reconcile_tabs(
@@ -199,30 +219,21 @@ impl SessionManager {
         let mut outcomes = Vec::with_capacity(steps.len());
         let mut navigated = false;
         for (index, step) in steps.iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(BrowserError::Cancelled);
-            }
             let op = step.operation();
+            if cancel.is_cancelled() {
+                return Err(BrowserError::ActionStopped {
+                    index,
+                    op,
+                    code: BrowserError::Cancelled.code().to_owned(),
+                    message:
+                        "Cancelled. This step was not started. Inspect the page before continuing."
+                            .to_owned(),
+                });
+            }
             let effect = self
                 .execute_step(tab, step, navigated, blobs, cancel)
                 .await
-                .map_err(|error| BrowserError::ActionStopped {
-                    index,
-                    op,
-                    code: error.code().to_owned(),
-                    message: match error {
-                        BrowserError::Conflict { message, .. } => message,
-                        BrowserError::Transport(_) | BrowserError::Io(_) => {
-                            "Could not confirm delivery. Inspect the page before continuing."
-                                .to_owned()
-                        }
-                        BrowserError::Vault(_) => {
-                            "The saved credential could not be read. Check it before continuing."
-                                .to_owned()
-                        }
-                        other => other.to_string(),
-                    },
-                })?;
+                .map_err(|error| stopped_step(index, step, error))?;
             let detail = match effect {
                 ActionEffect::Completed => None,
                 ActionEffect::ClickDispatched => {
@@ -331,6 +342,47 @@ impl SessionManager {
             return Err(page_changed(step));
         }
         Ok(())
+    }
+}
+
+fn stopped_step(index: usize, step: &ActStep, error: BrowserError) -> BrowserError {
+    let error = match error {
+        BrowserError::Conflict { code, .. }
+            if code == "navigation_changed" && matches!(step, ActStep::FillSecret { .. }) =>
+        {
+            BrowserError::Forbidden(
+                "The page changed during credential entry. Verify the destination before entering credentials again."
+                    .to_owned(),
+            )
+        }
+        other => other,
+    };
+    let code = error.code().to_owned();
+    let message = match error {
+        BrowserError::Conflict { message, .. }
+        | BrowserError::Forbidden(message)
+        | BrowserError::InvalidArgument(message)
+        | BrowserError::NotFound(message) => message,
+        BrowserError::Cancelled if matches!(step, ActStep::Wait { .. }) => {
+            "The wait was cancelled. Inspect the page before continuing.".to_owned()
+        }
+        BrowserError::Cancelled => {
+            "Cancelled. This step may have taken effect. Inspect the page before continuing."
+                .to_owned()
+        }
+        BrowserError::Backend(_) | BrowserError::Transport(_) | BrowserError::Io(_) => {
+            "Could not confirm the result. Inspect the page before continuing.".to_owned()
+        }
+        BrowserError::Vault(_) => {
+            "The saved credential could not be read. Check it before continuing.".to_owned()
+        }
+        other => other.to_string(),
+    };
+    BrowserError::ActionStopped {
+        index,
+        op: step.operation(),
+        code,
+        message,
     }
 }
 

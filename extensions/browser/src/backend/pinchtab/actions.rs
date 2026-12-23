@@ -128,6 +128,20 @@ pub(super) fn unconfirmed_action() -> BrowserError {
 }
 
 impl PinchTabBackend {
+    // Every input endpoint shares this boundary. Losing the response after
+    // dispatch does not tell us whether the browser received the input.
+    pub(super) async fn post_input(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        cancel: &CancelToken,
+    ) -> Result<Value> {
+        match self.request_json(Method::POST, path, body, cancel).await {
+            Err(BrowserError::Transport(_) | BrowserError::Backend(_)) => Err(unconfirmed_action()),
+            outcome => outcome,
+        }
+    }
+
     async fn element_property(
         &self,
         tab_id: &str,
@@ -175,21 +189,7 @@ impl PinchTabBackend {
                 });
             }
         }
-        let receipt = match self
-            .request_json(Method::POST, &path, Some(payload), cancel)
-            .await
-        {
-            // The navigation guard runs after dispatch. Never retry this command.
-            Err(BrowserError::Conflict { code, .. })
-                if code == "navigation_changed" && kind != "click" =>
-            {
-                return Ok(ActionEffect::Navigated);
-            }
-            Err(BrowserError::Transport(_) | BrowserError::Backend(_)) => {
-                return Err(unconfirmed_action());
-            }
-            other => other?,
-        };
+        let receipt = self.post_input(&path, Some(payload), cancel).await?;
         action_effect(&kind, &receipt)
     }
 
