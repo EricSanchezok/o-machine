@@ -2,7 +2,7 @@ schema_version = 2
 
 [extension]
 package = "omachine/ops"
-version = "0.1.4"
+version = "0.1.5"
 name = "Self-Administration Operations"
 description = "Host-managed Control Plane administration extension exposing om CLI operations and bundled operational skills to authorized Bots"
 protocol = "om-ext/1"

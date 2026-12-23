@@ -1,7 +1,7 @@
 {
   "name": "@o-machine/roamie-mobile",
   "private": true,
-  "version": "0.1.4",
+  "version": "0.1.5",
   "main": "src/app/index.ts",
   "description": "First-party native mobile companion app (iOS & Android) for O-Machine built on React Native New Architecture, Expo CNG, and UniFFI Rust Core",
   "scripts": {
