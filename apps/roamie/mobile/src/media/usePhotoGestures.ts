@@ -12,7 +12,7 @@ import {
   useSharedValue,
   withTiming,
 } from 'react-native-reanimated';
-import { scheduleOnRN } from 'react-native-worklets';
+import { scheduleOnRN, scheduleOnUI } from 'react-native-worklets';
 import { motion } from '../design/tokens';
 import {
   constrainPhoto,
@@ -70,11 +70,20 @@ export function usePhotoGestures(
   // The page origin doesn't move when the selected component changes.
   // A late decode may constrain zoom but cannot cancel an in-flight swipe.
   useLayoutEffect(() => {
-    page.value = index;
-    position.value = originalFit;
-    vertical.value = 0;
-    mode.value = 'idle';
-  }, [index, page, position, vertical, mode]);
+    scheduleOnUI(() => {
+      'worklet';
+      // A swipe has already settled here. Slide one button step, but skip
+      // distant or interrupted moves so a retired page never crosses the screen.
+      const adjacent = Math.abs(page.value - index) === 1;
+      page.value =
+        adjacent && !reduceMotion
+          ? withTiming(index, { duration: motion.fade, easing: Easing.out(Easing.cubic) })
+          : index;
+      position.value = originalFit;
+      vertical.value = 0;
+      mode.value = 'idle';
+    });
+  }, [index, page, position, vertical, mode, reduceMotion]);
   useLayoutEffect(() => {
     if (position.value.scale > 1)
       position.value = constrainPhoto(
