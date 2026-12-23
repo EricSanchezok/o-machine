@@ -5,7 +5,6 @@ import { evaluateStagedAttachments } from '@/bridge/draftUploads';
 import type { BlobUploadItem, ChatPart } from '@/bridge/generated';
 import {
   AttachmentSession,
-  isTextPreviewableAttachment,
   triggerAttachmentDownload,
   triggerAttachmentNativeOpen,
   useAttachmentPreviewStore,
@@ -13,6 +12,7 @@ import {
 import { BlobPhoto } from '@/design/BlobPhoto';
 import { cn } from '@/design/cn';
 import { resolveFileMeta } from '@/design/fileMeta';
+import { resolveFileType } from '@/design/fileType';
 import { fileBasename, formatBytes } from '@/design/format';
 import { CheckIcon, CloseIcon, ExportIcon, FileVideoIcon, RefreshIcon } from '@/design/icons';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
@@ -118,7 +118,7 @@ function AttachmentFileCard({ session, name, mime, blobId }: AttachmentFileCardP
   const openPreview = useAttachmentPreviewStore((s) => s.openPreview);
   const meta = resolveFileMeta(displayName, mime);
   const Icon = meta.Icon;
-  const previewable = isTextPreviewableAttachment(displayName, mime);
+  const previewable = meta.readable;
   const [opening, setOpening] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
@@ -247,13 +247,25 @@ function StagedUploadCard({
   variant?: 'default' | 'compact';
   tooltipSide?: 'top' | 'bottom';
 }) {
-  const displayName = fileBasename(item.name) || (item.isImage ? '图片' : '文件');
+  const photo = resolveFileType(item.mime).kind === 'image';
+  const displayName = fileBasename(item.name) || (photo ? '图片' : '文件');
   const canRetry = item.stage === 'failed' && Boolean(item.localPath);
   const meta = resolveFileMeta(displayName, item.mime);
   const Icon = meta.Icon;
   const tooltipText = formatStagedTooltip(item, displayName);
-  const showThumbnail =
-    item.stage === 'ready' && item.mime.startsWith('image/') && Boolean(item.presignedUrl);
+  const thumbnail =
+    item.stage === 'ready' && photo && item.session && item.blobId ? (
+      <span className="relative h-7 w-7 shrink-0 overflow-hidden rounded-sm">
+        <BlobPhoto
+          key={`${item.session}-${item.blobId}`}
+          session={item.session}
+          blobId={item.blobId}
+          name={displayName}
+          size="thumbnail"
+          compact
+        />
+      </span>
+    ) : null;
 
   if (variant === 'compact') {
     return (
@@ -279,14 +291,8 @@ function StagedUploadCard({
                 >
                   <RefreshIcon weight="bold" className="h-3.5 w-3.5" />
                 </button>
-              ) : showThumbnail && item.presignedUrl ? (
-                <img
-                  src={item.presignedUrl}
-                  alt={displayName}
-                  className="h-full w-full rounded-sm object-cover"
-                />
               ) : (
-                <Icon className={cn('h-4 w-4', meta.iconClass)} />
+                (thumbnail ?? <Icon className={cn('h-4 w-4', meta.iconClass)} />)
               )}
 
               <button
@@ -370,21 +376,17 @@ function StagedUploadCard({
               <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm bg-elevated/85">
                 <CircularUploadRing progress={item.progress} />
               </span>
-            ) : showThumbnail && item.presignedUrl ? (
-              <img
-                src={item.presignedUrl}
-                alt={displayName}
-                className="h-7 w-7 shrink-0 rounded-sm object-cover"
-              />
             ) : (
-              <span
-                className={cn(
-                  'flex h-7 w-7 shrink-0 items-center justify-center rounded-sm',
-                  meta.tileBgClass,
-                )}
-              >
-                <Icon className={cn('h-4 w-4', meta.iconClass)} />
-              </span>
+              (thumbnail ?? (
+                <span
+                  className={cn(
+                    'flex h-7 w-7 shrink-0 items-center justify-center rounded-sm',
+                    meta.tileBgClass,
+                  )}
+                >
+                  <Icon className={cn('h-4 w-4', meta.iconClass)} />
+                </span>
+              ))
             )}
             <span className="flex min-w-0 flex-1 flex-col">
               <span className="truncate text-xs leading-tight font-medium text-primary">
@@ -532,10 +534,10 @@ export function MessageAttachmentGroup({
   const files: Occurrence[] = [];
 
   for (const [position, part] of parts.entries()) {
-    const mime = part.mime.trim().toLowerCase();
-    if (mime.startsWith('image/')) {
+    const type = resolveFileType(part.mime).kind;
+    if (type === 'image') {
       images.push({ ...part, position });
-    } else if (mime.startsWith('video/')) {
+    } else if (type === 'video') {
       videos.push({ ...part, position });
     } else {
       files.push({ ...part, position });

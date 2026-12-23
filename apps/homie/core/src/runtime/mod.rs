@@ -277,6 +277,7 @@ impl SharedRuntime {
                 entry.item.stage = crate::contract::BlobUploadStage::Failed;
                 entry.item.progress = 0.0;
                 entry.item.uploaded_bytes = None;
+                entry.item.session = None;
                 entry.item.blob_id = None;
                 entry.item.presigned_url = None;
                 entry.item.error = Some(if entry.canonical_path.is_none() {

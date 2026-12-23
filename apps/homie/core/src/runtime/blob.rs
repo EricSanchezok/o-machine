@@ -137,6 +137,7 @@ impl HomieRuntime {
             progress: 1.0,
             original_bytes: meta.size_bytes,
             uploaded_bytes: Some(meta.size_bytes),
+            session: Some(session.generation.to_string()),
             blob_id: Some(id.to_string()),
             presigned_url: None,
             error: None,
@@ -212,6 +213,7 @@ impl HomieRuntime {
                     progress: 0.0,
                     original_bytes: inspected.original_bytes,
                     uploaded_bytes: None,
+                    session: None,
                     blob_id: None,
                     presigned_url: None,
                     error,
@@ -300,32 +302,12 @@ impl HomieRuntime {
         let seq = parse_upload_seq(upload_id).ok_or_else(|| {
             HomieError::InvalidArgument("invalid attachment upload ID".to_owned())
         })?;
-        let active_session = self
-            .active_session()
-            .ok()
-            .filter(|_| self.shared.read_state().connection == ConnectionState::Connected);
-
-        let Some(session) = active_session else {
-            let item = {
-                let mut guard = self.shared.write_state();
-                let Some(entry) = guard.blob_uploads.get_mut(&seq) else {
-                    return Err(HomieError::InvalidArgument(
-                        "attachment upload was not found or already removed".to_owned(),
-                    ));
-                };
-                entry.item.stage = BlobUploadStage::Failed;
-                entry.item.progress = 0.0;
-                entry.item.error = Some("当前未连接到 O-Machine，连接后可点击重试".to_owned());
-                let item = entry.item.clone();
-                self.shared.publish_blob_uploads(&guard);
-                item
-            };
-            return Ok(item);
-        };
-
+        let session = self.blob_session(None)?;
         let (item, prev_cancel, job) = {
             let mut guard = self.shared.write_state();
-            if !self.shared.is_current_session(session.generation) {
+            if !self.shared.is_current_session(session.generation)
+                || guard.connection != ConnectionState::Connected
+            {
                 return Err(HomieError::NotConnected);
             }
             let Some(entry) = guard.blob_uploads.get_mut(&seq) else {
@@ -333,6 +315,11 @@ impl HomieRuntime {
                     "attachment upload was not found or already removed".to_owned(),
                 ));
             };
+            if entry.item.stage != BlobUploadStage::Failed {
+                return Err(HomieError::InvalidArgument(
+                    "only a failed local upload can be retried".to_owned(),
+                ));
+            }
             let canonical_path = entry.canonical_path.clone().ok_or_else(|| {
                 HomieError::InvalidArgument(
                     "select this file from the conversation library again".into(),

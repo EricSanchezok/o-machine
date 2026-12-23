@@ -145,18 +145,6 @@ function parseDelimitedTable(raw: string, delimiter: ',' | '\t'): ParsedDelimite
   };
 }
 
-function isJsonAttachment(name: string, mime: string): boolean {
-  const lowerName = name.toLowerCase();
-  const baseMime = mime.split(';')[0]?.trim().toLowerCase() ?? '';
-  return lowerName.endsWith('.json') || baseMime === 'application/json';
-}
-
-function isTsvAttachment(name: string, mime: string): boolean {
-  const lowerName = name.toLowerCase();
-  const baseMime = mime.split(';')[0]?.trim().toLowerCase() ?? '';
-  return lowerName.endsWith('.tsv') || baseMime === 'text/tab-separated-values';
-}
-
 function countTextLines(text: string): number {
   if (!text) return 0;
   let lines = 1;
@@ -182,7 +170,7 @@ function TextPreviewSheet({
   onClose: () => void;
 }) {
   const meta = resolveFileMeta(target.name, target.mime);
-  const supportsModeToggle = meta.category === 'markdown' || meta.category === 'csv';
+  const supportsModeToggle = meta.kind === 'markdown' || meta.kind === 'csv';
   const [viewMode, setViewMode] = useState<DocumentViewMode>('rendered');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -228,17 +216,17 @@ function TextPreviewSheet({
 
   const formattedSource = useMemo(() => {
     if (!data) return '';
-    if (!data.truncated && !tooLargeForRichRender && isJsonAttachment(target.name, target.mime)) {
+    if (!data.truncated && !tooLargeForRichRender && meta.format === 'json') {
       return formatPrettyJson(data.text);
     }
     return data.text;
-  }, [data, target.mime, target.name, tooLargeForRichRender]);
+  }, [data, meta.format, tooLargeForRichRender]);
 
   const parsedTable = useMemo(() => {
-    if (!data || meta.category !== 'csv') return null;
-    const delimiter = isTsvAttachment(target.name, target.mime) ? '\t' : ',';
+    if (!data || meta.kind !== 'csv') return null;
+    const delimiter = meta.format === 'tsv' ? '\t' : ',';
     return parseDelimitedTable(data.text, delimiter);
-  }, [data, meta.category, target.mime, target.name]);
+  }, [data, meta.kind, meta.format]);
 
   const subtitle = useMemo(() => {
     if (!data) return meta.extLabel;
@@ -279,7 +267,7 @@ function TextPreviewSheet({
 
   const modeOptions = useMemo(
     () =>
-      meta.category === 'csv'
+      meta.kind === 'csv'
         ? ([
             { value: 'rendered', label: '表格' },
             { value: 'source', label: '源码' },
@@ -288,7 +276,7 @@ function TextPreviewSheet({
             { value: 'rendered', label: '预览' },
             { value: 'source', label: '源码' },
           ] as const),
-    [meta.category],
+    [meta.kind],
   );
 
   const headerExtra = (
@@ -367,7 +355,7 @@ function TextPreviewSheet({
             </Button>
           </div>
         </div>
-      ) : data && meta.category === 'markdown' && viewMode === 'rendered' ? (
+      ) : data && meta.kind === 'markdown' && viewMode === 'rendered' ? (
         tooLargeForRichRender ? (
           <div className="space-y-2.5">
             <p className="rounded-sm bg-wash px-3 py-2 text-2xs text-secondary">
@@ -381,7 +369,7 @@ function TextPreviewSheet({
         ) : (
           <Markdown>{data.text}</Markdown>
         )
-      ) : data && meta.category === 'csv' && viewMode === 'rendered' && parsedTable ? (
+      ) : data && meta.kind === 'csv' && viewMode === 'rendered' && parsedTable ? (
         <div className="space-y-2.5">
           {parsedTable.headers.length === 0 ? (
             <p className="text-xs text-muted">空表格文件</p>

@@ -2,7 +2,6 @@ import { createContext } from 'react';
 import { toast } from 'sonner';
 import { create } from 'zustand';
 import { formatBridgeError, homieBridge, isTauriRuntime } from '@/bridge/client';
-import { resolveFileMeta } from '@/design/fileMeta';
 
 export const AttachmentSession = createContext<string | undefined>(undefined);
 
@@ -68,14 +67,6 @@ export function refreshPresignedBlobUrl(
     });
   inFlightRefreshes.set(key, request);
   return request;
-}
-
-/** Returns `true` when an attachment can render cleanly inside Homie's in-app document/code reader. */
-export function isTextPreviewableAttachment(name: string, mime?: string | null): boolean {
-  const { category } = resolveFileMeta(name, mime);
-  return (
-    category === 'markdown' || category === 'csv' || category === 'code' || category === 'text'
-  );
 }
 
 /** Downloads a server blob directly into the user's configured download folder with a Finder reveal action. */

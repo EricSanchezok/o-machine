@@ -4,7 +4,6 @@ import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { ChatMessage, ConversationAttachment } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import {
-  isTextPreviewableAttachment,
   triggerAttachmentDownload,
   triggerAttachmentNativeOpen,
   useAttachmentPreviewStore,
@@ -53,7 +52,7 @@ export function LibraryDetail({
   const { reference, mime, name, category } = item;
   const photo = category === 'photo';
   const filename = name ? fileBasename(name) : photo ? '图片' : '文件';
-  const { Icon, iconClass, tileBgClass, extLabel } = resolveFileMeta(filename, mime);
+  const { Icon, iconClass, tileBgClass, extLabel, readable } = resolveFileMeta(filename, mime);
   const target = { name, mime, session: reference.session, blobId: reference.blobId };
   const [source, setSource] = useState<ChatMessage>();
   const [pending, setPending] = useState<'save' | 'stage' | 'open' | 'source'>();
@@ -65,7 +64,7 @@ export function LibraryDetail({
   const previous = photos[position - 1];
   const next = photos[position + 1];
   const retryPage = !next && continuation.failed;
-  const text = !photo && isTextPreviewableAttachment(filename, mime);
+  const text = !photo && readable;
   const busy = pending !== undefined;
   const navigation = useRef<HTMLFieldSetElement>(null);
   const preloadedCount = useRef(0);

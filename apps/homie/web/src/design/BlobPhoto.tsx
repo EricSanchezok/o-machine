@@ -7,11 +7,12 @@ import { Button } from '@/design/primitives/Button';
 
 interface BlobPhotoProps extends BlobPreviewInput {
   name: string;
+  compact?: boolean;
   thumbnail?: string;
 }
 
 /** Key each occurrence by session, blob and size. Never fetch an original to fill a tile. */
-export function BlobPhoto({ session, blobId, size, name, thumbnail }: BlobPhotoProps) {
+export function BlobPhoto({ session, blobId, size, name, thumbnail, compact }: BlobPhotoProps) {
   const box = useRef<HTMLSpanElement>(null);
   const [url, setUrl] = useState<string>();
   const [loaded, setLoaded] = useState(false);
@@ -82,8 +83,8 @@ export function BlobPhoto({ session, blobId, size, name, thumbnail }: BlobPhotoP
           />
         ) : (
           <>
-            <FileImageIcon className="size-7" />
-            {failed && (
+            <FileImageIcon className={compact ? 'size-4' : 'size-7'} />
+            {failed && !compact && (
               <span className="block w-full truncate px-3 text-center text-xs">{name}</span>
             )}
           </>

@@ -19,7 +19,7 @@ use crate::contract::BlobUploadStage;
 use crate::runtime::{
     RuntimeState, SharedRuntime,
     chat::detect_attachment_mime,
-    image_compress::{is_compressible_raster_mime, optimize_image_for_upload},
+    image_compress::{PreparedBlobPayload, is_compressible_raster_mime, optimize_image_for_upload},
 };
 
 const PROGRESS_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(50);
@@ -49,7 +49,7 @@ async fn run_staged_upload_pipeline(shared: Arc<SharedRuntime>, job: UploadWorke
 
     let max_bytes = DEFAULT_MAX_BLOB_UPLOAD_BYTES;
     let max_bytes_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    let prepared =
+    let (original_bytes, prepared) =
         match prepare_local_file(&job.canonical_path, max_bytes, max_bytes_u64, &job).await {
             Ok(Some(payload)) if !is_job_stale(&shared, &job) => payload,
             Ok(_) => return,
@@ -62,13 +62,13 @@ async fn run_staged_upload_pipeline(shared: Arc<SharedRuntime>, job: UploadWorke
         };
 
     let upload_byte_len = u64::try_from(prepared.bytes.len()).unwrap_or(u64::MAX);
-    let prepared_mime = prepared.mime.clone();
-    let prepared_name = prepared.name.clone();
     update_upload_if_current(&shared, &job, |entry| {
         entry.item.stage = BlobUploadStage::Uploading;
         entry.item.progress = 0.0;
-        entry.item.mime.clone_from(&prepared_mime);
-        if let Some(ref next_name) = prepared_name {
+        entry.item.original_bytes = original_bytes;
+        entry.item.mime.clone_from(&prepared.mime);
+        entry.item.is_image = is_compressible_raster_mime(&prepared.mime);
+        if let Some(ref next_name) = prepared.name {
             entry.item.name.clone_from(next_name);
         }
         entry.item.uploaded_bytes = Some(upload_byte_len);
@@ -84,7 +84,7 @@ async fn run_staged_upload_pipeline(shared: Arc<SharedRuntime>, job: UploadWorke
 async fn stream_upload_payload(
     shared: &Arc<SharedRuntime>,
     job: &UploadWorkerJob,
-    prepared: crate::runtime::image_compress::PreparedBlobPayload,
+    prepared: PreparedBlobPayload,
 ) -> Option<sdk::BlobUploadReceipt> {
     let throttle = Arc::new(Mutex::new((
         Instant::now()
@@ -189,9 +189,11 @@ async fn finalize_staged_upload(
 
     update_upload_if_current(shared, job, |entry| {
         entry.item.stage = BlobUploadStage::Ready;
+        entry.item.session = Some(entry.session_gen.to_string());
         entry.item.progress = 1.0;
         entry.item.blob_id = Some(receipt.id.as_str().to_owned());
         entry.item.mime.clone_from(&receipt.mime);
+        entry.item.is_image = is_compressible_raster_mime(&receipt.mime);
         if let Some(ref receipt_name) = receipt.name {
             entry.item.name.clone_from(receipt_name);
         }
@@ -221,7 +223,7 @@ async fn prepare_local_file(
     max_bytes: usize,
     max_bytes_u64: u64,
     job: &UploadWorkerJob,
-) -> std::result::Result<Option<crate::runtime::image_compress::PreparedBlobPayload>, String> {
+) -> std::result::Result<Option<(u64, PreparedBlobPayload)>, String> {
     let meta = tokio::fs::symlink_metadata(canonical_path)
         .await
         .map_err(|err| format!("无法读取文件：{err}"))?;
@@ -252,32 +254,29 @@ async fn prepare_local_file(
         res = read_fut => res?,
     };
 
+    // A retry may read a replacement file. Compare the uploaded size
+    // against the bytes read in this attempt, not the original stat.
+    let original_bytes = u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX);
     let detected_mime = detect_attachment_mime(canonical_path, &raw_bytes);
     let file_name = canonical_path
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::to_owned);
 
-    let bytes = Bytes::from(raw_bytes);
-    if !is_compressible_raster_mime(&detected_mime) {
-        return Ok(Some(crate::runtime::image_compress::PreparedBlobPayload {
-            bytes,
-            mime: detected_mime,
-            name: file_name,
-            compressed: false,
-        }));
-    }
-
-    let compress_task = tokio::task::spawn_blocking(move || {
-        optimize_image_for_upload(bytes, &detected_mime, file_name)
-    });
-    tokio::select! {
-        () = job.cancel.cancelled() => Ok(None),
-        () = job.session_cancel.cancelled() => Ok(None),
-        res = compress_task => res
-            .map(Some)
-            .map_err(|err| format!("图片压缩任务异常：{err}")),
-    }
+    let needs_decoder = is_compressible_raster_mime(&detected_mime);
+    let prepare =
+        move || optimize_image_for_upload(Bytes::from(raw_bytes), &detected_mime, file_name);
+    let prepared = if needs_decoder {
+        let compress_task = tokio::task::spawn_blocking(prepare);
+        tokio::select! {
+            () = job.cancel.cancelled() => return Ok(None),
+            () = job.session_cancel.cancelled() => return Ok(None),
+            res = compress_task => res.map_err(|err| format!("图片压缩任务异常：{err}"))?,
+        }
+    } else {
+        prepare()
+    };
+    Ok(Some((original_bytes, prepared)))
 }
 
 fn is_job_stale(shared: &SharedRuntime, job: &UploadWorkerJob) -> bool {

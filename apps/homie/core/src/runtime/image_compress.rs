@@ -52,10 +52,10 @@ pub struct PreparedBlobPayload {
 /// Animated `image/gif` and vector `image/svg+xml` are intentionally excluded.
 #[must_use]
 pub fn is_compressible_raster_mime(mime: &str) -> bool {
-    matches!(
-        mime.split(';').next().map_or("", str::trim),
-        "image/png" | "image/jpeg" | "image/webp" | "image/bmp"
-    )
+    let essence = mime.split(';').next().unwrap_or_default().trim();
+    ["image/png", "image/jpeg", "image/webp", "image/bmp"]
+        .iter()
+        .any(|format| essence.eq_ignore_ascii_case(format))
 }
 
 /// Optimizes compressible raster images for fast upload while passing through non-images,

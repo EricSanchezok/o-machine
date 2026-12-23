@@ -104,6 +104,7 @@ async fn scan_preserves_occurrences_sparse_pages_and_channel_boundaries() -> Tes
 
     let ready = runtime.stage_history_attachment(reference).await?;
     assert_eq!(ready.stage, BlobUploadStage::Ready);
+    assert_eq!(ready.session.as_ref(), Some(&reference.session));
     assert!(ready.local_path.is_empty());
     assert_eq!(ready.original_bytes, 5);
     assert_eq!(ready.name, "Route B.txt");
@@ -218,6 +219,10 @@ async fn reconnect_revokes_cached_native_files_and_pending_draft_actions() -> Te
             .is_err()
     );
     assert!(runtime.retry_blob_upload(&stale.upload_id).is_err());
+    let invalidated = runtime.blob_upload_snapshot();
+    assert_eq!(invalidated.len(), 1);
+    assert!(invalidated[0].session.is_none());
+    assert!(invalidated[0].blob_id.is_none());
     runtime.cancel_blob_upload(&stale.upload_id);
     assert!(runtime.blob_upload_snapshot().is_empty());
     runtime.shutdown().await;

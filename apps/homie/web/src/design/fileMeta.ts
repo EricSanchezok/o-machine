@@ -1,4 +1,5 @@
 import type { ComponentType } from 'react';
+import { type FileKind, resolveFileType } from '@/design/fileType';
 import { fileBasename } from '@/design/format';
 import {
   FileArchiveIcon,
@@ -16,23 +17,10 @@ import {
   FileXlsIcon,
 } from '@/design/icons';
 
-export type FileCategory =
-  | 'pdf'
-  | 'doc'
-  | 'sheet'
-  | 'csv'
-  | 'slides'
-  | 'markdown'
-  | 'text'
-  | 'code'
-  | 'image'
-  | 'video'
-  | 'audio'
-  | 'archive'
-  | 'generic';
-
 export interface FileTypeMeta {
-  category: FileCategory;
+  kind: FileKind;
+  readable: boolean;
+  format: string | null;
   /** Short uppercase file type label (e.g. `PDF`, `DOCX`, `CSV`, `RS`, `PNG`, `FILE`). */
   extLabel: string;
   /** Curated soft-solid Phosphor file glyph from `@/design/icons`. */
@@ -43,14 +31,14 @@ export interface FileTypeMeta {
   tileBgClass: string;
 }
 
-interface CategoryStyle {
+interface KindStyle {
   fallbackLabel: string;
   Icon: ComponentType<{ className?: string }>;
   iconClass: string;
   tileBgClass: string;
 }
 
-const CATEGORY_STYLE: Record<FileCategory, CategoryStyle> = {
+const KIND_STYLE: Record<FileKind, KindStyle> = {
   pdf: {
     fallbackLabel: 'PDF',
     Icon: FilePdfIcon,
@@ -131,157 +119,6 @@ const CATEGORY_STYLE: Record<FileCategory, CategoryStyle> = {
   },
 };
 
-const EXT_TO_CATEGORY: Record<string, FileCategory> = {
-  pdf: 'pdf',
-  doc: 'doc',
-  docx: 'doc',
-  rtf: 'doc',
-  pages: 'doc',
-  odt: 'doc',
-  xls: 'sheet',
-  xlsx: 'sheet',
-  numbers: 'sheet',
-  ods: 'sheet',
-  csv: 'csv',
-  tsv: 'csv',
-  ppt: 'slides',
-  pptx: 'slides',
-  key: 'slides',
-  odp: 'slides',
-  md: 'markdown',
-  mdx: 'markdown',
-  markdown: 'markdown',
-  txt: 'text',
-  log: 'text',
-  ts: 'code',
-  tsx: 'code',
-  js: 'code',
-  jsx: 'code',
-  mjs: 'code',
-  cjs: 'code',
-  rs: 'code',
-  py: 'code',
-  go: 'code',
-  java: 'code',
-  kt: 'code',
-  swift: 'code',
-  c: 'code',
-  cc: 'code',
-  cpp: 'code',
-  h: 'code',
-  hpp: 'code',
-  cs: 'code',
-  rb: 'code',
-  php: 'code',
-  sh: 'code',
-  bash: 'code',
-  zsh: 'code',
-  sql: 'code',
-  json: 'code',
-  yaml: 'code',
-  yml: 'code',
-  toml: 'code',
-  xml: 'code',
-  html: 'code',
-  htm: 'code',
-  css: 'code',
-  scss: 'code',
-  vue: 'code',
-  svelte: 'code',
-  ini: 'code',
-  conf: 'code',
-  png: 'image',
-  jpg: 'image',
-  jpeg: 'image',
-  gif: 'image',
-  webp: 'image',
-  svg: 'image',
-  heic: 'image',
-  heif: 'image',
-  bmp: 'image',
-  ico: 'image',
-  avif: 'image',
-  mp4: 'video',
-  mov: 'video',
-  webm: 'video',
-  mkv: 'video',
-  avi: 'video',
-  m4v: 'video',
-  mp3: 'audio',
-  wav: 'audio',
-  m4a: 'audio',
-  ogg: 'audio',
-  flac: 'audio',
-  aac: 'audio',
-  opus: 'audio',
-  zip: 'archive',
-  tar: 'archive',
-  gz: 'archive',
-  tgz: 'archive',
-  bz2: 'archive',
-  xz: 'archive',
-  '7z': 'archive',
-  rar: 'archive',
-};
-
-function extractExtension(nameOrPath: string | null | undefined): string | null {
-  if (!nameOrPath) return null;
-  const base = fileBasename(nameOrPath).trim();
-  const dot = base.lastIndexOf('.');
-  if (dot <= 0 || dot >= base.length - 1) return null;
-  const ext = base.slice(dot + 1).toLowerCase();
-  return /^[a-z0-9]{1,8}$/.test(ext) ? ext : null;
-}
-
-function categoryFromMime(mime: string | null | undefined): FileCategory | null {
-  if (!mime) return null;
-  const normalized = mime.split(';')[0]?.trim().toLowerCase() ?? '';
-  if (!normalized) return null;
-  if (normalized === 'application/pdf') return 'pdf';
-  if (normalized === 'text/csv' || normalized === 'text/tab-separated-values') return 'csv';
-  if (normalized === 'text/markdown' || normalized === 'text/x-markdown') return 'markdown';
-  if (normalized.startsWith('image/')) return 'image';
-  if (normalized.startsWith('video/')) return 'video';
-  if (normalized.startsWith('audio/')) return 'audio';
-  if (
-    normalized.includes('wordprocessingml') ||
-    normalized === 'application/msword' ||
-    normalized === 'application/rtf'
-  ) {
-    return 'doc';
-  }
-  if (normalized.includes('spreadsheetml') || normalized === 'application/vnd.ms-excel') {
-    return 'sheet';
-  }
-  if (normalized.includes('presentationml') || normalized === 'application/vnd.ms-powerpoint') {
-    return 'slides';
-  }
-  if (
-    normalized === 'application/zip' ||
-    normalized === 'application/x-tar' ||
-    normalized === 'application/gzip' ||
-    normalized === 'application/x-7z-compressed' ||
-    normalized === 'application/vnd.rar'
-  ) {
-    return 'archive';
-  }
-  if (
-    normalized === 'application/json' ||
-    normalized === 'application/toml' ||
-    normalized === 'application/xml' ||
-    normalized === 'text/html' ||
-    normalized === 'text/css' ||
-    normalized === 'text/javascript' ||
-    normalized === 'application/javascript' ||
-    normalized === 'text/x-rust' ||
-    normalized === 'text/x-python'
-  ) {
-    return 'code';
-  }
-  if (normalized.startsWith('text/')) return 'text';
-  return null;
-}
-
 /**
  * Single source of truth resolving a filename/path and optional MIME type into its semantic
  * soft-solid Phosphor icon, uppercase type tag, and `tokens.css` color classes.
@@ -290,14 +127,13 @@ export function resolveFileMeta(
   nameOrPath: string | null | undefined,
   mime?: string | null,
 ): FileTypeMeta {
-  const ext = extractExtension(nameOrPath);
-  const category = (ext ? EXT_TO_CATEGORY[ext] : undefined) ?? categoryFromMime(mime) ?? 'generic';
-  const style = CATEGORY_STYLE[category];
-  const extLabel = ext && ext.length <= 5 ? ext.toUpperCase() : style.fallbackLabel;
-
+  const { kind, format, readable } = resolveFileType(mime, fileBasename(nameOrPath ?? ''));
+  const style = KIND_STYLE[kind];
   return {
-    category,
-    extLabel,
+    kind,
+    format,
+    readable,
+    extLabel: format && format.length <= 5 ? format.toUpperCase() : style.fallbackLabel,
     Icon: style.Icon,
     iconClass: style.iconClass,
     tileBgClass: style.tileBgClass,

@@ -116,6 +116,7 @@ fn transparent_png_preserves_alpha_under_budget_and_falls_back_when_oversized() 
 #[test]
 fn non_compressible_mimes_and_extension_sync_behave_deterministically() {
     assert!(is_compressible_raster_mime("image/png"));
+    assert!(is_compressible_raster_mime(" IMAGE/PnG ; name=photo"));
     assert!(is_compressible_raster_mime("image/jpeg"));
     assert!(is_compressible_raster_mime("image/webp"));
     assert!(is_compressible_raster_mime("image/bmp"));

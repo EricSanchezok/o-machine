@@ -24,7 +24,7 @@ pub enum BlobUploadStage {
     Preparing,
     /// Streaming payload bytes to `POST /v1/blobs` (with real chunked `progress` in `0.0..=1.0`).
     Uploading,
-    /// Uploaded and presigned on the active server; ready for instant message dispatch.
+    /// Uploaded or verified from history on the active server and ready for dispatch.
     Ready,
     /// Validation, compression, or network upload failed; user may retry or remove.
     Failed,
@@ -54,9 +54,13 @@ pub struct BlobUploadItem {
     /// Final uploaded payload size in bytes after optional compression (`None` before upload starts).
     #[ts(type = "number | null")]
     pub uploaded_bytes: Option<u64>,
+    /// The session that verified this ready blob. Omitted before readiness and on invalidation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Content-addressed server blob ID once uploaded (`None` until `ready`).
     pub blob_id: Option<String>,
-    /// Short-lived inline presigned URL once uploaded (powers instant chip thumbnail & optimistic bubble).
+    /// Optional short-lived original for the optimistic message. Thumbnails use blob preview.
     pub presigned_url: Option<String>,
     /// Concise user-facing failure reason when `stage == Failed`.
     pub error: Option<String>,
@@ -74,6 +78,7 @@ impl fmt::Debug for BlobUploadItem {
             .field("progress", &self.progress)
             .field("original_bytes", &self.original_bytes)
             .field("uploaded_bytes", &self.uploaded_bytes)
+            .field("session", &self.session)
             .field("blob_id", &self.blob_id)
             .field(
                 "presigned_url",

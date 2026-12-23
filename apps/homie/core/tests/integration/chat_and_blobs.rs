@@ -412,8 +412,7 @@ async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -
 }
 
 #[tokio::test]
-async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_retry() -> TestResult
-{
+async fn staged_upload_checks_paths_send_gate_and_cancellation() -> TestResult {
     let rig = HomieTestRig::start().await?;
     let (dir, runtime, mut rx) = rig.pair_fresh_homie("staged-upload-mac").await?;
 
@@ -460,6 +459,9 @@ async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_re
     let snap = runtime.blob_upload_snapshot();
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].stage, BlobUploadStage::Ready);
+    assert_eq!(snap[0].session, runtime.machine_snapshot().session);
+    assert!(runtime.retry_blob_upload(&ids[0]).is_err());
+    assert_eq!(runtime.blob_upload_snapshot(), snap);
     assert!((snap[0].progress - 1.0).abs() < f32::EPSILON);
     assert!(
         snap[0]
@@ -472,7 +474,7 @@ async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_re
     runtime.cancel_blob_upload(&ids[0]);
     assert!(runtime.blob_upload_snapshot().is_empty());
 
-    // 4. Retry in place recovers a failed upload once the file exists again.
+    // 4. A path removed before validation never enters the queue.
     let retry_file = dir.path().join("retry-demo.txt");
     fs::write(&retry_file, b"retry payload")?;
     runtime.approve_attachment_paths([retry_file.clone()]);
@@ -489,25 +491,47 @@ async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_re
         Err(HomieError::InvalidArgument(_))
     ));
 
-    // Re-create file, stage, then verify retry_blob_upload preserves upload_id and reaches Ready.
-    fs::write(&retry_file, b"retry payload restored")?;
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_keeps_the_failed_upload_id_and_reads_the_current_file_size() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (dir, runtime, mut rx) = rig.pair_fresh_homie("retry-upload").await?;
+    let retry_file = dir.path().join("retry-demo.txt");
+    fs::File::create(&retry_file)?
+        .set_len(u64::try_from(proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)? + 1)?;
     runtime.approve_attachment_paths([retry_file.clone()]);
-    let retry_ids =
-        stage_and_wait_ready(&runtime, &mut rx, vec![retry_file.display().to_string()]).await?;
-    // Drain any pre-retry Ready events buffered in `rx` so wait_for_event only matches the retry.
-    while rx.try_recv().is_ok() {}
-    let retried = runtime.retry_blob_upload(&retry_ids[0])?;
-    assert_eq!(retried.upload_id, retry_ids[0]);
+    let failed = runtime
+        .stage_blob_uploads(&BlobStageUploadsInput {
+            session: runtime.machine_snapshot().session,
+            paths: vec![retry_file.display().to_string()],
+        })
+        .await?;
+    assert_eq!(failed[0].stage, BlobUploadStage::Failed);
+    assert_eq!(failed[0].session, None);
+    let restored = b"retry payload restored";
+    fs::write(&retry_file, restored)?;
+    let retried = runtime.retry_blob_upload(&failed[0].upload_id)?;
+    assert_eq!(retried.upload_id, failed[0].upload_id);
+    assert_eq!(retried.stage, BlobUploadStage::Preparing);
+    assert!(runtime.retry_blob_upload(&retried.upload_id).is_err());
     wait_for_event(&mut rx, "retried upload ready", |ev| {
         matches!(
             ev,
             HomieEvent::BlobUploadsChanged(items)
                 if items
                     .iter()
-                    .any(|it| it.upload_id == retry_ids[0] && it.stage == BlobUploadStage::Ready)
+                    .any(|it| it.upload_id == retried.upload_id && it.stage == BlobUploadStage::Ready)
         )
     })
     .await?;
+    let ready = runtime.blob_upload_snapshot();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].original_bytes, u64::try_from(restored.len())?);
+    assert_eq!(ready[0].uploaded_bytes, Some(ready[0].original_bytes));
+    assert_eq!(ready[0].session, runtime.machine_snapshot().session);
 
     runtime.shutdown().await;
     Ok(())

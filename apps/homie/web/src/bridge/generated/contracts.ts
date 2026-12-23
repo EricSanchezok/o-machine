@@ -2053,11 +2053,15 @@ originalBytes: number,
  */
 uploadedBytes: number | null,
 /**
+ * The session that verified this ready blob. Omitted before readiness and on invalidation.
+ */
+session?: string,
+/**
  * Content-addressed server blob ID once uploaded (`None` until `ready`).
  */
 blobId: string | null,
 /**
- * Short-lived inline presigned URL once uploaded (powers instant chip thumbnail & optimistic bubble).
+ * Optional short-lived original for the optimistic message. Thumbnails use blob preview.
  */
 presignedUrl: string | null,
 /**
