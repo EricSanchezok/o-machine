@@ -6,6 +6,7 @@ package dev.omachine.roamie.bridge
 
 import android.content.Context
 import dev.omachine.roamie.notifications.NotificationTransports
+import dev.omachine.roamie.notifications.PlatformEvents
 import org.json.JSONObject
 
 /** Private index for headless delivery. Never stores a token, grant, hint or endpoint. */
@@ -42,10 +43,15 @@ internal class NotificationConsent(context: Context) {
     }
 
     @Synchronized
-    fun recordReminder(instance: String, dismissed: Boolean) {
+    fun deferReminder(instance: String) {
         grantedAt = null
-        val next = if (dismissed) System.currentTimeMillis() + REMINDER_INTERVAL else 0
-        preferences.edit().putLong("notifications.$instance", next).apply()
+        preferences.edit().putLong("notifications.$instance", System.currentTimeMillis() + REMINDER_INTERVAL).apply()
+    }
+
+    @Synchronized
+    fun clearReminder(instance: String) {
+        grantedAt = null
+        preferences.edit().putLong("notifications.$instance", 0).apply()
     }
 
     @Synchronized
@@ -68,19 +74,53 @@ internal class NotificationConsent(context: Context) {
         val phase: String,
         val changedAt: Long = System.currentTimeMillis(),
         val simplifiedChinese: Boolean? = null,
+        val previouslyReady: Boolean = simplifiedChinese != null || phase == "ready",
+        val requestId: String = "",
     ) {
         val addressDeadline get() = changedAt + ADDRESS_TIMEOUT_MS
         fun expired(now: Long = System.currentTimeMillis()) =
             phase == "requesting" && now !in changedAt until addressDeadline
+
+        fun displayedPhase(now: Long = System.currentTimeMillis()): String = when {
+            expired(now) -> if (previouslyReady) "refresh" else "failed"
+            else -> phase
+        }
+
+        fun matchesCallback(current: Choice): Boolean =
+            provider == current.provider &&
+                namespace == current.namespace &&
+                (requestId.isEmpty() || current.requestId.isEmpty() || requestId == current.requestId)
+
+        fun coldPhaseAfter(kind: String): String =
+            if (kind == PlatformEvents.FAILED && !previouslyReady) "failed" else "refresh"
+
+        fun shouldRefresh(now: Long, currentSimplifiedChinese: Boolean): Boolean {
+            val elapsed = now - changedAt
+            val expiredRefresh = phase == "requesting" && expired(now) && previouslyReady
+            return phase == "refresh" || expiredRefresh || (phase == "ready" &&
+                (simplifiedChinese != currentSimplifiedChinese || elapsed !in 0..86_400_000))
+        }
     }
 
     fun get(instance: String): Choice? {
         val text = index.getString(instance, null) ?: return null
         return runCatching {
             val item = JSONObject(text)
-            Choice(instance, item.getString("namespace"), item.getString("provider"),
-                item.optString("distributor").ifEmpty { null }, item.getString("phase"), item.getLong("time"),
-                item.opt("simplifiedChinese") as? Boolean)
+            val language = item.opt("simplifiedChinese") as? Boolean
+            val phase = item.getString("phase")
+            val previouslyReady = if (item.has("previouslyReady")) item.getBoolean("previouslyReady")
+                else (language != null || phase == "ready")
+            Choice(
+                instance = instance,
+                namespace = item.getString("namespace"),
+                provider = item.getString("provider"),
+                distributor = item.optString("distributor").ifEmpty { null },
+                phase = phase,
+                changedAt = item.getLong("time"),
+                simplifiedChinese = language,
+                previouslyReady = previouslyReady,
+                requestId = item.optString("requestId"),
+            )
         }.getOrNull()
     }
 
@@ -90,6 +130,8 @@ internal class NotificationConsent(context: Context) {
         val entry = JSONObject().put("namespace", choice.namespace).put("provider", choice.provider)
             .put("distributor", choice.distributor).put("phase", choice.phase).put("time", choice.changedAt)
             .put("simplifiedChinese", choice.simplifiedChinese)
+            .put("previouslyReady", choice.previouslyReady)
+            .put("requestId", choice.requestId)
         if (!index.edit().putString(choice.instance, entry.toString()).commit()) throw HostFailure("storage")
     }
 

@@ -25,10 +25,13 @@ enum NotificationProbe {
         let old = try consent.request(for: "one", namespace: "daily", chinese: false)
         precondition(!consent.hasInitialGrant("one", now: 13) && consent.reminderAt("one", permitted: true) == 0)
         precondition(old.displayedPhase(now: old.changedAt.addingTimeInterval(20)) == .requesting)
+        precondition(!old.shouldRefresh(now: old.changedAt.addingTimeInterval(20), chinese: false, alreadyRefreshed: false))
         let restarted = NotificationConsent(preferences).choice(for: "one")
         precondition(restarted?.addressDeadline == old.changedAt.addingTimeInterval(30))
+        precondition(restarted?.previouslyReady == false)
         precondition(old.displayedPhase(now: old.addressDeadline) == .failed)
         precondition(old.displayedPhase(now: old.changedAt.addingTimeInterval(-1)) == .failed)
+        precondition(!old.shouldRefresh(now: old.addressDeadline, chinese: false, alreadyRefreshed: false))
         do {
             _ = try consent.request(for: "one", namespace: "untrusted", chinese: false)
             preconditionFailure("Switching the relay requires an explicit disable")
@@ -45,9 +48,26 @@ enum NotificationProbe {
         consent.finish(for: "one", request: current.id, phase: .failed)
         consent.finish(for: "one", request: current.id, phase: .ready)
         let reopened = NotificationConsent(preferences)
-        precondition(reopened.choice(for: "one")?.phase == .failed)
-        precondition(reopened.choice(for: "two")?.phase == .ready)
-        precondition(reopened.choice(for: "two")?.chinese == true)
+        let failedInitial = reopened.choice(for: "one")!
+        precondition(failedInitial.phase == .failed && !failedInitial.previouslyReady)
+        precondition(!failedInitial.shouldRefresh(now: Date(), chinese: true, alreadyRefreshed: false))
+        let readyTwo = reopened.choice(for: "two")!
+        precondition(readyTwo.phase == .ready && readyTwo.chinese == true && readyTwo.previouslyReady)
+        precondition(readyTwo.shouldRefresh(now: readyTwo.changedAt, chinese: true, alreadyRefreshed: false))
+        precondition(!readyTwo.shouldRefresh(now: readyTwo.changedAt.addingTimeInterval(10), chinese: true, alreadyRefreshed: true))
+        precondition(readyTwo.shouldRefresh(now: readyTwo.changedAt.addingTimeInterval(10), chinese: false, alreadyRefreshed: true))
+        let refreshingTwo = try reopened.request(for: "two", namespace: "daily", chinese: false)
+        precondition(refreshingTwo.previouslyReady)
+        precondition(refreshingTwo.displayedPhase(now: refreshingTwo.addressDeadline) == .refresh)
+        precondition(!refreshingTwo.shouldRefresh(now: refreshingTwo.changedAt.addingTimeInterval(10), chinese: false, alreadyRefreshed: false))
+        precondition(refreshingTwo.shouldRefresh(now: refreshingTwo.addressDeadline, chinese: false, alreadyRefreshed: false))
+        // Legacy stored JSON without previouslyReady still decodes cleanly.
+        let legacyJSON = """
+        {"legacy":{"id":"\(UUID().uuidString)","namespace":"daily","phase":"ready","changedAt":0,"chinese":false}}
+        """
+        preferences.set(Data(legacyJSON.utf8), forKey: "roamie.push.consent")
+        let legacy = NotificationConsent(preferences).choice(for: "legacy")
+        precondition(legacy?.phase == .ready && legacy?.previouslyReady == true)
         reopened.forget("two")
         reopened.forget("one")
         precondition(NotificationConsent(preferences).isEmpty)

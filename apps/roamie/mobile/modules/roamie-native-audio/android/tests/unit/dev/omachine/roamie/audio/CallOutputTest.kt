@@ -7,7 +7,9 @@ package dev.omachine.roamie.audio
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class CallOutputTest {
     private val builtIn = listOf(AudioRoute("1", "speaker"), AudioRoute("auto", "auto"))
@@ -17,6 +19,7 @@ class CallOutputTest {
         val call = CallOutput()
         assertNull(call.resume(connected, true))
         assertNull(call.resume(connected, true))
+        assertTrue(call.isOutputLost(builtIn, false))
         assertFailsWith<CallOutputLost> { call.resume(builtIn, false) }
         assertNull(CallOutput().resume(builtIn, false))
     }
@@ -25,6 +28,7 @@ class CallOutputTest {
         val call = CallOutput()
         assertNull(call.resume(builtIn, false))
         call.observeAccessory()
+        assertTrue(call.isOutputLost(builtIn, false))
         assertFailsWith<CallOutputLost> { call.resume(builtIn, false) }
         call.select("auto", true)
         assertFailsWith<CallOutputLost> { call.resume(builtIn, false) }
@@ -34,10 +38,13 @@ class CallOutputTest {
         val call = CallOutput()
         call.select("2", true)
         assertEquals("2", call.resume(connected, true))
+        assertFalse(call.isOutputLost(connected, true))
         val differentHeadset = builtIn + AudioRoute("3", "bluetooth")
+        assertTrue(call.isOutputLost(differentHeadset, true))
         assertFailsWith<CallOutputLost> { call.resume(differentHeadset, true) }
         call.select("1", true)
         call.observeAccessory()
+        assertFalse(call.isOutputLost(builtIn, false))
         assertEquals("1", call.resume(builtIn, false))
     }
 }

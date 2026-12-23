@@ -75,13 +75,19 @@ final class SpeechOutput {
         let part = sequence
         let meter = Task { [weak self] in
             for value in buffer.meters {
-                while self?.paused == true { try await Task.sleep(for: .milliseconds(20)) }
+                while self?.paused == true {
+                    try await Task.sleep(for: .milliseconds(20))
+                    guard !Task.isCancelled, self?.sequence == part else { return }
+                }
                 guard !Task.isCancelled, self?.sequence == part else { return }
                 onMeter(value)
                 try await Task.sleep(nanoseconds: 60_000_000)
             }
-            try await Task.sleep(nanoseconds: 2_000_000_000)
-            if self?.sequence == part { self?.stop() }
+            let expired = try await Self.waitUnpausedDrain(
+                isPaused: { self?.paused == true },
+                isActive: { self?.sequence == part }
+            )
+            if expired, self?.sequence == part { self?.stop() }
         }
         defer { meter.cancel() }
         try await withTaskCancellationHandler {
@@ -97,6 +103,21 @@ final class SpeechOutput {
                 if self?.sequence == part { self?.stop() }
             }
         }
+    }
+
+    static func waitUnpausedDrain(
+        timeoutMs: Int = 2_000,
+        stepMs: Int = 20,
+        isPaused: @MainActor () -> Bool,
+        isActive: @MainActor () -> Bool
+    ) async throws -> Bool {
+        var remainingMs = timeoutMs
+        while remainingMs > 0 {
+            try await Task.sleep(for: .milliseconds(stepMs))
+            guard !Task.isCancelled, isActive() else { return false }
+            if !isPaused() { remainingMs -= stepMs }
+        }
+        return !Task.isCancelled && isActive()
     }
 
     private func finish(_ part: UInt64) {

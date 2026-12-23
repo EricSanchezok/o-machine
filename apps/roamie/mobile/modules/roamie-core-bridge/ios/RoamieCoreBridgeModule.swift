@@ -250,12 +250,12 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
         }
         AsyncFunction("speechTarget") { (generation: String, promise: Promise) in
             self.perform(promise) { device in
-                try device.voice.preferred(device.runtime.session(generation))
+                try device.voice.preferredSpeech(device.runtime.session(generation))
             }
         }
         AsyncFunction("selectSpeech") { (generation: String, namespace: String?, promise: Promise) in
             self.perform(promise) { device in
-                try device.voice.select(device.runtime.session(generation), namespace: namespace)
+                try device.voice.selectSpeech(device.runtime.session(generation), namespace: namespace)
                 return nil
             }
         }

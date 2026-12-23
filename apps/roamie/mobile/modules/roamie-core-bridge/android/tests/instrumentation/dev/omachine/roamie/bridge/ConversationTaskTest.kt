@@ -19,9 +19,11 @@ import com.facebook.react.ReactActivityDelegate
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -75,6 +77,33 @@ class ConversationTaskTest {
                         // The launcher can return while the same window retains focus.
                         window.onPause(activity)
                         window.onResume(activity)
+                        assertEquals(ApplicationState.FOREGROUND, changes.last())
+                        assertTrue(root.findViewById<View>(R.id.roamie_task_cover) == null)
+                        assertEquals(original, content.importantForAccessibility)
+
+                        suspend fun awaitNextAnimationFrame() {
+                            val frame = CompletableDeferred<Unit>()
+                            root.postOnAnimation { frame.complete(Unit) }
+                            withTimeout(3_000) { frame.await() }
+                        }
+
+                        // Case A: ACTION_CLOSE_SYSTEM_DIALOGS arrives before onResume.
+                        window.onLauncherExit("recentapps")
+                        assertEquals(ApplicationState.BACKGROUND, changes.last())
+                        assertTrue(root.findViewById<View>(R.id.roamie_task_cover) != null)
+                        window.onPause(activity)
+                        window.onResume(activity)
+                        awaitNextAnimationFrame()
+                        assertEquals(ApplicationState.FOREGROUND, changes.last())
+                        assertTrue(root.findViewById<View>(R.id.roamie_task_cover) == null)
+
+                        // Case B: ACTION_CLOSE_SYSTEM_DIALOGS is queued behind onResume.
+                        window.onPause(activity)
+                        window.onResume(activity)
+                        window.onLauncherExit("recentapps")
+                        assertEquals(ApplicationState.BACKGROUND, changes.last())
+                        assertTrue(root.findViewById<View>(R.id.roamie_task_cover) != null)
+                        awaitNextAnimationFrame()
                         assertEquals(ApplicationState.FOREGROUND, changes.last())
                         assertTrue(root.findViewById<View>(R.id.roamie_task_cover) == null)
                         assertEquals(original, content.importantForAccessibility)

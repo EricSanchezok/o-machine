@@ -11,19 +11,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.os.PowerManager
-import android.util.TypedValue
 import android.view.View
-import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager.LayoutParams
 import android.view.inspector.WindowInspector
-import android.widget.ImageView
 import androidx.activity.ComponentActivity
 import androidx.core.app.MultiWindowModeChangedInfo
 import androidx.core.content.ContextCompat
 import androidx.core.util.Consumer
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,15 +51,13 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
     private var activity: ComponentActivity? = null
     private var started = false
     private var resumed = false
-    private var protectedForOverview = false
     private var coveredByLauncher = false
     private var leavingFullScreen = false
     private var permissionInFlight = false
     private var hiddenCount = 0L
     private val access = MutableStateFlow(WindowAccess.HIDDEN)
     private val observed = mutableSetOf<View>()
-    private val covers = mutableMapOf<ViewGroup, View>()
-    private val coveredContent = mutableMapOf<View, Int>()
+    private val privacyCover = PrivacyCover()
     private val refresh = Runnable { activity?.let(::update) }
     // Overview can pause and resume a still-focused Activity. Its final launcher
     // broadcast may be queued behind onResume. Check the returning window at the
@@ -76,7 +69,7 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
             update(owner)
         }
     }
-    private val focus = ViewTreeObserver.OnWindowFocusChangeListener { gained ->
+    private val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { gained ->
         if (gained) coveredByLauncher = false
         // Focus may move between our own windows within one frame.
         activity?.window?.decorView?.apply {
@@ -86,7 +79,7 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
     }
     // Home starts an exit animation. Release the notification lease and microphone
     // immediately, before onStop. A neighbouring window may leave us visible.
-    private val leave = Runnable {
+    private val userLeaveListener = Runnable {
         // Showing Android's permission Activity can also trigger this hint. Home,
         // Overview, lock and onStop continue to invalidate an outstanding prompt.
         if (started && !permissionInFlight && activity?.isInMultiWindowMode == false) {
@@ -94,7 +87,7 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
             hide()
         }
     }
-    private val multiWindow = Consumer<MultiWindowModeChangedInfo> {
+    private val multiWindowListener = Consumer<MultiWindowModeChangedInfo> {
         if (it.isInMultiWindowMode) leavingFullScreen = false
         coveredByLauncher = false
         refresh.run()
@@ -104,16 +97,20 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
     // pair for Home. Only use the optional launcher signal to hide, never to reveal.
     // https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/services/core/java/com/android/server/policy/PhoneWindowManager.java
     @Suppress("DEPRECATION")
-    private val screen = object : BroadcastReceiver() {
+    private val systemBroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> hide()
-                Intent.ACTION_CLOSE_SYSTEM_DIALOGS -> if (started && WindowAccess.isLauncherExit(intent.getStringExtra("reason"))) {
-                    coveredByLauncher = true
-                    hide()
-                }
+                Intent.ACTION_CLOSE_SYSTEM_DIALOGS -> onLauncherExit(intent.getStringExtra("reason"))
                 else -> refresh.run()
             }
+        }
+    }
+
+    internal fun onLauncherExit(reason: String?) {
+        if (started && WindowAccess.isLauncherExit(reason)) {
+            coveredByLauncher = true
+            hide()
         }
     }
 
@@ -122,34 +119,34 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
         detach()
         activity = next
         if (Build.VERSION.SDK_INT >= 33) next.setRecentsScreenshotEnabled(false)
-        next.addOnMultiWindowModeChangedListener(multiWindow)
-        next.addOnUserLeaveHintListener(leave)
+        next.addOnMultiWindowModeChangedListener(multiWindowListener)
+        next.addOnUserLeaveHintListener(userLeaveListener)
         @Suppress("DEPRECATION")
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
             addAction(Intent.ACTION_CLOSE_SYSTEM_DIALOGS)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
         }
-        ContextCompat.registerReceiver(next, screen, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(next, systemBroadcastReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         next.lifecycle.addObserver(this)
     }
 
     fun detach() {
         val previous = activity ?: return
         previous.lifecycle.removeObserver(this)
-        previous.removeOnMultiWindowModeChangedListener(multiWindow)
-        previous.removeOnUserLeaveHintListener(leave)
+        previous.removeOnMultiWindowModeChangedListener(multiWindowListener)
+        previous.removeOnUserLeaveHintListener(userLeaveListener)
         leavingFullScreen = false
         coveredByLauncher = false
-        previous.unregisterReceiver(screen)
+        previous.unregisterReceiver(systemBroadcastReceiver)
         started = false
         resumed = false
         previous.window.decorView.removeCallbacks(refresh)
         previous.window.decorView.removeCallbacks(restoreFocusedWindow)
-        for (root in observed) root.viewTreeObserver.removeOnWindowFocusChangeListener(focus)
+        for (root in observed) root.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
         observed.clear()
-        uncover()
-        protectSnapshot(previous, false)
+        privacyCover.clear()
+        privacyCover.protectSnapshot(previous, false)
         activity = null
         transition(WindowAccess.HIDDEN)
     }
@@ -163,7 +160,12 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
     override fun onResume(owner: LifecycleOwner) {
         leavingFullScreen = false
         resumed = true
-        if (coveredByLauncher) activity?.window?.decorView?.postOnAnimation(restoreFocusedWindow)
+        // Schedule unconditionally: a queued ACTION_CLOSE_SYSTEM_DIALOGS broadcast
+        // can arrive after onResume and set coveredByLauncher before the next frame.
+        activity?.window?.decorView?.apply {
+            removeCallbacks(restoreFocusedWindow)
+            postOnAnimation(restoreFocusedWindow)
+        }
         refresh.run()
     }
 
@@ -180,7 +182,7 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
 
     override fun onDestroy(owner: LifecycleOwner) = detach()
 
-    private fun update(owner: ComponentActivity) {
+    private fun refreshObservedWindows(owner: ComponentActivity): Set<View> {
         val main = owner.window.decorView
         val current = mutableSetOf(main)
         if (Build.VERSION.SDK_INT >= 29) {
@@ -189,10 +191,15 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
                 token != null && (root.layoutParams as? LayoutParams)?.token == token
             }
         }
-        for (root in observed - current) root.viewTreeObserver.removeOnWindowFocusChangeListener(focus)
-        for (root in current - observed) root.viewTreeObserver.addOnWindowFocusChangeListener(focus)
+        for (root in observed - current) root.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
+        for (root in current - observed) root.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
         observed.clear()
         observed.addAll(current)
+        return current
+    }
+
+    private fun update(owner: ComponentActivity) {
+        val current = refreshObservedWindows(owner)
         val unlocked = owner.getSystemService(PowerManager::class.java).isInteractive &&
             !owner.getSystemService(KeyguardManager::class.java).isKeyguardLocked
         val next = WindowAccess.resolve(
@@ -200,66 +207,16 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
             covered = coveredByLauncher || leavingFullScreen,
         )
         if (next == WindowAccess.HIDDEN) return hide()
-        protectSnapshot(owner, next != WindowAccess.INTERACTIVE)
-        uncover()
+        privacyCover.protectSnapshot(owner, next != WindowAccess.INTERACTIVE)
+        privacyCover.clear()
         transition(next)
-    }
-
-    // FLAG_SECURE protects snapshots on older Android without obscuring the live split pane.
-    private fun protectSnapshot(owner: ComponentActivity, enabled: Boolean) {
-        if (Build.VERSION.SDK_INT >= 33) return
-        val window = owner.window
-        if (enabled && window.attributes.flags and LayoutParams.FLAG_SECURE == 0) {
-            window.addFlags(LayoutParams.FLAG_SECURE)
-            protectedForOverview = true
-        } else if (!enabled && protectedForOverview) {
-            window.clearFlags(LayoutParams.FLAG_SECURE)
-            protectedForOverview = false
-        }
-    }
-
-    private fun uncover() {
-        for ((root, cover) in covers) root.removeView(cover)
-        covers.clear()
-        for ((view, importance) in coveredContent) {
-            if (view.importantForAccessibility == View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) {
-                view.importantForAccessibility = importance
-            }
-        }
-        coveredContent.clear()
     }
 
     private fun hide() {
         transition(WindowAccess.HIDDEN)
         val owner = activity ?: return
-        protectSnapshot(owner, true)
-        val window = owner.window
-        if (owner.currentFocus?.onCheckIsTextEditor() == true) {
-            WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
-        }
-        val canvas = if (owner.darkAppearance()) R.color.roamie_canvas_dark else R.color.roamie_canvas_light
-        val mark = TypedValue()
-        owner.theme.resolveAttribute(R.attr.roamieBrandMark, mark, true)
-        for (root in observed) {
-            if (root !is ViewGroup || root in covers) continue
-            // The overlay blocks touches. Also remove the conversation from the
-            // accessibility tree while covered, without changing its layout.
-            for (index in 0 until root.childCount) {
-                val child = root.getChildAt(index)
-                coveredContent[child] = child.importantForAccessibility
-                child.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            }
-            val cover = ImageView(owner).apply {
-                id = R.id.roamie_task_cover
-                scaleType = ImageView.ScaleType.CENTER
-                setBackgroundResource(canvas)
-                if (mark.resourceId != 0) setImageResource(mark.resourceId)
-                contentDescription = owner.localized().getString(R.string.roamie_resume)
-                setOnClickListener { restoreFocusedWindow.run() }
-            }
-            root.addView(cover, LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-            covers[root] = cover
-        }
+        val roots = refreshObservedWindows(owner)
+        privacyCover.show(owner, roots) { restoreFocusedWindow.run() }
     }
 
     private fun transition(next: WindowAccess) {

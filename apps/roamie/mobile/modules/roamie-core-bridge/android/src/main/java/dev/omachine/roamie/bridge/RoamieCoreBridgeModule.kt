@@ -237,7 +237,7 @@ class RoamieCoreBridgeModule : Module() {
             }
         }
         AsyncFunction("deferNotifications") Coroutine { generation: String ->
-            deviceOperation { notifications.defer(generation) }
+            deviceOperation { notifications.deferReminder(generation) }
         }
         AsyncFunction("notificationSettings") Coroutine { generation: String ->
             deviceOperation { notifications.settings(generation) }
@@ -395,10 +395,10 @@ class RoamieCoreBridgeModule : Module() {
             }
         }
         AsyncFunction("speechTarget") Coroutine { generation: String ->
-            deviceOperation { host.withSession(generation) { speech.preferred(it) } }
+            deviceOperation { host.withSession(generation) { speech.preferredSpeech(it) } }
         }
         AsyncFunction("selectSpeech") Coroutine { generation: String, namespace: String? ->
-            deviceOperation { host.withSession(generation) { speech.select(it, namespace) } }
+            deviceOperation { host.withSession(generation) { speech.selectSpeech(it, namespace) } }
         }
         AsyncFunction("previewVoice") Coroutine {
                 generation: String, owner: String, namespace: String, voice: String, chinese: Boolean,

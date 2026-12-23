@@ -21,8 +21,9 @@ private final class VirtualDevice: VoiceHardware {
     private var suspended: CheckedContinuation<Void, Never>?
 
     func select(_ id: String) throws { currentRoute = id }
-    func start(playing: Bool, forCall: Bool, onFrame: InputHandler?, onFailure: @escaping @Sendable () -> Void) throws {
+    func start(playing: Bool, mode: AudioRouteMode, onFrame: InputHandler?, onFailure: @escaping @Sendable () -> Void) throws {
         precondition(input == nil && suspended == nil)
+        precondition(mode.recordsInput ? onFrame != nil : (playing && onFrame == nil))
         if onFrame != nil { starts += 1 }
         input = onFrame
     }
@@ -103,6 +104,7 @@ struct VoiceProbe {
             try await host.redeem(ticket)
             let session = try await connectedSession(host)
             let instance = try await session.pairingInstanceId()
+            exerciseVoiceTurnTransitions(session)
             try await exercise(session, voice, device)
             try await checkNetworkInterruption(session, voice, device, host)
             await voice.shutdown()
@@ -115,6 +117,30 @@ struct VoiceProbe {
             await host.shutdown()
             throw error
         }
+    }
+
+    private static func exerciseVoiceTurnTransitions(_ session: SessionHandle) {
+        let bargeIn = VoiceTurn(session: session, operation: "playback", handsFree: true)
+        bargeIn.awaitingCapture = true
+        precondition(bargeIn.endSpeech() == nil)
+        precondition(bargeIn.adoptCapture("recording") == [.speechEnded(operationId: "recording")])
+        precondition(bargeIn.endSpeech() == nil)
+
+        let natural = VoiceTurn(session: session, operation: "playback", handsFree: true)
+        natural.awaitingCapture = true
+        precondition(natural.startSpeech() == nil)
+        precondition(natural.endSpeech() == nil)
+        precondition(natural.adoptCapture("next") == [
+            .speechDetected(operationId: "next"),
+            .speechEnded(operationId: "next"),
+        ])
+        precondition(natural.endSpeech() == nil)
+
+        let afterHandoff = VoiceTurn(session: session, operation: "playback", handsFree: true)
+        afterHandoff.awaitingCapture = true
+        precondition(afterHandoff.adoptCapture("next").isEmpty)
+        precondition(afterHandoff.startSpeech() == .speechDetected(operationId: "next"))
+        precondition(afterHandoff.endSpeech() == .speechEnded(operationId: "next"))
     }
 
     private static func checkNetworkInterruption(_ session: SessionHandle, _ voice: VoiceCoordinator,

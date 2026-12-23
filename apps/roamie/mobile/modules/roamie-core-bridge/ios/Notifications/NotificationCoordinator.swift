@@ -45,8 +45,9 @@ final class NotificationCoordinator {
     }
 
     func requestInitialPermission() async throws {
-        guard supported, host.state.application == .foreground,
-              await permission() == .undetermined else { return }
+        guard supported else { return }
+        guard host.state.application == .foreground else { throw HostFailure.staleOperation }
+        guard await permission() == .undetermined else { return }
         let granted = try await center.requestAuthorization(options: [.alert, .sound])
         consent.recordSystemGrant(granted)
         try await host.update { $0.device.notificationsPermitted = granted }
@@ -73,7 +74,7 @@ final class NotificationCoordinator {
     func enable(generation: String, namespace: String, distributor: String?) async throws {
         guard distributor == nil, supported else { throw HostFailure.notificationUnsupported }
         let session = try host.session(generation)
-        let directory = try await NotificationDirectory.load(session: session, origins: origins)
+        let directory = try await NotificationDirectory.loadLive(session: session, origins: origins)
         try directory.validateEnrollmentTarget(namespace)
         let permission = try await center.requestAuthorization(options: [.alert, .sound])
         try await host.update { $0.device.notificationsPermitted = permission }
@@ -108,7 +109,8 @@ final class NotificationCoordinator {
         guard let pending = request else { return }
         request = nil
         timeout?.cancel()
-        consent.finish(for: pending.instance, request: pending.choice.id, phase: .failed)
+        let failurePhase: NotificationChoice.Phase = pending.choice.previouslyReady ? .refresh : .failed
+        consent.finish(for: pending.instance, request: pending.choice.id, phase: failurePhase)
         changed?()
     }
 
@@ -129,6 +131,7 @@ final class NotificationCoordinator {
         let instance = pending.instance
         let choice = pending.choice
         guard consent.choice(for: instance) == choice, submitting.insert(instance).inserted else { return }
+        let failurePhase: NotificationChoice.Phase = choice.previouslyReady ? .refresh : .failed
         var phase: NotificationChoice.Phase = .refresh
         defer {
             submitting.remove(instance)
@@ -146,7 +149,7 @@ final class NotificationCoordinator {
             try await active.enrollNotifications(namespace: choice.namespace, trustedOrigins: origins,
                                                  address: address, chinese: choice.chinese)
             phase = .ready
-        } catch { phase = .failed }
+        } catch { phase = failurePhase }
     }
 
     static func address(_ token: Data, application: String) throws -> String {
@@ -162,9 +165,8 @@ final class NotificationCoordinator {
             let instance = try await active.pairingInstanceId()
             guard let choice = consent.choice(for: instance), request?.instance != instance,
                   !submitting.contains(instance) else { return }
-            let elapsed = Date().timeIntervalSince(choice.changedAt)
-            if !refreshed.contains(instance) || choice.phase == .refresh ||
-                choice.chinese != RoamieGroup.simplifiedChinese || !(0...86_400).contains(elapsed) {
+            if choice.shouldRefresh(now: Date(), chinese: RoamieGroup.simplifiedChinese,
+                                    alreadyRefreshed: refreshed.contains(instance)) {
                 try requestAddress(instance: instance, namespace: choice.namespace)
             }
         } catch { changed?() }

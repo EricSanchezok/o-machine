@@ -21,11 +21,15 @@ internal class CallOutput {
         if (preferred == null || preferred == "auto") accessoryExpected = true
     }
 
-    fun resume(available: List<AudioRoute>, accessoryConnected: Boolean): String? {
+    fun isOutputLost(available: List<AudioRoute>, accessoryConnected: Boolean): Boolean {
         val id = preferred
-        if (id != null && available.none { it.id == id }) throw CallOutputLost()
-        if (accessoryExpected && !accessoryConnected) throw CallOutputLost()
+        if (id != null && available.none { it.id == id }) return true
+        return accessoryExpected && !accessoryConnected
+    }
+
+    fun resume(available: List<AudioRoute>, accessoryConnected: Boolean): String? {
+        if (isOutputLost(available, accessoryConnected)) throw CallOutputLost()
         if (accessoryConnected) observeAccessory()
-        return id
+        return preferred
     }
 }

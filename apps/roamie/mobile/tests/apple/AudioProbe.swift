@@ -11,7 +11,8 @@ import o_machine_roamie_ffi
 /// through Apple's actual converter and the generated Rust detector.
 @main
 struct AudioProbe {
-    static func main() throws {
+    @MainActor
+    static func main() async throws {
         let file = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
         let speech = file.withUnsafeBytes { bytes in
             stride(from: 44, to: file.count, by: 2).map { offset in
@@ -22,6 +23,7 @@ struct AudioProbe {
             try detect(rate: rate, speech: speech)
         }
         try playback()
+        try await pausedWatchdog()
         try routeChanges()
         print("Speech endpointing, interrupted input and playback buffers passed")
     }
@@ -93,6 +95,45 @@ struct AudioProbe {
         output.observeAccessory()
         let selected = try output.resume(available: builtIn, accessoryConnected: false)
         precondition(selected == "speaker")
+    }
+
+    @MainActor
+    private static func pausedWatchdog() async throws {
+        var paused = true
+        var active = true
+        let task = Task { @MainActor in
+            try await SpeechOutput.waitUnpausedDrain(
+                timeoutMs: 60, stepMs: 10,
+                isPaused: { paused }, isActive: { active }
+            )
+        }
+        // Stay paused well beyond the 60ms unpaused drain timeout.
+        try await Task.sleep(for: .milliseconds(140))
+        precondition(!task.isCancelled)
+        var finishedWhilePaused = false
+        let race = Task { @MainActor in
+            _ = try? await task.value
+            finishedWhilePaused = paused
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(!finishedWhilePaused, "Drain watchdog expired while playback was paused")
+        paused = false
+        let expired = try await task.value
+        _ = await race.value
+        precondition(expired, "Drain watchdog did not expire after resuming unpaused")
+
+        // Deactivating while paused exits cleanly without expiring.
+        paused = true
+        let cancelled = Task { @MainActor in
+            try await SpeechOutput.waitUnpausedDrain(
+                timeoutMs: 60, stepMs: 10,
+                isPaused: { paused }, isActive: { active }
+            )
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        active = false
+        let cancelledExpired = try await cancelled.value
+        precondition(!cancelledExpired)
     }
 
     private static func playback() throws {

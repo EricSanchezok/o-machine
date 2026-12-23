@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Looper
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.omachine.roamie.audio.AudioRouteMode
 import dev.omachine.roamie.audio.AudioRoutes
 import dev.omachine.roamie.audio.Microphone
 import dev.omachine.roamie.audio.SpeechOutput
@@ -99,12 +100,12 @@ class AudioLifetimeTest {
                 val observer = launch(Dispatchers.Main) {
                     routes.observe { _, options ->
                         reported.complete(Looper.myLooper() != Looper.getMainLooper() &&
-                            options.any { it.kind == "speaker" })
+                            options.any { it.name == "speaker" })
                         releaseReporter.await(5, TimeUnit.SECONDS)
                     }
                 }
                 try {
-                    routes.acquire(forCall = true)
+                    routes.acquire(AudioRouteMode.CALL)
                     withTimeout(5_000) {
                         assertTrue(reported.await())
                         withContext(Dispatchers.Main) { assertTrue(Looper.myLooper() == Looper.getMainLooper()) }

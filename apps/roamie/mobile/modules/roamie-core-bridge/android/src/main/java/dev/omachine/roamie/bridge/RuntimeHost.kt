@@ -96,7 +96,7 @@ internal class RuntimeHost(
         }
     }
     @Volatile private var lease: RuntimeLease<RoamieRuntimeHandle>? = null
-    @Volatile private var applicationState = ApplicationState.FOREGROUND
+    @Volatile private var applicationState = ApplicationState.BACKGROUND
     @Volatile var speechTarget: ResolvedSpeech? = null
     @Volatile var onConnected: (() -> Unit)? = null
     @Volatile var onForeground: (() -> Unit)? = null

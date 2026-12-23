@@ -15,36 +15,41 @@ final class AudioRoutes {
     private var portIDs: [String: String] = [:]
     private var activation: UUID?
     private var output = CallOutput()
-    private var callActive = false
-    private var recording = false
+    private var mode: AudioRouteMode?
     private var activated = false
+    private var lastAccessoryConnected = false
     private(set) var available: [AudioRoute] = []
     private(set) var current = "auto"
     var onChange: (() -> Void)?
     var onInterruption: (() -> Void)?
 
-    func activate(recording: Bool, forCall: Bool) throws {
-        self.recording = recording
-        callActive = forCall
-        if recording {
+    func activate(mode: AudioRouteMode) throws {
+        self.mode = mode
+        switch mode {
+        case .call:
             guard session.recordPermission == .granted else { throw AudioFailure.unavailable }
-            try session.setCategory(.playAndRecord, mode: forCall ? .voiceChat : .default)
+            try session.setCategory(.playAndRecord, mode: .voiceChat)
             try? session.setPreferredIOBufferDuration(0.02)
-        } else {
+        case .holdCapture:
+            guard session.recordPermission == .granted else { throw AudioFailure.unavailable }
+            // .default does not implicitly enable Bluetooth HFP like .voiceChat does.
+            #if compiler(>=6.2)
+            let bluetoothInput: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+            #else
+            let bluetoothInput: AVAudioSession.CategoryOptions = .allowBluetooth
+            #endif
+            try session.setCategory(.playAndRecord, mode: .default, options: [bluetoothInput])
+            try? session.setPreferredIOBufferDuration(0.02)
+        case .mediaPlayback:
             // Manual readings and previews must not open a hardware input.
             try session.setCategory(.playback, mode: .spokenAudio)
         }
         try session.setActive(true)
         activated = true
         refresh()
-        if forCall {
+        if mode.isCall {
             let preferred = try output.resume(available: available, accessoryConnected: accessoryConnected)
             try apply(preferred)
-            // A temporary override yields to newly connected private accessories.
-            if preferred == "auto", session.currentRoute.outputs.first?.portType == .builtInReceiver {
-                try? session.overrideOutputAudioPort(.speaker)
-                refresh()
-            }
         }
         let id = UUID()
         activation = id
@@ -52,11 +57,17 @@ final class AudioRoutes {
     }
 
     func select(_ id: String) throws {
-        guard recording, activated, available.contains(where: { $0.id == id }) else {
+        guard available.contains(where: { $0.id == id }) else {
             throw AudioFailure.unavailable
         }
-        try apply(id)
-        output.select(id, accessoryConnected: accessoryConnected)
+        if activated, mode?.recordsInput == true {
+            try apply(id)
+            output.select(id, accessoryConnected: accessoryConnected)
+        } else {
+            output.select(id, accessoryConnected: lastAccessoryConnected)
+            current = id
+            onChange?()
+        }
     }
 
     private var accessoryConnected: Bool {
@@ -69,6 +80,10 @@ final class AudioRoutes {
         let input = inputs[id]
         if session.preferredInput?.uid != input?.uid { try session.setPreferredInput(input) }
         try session.overrideOutputAudioPort(id == "speaker" ? .speaker : .none)
+        // A temporary override yields to newly connected private accessories.
+        if id == "auto", mode == .call, session.currentRoute.outputs.first?.portType == .builtInReceiver {
+            try? session.overrideOutputAudioPort(.speaker)
+        }
         refresh()
     }
 
@@ -77,8 +92,10 @@ final class AudioRoutes {
         available = []
         current = "auto"
         defer { onChange?() }
-        guard activated, recording else { return }
-        if callActive && accessoryConnected { output.observeAccessory() }
+        guard activated, mode?.recordsInput == true else { return }
+        let connected = accessoryConnected
+        lastAccessoryConnected = connected
+        if mode == .call && connected { output.observeAccessory() }
         available = [AudioRoute(id: "auto", name: "auto"), AudioRoute(id: "speaker", name: "speaker")]
         let currentInput = session.currentRoute.inputs.first?.uid
         let currentOutput = session.currentRoute.outputs.first?.portType
@@ -134,22 +151,26 @@ final class AudioRoutes {
     }
 
     func release(reset: Bool) {
+        let wasCall = mode == .call
         activation = nil
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
         if reset {
             portIDs.removeAll()
             output = CallOutput()
+            lastAccessoryConnected = false
         }
         if activated {
             activated = false
-            if recording { try? session.setPreferredInput(nil) }
+            if mode?.recordsInput == true { try? session.setPreferredInput(nil) }
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
         }
-        recording = false
-        callActive = false
+        mode = nil
         inputs.removeAll()
-        available = []
-        current = "auto"
+        if reset || !wasCall {
+            available = []
+            current = "auto"
+            if reset { onChange?() }
+        }
     }
 }

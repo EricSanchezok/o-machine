@@ -20,10 +20,14 @@ struct NotificationDirectory {
         return object
     }
 
+    static func loadLive(session: SessionHandle, origins: [String]) async throws -> Self {
+        let directory = try await session.notificationDirectory(trustedOrigins: origins)
+        return Self(value: try object(directory))
+    }
+
     static func load(session: SessionHandle, origins: [String]) async throws -> Self {
         do {
-            let directory = try await session.notificationDirectory(trustedOrigins: origins)
-            return Self(value: try object(directory))
+            return try await loadLive(session: session, origins: origins)
         } catch {
             try Task.checkCancellation()
             let snapshot = try await session.notificationSettings()

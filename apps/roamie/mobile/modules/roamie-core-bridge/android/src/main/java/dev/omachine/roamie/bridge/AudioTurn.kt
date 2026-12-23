@@ -43,6 +43,7 @@ internal class AudioTurn(
     operation: String?,
     val previewOwner: String? = null,
     val handsFree: Boolean = false,
+    val recordingId: String? = null,
 ) {
     val preview: Boolean get() = previewOwner != null
     val playbackClaimed = AtomicBoolean()

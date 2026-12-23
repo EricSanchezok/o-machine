@@ -24,16 +24,18 @@ public final class VoiceDevice: VoiceHardware {
         routes.onInterruption = { [weak self] in self?.onInterruption?() }
     }
 
-    public func start(playing: Bool, forCall: Bool, onFrame: InputHandler?,
+    public func start(playing: Bool, mode: AudioRouteMode, onFrame: InputHandler?,
                       onFailure: @escaping @Sendable () -> Void) throws {
-        guard engine == nil, playing || onFrame != nil else { throw AudioFailure.unavailable }
+        guard engine == nil, mode.recordsInput ? onFrame != nil : (playing && onFrame == nil) else {
+            throw AudioFailure.unavailable
+        }
         do {
-            try routes.activate(recording: onFrame != nil, forCall: forCall)
+            try routes.activate(mode: mode)
             let engine = AVAudioEngine()
             self.engine = engine
             if let onFrame {
                 let node = engine.inputNode
-                if forCall { try? node.setVoiceProcessingEnabled(true) }
+                if mode.isCall { try? node.setVoiceProcessingEnabled(true) }
                 input = try Microphone(node: node, onFrame: onFrame, onFailure: onFailure)
             }
             if playing { output = try SpeechOutput(engine: engine) }
