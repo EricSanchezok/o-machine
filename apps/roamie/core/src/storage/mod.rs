@@ -6,6 +6,7 @@
 //! The domain never opens a database or accesses platform credentials.
 
 mod access;
+mod attachment_repo;
 mod bot_repo;
 mod codec;
 mod composition;
@@ -22,6 +23,7 @@ mod secret_vault;
 mod session;
 mod settings_repo;
 
+pub use attachment_repo::AttachmentRead;
 pub use composition::Composition;
 pub use database::LocalStore;
 pub use error::{StorageError, StorageResult};

@@ -10,6 +10,7 @@
 //! <- `runtime` <- `control` <- `signal` <- `wire` <- `extension` <- `compat`.
 
 pub mod actor;
+pub mod attachment;
 #[cfg(feature = "cancel")]
 pub mod cancel;
 pub mod capability;

@@ -35,7 +35,7 @@ fn upgrade_captures_uncheckpointed_writes_once() -> TestResult {
     LocalStore::open(&directories)?.verify_integrity()?;
     assert_eq!(
         writer.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
-        7
+        8
     );
     let backups: Vec<_> = fs::read_dir(path.parent().ok_or("parent")?)?
         .collect::<Result<Vec<_>, _>>()?

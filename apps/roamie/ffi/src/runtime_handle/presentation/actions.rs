@@ -10,6 +10,7 @@ use crate::{BridgeError, SessionHandle, executor::execute};
 use o_machine_roamie_core::{
     RoamieError,
     contract::{
+        attachments::AttachmentQuery,
         chat::MessageReference,
         identifiers::{ChannelEventId, LocalAttachmentId, LocalMessageId, TurnId},
     },
@@ -25,6 +26,9 @@ use serde_json::json;
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum ScreenAction {
+    Attachments {
+        query: AttachmentQuery,
+    },
     EarlierMessages {
         before: Option<ChannelEventId>,
     },
@@ -112,6 +116,7 @@ impl ScreenAction {
                         .await?,
                 )
             }
+            Self::Attachments { query } => encode(&session.attachments(query, 36).await?),
             Self::EarlierMessages { before } => encode(&session.load_earlier(before, 50).await?),
             Self::Quote { event_id } => encode(
                 &session

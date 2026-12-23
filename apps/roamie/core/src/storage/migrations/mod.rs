@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0005_mobile_state.sql"),
     include_str!("sql/0006_progress.sql"),
     include_str!("sql/0007_pairing_denials.sql"),
+    include_str!("sql/0008_attachments.sql"),
 ];
 
 pub(super) fn initialize(connection: &mut Connection, path: &Path) -> StorageResult<()> {
