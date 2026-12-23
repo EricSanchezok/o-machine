@@ -17,15 +17,9 @@ import { native } from '../bridge/client';
 import { failureCode, failureTitle } from '../bridge/failure';
 import { connectedHome, isSelectableMachine } from '../bridge/home';
 import { ReportFailure, useCommand } from '../bridge/operations';
+import { AutomaticPhotoDownloads } from '../bridge/photo';
 import { serviceKind } from '../bridge/services';
-import type {
-  ActiveHome,
-  Bot,
-  DevicePreferences,
-  Home,
-  LibraryItem,
-  SavePreference,
-} from '../bridge/types';
+import type { ActiveHome, Bot, DevicePreferences, Home, SavePreference } from '../bridge/types';
 import { DialogContext, useDialogHost } from '../design/primitives/Dialog';
 import { RouteActive } from '../design/primitives/Overlay';
 import { usePageBack } from '../design/primitives/Page';
@@ -34,7 +28,7 @@ import { ActivityScreen } from '../features/chat/ActivityScreen';
 import { BotThreadScreen } from '../features/chat/BotThreadScreen';
 import { ChannelHistoryScreen } from '../features/chat/ChannelHistoryScreen';
 import { ChannelsScreen } from '../features/chat/ChannelsScreen';
-import { ChatScreen } from '../features/chat/ChatScreen';
+import { type ChatActions, ChatScreen } from '../features/chat/ChatScreen';
 import { ConnectionStorageScreen } from '../features/chat/ConnectionStorageScreen';
 import { ConversationProfileScreen } from '../features/chat/ConversationProfileScreen';
 import { ShareScreen } from '../features/chat/ShareScreen';
@@ -316,10 +310,7 @@ function ConversationNavigator({
     lastWindow = rememberRoutes(home.active, Dimensions.get('window'), stack, callBoundary);
   }, [home.active, stack, callBoundary]);
   const [menu, setMenu] = useState(false);
-  const [pendingAttachment, setPendingAttachment] = useState<LibraryItem>();
-  const attachmentHandled = useCallback(() => setPendingAttachment(undefined), []);
-  const [messageTarget, setMessageTarget] = useState<string>();
-  const clearTarget = useCallback(() => setMessageTarget(undefined), []);
+  const chat = useRef<ChatActions>(null);
   const route = stack.at(-1);
   const sharing = entry?.kind === 'share';
   const allowPhotoDownloads =
@@ -336,6 +327,13 @@ function ConversationNavigator({
     setMenu(false);
     setStack([]);
   }, []);
+  const showMessage = useCallback(
+    (eventId: string) => {
+      main();
+      chat.current?.locate(eventId);
+    },
+    [main],
+  );
   const back = useCallback(() => {
     if (route === 'pair' && entry?.kind === 'pair') consumeEntry();
     setStack((previous) => previous.slice(0, -1));
@@ -365,7 +363,7 @@ function ConversationNavigator({
     if (home.session.history.synchronization !== 'current') return;
     setMenu(false);
     setStack(destination.kind === 'bot' ? [{ bot: destination }] : []);
-    setMessageTarget(destination.kind === 'reply' ? destination.event_id : undefined);
+    if (destination.kind === 'reply') chat.current?.locate(destination.event_id);
     consumeEntry();
   }, [
     entry,
@@ -405,10 +403,7 @@ function ConversationNavigator({
             back={back}
             manage={() => open('bots')}
             open={thread}
-            showMessage={(eventId) => {
-              setMessageTarget(eventId);
-              main();
-            }}
+            showMessage={showMessage}
           />
         );
       case 'library':
@@ -418,13 +413,9 @@ function ConversationNavigator({
             home={home}
             back={back}
             picking={route === 'pickLibrary'}
-            allowPhotoDownloads={allowPhotoDownloads && !sharing}
-            showMessage={(eventId) => {
-              setMessageTarget(eventId);
-              main();
-            }}
+            showMessage={showMessage}
             attach={(item) => {
-              setPendingAttachment(item);
+              chat.current?.attach(item);
               main();
             }}
           />
@@ -490,7 +481,6 @@ function ConversationNavigator({
               key={`${generation}/${route.channel}`}
               generation={generation}
               sourceId={route.channel}
-              allowPhotoDownloads={allowPhotoDownloads}
               back={back}
             />
           );
@@ -515,60 +505,50 @@ function ConversationNavigator({
             />
           );
         }
-        return (
-          <BotThreadScreen
-            key={route.bot.bot_id}
-            home={home}
-            bot={route.bot}
-            back={back}
-            allowPhotoDownloads={allowPhotoDownloads}
-          />
-        );
+        return <BotThreadScreen key={route.bot.bot_id} home={home} bot={route.bot} back={back} />;
     }
   }
 
   return (
     <>
-      <RouteActive.Provider value={!sharing && !menu}>
-        <RetainedPage selected={!route}>
-          <ChatScreen
-            home={home}
-            visible={visible && !route && !menu && !sharing}
-            target={messageTarget}
-            locate={setMessageTarget}
-            targetHandled={clearTarget}
-            preferences={preferences}
-            menu={() => {
-              Keyboard.dismiss();
-              setMenu(true);
-            }}
-            notifications={() => open('notifications')}
-            details={() => open('profile')}
-            library={() => open('pickLibrary')}
-            pendingAttachment={pendingAttachment}
-            attachmentHandled={attachmentHandled}
-            activity={() => open('activity')}
-            voice={() => open('voice')}
-          />
-        </RetainedPage>
-        {/* Keep a directory search, pages and scroll position while inspecting a Bot. */}
-        {stack.includes('bots') && (
-          <RetainedPage selected={route === 'bots'}>
-            <BotsScreen home={home} back={back} open={thread} />
-          </RetainedPage>
-        )}
-        {stack.includes('channels') && (
-          <RetainedPage selected={route === 'channels'}>
-            <ChannelsScreen
-              generation={generation}
-              back={back}
-              open={(channel) => open({ channel })}
+      <AutomaticPhotoDownloads.Provider value={allowPhotoDownloads}>
+        <RouteActive.Provider value={!sharing && !menu}>
+          <RetainedPage selected={!route}>
+            <ChatScreen
+              home={home}
+              visible={visible && !route && !menu && !sharing}
+              ref={chat}
+              preferences={preferences}
+              menu={() => {
+                Keyboard.dismiss();
+                setMenu(true);
+              }}
+              notifications={() => open('notifications')}
+              details={() => open('profile')}
+              library={() => open('pickLibrary')}
+              activity={() => open('activity')}
+              voice={() => open('voice')}
             />
           </RetainedPage>
-        )}
-        {/* Keep the open conversation and staged attachments alive until the share resolves. */}
-        {screen()}
-      </RouteActive.Provider>
+          {/* Keep a directory search, pages and scroll position while inspecting a Bot. */}
+          {stack.includes('bots') && (
+            <RetainedPage selected={route === 'bots'}>
+              <BotsScreen home={home} back={back} open={thread} />
+            </RetainedPage>
+          )}
+          {stack.includes('channels') && (
+            <RetainedPage selected={route === 'channels'}>
+              <ChannelsScreen
+                generation={generation}
+                back={back}
+                open={(channel) => open({ channel })}
+              />
+            </RetainedPage>
+          )}
+          {/* Keep the open conversation and staged attachments alive until the share resolves. */}
+          {screen()}
+        </RouteActive.Provider>
+      </AutomaticPhotoDownloads.Provider>
       {sharing && (
         <ShareScreen
           key={entry.id}

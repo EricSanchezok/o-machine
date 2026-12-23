@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import type { AttachmentCategory, LibraryItem } from '../../bridge/types';
-import { fileTypeLabel } from '../../i18n/locale';
+import { fileKind } from '../../media/fileType';
 
 export const filters = [
   [null, 'libraryAll'],
@@ -23,7 +23,7 @@ export function columnsFor(category: AttachmentCategory | null, width: number, f
 }
 
 export function isPhoto(item: LibraryItem) {
-  return fileTypeLabel(item.blob.mime) === 'fileImage';
+  return fileKind(item.blob.mime) === 'image';
 }
 
 export function fileCaption(item: LibraryItem) {

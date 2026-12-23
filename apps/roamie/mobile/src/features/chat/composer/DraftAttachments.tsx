@@ -9,8 +9,9 @@ import { Action } from '../../../design/primitives/Action';
 import { useTheme } from '../../../design/Theme';
 import { radius, size, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
-import { fileTypeLabel, formatBytes } from '../../../i18n/locale';
+import { formatBytes } from '../../../i18n/locale';
 import { Attachment } from '../../../media/Attachment';
+import { fileKind, fileTypeLabel } from '../../../media/fileType';
 import { PhotoTile } from '../../../media/PhotoTile';
 import type { SelectedPhoto } from '../../../media/PhotoViewer';
 import type { DraftFile } from './draftFiles';
@@ -25,7 +26,7 @@ type Props = {
 };
 
 function isPhoto(file: DraftFile) {
-  return fileTypeLabel(file.mime) === 'fileImage';
+  return fileKind(file.mime) === 'image';
 }
 
 export function draftPhotos(files: DraftFile[], generation: string): Photo[] {

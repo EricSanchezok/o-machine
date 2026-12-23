@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import Reply from 'lucide-react-native/icons/reply';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useState } from 'react';
 import { Keyboard } from 'react-native';
 import { useCallCountdown, useCallStatus } from '../../bridge/audio';
 import { blobPhoto } from '../../bridge/photo';
@@ -12,7 +12,7 @@ import { useDialog } from '../../design/primitives/Dialog';
 import { useKeyboardLayout } from '../../design/primitives/keyboard';
 import { Page } from '../../design/primitives/Page';
 import { useLanguage } from '../../i18n/Language';
-import { fileTypeLabel } from '../../i18n/locale';
+import { fileTypeLabel } from '../../media/fileType';
 import { PhotoViewer } from '../../media/PhotoViewer';
 import { ConversationFeed, type ConversationProps } from './ConversationFeed';
 import { CallStrip, conversationStatus } from './ConversationHeader';
@@ -24,6 +24,14 @@ import { conversationTimeline } from './timeline/conversation';
 import { messageParts } from './timeline/messageParts';
 import { quoteLookup } from './timeline/messageText';
 import { useConversationList } from './timeline/useConversationList';
+import { useMessageTarget } from './timeline/useMessageTarget';
+
+// Actions address the retained editor and list on this pairing only.
+// Never queue a file or scroll request for replay by the next screen.
+export type ChatActions = {
+  attach: (item: LibraryItem) => void;
+  locate: (eventId: string) => void;
+};
 
 // The conversation owns presentation only. See ADR 0070 for gesture and
 // visual references, the boundary with Activity and event-level replies.
@@ -31,17 +39,15 @@ export function ChatScreen({
   preferences,
   notifications,
   library,
-  pendingAttachment,
-  attachmentHandled,
+  ref,
   ...conversation
 }: ConversationProps & {
   preferences: DevicePreferences;
   notifications: () => void;
   library: () => void;
-  pendingAttachment?: LibraryItem;
-  attachmentHandled: () => void;
+  ref: Ref<ChatActions>;
 }) {
-  const { home, locate, voice } = conversation;
+  const { home, voice } = conversation;
   const { session, machine, uploads } = home;
   const { generation, environment, messages } = session;
   const { t } = useLanguage();
@@ -49,12 +55,6 @@ export function ChatScreen({
   const editor = useEditor(home.active, null);
   const dialog = useDialog();
   const { attachments } = editor;
-  useEffect(() => {
-    if (!pendingAttachment || !conversation.visible) return;
-    if (!attachments.attach(pendingAttachment, t(fileTypeLabel(pendingAttachment.blob.mime))))
-      dialog(t('fileLimit'));
-    attachmentHandled();
-  }, [pendingAttachment, conversation.visible, attachments, t, dialog, attachmentHandled]);
   const callStatus = useCallStatus(session);
   const seconds = useCallCountdown(constrained && callStatus === 'listening');
   const status = conversationStatus(session);
@@ -64,6 +64,18 @@ export function ChatScreen({
     [session, uploads],
   );
   const viewport = useConversationList(rows);
+  const navigation = useMessageTarget(generation, conversation.visible, viewport);
+  const { locate } = navigation;
+  useImperativeHandle(
+    ref,
+    () => ({
+      locate,
+      attach(item: LibraryItem) {
+        if (!attachments.attach(item, t(fileTypeLabel(item.blob.mime)))) dialog(t('fileLimit'));
+      },
+    }),
+    [locate, attachments, dialog, t],
+  );
   const [focusRequest, setFocusRequest] = useState(0);
   const { reply: quoteMessage, replyTo } = editor;
   const reply = useCallback(
@@ -83,8 +95,8 @@ export function ChatScreen({
   }, []);
   const selected = selection && messages.find((item) => item.event_id === selection.eventId);
   useEffect(() => {
-    if (!selected || conversation.target) setSelection(undefined);
-  }, [selected, conversation.target]);
+    if (!selected || navigation.eventId) setSelection(undefined);
+  }, [selected, navigation.eventId]);
   const canReply = editor.ready && !editor.locked && !editor.saveFailed;
   const compactTitle = constrained
     ? [
@@ -104,6 +116,7 @@ export function ChatScreen({
           openPhoto={openPhoto}
           preview={conversation.visible ? selection : undefined}
           viewport={viewport}
+          navigation={navigation}
           preparingReply={preparingReply}
           quote={quote}
           reply={canReply ? reply : undefined}

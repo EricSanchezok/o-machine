@@ -6,20 +6,17 @@ import Music2 from 'lucide-react-native/icons/eighth-note';
 import FileText from 'lucide-react-native/icons/file-text';
 import ImageIcon from 'lucide-react-native/icons/image';
 import Play from 'lucide-react-native/icons/play';
-import RotateCw from 'lucide-react-native/icons/rotate-cw';
 import { type ReactNode, useMemo, useState } from 'react';
 import { View } from 'react-native';
-import { native, request } from '../bridge/client';
-import { failureTitle } from '../bridge/failure';
+import { native } from '../bridge/client';
 import { useCommand } from '../bridge/operations';
 import { cachedThumbnail, NativePhoto, type PhotoIdentity } from '../bridge/photo';
-import type { PendingFile, Upload } from '../bridge/types';
 import { Action, type ActionAlternatives } from '../design/primitives/Action';
 import { Text } from '../design/primitives/Text';
 import { useTheme } from '../design/Theme';
 import { radius, size, space } from '../design/tokens';
 import { useLanguage } from '../i18n/Language';
-import { formatBytes } from '../i18n/locale';
+import { fileKind } from './fileType';
 
 type Props = PhotoIdentity & {
   name: string;
@@ -70,7 +67,7 @@ export function Attachment({
           gap: 0,
         }}
       >
-        {mime.startsWith('image/') && (
+        {fileKind(mime) === 'image' && (
           <NativePhoto
             key={JSON.stringify([generation, kind, id])}
             source={source}
@@ -105,61 +102,7 @@ export function Attachment({
   );
 }
 
-// Both the chat row and the transfer list keep retry next to the file it owns.
-export function StagedAttachment({
-  generation,
-  file,
-  upload,
-}: {
-  generation: string;
-  file?: PendingFile;
-  upload?: Upload;
-}) {
-  const { t, language } = useLanguage();
-  const { run, busy } = useCommand();
-  const name = file?.name ?? t('attachment');
-  let detail = file ? formatBytes(file.size_bytes, language) : t('queued');
-  if (upload && !upload.error) {
-    detail =
-      upload.bytes >= upload.total
-        ? t('verifyingUpload')
-        : t('progress', { percent: Math.floor((100 * upload.bytes) / upload.total) });
-  }
-
-  return (
-    <View style={{ gap: space.tiny }}>
-      <AttachmentLabel name={name} mime={file?.mime ?? ''} detail={detail} />
-      {!!upload?.error && (
-        <>
-          <Text tone="danger" variant="detail" style={{ paddingHorizontal: space.medium }}>
-            {t(failureTitle(upload.error))}
-          </Text>
-          <Action
-            icon={RotateCw}
-            tone="surface"
-            style={{ marginHorizontal: space.tiny, marginBottom: space.tiny }}
-            busy={busy}
-            label={t('retryNamedUpload', { name })}
-            onPress={() =>
-              run(() =>
-                request(generation, 'retry_upload', {
-                  message: upload.message,
-                  attachment: upload.attachment,
-                }),
-              )
-            }
-          >
-            <Text variant="action" style={{ flexShrink: 1 }}>
-              {t('retryUpload')}
-            </Text>
-          </Action>
-        </>
-      )}
-    </View>
-  );
-}
-
-function AttachmentLabel({
+export function AttachmentLabel({
   name,
   mime,
   detail,
@@ -167,7 +110,7 @@ function AttachmentLabel({
   thumbnailVisible = false,
 }: Pick<Props, 'name' | 'mime' | 'detail' | 'compact'> & { thumbnailVisible?: boolean }) {
   const { colors } = useTheme();
-  const type = mime.split('/')[0];
+  const type = fileKind(mime);
   const Icon =
     type === 'image' ? ImageIcon : type === 'video' ? Play : type === 'audio' ? Music2 : FileText;
 

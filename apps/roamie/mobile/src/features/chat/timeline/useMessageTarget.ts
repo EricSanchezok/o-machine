@@ -2,7 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useEffect, useEffectEvent, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { View } from 'react-native';
 import { request } from '../../../bridge/client';
 import type { Message } from '../../../bridge/types';
@@ -16,107 +24,119 @@ import type { useConversationList } from './useConversationList';
 export function useMessageTarget(
   generation: string,
   visible: boolean,
-  target: string | undefined,
-  targetHandled: () => void,
   { list, newestFirst, pause, goToLatest }: ReturnType<typeof useConversationList<ConversationRow>>,
 ) {
   const showDialog = useDialog();
   const { t } = useLanguage();
   const { reduceMotion } = useTheme();
+  const [target, setTarget] = useState<{ eventId: string; generation: string }>();
   const [referenced, setReferenced] = useState<Message>();
   const [highlight, setHighlight] = useState<string>();
-  const index = target
-    ? newestFirst.findIndex((row) => row.kind === 'message' && row.message.event_id === target)
-    : -1;
+  const frame = useRef<View>(null);
+  const destination = useRef<View>(null);
+
+  const locate = useCallback(
+    (eventId: string) => {
+      setReferenced(undefined);
+      setHighlight(undefined);
+      setTarget({ eventId, generation });
+    },
+    [generation],
+  );
+  const dismiss = useCallback(() => {
+    setTarget(undefined);
+    setReferenced(undefined);
+    setHighlight(undefined);
+  }, []);
+  const previous = useRef(generation);
+  useLayoutEffect(() => {
+    if (!visible || previous.current !== generation) dismiss();
+    previous.current = generation;
+  }, [visible, generation, dismiss]);
   useEffect(() => {
     if (!highlight) return;
     const timeout = setTimeout(() => setHighlight(undefined), 1200);
     return () => clearTimeout(timeout);
   }, [highlight]);
 
-  // A retained, inverted list can report success before its viewport has
-  // returned from display:none or before variable-height cells are measured.
-  // Verify the event, not the estimated offset. Never chase a moving index.
-  const viewport = useRef<View>(null);
-  const destination = useRef<View>(null);
+  // A retained list can report success before layout has settled. Check
+  // the actual occurrence in the frame after each bounded scroll attempt.
   const isDestinationVisible = useEffectEvent(() => {
-    const frame = viewport.current?.getBoundingClientRect();
+    const bounds = frame.current?.getBoundingClientRect();
     const row = destination.current?.getBoundingClientRect();
-    if (!frame || !row?.height) return false;
-    const start = Math.max(frame.top + size.action + space.regular, row.top);
-    const end = Math.min(frame.bottom, row.bottom);
+    if (!bounds || !row?.height) return false;
+    const start = Math.max(bounds.top + size.action + space.regular, row.top);
+    const end = Math.min(bounds.bottom, row.bottom);
     return end - start >= Math.min(row.height / 2, size.action);
   });
+  // Read the latest index on each attempt. New arrivals never restart the clock.
+  const findIndex = useEffectEvent((id: string) =>
+    newestFirst.findIndex((row) => row.kind === 'message' && row.message.event_id === id),
+  );
   const showExactMessage = useEffectEvent((id: string) => {
     const row = newestFirst.find((row) => row.kind === 'message' && row.message.event_id === id);
-    if (row?.kind === 'message') setReferenced(row.message);
+    if (row?.kind !== 'message') return false;
+    setReferenced(row.message);
+    return true;
   });
-  useEffect(() => {
-    if (!visible || !target) return;
-    if (index >= 0) {
-      if (index > 0) pause();
-      setReferenced(undefined);
-      setHighlight(undefined);
-      let timer: ReturnType<typeof setTimeout>;
-      const scroll = (remaining: number) => {
-        const animated = !reduceMotion && remaining === 2 && index < 12;
-        if (index === 0) goToLatest(animated);
-        else list.current?.scrollToIndex({ index, animated, viewPosition: 0.56 });
-        timer = setTimeout(
-          () => {
-            if (isDestinationVisible()) setHighlight(target);
-            else if (remaining) return scroll(remaining - 1);
-            else showExactMessage(target);
-            targetHandled();
-          },
-          animated ? 420 : 180,
-        );
-      };
-      const frame = requestAnimationFrame(() => scroll(2));
-      return () => {
-        cancelAnimationFrame(frame);
-        clearTimeout(timer);
-      };
-    }
-    // A quote, Activity and a notification all resolve in the same channel.
-    // Fetch an older item directly without unbounded pagination or retargeting.
-    let current = true;
-    void request(generation, 'quote', { event_id: target })
-      .then((message) => {
-        if (!current) return;
+  useLayoutEffect(() => {
+    if (!visible || !target || target.generation !== generation) return;
+    const { eventId } = target;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // The message may be older than the window, or evicted during measurement.
+    async function readReference() {
+      try {
+        const message = await request(generation, 'quote', { event_id: eventId });
+        if (!active) return;
         if (message) setReferenced(message);
         else showDialog(t('destinationUnavailable'));
-      })
-      .catch(() => {
-        if (current) showDialog(t('destinationCheck'));
-      })
-      .finally(() => {
-        if (current) targetHandled();
-      });
+      } catch {
+        if (active) showDialog(t('destinationCheck'));
+      } finally {
+        if (active) setTarget(undefined);
+      }
+    }
+    function scroll(remaining: number) {
+      const index = findIndex(eventId);
+      if (index < 0) return void readReference();
+      const animated = !reduceMotion && remaining === 2 && index < 12;
+      if (index === 0) goToLatest(animated);
+      else {
+        pause();
+        list.current?.scrollToIndex({ index, animated, viewPosition: 0.56 });
+      }
+      timer = setTimeout(
+        () => {
+          if (isDestinationVisible()) setHighlight(eventId);
+          else if (remaining) return scroll(remaining - 1);
+          else if (!showExactMessage(eventId)) return void readReference();
+          setTarget(undefined);
+        },
+        animated ? 420 : 180,
+      );
+    }
+    const start = requestAnimationFrame(() => scroll(2));
     return () => {
-      current = false;
+      active = false;
+      cancelAnimationFrame(start);
+      clearTimeout(timer);
     };
-  }, [
-    visible,
-    target,
-    targetHandled,
-    generation,
-    index,
-    pause,
-    goToLatest,
-    showDialog,
-    t,
-    list,
-    reduceMotion,
-  ]);
-  return {
-    viewport,
-    destination,
-    referenced,
-    highlight,
-    dismiss: () => setReferenced(undefined),
-    unmeasured({ index, averageItemLength }: { index: number; averageItemLength: number }) {
-      list.current?.scrollToOffset({ offset: index * averageItemLength, animated: false });
-    },
-  };
+  }, [target, visible, generation, list, pause, goToLatest, reduceMotion, showDialog, t]);
+
+  return useMemo(
+    () => ({
+      frame,
+      destination,
+      referenced,
+      highlight,
+      eventId: target?.eventId,
+      locate,
+      dismiss,
+      unmeasured({ index, averageItemLength }: { index: number; averageItemLength: number }) {
+        list.current?.scrollToOffset({ offset: index * averageItemLength, animated: false });
+      },
+    }),
+    [target, locate, dismiss, referenced, highlight, list],
+  );
 }

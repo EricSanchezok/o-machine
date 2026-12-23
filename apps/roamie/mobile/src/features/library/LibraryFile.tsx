@@ -9,7 +9,8 @@ import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
 import { radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
-import { fileTypeLabel, formatMoment } from '../../i18n/locale';
+import { formatMoment } from '../../i18n/locale';
+import { fileTypeLabel } from '../../media/fileType';
 import { fileCaption } from './library';
 
 function DocumentMark({ mime, large }: { mime: string; large: boolean }) {

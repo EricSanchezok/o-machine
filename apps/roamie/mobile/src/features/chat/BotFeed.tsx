@@ -25,7 +25,6 @@ export function BotFeed({
   viewport,
   timeline,
   connected,
-  allowPhotoDownloads,
   running,
   emptyHint,
   constrained,
@@ -38,7 +37,6 @@ export function BotFeed({
   viewport: ReturnType<typeof useConversationList<BotItem>>;
   timeline?: Timeline;
   connected: boolean;
-  allowPhotoDownloads: boolean;
   running: boolean;
   emptyHint?: string;
   constrained: boolean;
@@ -113,9 +111,7 @@ export function BotFeed({
                 selectInput={setInput}
                 reuseText={reuseText}
                 item={item}
-                allowPhotoDownloads={
-                  allowPhotoDownloads && !constrained && viewport.visibleKeys.has(item.key)
-                }
+                inViewport={connected && !constrained && viewport.visibleKeys.has(item.key)}
                 working={working && last === item.row}
                 generation={generation}
                 inspect={inspect}

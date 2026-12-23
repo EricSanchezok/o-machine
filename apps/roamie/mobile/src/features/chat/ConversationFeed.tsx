@@ -32,13 +32,10 @@ import type { ConversationRow } from './timeline/conversation';
 import { messageText, type quoteLookup } from './timeline/messageText';
 import { useArrivals } from './timeline/useArrivals';
 import type { useConversationList } from './timeline/useConversationList';
-import { useMessageTarget } from './timeline/useMessageTarget';
+import type { useMessageTarget } from './timeline/useMessageTarget';
 export type ConversationProps = {
   home: ActiveHome;
   visible: boolean;
-  target?: string;
-  locate: (eventId: string) => void;
-  targetHandled: () => void;
   menu: () => void;
   details: () => void;
   activity: () => void;
@@ -50,6 +47,7 @@ type FeedProps = ConversationProps & {
   preview?: SelectedMessagePhoto;
   preparingReply: boolean;
   viewport: ReturnType<typeof useConversationList<ConversationRow>>;
+  navigation: ReturnType<typeof useMessageTarget>;
   quote: ReturnType<typeof quoteLookup>;
   reply?: (eventId: string) => void;
 };
@@ -59,9 +57,7 @@ type FeedProps = ConversationProps & {
 export const ConversationFeed = memo(function ConversationFeed({
   home,
   visible,
-  target,
-  locate,
-  targetHandled,
+  navigation,
   menu,
   details,
   activity,
@@ -86,13 +82,15 @@ export const ConversationFeed = memo(function ConversationFeed({
   const clock = useMemo(() => conversationClock(language), [language]);
   const { rows, newestFirst, following, showJump, pause, goToLatest, events } = viewport;
   const {
-    viewport: listFrame,
+    frame,
+    eventId: target,
+    locate,
     destination,
     referenced,
     dismiss,
     highlight,
     unmeasured,
-  } = useMessageTarget(generation, visible, target, targetHandled, viewport);
+  } = navigation;
   const [headerHeight, setHeaderHeight] = useState<number>(size.action + space.regular);
   const [selection, setSelection] = useState<MessageSelection>();
   const [returnEvent, setReturnEvent] = useState<string>();
@@ -176,9 +174,7 @@ export const ConversationFeed = memo(function ConversationFeed({
               <MessageBody
                 generation={generation}
                 user={item.message.role === 'user'}
-                allowPhotoDownloads={
-                  reading && machine.control && viewport.visibleKeys.has(item.key)
-                }
+                inViewport={reading && viewport.visibleKeys.has(item.key)}
                 parts={item.message.parts}
                 interrupted={item.message.interrupted}
                 quote={quote(item.quoteId)}
@@ -208,7 +204,7 @@ export const ConversationFeed = memo(function ConversationFeed({
   }
   return (
     <>
-      <View ref={listFrame} style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
+      <View ref={frame} style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
         <FlatList
           inverted
           data={newestFirst}
@@ -220,7 +216,7 @@ export const ConversationFeed = memo(function ConversationFeed({
           showsVerticalScrollIndicator={false}
           {...events}
           onScrollBeginDrag={() => {
-            if (target) targetHandled();
+            if (target) dismiss();
             setReturnEvent(undefined);
             pause();
           }}

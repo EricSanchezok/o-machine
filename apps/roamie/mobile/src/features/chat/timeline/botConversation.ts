@@ -4,6 +4,7 @@
 
 import type { BotRow, Step } from '../../../bridge/types';
 import type { translator } from '../../../i18n/locale';
+import { fileKind } from '../../../media/fileType';
 import { stepDescription } from './stepDescriptions';
 
 type Translate = ReturnType<typeof translator>;
@@ -47,7 +48,7 @@ export function botDisplayParts(message: BotMessage, t: Translate, expanded: boo
   if (expanded || (origin !== 'foreground' && origin !== 'other_bot')) return parts;
   const pictures = new Set(
     parts.flatMap((part) =>
-      part.kind === 'blob' && part.blob.mime.startsWith('image/') ? [part.blob.blob_id] : [],
+      part.kind === 'blob' && fileKind(part.blob.mime) === 'image' ? [part.blob.blob_id] : [],
     ),
   );
   return parts.map((part) => {

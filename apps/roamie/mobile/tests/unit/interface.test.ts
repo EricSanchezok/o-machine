@@ -9,7 +9,8 @@ import { URL } from 'node:url';
 import config from '../../app.config';
 import { palettes, size, typography } from '../../src/design/tokens';
 import { callLayout } from '../../src/features/voice/callLayout';
-import { fileTypeLabel, formatBytes, selectLanguage, translator } from '../../src/i18n/locale';
+import { formatBytes, selectLanguage, translator } from '../../src/i18n/locale';
+import { fileKind, fileTypeLabel } from '../../src/media/fileType';
 
 test('split calls prioritize the countdown and the latest reply, even with larger text', () => {
   const full = callLayout(412, 668, 1);
@@ -185,5 +186,15 @@ test('the privacy cover and conversation widget share the interface palette', ()
     for (const role of ['canvas', 'surface', 'ink', 'secondary'] as const) {
       assert.ok(colors.includes(`name="roamie_${role}_${theme}">${palettes[theme][role]}</color>`));
     }
+  }
+});
+
+test('MIME parameters, case and wildcards agree with library photo membership', () => {
+  for (const mime of [' IMAGE/PNG ; charset=utf-8', 'image/svg+xml', ' image/heic', 'IMAGE/gif']) {
+    assert.equal(fileKind(mime), 'image');
+    assert.equal(fileTypeLabel(mime), 'fileImage');
+  }
+  for (const mime of ['image', 'image/', 'image/*;q=0.8', 'text/plain;name=image/jpeg']) {
+    assert.notEqual(fileKind(mime), 'image');
   }
 });

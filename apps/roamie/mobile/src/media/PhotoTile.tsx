@@ -7,7 +7,12 @@ import ZoomIn from 'lucide-react-native/icons/zoom-in';
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Dimensions, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, withTiming } from 'react-native-reanimated';
-import { NativePhoto, type Photo, type ThumbnailPolicy } from '../bridge/photo';
+import {
+  AutomaticPhotoDownloads,
+  NativePhoto,
+  type Photo,
+  type ThumbnailPolicy,
+} from '../bridge/photo';
 import { Action, type ActionAlternatives } from '../design/primitives/Action';
 import { PageCovered, RouteActive } from '../design/primitives/Overlay';
 import { Text } from '../design/primitives/Text';
@@ -19,7 +24,7 @@ import { bindPreview, loadedPreview, schedulePhotoDownload } from './photoPrevie
 
 export function PhotoTile({
   photo,
-  allowDownload = false,
+  inViewport = false,
   thumbnailPolicy = 'allowOriginal',
   square,
   open,
@@ -31,7 +36,7 @@ export function PhotoTile({
   lifted,
 }: {
   photo: Photo;
-  allowDownload?: boolean;
+  inViewport?: boolean;
   thumbnailPolicy?: Exclude<ThumbnailPolicy, 'cacheOnly'>;
   square?: number;
   open?: (origin?: PhotoAnchor) => void;
@@ -48,7 +53,8 @@ export function PhotoTile({
   const tileRef = useRef<View>(null);
   const active = useContext(RouteActive);
   const covered = useContext(PageCovered);
-  const eligible = allowDownload && active && !covered && photo.kind === 'blob';
+  const allowed = useContext(AutomaticPhotoDownloads);
+  const eligible = allowed && inViewport && active && !covered && photo.kind === 'blob';
   const [preview, setPreview] = useState(() => bindPreview(photo, eligible));
   const binding = bindPreview(photo, eligible, preview);
   useLayoutEffect(() => {

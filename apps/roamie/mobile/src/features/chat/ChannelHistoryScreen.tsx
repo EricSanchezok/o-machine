@@ -26,14 +26,13 @@ import { useConversationList } from './timeline/useConversationList';
 type Props = {
   generation: string;
   sourceId: string;
-  allowPhotoDownloads: boolean;
   back: () => void;
 };
 
 type LoadedHistory = { before: string | null; messages: Message[] };
 const empty: LoadedHistory = { before: null, messages: [] };
 
-export function ChannelHistoryScreen({ generation, sourceId, allowPhotoDownloads, back }: Props) {
+export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
   const { t, language } = useLanguage();
   const { reduceMotion } = useTheme();
   const [history, setHistory] = useState(empty);
@@ -134,7 +133,7 @@ export function ChannelHistoryScreen({ generation, sourceId, allowPhotoDownloads
               <View>
                 <MessageBody
                   parts={item.parts}
-                  allowPhotoDownloads={allowPhotoDownloads && visibleKeys.has(item.event_id)}
+                  inViewport={visibleKeys.has(item.event_id)}
                   generation={generation}
                   user={item.role === 'user'}
                   interrupted={item.interrupted}

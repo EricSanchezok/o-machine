@@ -3,9 +3,14 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { requireNativeView } from 'expo';
+import { createContext } from 'react';
 import type { NativeSyntheticEvent, ViewProps } from 'react-native';
 
 import type { BlobInfo } from './types';
+
+// Only the active pairing may grant automatic thumbnail reads.
+// Explicit viewer and file actions have their own bounded native requests.
+export const AutomaticPhotoDownloads = createContext(false);
 
 export type PhotoIdentity = {
   generation: string;

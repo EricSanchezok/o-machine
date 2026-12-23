@@ -31,7 +31,7 @@ import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
 import { floatingSurface, motion, radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
-import { fileTypeLabel } from '../../i18n/locale';
+import { fileTypeLabel } from '../../media/fileType';
 import { PhotoTile } from '../../media/PhotoTile';
 import type { SelectedPhoto } from '../../media/PhotoViewer';
 import { LibraryFile } from './LibraryFile';
@@ -43,7 +43,6 @@ type Props = {
   home: ActiveHome;
   back: () => void;
   picking: boolean;
-  allowPhotoDownloads: boolean;
   showMessage: (eventId: string) => void;
   attach: (item: LibraryItem) => void;
 };
@@ -161,7 +160,6 @@ export function LibraryScreen(props: Props) {
 
 function LibraryResults({
   home,
-  allowPhotoDownloads,
   showMessage,
   attach,
   picking,
@@ -267,7 +265,7 @@ function LibraryResults({
           onHold={hold}
           alternatives={alternatives}
           lifted={selection?.index === index && !!selection.origin}
-          allowDownload={allowPhotoDownloads && visible.has(entryKey(item)) && !selection && !menu}
+          inViewport={visible.has(entryKey(item))}
           open={(origin) => {
             Keyboard.dismiss();
             if (picking && canAttach) return attach(item);

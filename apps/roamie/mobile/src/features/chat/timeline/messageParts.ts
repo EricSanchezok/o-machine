@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import type { BlobInfo } from '../../../bridge/types';
-import { fileTypeLabel } from '../../../i18n/locale';
+import { fileKind } from '../../../media/fileType';
 import type { DisplayPart } from './outbox';
 
 const initialPartLimit = 12;
@@ -22,7 +22,7 @@ export function messageParts(parts: readonly DisplayPart[], user: boolean, expan
   const shown = expanded ? ordered : ordered.slice(0, initialPartLimit);
   const photos: BlobInfo[] = [];
   const visible = shown.map(({ key, part }) => {
-    if (part.kind !== 'blob' || fileTypeLabel(part.blob.mime) !== 'fileImage')
+    if (part.kind !== 'blob' || fileKind(part.blob.mime) !== 'image')
       return { key, part, photo: undefined };
     const photo = { id: part.blob.blob_id, index: photos.length };
     photos.push(part.blob);

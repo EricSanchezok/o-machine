@@ -12,8 +12,8 @@ import { Text } from '../../../design/primitives/Text';
 import { useTheme } from '../../../design/Theme';
 import { radius, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
-import { fileTypeLabel } from '../../../i18n/locale';
-import { Attachment, StagedAttachment } from '../../../media/Attachment';
+import { Attachment } from '../../../media/Attachment';
+import { fileKind, fileTypeLabel } from '../../../media/fileType';
 import { PhotoTile } from '../../../media/PhotoTile';
 import { PhotoViewer, type SelectedPhoto } from '../../../media/PhotoViewer';
 import type { PhotoAnchor } from '../../../media/photoGeometry';
@@ -22,6 +22,7 @@ import type { QuotePreview } from '../timeline/messageText';
 import type { DisplayPart } from '../timeline/outbox';
 import { MessageGesture, type MessageInteraction } from './MessageGesture';
 import { QuotePill } from './QuotePill';
+import { StagedAttachment } from './StagedAttachment';
 
 type InputMenu = { expanded: boolean; toggle: (held: boolean) => void };
 
@@ -35,7 +36,7 @@ export function MessagePart({
   inputMenu,
   preview = false,
   lifted,
-  allowPhotoDownload,
+  inViewport,
   openPhoto,
 }: {
   generation: string;
@@ -47,7 +48,7 @@ export function MessagePart({
   inputMenu?: InputMenu;
   preview?: boolean;
   lifted?: boolean;
-  allowPhotoDownload?: boolean;
+  inViewport?: boolean;
   openPhoto?: (origin?: PhotoAnchor) => void;
 }) {
   const { colors } = useTheme();
@@ -61,7 +62,7 @@ export function MessagePart({
   const wide =
     layout !== 'compact' ||
     part.kind === 'staged' ||
-    (part.kind === 'blob' && fileTypeLabel(part.blob.mime) !== 'fileImage');
+    (part.kind === 'blob' && fileKind(part.blob.mime) !== 'image');
   const selectable = !interaction && !preview;
   const bot = conversation === 'bot';
 
@@ -94,11 +95,11 @@ export function MessagePart({
       );
     if (part.kind === 'blob') {
       const { blob_id, mime, name } = part.blob;
-      if (fileTypeLabel(mime) === 'fileImage') {
+      if (fileKind(mime) === 'image') {
         return (
           <PhotoTile
             key={`${generation}/${blob_id}`}
-            allowDownload={allowPhotoDownload}
+            inViewport={inViewport}
             highlighted={highlighted}
             lifted={lifted}
             alternatives={alternatives}
@@ -184,7 +185,7 @@ export function MessagePart({
 
 export function MessageBody({
   parts,
-  allowPhotoDownloads = false,
+  inViewport = false,
   generation,
   user = false,
   plain = user,
@@ -196,7 +197,7 @@ export function MessageBody({
   inputMenu,
 }: {
   parts: DisplayPart[];
-  allowPhotoDownloads?: boolean;
+  inViewport?: boolean;
   generation: string;
   user?: boolean;
   plain?: boolean;
@@ -219,7 +220,7 @@ export function MessageBody({
           key={key}
           generation={generation}
           part={part}
-          allowPhotoDownload={allowPhotoDownloads && !viewer}
+          inViewport={inViewport}
           user={user}
           plain={plain}
           conversation={conversation}

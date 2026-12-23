@@ -16,7 +16,8 @@ import { Sheet } from '../../../design/primitives/Sheet';
 import { Text } from '../../../design/primitives/Text';
 import { space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
-import { fileTypeLabel, formatMoment } from '../../../i18n/locale';
+import { formatMoment } from '../../../i18n/locale';
+import { fileKind } from '../../../media/fileType';
 import { MessagePart } from './MessageBody';
 import type { MessageSelection } from './MessageGesture';
 
@@ -39,7 +40,7 @@ export function MessageMenu({
   const { message, part, top } = selection;
   const user = message.role === 'user';
   const photo =
-    part.kind === 'blob' && fileTypeLabel(part.blob.mime) === 'fileImage' ? part.blob : undefined;
+    part.kind === 'blob' && fileKind(part.blob.mime) === 'image' ? part.blob : undefined;
   function perform(action: () => Promise<void>) {
     void run(async () => {
       await action();
