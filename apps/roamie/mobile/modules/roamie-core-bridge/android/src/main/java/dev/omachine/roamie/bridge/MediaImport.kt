@@ -40,7 +40,7 @@ internal fun sweepTemporaryFiles(
 }
 
 internal fun mediaType(value: String?): String =
-    value?.takeIf { it.length <= 128 }?.substringBefore(';')?.trim()?.lowercase()
+    value?.substringBefore(';')?.trim()?.takeIf { it.length <= 128 }?.lowercase()
         ?.takeIf(mimePattern::matches) ?: "application/octet-stream"
 
 internal fun mediaDisplayName(value: String?): String {
@@ -50,12 +50,15 @@ internal fun mediaDisplayName(value: String?): String {
     return label.take(180).dropLastWhile(Char::isHighSurrogate)
 }
 
-internal fun previewSuffix(name: String, mime: String): String {
-    val suffix = mediaDisplayName(name).substringAfterLast('.', "").trim().lowercase()
-    if (mime == "application/vnd.android.package-archive" || suffix == "apk") {
-        throw HostFailure("invalid_attachment")
+/** Leave room for the verified suffix and for a picker to add a collision number. */
+internal fun exportLabel(name: String, suffix: String): String {
+    val stem = mediaDisplayName(name).substringBeforeLast('.')
+    var end = stem.length
+    while (end > 0 && stem.substring(0, end).toByteArray().size > 200) {
+        end = stem.offsetByCodePoints(end, -1)
     }
-    return suffix.takeIf { it.length in 1..10 && it.all(Char::isLetterOrDigit) } ?: "bin"
+    val label = stem.take(end).trimEnd().takeUnless { it.isBlank() || it.startsWith('.') } ?: "Roamie"
+    return "$label.$suffix"
 }
 
 /** An incoming intent cannot borrow Roamie's authority over its own providers.

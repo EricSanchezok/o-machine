@@ -43,7 +43,9 @@ final class MediaPicker: NSObject, UINavigationControllerDelegate, UIImagePicker
         return try await present(controller, from: presenter)
     }
 
-    func save(_ file: URL, from presenter: UIViewController) async throws {
+    func save(_ original: OriginalFile, from presenter: UIViewController) async throws {
+        defer { withExtendedLifetime(original) {} }
+        let file = original.file
         guard pending == nil else { throw HostFailure.unavailable }
         let documents = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
         exporting = documents

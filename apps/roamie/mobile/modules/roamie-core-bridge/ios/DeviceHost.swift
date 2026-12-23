@@ -33,7 +33,7 @@ final class DeviceHost {
         runtime = RuntimeHost(state: DeviceLifecycle.initial)
         voice = VoiceCoordinator(host: runtime, device: VoiceDevice(), recordingIntent: recordingIntent)
         notifications = NotificationCoordinator(host: runtime, vault: NativeSecretVault(bridge: vault))
-        lifecycle = DeviceLifecycle(host: runtime, voice: voice, notifications: notifications)
+        lifecycle = DeviceLifecycle(host: runtime, voice: voice, notifications: notifications, media: media)
         RoamieSystemEntry.shared.notifications = notifications
         entries.onChange = { emit("entry", [:]) }
         runtime.onChange = { emit("changed", [:]) }
@@ -103,15 +103,13 @@ final class DeviceHost {
         try presentShare(text, from: presenter)
     }
 
-    func presentShare(_ item: Any, from presenter: UIViewController, removeAfter: URL? = nil) throws {
+    func presentShare(_ item: Any, from presenter: UIViewController, retaining original: OriginalFile? = nil) throws {
         guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else {
             throw HostFailure.unavailable
         }
         let sheet = UIActivityViewController(activityItems: [item], applicationActivities: nil)
-        if let removeAfter {
-            sheet.completionWithItemsHandler = { _, _, _, _ in
-                try? FileManager.default.removeItem(at: removeAfter)
-            }
+        if let original {
+            sheet.completionWithItemsHandler = { _, _, _, _ in withExtendedLifetime(original) {} }
         }
         if let popover = sheet.popoverPresentationController {
             let bounds = presenter.view.bounds

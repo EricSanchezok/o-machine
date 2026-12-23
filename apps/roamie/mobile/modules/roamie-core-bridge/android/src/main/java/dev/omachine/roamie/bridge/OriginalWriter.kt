@@ -11,7 +11,7 @@ import java.io.File
 import java.io.IOException
 
 /** A closed, partial or out-of-order file cannot become a viewer grant. */
-internal class PreviewWriter(target: File) : MediaWriter, Closeable {
+internal class OriginalWriter(target: File) : MediaWriter, Closeable {
     private val output = target.outputStream()
     private var total: ULong? = null
     private var written = 0uL

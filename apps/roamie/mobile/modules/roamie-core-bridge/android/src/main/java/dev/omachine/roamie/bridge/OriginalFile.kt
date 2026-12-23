@@ -28,8 +28,8 @@ private const val MAX_SOURCE_PIXELS = 160_000_000L
 
 /** A verified native temporary file. Choose the export type from the decoder,
  * never from the name supplied by another user or a document provider. */
-internal data class PreviewFile(val file: File, val mime: String) {
-    fun verifyImage(): PreviewFile {
+internal data class OriginalFile(val file: File, val mime: String) {
+    fun verifyImage(): OriginalFile {
         if (!mime.startsWith("image/")) throw HostFailure("invalid_attachment")
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, bounds)
@@ -41,10 +41,10 @@ internal data class PreviewFile(val file: File, val mime: String) {
         }
         val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(actual)
             ?: throw HostFailure("invalid_attachment")
-        if (file.extension.equals(extension, ignoreCase = true)) return PreviewFile(file, actual)
+        if (file.extension.equals(extension, ignoreCase = true)) return OriginalFile(file, actual)
         val corrected = File(file.parentFile, "${UUID.randomUUID()}.$extension")
         if (!file.renameTo(corrected)) throw HostFailure("unavailable")
-        return PreviewFile(corrected, actual)
+        return OriginalFile(corrected, actual)
     }
 
     fun decode(): Bitmap {

@@ -97,7 +97,7 @@ class RoamieCoreBridgeModule : Module() {
                             if (preview != null) {
                                 BitmapFactory.decodeByteArray(preview, 0, preview.size)
                             } else {
-                                media.withPhoto(session, kind, id, mime, name) { image -> image.decode() }
+                                media.decodeOriginal(session, kind, id, mime, name)
                             }
                         }
                     }
@@ -339,20 +339,15 @@ class RoamieCoreBridgeModule : Module() {
         }
         AsyncFunction("exportFile") Coroutine { generation: String, kind: String, id: String, mime: String, name: String, action: String ->
             deviceOperation {
-                var temporary: PreviewFile? = null
+                var temporary: OriginalFile? = null
                 try {
                     val (owner, attachment) = host.withSession(generation) {
                         val instance = it.pairingInstanceId()
-                        val file = if (action == "copy" || mediaType(mime).startsWith("image/")) {
-                            media.photo(it, kind, id, mime, name)
-                        } else {
-                            media.preview(it, kind, id, mime, name)
-                        }
+                        val file = media.original(it, kind, id, mime, name, requireImage = action == "copy")
                         temporary = file
                         instance to file
                     }
-                    val stem = mediaDisplayName(name).substringBeforeLast('.').ifBlank { "Roamie" }
-                    val label = "$stem.${attachment.file.extension}"
+                    val label = exportLabel(name, attachment.file.extension)
                     when (action) {
                         "copy", "share" -> {
                             val uri = media.uri(attachment.file, label)
@@ -360,7 +355,7 @@ class RoamieCoreBridgeModule : Module() {
                             else attachment.share(application, uri)
                             // External readers use the same expiring directory as a file viewer.
                             temporary = null
-                            media.releasePreview(attachment.file, delete = false)
+                            media.releaseOriginal(attachment.file, delete = false)
                         }
                         "save" -> {
                             val destination = input.saveDocument(attachment.mime, label)
@@ -371,7 +366,7 @@ class RoamieCoreBridgeModule : Module() {
                         }
                         else -> throw HostFailure("invalid_attachment")
                     }
-                } finally { temporary?.let { media.releasePreview(it.file, delete = true) } }
+                } finally { temporary?.let { media.releaseOriginal(it.file, delete = true) } }
             }
         }
         AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, files: List<String>, references: String ->

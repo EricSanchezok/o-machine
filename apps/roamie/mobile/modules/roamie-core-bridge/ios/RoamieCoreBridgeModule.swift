@@ -29,23 +29,24 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 view.bind(source) { [weak self] in
                     guard let device = self?.device else { return nil }
                     return try await device.runtime.withSession(generation) { session in
-                        if purpose == "viewer" || purpose == "original", let mime, name != nil {
+                        if purpose == "viewer" || purpose == "original", let mime, let name {
                             if kind == "blob", purpose == "viewer" {
                                 let token = MediaCancellation()
                                 let bytes = try await withTaskCancellationHandler {
                                     try await session.viewerPhotoPreview(blobId: id, cancellation: token)
                                 } onCancel: { token.cancel() }
-                                if let bytes { return UIImage(data: bytes) }
+                                if let bytes { return UIImage(cgImage: try await PhotoDecoder.preview(bytes)) }
                             }
-                            let photo = try await device.media.photo(session: session, kind: kind, id: id, mime: mime)
-                            defer { try? FileManager.default.removeItem(at: photo.file) }
-                            let image = try await photo.decode()
-                            return UIImage(cgImage: image)
+                            let photo = try await device.media.original(
+                                session: session, kind: kind, id: id, mime: mime, name: name, requireImage: true
+                            )
+                            return UIImage(cgImage: try await PhotoDecoder.original(photo))
                         }
                         let data = try await device.media.thumbnail(
                             session: session, kind: kind, id: id, purpose: purpose
                         )
-                        return data.flatMap { UIImage(data: $0) }
+                        guard let data else { return nil }
+                        return UIImage(cgImage: try await PhotoDecoder.preview(data))
                     }
                 }
             }
@@ -109,6 +110,7 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 try await device.runtime.withPairing(instance) { runtime, pairing in
                     _ = try await runtime.removePairing(pairing: pairing)
                 }
+                await device.media.sweepTemporary()
                 device.notifications.forget(instance, notices: notices)
                 return nil
             }
@@ -130,6 +132,7 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
         }
         AsyncFunction("clearMediaCache") { (instance: String, promise: Promise) in
             self.perform(promise) { device in
+                await device.media.sweepTemporary()
                 try await device.runtime.current().clearMediaCache(instance: instance)
                 return nil
             }
@@ -187,14 +190,11 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             self.perform(promise) { device in
                 let presenter = try self.presenter()
                 try await device.runtime.withSession(generation) { session in
-                    let file = try await device.media.preview(
+                    let file = try await device.media.original(
                         session: session, kind: kind, id: id, mime: mime, name: name
                     )
-                    guard (try? device.runtime.session(generation)) != nil else {
-                        try? FileManager.default.removeItem(at: file)
-                        throw HostFailure.staleSession
-                    }
-                    try DocumentPreview.show(file, name: name, from: presenter)
+                    _ = try device.runtime.session(generation)
+                    try DocumentPreview.show(file, from: presenter)
                 }
                 return nil
             }
@@ -205,31 +205,20 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 // Recheck before handing off the file. Returning from a system
                 // picker can change generations after a successful export.
                 let session = try device.runtime.session(generation)
-                if action == "copy" {
-                    let photo = try await device.media.photo(session: session, kind: kind, id: id, mime: mime)
-                    defer { try? FileManager.default.removeItem(at: photo.file) }
-                    let data = try await photo.copyData()
-                    _ = try device.runtime.session(generation)
-                    UIPasteboard.general.setData(data, forPasteboardType: photo.type.identifier)
-                    return nil
-                }
-                let original: URL
-                if mime.lowercased().hasPrefix("image/") {
-                    original = try await device.media.photo(session: session, kind: kind, id: id, mime: mime).file
-                } else {
-                    original = try await device.media.preview(session: session, kind: kind, id: id, mime: mime, name: name)
-                }
-                let file = try await device.media.prepareExport(original, name: name)
-                let directory = file.deletingLastPathComponent()
-                var shared = false
-                defer { if !shared { try? FileManager.default.removeItem(at: directory) } }
+                let original = try await device.media.original(
+                    session: session, kind: kind, id: id, mime: mime, name: name, requireImage: action == "copy"
+                )
                 _ = try device.runtime.session(generation)
                 switch action {
+                case "copy":
+                    guard let type = original.imageType else { throw HostFailure.invalidAttachment }
+                    let data = try await original.copyData()
+                    _ = try device.runtime.session(generation)
+                    UIPasteboard.general.setData(data, forPasteboardType: type.identifier)
                 case "save":
-                    try await device.picker.save(file, from: self.presenter())
+                    try await device.picker.save(original, from: self.presenter())
                 case "share":
-                    try device.presentShare(file, from: self.presenter(), removeAfter: directory)
-                    shared = true
+                    try device.presentShare(original.file, from: self.presenter(), retaining: original)
                 default: throw HostFailure.invalidAttachment
                 }
                 return nil

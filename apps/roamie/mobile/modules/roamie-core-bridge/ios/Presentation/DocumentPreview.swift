@@ -10,22 +10,19 @@ import UIKit
 @MainActor
 final class DocumentPreview: QLPreviewController, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
     private final class Document: NSObject, QLPreviewItem {
-        let previewItemURL: URL?
-        let previewItemTitle: String?
+        let original: OriginalFile
+        var previewItemURL: URL? { original.file }
+        var previewItemTitle: String? { original.file.lastPathComponent }
 
-        init(url: URL, name: String) {
-            previewItemURL = url
-            previewItemTitle = ImportedFile.label(name)
-        }
+        init(_ original: OriginalFile) { self.original = original }
     }
 
     private var item: Document?
 
-    static func show(_ file: URL, name: String, from presenter: UIViewController) throws {
-        let document = Document(url: file, name: name)
+    static func show(_ file: OriginalFile, from presenter: UIViewController) throws {
+        let document = Document(file)
         guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil,
               QLPreviewController.canPreviewItem(document) else {
-            try? FileManager.default.removeItem(at: file)
             throw HostFailure.unavailable
         }
         let preview = DocumentPreview()
@@ -42,9 +39,6 @@ final class DocumentPreview: QLPreviewController, QLPreviewControllerDataSource,
     }
 
     nonisolated func previewControllerDidDismiss(_ controller: QLPreviewController) {
-        Task { @MainActor in
-            if let url = item?.previewItemURL { try? FileManager.default.removeItem(at: url) }
-            item = nil
-        }
+        Task { @MainActor in item = nil }
     }
 }

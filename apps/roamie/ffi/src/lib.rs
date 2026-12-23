@@ -13,6 +13,7 @@ pub mod capture;
 mod error;
 mod executor;
 pub mod extension_entry;
+pub mod file_export;
 pub mod runtime_handle;
 pub mod types;
 

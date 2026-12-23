@@ -151,6 +151,10 @@ private suspend fun verifyOfflineMessage(
 }
 
 fun main() = runBlocking {
+    check(fileExport("application/pdf", "PDF 文档") == FileExport.UseType("application/pdf", "pdf"))
+    check(fileExport("text/plain", "install.sh") == FileExport.UseType("text/plain", "txt"))
+    check(fileExport(" Image/Heif ; quality=1", "test") == FileExport.InspectImage)
+    check(fileExport("text/plain", "file.Apk") == null)
     verifyApplicationLifetime()
     val root = Files.createTempDirectory("roamie-bridge").toRealPath()
     try {

@@ -14,6 +14,7 @@ final class DeviceLifecycle: NSObject {
     private let host: RuntimeHost
     private let voice: VoiceCoordinator
     private let notifications: NotificationCoordinator
+    private let media: PrivateMedia
     private let path = NWPathMonitor()
     private var running = false
     private var snapshotCovers: [UIView] = []
@@ -22,10 +23,11 @@ final class DeviceLifecycle: NSObject {
     private var transition = 0
     private var permissionResume: CheckedContinuation<Void, Never>?
 
-    init(host: RuntimeHost, voice: VoiceCoordinator, notifications: NotificationCoordinator) {
+    init(host: RuntimeHost, voice: VoiceCoordinator, notifications: NotificationCoordinator, media: PrivateMedia) {
         self.host = host
         self.voice = voice
         self.notifications = notifications
+        self.media = media
     }
 
     static var application: ApplicationState {
@@ -131,6 +133,7 @@ final class DeviceLifecycle: NSObject {
         switch notice.name {
         case UIApplication.didBecomeActiveNotification:
             uncoverTaskPreview()
+            Task { [media] in await media.sweepTemporary() }
             application = .foreground
         case UIApplication.willResignActiveNotification:
             coverTaskPreview()

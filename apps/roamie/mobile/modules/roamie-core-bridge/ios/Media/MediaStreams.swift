@@ -22,8 +22,8 @@ final class UploadReader: MediaReader, @unchecked Sendable {
     }
 }
 
-/// A late or out-of-order callback cannot append to a published preview.
-final class PreviewWriter: MediaWriter, @unchecked Sendable {
+/// A late or out-of-order callback cannot append to a verified original.
+final class OriginalWriter: MediaWriter, @unchecked Sendable {
     private let lock = NSLock()
     private var file: FileHandle?
     private var total: UInt64?
