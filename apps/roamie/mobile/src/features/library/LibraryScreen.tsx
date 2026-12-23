@@ -8,7 +8,7 @@ import Paperclip from 'lucide-react-native/icons/paperclip';
 import Search from 'lucide-react-native/icons/search';
 import Share from 'lucide-react-native/icons/share';
 import X from 'lucide-react-native/icons/x';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -36,7 +36,7 @@ import { PhotoTile } from '../../media/PhotoTile';
 import type { SelectedPhoto } from '../../media/PhotoViewer';
 import { LibraryFile } from './LibraryFile';
 import { LibraryGallery } from './LibraryGallery';
-import { columnsFor, entryKey, fileCaption, filters, isPhoto } from './library';
+import { columnsFor, entryKey, fileCaption, filters } from './library';
 import { useLibrary } from './useLibrary';
 
 type Props = {
@@ -55,15 +55,6 @@ export function LibraryScreen(props: Props) {
   const { run, busy } = useCommand();
   const [category, setCategory] = useState<AttachmentCategory | null>(null);
   const [text, setText] = useState('');
-  const [search, setSearch] = useState('');
-  useEffect(() => {
-    if (!text.trim()) {
-      setSearch('');
-      return;
-    }
-    const timeout = setTimeout(() => setSearch(text.trim()), 200);
-    return () => clearTimeout(timeout);
-  }, [text]);
   const field = (
     <View
       style={[
@@ -163,14 +154,7 @@ export function LibraryScreen(props: Props) {
           </ScrollView>
         </View>
       )}
-      <LibraryResults
-        busy={busy}
-        run={run}
-        key={JSON.stringify([category, search])}
-        {...props}
-        category={category}
-        search={search}
-      />
+      <LibraryResults busy={busy} run={run} {...props} category={category} text={text} />
     </Page>
   );
 }
@@ -182,13 +166,13 @@ function LibraryResults({
   attach,
   picking,
   category,
-  search,
+  text,
   run,
   busy,
 }: Props &
   Pick<ReturnType<typeof useCommand>, 'run' | 'busy'> & {
     category: AttachmentCategory | null;
-    search: string;
+    text: string;
   }) {
   const { generation, history } = home.session;
   const { control } = home.machine;
@@ -199,21 +183,39 @@ function LibraryResults({
   const [menu, setMenu] = useState<LibraryItem>();
   const [selection, setSelection] = useState<SelectedPhoto>();
   const [visible, setVisible] = useState<ReadonlySet<string>>(new Set());
+  const [search, setSearch] = useState('');
+  useEffect(() => {
+    if (menu || selection) return;
+    if (!text.trim()) {
+      setSearch('');
+      return;
+    }
+    const timeout = setTimeout(() => setSearch(text.trim()), 200);
+    return () => clearTimeout(timeout);
+  }, [text, menu, selection]);
   const results = useLibrary({
     generation,
     category,
     search,
     current: history.synchronization === 'current',
   });
-  const { items, loading, failed, refreshing } = results;
-  const pictures = useMemo(() => items.filter(isPhoto), [items]);
+  const { items, loading, failed, refreshing, replacing, filter, album } = results;
+  const list = useRef<FlatList<LibraryItem>>(null);
+  const displayed = useRef(filter);
+  useLayoutEffect(() => {
+    const previous = displayed.current;
+    displayed.current = filter;
+    if (previous.category !== filter.category || previous.search !== filter.search) {
+      list.current?.scrollToOffset({ offset: 0, animated: false });
+    }
+  }, [filter]);
   const photoIndex = useMemo(
-    () => new Map(pictures.map((item, index) => [item, index])),
-    [pictures],
+    () => new Map(album.items.map((item, index) => [entryKey(item), index])),
+    [album.items],
   );
-  const columns = columnsFor(category, width, fontScale);
+  const columns = columnsFor(filter.category, width, fontScale);
   const grid = columns > 1;
-  const gap = category === 'photo' ? space.snug : space.medium;
+  const gap = filter.category === 'photo' ? space.snug : space.medium;
   const inset = space.regular;
   const edge = Math.floor((width - 2 * inset - (columns - 1) * gap) / columns);
   const onVisible = useCallback(
@@ -252,11 +254,12 @@ function LibraryResults({
       accessibilityActions: [{ name: 'longpress', label: t('more') }],
       onAccessibilityAction: () => setMenu(item),
     };
-    const index = photoIndex.get(item);
+    const index = photoIndex.get(entryKey(item));
+    const disabled = busy || replacing || refreshing;
     if (index !== undefined) {
       return (
         <PhotoTile
-          disabled={busy}
+          disabled={disabled}
           photo={blobPhoto(generation, item.blob, t('fileImage'))}
           square={edge}
           thumbnailPolicy="derived"
@@ -279,7 +282,7 @@ function LibraryResults({
         testID="library-item"
         label={label}
         {...alternatives}
-        disabled={busy}
+        disabled={disabled}
         delayLongPress={motion.hold}
         onLongPress={hold}
         onPress={() => open(item)}
@@ -298,6 +301,7 @@ function LibraryResults({
       {width > 0 && (
         <FlatList
           key={columns}
+          ref={list}
           testID="library-files"
           data={items}
           numColumns={columns}
@@ -316,7 +320,7 @@ function LibraryResults({
             flexGrow: 1,
           }}
           onViewableItemsChanged={onVisible}
-          onEndReached={results.more}
+          onEndReached={selection || menu ? undefined : results.more}
           onEndReachedThreshold={0.45}
           refreshing={refreshing}
           onRefresh={results.refresh}
@@ -381,8 +385,7 @@ function LibraryResults({
       {selection && (
         <LibraryGallery
           generation={generation}
-          search={search}
-          initial={{ items: pictures, next: results.next }}
+          album={album}
           selection={selection}
           onSelect={setSelection}
           dismiss={() => setSelection(undefined)}

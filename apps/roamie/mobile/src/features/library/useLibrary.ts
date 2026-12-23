@@ -2,94 +2,72 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef } from 'react';
 import { request } from '../../bridge/client';
-import type { AttachmentCategory, AttachmentPage, AttachmentPosition } from '../../bridge/types';
+import { albumPage, type LibraryFilter, reduceLibrary, startLibrary } from './libraryPages';
 
-type Read = { after: AttachmentPosition | null };
-type Results = { page: AttachmentPage; pending?: Read; failure?: Read };
-const first = { after: null };
-
-// A filter owns a mounted result set. Keep completed rows on screen while
-// fetching the next page or retrying a refresh. Ignore retired session work.
 export function useLibrary({
   generation,
   category,
   search,
-  current = true,
-  initial,
-}: {
-  generation: string;
-  category: AttachmentCategory | null;
-  search: string;
-  current?: boolean;
-  initial?: AttachmentPage;
-}) {
-  const [results, setResults] = useState<Results>(() =>
-    initial
-      ? { page: initial }
-      : {
-          page: { items: [], next: null },
-          pending: first,
-        },
-  );
-  const { page, pending, failure } = results;
-  const refresh = useCallback(() => setResults(({ page }) => ({ page, pending: first })), []);
-  const more = useCallback(
-    () =>
-      setResults((state) => {
-        if (state.pending || state.failure || !state.page.next) return state;
-        return { page: state.page, pending: { after: state.page.next } };
-      }),
-    [],
-  );
-  const retry = () => setResults((state) => ({ page: state.page, pending: state.failure }));
+  current,
+}: LibraryFilter & { generation: string; current: boolean }) {
+  const filter = useMemo(() => ({ category, search }), [category, search]);
+  const [pages, dispatch] = useReducer(reduceLibrary, filter, startLibrary);
+  const { grid, photoContinuation, pending, failure } = pages;
+  const refresh = useCallback(() => dispatch({ type: 'refresh', filter }), [filter]);
+  const more = useCallback(() => dispatch({ type: 'next', album: false }), []);
+  const moreInAlbum = useCallback(() => dispatch({ type: 'next', album: true }), []);
+  const retry = useCallback(() => dispatch({ type: 'retry' }), []);
+
+  // Keep the measured list mounted while a replacement filter is pending.
+  const previous = useRef(filter);
+  useLayoutEffect(() => {
+    if (previous.current === filter) return;
+    previous.current = filter;
+    refresh();
+  }, [filter, refresh]);
+
   useEffect(() => {
     if (!pending) return;
     let live = true;
-    const { after } = pending;
-    void request(generation, 'attachments', { query: { category, search, after } }).then(
-      (result) => {
-        if (!live) return;
-        setResults((state) =>
-          state.pending !== pending
-            ? state
-            : {
-                page: after
-                  ? {
-                      items: state.page.items.concat(result.items),
-                      next: result.next,
-                    }
-                  : result,
-              },
-        );
+    void request(generation, 'attachments', { query: pending.query }).then(
+      (page) => {
+        if (live) dispatch({ type: 'received', read: pending, page });
       },
       () => {
-        if (live)
-          setResults((state) =>
-            state.pending !== pending ? state : { page: state.page, failure: pending },
-          );
+        if (live) dispatch({ type: 'failed', read: pending });
       },
     );
     return () => {
       live = false;
     };
-  }, [generation, category, search, pending]);
-  // A library opened while a new phone is catching up should not remain empty.
+  }, [generation, pending]);
+
+  // The first sync may complete while the first local query is still pending.
   const caughtUp = useRef(current);
   useEffect(() => {
-    const justCaughtUp = current && !caughtUp.current;
+    if (current && !caughtUp.current && !grid.items.length) refresh();
     caughtUp.current = current;
-    if (justCaughtUp && !page.items.length) refresh();
-  }, [current, page.items.length, refresh]);
+  }, [current, grid.items.length, refresh]);
+
+  const photos = useMemo(() => albumPage(grid, photoContinuation), [grid, photoContinuation]);
   return {
-    items: page.items,
-    next: page.next,
-    loading: !!pending,
-    failed: !!failure,
-    refreshing: pending === first && page.items.length > 0,
+    filter: pages.filter,
+    items: grid.items,
+    replacing: pages.filter.category !== category || pages.filter.search !== search,
+    loading: !!pending && !pending.albumOnly,
+    failed: !!failure && !failure.albumOnly,
+    refreshing: pending?.query.after === null && !!grid.items.length,
     more,
     refresh,
     retry,
+    album: {
+      ...photos,
+      more: moreInAlbum,
+      loading: !!pending,
+      failed: !!failure?.query.after && failure.albumOnly === (pages.filter.category === null),
+      retry,
+    },
   };
 }

@@ -4,20 +4,18 @@
 
 import MessageCircle from 'lucide-react-native/icons/message-circle';
 import Paperclip from 'lucide-react-native/icons/paperclip';
+import RotateCw from 'lucide-react-native/icons/rotate-cw';
 import { useEffect, useMemo } from 'react';
 import { blobPhoto } from '../../bridge/photo';
-import type { AttachmentPage, LibraryItem } from '../../bridge/types';
+import type { LibraryItem } from '../../bridge/types';
 import { useLanguage } from '../../i18n/Language';
+import type { PhotoAction } from '../../media/PhotoActions';
 import { PhotoViewer, type SelectedPhoto } from '../../media/PhotoViewer';
-import { useLibrary } from './useLibrary';
+import type { useLibrary } from './useLibrary';
 
-// Start with the grid's occurrences and continue the same search past its
-// cursor, reading photos only. Neither the grid nor its scroll position
-// needs to change while viewing a long sequence from the mixed list.
 export function LibraryGallery({
   generation,
-  search,
-  initial,
+  album,
   selection,
   onSelect,
   dismiss,
@@ -25,8 +23,7 @@ export function LibraryGallery({
   showMessage,
 }: {
   generation: string;
-  search: string;
-  initial: AttachmentPage;
+  album: ReturnType<typeof useLibrary>['album'];
   selection: SelectedPhoto;
   onSelect: (photo: SelectedPhoto) => void;
   dismiss: () => void;
@@ -34,39 +31,50 @@ export function LibraryGallery({
   showMessage: (eventId: string) => void;
 }) {
   const { t } = useLanguage();
-  const { items, next, more } = useLibrary({ generation, category: 'photo', search, initial });
+  const { items, next, more, loading, failed, retry } = album;
   const photos = useMemo(
     () => items.map(({ blob }) => blobPhoto(generation, blob, t('fileImage'))),
     [items, generation, t],
   );
-  useEffect(() => {
-    if (next && selection.index + 3 >= photos.length) more();
-  }, [next, selection.index, photos.length, more]);
   const selected = items[selection.index];
+  const nearEnd = !!next && selection.index + 3 >= photos.length;
+  useEffect(() => {
+    if (nearEnd && !loading && !failed) more();
+  }, [nearEnd, loading, failed, more]);
+
+  const menu: PhotoAction[] = [];
+  if (attach)
+    menu.push({
+      icon: Paperclip,
+      label: t('useInChat'),
+      testID: 'photo-attach',
+      onPress: () => attach(selected),
+    });
+  menu.push({
+    icon: MessageCircle,
+    label: t('showInChat'),
+    testID: 'photo-source',
+    onPress: () => showMessage(selected.position.event_id),
+  });
   return (
     <PhotoViewer
       photos={photos}
       selection={selection}
       onSelect={onSelect}
       dismiss={dismiss}
-      menuActions={[
-        ...(attach
-          ? [
-              {
-                icon: Paperclip,
-                label: t('useInChat'),
-                testID: 'photo-attach',
-                onPress: () => attach(selected),
-              },
-            ]
-          : []),
-        {
-          icon: MessageCircle,
-          label: t('showInChat'),
-          testID: 'photo-source',
-          onPress: () => showMessage(selected.position.event_id),
-        },
-      ]}
+      hasMore={!!next}
+      loadingMore={loading}
+      primaryAction={
+        nearEnd && failed
+          ? {
+              icon: RotateCw,
+              label: t('retryMorePhotos'),
+              testID: 'photo-page-retry',
+              onPress: retry,
+            }
+          : undefined
+      }
+      menuActions={menu}
     />
   );
 }

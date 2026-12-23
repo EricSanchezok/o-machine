@@ -164,6 +164,8 @@ export const messages = {
   openIn: ['Open with another app', '用其他应用打开'],
   previousPhoto: ['Previous image', '上一张图片'],
   nextPhoto: ['Next image', '下一张图片'],
+  retryMorePhotos: ['Retry loading more photos', '重新加载更多图片'],
+  photoIndex: ['Image {index}', '第 {index} 张'],
   photoPosition: ['{index} of {total}', '第 {index} 张，共 {total} 张'],
   photoUnavailable: ['Unable to display this image.', '无法显示这张图片。'],
   replyToPhoto: ['Reply to this photo', '回复这张图片'],

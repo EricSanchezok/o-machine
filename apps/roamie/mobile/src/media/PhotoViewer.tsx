@@ -43,6 +43,8 @@ export type SelectedPhoto = { index: number; id: string; origin?: PhotoAnchor };
 type Album = {
   photos: Photo[];
   primaryAction?: PhotoAction;
+  hasMore?: boolean;
+  loadingMore?: boolean;
   menuActions?: readonly PhotoAction[];
   onSelect: (photo: SelectedPhoto) => void;
 };
@@ -113,6 +115,8 @@ function PhotoPage({
   options,
   showOptions,
   primaryAction,
+  hasMore,
+  loadingMore,
   menuActions,
   onSelect,
   close,
@@ -348,9 +352,11 @@ function PhotoPage({
                 onPress={loadOriginal}
               />
             )}
-            {count > 1 && (
+            {(count > 1 || hasMore) && (
               <PhotoStrip
                 photos={photos}
+                hasMore={hasMore}
+                loadingMore={loadingMore}
                 available={pages
                   .filter((page) => hasSize(page.thumbnailSize) || hasSize(page.viewerSize))
                   .map((page) => page.index)}

@@ -35,11 +35,15 @@ export type PhotoAction = {
 export function PhotoStrip({
   photos,
   available,
+  hasMore,
+  loadingMore,
   index,
   move,
 }: {
   photos: Photo[];
   available: readonly number[];
+  hasMore?: boolean;
+  loadingMore?: boolean;
   index: number;
   move: (index: number) => void;
 }) {
@@ -72,7 +76,11 @@ export function PhotoStrip({
             tone="viewer"
             style={{ backgroundColor: undefined, width: size.action }}
             accessibilityState={{ selected: active }}
-            label={t('photoPosition', { index: position + 1, total: photos.length })}
+            label={
+              hasMore
+                ? t('photoIndex', { index: position + 1 })
+                : t('photoPosition', { index: position + 1, total: photos.length })
+            }
             onPress={() => move(position)}
           >
             <View style={{ opacity: active ? 1 : 0.6 }}>
@@ -103,6 +111,7 @@ export function PhotoStrip({
         insetIcon
         tone="viewer"
         disabled={index + 1 >= photos.length}
+        busy={loadingMore && index + 1 >= photos.length}
         onPress={() => move(index + 1)}
       />
     </View>
