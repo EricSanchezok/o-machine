@@ -14,7 +14,7 @@ use proto::Value;
 use sdk::CancelToken;
 
 use crate::contract::{
-    BrowserStateSummary, IdpiNotice, InspectKind, Result, SnapshotMode, TabStatus,
+    ActStep, BrowserStateSummary, IdpiNotice, InspectKind, Result, SnapshotMode, TabStatus,
 };
 
 /// Health snapshot reported by the underlying browser engine.
@@ -59,15 +59,6 @@ pub struct BackendTab {
     pub title: String,
 }
 
-/// Live origin metadata queried immediately prior to `fill_secret` injection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveTabOrigin {
-    /// Top-level tab URL.
-    pub tab_url: String,
-    /// Active frame URL when scoped inside an iframe (`None` for top frame).
-    pub frame_url: Option<String>,
-}
-
 /// Raw snapshot result returned by `BrowserBackend::snapshot`.
 #[derive(Debug, Clone)]
 pub struct BackendSnapshot {
@@ -103,13 +94,15 @@ pub enum BackendUploadSource {
     RelativePath(String),
 }
 
-/// Outcome of a single backend action or macro step.
-#[derive(Debug, Clone)]
-pub struct BackendActionResult {
-    /// `true` when the backend reported success.
-    pub ok: bool,
-    /// Optional non-secret detail or error message.
-    pub detail: Option<String>,
+/// Acknowledged effects. A missing or ambiguous response must be an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionEffect {
+    /// The requested operation completed.
+    Completed,
+    /// One activation was acknowledged. The site's business outcome is unknown.
+    ClickDispatched,
+    /// The operation changed the current page.
+    Navigated,
 }
 
 /// Internal pluggable browser engine contract implemented by `PinchTabBackend` and unit mocks.
@@ -163,8 +156,11 @@ pub trait BrowserBackend: Send + Sync {
     /// Navigates `tab_id` to `url`.
     async fn navigate(&self, tab_id: &str, url: &str, cancel: &CancelToken) -> Result<BackendTab>;
 
-    /// Queries live top-level and active-frame URLs for fail-closed `fill_secret` checks.
-    async fn live_origin(&self, tab_id: &str, cancel: &CancelToken) -> Result<LiveTabOrigin>;
+    /// Read the current top-level URL without touching snapshot refs.
+    async fn tab_url(&self, tab_id: &str, cancel: &CancelToken) -> Result<String>;
+
+    /// Read the scoped frame URL. Only a confirmed top-level frame may return None.
+    async fn active_frame_url(&self, tab_id: &str, cancel: &CancelToken) -> Result<Option<String>>;
 
     /// Captures an ARIA tree, diff, text extract, screenshot, paired capture, or PDF.
     #[allow(clippy::too_many_arguments)]
@@ -179,21 +175,23 @@ pub trait BrowserBackend: Send + Sync {
         cancel: &CancelToken,
     ) -> Result<BackendSnapshot>;
 
-    /// Executes a single serialized action payload on `tab_id`.
+    /// Performs one direct input operation on the addressed tab.
     async fn action(
         &self,
         tab_id: &str,
-        action_json: Value,
+        step: &ActStep,
         cancel: &CancelToken,
-    ) -> Result<BackendActionResult>;
+    ) -> Result<ActionEffect>;
 
-    /// Executes a contiguous batch of non-secret actions atomically via `POST /macro`.
-    async fn macro_steps(
+    /// Borrows a host-resolved credential without constructing a serializable tool step.
+    async fn fill_secret(
         &self,
         tab_id: &str,
-        steps_json: Vec<Value>,
+        target_ref: Option<&str>,
+        selector: Option<&str>,
+        value: &str,
         cancel: &CancelToken,
-    ) -> Result<Vec<BackendActionResult>>;
+    ) -> Result<ActionEffect>;
 
     /// Uploads a file payload into `<input type="file">` matching `selector` on `tab_id`.
     async fn upload(
@@ -218,7 +216,6 @@ pub trait BrowserBackend: Send + Sync {
         tab_id: &str,
         kind: InspectKind,
         expr: Option<&str>,
-        filter: Option<&str>,
         cancel: &CancelToken,
     ) -> Result<Value>;
 

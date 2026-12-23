@@ -113,6 +113,20 @@ pub enum BrowserError {
         /// Human-readable explanation.
         message: String,
     },
+    /// An ordered sequence stopped. Carry the original error code and completed prefix.
+    #[error(
+        "Stopped at steps[{index}] ({op}). {message} Later steps did not run. Do not replay earlier steps."
+    )]
+    ActionStopped {
+        /// Number of completed steps and zero-based index of the first incomplete step.
+        index: usize,
+        /// Operation name only. Arguments may contain sensitive input.
+        op: &'static str,
+        /// Stable failure code.
+        code: String,
+        /// Recovery guidance safe to show to the caller.
+        message: String,
+    },
     /// Operational ceiling reached (tabs, isolated instances, or byte budgets).
     #[error("limit exceeded: {0}")]
     LimitExceeded(String),
@@ -142,7 +156,7 @@ impl BrowserError {
             Self::NotFound(_) => "not_found",
             Self::Unauthorized(_) => "unauthorized",
             Self::Forbidden(_) => "forbidden",
-            Self::Conflict { code, .. } => code.as_str(),
+            Self::Conflict { code, .. } | Self::ActionStopped { code, .. } => code.as_str(),
             Self::LimitExceeded(_) => "limit_exceeded",
             Self::Cancelled => "cancelled",
             Self::Backend(_) => "backend_failed",
@@ -525,7 +539,7 @@ pub enum MouseButton {
 
 /// Single step inside `act(steps=[...])`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActStep {
     /// Click an element by snapshot ref or selector.
     Click {
@@ -584,6 +598,8 @@ pub enum ActStep {
         key: String,
         #[serde(default)]
         r#ref: Option<String>,
+        #[serde(default)]
+        selector: Option<String>,
     },
     /// Select an option in a `<select>` element.
     Select {
@@ -616,7 +632,7 @@ pub enum ActStep {
         #[serde(default)]
         delta_y: i32,
     },
-    /// Wait for duration, selector, text, URL, or network idle.
+    /// Pause for a duration or wait for one selector, text or URL condition.
     Wait {
         #[serde(default)]
         ms: Option<u64>,
@@ -671,6 +687,33 @@ pub enum ActStep {
     },
 }
 
+#[cfg(feature = "host")]
+impl ActStep {
+    pub(crate) const fn operation(&self) -> &'static str {
+        match self {
+            Self::Click { .. } => "click",
+            Self::Dblclick { .. } => "dblclick",
+            Self::Hover { .. } => "hover",
+            Self::Focus { .. } => "focus",
+            Self::Fill { .. } => "fill",
+            Self::Type { .. } => "type",
+            Self::InsertText { .. } => "insert_text",
+            Self::Press { .. } => "press",
+            Self::Select { .. } => "select",
+            Self::Check { .. } => "check",
+            Self::Uncheck { .. } => "uncheck",
+            Self::Scroll { .. } => "scroll",
+            Self::Wait { .. } => "wait",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::Dialog { .. } => "dialog",
+            Self::Mouse { .. } => "mouse",
+            Self::UploadBlob { .. } => "upload_blob",
+            Self::FillSecret { .. } => "fill_secret",
+        }
+    }
+}
+
 /// Request arguments for the `act` tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActRequest {
@@ -691,7 +734,7 @@ pub struct ActStepOutcome {
     pub index: usize,
     /// Operation name (never contains secret plaintext).
     pub op: String,
-    /// `true` when the step succeeded.
+    /// `true` when the step was acknowledged. A click does not prove a purchase or submission.
     pub ok: bool,
     /// Optional non-secret detail or error message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -711,6 +754,9 @@ pub struct ActResponse {
     /// Refreshed caller-owned tab summary when popups or URL changes occurred.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tabs: Vec<TabSummary>,
+    /// Non-fatal observation failures after the requested steps completed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Optional post-action snapshot when `snap_after != SnapAfter::None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<SnapshotResponse>,

@@ -4,13 +4,12 @@
 
 //! Live `PinchTab` + real headless Chrome end-to-end integration test.
 //!
-//! Gated on `OMACHINE_BROWSER_LIVE_TEST=1` so default workspace `cargo test` runs remain fast
+//! Gated on `--ignored` so default workspace `cargo test` runs remain fast
 //! and offline-safe. When enabled (locally on macOS or inside Linux Docker), exercises real
 //! `PinchTabBackend`, real headless Chromium, real `BlobStore`, AEAD encrypted state save/load,
 //! zero-plaintext `fill_secret` + RFC 6238 TOTP, CJK `insert_text`, `upload_blob`, `inspect`,
 //! and `handoff` pause/input/resume.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
@@ -20,7 +19,7 @@ use axum::routing::get;
 use bytes::Bytes;
 use om_ext_browser::BrowserControlClient;
 use om_ext_browser::contract::{
-    ActRequest, ActStep, BrowserConfig, BrowserHandoffControlRequest, BrowserProfileRequest,
+    ActRequest, ActStep, BrowserHandoffControlRequest, BrowserProfileRequest,
     BrowserStateDeleteRequest, BrowserStateRequest, BrowserTabInputRequest, CredentialSetRequest,
     HandoffAction, HandoffRequest, InspectKind, InspectRequest, OpenRequest, SecretField,
     SnapAfter, SnapshotMode, SnapshotRequest,
@@ -101,23 +100,9 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
         ))
         .await?;
 
-    let mut config = BrowserConfig::new(tmp.path());
-    if let Ok(bin) = std::env::var("OMACHINE_BROWSER_PINCHTAB_BIN") {
-        config.pinchtab_bin = PathBuf::from(bin);
-    }
-    if let Ok(chrome) = std::env::var("OMACHINE_BROWSER_CHROME_BIN") {
-        config.chrome_bin = Some(PathBuf::from(chrome));
-    }
-    if std::env::var("OMACHINE_BROWSER_CHROMIUM_NO_SANDBOX")
-        .ok()
-        .as_deref()
-        == Some("true")
-    {
-        config.chromium_no_sandbox = true;
-    }
+    let mut config = crate::harness::live_config(tmp.path());
     config.allow_eval = true;
     config.allow_loopback_http_secrets = true;
-    config.allow_internal_hosts = vec!["127.0.0.1".to_owned()];
     config.forbidden_oms_endpoints = vec![gw.endpoint.clone()];
 
     let ext_omachine = gw.build_ext_omachine()?;
@@ -483,6 +468,7 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
             ActRequest {
                 tab: Some(tab_id.clone()),
                 steps: vec![ActStep::Press {
+                    selector: None,
                     key: "Escape".to_owned(),
                     r#ref: None,
                 }],
@@ -499,6 +485,7 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
         .tab_input(&BrowserTabInputRequest {
             tab_id: tab_id.clone(),
             steps: vec![ActStep::Press {
+                selector: None,
                 key: "Escape".to_owned(),
                 r#ref: None,
             }],
@@ -518,6 +505,7 @@ async fn live_pinchtab_e2e_full_lifecycle() -> TestResult {
             ActRequest {
                 tab: Some(tab_id.clone()),
                 steps: vec![ActStep::Press {
+                    selector: None,
                     key: "Escape".to_owned(),
                     r#ref: None,
                 }],

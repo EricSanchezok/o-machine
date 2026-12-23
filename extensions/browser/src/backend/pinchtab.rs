@@ -10,6 +10,8 @@
 //! exported browser session states (`browser.state.*`) using `XChaCha20-Poly1305` derived from
 //! [`BrowserMasterKey`].
 
+mod actions;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -37,30 +39,28 @@ use sdk::CancelToken;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::process::Command;
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, RwLock};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::backend::{
-    BackendActionResult, BackendDownload, BackendHealth, BackendInstance, BackendProfile,
-    BackendSnapshot, BackendTab, BackendUploadSource, BrowserBackend, LiveTabOrigin,
+    ActionEffect, BackendDownload, BackendHealth, BackendInstance, BackendProfile, BackendSnapshot,
+    BackendTab, BackendUploadSource, BrowserBackend,
 };
 use crate::contract::{
-    BrowserConfig, BrowserError, BrowserStateSummary, IdpiNotice, InspectKind, Result,
+    ActStep, BrowserConfig, BrowserError, BrowserStateSummary, IdpiNotice, InspectKind, Result,
     SnapshotMode, TabStatus,
 };
 use crate::layout::{BrowserLayout, ensure_dir_0700, validate_identifier};
 use crate::vault::{BrowserMasterKey, read_secret_file_checked, write_file_atomic_0600};
+use actions::{element_action, unconfirmed_action};
 
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const INSTANCE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTANCE_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
-const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
-const DEFAULT_WAIT_CONDITION_TIMEOUT_MS: u64 = 15_000;
-const MAX_WAIT_MS: u64 = 30_000;
 const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
 const INSTANCE_PORT_SPAN: u16 = 32;
@@ -80,15 +80,40 @@ pub(crate) struct PinchTabBackend {
     instance_port_start: u16,
     bearer_token: Zeroizing<String>,
     http: Client,
-    child: Arc<Mutex<Option<Box<dyn ChildWrapper>>>>,
+    child: Mutex<Option<Box<dyn ChildWrapper>>>,
     /// Maps `PinchTab` instance ID -> profile folder name under `<profiles>/` for staged uploads.
     instance_profiles: RwLock<BTreeMap<String, String>>,
     /// Maps `PinchTab` tab ID -> `PinchTab` instance ID for staged upload resolution.
     tab_instances: RwLock<BTreeMap<String, String>>,
-    shutting_down: Arc<AtomicBool>,
-    shutdown_notify: Arc<Notify>,
-    restart_callback: Arc<RwLock<Option<RestartCallback>>>,
+    shutting_down: AtomicBool,
+    restart_callback: RwLock<Option<RestartCallback>>,
     watcher_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for PinchTabBackend {
+    fn drop(&mut self) {
+        if let Some(task) = self.watcher_handle.get_mut().take() {
+            task.abort();
+        }
+        // An early return can bypass shutdown(). PinchTab's instances run in separate
+        // process groups. Give its SIGTERM handler time to stop them before KillOnDrop.
+        #[cfg(unix)]
+        if let Some(mut child) = self.child.get_mut().take()
+            && child.signal(libc::SIGTERM).is_ok()
+        {
+            let mut reap = move || {
+                let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
+                while std::time::Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            };
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(reap);
+            } else {
+                reap();
+            }
+        }
+    }
 }
 
 impl fmt::Debug for PinchTabBackend {
@@ -115,12 +140,15 @@ impl PinchTabBackend {
         let bearer_token = generate_bearer_token();
 
         let mut default_headers = HeaderMap::new();
-        let auth_val = HeaderValue::from_str(&format!("Bearer {}", *bearer_token))
+        let mut auth_val = HeaderValue::from_str(&format!("Bearer {}", *bearer_token))
             .map_err(|err| BrowserError::Backend(format!("invalid bearer token header: {err}")))?;
+        auth_val.set_sensitive(true);
         default_headers.insert(AUTHORIZATION, auth_val);
 
         let http = Client::builder()
             .default_headers(default_headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(HTTP_TIMEOUT)
             .no_proxy()
             .build()
@@ -136,12 +164,11 @@ impl PinchTabBackend {
             instance_port_start,
             bearer_token,
             http,
-            child: Arc::new(Mutex::new(None)),
+            child: Mutex::new(None),
             instance_profiles: RwLock::new(BTreeMap::new()),
             tab_instances: RwLock::new(BTreeMap::new()),
-            shutting_down: Arc::new(AtomicBool::new(false)),
-            shutdown_notify: Arc::new(Notify::new()),
-            restart_callback: Arc::new(RwLock::new(None)),
+            shutting_down: AtomicBool::new(false),
+            restart_callback: RwLock::new(None),
             watcher_handle: Mutex::new(None),
         });
 
@@ -199,7 +226,7 @@ impl PinchTabBackend {
             },
             "security": {
                 "allowEvaluate": self.config.allow_eval,
-                "allowMacro": true,
+                "allowMacro": false,
                 "allowScreencast": self.config.allow_screencast,
                 "allowDownload": true,
                 "allowUpload": true,
@@ -216,7 +243,8 @@ impl PinchTabBackend {
                     "enabled": true,
                     "strictMode": false,
                     "scanContent": true,
-                    "wrapContent": true,
+                    // The session adds a single bounded envelope after extracting the page.
+                    "wrapContent": false,
                 },
             },
         });
@@ -317,14 +345,14 @@ impl PinchTabBackend {
     }
 
     fn spawn_supervisor_task(self: &Arc<Self>) {
-        let this = Arc::clone(self);
+        let backend = Arc::downgrade(self);
         let handle = tokio::spawn(async move {
             let mut backoff_ms = 500_u64;
             loop {
-                tokio::select! {
-                    () = this.shutdown_notify.notified() => break,
-                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(this) = backend.upgrade() else {
+                    break;
+                };
                 if this.shutting_down.load(Ordering::SeqCst) {
                     break;
                 }
@@ -357,10 +385,12 @@ impl PinchTabBackend {
                     let mut jitter_buf = [0_u8; 1];
                     rand::rng().fill_bytes(&mut jitter_buf);
                     let jitter = u64::from(jitter_buf[0]);
-                    tokio::select! {
-                        () = this.shutdown_notify.notified() => break,
-                        () = tokio::time::sleep(Duration::from_millis(backoff_ms.saturating_add(jitter))) => {}
-                    }
+                    drop(this);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms.saturating_add(jitter)))
+                        .await;
+                    let Some(this) = backend.upgrade() else {
+                        break;
+                    };
                     if this.shutting_down.load(Ordering::SeqCst) {
                         break;
                     }
@@ -399,14 +429,14 @@ impl PinchTabBackend {
         }
         let resp = tokio::select! {
             () = cancel.cancelled() => return Err(BrowserError::Cancelled),
-            res = req.send() => res.map_err(|err| {
-                BrowserError::Transport(format!("pinchtab request '{path}' failed: {err}"))
+            res = req.send() => res.map_err(|_| {
+                BrowserError::Transport("The browser did not respond.".to_owned())
             })?,
         };
         if resp.status().is_success() {
             return Ok(resp);
         }
-        Err(map_pinchtab_error(path, resp).await)
+        Err(map_pinchtab_error(resp).await)
     }
 
     async fn request_json(
@@ -417,15 +447,15 @@ impl PinchTabBackend {
         cancel: &CancelToken,
     ) -> Result<Value> {
         let resp = self.request(method, path, body, cancel).await?;
-        let text = resp
-            .text()
-            .await
-            .map_err(|err| BrowserError::Transport(format!("read response '{path}': {err}")))?;
+        let text = tokio::select! {
+            () = cancel.cancelled() => return Err(BrowserError::Cancelled),
+            body = resp.text() => body.map_err(|_| BrowserError::Transport("The browser response was incomplete.".to_owned()))?,
+        };
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
         serde_json::from_str(&text)
-            .map_err(|err| BrowserError::Backend(format!("invalid JSON from '{path}': {err}")))
+            .map_err(|_| BrowserError::Backend("Invalid browser response.".to_owned()))
     }
 
     async fn resolve_profile_id(&self, name: &str, cancel: &CancelToken) -> Result<Option<String>> {
@@ -489,92 +519,6 @@ impl PinchTabBackend {
         Err(BrowserError::Backend(format!(
             "pinchtab instance '{instance_id}' did not reach running status within {}s",
             INSTANCE_READY_TIMEOUT.as_secs()
-        )))
-    }
-
-    async fn execute_wait_step(
-        &self,
-        tab_id: &str,
-        step: &Value,
-        cancel: &CancelToken,
-    ) -> Result<BackendActionResult> {
-        let ms = step.get("ms").and_then(Value::as_u64);
-        let selector = step.get("selector").and_then(Value::as_str);
-        let text = step.get("text").and_then(Value::as_str);
-        let url_substr = step.get("url").and_then(Value::as_str);
-
-        if selector.is_none() && text.is_none() && url_substr.is_none() {
-            let sleep_ms = ms.unwrap_or(500).min(MAX_WAIT_MS);
-            tokio::select! {
-                () = cancel.cancelled() => return Err(BrowserError::Cancelled),
-                () = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
-            }
-            return Ok(BackendActionResult {
-                ok: true,
-                detail: Some(format!("waited {sleep_ms}ms")),
-            });
-        }
-
-        let timeout_ms = ms
-            .unwrap_or(DEFAULT_WAIT_CONDITION_TIMEOUT_MS)
-            .min(MAX_WAIT_MS);
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        while Instant::now() < deadline {
-            if cancel.is_cancelled() {
-                return Err(BrowserError::Cancelled);
-            }
-            if let Some(want_url) = url_substr
-                && let Ok(origin) = self.live_origin(tab_id, cancel).await
-                && origin.tab_url.contains(want_url)
-            {
-                return Ok(BackendActionResult {
-                    ok: true,
-                    detail: Some(format!("url matched '{want_url}'")),
-                });
-            }
-            if let Some(want_sel) = selector
-                && let Ok(snap) = self
-                    .snapshot(
-                        tab_id,
-                        SnapshotMode::Interactive,
-                        false,
-                        Some(want_sel),
-                        false,
-                        None,
-                        cancel,
-                    )
-                    .await
-                && snap
-                    .content
-                    .as_deref()
-                    .is_some_and(|c| !c.trim().is_empty())
-            {
-                return Ok(BackendActionResult {
-                    ok: true,
-                    detail: Some(format!("selector '{want_sel}' matched")),
-                });
-            }
-            if let Some(want_text) = text
-                && let Ok(snap) = self
-                    .snapshot(tab_id, SnapshotMode::Text, false, None, false, None, cancel)
-                    .await
-                && snap
-                    .content
-                    .as_deref()
-                    .is_some_and(|c| c.contains(want_text))
-            {
-                return Ok(BackendActionResult {
-                    ok: true,
-                    detail: Some(format!("text '{want_text}' appeared")),
-                });
-            }
-            tokio::select! {
-                () = cancel.cancelled() => return Err(BrowserError::Cancelled),
-                () = tokio::time::sleep(WAIT_POLL_INTERVAL) => {}
-            }
-        }
-        Err(BrowserError::Backend(format!(
-            "wait condition did not match within {timeout_ms}ms"
         )))
     }
 
@@ -858,37 +802,31 @@ impl BrowserBackend for PinchTabBackend {
     }
 
     async fn list_tabs(&self, instance_id: &str, cancel: &CancelToken) -> Result<Vec<BackendTab>> {
-        let path = format!("/instances/{}/tabs", url_segment(instance_id));
-        let val = self.request_json(Method::GET, &path, None, cancel).await?;
-        let Some(arr) = val.as_array() else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::with_capacity(arr.len());
-        let mut tab_map = self.tab_instances.write().await;
-        for item in arr {
-            let Some(tab_id) = item
+        let path = format!("/instances/{}/tabs?fresh=1", url_segment(instance_id));
+        let result = self.request_json(Method::GET, &path, None, cancel).await?;
+        let invalid =
+            || BrowserError::Backend("The browser returned an incomplete tab list.".to_owned());
+        let tabs = result.as_array().ok_or_else(invalid)?;
+        let mut out = Vec::with_capacity(tabs.len());
+        for entry in tabs {
+            let tab_id = entry
                 .get("id")
-                .or_else(|| item.get("tabId"))
+                .or_else(|| entry.get("tabId"))
                 .and_then(Value::as_str)
-            else {
-                continue;
-            };
-            let url = item
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let title = item
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            tab_map.insert(tab_id.to_owned(), instance_id.to_owned());
+                .filter(|v| !v.is_empty())
+                .ok_or_else(invalid)?;
+            if entry["instanceId"] != instance_id {
+                return Err(invalid());
+            }
             out.push(BackendTab {
                 tab_id: tab_id.to_owned(),
-                url,
-                title,
+                url: entry["url"].as_str().ok_or_else(invalid)?.to_owned(),
+                title: entry["title"].as_str().unwrap_or_default().to_owned(),
             });
+        }
+        let mut tab_map = self.tab_instances.write().await;
+        for tab in &out {
+            tab_map.insert(tab.tab_id.clone(), instance_id.to_owned());
         }
         Ok(out)
     }
@@ -915,44 +853,35 @@ impl BrowserBackend for PinchTabBackend {
         })
     }
 
-    async fn live_origin(&self, tab_id: &str, cancel: &CancelToken) -> Result<LiveTabOrigin> {
-        let url_path = format!("/tabs/{}/url", url_segment(tab_id));
-        let url_val = self
-            .request_json(Method::GET, &url_path, None, cancel)
-            .await?;
-        let tab_url = url_val
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BrowserError::Backend(format!("pinchtab GET {url_path} missing 'url'")))?
-            .to_owned();
+    async fn tab_url(&self, tab_id: &str, cancel: &CancelToken) -> Result<String> {
+        let path = format!("/tabs/{}/url", url_segment(tab_id));
+        let result = self.request_json(Method::GET, &path, None, cancel).await?;
+        result["url"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| BrowserError::Backend("The current tab URL is unavailable.".to_owned()))
+    }
 
-        let frame_path = format!("/tabs/{}/frame", url_segment(tab_id));
-        let frame_url = match self
-            .request_json(Method::GET, &frame_path, None, cancel)
-            .await
-        {
-            Ok(frame_val) => {
-                let scoped = frame_val
-                    .get("scoped")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if scoped {
-                    frame_val
-                        .get("url")
-                        .or_else(|| frame_val.get("frameUrl"))
-                        .or_else(|| frame_val.get("current"))
-                        .and_then(Value::as_str)
-                        .filter(|s| *s != "main" && !s.is_empty())
-                        .map(str::to_owned)
-                        .or_else(|| Some("about:blank".to_owned()))
-                } else {
-                    None
-                }
-            }
-            Err(_) => None,
+    async fn active_frame_url(&self, tab_id: &str, cancel: &CancelToken) -> Result<Option<String>> {
+        let path = format!("/tabs/{}/frame", url_segment(tab_id));
+        let frame = self.request_json(Method::GET, &path, None, cancel).await?;
+        let unknown_frame = || {
+            BrowserError::Forbidden(
+                "Cannot verify the active frame. No credential was entered.".to_owned(),
+            )
         };
-
-        Ok(LiveTabOrigin { tab_url, frame_url })
+        let frame_url = if frame["scoped"].as_bool().ok_or_else(unknown_frame)? {
+            let url = frame["frame"]["frameUrl"]
+                .as_str()
+                .or_else(|| frame["current"]["frameUrl"].as_str())
+                .filter(|url| !url.is_empty())
+                .ok_or_else(unknown_frame)?;
+            Some(url.to_owned())
+        } else {
+            None
+        };
+        Ok(frame_url)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1137,133 +1066,91 @@ impl BrowserBackend for PinchTabBackend {
     async fn action(
         &self,
         tab_id: &str,
-        action_json: Value,
+        step: &ActStep,
         cancel: &CancelToken,
-    ) -> Result<BackendActionResult> {
-        let kind = action_json
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        match kind {
-            "wait" => return self.execute_wait_step(tab_id, &action_json, cancel).await,
-            "back" => {
-                let _ = self
-                    .request_json(
-                        Method::POST,
-                        "/back",
-                        Some(json!({ "tabId": tab_id })),
-                        cancel,
-                    )
-                    .await?;
-                return Ok(BackendActionResult {
-                    ok: true,
-                    detail: None,
-                });
+    ) -> Result<ActionEffect> {
+        let payload = match step {
+            ActStep::Type {
+                r#ref,
+                selector,
+                text,
             }
-            "forward" => {
-                let _ = self
-                    .request_json(
-                        Method::POST,
-                        "/forward",
-                        Some(json!({ "tabId": tab_id })),
-                        cancel,
-                    )
-                    .await?;
-                return Ok(BackendActionResult {
-                    ok: true,
-                    detail: None,
-                });
-            }
-            "dialog" => {
-                let accept = action_json
-                    .get("accept")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let mut payload = Map::new();
-                payload.insert("tabId".to_owned(), json!(tab_id));
-                payload.insert(
-                    "action".to_owned(),
-                    json!(if accept { "accept" } else { "dismiss" }),
-                );
-                if let Some(prompt_text) = action_json.get("promptText").and_then(Value::as_str) {
-                    payload.insert("text".to_owned(), json!(prompt_text));
+            | ActStep::InsertText {
+                r#ref,
+                selector,
+                text,
+            } => {
+                if r#ref.is_some() || selector.is_some() {
+                    let focus = element_action("focus", r#ref.as_deref(), selector.as_deref());
+                    if self.post_action(tab_id, focus, cancel).await? != ActionEffect::Completed {
+                        return Err(BrowserError::Conflict {
+                            code: "navigation_changed".to_owned(),
+                            message: "The page changed during focus. No text was sent.".to_owned(),
+                        });
+                    }
                 }
-                let _ = self
-                    .request_json(
-                        Method::POST,
-                        "/dialog",
-                        Some(Value::Object(payload)),
+                let kind = if matches!(step, ActStep::Type { .. }) {
+                    "keyboard-type"
+                } else {
+                    "keyboard-inserttext"
+                };
+                json!({ "kind": kind, "text": text })
+            }
+            ActStep::Wait {
+                ms,
+                selector,
+                text,
+                url,
+            } => {
+                return self
+                    .wait_for_page(
+                        tab_id,
+                        *ms,
+                        selector.as_deref(),
+                        text.as_deref(),
+                        url.as_deref(),
                         cancel,
                     )
+                    .await;
+            }
+            ActStep::Back | ActStep::Forward => {
+                let direction = step.operation();
+                let path = format!("/tabs/{}/{direction}", url_segment(tab_id));
+                let result = self.request_json(Method::POST, &path, None, cancel).await?;
+                if result["tabId"] != tab_id || !result["url"].is_string() {
+                    return Err(unconfirmed_action());
+                }
+                return Ok(ActionEffect::Navigated);
+            }
+            ActStep::Dialog {
+                accept,
+                prompt_text,
+            } => {
+                let path = format!("/tabs/{}/dialog", url_segment(tab_id));
+                let payload = json!({ "action": if *accept { "accept" } else { "dismiss" }, "text": prompt_text });
+                let result = self
+                    .request_json(Method::POST, &path, Some(payload), cancel)
                     .await?;
-                return Ok(BackendActionResult {
-                    ok: true,
-                    detail: None,
-                });
+                if result["handled"] != true {
+                    return Err(unconfirmed_action());
+                }
+                return Ok(ActionEffect::Completed);
             }
-            _ => {}
-        }
-
-        if let Some((focus_step, insert_step)) = split_targeted_insert_text(&action_json) {
-            let path = format!("/tabs/{}/action", url_segment(tab_id));
-            let focus_val = self
-                .request_json(Method::POST, &path, Some(focus_step), cancel)
-                .await?;
-            if !focus_val
-                .get("success")
-                .and_then(Value::as_bool)
-                .unwrap_or(true)
-            {
-                return Ok(BackendActionResult {
-                    ok: false,
-                    detail: focus_val
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                });
-            }
-            let val = self
-                .request_json(Method::POST, &path, Some(insert_step), cancel)
-                .await?;
-            let ok = val.get("success").and_then(Value::as_bool).unwrap_or(true);
-            let detail = val.get("error").and_then(Value::as_str).map(str::to_owned);
-            return Ok(BackendActionResult { ok, detail });
-        }
-
-        let path = format!("/tabs/{}/action", url_segment(tab_id));
-        let val = self
-            .request_json(Method::POST, &path, Some(action_json), cancel)
-            .await?;
-        let ok = val.get("success").and_then(Value::as_bool).unwrap_or(true);
-        let detail = val.get("error").and_then(Value::as_str).map(str::to_owned);
-        Ok(BackendActionResult { ok, detail })
+            _ => actions::input_payload(step)?,
+        };
+        self.post_action(tab_id, payload, cancel).await
     }
 
-    async fn macro_steps(
+    async fn fill_secret(
         &self,
         tab_id: &str,
-        steps_json: Vec<Value>,
+        target_ref: Option<&str>,
+        selector: Option<&str>,
+        value: &str,
         cancel: &CancelToken,
-    ) -> Result<Vec<BackendActionResult>> {
-        let mut all_outcomes = Vec::with_capacity(steps_json.len());
-        let mut batch: Vec<Value> = Vec::new();
-
-        for step in steps_json {
-            let kind = step.get("kind").and_then(Value::as_str).unwrap_or_default();
-            if matches!(kind, "wait" | "back" | "forward" | "dialog") {
-                if !batch.is_empty() {
-                    let sub = std::mem::take(&mut batch);
-                    all_outcomes.extend(self.flush_pinchtab_macro(tab_id, sub, cancel).await?);
-                }
-                all_outcomes.push(self.action(tab_id, step, cancel).await?);
-            } else {
-                batch.push(step);
-            }
-        }
-        if !batch.is_empty() {
-            all_outcomes.extend(self.flush_pinchtab_macro(tab_id, batch, cancel).await?);
-        }
-        Ok(all_outcomes)
+    ) -> Result<ActionEffect> {
+        let payload = actions::fill_action(target_ref, selector, value);
+        self.post_action(tab_id, payload, cancel).await
     }
 
     async fn upload(
@@ -1301,7 +1188,11 @@ impl BrowserBackend for PinchTabBackend {
         if let Some(copy_path) = cleanup_copy {
             let _ = tokio::fs::remove_file(copy_path).await;
         }
-        result.map(|_| ())
+        let receipt = result?;
+        if receipt["status"] != "ok" || receipt["files"] != 1 {
+            return Err(unconfirmed_action());
+        }
+        Ok(())
     }
 
     async fn download(
@@ -1342,24 +1233,19 @@ impl BrowserBackend for PinchTabBackend {
         tab_id: &str,
         kind: InspectKind,
         expr: Option<&str>,
-        filter: Option<&str>,
         cancel: &CancelToken,
     ) -> Result<Value> {
         match kind {
             InspectKind::Console => {
-                let path = format!("/console?tabId={}", url_query_value(tab_id));
+                let path = format!("/console?limit=100&tabId={}", url_query_value(tab_id));
                 self.request_json(Method::GET, &path, None, cancel).await
             }
             InspectKind::Errors => {
-                let path = format!("/errors?tabId={}", url_query_value(tab_id));
+                let path = format!("/errors?limit=100&tabId={}", url_query_value(tab_id));
                 self.request_json(Method::GET, &path, None, cancel).await
             }
             InspectKind::Network => {
-                let mut path = format!("/tabs/{}/network", url_segment(tab_id));
-                if let Some(flt) = filter {
-                    path.push_str("?filter=");
-                    path.push_str(&url_query_value(flt));
-                }
+                let path = format!("/tabs/{}/network?limit=100", url_segment(tab_id));
                 self.request_json(Method::GET, &path, None, cancel).await
             }
             InspectKind::Eval => {
@@ -1393,24 +1279,31 @@ impl BrowserBackend for PinchTabBackend {
                 cancel,
             )
             .await?;
-        Ok(parse_handoff_status(&val, Some(reason)))
+        parse_handoff_status(&val, tab_id, Some(true))
     }
 
     async fn handoff_status(&self, tab_id: &str, cancel: &CancelToken) -> Result<TabStatus> {
         let path = format!("/tabs/{}/handoff", url_segment(tab_id));
         let val = self.request_json(Method::GET, &path, None, cancel).await?;
-        Ok(parse_handoff_status(&val, None))
+        parse_handoff_status(&val, tab_id, None)
     }
 
     async fn handoff_resume(&self, tab_id: &str, cancel: &CancelToken) -> Result<TabStatus> {
         let path = format!("/tabs/{}/resume", url_segment(tab_id));
         let val = self.request_json(Method::POST, &path, None, cancel).await?;
-        Ok(parse_handoff_status(&val, None))
+        parse_handoff_status(&val, tab_id, Some(false))
     }
 
     async fn clear_cookies(&self, tab_id: &str, cancel: &CancelToken) -> Result<()> {
         let path = format!("/tabs/{}/cookies", url_segment(tab_id));
-        let _ = self.request(Method::DELETE, &path, None, cancel).await?;
+        let reply = self
+            .request_json(Method::DELETE, &path, None, cancel)
+            .await?;
+        if reply["status"] != "cleared" {
+            return Err(BrowserError::Backend(
+                "Cookie removal was not confirmed.".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -1551,9 +1444,9 @@ impl BrowserBackend for PinchTabBackend {
 
     async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        self.shutdown_notify.notify_waiters();
         if let Some(handle) = self.watcher_handle.lock().await.take() {
             handle.abort();
+            let _ = handle.await;
         }
         // Best-effort graceful HTTP shutdown before signaling the process group.
         let _ = self
@@ -1566,7 +1459,7 @@ impl BrowserBackend for PinchTabBackend {
         if let Some(mut child) = self.child.lock().await.take() {
             #[cfg(unix)]
             {
-                let _ = child.signal(15);
+                let _ = child.signal(libc::SIGTERM);
             }
             if tokio::time::timeout(SHUTDOWN_GRACE, child.wait())
                 .await
@@ -1578,95 +1471,6 @@ impl BrowserBackend for PinchTabBackend {
         }
         debug!(port = self.port, "pinchtab backend stopped");
     }
-}
-
-impl PinchTabBackend {
-    async fn flush_pinchtab_macro(
-        &self,
-        tab_id: &str,
-        steps: Vec<Value>,
-        cancel: &CancelToken,
-    ) -> Result<Vec<BackendActionResult>> {
-        if steps.len() == 1 {
-            let step = steps
-                .into_iter()
-                .next()
-                .ok_or_else(|| BrowserError::Backend("empty single-step macro batch".to_owned()))?;
-            return Ok(vec![self.action(tab_id, step, cancel).await?]);
-        }
-        let mut expanded = Vec::with_capacity(steps.len());
-        let mut group_sizes = Vec::with_capacity(steps.len());
-        for step in steps {
-            if let Some((focus_step, insert_step)) = split_targeted_insert_text(&step) {
-                expanded.push(focus_step);
-                expanded.push(insert_step);
-                group_sizes.push(2_usize);
-            } else {
-                expanded.push(step);
-                group_sizes.push(1_usize);
-            }
-        }
-        let val = self
-            .request_json(
-                Method::POST,
-                "/macro",
-                Some(json!({ "tabId": tab_id, "steps": expanded })),
-                cancel,
-            )
-            .await?;
-        let Some(arr) = val.get("results").and_then(Value::as_array) else {
-            return Ok(vec![
-                BackendActionResult {
-                    ok: true,
-                    detail: None,
-                };
-                group_sizes.len()
-            ]);
-        };
-        let mut out = Vec::with_capacity(group_sizes.len());
-        let mut cursor = 0_usize;
-        for span in group_sizes {
-            let mut ok = true;
-            let mut detail = None;
-            for item in arr.iter().skip(cursor).take(span) {
-                let item_ok = item.get("success").and_then(Value::as_bool).unwrap_or(true);
-                if !item_ok {
-                    ok = false;
-                    if detail.is_none() {
-                        detail = item.get("error").and_then(Value::as_str).map(str::to_owned);
-                    }
-                }
-            }
-            cursor += span;
-            out.push(BackendActionResult { ok, detail });
-        }
-        Ok(out)
-    }
-}
-
-fn split_targeted_insert_text(step: &Value) -> Option<(Value, Value)> {
-    if step.get("kind").and_then(Value::as_str) != Some("keyboard-inserttext") {
-        return None;
-    }
-    let target_ref = step.get("ref").cloned();
-    let target_selector = step.get("selector").cloned();
-    if target_ref.is_none() && target_selector.is_none() {
-        return None;
-    }
-    let mut focus = Map::new();
-    focus.insert("kind".to_owned(), json!("focus"));
-    if let Some(r) = target_ref {
-        focus.insert("ref".to_owned(), r);
-    }
-    if let Some(s) = target_selector {
-        focus.insert("selector".to_owned(), s);
-    }
-    let mut insert = Map::new();
-    insert.insert("kind".to_owned(), json!("keyboard-inserttext"));
-    if let Some(text) = step.get("text").cloned() {
-        insert.insert("text".to_owned(), text);
-    }
-    Some((Value::Object(focus), Value::Object(insert)))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1705,52 +1509,80 @@ fn extract_storage_entries(val: &Value, key: &str) -> Vec<StorageKv> {
         })
 }
 
-fn parse_handoff_status(val: &Value, fallback_reason: Option<&str>) -> TabStatus {
-    let status = val
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("active");
-    if status == "paused_handoff" {
-        let reason = val
-            .get("reason")
-            .and_then(Value::as_str)
-            .or(fallback_reason)
-            .unwrap_or("manual_handoff")
-            .to_owned();
-        TabStatus::PausedHandoff { reason }
-    } else {
-        TabStatus::Active
+fn parse_handoff_status(
+    val: &Value,
+    tab_id: &str,
+    expected_pause: Option<bool>,
+) -> Result<TabStatus> {
+    let unknown = || {
+        BrowserError::Backend("The browser did not confirm the tab's handoff status.".to_owned())
+    };
+    let status = match val["status"].as_str() {
+        Some("active") => TabStatus::Active,
+        Some("paused_handoff") => TabStatus::PausedHandoff {
+            reason: val["reason"]
+                .as_str()
+                .unwrap_or("manual_handoff")
+                .to_owned(),
+        },
+        _ => return Err(unknown()),
+    };
+    if val["tabId"] != tab_id || expected_pause.is_some_and(|paused| paused != status.is_paused()) {
+        return Err(unknown());
     }
+    Ok(status)
 }
 
-async fn map_pinchtab_error(path: &str, resp: Response) -> BrowserError {
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if let Ok(val) = serde_json::from_str::<Value>(&body) {
-        let code = val.get("code").and_then(Value::as_str).unwrap_or_default();
-        let message = val
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or(&body)
-            .to_owned();
-        if status == StatusCode::CONFLICT && code == "tab_paused_handoff" {
-            return BrowserError::Conflict {
-                code: "tab_paused_handoff".to_owned(),
-                message,
-            };
+// A backend message can echo a URL, input value or page text. Map known codes to
+// local recovery guidance and keep the response body out of tool errors.
+async fn map_pinchtab_error(response: Response) -> BrowserError {
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap_or_default();
+    let code = body["code"].as_str().unwrap_or_default();
+    match (status, code) {
+        (StatusCode::CONFLICT, "tab_paused_handoff") => BrowserError::Conflict {
+            code: "tab_paused_handoff".to_owned(),
+            message: "This tab is paused for human input. Wait for handoff to resume.".to_owned(),
+        },
+        (StatusCode::CONFLICT, "navigation_changed") => BrowserError::Conflict {
+            code: "navigation_changed".to_owned(),
+            message: "The page changed during the action. Check the destination before continuing."
+                .to_owned(),
+        },
+        (
+            _,
+            "vocab_superseded"
+            | "submit_target_not_found"
+            | "ref_not_found"
+            | "target_not_found"
+            | "invalid_submit_target",
+        ) => BrowserError::NotFound(
+            "The target is no longer available. Take a new snapshot and use its current ref."
+                .to_owned(),
+        ),
+        (_, "dialog_blocked") => BrowserError::Conflict {
+            code: "dialog_blocked".to_owned(),
+            message: "A dialog needs attention. Use the dialog step to accept or dismiss it."
+                .to_owned(),
+        },
+        (_, "action_failed" | "submit_post_state_failed") => unconfirmed_action(),
+        (_, "submit_pre_state_failed") => BrowserError::Backend(
+            "Could not read the page before clicking. No click was sent.".to_owned(),
+        ),
+        (_, "tab_not_found") => {
+            BrowserError::NotFound("The tab closed. List open tabs to continue.".to_owned())
         }
-        if status == StatusCode::NOT_FOUND || code == "tab_not_found" {
-            return BrowserError::NotFound(message);
+        (StatusCode::NOT_FOUND, _) => {
+            BrowserError::NotFound("The requested browser target was not found.".to_owned())
         }
-        if status == StatusCode::FORBIDDEN {
-            return BrowserError::Forbidden(message);
+        (StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED, _) => {
+            BrowserError::Forbidden("Browser policy blocked this request.".to_owned())
         }
-        if status == StatusCode::BAD_REQUEST {
-            return BrowserError::InvalidArgument(message);
-        }
-        return BrowserError::Backend(format!("pinchtab {path} HTTP {status} ({code}): {message}"));
+        (StatusCode::BAD_REQUEST, _) => BrowserError::InvalidArgument(
+            "The browser rejected the input. Check the operation and its target.".to_owned(),
+        ),
+        _ => BrowserError::Backend("The browser could not confirm the request.".to_owned()),
     }
-    BrowserError::Backend(format!("pinchtab {path} HTTP {status}: {body}"))
 }
 
 fn extract_idpi_notice(headers: &HeaderMap) -> Option<IdpiNotice> {
@@ -1776,12 +1608,20 @@ fn parse_snapshot_header(body: &str) -> (String, String) {
     let Some(rest) = first_line.strip_prefix("# ") else {
         return (String::new(), String::new());
     };
-    let parts: Vec<&str> = rest.split(" | ").collect();
-    if parts.len() >= 2 {
-        (parts[0].trim().to_owned(), parts[1].trim().to_owned())
-    } else {
-        (String::new(), String::new())
+    // Titles can contain the separator. Optional frame and diff metadata follow the URL.
+    for (index, delimiter) in rest.rmatch_indices(" | ") {
+        let field = rest[index + delimiter.len()..]
+            .split(" | ")
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if url::Url::parse(field)
+            .is_ok_and(|url| matches!(url.scheme(), "https" | "http" | "about"))
+        {
+            return (rest[..index].trim().to_owned(), field.to_owned());
+        }
     }
+    (String::new(), String::new())
 }
 
 fn render_capture_nodes(val: &Value) -> String {

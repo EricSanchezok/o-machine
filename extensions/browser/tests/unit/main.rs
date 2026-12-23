@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Modular unit test suite for `om-ext-browser` (security guards, master key + AEAD vault +
-//! RFC 6238 TOTP, multi-tab scheduling, macro partitioning, `BeforeInfer` `Zone 3A` hook,
+//! RFC 6238 TOTP, multi-tab scheduling, ordered action delivery, `BeforeInfer` `Zone 3A` hook,
 //! and idle hibernation invariants).
 
 #[cfg(feature = "client")]

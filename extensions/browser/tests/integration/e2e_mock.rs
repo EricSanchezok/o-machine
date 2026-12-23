@@ -15,7 +15,7 @@ use om_ext_browser::contract::{
     BrowserHandoffControlRequest, BrowserProfileRequest, BrowserStateDeleteRequest,
     BrowserStateRequest, BrowserTabListRequest, CredentialDeleteRequest, CredentialSetRequest,
     DEFAULT_BROWSER_CONTROL_NAMESPACE, DEFAULT_BROWSER_GROUP, TOOL_ACT, TOOL_DOWNLOAD,
-    TOOL_HANDOFF, TOOL_OPEN, TOOL_SNAPSHOT,
+    TOOL_HANDOFF, TOOL_INSPECT, TOOL_OPEN, TOOL_SNAPSHOT,
 };
 use proto::BlobId;
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
@@ -50,15 +50,17 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
     let cap_snap = encode_remote_capability_name(&ext_source, DEFAULT_BROWSER_GROUP, TOOL_SNAPSHOT);
     let cap_act = encode_remote_capability_name(&ext_source, DEFAULT_BROWSER_GROUP, TOOL_ACT);
     let cap_dl = encode_remote_capability_name(&ext_source, DEFAULT_BROWSER_GROUP, TOOL_DOWNLOAD);
+    let cap_inspect =
+        encode_remote_capability_name(&ext_source, DEFAULT_BROWSER_GROUP, TOOL_INSPECT);
     let cap_handoff =
         encode_remote_capability_name(&ext_source, DEFAULT_BROWSER_GROUP, TOOL_HANDOFF);
 
-    // Script a full 5-turn Bot workflow over real Kernel + ExtensionPlane:
+    // Script a Bot workflow over the real Kernel and ExtensionPlane.
     // Turn 1: open https://github.com/login in persistent profile "work"
     // Turn 2: snapshot(mode="capture") -> attaches real BlobStore JPEG Part::Blob
     //         (also verifies Turn 2's InferRequest received BeforeInfer Zone 3A live tab table!)
     // Turn 3: act with fill_secret + upload_blob
-    // Turn 4: download authenticated CSV into BlobStore
+    // Turn 4: download an authenticated CSV and inspect console messages
     // Turn 5: handoff(pause) -> attaches preview screenshot Part::Blob
     // Turn 6: final text response -> Bot transitions to Idle (tab MUST remain open!)
     let oracle = RecordingOracle::new(vec![
@@ -85,16 +87,22 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
                     { "op": "fill_secret", "ref": "e0", "credential": "github_work", "field": "username" },
                     { "op": "fill_secret", "ref": "e1", "credential": "github_work", "field": "password" },
                     { "op": "upload_blob", "blob_id": seed_blob_id.to_string(), "selector": "#file" }
-                ]
+                ],
+                "snap_after": "interactive"
             }),
         )],
-        vec![CapabilityCall::new(
-            "c4",
-            cap_dl,
-            json!({
-                "url": "https://github.com/export.csv"
-            }),
-        )],
+        vec![
+            CapabilityCall::new(
+                "c4",
+                cap_dl,
+                json!({"url": "https://github.com/export.csv"}),
+            ),
+            CapabilityCall::new(
+                "console",
+                cap_inspect,
+                json!({"kind":"console","filter":"first"}),
+            ),
+        ],
         vec![CapabilityCall::new(
             "c5",
             cap_handoff,
@@ -140,7 +148,7 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
     assert_eq!(cred.id, "github_work");
     assert_eq!(browser.credential_list().await?.credentials.len(), 1);
 
-    // 2. Spawn real Bot running the 5-step workflow over WS /v1/extension + /v1/blobs.
+    // 2. Spawn a real Bot running the workflow over WS /v1/extension and /v1/blobs.
     let bot = gw
         .kernel
         .bots()
@@ -163,6 +171,7 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
     // 4. Assert snapshot(capture) uploaded real JPEG into BlobStore and attached Part::Blob.
     let mut found_capture_blob = None;
     let mut found_handoff_blob = false;
+    let mut found_console = false;
     for ev in &events {
         if let EventKind::CapabilityResult {
             call_id,
@@ -183,7 +192,8 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
                             assert!(
                                 text.starts_with("tab_id=")
                                     && text.contains("mode=capture")
-                                    && text.contains("<untrusted_web_content>"),
+                                    && text.contains("<untrusted_web_content url=")
+                                    && text.ends_with("</untrusted_web_content>"),
                                 "expected raw-body snapshot header + untrusted block: {text}"
                             );
                             found_capture_blob = text
@@ -203,11 +213,35 @@ async fn extension_plane_e2e_capabilities_blobs_before_infer_control_and_reaping
                 }
                 assert!(saw_part_blob, "capture must attach Part::Blob");
             }
+            if call_id == "c3" {
+                let Some(Part::Text { text }) = parts.first() else {
+                    return Err("missing action receipt".into());
+                };
+                let (metadata, snapshot) = text
+                    .split_once("\n\n")
+                    .ok_or("expected raw snapshot after receipt")?;
+                let receipt: serde_json::Value = serde_json::from_str(metadata)?;
+                assert_eq!(receipt["results"][2]["op"], "upload_blob");
+                assert!(receipt.get("snapshot").is_none());
+                assert!(snapshot.contains("mode=interactive"));
+                assert!(snapshot.contains("\n[e0] link \"Docs\"\n"));
+                assert!(snapshot.ends_with("</untrusted_web_content>"));
+            }
+            if call_id == "console" {
+                let Some(Part::Text { text }) = parts.first() else {
+                    return Err("missing console output".into());
+                };
+                assert!(text.contains("first line\nsecond line"));
+                assert!(!text.contains("unrelated log"));
+                assert_eq!(text.matches("</untrusted_web_content>").count(), 1);
+                found_console = true;
+            }
             if call_id == "c5" {
                 found_handoff_blob = parts.iter().any(|p| matches!(p, Part::Blob { .. }));
             }
         }
     }
+    assert!(found_console);
     let cap_blob_id = BlobId::new(
         found_capture_blob
             .as_deref()

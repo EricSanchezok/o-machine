@@ -2,6 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+mod actions;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,8 +12,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use om_ext_browser::backend::{
-    BackendActionResult, BackendDownload, BackendHealth, BackendInstance, BackendProfile,
-    BackendSnapshot, BackendTab, BackendUploadSource, BrowserBackend, LiveTabOrigin,
+    ActionEffect, BackendDownload, BackendHealth, BackendInstance, BackendProfile, BackendSnapshot,
+    BackendTab, BackendUploadSource, BrowserBackend,
 };
 use om_ext_browser::blob_bridge::{BlobBridge, FetchedBlob, UploadedBlob};
 use om_ext_browser::contract::{
@@ -32,6 +34,13 @@ use tempfile::tempdir;
 type TestResult = std::result::Result<(), Box<dyn Error>>;
 type BlobEntry = (Bytes, String, Option<String>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackendFault {
+    ListTabs,
+    ClearCookies,
+    RestoreHandoff,
+}
+
 #[derive(Default)]
 struct MockState {
     next_id: usize,
@@ -40,10 +49,13 @@ struct MockState {
     tabs: BTreeMap<String, (String, BackendTab)>,
     paused_tabs: BTreeMap<String, String>,
     frame_override: BTreeMap<String, String>,
-    recorded_actions: Vec<(String, Value)>,
-    recorded_macros: Vec<(String, Vec<Value>)>,
+    recorded_actions: Vec<ActStep>,
+    secret_fills: usize,
     recorded_uploads: Vec<(String, String, String)>,
     cleared_cookies_count: usize,
+    fault: Option<BackendFault>,
+    inspection: Option<Value>,
+    snapshot_text: Option<String>,
     spawn_popup_on_click: bool,
     redirect_to_phishing_on_click: bool,
     next_title: Option<String>,
@@ -161,6 +173,9 @@ impl BrowserBackend for MockBackend {
 
     async fn list_tabs(&self, instance_id: &str, _cancel: &CancelToken) -> Result<Vec<BackendTab>> {
         let st = self.lock_state();
+        if st.fault == Some(BackendFault::ListTabs) {
+            return Err(BrowserError::Backend("tab list unavailable".to_owned()));
+        }
         Ok(st
             .tabs
             .values()
@@ -181,16 +196,21 @@ impl BrowserBackend for MockBackend {
         Ok(tab.clone())
     }
 
-    async fn live_origin(&self, tab_id: &str, _cancel: &CancelToken) -> Result<LiveTabOrigin> {
+    async fn tab_url(&self, tab_id: &str, _cancel: &CancelToken) -> Result<String> {
         let st = self.lock_state();
         let (_, tab) = st
             .tabs
             .get(tab_id)
             .ok_or_else(|| BrowserError::NotFound(tab_id.to_owned()))?;
-        Ok(LiveTabOrigin {
-            tab_url: tab.url.clone(),
-            frame_url: st.frame_override.get(tab_id).cloned(),
-        })
+        Ok(tab.url.clone())
+    }
+
+    async fn active_frame_url(
+        &self,
+        tab_id: &str,
+        _cancel: &CancelToken,
+    ) -> Result<Option<String>> {
+        Ok(self.lock_state().frame_override.get(tab_id).cloned())
     }
 
     async fn snapshot(
@@ -245,7 +265,11 @@ impl BrowserBackend for MockBackend {
             _ => Ok(BackendSnapshot {
                 url: tab.url.clone(),
                 title: tab.title.clone(),
-                content: Some("[e0] input \"Search\"\n[e1] button \"Go\"".to_owned()),
+                content: Some(
+                    st.snapshot_text
+                        .clone()
+                        .unwrap_or_else(|| "[e0] input \"Search\"\n[e1] button \"Go\"".to_owned()),
+                ),
                 binary: None,
                 idpi_warning: None,
             }),
@@ -255,9 +279,10 @@ impl BrowserBackend for MockBackend {
     async fn action(
         &self,
         tab_id: &str,
-        action_json: Value,
+        step: &ActStep,
         _cancel: &CancelToken,
-    ) -> Result<BackendActionResult> {
+    ) -> Result<ActionEffect> {
+        tokio::task::yield_now().await;
         let mut st = self.lock_state();
         if let Some(reason) = st.paused_tabs.get(tab_id) {
             return Err(BrowserError::Conflict {
@@ -265,12 +290,8 @@ impl BrowserBackend for MockBackend {
                 message: format!("tab paused: {reason}"),
             });
         }
-        let kind = action_json
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if kind == "click"
+        let click = matches!(step, ActStep::Click { .. });
+        if click
             && st.spawn_popup_on_click
             && let Some((inst_id, _)) = st.tabs.get(tab_id).cloned()
         {
@@ -282,50 +303,30 @@ impl BrowserBackend for MockBackend {
             };
             st.tabs.insert(popup.tab_id.clone(), (inst_id, popup));
         }
-        if kind == "click"
+        if click
             && st.redirect_to_phishing_on_click
             && let Some((_, tab)) = st.tabs.get_mut(tab_id)
         {
             "https://github.com.evil.test/login".clone_into(&mut tab.url);
         }
-        st.recorded_actions.push((tab_id.to_owned(), action_json));
-        Ok(BackendActionResult {
-            ok: true,
-            detail: None,
+        st.recorded_actions.push(step.clone());
+        Ok(if click {
+            ActionEffect::ClickDispatched
+        } else {
+            ActionEffect::Completed
         })
     }
 
-    async fn macro_steps(
+    async fn fill_secret(
         &self,
-        tab_id: &str,
-        steps_json: Vec<Value>,
+        _tab_id: &str,
+        _target_ref: Option<&str>,
+        _selector: Option<&str>,
+        _value: &str,
         _cancel: &CancelToken,
-    ) -> Result<Vec<BackendActionResult>> {
-        let mut st = self.lock_state();
-        if let Some(reason) = st.paused_tabs.get(tab_id) {
-            return Err(BrowserError::Conflict {
-                code: "tab_paused_handoff".to_owned(),
-                message: format!("tab paused: {reason}"),
-            });
-        }
-        for step in &steps_json {
-            let kind = step.get("kind").and_then(Value::as_str).unwrap_or_default();
-            if kind == "click"
-                && st.redirect_to_phishing_on_click
-                && let Some((_, tab)) = st.tabs.get_mut(tab_id)
-            {
-                "https://github.com.evil.test/login".clone_into(&mut tab.url);
-            }
-        }
-        let len = steps_json.len();
-        st.recorded_macros.push((tab_id.to_owned(), steps_json));
-        Ok(vec![
-            BackendActionResult {
-                ok: true,
-                detail: None,
-            };
-            len
-        ])
+    ) -> Result<ActionEffect> {
+        self.lock_state().secret_fills += 1;
+        Ok(ActionEffect::Completed)
     }
 
     async fn upload(
@@ -366,10 +367,13 @@ impl BrowserBackend for MockBackend {
         _tab_id: &str,
         kind: InspectKind,
         expr: Option<&str>,
-        _filter: Option<&str>,
         _cancel: &CancelToken,
     ) -> Result<Value> {
-        Ok(json!({ "kind": kind, "expr": expr }))
+        Ok(self
+            .lock_state()
+            .inspection
+            .clone()
+            .unwrap_or_else(|| json!({ "kind": kind, "expr": expr })))
     }
 
     async fn handoff_pause(
@@ -378,7 +382,12 @@ impl BrowserBackend for MockBackend {
         reason: &str,
         _cancel: &CancelToken,
     ) -> Result<TabStatus> {
-        self.lock_state()
+        tokio::task::yield_now().await;
+        let mut state = self.lock_state();
+        if state.fault == Some(BackendFault::RestoreHandoff) {
+            return Err(BrowserError::Backend("pause unconfirmed".to_owned()));
+        }
+        state
             .paused_tabs
             .insert(tab_id.to_owned(), reason.to_owned());
         Ok(TabStatus::PausedHandoff {
@@ -401,8 +410,12 @@ impl BrowserBackend for MockBackend {
         Ok(TabStatus::Active)
     }
 
-    async fn clear_cookies(&self, _tab_id: &str, _cancel: &CancelToken) -> Result<()> {
-        self.lock_state().cleared_cookies_count += 1;
+    async fn clear_cookies(&self, tab_id: &str, _cancel: &CancelToken) -> Result<()> {
+        let mut state = self.lock_state();
+        if !state.tabs.contains_key(tab_id) || state.fault == Some(BackendFault::ClearCookies) {
+            return Err(BrowserError::Backend("cookie cleanup failed".to_owned()));
+        }
+        state.cleared_cookies_count += 1;
         Ok(())
     }
 
@@ -471,6 +484,7 @@ impl BlobBridge for MockBlobs {
         _max_bytes: u64,
         _cancel: &CancelToken,
     ) -> Result<FetchedBlob> {
+        tokio::task::yield_now().await;
         let (bytes, mime, name) = self
             .lock_map()
             .get(blob_id)
@@ -706,8 +720,7 @@ async fn non_default_control_namespace_disambiguates_before_infer_errors_and_man
 
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn fill_secret_rejects_shared_pool_and_partitions_macros_against_phishing_redirect()
--> TestResult {
+async fn fill_secret_rejects_shared_pool_and_rechecks_origin_after_redirect() -> TestResult {
     let tmp = tempdir()?;
     let (mgr, backend) = make_session(tmp.path(), BrowserLimits::default())?;
     let cancel = CancelToken::new();
@@ -764,6 +777,8 @@ async fn fill_secret_rejects_shared_pool_and_partitions_macros_against_phishing_
         .await?;
     let prof_tab = prof_open.tab_id.ok_or("missing profile tab_id")?;
 
+    mgr.snapshot(&bot, SnapshotRequest::default(), None, &cancel)
+        .await?;
     let ok_res = mgr
         .act(
             &bot,
@@ -783,6 +798,7 @@ async fn fill_secret_rejects_shared_pool_and_partitions_macros_against_phishing_
                         field: SecretField::Password,
                     },
                     ActStep::Press {
+                        selector: None,
                         key: "Enter".to_owned(),
                         r#ref: None,
                     },
@@ -823,6 +839,7 @@ async fn fill_secret_rejects_shared_pool_and_partitions_macros_against_phishing_
         )
         .await;
     assert!(matches!(phish_err, Err(ref e) if e.code() == "forbidden"));
+    assert_eq!(backend.lock_state().secret_fills, 2);
     Ok(())
 }
 
@@ -862,6 +879,8 @@ async fn popup_attribution_upload_blob_download_and_handoff_hibernation_protecti
         .await?;
     let tab_id = opened.tab_id.ok_or("missing tab_id")?;
 
+    mgr.snapshot(&bot, SnapshotRequest::default(), None, &cancel)
+        .await?;
     backend.lock_state().spawn_popup_on_click = true;
     let act_res = mgr
         .act(
@@ -967,6 +986,7 @@ async fn popup_attribution_upload_blob_download_and_handoff_hibernation_protecti
             BrowserTabInputRequest {
                 tab_id: tab_id.clone(),
                 steps: vec![ActStep::Press {
+                    selector: None,
                     key: "Enter".to_owned(),
                     r#ref: None,
                 }],
