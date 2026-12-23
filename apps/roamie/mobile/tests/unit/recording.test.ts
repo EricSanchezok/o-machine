@@ -4,9 +4,14 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { recordingTime } from '../../src/bridge/recording';
+import {
+  activeRecordingTime,
+  recordingTime,
+  shouldCancelRecording,
+} from '../../src/bridge/recording';
 import type { Session } from '../../src/bridge/types';
 import { voiceCallStatus } from '../../src/bridge/voiceCall';
+import { HoldGesture } from '../../src/features/chat/composer/recordingGesture';
 
 test('recorded time, warnings and stopped clips follow the device sample count', () => {
   assert.equal(recordingTime({}), null);
@@ -23,6 +28,50 @@ test('recorded time, warnings and stopped clips follow the device sample count',
   });
   assert.equal(recordingTime({ elapsedMs: 60_000, limitMs: 75_000 })?.duration, '1:00');
   assert.equal(recordingTime({ elapsedMs: 65_040, limitMs: 75_000 })?.seconds, 10);
+});
+
+test('recording meter and cancellation ignore stale audio snapshots and prior recording errors', () => {
+  const stale = { recordingId: 'gen/1', elapsedMs: 30_000, limitMs: 30_000 };
+  assert.equal(activeRecordingTime(stale, null), null);
+  assert.equal(activeRecordingTime(stale, 'gen/2'), null);
+  assert.equal(activeRecordingTime(stale, 'gen/1')?.finished, true);
+
+  assert.equal(shouldCancelRecording({ error: 'audio_empty' }, 'gen/2'), false);
+  assert.equal(
+    shouldCancelRecording({ error: 'audio_empty', interruptedRecording: 'gen/1' }, 'gen/2'),
+    false,
+  );
+  assert.equal(
+    shouldCancelRecording({ error: 'audio_interrupted', interruptedRecording: 'gen/2' }, 'gen/2'),
+    true,
+  );
+  assert.equal(
+    shouldCancelRecording({ error: 'audio_failure', recordingId: 'gen/2' }, 'gen/2'),
+    true,
+  );
+});
+
+test('hold gesture filters multi-touch, deduplicates threshold crossings and admits non-touch press', () => {
+  const gesture = new HoldGesture(48);
+  // Accessibility / keyboard activation fires onPress without onPressIn.
+  assert.equal(gesture.isOutside({ pageX: 360, pageY: 780 }), false);
+  assert.equal(gesture.isOutside({}), false);
+
+  gesture.pressIn({ pageX: 300, pageY: 700, identifier: '0' });
+  gesture.beginHold();
+  assert.equal(gesture.matchesTouch({ identifier: '1' }), false);
+  assert.equal(gesture.isOutside({ pageX: 100, pageY: 100, identifier: '1' }), false);
+  assert.equal(gesture.move({ pageX: 100, pageY: 100, identifier: '1' }), null);
+
+  // Crossing threshold emits once even across repeated move frames before re-render.
+  assert.equal(gesture.move({ pageX: 300, pageY: 640, identifier: '0' }), 'holdCancel');
+  assert.equal(gesture.move({ pageX: 300, pageY: 620, identifier: '0' }), null);
+  assert.equal(gesture.isOutside({ pageX: 300, pageY: 620, identifier: '0' }), true);
+  assert.equal(gesture.move({ pageX: 300, pageY: 680, identifier: '0' }), 'hold');
+  assert.equal(gesture.move({ pageX: 300, pageY: 690, identifier: '0' }), null);
+
+  gesture.reset();
+  assert.equal(gesture.isOutside({ pageX: 300, pageY: 620, identifier: '0' }), false);
 });
 
 test('preparing speech and a skipped turn stay distinct from actual playback and hangup', () => {

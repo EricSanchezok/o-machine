@@ -31,12 +31,22 @@ export function usePreviewOwner() {
   return useSyncExternalStore(observe, () => latest.previewOwner);
 }
 
-export function useRecordingCountdown(enabled = true) {
+export function useCallCountdown(enabled = true) {
   return useSyncExternalStore(observe, () => {
     if (!enabled) return null;
     const time = recordingTime(latest);
     return time?.countdown ? time.seconds : null;
   });
+}
+
+// Confirm native capture is open for this recording without subscribing the
+// composer controls to per-frame meter updates.
+export function useRecordingReady(recordingId: string | null) {
+  return useSyncExternalStore(
+    observe,
+    () =>
+      recordingId !== null && latest.recordingId === recordingId && latest.elapsedMs !== undefined,
+  );
 }
 
 export function usePlaying() {

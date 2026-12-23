@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { rememberRoutes, restoreRoutes } from '../../src/navigation/routes';
+import { rememberRoutes, restoreCallBoundary, restoreRoutes } from '../../src/navigation/routes';
 
 const normal = { scale: 2.625, fontScale: 1 };
 const larger = { ...normal, fontScale: 1.5 };
@@ -48,4 +48,16 @@ test('the outer directory can reopen without reusing a ticket or stale service a
   const service = { namespace: 'tasks', interface: 'todo@1.0', actions: ['update'] };
   const catalog = rememberRoutes('phone', normal, ['profile', 'services', { service }]);
   assert.deepEqual(restoreRoutes(catalog, 'phone', larger), ['profile', 'services']);
+});
+
+test('a voice call preserves its caption boundary only across a display change on the voice route', () => {
+  const boundary = { eventId: '42' };
+  const activeCall = rememberRoutes('phone', normal, ['voice'], boundary);
+  assert.deepEqual(restoreRoutes(activeCall, 'phone', larger), ['voice']);
+  assert.deepEqual(restoreCallBoundary(activeCall, 'phone', larger), boundary);
+  assert.equal(restoreCallBoundary(activeCall, 'phone', normal), undefined);
+  assert.equal(restoreCallBoundary(activeCall, 'other', larger), undefined);
+
+  const nonVoice = rememberRoutes('phone', normal, ['settings'], boundary);
+  assert.equal(restoreCallBoundary(nonVoice, 'phone', larger), undefined);
 });

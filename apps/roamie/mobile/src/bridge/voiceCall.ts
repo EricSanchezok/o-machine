@@ -43,12 +43,19 @@ export function recentCallCaptions(
   messages: readonly Message[],
   afterEventId?: string,
   limit: 0 | 1 | 2 = 2,
+  afterCreatedAtMs?: number,
 ) {
   const captions: { id: string; role: Message['role']; text: string }[] = [];
   const boundary = afterEventId === undefined ? undefined : BigInt(afterEventId);
   for (let index = messages.length - 1; index >= 0 && captions.length < limit; index--) {
     const message = messages[index];
     if (boundary !== undefined && BigInt(message.event_id) <= boundary) break;
+    if (
+      boundary === undefined &&
+      afterCreatedAtMs !== undefined &&
+      message.created_at_ms < afterCreatedAtMs
+    )
+      continue;
     const text = message.parts
       .filter((part) => part.kind === 'text')
       .map((part) => part.text)

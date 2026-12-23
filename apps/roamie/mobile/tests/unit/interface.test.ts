@@ -37,6 +37,8 @@ test('the call layout never reserves a caption it cannot fit below the status', 
           fontScale,
         );
         assert.ok(avatarSize >= 0 && idleAvatarSize >= 0 && idleAvatarSize <= height);
+        assert.ok(avatarSize === 0 || avatarSize >= size.buttonFace);
+        assert.ok(idleAvatarSize === 0 || idleAvatarSize >= size.buttonFace);
         if (!captionCount) continue;
         assert.ok(captionLines >= 1);
         const face = avatarSize ? avatarSize + gap : 0;

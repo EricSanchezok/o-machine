@@ -5,7 +5,11 @@
 import Check from 'lucide-react-native/icons/check';
 import { useState } from 'react';
 import { native } from '../../bridge/client';
-import { type NotificationDirectory, notificationOptions } from '../../bridge/notifications';
+import {
+  type NotificationDirectory,
+  type NotificationOptions,
+  notificationOptions,
+} from '../../bridge/notifications';
 import { useCommand } from '../../bridge/operations';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
@@ -31,12 +35,14 @@ function channelName(id: string) {
 
 export function NotificationRegistration({
   directory,
+  options,
   generation,
   machine,
   refresh,
   loading,
 }: {
   directory: NotificationDirectory;
+  options?: NotificationOptions;
   generation: string;
   machine: string;
   refresh: () => void;
@@ -57,7 +63,7 @@ export function NotificationRegistration({
     pending,
     unavailable,
     message,
-  } = notificationOptions(directory);
+  } = options ?? notificationOptions(directory);
   const [selectedNamespace, setSelectedNamespace] = useState<string>();
   const [selectedChannel, setSelectedChannel] = useState<string | null>();
   const { device } = directory;
@@ -180,12 +186,19 @@ export function NotificationRegistration({
           />
         </>
       )}
-      {needsSettings && (!unavailable || bound) && (
-        <Action
-          tone="primary"
-          label={t('openSettings')}
-          onPress={() => native.openNotificationSettings()}
-        />
+      {needsSettings && (!unavailable || (bound && directory.offline)) && (
+        <>
+          {!!unavailable && (
+            <Text variant="detail" tone="secondary">
+              {t('notificationPermission')}
+            </Text>
+          )}
+          <Action
+            tone="primary"
+            label={t('openSettings')}
+            onPress={() => native.openNotificationSettings()}
+          />
+        </>
       )}
       {bound && (
         <Action tone="danger" label={t('notificationDisable')} onPress={turnOff} disabled={busy} />

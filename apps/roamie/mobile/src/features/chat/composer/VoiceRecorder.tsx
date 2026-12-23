@@ -6,10 +6,12 @@ import Check from 'lucide-react-native/icons/check';
 import Mic from 'lucide-react-native/icons/mic';
 import X from 'lucide-react-native/icons/x';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, type GestureResponderEvent, Keyboard, useWindowDimensions } from 'react-native';
+import { AppState, Keyboard, useWindowDimensions } from 'react-native';
+import { useRecordingReady } from '../../../bridge/audio';
 import { native } from '../../../bridge/client';
 import { failureCode } from '../../../bridge/failure';
 import { useCommand } from '../../../bridge/operations';
+import { shouldCancelRecording } from '../../../bridge/recording';
 import type { DevicePreferences, Session } from '../../../bridge/types';
 import { Action } from '../../../design/primitives/Action';
 import { Sheet } from '../../../design/primitives/Sheet';
@@ -17,9 +19,10 @@ import { Text } from '../../../design/primitives/Text';
 import { size } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
 import { RecordingMeter } from './RecordingMeter';
+import { HoldGesture } from './recordingGesture';
 
 let nextRecording = 0;
-export type RecordingState = 'idle' | 'release' | 'releaseCancel' | 'tap';
+export type RecordingState = 'idle' | 'hold' | 'holdCancel' | 'tap';
 type Recording = {
   id: string;
   gesture: 'hold' | 'tap';
@@ -32,39 +35,44 @@ export interface RecordingOptions {
   microphonePermitted: boolean;
 }
 
-interface RecordingProps extends RecordingOptions {
+interface VoiceRecorderProps extends RecordingOptions {
   generation: string;
   state: RecordingState;
-  feedback: (state: RecordingState) => void;
+  onStateChange: (state: RecordingState) => void;
   disabled: boolean;
 }
 
-export function PushToTalk({
+export function VoiceRecorder({
   generation,
   input,
   state,
   capture,
   microphonePermitted,
-  feedback,
+  onStateChange,
   disabled,
-}: RecordingProps) {
+}: VoiceRecorderProps) {
   const { t } = useLanguage();
   const { height, width } = useWindowDimensions();
   const { busy, run, report } = useCommand();
-  const origin = useRef({ x: 0, y: 0 });
+  const gesture = useRef(new HoldGesture(size.action));
   const recording = useRef<Recording | null>(null);
+  const [recordingId, setRecordingId] = useState<string | null>(null);
   const [permissionOpen, setPermissionOpen] = useState(false);
+  const recordingReady = useRecordingReady(recordingId);
   const dictation = input === 'dictation';
   const label = t(dictation ? 'dictate' : 'voiceNote');
 
+  const dismissPermission = useCallback(() => setPermissionOpen(false), []);
+
   const reset = useCallback(() => {
-    setPermissionOpen(false);
+    gesture.current.reset();
+    setRecordingId(null);
     if (!recording.current) return;
     // Invalidate permission requests before waiting on a native command.
     native.updateRecordingIntent(recording.current.id, false);
     recording.current = null;
-    feedback('idle');
-  }, [feedback]);
+    onStateChange('idle');
+  }, [onStateChange]);
 
   const cancel = useCallback(() => {
     const turn = recording.current;
@@ -82,12 +90,12 @@ export function PushToTalk({
       // The navigation host owns the one error surface.
       const turn = recording.current;
       if (!turn) return;
-      if (event.interruptedRecording ? event.interruptedRecording === turn.id : event.error)
-        cancel();
+      if (shouldCancelRecording(event, turn.id)) cancel();
     });
     return () => {
       stateChange.remove();
       audio.remove();
+      setPermissionOpen(false);
       cancel();
     };
   }, [cancel]);
@@ -102,15 +110,19 @@ export function PushToTalk({
     await native.requestMicrophonePermission();
   }
 
-  function start(gesture: Recording['gesture']) {
+  function start(kind: Recording['gesture']) {
     if (!microphonePermitted || recording.current || disabled || AppState.currentState !== 'active')
       return;
-    if (gesture === 'hold') native.touchFeedback('hold');
+    if (kind === 'hold') {
+      native.touchFeedback('hold');
+      gesture.current.beginHold();
+    }
     const id = `${generation}/${++nextRecording}`;
     native.updateRecordingIntent(id, true);
-    const turn = { id, gesture, started: native.voice(generation, input, id) };
+    const turn = { id, gesture: kind, started: native.voice(generation, input, id) };
     recording.current = turn;
-    feedback(gesture === 'tap' ? 'tap' : 'release');
+    setRecordingId(id);
+    onStateChange(kind === 'tap' ? 'tap' : 'hold');
     void turn.started.catch((error) => {
       if (recording.current !== turn) return;
       reset();
@@ -136,17 +148,8 @@ export function PushToTalk({
     );
   }
 
-  function outside({ nativeEvent }: GestureResponderEvent) {
-    return (
-      Math.max(
-        Math.abs(origin.current.x - nativeEvent.pageX),
-        Math.abs(origin.current.y - nativeEvent.pageY),
-      ) >= size.action
-    );
-  }
-
   const tapping = state === 'tap';
-  const holding = state === 'release' || state === 'releaseCancel';
+  const holding = state === 'hold' || state === 'holdCancel';
 
   return (
     <>
@@ -161,7 +164,13 @@ export function PushToTalk({
           onPress={cancel}
         />
       )}
-      {state !== 'idle' && <RecordingMeter cancelling={state === 'releaseCancel'} />}
+      {state !== 'idle' && (
+        <RecordingMeter
+          key={recordingId ?? 'pending'}
+          recordingId={recordingId}
+          cancelling={state === 'holdCancel'}
+        />
+      )}
       {tapping ? (
         <Action
           testID="send-recording"
@@ -170,7 +179,7 @@ export function PushToTalk({
           tone="primary"
           iconOnly
           insetIcon
-          disabled={capture.state !== 'listening' || !capture.speech_detected}
+          disabled={!recordingReady || capture.state !== 'listening' || !capture.speech_detected}
           onPress={send}
         />
       ) : (
@@ -185,33 +194,54 @@ export function PushToTalk({
           tone={holding ? 'primary' : 'surface'}
           pressRetentionOffset={{ top: height, bottom: height, left: width, right: width }}
           onPressIn={({ nativeEvent }) => {
-            origin.current = { x: nativeEvent.pageX, y: nativeEvent.pageY };
+            gesture.current.pressIn(nativeEvent);
           }}
-          onPress={(event) => {
-            if (outside(event)) return;
+          onPress={({ nativeEvent }) => {
+            const cancelled = gesture.current.isOutside(nativeEvent);
+            gesture.current.reset();
+            if (cancelled) return;
             if (microphonePermitted) start('tap');
             else explainPermission();
           }}
           onLongPress={microphonePermitted ? () => start('hold') : explainPermission}
           delayLongPress={220}
-          onTouchMove={(event) => {
+          onTouchMove={({ nativeEvent }) => {
             if (recording.current?.gesture !== 'hold') return;
-            const next = outside(event) ? 'releaseCancel' : 'release';
-            if (next !== state) {
+            const next = gesture.current.move(nativeEvent);
+            if (next) {
               native.touchFeedback('threshold');
-              feedback(next);
+              onStateChange(next);
             }
           }}
-          onTouchCancel={cancel}
-          onTouchEnd={(event) => {
+          onTouchCancel={({ nativeEvent }) => {
+            if (recording.current?.gesture !== 'hold') {
+              gesture.current.reset();
+              return;
+            }
+            if (!gesture.current.matchesTouch(nativeEvent)) return;
+            cancel();
+          }}
+          onTouchEnd={({ nativeEvent }) => {
             if (recording.current?.gesture !== 'hold') return;
-            if (outside(event) || AppState.currentState !== 'active') cancel();
+            if (!gesture.current.matchesTouch(nativeEvent)) return;
+            const outside = gesture.current.isOutside(nativeEvent);
+            if (outside || AppState.currentState !== 'active') cancel();
             else send();
+          }}
+          onPressOut={() => {
+            // If another responder terminates the press without onTouchCancel,
+            // cancel an active hold after this dispatch turn finishes.
+            const press = gesture.current.pressId;
+            queueMicrotask(() => {
+              if (gesture.current.pressId !== press) return;
+              if (recording.current?.gesture === 'hold') cancel();
+              else gesture.current.reset();
+            });
           }}
         />
       )}
       {permissionOpen && (
-        <Sheet title={label} dismiss={cancel}>
+        <Sheet title={label} dismiss={dismissPermission}>
           <Text>{t(dictation ? 'recordingTextNotice' : 'recordingAudioNotice')}</Text>
           <Action
             icon={Mic}

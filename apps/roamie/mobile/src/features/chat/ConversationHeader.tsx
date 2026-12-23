@@ -9,7 +9,7 @@ import Phone from 'lucide-react-native/icons/phone';
 import PhoneOff from 'lucide-react-native/icons/phone-off';
 import { useWindowDimensions, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
-import { usePlaying, useRecordingCountdown } from '../../bridge/audio';
+import { useCallCountdown, usePlaying } from '../../bridge/audio';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, Session } from '../../bridge/types';
@@ -129,9 +129,8 @@ export function CallStrip({
   const { t } = useLanguage();
   const { busy, run } = useCommand();
   const muted = status === 'muted';
-  const seconds = useRecordingCountdown();
-  const label =
-    seconds && status === 'listening' ? t('utteranceRemaining', { count: seconds }) : t(status);
+  const seconds = useCallCountdown(status === 'listening');
+  const label = seconds ? t('utteranceRemaining', { count: seconds }) : t(status);
   return (
     <View
       style={{

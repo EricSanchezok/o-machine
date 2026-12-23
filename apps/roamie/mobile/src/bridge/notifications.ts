@@ -45,6 +45,9 @@ export type NotificationDirectory = {
   selectedNamespace?: string;
 };
 
+const maxRefreshDelayMs = 3 * 86_400_000;
+const overdueRefreshDelayMs = 500;
+
 // The app can reopen before the provider has delivered its address. Its original
 // callback and timeout may belong to a process that no longer exists. Re-read
 // that state at its native deadline, including a response already in transit.
@@ -57,6 +60,12 @@ export function notificationRefreshAt(directory: NotificationDirectory, now = Da
   return upcoming.length ? Math.min(...upcoming) : undefined;
 }
 
+export function notificationRefreshDelay(refreshAt: number, now = Date.now()) {
+  const remaining = refreshAt - now;
+  if (remaining <= 0) return overdueRefreshDelayMs;
+  return Math.min(maxRefreshDelayMs, remaining) + 100;
+}
+
 function registrationMessage(directory: NotificationDirectory, retryDue: boolean) {
   if (directory.permission === 'blocked') return 'notificationPermission';
   if (directory.transport === 'requesting') return 'notificationWorking';
@@ -65,7 +74,10 @@ function registrationMessage(directory: NotificationDirectory, retryDue: boolean
     return directory.transport === 'failed' ? 'notificationUncertain' : 'notificationVerify';
   }
   // A late challenge may have proven the route after an ambiguous SDK result.
-  if (directory.device.registration === 'registered') return 'notificationReady';
+  // Never advertise a confirmed registration without current OS permission.
+  if (directory.device.registration === 'registered' && directory.permission === 'granted') {
+    return 'notificationReady';
+  }
   if (directory.transport === 'failed') return 'notificationFailed';
   return 'notificationRenew';
 }
@@ -121,14 +133,15 @@ export function notificationOptions(directory: NotificationDirectory, now = Date
   } as const;
 }
 
+export type NotificationOptions = ReturnType<typeof notificationOptions>;
 export type NotificationOffer = 'automatic' | 'enable' | 'settings' | 'retry' | 'choose';
 
 export function notificationOffer(
   directory: NotificationDirectory,
   now = Date.now(),
+  view: NotificationOptions = notificationOptions(directory, now),
 ): NotificationOffer | undefined {
   const reminder = directory.reminderAt ?? 0;
-  const view = notificationOptions(directory, now);
   if (
     reminder < 0 ||
     reminder > now ||

@@ -40,9 +40,8 @@ import { PhotoViewer, type SelectedPhoto } from '../media/PhotoViewer';
 import { QuotePill } from '../messages/QuotePill';
 import type { QuotePreview } from '../timeline/messageText';
 import { DraftAttachments, draftPhotos } from './DraftAttachments';
-import { PushToTalk, type RecordingOptions, type RecordingState } from './PushToTalk';
-
 import type { useEditor } from './useEditor';
+import { type RecordingOptions, type RecordingState, VoiceRecorder } from './VoiceRecorder';
 
 type ComposerProps = ReturnType<typeof useEditor> & {
   generation: string;
@@ -79,7 +78,8 @@ export function Composer(props: ComposerProps) {
   const [original, setOriginal] = useState(false);
   const [picking, setPicking] = useState(false);
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
-  const recording = recordingState !== 'idle';
+  const canRecord = routeActive && !!recordingOptions;
+  const recording = canRecord && recordingState !== 'idle';
   const selection = [
     quote && t('reply'),
     files.length > 0 && t('selectedFiles', { count: files.length }),
@@ -203,15 +203,15 @@ export function Composer(props: ComposerProps) {
           />
         </View>
       )}
-      {(recordingState === 'release' || recordingState === 'releaseCancel') && (
+      {(recordingState === 'hold' || recordingState === 'holdCancel') && canRecord && (
         <Text
-          testID={recordingState === 'releaseCancel' ? 'cancel-on-release' : 'send-on-release'}
-          tone={recordingState === 'releaseCancel' ? 'danger' : 'live'}
+          testID={recordingState === 'holdCancel' ? 'cancel-on-release' : 'send-on-release'}
+          tone={recordingState === 'holdCancel' ? 'danger' : 'live'}
           variant="detail"
           accessibilityLiveRegion="polite"
           style={{ padding: space.small, textAlign: 'center' }}
         >
-          {t(recordingState)}
+          {t(recordingState === 'holdCancel' ? 'releaseCancel' : 'release')}
         </Text>
       )}
       <View
@@ -335,14 +335,13 @@ export function Composer(props: ComposerProps) {
               onPress={() => run(() => native.voice(generation, 'cancel', ''))}
             />
           ) : (
-            routeActive &&
-            recordingOptions && (
-              <PushToTalk
+            canRecord && (
+              <VoiceRecorder
                 generation={generation}
                 {...recordingOptions}
                 disabled={busy || !props.ready}
                 state={recordingState}
-                feedback={setRecordingState}
+                onStateChange={setRecordingState}
               />
             )
           )}

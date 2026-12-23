@@ -41,7 +41,14 @@ import { SpeechSettings } from '../features/voice/SpeechSettings';
 import { VoiceScreen } from '../features/voice/VoiceScreen';
 import { useLanguage } from '../i18n/Language';
 import { OverlayHost } from './OverlayHost';
-import { type Route, type RouteSnapshot, rememberRoutes, restoreRoutes } from './routes';
+import {
+  type CallBoundary,
+  type Route,
+  type RouteSnapshot,
+  rememberRoutes,
+  restoreCallBoundary,
+  restoreRoutes,
+} from './routes';
 import { SideMenu } from './SideMenu';
 import type { useExternalEntry } from './useExternalEntry';
 
@@ -66,14 +73,51 @@ export function RootNavigator(props: NavigatorProps) {
   }, [hasActiveSession]);
   const canChoose = home.machines.some(isSelectableMachine);
   const offered = useRef<string | null>(null);
-  const requestedNotifications = useRef(false);
+  const [initialNotificationsDone, setInitialNotificationsDone] = useState(false);
+  const initialNotificationsInFlight = useRef(false);
+  const mounted = useRef(true);
   useEffect(() => {
-    if (!visible || entry || requestedNotifications.current || home.session?.voice.mode) return;
-    requestedNotifications.current = true;
-    void native.requestInitialNotifications().catch(() => {
-      requestedNotifications.current = false;
-    });
-  }, [visible, entry, home.session?.voice.mode]);
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!visible || entry || initialNotificationsDone || home.session?.voice.mode) return;
+    let live = true;
+    let retries = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const attempt = () => {
+      if (!live || initialNotificationsInFlight.current) return;
+      initialNotificationsInFlight.current = true;
+      void native
+        .requestInitialNotifications()
+        .then(() => {
+          if (mounted.current) setInitialNotificationsDone(true);
+        })
+        .catch((error) => {
+          const code = failureCode(error);
+          if (
+            live &&
+            retries < 6 &&
+            (code === 'stale_operation' || code === 'operation_cancelled')
+          ) {
+            retries++;
+            retryTimer = setTimeout(attempt, 350);
+          }
+        })
+        .finally(() => {
+          initialNotificationsInFlight.current = false;
+        });
+    };
+    const foregrounded = native.addListener('changed', attempt);
+    attempt();
+    return () => {
+      live = false;
+      foregrounded.remove();
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+  }, [visible, entry, initialNotificationsDone, home.session?.voice.mode]);
   const { t } = useLanguage();
   const { showDialog, confirmation } = useDialogHost();
   const report = useCallback(
@@ -233,6 +277,12 @@ function RetainedPage({ selected, children }: { selected: boolean; children: Rea
   );
 }
 
+function currentCallBoundary(session: ActiveHome['session']): CallBoundary {
+  const eventId = session.messages.at(-1)?.event_id;
+  if (eventId !== undefined) return { eventId };
+  return session.history.synchronization === 'current' ? {} : { startedAtMs: Date.now() };
+}
+
 function ConversationNavigator({
   home,
   preferences,
@@ -246,17 +296,19 @@ function ConversationNavigator({
   const [stack, setStack] = useState<Route[]>(() =>
     restoreRoutes(lastWindow, home.active, Dimensions.get('window')),
   );
+  // The expanded voice page unmounts when collapsed. Keep only the starting
+  // caption boundary with this conversation and across Android display changes.
+  const [callBoundary, setCallBoundary] = useState<CallBoundary>(
+    () =>
+      restoreCallBoundary(lastWindow, home.active, Dimensions.get('window')) ??
+      currentCallBoundary(home.session),
+  );
   useLayoutEffect(() => {
     if (Platform.OS !== 'android') return;
-    lastWindow = rememberRoutes(home.active, Dimensions.get('window'), stack);
-  }, [home.active, stack]);
+    lastWindow = rememberRoutes(home.active, Dimensions.get('window'), stack, callBoundary);
+  }, [home.active, stack, callBoundary]);
   const [menu, setMenu] = useState(false);
   const [messageTarget, setMessageTarget] = useState<string>();
-  // The expanded voice page unmounts when collapsed. Keep only the starting
-  // event ID with this conversation so reopening it keeps the same captions.
-  const [lastEventBeforeCall, setLastEventBeforeCall] = useState(
-    () => home.session.messages.at(-1)?.event_id,
-  );
   const clearTarget = useCallback(() => setMessageTarget(undefined), []);
   const route = stack.at(-1);
   const sharing = entry?.kind === 'share';
@@ -388,8 +440,8 @@ function ConversationNavigator({
         return (
           <VoiceScreen
             home={home}
-            lastEventBeforeCall={lastEventBeforeCall}
-            onCallStart={() => setLastEventBeforeCall(home.session.messages.at(-1)?.event_id)}
+            callBoundary={callBoundary}
+            onCallStart={() => setCallBoundary(currentCallBoundary(home.session))}
             visible={visible && !sharing}
             minimize={back}
             end={() => {

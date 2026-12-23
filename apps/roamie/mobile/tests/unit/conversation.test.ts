@@ -77,6 +77,21 @@ test('call captions skip pre-call history and keep the latest two readable messa
   assert.deepEqual(recentCallCaptions(history, '9007199254740992'), captions);
   assert.deepEqual(recentCallCaptions(history, '9007199254740993'), captions.slice(1));
   assert.deepEqual(recentCallCaptions(history, '9007199254740995'), []);
+
+  // A call started before history sync uses its start timestamp to hide older synced rows.
+  const synced = [
+    message('1', { created_at_ms: noon - minute, parts: [{ kind: 'text', text: 'earlier' }] }),
+    message('2', { created_at_ms: noon, parts: [{ kind: 'text', text: 'during call' }] }),
+    message('3', {
+      role: 'assistant',
+      created_at_ms: noon + 1000,
+      parts: [{ kind: 'text', text: 'reply' }],
+    }),
+  ];
+  assert.deepEqual(recentCallCaptions(synced, undefined, 2, noon), [
+    { id: '2', role: 'user', text: 'during call' },
+    { id: '3', role: 'assistant', text: 'reply' },
+  ]);
 });
 
 test('a local send keeps one cell and one entrance across the overlapping receipt', () => {

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { artworkLicenses } from '../../src/design/artworkLicenses';
+import { openSourceLicenses } from '../../src/features/settings/openSourceLicenses';
 
 test('artwork notices match the licenses shipped by both installed packages', async () => {
   assert.deepEqual(
@@ -17,4 +18,17 @@ test('artwork notices match the licenses shipped by both installed packages', as
     const upstream = await readFile(source, 'utf8');
     assert.equal(entry.license, upstream.trim());
   }
+});
+
+test('open-source notices include the artwork notices and the bundled Earshot VAD license', async () => {
+  const coreManifest = await readFile(new URL('../../../core/Cargo.toml', import.meta.url), 'utf8');
+  assert.match(coreManifest, /\bearshot\b/);
+  assert.deepEqual(
+    openSourceLicenses.map((entry) => entry.name),
+    [...artworkLicenses.map((entry) => entry.name), 'Earshot'],
+  );
+  const earshot = openSourceLicenses.find((entry) => entry.name === 'Earshot');
+  assert.ok(earshot);
+  assert.match(earshot.license, /MIT License/);
+  assert.match(earshot.license, /pyke\.io/);
 });

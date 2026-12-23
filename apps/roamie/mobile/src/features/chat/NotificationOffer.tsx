@@ -16,28 +16,42 @@ import { useLanguage } from '../../i18n/Language';
 
 export function NotificationOffer({
   generation,
+  visible,
   openSettings,
 }: {
   generation: string;
+  visible: boolean;
   openSettings: () => void;
 }) {
   const { t } = useLanguage();
   const { directory, loading, refresh } = useNotifications(generation);
   const { run, busy } = useCommand();
   const attempted = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [needsAttention, setNeedsAttention] = useState(false);
-  const offer = directory && notificationOffer(directory);
-  const view = directory && notificationOptions(directory);
+  const now = Date.now();
+  const view = directory && notificationOptions(directory, now);
+  const offer = directory && view ? notificationOffer(directory, now, view) : undefined;
   const namespace = view?.lockedNamespace ?? view?.brokers[0]?.namespace;
   useEffect(() => {
-    if (offer !== 'automatic' || !namespace || attempted.current || loading) return;
+    if (!visible || offer !== 'automatic' || !namespace || attempted.current || loading) return;
     attempted.current = true;
     void native
       .enableNotifications(generation, namespace, null)
-      .catch(() => setNeedsAttention(true))
-      .finally(refresh);
-  }, [offer, generation, namespace, refresh, loading]);
-  if (!offer || (offer === 'automatic' && !needsAttention)) return null;
+      .catch(() => {
+        if (mounted.current) setNeedsAttention(true);
+      })
+      .finally(() => {
+        if (mounted.current) refresh();
+      });
+  }, [visible, offer, generation, namespace, refresh, loading]);
+  if (!visible || !offer || (offer === 'automatic' && !needsAttention)) return null;
   function enable() {
     if (offer === 'settings') return native.openNotificationSettings();
     if (offer === 'choose' || !namespace) return openSettings();
@@ -65,7 +79,7 @@ export function NotificationOffer({
         icon={X}
         iconOnly
         tone="subtle"
-        disabled={busy}
+        disabled={busy || loading}
         onPress={() => run(() => native.deferNotifications(generation))}
       />
     </View>

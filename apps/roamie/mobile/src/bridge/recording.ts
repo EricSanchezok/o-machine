@@ -6,6 +6,8 @@ import type { AudioState } from './types';
 
 const warningMs = 10_000;
 type CaptureProgress = Pick<AudioState, 'elapsedMs' | 'limitMs'>;
+type RecordingProgress = Pick<AudioState, 'recordingId' | 'elapsedMs' | 'limitMs'>;
+type RecordingEvent = Pick<AudioState, 'recordingId' | 'interruptedRecording' | 'error'>;
 
 // Both devices count accepted samples. A permission dialog, cold provider or
 // suspended JS thread cannot spend time from the recording allowance.
@@ -19,4 +21,16 @@ export function recordingTime({ elapsedMs, limitMs }: CaptureProgress) {
     : Math.floor(Math.min(elapsedMs, limitMs) / 1000);
   const duration = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
   return { countdown, finished, seconds, duration };
+}
+
+// Ignore snapshots still belonging to an earlier recording or hands-free call.
+export function activeRecordingTime(audio: RecordingProgress, recordingId: string | null) {
+  if (!recordingId || audio.recordingId !== recordingId) return null;
+  return recordingTime(audio);
+}
+
+// Cancel only when the interruption or error belongs to the active recording.
+export function shouldCancelRecording(event: RecordingEvent, recordingId: string) {
+  if (event.interruptedRecording) return event.interruptedRecording === recordingId;
+  return !!event.error && event.recordingId === recordingId;
 }

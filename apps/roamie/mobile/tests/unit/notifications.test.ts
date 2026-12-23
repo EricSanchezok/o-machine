@@ -11,6 +11,7 @@ import {
   notificationOffer,
   notificationOptions,
   notificationRefreshAt,
+  notificationRefreshDelay,
   toggleBot,
 } from '../../src/bridge/notifications';
 
@@ -184,6 +185,28 @@ test('a local grant cannot advertise delivery through a replacement relay or off
   value.offline = false;
   value.distributors = [];
   assert.equal(notificationOptions(value).message, 'notificationNoChannel');
+});
+
+test('undetermined OS permission never advertises a registered device as ready', () => {
+  const value = directory();
+  value.automatic = ['apns'];
+  value.permission = 'undetermined';
+  value.device.namespace = 'push';
+  value.device.provider = 'apns';
+  value.device.registration = 'registered';
+  const view = notificationOptions(value);
+  assert.equal(view.registered, false);
+  assert.equal(view.needsSettings, false);
+  assert.equal(view.message, 'notificationRenew');
+  assert.equal(notificationOffer(value, Date.now(), view), 'retry');
+});
+
+test('refresh delays clamp multi-day waits and apply a backoff floor when overdue', () => {
+  const now = 100_000;
+  assert.equal(notificationRefreshDelay(now + 2_000, now), 2_100);
+  assert.equal(notificationRefreshDelay(now + 10 * 86_400_000, now), 3 * 86_400_000 + 100);
+  assert.equal(notificationRefreshDelay(now, now), 500);
+  assert.equal(notificationRefreshDelay(now - 5_000, now), 500);
 });
 
 test('quiet hours wrap independently and subscriptions use stable Bot IDs', () => {

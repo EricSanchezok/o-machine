@@ -9,6 +9,7 @@ import {
   type NotificationDirectory,
   type NotificationPreferences,
   notificationRefreshAt,
+  notificationRefreshDelay,
 } from './notifications';
 import { useResource } from './operations';
 
@@ -30,12 +31,13 @@ export function useNotifications(generation: string) {
     };
   }, [refresh]);
   const refreshAt = value && notificationRefreshAt(value);
+  // Depend on the latest snapshot too so clamped (>3d) or early monotonic
+  // wakeups re-arm when refresh returns the same deadline timestamp.
   useEffect(() => {
-    if (refreshAt == null) return;
-    const delay = Math.max(0, refreshAt - Date.now());
-    const timer = setTimeout(refresh, Math.min(3 * 86_400_000, delay) + 100);
+    if (!value || refreshAt == null) return;
+    const timer = setTimeout(refresh, notificationRefreshDelay(refreshAt));
     return () => clearTimeout(timer);
-  }, [refresh, refreshAt]);
+  }, [refresh, refreshAt, value]);
   async function save(preferences: NotificationPreferences) {
     await native.updateNotificationPreferences(generation, JSON.stringify(preferences));
     refresh();

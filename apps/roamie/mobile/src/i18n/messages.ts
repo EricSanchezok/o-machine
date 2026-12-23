@@ -281,9 +281,8 @@ export const messages = {
   ],
   dictate: ['Dictate a message', '语音转文字'],
   voiceNote: ['Voice message', '语音消息'],
-  record: ['Start recording', '开始录音'],
   sendRecording: ['Send recording', '发送录音'],
-  release: ['Release to send · Slide up to cancel', '松开发送 · 上滑取消'],
+  release: ['Release to send · Slide away to cancel', '松开发送 · 滑开取消'],
   releaseCancel: ['Release to cancel', '松开取消'],
   voiceMode: ['Voice input', '语音输入'],
   listening: ['Listening', '我在听'],
@@ -321,10 +320,10 @@ export const messages = {
   recordingRemaining: ['{count}s left', '还剩 {count} 秒'],
   utteranceRemaining: ['This turn · {count}s left', '本段还剩 {count} 秒'],
   recordingStopped: ['Recorded · {duration}', '已录完 · {duration}'],
-  trySpeakingAgain: ['I missed that. Please say it again.', '没听清，请再说一次'],
+  trySpeakingAgain: ['I missed that. Please say it again.', '没听清，请再说一次。'],
   readAloudMissed: [
     'Couldn’t play the reply. It’s in the chat.',
-    '这条回复没能朗读，可以在对话里查看',
+    '这条回复没能朗读，可以在对话里查看。',
   ],
   preparingVoice: ['Getting ready to speak…', '准备回答…'],
   recordingHint: [
@@ -338,10 +337,6 @@ export const messages = {
   recordingAudioNotice: [
     'Record up to 30 seconds. Send the original audio to this conversation.',
     '最多录制 30 秒。发送后，对话里会保留原声录音。',
-  ],
-  recordingShortcut: [
-    'You can also hold the microphone in the chat. Release to send or slide up to cancel.',
-    '也可以在对话里按住麦克风说话，松开发送，上滑取消。',
   ],
   sendDictation: ['Transcribe and send', '转文字并发送'],
   enableMicrophone: ['Allow microphone access', '允许使用麦克风'],
@@ -625,7 +620,7 @@ export const messages = {
     '还未收到确认。请检查系统通知权限，然后重试。',
   ],
   notificationUncertain: [
-    'No response from the relay yet. We’ll keep checking for a confirmation.',
+    'No response from the notification service yet. We’ll keep checking for a confirmation.',
     '暂时联系不上推送服务，正在等候确认。',
   ],
   notificationDisableFirst: [
@@ -716,10 +711,7 @@ export const messages = {
   ],
 
   // Recording and attachment errors
-  recordingNotReady: [
-    'Recording hadn’t started. Hold a little longer and try again.',
-    '录音还没开始，请再按住久一点。',
-  ],
+  recordingNotReady: ['Recording hadn’t started. Try again.', '录音还没开始，请再试一次。'],
   audioEmpty: ['No speech detected. Try recording again.', '没有检测到说话声，请重新录音。'],
   invalidMedia: ['Check the file size and format, then try again.', '请检查文件大小和格式后重试。'],
   mediaTooLarge: [

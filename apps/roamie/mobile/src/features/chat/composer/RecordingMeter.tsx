@@ -7,7 +7,7 @@ import { View } from 'react-native';
 import Svg, { Path } from 'react-native-svg';
 import { useAudio } from '../../../bridge/audio';
 import { native } from '../../../bridge/client';
-import { recordingTime } from '../../../bridge/recording';
+import { activeRecordingTime } from '../../../bridge/recording';
 import { Text } from '../../../design/primitives/Text';
 import { useTheme } from '../../../design/Theme';
 import { size, space } from '../../../design/tokens';
@@ -26,11 +26,18 @@ function waveform(levels: readonly number[]) {
 }
 
 // Only this small subtree subscribes to the meter. Keep raw PCM off the JS queue.
-export function RecordingMeter({ cancelling }: { cancelling: boolean }) {
+export function RecordingMeter({
+  recordingId,
+  cancelling,
+}: {
+  recordingId: string | null;
+  cancelling: boolean;
+}) {
   const { t } = useLanguage();
   const { colors, reduceMotion } = useTheme();
   const audio = useAudio();
-  const time = audio.recordingId ? recordingTime(audio) : null;
+  const matched = recordingId !== null && audio.recordingId === recordingId;
+  const time = activeRecordingTime(audio, recordingId);
   const [levels, setLevels] = useState<number[]>([]);
   const { elapsedMs, level } = audio;
   const countdown = !!time?.countdown;
@@ -39,10 +46,10 @@ export function RecordingMeter({ cancelling }: { cancelling: boolean }) {
     if (countdown || finished) native.touchFeedback('threshold');
   }, [countdown, finished]);
   useEffect(() => {
-    if (elapsedMs && !finished && !reduceMotion) {
+    if (matched && elapsedMs !== undefined && !finished && !reduceMotion) {
       setLevels((history) => [...history.slice(1 - barCount), level]);
     }
-  }, [elapsedMs, level, finished, reduceMotion]);
+  }, [matched, elapsedMs, level, finished, reduceMotion]);
 
   const warning = countdown || cancelling;
   return (
@@ -63,9 +70,7 @@ export function RecordingMeter({ cancelling }: { cancelling: boolean }) {
         testID={
           finished ? 'recording-finished' : countdown ? 'recording-countdown' : 'recording-time'
         }
-        accessibilityLabel={
-          time?.countdown ? t('recordingRemaining', { count: time.seconds }) : undefined
-        }
+        accessibilityLiveRegion={countdown || finished ? 'polite' : 'none'}
         numberOfLines={1}
         style={{ fontVariant: ['tabular-nums'], flexShrink: 1 }}
       >
