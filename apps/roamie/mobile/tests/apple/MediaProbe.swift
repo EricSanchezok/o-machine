@@ -10,6 +10,7 @@ import o_machine_roamie_ffi
 @main
 struct MediaProbe {
     static func main() async throws {
+        checkPhotoDisplay()
         let manager = FileManager.default
         let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? manager.removeItem(at: root) }
@@ -141,6 +142,32 @@ struct MediaProbe {
         try partial.write(offset: 0, totalBytes: total, bytes: content.prefix(3))
         try expectRejected { try partial.finish() }
         print("Streaming upload and complete, out-of-order and truncated previews passed")
+    }
+
+    static func checkPhotoDisplay() {
+        let tile = ["generation": "1", "kind": "blob", "id": "photo", "rendition": "thumbnail"]
+        var renewed = tile
+        renewed["generation"] = "2"
+        precondition(canKeepDisplayedPhoto(tile, tile))
+        precondition(!canKeepDisplayedPhoto(tile, renewed))
+        for rendition in ["thumbnail", "viewer", "original"] {
+            var before = tile
+            before["displayPairing"] = "a"
+            before["rendition"] = rendition
+            var after = before
+            after["generation"] = "2"
+            precondition(canKeepDisplayedPhoto(before, after) == (rendition != "original"))
+            precondition(!canKeepDisplayedPhoto(before, nil))
+            var replaced = after
+            replaced["displayPairing"] = "b"
+            precondition(!canKeepDisplayedPhoto(before, replaced))
+            replaced = after
+            replaced["id"] = "other"
+            precondition(!canKeepDisplayedPhoto(before, replaced))
+            before["kind"] = "local"
+            after["kind"] = "local"
+            precondition(!canKeepDisplayedPhoto(before, after))
+        }
     }
 
     static func checkOriginals(in root: URL, media: PrivateMedia) async throws {

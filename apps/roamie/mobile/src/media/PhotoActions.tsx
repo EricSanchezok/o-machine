@@ -15,14 +15,14 @@ import Animated, { FadeInDown } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { native } from '../bridge/client';
 import { useCommand } from '../bridge/operations';
-import type { Photo } from '../bridge/photo';
+import { NativePhoto, type Photo } from '../bridge/photo';
 import type { Glyph } from '../design/glyphs';
 import { Action } from '../design/primitives/Action';
 import { OverlayBackdrop } from '../design/primitives/Overlay';
 import { useTheme } from '../design/Theme';
 import { motion, radius, size, space } from '../design/tokens';
 import { useLanguage } from '../i18n/Language';
-import { PhotoTile } from './PhotoTile';
+import type { StripPhoto } from './photoPages';
 
 export type PhotoAction = {
   label: string;
@@ -33,15 +33,15 @@ export type PhotoAction = {
 
 // Limit the strip to nearby, cache-only previews even in a large album.
 export function PhotoStrip({
-  photos,
-  available,
+  thumbnails,
+  total,
   hasMore,
   loadingMore,
   index,
   move,
 }: {
-  photos: Photo[];
-  available: readonly number[];
+  thumbnails: StripPhoto[];
+  total: number;
   hasMore?: boolean;
   loadingMore?: boolean;
   index: number;
@@ -52,8 +52,9 @@ export function PhotoStrip({
   const insets = useSafeAreaInsets();
   const { t } = useLanguage();
   const usable = width - (space.regular + Math.max(insets.left, insets.right)) * 2;
-  const count = Math.max(1, Math.min(5, Math.floor(usable / size.action) - 2));
-  const first = Math.max(0, Math.min(photos.length - count, index - Math.floor(count / 2)));
+  const count = Math.max(1, Math.min(thumbnails.length, Math.floor(usable / size.action) - 2));
+  const offset = index - thumbnails[0].index;
+  const first = Math.max(0, Math.min(thumbnails.length - count, offset - Math.floor(count / 2)));
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }}>
       <Action
@@ -65,13 +66,12 @@ export function PhotoStrip({
         disabled={index === 0}
         onPress={() => move(index - 1)}
       />
-      {photos.slice(first, first + count).map((photo, offset) => {
-        const position = first + offset;
+      {thumbnails.slice(first, first + count).map(({ index: position, source, key }) => {
         const active = position === index;
         const edge = active ? size.action - space.small : size.miniPhoto;
         return (
           <Action
-            key={`${position}/${photo.id}`}
+            key={key}
             iconOnly
             tone="viewer"
             style={{ backgroundColor: undefined, width: size.action }}
@@ -79,26 +79,27 @@ export function PhotoStrip({
             label={
               hasMore
                 ? t('photoIndex', { index: position + 1 })
-                : t('photoPosition', { index: position + 1, total: photos.length })
+                : t('photoPosition', { index: position + 1, total: total })
             }
             onPress={() => move(position)}
           >
-            <View style={{ opacity: active ? 1 : 0.6 }}>
-              {available.includes(position) ? (
-                <PhotoTile photo={photo} square={edge} />
+            <View
+              pointerEvents="none"
+              style={{
+                width: edge,
+                height: edge,
+                opacity: active ? 1 : 0.6,
+                borderRadius: radius.small,
+                overflow: 'hidden',
+                backgroundColor: colors.viewerAction,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              {source ? (
+                <NativePhoto style={StyleSheet.absoluteFill} source={source} />
               ) : (
-                <View
-                  style={{
-                    width: edge,
-                    height: edge,
-                    borderRadius: radius.small,
-                    backgroundColor: colors.viewerAction,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <ImageIcon size={size.smallIcon} color={colors.viewerInk} />
-                </View>
+                <ImageIcon size={size.smallIcon} color={colors.viewerInk} />
               )}
             </View>
           </Action>
@@ -110,8 +111,8 @@ export function PhotoStrip({
         iconOnly
         insetIcon
         tone="viewer"
-        disabled={index + 1 >= photos.length}
-        busy={loadingMore && index + 1 >= photos.length}
+        disabled={index + 1 >= total}
+        busy={loadingMore && index + 1 >= total}
         onPress={() => move(index + 1)}
       />
     </View>

@@ -19,6 +19,22 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+// Display continuity never grants a read. Drafts belong to one generation.
+// Only the open viewer receives a credential-specific pairing for verified blobs.
+internal fun canKeepDisplayedPhoto(previous: Map<String, String>?, source: Map<String, String>?): Boolean {
+    val pairing = source?.get("displayPairing")
+    if (previous == null || source == null || previous["id"] != source["id"] ||
+        previous["kind"] != source["kind"] || previous["rendition"] != source["rendition"] ||
+        previous["displayPairing"] != pairing
+    ) return false
+    val samePairing = !pairing.isNullOrEmpty() && source["kind"] == "blob"
+    return when (source["rendition"]) {
+        "thumbnail" -> samePairing || previous["generation"] == source["generation"]
+        "viewer" -> samePairing
+        else -> false
+    }
+}
+
 /** Only dimensions and a request ID leave this view. Attaching again rechecks the
  * generation and the current cache instead of retaining a private bitmap. */
 class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
@@ -45,14 +61,8 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
         } else {
             ImageView.ScaleType.CENTER_CROP
         }
-        // A change of download permission replaces the loader for future
-        // attachments, but the displayed thumbnail already belongs to this tile.
         val displayed = (image.drawable as? BitmapDrawable)?.bitmap
-        if (displayed != null && source?.get("rendition") == "thumbnail" &&
-            previous?.get("rendition") == "thumbnail" &&
-            source["generation"] == previous["generation"] && source["kind"] == previous["kind"] &&
-            source["id"] == previous["id"]
-        ) {
+        if (isAttachedToWindow && displayed != null && canKeepDisplayedPhoto(previous, source)) {
             report(displayed)
             return
         }

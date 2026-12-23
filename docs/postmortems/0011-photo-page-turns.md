@@ -21,3 +21,5 @@ The selected index was part of the React key for the whole gesture surface. Comp
 ## Guardrails
 
 [Window tests](../../apps/roamie/mobile/tests/unit/photoPages.test.ts) exercise retained neighbors, bounded ownership, stale completions and replacement sessions. The [viewer](../../apps/roamie/mobile/src/media/PhotoViewer.tsx) scrolls across stable page coordinates and keeps cached pixels under the selected read. [Gesture tests](../../apps/roamie/mobile/tests/unit/gestures.test.ts) check the independent geometry.
+
+A later [reconnection test](../../apps/roamie/mobile/tests/e2e/android_viewer_reconnect.py) found another way to discard the same mounted page. A network change renewed the read generation while a photo remained open. The [display lifetime](../decisions/0094-mobile-viewer-lifetime.md) now follows the pairing for attached derivatives. The route captures its session before publishing the overlay to the window. The test samples the photo and selected thumbnail independently during the transition.

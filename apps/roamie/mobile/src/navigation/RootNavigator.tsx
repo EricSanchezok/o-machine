@@ -8,6 +8,7 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -17,7 +18,7 @@ import { native } from '../bridge/client';
 import { failureCode, failureTitle } from '../bridge/failure';
 import { connectedHome, isSelectableMachine } from '../bridge/home';
 import { ReportFailure, useCommand } from '../bridge/operations';
-import { AutomaticPhotoSession } from '../bridge/photo';
+import { PhotoSessionContext } from '../bridge/photo';
 import { serviceKind } from '../bridge/services';
 import type { ActiveHome, Bot, DevicePreferences, Home, SavePreference } from '../bridge/types';
 import { DialogContext, useDialogHost } from '../design/primitives/Dialog';
@@ -318,6 +319,10 @@ function ConversationNavigator({
     home.machine.control &&
     home.session.environment.network !== 'offline' &&
     home.session.environment.data === 'connected';
+  const photoSession = useMemo(
+    () => ({ pairing: home.active, generation, allowAutomatic: allowPhotoDownloads }),
+    [home.active, generation, allowPhotoDownloads],
+  );
   const open = useCallback((next: Route) => {
     Keyboard.dismiss();
     setMenu(false);
@@ -511,9 +516,7 @@ function ConversationNavigator({
 
   return (
     <>
-      <AutomaticPhotoSession.Provider
-        value={allowPhotoDownloads ? home.session.generation : undefined}
-      >
+      <PhotoSessionContext.Provider value={photoSession}>
         <RouteActive.Provider value={!sharing && !menu}>
           <RetainedPage selected={!route}>
             <ChatScreen
@@ -550,7 +553,7 @@ function ConversationNavigator({
           {/* Keep the open conversation and staged attachments alive until the share resolves. */}
           {screen()}
         </RouteActive.Provider>
-      </AutomaticPhotoSession.Provider>
+      </PhotoSessionContext.Provider>
       {sharing && (
         <ShareScreen
           key={entry.id}

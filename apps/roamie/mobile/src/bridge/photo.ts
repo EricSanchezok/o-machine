@@ -6,9 +6,10 @@ import { requireNativeView } from 'expo';
 import { createContext } from 'react';
 import type { NativeSyntheticEvent, ViewProps } from 'react-native';
 
-// Only this live session may authorize automatic photo reads. Explicit
-// viewer and file actions use their own bounded native requests.
-export const AutomaticPhotoSession = createContext<string | undefined>(undefined);
+// A pairing scopes mounted views. Network changes renew the session generation.
+// Only this generation may start new work, even if the picture is still visible.
+export type PhotoSession = { pairing: string; generation: string; allowAutomatic: boolean };
+export const PhotoSessionContext = createContext<PhotoSession | undefined>(undefined);
 
 export type PhotoIdentity = {
   generation: string;
@@ -19,19 +20,21 @@ export type PhotoIdentity = {
 export type Photo = PhotoIdentity & { name: string; mime: string };
 
 // Rendering, network permission and request identity are independent.
-// Native thumbs may keep their bitmap as permission changes in the same session.
+// displayPairing scopes visible derivatives inside the viewer only. It cannot
+// authorize a read. All loaders require the live generation.
+type DisplayRequest = { requestId: string; displayPairing?: string };
 export type ThumbnailPolicy = 'cacheOnly' | 'derived' | 'allowOriginal';
-export type ThumbnailRequest = PhotoIdentity & {
-  requestId: string;
-  rendition: 'thumbnail';
-  fit: 'cover' | 'contain';
-  thumbnailPolicy: ThumbnailPolicy;
-};
-export type LargePhotoRequest = Photo & {
-  requestId: string;
-  rendition: 'viewer' | 'original';
-  fit: 'contain';
-};
+export type ThumbnailRequest = PhotoIdentity &
+  DisplayRequest & {
+    rendition: 'thumbnail';
+    fit: 'cover' | 'contain';
+    thumbnailPolicy: ThumbnailPolicy;
+  };
+export type LargePhotoRequest = Photo &
+  DisplayRequest & {
+    rendition: 'viewer' | 'original';
+    fit: 'contain';
+  };
 export type PhotoSource = ThumbnailRequest | LargePhotoRequest;
 
 export type PhotoLoad = { width: number; height: number; requestId: string };

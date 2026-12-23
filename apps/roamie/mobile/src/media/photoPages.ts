@@ -6,6 +6,7 @@ import type {
   LargePhotoRequest,
   Photo,
   PhotoLoad,
+  PhotoSession,
   PhotoSource,
   ThumbnailRequest,
 } from '../bridge/photo';
@@ -49,8 +50,15 @@ function thumbnailAccess(page: Page, active: boolean): Page {
 
 function requestLarge(page: Page, photo: Photo, rendition: LargePhotoRequest['rendition']): Page {
   const revision = page.revision + 1;
+  const { generation, kind, id, mime, name } = photo;
+  const { displayPairing } = page.thumbnail;
   const request: LargePhotoRequest = {
-    ...photo,
+    generation,
+    kind,
+    id,
+    mime,
+    name,
+    ...(rendition === 'viewer' && displayPairing ? { displayPairing } : {}),
     rendition,
     fit: 'contain',
     requestId: String(revision),
@@ -60,32 +68,52 @@ function requestLarge(page: Page, photo: Photo, rendition: LargePhotoRequest['re
     : { ...page, revision, original: request, originalSize: undefined };
 }
 
+// A mounted page has two lifetimes. Only a confirmed blob can stay visible
+// through a path change on the same pairing. Give every read a fresh identity.
+function bindPage(
+  previous: Page[],
+  photo: Photo,
+  index: number,
+  active: boolean,
+  session?: Pick<PhotoSession, 'generation' | 'pairing'>,
+): Page {
+  const { generation, kind, id } = photo;
+  const displayPairing =
+    kind === 'blob' && session?.generation === generation ? session.pairing : undefined;
+  const owner = displayPairing ? `pairing:${displayPairing}` : `session:${generation}`;
+  const key = JSON.stringify([owner, kind, id, index]);
+  const mounted = previous.find((page) => page.key === key);
+  if (mounted?.thumbnail.generation === generation) return mounted;
+
+  const revision = mounted ? mounted.revision + 1 : 0;
+  const thumbnail: ThumbnailRequest = {
+    generation,
+    kind,
+    id,
+    ...(displayPairing ? { displayPairing } : {}),
+    rendition: 'thumbnail',
+    thumbnailPolicy: 'cacheOnly',
+    fit: 'contain',
+    requestId: String(revision),
+  };
+  const page: Page = { key, index, revision, thumbnail };
+  if (hasSize(mounted?.thumbnailSize)) page.thumbnailSize = mounted.thumbnailSize;
+  if (!active || !hasSize(mounted?.viewerSize)) return page;
+  return { ...requestLarge(page, photo, 'viewer'), viewerSize: mounted.viewerSize };
+}
+
 // Keep at most five thumbnails, two completed neighbors and the selected viewer.
-export function photoPages(photos: Photo[], index: number, previous: Page[] = []): Page[] {
+export function photoPages(
+  photos: Photo[],
+  index: number,
+  previous: Page[] = [],
+  session?: Pick<PhotoSession, 'generation' | 'pairing'>,
+): Page[] {
   const first = Math.max(0, Math.min(index - 2, photos.length - 5));
   const pages = photos.slice(first, first + 5).map((photo, offset) => {
     const position = first + offset;
-    const { generation, kind, id } = photo;
-    const key = JSON.stringify([generation, kind, id, position]);
-    const cached = previous.find((page) => page.key === key);
     const active = position === index;
-    const page = thumbnailAccess(
-      cached ?? {
-        key,
-        index: position,
-        revision: 0,
-        thumbnail: {
-          generation,
-          kind,
-          id,
-          rendition: 'thumbnail',
-          thumbnailPolicy: 'cacheOnly',
-          fit: 'contain',
-          requestId: '0',
-        },
-      },
-      active,
-    );
+    const page = thumbnailAccess(bindPage(previous, photo, position, active, session), active);
     if (active) return page.viewer ? page : requestLarge(page, photo, 'viewer');
     if (page.viewer && (!hasSize(page.viewerSize) || Math.abs(position - index) > 1)) {
       return {
@@ -101,6 +129,19 @@ export function photoPages(photos: Photo[], index: number, previous: Page[] = []
   return pages.length === previous.length && pages.every((page, i) => page === previous[i])
     ? previous
     : pages;
+}
+
+export type StripPhoto = { key: string; index: number; source?: ThumbnailRequest };
+
+// The filmstrip shares the mounted pages. It never upgrades a cache miss.
+export function stripThumbnails(pages: Page[]): StripPhoto[] {
+  return pages.map(({ key, index, thumbnail, thumbnailSize }) => ({
+    key,
+    index,
+    source: hasSize(thumbnailSize)
+      ? { ...thumbnail, fit: 'cover', thumbnailPolicy: 'cacheOnly' }
+      : undefined,
+  }));
 }
 
 // Retry the exact failed read. A concurrent thumbnail completion can replace

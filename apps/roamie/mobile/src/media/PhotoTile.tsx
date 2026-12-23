@@ -8,9 +8,9 @@ import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ActivityIndicator, Dimensions, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, withTiming } from 'react-native-reanimated';
 import {
-  AutomaticPhotoSession,
   NativePhoto,
   type Photo,
+  PhotoSessionContext,
   type ThumbnailPolicy,
 } from '../bridge/photo';
 import { Action, type ActionAlternatives } from '../design/primitives/Action';
@@ -53,9 +53,10 @@ export function PhotoTile({
   const tileRef = useRef<View>(null);
   const active = useContext(RouteActive);
   const covered = useContext(PageCovered);
-  const downloadSession = useContext(AutomaticPhotoSession);
+  const session = useContext(PhotoSessionContext);
   const eligible =
-    photo.generation === downloadSession &&
+    session?.allowAutomatic === true &&
+    photo.generation === session.generation &&
     inViewport &&
     active &&
     !covered &&

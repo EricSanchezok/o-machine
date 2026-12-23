@@ -5,7 +5,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Photo } from '../../src/bridge/photo';
-import { loadedPage, photoPages, requestOriginal, retryViewer } from '../../src/media/photoPages';
+import {
+  loadedPage,
+  photoPages,
+  requestOriginal,
+  retryViewer,
+  stripThumbnails,
+} from '../../src/media/photoPages';
 
 const pictures: Photo[] = Array.from({ length: 10 }, (_, i) => ({
   generation: '1',
@@ -174,4 +180,75 @@ test('changing thumbnail eligibility never changes its fit or authorizes an adja
   assert.equal(moved[0].thumbnail.thumbnailPolicy, 'cacheOnly');
   assert.ok(active[0].viewer);
   assert.equal(requestOriginal(moved, active[0].viewer), moved);
+});
+
+test('a path change keeps the displayed blob but replaces requests and drops originals', () => {
+  const session = { generation: '1', pairing: 'a' };
+  let pages = photoPages(pictures, 0, [], session);
+  const { thumbnail, viewer } = pages[0];
+  assert.ok(viewer);
+  pages = loadedPage(pages, thumbnail, { ...extent, requestId: thumbnail.requestId });
+  pages = loadedPage(pages, viewer, { ...extent, requestId: viewer.requestId });
+  pages = requestOriginal(pages, viewer);
+  assert.ok(pages[0].original);
+  const renewed = pictures.map((photo) => ({ ...photo, generation: '2' }));
+  const resumed = photoPages(renewed, 0, pages, { generation: '2', pairing: 'a' });
+  const current = resumed[0];
+  assert.equal(current.key, pages[0].key);
+  assert.equal(current.thumbnail.displayPairing, 'a');
+  assert.deepEqual(current.thumbnailSize, extent);
+  assert.equal(current.thumbnail.generation, '2');
+  assert.notEqual(current.thumbnail.requestId, thumbnail.requestId);
+  assert.equal(current.viewer?.displayPairing, 'a');
+  assert.equal(current.viewer?.generation, '2');
+  assert.notEqual(current.viewer?.requestId, viewer.requestId);
+  assert.deepEqual(current.viewerSize, extent);
+  assert.equal(current.original, undefined);
+  const strip = stripThumbnails(resumed);
+  assert.equal(strip[0].key, current.key);
+  assert.equal(strip[0].source?.generation, '2');
+  assert.equal(strip[0].source?.displayPairing, 'a');
+  assert.equal(strip[0].source?.thumbnailPolicy, 'cacheOnly');
+  assert.equal(strip[0].source?.fit, 'cover');
+  assert.equal(strip[1].source, undefined);
+  assert.equal(
+    loadedPage(resumed, viewer, { requestId: viewer.requestId, width: 0, height: 0 }),
+    resumed,
+  );
+  assert.equal(
+    loadedPage(resumed, current.thumbnail, { requestId: thumbnail.requestId, width: 0, height: 0 }),
+    resumed,
+  );
+  for (const other of [{ generation: '2', pairing: 'b' }, session, undefined]) {
+    const replaced = photoPages(renewed, 0, resumed, other);
+    assert.notEqual(replaced[0].key, current.key);
+    assert.equal(replaced[0].thumbnailSize, undefined);
+    assert.equal(replaced[0].viewerSize, undefined);
+  }
+});
+
+test('reconnect retries an incomplete viewer and never keeps a local draft or warms a neighbor', () => {
+  const before = { generation: '1', pairing: 'a' };
+  const after = { generation: '2', pairing: 'a' };
+  const photos = pictures.map((photo, i) =>
+    i === 1 ? { ...photo, kind: 'local' as const } : photo,
+  );
+  const start = photoPages(photos, 0, [], before);
+  const previous = start[0].viewer;
+  assert.ok(previous);
+  const failed = loadedPage(start, previous, {
+    requestId: previous.requestId,
+    width: 0,
+    height: 0,
+  });
+  const renewed = photos.map((photo) => ({ ...photo, generation: '2' }));
+  const pages = photoPages(renewed, 0, failed, after);
+  assert.equal(pages[0].key, start[0].key);
+  assert.notEqual(pages[0].viewer?.requestId, previous.requestId);
+  assert.equal(pages[0].viewerSize, undefined);
+  assert.equal(retryViewer(pages, previous), pages);
+  assert.notEqual(pages[1].key, start[1].key);
+  assert.equal(pages[1].thumbnail.displayPairing, undefined);
+  assert.equal(pages.filter((page) => page.viewer).length, 1);
+  assert.ok(pages.every((page) => page.thumbnail.thumbnailPolicy === 'cacheOnly'));
 });

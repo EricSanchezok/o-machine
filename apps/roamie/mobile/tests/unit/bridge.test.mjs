@@ -127,10 +127,14 @@ for (const [platform, source] of [
       source,
       /View\(NativePhotoView.*\)\s*\{[^{}]+Events\("onPhotoLoad"\)\s*Prop\("source"\)/,
     );
+    const display = platform === 'ios' ? read(root + 'ios/Media/PhotoDisplay.swift') : '';
     const keys = new Set(
-      [...(source + view).matchAll(/source\?(?:\.get\(|\[)"(\w+)"/g)].map((match) => match[1]),
+      [...(source + view + display).matchAll(/source\?(?:\.get\(|\[)"(\w+)"/g)].map(
+        (match) => match[1],
+      ),
     );
     assert.deepEqual([...keys].sort(), [
+      'displayPairing',
       'fit',
       'generation',
       'id',

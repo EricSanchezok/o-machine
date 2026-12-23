@@ -19,12 +19,7 @@ class NativePhotoView: ExpoView {
         self.source = source
         self.load = load
         image.contentMode = source?["fit"] == "contain" ? .scaleAspectFit : .scaleAspectFill
-        // A permission change only replaces the loader for future attachments.
-        // Never carry a displayed image across a change of session or photo.
-        if let displayed = image.image, let source, let previous,
-           source["rendition"] == "thumbnail", previous["rendition"] == "thumbnail",
-           source["generation"] == previous["generation"], source["kind"] == previous["kind"],
-           source["id"] == previous["id"] {
+        if window != nil, let displayed = image.image, canKeepDisplayedPhoto(previous, source) {
             report(displayed)
             return
         }

@@ -70,6 +70,8 @@ Open the library from the main editor's attachment menu to add a selection direc
 
 The [native photo contract](src/bridge/photo.ts) separates rendition, fit, thumbnail read policy and request ID. Use `cacheOnly` for idle thumbnails, `derived` for visible library tiles and a selected image missing its placeholder, and `allowOriginal` only for a visible chat tile eligible for the bounded legacy fallback. The [viewer window](src/media/photoPages.ts) retains up to five thumbnails and completed adjacent views. An adjacent button step slides on the UI thread. A completed swipe, a longer jump and reduced motion all settle directly. Retrying replaces the failed request even if a thumbnail also arrived. The conversation and library supply their own actions.
 
+The viewer takes the photo session from its owning route before rendering in the window overlay. A path change renews requests, including ones that previously failed. The active image and its strip can [keep displayed derivatives](../../../docs/decisions/0094-mobile-viewer-lifetime.md) for the same confirmed blob on the same pairing. Leaving that view releases its bitmap. A new pairing never inherits a display or request.
+
 For a Bot rename, hold the proposed text locally. After opening the conversation, only observations from that Bot can update its title. If another device changes it, review the new name before saving the draft or choose the latest name. The existing OMS rename operation has no conditional write, so a concurrent change during dispatch can still win. Permanent closure remains in effect across retries.
 
 In a [Bot conversation](../../../docs/decisions/0071-roamie-bot-conversations.md), tap input text to reveal actions. Reuse plain text from this device only in an empty editor. In messages delegated by the main conversation or another Bot, a compact attachment label stands in for a parenthesized blob reference. A caption can omit the label if it accompanies that exact picture. Tapping the input reveals the original text. Copy always preserves it. The Bot's reply offers copy and native share actions. Preserve partial or failed preview markers until the final message replaces the preview.
@@ -206,6 +208,14 @@ adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.Repl
 
 Run `npm run build:apk` here from a POSIX shell with Java 17, Node 22 and `ANDROID_HOME` set. This command finishes both Rust libraries and the matching UniFFI bindings before generating the Android project, assembling the release variant and verifying the APK. The [Android build settings](plugins/android-build.json) keep Expo and cargo-ndk on the same supported architectures. The same file defines the minimum Android version, required permissions and [permission exclusions](https://docs.expo.dev/guides/permissions/). Override the NDK location with `ANDROID_NDK_HOME` if necessary.
 
+If Gradle reports Java heap exhaustion in `packageRelease` after the native build, retry the packaging step with a larger per-build heap on a machine with sufficient memory.
+
+```sh
+(cd android && NODE_ENV=production ./gradlew --no-daemon --max-workers=4 \
+  '-Dorg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=512m' :app:assembleRelease)
+npm run verify:apk
+```
+
 [APK verification](../scripts/verify-android-apk.mjs) checks the package, build variant, minimum API, merged permissions, launcher and notification densities, both splash appearances, APK signature, bundled release JS, exact ABI set and [16 KB alignment](https://developer.android.com/guide/practices/page-sizes). The [permission check](../scripts/android-permissions.mjs) compares both requested and declared permissions to the app baseline and the same provider catalog Gradle built. A debug overlay is restricted to debug packages. Rebuild the catalog with the intended distribution before checking an external APK. The Rust library in each ABI must equal the current native output byte for byte, allowing the NDK strip step. Release builds must exclude the developer overlay and legacy broad storage permissions. Debug builds can use the developer overlay. Rebuild native artifacts after changing Rust. Comparing an APK to an old native directory alone cannot detect source changes. This check does not validate a store signing identity. To inspect a single-ABI development build, use `npm run verify:apk -- --debug --abi arm64-v8a`.
 
 On a disposable, unpaired emulator, run `python3 tests/e2e/android_welcome.py --serial emulator-5554`. The [welcome test](tests/e2e/android_welcome.py) changes language and appearance, restarts the app, rejects a share, then opens an invalid link from settings. It restores both choices on success. Repeat at 320 dp with 150% text and on a current image. Record a cold start with the app in dark mode and the system in light mode. Check for a light flash and verify that selecting the system setting again clears the override on the next launch.
@@ -231,6 +241,12 @@ To exercise a long album, start at the empty main draft with 37–100 photos in 
 
 ```sh
 python3 tests/e2e/android_library.py --serial "$serial" --machine "$machine" --album Study-1.png Study-42.png 42
+```
+
+The [reconnection test](tests/e2e/android_viewer_reconnect.py) uses a dedicated portrait emulator with Wi-Fi enabled and airplane mode off. Display a synthetic, strongly colored photo in a multi-photo album with the controls and matching thumbnail visible. The test records the screen, briefly disables and restores networking, then uses FFmpeg to check every recorded frame for loss of color in the photo and selected thumbnail. Use a new private directory and synthetic content only.
+
+```sh
+python3 tests/e2e/android_viewer_reconnect.py --serial "$serial" --photo Study-6.png --artifacts "$capture_directory"
 ```
 
 Run the [gesture test](tests/e2e/android_chat_gestures.py) from a paired, portrait emulator with a synthetic conversation and an empty draft. Keep a short left-aligned answer and a small PNG or JPEG in view. Start with an empty media cache to check loading without scrolling. Pass the machine display name, exact answer and image filename. It checks cancellation, reply, focus after Back, both message menus, Tab inside the viewer and its nested actions, a photo quote, attachments, profile and return navigation. With a docked keyboard it also checks that replying reopens the keyboard after Back. A floating handwriting toolbar does not occupy the bottom inset. It does not submit a message. Supply a new private artifact directory to retain screenshots.
