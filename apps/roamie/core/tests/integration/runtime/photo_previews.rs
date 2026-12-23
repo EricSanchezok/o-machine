@@ -238,3 +238,62 @@ async fn preview_sizes_coalesce_independently_and_only_an_original_can_satisfy_e
     })
     .await
 }
+
+#[tokio::test]
+async fn concurrent_sizes_share_inspection_only_while_a_transfer_is_active() -> TestResult {
+    with_responses(async |connected| {
+        let id = upload_photo(&connected, 1400).await?;
+        let path = format!("{PATH_BLOBS}/{id}");
+        connected.next_reply(&path, Reply::Forward)?;
+        connected.next_reply(&path, Reply::Reject(StatusCode::FORBIDDEN))?;
+        let held = connected.hold_reply(&format!("{path}/previews/viewer"), Reply::Forward)?;
+        let handle = connected.session.clone();
+        let requested = id.clone();
+        let viewer = tokio::spawn(async move { handle.viewer_photo_preview(requested).await });
+        held.arrived.await?;
+        let session = &connected.session;
+        let small = session
+            .library_photo_thumbnail(id.clone())
+            .await?
+            .ok_or("missing thumbnail")?;
+        assert_eq!(image::load_from_memory(&small)?.width(), 384);
+        let _ = held.release.send(());
+        let large = viewer.await??.ok_or("missing viewer preview")?;
+        assert_eq!(image::load_from_memory(&large)?.width(), 1280);
+        assert_eq!(session.clear_media_cache().await?, 2);
+        assert_eq!(
+            session.library_photo_thumbnail(id).await,
+            Err(RuntimeError::PermissionDenied)
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_temporary_proxy_failure_preserves_the_photo_and_the_pairing() -> TestResult {
+    with_responses(async |connected| {
+        let id = upload_photo(&connected, 512).await?;
+        let path = format!("{PATH_BLOBS}/{id}");
+        let session = &connected.session;
+        let thumb = session.library_photo_thumbnail(id.clone()).await?;
+        assert!(thumb.is_some());
+        connected.next_reply(
+            &format!("{path}/previews/viewer"),
+            Reply::WithoutIdentity(StatusCode::SERVICE_UNAVAILABLE),
+        )?;
+        assert_eq!(
+            session.viewer_photo_preview(id.clone()).await,
+            Err(RuntimeError::Interrupted)
+        );
+        assert_eq!(session.cached_photo_thumbnail(id.clone()).await?, thumb);
+        connected.next_reply(&path, Reply::WithoutIdentity(StatusCode::BAD_GATEWAY))?;
+        assert_eq!(
+            session.viewer_photo_preview(id.clone()).await,
+            Err(RuntimeError::Interrupted)
+        );
+        assert!(session.viewer_photo_preview(id).await?.is_some());
+        Ok(())
+    })
+    .await
+}

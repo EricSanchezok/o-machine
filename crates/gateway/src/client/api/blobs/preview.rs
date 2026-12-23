@@ -8,11 +8,13 @@ use http::StatusCode;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG};
 use proto::{BlobId, event::BlobData, store::BlobMeta};
 
-use super::BlobsApi;
+use super::{
+    BlobsApi,
+    download::{MAX_TRANSFER, collect_download},
+};
 use crate::client::transport::HttpRequestSpec;
 use crate::client::{
     HttpPolicy, bearer_header_value, check_http_response, header_str, parse_profile_version_header,
-    verify_response_machine_id,
 };
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
@@ -52,13 +54,13 @@ impl BlobsApi<'_> {
                         kind.as_str()
                     ));
                     req.headers.insert(AUTHORIZATION, authorization);
-                    req.max_response_bytes = Some(kind.max_bytes());
-                    let response = transport.send_http(&base, req).await?;
-                    verify_response_machine_id(
-                        &response.headers,
-                        self.0.config.expected_machine_id.as_ref(),
-                    )?;
+                    let response = transport.open_http(&base, req, MAX_TRANSFER).await?;
+                    self.0
+                        .verify_response_machine_id(response.status, &response.headers)?;
                     let version = parse_profile_version_header(&response.headers);
+                    let response =
+                        collect_download(response, kind.max_bytes(), self.0.config.request_timeout)
+                            .await?;
                     let response = check_http_response(response)?;
                     if response.status == StatusCode::NO_CONTENT {
                         return Ok((None, version));

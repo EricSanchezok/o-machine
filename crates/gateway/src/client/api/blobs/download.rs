@@ -8,27 +8,51 @@
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use futures_util::{TryStreamExt as _, stream};
+use futures_util::stream;
 use http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use proto::BlobId;
 use proto::event::BlobData;
 use proto::store::BlobMeta;
 use sha2::{Digest as _, Sha256};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::timeout;
 
 use super::{BlobsApi, parse_blob_meta_headers};
-use crate::client::transport::{HttpRequestSpec, HttpResponseStream};
+use crate::client::transport::{HttpRequestSpec, HttpResponseData, HttpResponseStream};
 use crate::client::{
     HttpPolicy, bearer_header_value, header_str, http_response_error, parse_profile_version_header,
-    verify_response_machine_id,
 };
 use crate::error::{GatewayError, Result};
 use crate::protocol::PATH_BLOBS;
 
 const MAX_RESUMES: usize = 2;
-const MAX_TRANSFER: Duration = Duration::from_secs(3600);
+pub(super) const MAX_TRANSFER: Duration = Duration::from_secs(3600);
 const MIN_BYTES_PER_SECOND: u64 = 16 * 1024;
+
+fn transfer_budget(idle: Duration, bytes: u64) -> Duration {
+    idle.saturating_add(Duration::from_secs(bytes.div_ceil(MIN_BYTES_PER_SECOND)))
+        .min(MAX_TRANSFER)
+}
+
+// Ranges, derivatives and proxy-reframed responses are bounded in memory.
+// Use the same progress and lifetime limits as a streaming original.
+pub(super) async fn collect_download(
+    response: HttpResponseStream,
+    limit: usize,
+    idle: Duration,
+) -> Result<HttpResponseData> {
+    let size = if response.headers.contains_key(CONTENT_LENGTH) {
+        content_length(&response.headers)?
+    } else {
+        limit as u64
+    };
+    timeout(
+        transfer_budget(idle, size),
+        response.collect(Some(limit), idle),
+    )
+    .await
+    .map_err(|_| GatewayError::Timeout("blob transfer budget exhausted".to_owned()))?
+}
 
 /// An ordered block of provisional content. Publish the destination only
 /// after the enclosing download succeeds, including its final digest check.
@@ -82,11 +106,7 @@ impl BlobsApi<'_> {
             // Some proxies reframe responses as chunked. Bound the body before
             // giving the sink an exact total. Never guess a resume offset.
             let limit = max_bytes.min(proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES);
-            let buffered = timeout(idle, response.collect(Some(limit)))
-                .await
-                .map_err(|_| {
-                    GatewayError::Timeout("chunked blob download timed out".to_owned())
-                })??;
+            let buffered = collect_download(response, limit, idle).await?;
             meta.size_bytes = buffered.body.len() as u64;
             response = HttpResponseStream {
                 status: buffered.status,
@@ -101,21 +121,13 @@ impl BlobsApi<'_> {
         let total_bytes =
             usize::try_from(total).map_err(|_| GatewayError::PayloadTooLarge { max_bytes })?;
         let version = parse_profile_version_header(&response.headers);
-        let budget = idle
-            .saturating_add(Duration::from_secs(total.div_ceil(MIN_BYTES_PER_SECOND)))
-            .min(MAX_TRANSFER);
         let mut digest = Sha256::new();
         let mut offset = 0;
         let mut resumes = 0;
-        timeout_at(Instant::now() + budget, async {
+        timeout(transfer_budget(idle, total), async {
             while offset < total_bytes {
-                let next = timeout(idle, response.body.try_next())
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(GatewayError::Timeout("blob download stalled".to_owned()))
-                    });
-                let block = match next {
-                    Ok(Some(bytes)) if !bytes.is_empty() => bytes,
+                let block = match response.next_chunk(idle).await {
+                    Ok(Some(bytes)) => bytes,
                     result => {
                         let failure = result.err().unwrap_or_else(|| GatewayError::Http {
                             status: 0,
@@ -179,13 +191,9 @@ impl BlobsApi<'_> {
             }
         })?;
         let version = parse_profile_version_header(&response.headers);
-        let body = timeout(
-            self.0.config.request_timeout,
-            response.collect(Some(length)),
-        )
-        .await
-        .map_err(|_| GatewayError::Timeout("blob range timed out".to_owned()))??
-        .body;
+        let body = collect_download(response, length, self.0.config.request_timeout)
+            .await?
+            .body;
         if body.len() != length {
             return Err(GatewayError::Codec("incomplete blob range".to_owned()));
         }
@@ -214,14 +222,12 @@ impl BlobsApi<'_> {
                         request.headers.insert(RANGE, header);
                     }
                     let response = transport.open_http(&base, request, MAX_TRANSFER).await?;
-                    verify_response_machine_id(
-                        &response.headers,
-                        self.0.config.expected_machine_id.as_ref(),
-                    )?;
+                    self.0
+                        .verify_response_machine_id(response.status, &response.headers)?;
                     if !response.status.is_success() {
                         let data = timeout(
                             self.0.config.request_timeout,
-                            response.collect(Some(64 * 1024)),
+                            response.collect(Some(64 * 1024), self.0.config.request_timeout),
                         )
                         .await
                         .map_err(|_| {

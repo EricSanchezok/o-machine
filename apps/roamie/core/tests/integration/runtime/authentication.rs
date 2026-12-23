@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{harness::TestResult, local_storage::input};
 use axum::http::StatusCode;
-use gateway::protocol::{PATH_BLOBS, PATH_CONTROL};
+use gateway::protocol::{PATH_BLOBS, PATH_CONTROL, PATH_HEALTHZ};
 use o_machine_roamie_core::{
     RoamieError,
     contract::{
@@ -202,6 +202,67 @@ async fn signal_handshake_rejection_also_retires_data() -> TestResult {
                 .await,
             Err(RoamieError::AuthenticationExpired.into())
         );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_success_without_an_identity_remains_terminal() -> TestResult {
+    with_responses(async |connected| {
+        let id = connected.upload_blob(vec![1, 2, 3]).await?;
+        connected.next_reply(
+            &format!("{PATH_BLOBS}/{id}"),
+            Reply::WithoutIdentity(StatusCode::OK),
+        )?;
+        let error = RoamieError::MachineIdentityMismatch;
+        assert_eq!(connected.session.media(id).await, Err(error.into()));
+        assert_stopped(&connected, error, AuthenticationState::IdentityMismatch).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_proxy_outage_requires_a_fresh_probe_before_reusing_the_pairing() -> TestResult {
+    with_responses(async |connected| {
+        let id = connected.upload_blob(vec![1, 2, 3]).await?;
+        let session = &connected.session;
+        let path = format!("{PATH_BLOBS}/{id}");
+        connected.next_reply(&path, Reply::WithoutIdentity(StatusCode::TOO_MANY_REQUESTS))?;
+        assert_eq!(
+            session.media(id.clone()).await,
+            Err(RuntimeError::Interrupted)
+        );
+        connected.next_reply(
+            PATH_HEALTHZ,
+            Reply::WithoutIdentity(StatusCode::BAD_GATEWAY),
+        )?;
+        assert_eq!(
+            session.media(id.clone()).await,
+            Err(RuntimeError::Interrupted)
+        );
+        assert_eq!(session.media(id).await?, [1, 2, 3]);
+        assert!(connected.runtime.launch_pairing().await?.is_some());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_unverified_control_error_never_confirms_or_repeats_a_write() -> TestResult {
+    with_responses(async |connected| {
+        connected.next_reply(
+            PATH_CONTROL,
+            Reply::WithoutIdentity(StatusCode::SERVICE_UNAVAILABLE),
+        )?;
+        let result = connected
+            .admin
+            .control("sample.increment", serde_json::json!({}))
+            .await;
+        let Err(gateway::GatewayError::OutcomeUnknown(detail)) = result else {
+            return Err("the proxy cannot report whether the mutation committed".into());
+        };
+        assert!(!detail.contains("upstream unavailable"));
         Ok(())
     })
     .await

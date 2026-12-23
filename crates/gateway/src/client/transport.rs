@@ -122,12 +122,29 @@ pub(super) struct HttpResponseStream {
 }
 
 impl HttpResponseStream {
-    pub(super) async fn collect(mut self, max_bytes: Option<usize>) -> Result<HttpResponseData> {
+    /// Empty frames are not progress. Only delivered bytes restart the idle clock.
+    pub(super) async fn next_chunk(&mut self, idle: Duration) -> Result<Option<Bytes>> {
+        let deadline = tokio::time::Instant::now() + idle;
+        loop {
+            let chunk = tokio::time::timeout_at(deadline, self.body.try_next())
+                .await
+                .map_err(|_| GatewayError::Timeout("HTTP response body stalled".to_owned()))??;
+            if chunk.as_ref().is_none_or(|bytes| !bytes.is_empty()) {
+                return Ok(chunk);
+            }
+        }
+    }
+
+    pub(super) async fn collect(
+        mut self,
+        max_bytes: Option<usize>,
+        idle: Duration,
+    ) -> Result<HttpResponseData> {
         if let Some(limit) = max_bytes {
             check_response_content_length(&self.headers, limit)?;
         }
         let mut body = BytesMut::new();
-        while let Some(chunk) = self.body.try_next().await? {
+        while let Some(chunk) = self.next_chunk(idle).await? {
             if let Some(limit) = max_bytes
                 && chunk.len() > limit.saturating_sub(body.len())
             {
@@ -274,7 +291,7 @@ impl ClientTransport {
         let response = self
             .open_http(base_endpoint, spec, self.request_timeout)
             .await?;
-        tokio::time::timeout_at(deadline, response.collect(limit))
+        tokio::time::timeout_at(deadline, response.collect(limit, self.request_timeout))
             .await
             .map_err(|_| GatewayError::Timeout("HTTP response body timed out".to_owned()))?
     }

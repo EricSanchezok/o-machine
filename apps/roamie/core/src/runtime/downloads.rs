@@ -13,9 +13,10 @@ use proto::BlobId;
 pub use sdk::BlobChunk as MediaChunk;
 use std::{
     collections::HashMap,
+    hash::Hash,
     sync::{Arc, Weak},
 };
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 
 mod photos;
 
@@ -24,8 +25,22 @@ const RANGE_BYTES: usize = 512 * 1024;
 /// Only in-flight work for this session can be shared. A cancelled owner
 /// releases its guard and a waiter rechecks the verified cache.
 #[derive(Default)]
-pub(super) struct DownloadLocks {
+pub(super) struct SessionDownloads {
     pending: HashMap<(BlobId, Rendition), Weak<Mutex<()>>>,
+    inspections: HashMap<BlobId, Weak<OnceCell<sdk::BlobInspection>>>,
+}
+
+// The table never keeps an operation or a successful authorization alive.
+// No result survives the last reader, including after cancellation.
+fn share_while_active<K: Hash + Eq, V: Default>(table: &mut HashMap<K, Weak<V>>, key: K) -> Arc<V> {
+    table.retain(|_, value| value.strong_count() > 0);
+    let slot = table.entry(key).or_default();
+    if let Some(value) = slot.upgrade() {
+        return value;
+    }
+    let value = Arc::default();
+    *slot = Arc::downgrade(&value);
+    value
 }
 
 impl RoamieRuntime {
@@ -84,16 +99,7 @@ impl SessionHandle {
     ) -> RuntimeResult<OwnedMutexGuard<()>> {
         let key = (id.clone(), rendition);
         let slot = self
-            .call(move |session, _| {
-                let pending = &mut session.downloads.pending;
-                pending.retain(|_, slot| slot.strong_count() > 0);
-                if let Some(slot) = pending.get(&key).and_then(Weak::upgrade) {
-                    return Ok(slot);
-                }
-                let slot = Arc::new(Mutex::new(()));
-                pending.insert(key, Arc::downgrade(&slot));
-                Ok(slot)
-            })
+            .call(move |session, _| Ok(share_while_active(&mut session.downloads.pending, key)))
             .await?;
         Ok(slot.lock_owned().await)
     }

@@ -24,7 +24,7 @@ use super::decode_value;
 use crate::client::transport::{HttpRequestBody, HttpRequestSpec, ProgressCallback};
 use crate::client::{
     BlobUploadReceipt, HttpPolicy, OMachineClient, bearer_header_value, check_http_response,
-    header_str, parse_profile_version_header, verify_response_machine_id,
+    header_str, parse_profile_version_header,
 };
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
@@ -115,7 +115,6 @@ impl BlobsApi<'_> {
         progress_cb: Option<ProgressCallback>,
     ) -> Result<BlobUploadReceipt> {
         let auth_header = bearer_header_value(&self.0.config.token)?;
-        let expected_mid = self.0.config.expected_machine_id.clone();
         let mime_header = HeaderValue::from_str(&data.mime).map_err(|err| {
             GatewayError::InvalidArgument(format!("invalid Content-Type '{}': {err}", data.mime))
         })?;
@@ -128,7 +127,6 @@ impl BlobsApi<'_> {
                 HttpPolicy::AuthenticatedIdempotent,
                 move |transport, base| {
                     let auth_header = auth_header.clone();
-                    let expected_mid = expected_mid.clone();
                     let mime_header = mime_header.clone();
                     let name = name.clone();
                     let raw_bytes = raw_bytes.clone();
@@ -151,7 +149,8 @@ impl BlobsApi<'_> {
                         req.headers.insert(AUTHORIZATION, auth_header);
                         req.headers.insert(CONTENT_TYPE, mime_header);
                         let resp = transport.send_http(&base, req).await?;
-                        verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
+                        self.0
+                            .verify_response_machine_id(resp.status, &resp.headers)?;
                         let ver = parse_profile_version_header(&resp.headers);
                         let resp = check_http_response(resp)?;
                         Ok((resp.body, ver))
@@ -173,7 +172,6 @@ impl BlobsApi<'_> {
     pub async fn inspect(&self, id: &BlobId) -> Result<BlobInspection> {
         let id_owned = id.clone();
         let auth_header = bearer_header_value(&self.0.config.token)?;
-        let expected_mid = self.0.config.expected_machine_id.clone();
         let (meta, advertised_ver) = self
             .0
             .run_http(
@@ -181,12 +179,12 @@ impl BlobsApi<'_> {
                 move |transport, base| {
                     let id_owned = id_owned.clone();
                     let auth_header = auth_header.clone();
-                    let expected_mid = expected_mid.clone();
                     async move {
                         let mut req = HttpRequestSpec::head(format!("{PATH_BLOBS}/{id_owned}"));
                         req.headers.insert(AUTHORIZATION, auth_header);
                         let resp = transport.send_http(&base, req).await?;
-                        verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
+                        self.0
+                            .verify_response_machine_id(resp.status, &resp.headers)?;
                         let ver = parse_profile_version_header(&resp.headers);
                         let resp = check_http_response(resp)?;
                         let supports_previews =

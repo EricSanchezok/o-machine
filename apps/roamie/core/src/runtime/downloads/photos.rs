@@ -121,6 +121,17 @@ impl SessionHandle {
             Surface::Viewer => (BlobPreview::Viewer, Rendition::Viewer),
             Surface::Timeline | Surface::Library => (BlobPreview::Thumbnail, Rendition::Thumbnail),
         };
+        // Cold, selected photos may need both sizes. Share a single HEAD while
+        // preserving independent authenticated GETs, cancellation and byte caps.
+        let lookup = id.clone();
+        let inspection = self
+            .call(move |session, _| {
+                Ok(super::share_while_active(
+                    &mut session.downloads.inspections,
+                    lookup,
+                ))
+            })
+            .await?;
         let source = &id;
         let result = self
             .control_with_admission(
@@ -132,8 +143,8 @@ impl SessionHandle {
                 },
                 |client, _| async move {
                     let api = client.blobs();
-                    let info = api.inspect(source).await?;
-                    let meta = info.metadata;
+                    let info = inspection.get_or_try_init(|| api.inspect(source)).await?;
+                    let meta = &info.metadata;
                     if meta.size_bytes == 0
                         || !meta.mime.parse().is_ok_and(|mime| supports_photo(&mime))
                     {

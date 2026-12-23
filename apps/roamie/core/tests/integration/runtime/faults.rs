@@ -38,6 +38,7 @@ pub(super) enum Reply {
     PauseBody,
     Forward,
     Reject(StatusCode),
+    WithoutIdentity(StatusCode),
     WrongMachine,
     Control(serde_json::Value),
     CorruptBody,
@@ -123,6 +124,12 @@ impl Responses {
                     *first ^= 1;
                 }
                 return Response::from_parts(parts, Body::from(bytes));
+            }
+            Reply::WithoutIdentity(status) => {
+                return Response::builder()
+                    .status(status)
+                    .body(Body::from("upstream unavailable"))
+                    .unwrap_or_default();
             }
             Reply::Reject(status) => (status, id.clone()),
             Reply::WrongMachine => (

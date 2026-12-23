@@ -6,7 +6,10 @@
 //! times out before the first byte cannot exercise the resume path.
 
 use crate::TestResult;
-use gateway::{ClientConfig, GatewayError, OMachineClient};
+use gateway::{
+    ClientConfig, GatewayError, OMachineClient,
+    protocol::{BlobPreview, HEADER_BLOB_PREVIEW, HEADER_BLOB_PREVIEWS, HEADER_BLOB_SOURCE},
+};
 use proto::BlobId;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -132,6 +135,80 @@ async fn size_and_digest_checks_surround_delivery() -> TestResult {
         client.blobs().download(&id).await,
         Err(GatewayError::Codec(_))
     ));
+    server.await??;
+    Ok(())
+}
+
+// A reverse proxy can reframe a response. Every part arrives well inside
+// the idle deadline, but the response as a whole outlives it.
+#[tokio::test]
+async fn progress_extends_ranges_previews_and_chunked_originals() -> TestResult {
+    let (listener, client) = fixture().await?;
+    let id = BlobId::from_content(b"abcd");
+    let headers = [
+        "206 Partial Content\r\nContent-Range: bytes 1-3/4\r\nContent-Length: 3".to_owned(),
+        format!(
+            "200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n{HEADER_BLOB_PREVIEWS}: v1\r\n{HEADER_BLOB_PREVIEW}: viewer\r\n{HEADER_BLOB_SOURCE}: {id}\r\nETag: \"{}\"",
+            BlobId::from_content(b"bcd")
+        ),
+        "200 OK\r\nTransfer-Encoding: chunked".to_owned(),
+    ];
+    let server = tokio::spawn(async move {
+        for response in headers {
+            let (_, mut socket) = request(&listener).await?;
+            let chunked = response.ends_with("chunked");
+            socket
+                .write_all(format!("HTTP/1.1 {response}\r\nConnection: close\r\n\r\n").as_bytes())
+                .await?;
+            if chunked {
+                socket.write_all(b"1\r\na\r\n").await?;
+            }
+            for byte in b"bcd" {
+                sleep(Duration::from_millis(190)).await;
+                if chunked {
+                    socket
+                        .write_all(&[b'1', b'\r', b'\n', *byte, b'\r', b'\n'])
+                        .await?;
+                } else {
+                    socket.write_all(&[*byte]).await?;
+                }
+            }
+            if chunked {
+                socket.write_all(b"0\r\n\r\n").await?;
+            }
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    let api = client.blobs();
+    let (bytes, length) = api.download_range(&id, 1, 3).await?;
+    assert_eq!(length, 4);
+    assert_eq!(bytes, b"bcd"[..]);
+    let preview = api
+        .download_preview(&id, BlobPreview::Viewer)
+        .await?
+        .ok_or("missing preview")?;
+    assert_eq!(preview.bytes, b"bcd"[..]);
+    assert_eq!(api.download_bounded(&id, 4).await?.bytes, b"abcd"[..]);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stalled_body_resumes_without_waiting_for_the_socket_to_close() -> TestResult {
+    let (listener, client) = fixture().await?;
+    let server = tokio::spawn(async move {
+        let (_, mut stalled) = request(&listener).await?;
+        stalled
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab")
+            .await?;
+        // Leave the socket open until the client has requested the missing bytes.
+        let (headers, mut retry) = request(&listener).await?;
+        assert!(headers.contains("range: bytes=2-3\r\n"));
+        drop(stalled);
+        retry.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 2\r\n\r\ncd").await
+    });
+    let id = BlobId::from_content(b"abcd");
+    assert_eq!(client.blobs().download(&id).await?.bytes, b"abcd"[..]);
     server.await??;
     Ok(())
 }

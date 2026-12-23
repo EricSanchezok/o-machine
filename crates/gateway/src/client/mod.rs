@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, RETRY_AFTER};
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use proto::identity::SignedIdentityProfile;
 use proto::signal::SignalFilter;
 use proto::wire::{ControlRequest, ControlResponse, ExtensionRegistration};
@@ -179,8 +179,9 @@ pub struct ClientConfig {
     pub on_identity_updated: Option<IdentityUpdateHook>,
     /// TCP/TLS connect timeout (`15s` default).
     pub connect_timeout: Duration,
-    /// HTTP RPC / blob request timeout (`75s` default, comfortably above the kernel's `60s`
-    /// remote control deadline so structured timeout errors arrive cleanly).
+    /// HTTP RPC and header timeout (`75s` default, above the kernel's `60s`
+    /// remote control deadline). For downloads this is the maximum time
+    /// without body progress. A separate size-based budget bounds the transfer.
     pub request_timeout: Duration,
     /// Client-side WebSocket Ping interval (`20s` default).
     pub ping_interval: Duration,
@@ -573,13 +574,11 @@ impl OMachineClient {
             })?,
         );
         let auth_header = bearer_header_value(&self.config.token)?;
-        let expected_mid = self.config.expected_machine_id.clone();
 
         let (bytes, advertised_ver) = self
             .run_http(HttpPolicy::BeforeSendOnly, move |transport, base| {
                 let body = body.clone();
                 let auth_header = auth_header.clone();
-                let expected_mid = expected_mid.clone();
                 async move {
                     let mut req = HttpRequestSpec::post(PATH_CONTROL, HttpRequestBody::Bytes(body));
                     self.config.advertise_presentations(&mut req.headers)?;
@@ -590,7 +589,8 @@ impl OMachineClient {
                         .send_http(&base, req)
                         .await
                         .map_err(control_failure)?;
-                    verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
+                    self.verify_response_machine_id(resp.status, &resp.headers)
+                        .map_err(control_failure)?;
                     let ver = parse_profile_version_header(&resp.headers);
                     let resp = check_http_response(resp).map_err(control_failure)?;
                     Ok((resp.body, ver))
@@ -690,6 +690,42 @@ impl OMachineClient {
         .await
     }
 
+    /// Discard unverified intermediary failures without accepting their body
+    /// or treating them as a claim that the machine identity has changed.
+    fn verify_response_machine_id(&self, status: StatusCode, headers: &HeaderMap) -> Result<()> {
+        let Some(expected) = self.config.expected_machine_id.as_ref() else {
+            return Ok(());
+        };
+        if !headers.contains_key(HEADER_MACHINE_ID)
+            && (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS)
+        {
+            // The next credentialed request must pass a fresh health probe.
+            // No trusted status exists. Control retains its unknown-outcome rule.
+            self.endpoints.invalidate_verified();
+            return Err(GatewayError::Http {
+                status: 0,
+                message: format!("unverified upstream response ({status})"),
+            });
+        }
+        let Some(raw) = header_str(headers, HEADER_MACHINE_ID) else {
+            return Err(GatewayError::IdentityVerification(format!(
+                "server response missing '{HEADER_MACHINE_ID}' header (expected '{expected}')"
+            )));
+        };
+        let actual = MachineId::new(raw).map_err(|err| {
+            GatewayError::IdentityVerification(format!(
+                "server returned invalid '{HEADER_MACHINE_ID}' header '{raw}': {err}"
+            ))
+        })?;
+        if &actual != expected {
+            return Err(GatewayError::IdentityMismatch {
+                expected: expected.to_string(),
+                actual: actual.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     async fn run_http<T, F, Fut>(&self, policy: HttpPolicy, op: F) -> Result<T>
     where
         F: Fn(Arc<ClientTransport>, String) -> Fut,
@@ -747,33 +783,6 @@ pub(in crate::client) fn bearer_header_value(token: &str) -> Result<HeaderValue>
     HeaderValue::from_str(&format!("Bearer {token}")).map_err(|err| {
         GatewayError::InvalidArgument(format!("invalid Authorization header: {err}"))
     })
-}
-
-/// Verifies the server's `x-o-machine-id` response header against an optional pinned [`MachineId`].
-pub(super) fn verify_response_machine_id(
-    headers: &HeaderMap,
-    expected: Option<&MachineId>,
-) -> Result<()> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    let Some(raw) = header_str(headers, HEADER_MACHINE_ID) else {
-        return Err(GatewayError::IdentityVerification(format!(
-            "server response missing '{HEADER_MACHINE_ID}' header (expected '{expected}')"
-        )));
-    };
-    let actual = MachineId::new(raw).map_err(|err| {
-        GatewayError::IdentityVerification(format!(
-            "server returned invalid '{HEADER_MACHINE_ID}' header '{raw}': {err}"
-        ))
-    })?;
-    if &actual != expected {
-        return Err(GatewayError::IdentityMismatch {
-            expected: expected.to_string(),
-            actual: actual.to_string(),
-        });
-    }
-    Ok(())
 }
 
 fn quantize_unit_ten_thousandths(unit: f64) -> u64 {
