@@ -38,7 +38,7 @@ export class DraftFiles {
     return !this.sending && this.selected.length > 0;
   }
 
-  attach(item: LibraryItem, fallback: string) {
+  attach(item: LibraryItem, name: string) {
     if (!this.attached || this.sending) return false;
     const { blob, position } = item;
     const id = `history/${position.event_id}/${position.part_index}`;
@@ -48,7 +48,7 @@ export class DraftFiles {
       id,
       blobId: blob.blob_id,
       mime: blob.mime,
-      name: blob.name || fallback,
+      name,
       position,
     });
     this.publish();

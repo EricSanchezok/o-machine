@@ -17,7 +17,7 @@ import { native } from '../bridge/client';
 import { failureCode, failureTitle } from '../bridge/failure';
 import { connectedHome, isSelectableMachine } from '../bridge/home';
 import { ReportFailure, useCommand } from '../bridge/operations';
-import { AutomaticPhotoDownloads } from '../bridge/photo';
+import { AutomaticPhotoSession } from '../bridge/photo';
 import { serviceKind } from '../bridge/services';
 import type { ActiveHome, Bot, DevicePreferences, Home, SavePreference } from '../bridge/types';
 import { DialogContext, useDialogHost } from '../design/primitives/Dialog';
@@ -511,7 +511,9 @@ function ConversationNavigator({
 
   return (
     <>
-      <AutomaticPhotoDownloads.Provider value={allowPhotoDownloads}>
+      <AutomaticPhotoSession.Provider
+        value={allowPhotoDownloads ? home.session.generation : undefined}
+      >
         <RouteActive.Provider value={!sharing && !menu}>
           <RetainedPage selected={!route}>
             <ChatScreen
@@ -548,7 +550,7 @@ function ConversationNavigator({
           {/* Keep the open conversation and staged attachments alive until the share resolves. */}
           {screen()}
         </RouteActive.Provider>
-      </AutomaticPhotoDownloads.Provider>
+      </AutomaticPhotoSession.Provider>
       {sharing && (
         <ShareScreen
           key={entry.id}

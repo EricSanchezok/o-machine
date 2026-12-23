@@ -8,7 +8,7 @@ import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ActivityIndicator, Dimensions, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, withTiming } from 'react-native-reanimated';
 import {
-  AutomaticPhotoDownloads,
+  AutomaticPhotoSession,
   NativePhoto,
   type Photo,
   type ThumbnailPolicy,
@@ -53,8 +53,13 @@ export function PhotoTile({
   const tileRef = useRef<View>(null);
   const active = useContext(RouteActive);
   const covered = useContext(PageCovered);
-  const allowed = useContext(AutomaticPhotoDownloads);
-  const eligible = allowed && inViewport && active && !covered && photo.kind === 'blob';
+  const downloadSession = useContext(AutomaticPhotoSession);
+  const eligible =
+    photo.generation === downloadSession &&
+    inViewport &&
+    active &&
+    !covered &&
+    photo.kind === 'blob';
   const [preview, setPreview] = useState(() => bindPreview(photo, eligible));
   const binding = bindPreview(photo, eligible, preview);
   useLayoutEffect(() => {

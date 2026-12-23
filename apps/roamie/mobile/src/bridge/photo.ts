@@ -6,11 +6,9 @@ import { requireNativeView } from 'expo';
 import { createContext } from 'react';
 import type { NativeSyntheticEvent, ViewProps } from 'react-native';
 
-import type { BlobInfo } from './types';
-
-// Only the active pairing may grant automatic thumbnail reads.
-// Explicit viewer and file actions have their own bounded native requests.
-export const AutomaticPhotoDownloads = createContext(false);
+// Only this live session may authorize automatic photo reads. Explicit
+// viewer and file actions use their own bounded native requests.
+export const AutomaticPhotoSession = createContext<string | undefined>(undefined);
 
 export type PhotoIdentity = {
   generation: string;
@@ -19,15 +17,6 @@ export type PhotoIdentity = {
 };
 
 export type Photo = PhotoIdentity & { name: string; mime: string };
-export function blobPhoto(generation: string, blob: BlobInfo, fallback: string): Photo {
-  return {
-    generation,
-    kind: 'blob',
-    id: blob.blob_id,
-    name: blob.name || fallback,
-    mime: blob.mime,
-  };
-}
 
 // Rendering, network permission and request identity are independent.
 // Native thumbs may keep their bitmap as permission changes in the same session.
@@ -45,17 +34,6 @@ export type LargePhotoRequest = Photo & {
 };
 export type PhotoSource = ThumbnailRequest | LargePhotoRequest;
 
-export function cachedThumbnail({ generation, kind, id }: PhotoIdentity): ThumbnailRequest {
-  return {
-    generation,
-    kind,
-    id,
-    requestId: '0',
-    rendition: 'thumbnail',
-    fit: 'cover',
-    thumbnailPolicy: 'cacheOnly',
-  };
-}
 export type PhotoLoad = { width: number; height: number; requestId: string };
 
 export const NativePhoto = requireNativeView<

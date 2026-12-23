@@ -5,7 +5,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { LibraryItem } from '../../src/bridge/types';
-import { columnsFor, entryKey, fileCaption, isPhoto } from '../../src/features/library/library';
+import { columnsFor, entryKey, isPhoto } from '../../src/features/library/library';
+
+import { translator } from '../../src/i18n/locale';
+import { fileDisplayName, fileKind } from '../../src/media/fileType';
 
 const item: LibraryItem = {
   position: { event_id: '18446744073709551615', part_index: 0 },
@@ -17,7 +20,18 @@ const item: LibraryItem = {
   },
 };
 test('document labels, identity and grouping do not depend on a unique filename or blob', () => {
-  assert.deepEqual(fileCaption(item), { label: '夏日记录.docx', extension: 'DOCX' });
+  const t = translator('en');
+  assert.equal(fileDisplayName(item.blob, t), '夏日记录.docx');
+  assert.equal(fileKind(item.blob.mime), 'document');
+  assert.equal(
+    fileDisplayName({ ...item.blob, name: 'folder\\Notes.html ', mime: 'text/plain' }, t),
+    'Notes.html',
+  );
+  assert.equal(fileDisplayName({ ...item.blob, name: 'folder/  ' }, t), 'Document');
+  assert.equal(
+    fileDisplayName({ ...item.blob, name: null, mime: 'application/pdf' }, t),
+    'PDF document',
+  );
   assert.equal(isPhoto(item), false);
   assert.notEqual(
     entryKey(item),

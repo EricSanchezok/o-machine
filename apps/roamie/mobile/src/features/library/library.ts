@@ -25,10 +25,3 @@ export function columnsFor(category: AttachmentCategory | null, width: number, f
 export function isPhoto(item: LibraryItem) {
   return fileKind(item.blob.mime) === 'image';
 }
-
-export function fileCaption(item: LibraryItem) {
-  const label = item.blob.name?.split(/[\\/]/).pop()?.trim();
-  const suffix = label?.includes('.') ? label.split('.').pop() : undefined;
-  if (!suffix || !/^[a-z0-9]{1,7}$/i.test(suffix)) return { label };
-  return { label, extension: suffix.toUpperCase() };
-}

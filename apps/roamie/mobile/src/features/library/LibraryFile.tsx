@@ -10,14 +10,13 @@ import { useTheme } from '../../design/Theme';
 import { radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { formatMoment } from '../../i18n/locale';
-import { fileTypeLabel } from '../../media/fileType';
-import { fileCaption } from './library';
+import { fileKind, fileTypeLabel } from '../../media/fileType';
 
 function DocumentMark({ mime, large }: { mime: string; large: boolean }) {
   const { colors } = useTheme();
-  const type = fileTypeLabel(mime);
-  const sheet = /spreadsheet|excel|text\/csv/i.test(mime);
-  const ink = sheet ? colors.live : type === 'filePdf' ? colors.danger : colors.secondary;
+  const kind = fileKind(mime);
+  const sheet = kind === 'spreadsheet';
+  const ink = sheet ? colors.live : kind === 'pdf' ? colors.danger : colors.secondary;
   const edge = large ? size.action : size.buttonFace;
   return (
     <Svg width={edge} height={edge} viewBox="0 0 32 32" fill="none">
@@ -40,9 +39,9 @@ function DocumentMark({ mime, large }: { mime: string; large: boolean }) {
       ) : (
         <Path
           d={
-            type === 'fileAudio'
+            kind === 'audio'
               ? 'M10 19v2m4-6v9m4-7v5m4-4v2'
-              : type === 'fileVideo'
+              : kind === 'video'
                 ? 'M13 15v9l7-4.5Z'
                 : 'M10 17h11m-11 5h7'
           }
@@ -56,12 +55,21 @@ function DocumentMark({ mime, large }: { mime: string; large: boolean }) {
   );
 }
 
-export function LibraryFile({ item, grid }: { item: LibraryItem; grid: boolean }) {
+export function LibraryFile({
+  item,
+  name,
+  grid,
+}: {
+  item: LibraryItem;
+  name: string;
+  grid: boolean;
+}) {
   const { language, t } = useLanguage();
   const { colors } = useTheme();
-  const { label, extension } = fileCaption(item);
   const type = t(fileTypeLabel(item.blob.mime));
-  const caption = extension ?? type;
+  const caption = [];
+  if (name !== type) caption.push(type);
+  if (!grid || name === type) caption.push(formatMoment(item.created_at_ms, language));
   return (
     <View
       pointerEvents="none"
@@ -108,10 +116,10 @@ export function LibraryFile({ item, grid }: { item: LibraryItem; grid: boolean }
         }
       >
         <Text variant="row" numberOfLines={grid ? 1 : 2} ellipsizeMode="middle">
-          {label || type}
+          {name}
         </Text>
         <Text variant="caption" tone="secondary" numberOfLines={1}>
-          {grid ? caption : [caption, formatMoment(item.created_at_ms, language)].join(' · ')}
+          {caption.join(' · ')}
         </Text>
       </View>
     </View>

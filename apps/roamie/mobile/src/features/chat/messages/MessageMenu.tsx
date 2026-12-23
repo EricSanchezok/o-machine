@@ -17,7 +17,7 @@ import { Text } from '../../../design/primitives/Text';
 import { space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
 import { formatMoment } from '../../../i18n/locale';
-import { fileKind } from '../../../media/fileType';
+import { fileDisplayName, fileKind } from '../../../media/fileType';
 import { MessagePart } from './MessageBody';
 import type { MessageSelection } from './MessageGesture';
 
@@ -117,7 +117,7 @@ export function MessageMenu({
                   'blob',
                   photo.blob_id,
                   photo.mime,
-                  photo.name ?? t('fileImage'),
+                  fileDisplayName(photo, t),
                   'copy',
                 ),
               )
@@ -134,7 +134,7 @@ export function MessageMenu({
                   'blob',
                   photo.blob_id,
                   photo.mime,
-                  photo.name ?? t('fileImage'),
+                  fileDisplayName(photo, t),
                   'save',
                 ),
               )
@@ -154,7 +154,7 @@ export function MessageMenu({
                 'blob',
                 part.blob.blob_id,
                 part.blob.mime,
-                part.blob.name ?? t('attachment'),
+                fileDisplayName(part.blob, t),
               ),
             )
           }

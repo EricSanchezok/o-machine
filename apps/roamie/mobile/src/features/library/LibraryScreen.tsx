@@ -20,7 +20,6 @@ import {
 } from 'react-native';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
-import { blobPhoto } from '../../bridge/photo';
 import type { ActiveHome, AttachmentCategory, LibraryItem } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { Field } from '../../design/primitives/Field';
@@ -31,12 +30,13 @@ import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
 import { floatingSurface, motion, radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
-import { fileTypeLabel } from '../../media/fileType';
+import { fileDisplayName } from '../../media/fileType';
 import { PhotoTile } from '../../media/PhotoTile';
 import type { SelectedPhoto } from '../../media/PhotoViewer';
+import { blobPhoto } from '../../media/photoPreview';
 import { LibraryFile } from './LibraryFile';
 import { LibraryGallery } from './LibraryGallery';
-import { columnsFor, entryKey, fileCaption, filters } from './library';
+import { columnsFor, entryKey, filters } from './library';
 import { useLibrary } from './useLibrary';
 
 type Props = {
@@ -226,22 +226,22 @@ function LibraryResults({
   function open(item: LibraryItem) {
     Keyboard.dismiss();
     if (picking && canAttach) return attach(item);
-    const { blob_id, mime, name } = item.blob;
+    const { blob_id, mime } = item.blob;
     if (control)
       void run(() =>
-        native.openFile(generation, 'blob', blob_id, mime, name || t(fileTypeLabel(mime))),
+        native.openFile(generation, 'blob', blob_id, mime, fileDisplayName(item.blob, t)),
       );
     else setMenu(item);
   }
   function exportItem(item: LibraryItem, action: 'share' | 'save') {
     setMenu(undefined);
-    const { blob_id, mime, name } = item.blob;
+    const { blob_id, mime } = item.blob;
     void run(() =>
-      native.exportFile(generation, 'blob', blob_id, mime, name || t(fileTypeLabel(mime)), action),
+      native.exportFile(generation, 'blob', blob_id, mime, fileDisplayName(item.blob, t), action),
     );
   }
   function cell({ item }: { item: LibraryItem }) {
-    const name = fileCaption(item).label || t(fileTypeLabel(item.blob.mime));
+    const name = fileDisplayName(item.blob, t);
     const label = picking ? [t('useInChat'), name].join(', ') : t('openFile', { name });
     const hold = () => {
       Keyboard.dismiss();
@@ -258,7 +258,7 @@ function LibraryResults({
       return (
         <PhotoTile
           disabled={disabled}
-          photo={blobPhoto(generation, item.blob, t('fileImage'))}
+          photo={blobPhoto(generation, item.blob, t)}
           square={edge}
           thumbnailPolicy="derived"
           label={label}
@@ -290,7 +290,7 @@ function LibraryResults({
           borderRadius: radius.medium,
         }}
       >
-        <LibraryFile item={item} grid={grid} />
+        <LibraryFile item={item} name={name} grid={grid} />
       </Action>
     );
   }
@@ -343,10 +343,7 @@ function LibraryResults({
         />
       )}
       {menu && (
-        <Sheet
-          title={fileCaption(menu).label || t(fileTypeLabel(menu.blob.mime))}
-          dismiss={() => setMenu(undefined)}
-        >
+        <Sheet title={fileDisplayName(menu.blob, t)} dismiss={() => setMenu(undefined)}>
           {control && (
             <Row
               icon={Paperclip}

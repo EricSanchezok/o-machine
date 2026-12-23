@@ -198,3 +198,28 @@ test('MIME parameters, case and wildcards agree with library photo membership', 
     assert.notEqual(fileKind(mime), 'image');
   }
 });
+
+test('document types come from the MIME essence in both languages', () => {
+  const en = translator('en');
+  const zh = translator('zh-Hans');
+  for (const mime of [
+    ' Text/CSV ; charset=utf-8',
+    'text/tab-separated-values',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.oasis.opendocument.spreadsheet',
+    'application/vnd.apple.numbers',
+  ]) {
+    assert.equal(fileKind(mime), 'spreadsheet');
+    assert.equal(en(fileTypeLabel(mime)), 'Spreadsheet');
+    assert.equal(zh(fileTypeLabel(mime)), '电子表格');
+  }
+  assert.equal(en(fileTypeLabel('text/plain; name=sheet.csv')), 'Text document');
+  assert.equal(zh(fileTypeLabel('application/pdf; name=sheet.csv')), 'PDF 文档');
+  assert.equal(
+    en(fileTypeLabel('application/vnd.openxmlformats-officedocument.wordprocessingml.document')),
+    'Document',
+  );
+  assert.equal(zh(fileTypeLabel('application/vnd.ms-powerpoint')), '演示文稿');
+  assert.equal(en(fileTypeLabel('application/zip')), 'Archive');
+});

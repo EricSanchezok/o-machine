@@ -4,7 +4,6 @@
 
 import { useMemo, useState } from 'react';
 import { View } from 'react-native';
-import { blobPhoto } from '../../../bridge/photo';
 import { markdownLayout, parseMarkdown } from '../../../design/markdown/content';
 import { Markdown } from '../../../design/markdown/Markdown';
 import { Action, type ActionAlternatives } from '../../../design/primitives/Action';
@@ -13,10 +12,11 @@ import { useTheme } from '../../../design/Theme';
 import { radius, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
 import { Attachment } from '../../../media/Attachment';
-import { fileKind, fileTypeLabel } from '../../../media/fileType';
+import { fileDisplayName, fileKind, fileTypeLabel } from '../../../media/fileType';
 import { PhotoTile } from '../../../media/PhotoTile';
 import { PhotoViewer, type SelectedPhoto } from '../../../media/PhotoViewer';
 import type { PhotoAnchor } from '../../../media/photoGeometry';
+import { blobPhoto } from '../../../media/photoPreview';
 import { messageParts } from '../timeline/messageParts';
 import type { QuotePreview } from '../timeline/messageText';
 import type { DisplayPart } from '../timeline/outbox';
@@ -94,7 +94,7 @@ export function MessagePart({
         </View>
       );
     if (part.kind === 'blob') {
-      const { blob_id, mime, name } = part.blob;
+      const { blob_id, mime } = part.blob;
       if (fileKind(mime) === 'image') {
         return (
           <PhotoTile
@@ -103,7 +103,7 @@ export function MessagePart({
             highlighted={highlighted}
             lifted={lifted}
             alternatives={alternatives}
-            photo={blobPhoto(generation, part.blob, t('fileImage'))}
+            photo={blobPhoto(generation, part.blob, t)}
             open={openPhoto}
           />
         );
@@ -112,7 +112,7 @@ export function MessagePart({
         <View style={{ width: '100%' }}>
           <Attachment
             alternatives={alternatives}
-            name={name ?? t('attachment')}
+            name={fileDisplayName(part.blob, t)}
             mime={mime}
             detail={t(fileTypeLabel(mime))}
             generation={generation}
@@ -252,7 +252,7 @@ export function MessageBody({
       )}
       {viewer && (
         <PhotoViewer
-          photos={photos.map((blob) => blobPhoto(generation, blob, t('fileImage')))}
+          photos={photos.map((blob) => blobPhoto(generation, blob, t))}
           selection={viewer}
           onSelect={setViewer}
           dismiss={() => setViewer(undefined)}

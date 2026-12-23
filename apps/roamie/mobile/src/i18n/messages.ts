@@ -843,6 +843,10 @@ export const messages = {
   fileVideo: ['Video', '视频'],
   fileAudio: ['Audio', '音频'],
   filePdf: ['PDF document', 'PDF 文档'],
+  fileDocument: ['Document', '文档'],
+  fileSpreadsheet: ['Spreadsheet', '电子表格'],
+  filePresentation: ['Presentation', '演示文稿'],
+  fileArchive: ['Archive', '压缩包'],
   fileOther: ['File', '文件'],
 
   // Execution details

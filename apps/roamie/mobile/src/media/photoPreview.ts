@@ -2,7 +2,45 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import type { PhotoIdentity, PhotoLoad, ThumbnailPolicy, ThumbnailRequest } from '../bridge/photo';
+import type {
+  Photo,
+  PhotoIdentity,
+  PhotoLoad,
+  ThumbnailPolicy,
+  ThumbnailRequest,
+} from '../bridge/photo';
+import type { BlobInfo } from '../bridge/types';
+import type { translator } from '../i18n/locale';
+import { fileDisplayName } from './fileType';
+
+export function blobPhoto(
+  generation: string,
+  blob: BlobInfo,
+  t: ReturnType<typeof translator>,
+): Photo {
+  return {
+    generation,
+    kind: 'blob',
+    id: blob.blob_id,
+    name: fileDisplayName(blob, t),
+    mime: blob.mime,
+  };
+}
+
+export function cachedThumbnail(
+  { generation, kind, id }: PhotoIdentity,
+  requestId = '0',
+): ThumbnailRequest {
+  return {
+    generation,
+    kind,
+    id,
+    requestId,
+    rendition: 'thumbnail',
+    fit: 'cover',
+    thumbnailPolicy: 'cacheOnly',
+  };
+}
 
 type Preview = { source: ThumbnailRequest; ratio?: number };
 type PreviewChange = (current: Preview) => Preview;
@@ -25,15 +63,7 @@ export function bindPreview(
   if (previous && samePhoto && (allowDownload || source.thumbnailPolicy === 'cacheOnly'))
     return previous;
   return {
-    source: {
-      generation,
-      kind,
-      id,
-      fit: 'cover',
-      rendition: 'thumbnail',
-      thumbnailPolicy: 'cacheOnly',
-      requestId: nextRequestId(source),
-    },
+    source: cachedThumbnail(photo, nextRequestId(source)),
     ratio: samePhoto && previous?.ratio ? previous.ratio : undefined,
   };
 }

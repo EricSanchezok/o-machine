@@ -5,9 +5,31 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { PhotoIdentity } from '../../src/bridge/photo';
-import { bindPreview, loadedPreview, schedulePhotoDownload } from '../../src/media/photoPreview';
+import { translator } from '../../src/i18n/locale';
+import {
+  bindPreview,
+  blobPhoto,
+  cachedThumbnail,
+  loadedPreview,
+  schedulePhotoDownload,
+} from '../../src/media/photoPreview';
 
 const photo: PhotoIdentity = { generation: 'one', kind: 'blob', id: 'picture' };
+test('photo display names are local to the reader and do not enter thumbnail requests', () => {
+  const blob = { name: 'folder/pic.HEIC', mime: 'image/heic', blob_id: photo.id };
+  const input = blobPhoto(photo.generation, blob, translator('zh-Hans'));
+  assert.deepEqual(input, { ...photo, name: 'pic.HEIC', mime: blob.mime });
+  assert.equal(blob.name, 'folder/pic.HEIC');
+  assert.equal(blobPhoto('two', { ...blob, name: null }, translator('zh-Hans')).name, '图片');
+  assert.deepEqual(cachedThumbnail(input), {
+    ...photo,
+    requestId: '0',
+    rendition: 'thumbnail',
+    fit: 'cover',
+    thumbnailPolicy: 'cacheOnly',
+  });
+});
+
 const dimensions = { width: 600, height: 400 };
 const missing = { width: 0, height: 0 };
 

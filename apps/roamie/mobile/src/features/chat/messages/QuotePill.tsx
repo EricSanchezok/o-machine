@@ -5,12 +5,13 @@
 import X from 'lucide-react-native/icons/x';
 import { useMemo, useState } from 'react';
 import { View } from 'react-native';
-import { cachedThumbnail, NativePhoto } from '../../../bridge/photo';
+import { NativePhoto } from '../../../bridge/photo';
 import { Action } from '../../../design/primitives/Action';
 import { Text } from '../../../design/primitives/Text';
 import { useTheme } from '../../../design/Theme';
 import { radius, size, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
+import { cachedThumbnail } from '../../../media/photoPreview';
 import type { QuotePreview } from '../timeline/messageText';
 
 function QuotePhoto({ generation, id }: { generation: string; id: string }) {

@@ -100,12 +100,15 @@ test('reuse preserves part order and never releases a remote blob as a local fil
     created_at_ms: 0,
     blob: { blob_id: 'remote', mime: 'application/pdf', name: 'notes.pdf' },
   };
-  assert.ok(files.attach(item, 'PDF'));
-  assert.ok(files.attach(item, 'PDF'));
+  assert.ok(files.attach(item, 'notes.pdf'));
+  assert.ok(files.attach(item, 'notes.pdf'));
   files.add([second]);
   const other = { event_id: '17', part_index: 1 };
   assert.ok(
-    files.attach({ ...item, position: other, blob: { ...item.blob, name: 'draft.pdf' } }, 'PDF'),
+    files.attach(
+      { ...item, position: other, blob: { ...item.blob, name: 'draft.pdf' } },
+      'draft.pdf',
+    ),
   );
   assert.deepEqual(files.beginSend(), {
     files: ['one', 'two'],
@@ -114,7 +117,7 @@ test('reuse preserves part order and never releases a remote blob as a local fil
       { draft_index: 3, position: other, blob_id: 'remote' },
     ],
   });
-  assert.equal(files.attach(item, 'PDF'), false);
+  assert.equal(files.attach(item, 'notes.pdf'), false);
   files.finishSend(false);
   leave();
   assert.deepEqual(released, ['one', 'two']);

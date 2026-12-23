@@ -10,13 +10,13 @@ import { type ReactNode, useMemo, useState } from 'react';
 import { View } from 'react-native';
 import { native } from '../bridge/client';
 import { useCommand } from '../bridge/operations';
-import { cachedThumbnail, NativePhoto, type PhotoIdentity } from '../bridge/photo';
+import { NativePhoto, type PhotoIdentity } from '../bridge/photo';
 import { Action, type ActionAlternatives } from '../design/primitives/Action';
 import { Text } from '../design/primitives/Text';
 import { useTheme } from '../design/Theme';
 import { radius, size, space } from '../design/tokens';
-import { useLanguage } from '../i18n/Language';
 import { fileKind } from './fileType';
+import { cachedThumbnail } from './photoPreview';
 
 type Props = PhotoIdentity & {
   name: string;
@@ -55,7 +55,7 @@ export function Attachment({
     >
       <Action
         {...alternatives}
-        label={[name, detail].join(', ')}
+        label={name === detail ? name : [name, detail].join(', ')}
         busy={busy}
         onPress={() => run(() => native.openFile(generation, kind, id, mime, name))}
         style={{
@@ -130,7 +130,7 @@ export function AttachmentLabel({
         <Text variant="action" numberOfLines={1} ellipsizeMode="middle">
           {name}
         </Text>
-        {(!thumbnailVisible || compact) && (
+        {detail !== name && (!thumbnailVisible || compact) && (
           <Text variant="detail" tone="secondary" numberOfLines={1}>
             {detail}
           </Text>

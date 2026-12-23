@@ -6,14 +6,14 @@ import Reply from 'lucide-react-native/icons/reply';
 import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useState } from 'react';
 import { Keyboard } from 'react-native';
 import { useCallCountdown, useCallStatus } from '../../bridge/audio';
-import { blobPhoto } from '../../bridge/photo';
 import type { DevicePreferences, LibraryItem } from '../../bridge/types';
 import { useDialog } from '../../design/primitives/Dialog';
 import { useKeyboardLayout } from '../../design/primitives/keyboard';
 import { Page } from '../../design/primitives/Page';
 import { useLanguage } from '../../i18n/Language';
-import { fileTypeLabel } from '../../media/fileType';
+import { fileDisplayName } from '../../media/fileType';
 import { PhotoViewer } from '../../media/PhotoViewer';
+import { blobPhoto } from '../../media/photoPreview';
 import { ConversationFeed, type ConversationProps } from './ConversationFeed';
 import { CallStrip, conversationStatus } from './ConversationHeader';
 import { Composer } from './composer/Composer';
@@ -71,7 +71,7 @@ export function ChatScreen({
     () => ({
       locate,
       attach(item: LibraryItem) {
-        if (!attachments.attach(item, t(fileTypeLabel(item.blob.mime)))) dialog(t('fileLimit'));
+        if (!attachments.attach(item, fileDisplayName(item.blob, t))) dialog(t('fileLimit'));
       },
     }),
     [locate, attachments, dialog, t],
@@ -166,7 +166,7 @@ export function ChatScreen({
       {selected && selection && conversation.visible && (
         <PhotoViewer
           photos={messageParts(selected.parts, selected.role === 'user', true).photos.map((blob) =>
-            blobPhoto(generation, blob, t('fileImage')),
+            blobPhoto(generation, blob, t),
           )}
           selection={selection}
           onSelect={(photo) => setSelection({ ...photo, eventId: selected.event_id })}

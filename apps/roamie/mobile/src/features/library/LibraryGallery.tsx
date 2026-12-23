@@ -6,11 +6,11 @@ import MessageCircle from 'lucide-react-native/icons/message-circle';
 import Paperclip from 'lucide-react-native/icons/paperclip';
 import RotateCw from 'lucide-react-native/icons/rotate-cw';
 import { useEffect, useMemo } from 'react';
-import { blobPhoto } from '../../bridge/photo';
 import type { LibraryItem } from '../../bridge/types';
 import { useLanguage } from '../../i18n/Language';
 import type { PhotoAction } from '../../media/PhotoActions';
 import { PhotoViewer, type SelectedPhoto } from '../../media/PhotoViewer';
+import { blobPhoto } from '../../media/photoPreview';
 import type { useLibrary } from './useLibrary';
 
 export function LibraryGallery({
@@ -33,7 +33,7 @@ export function LibraryGallery({
   const { t } = useLanguage();
   const { items, next, more, loading, failed, retry } = album;
   const photos = useMemo(
-    () => items.map(({ blob }) => blobPhoto(generation, blob, t('fileImage'))),
+    () => items.map(({ blob }) => blobPhoto(generation, blob, t)),
     [items, generation, t],
   );
   const selected = items[selection.index];
