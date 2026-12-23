@@ -6,10 +6,12 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Keyboard } from 'react-native';
 import { useCallCountdown, useCallStatus } from '../../bridge/audio';
 import { blobPhoto } from '../../bridge/photo';
-import type { DevicePreferences } from '../../bridge/types';
+import type { DevicePreferences, LibraryItem } from '../../bridge/types';
+import { useDialog } from '../../design/primitives/Dialog';
 import { useKeyboardLayout } from '../../design/primitives/keyboard';
 import { Page } from '../../design/primitives/Page';
 import { useLanguage } from '../../i18n/Language';
+import { fileTypeLabel } from '../../i18n/locale';
 import { PhotoViewer } from '../../media/PhotoViewer';
 import { ConversationFeed, type ConversationProps } from './ConversationFeed';
 import { CallStrip, conversationStatus } from './ConversationHeader';
@@ -27,14 +29,31 @@ import { useConversationList } from './timeline/useConversationList';
 export function ChatScreen({
   preferences,
   notifications,
+  library,
+  pendingAttachment,
+  attachmentHandled,
   ...conversation
-}: ConversationProps & { preferences: DevicePreferences; notifications: () => void }) {
+}: ConversationProps & {
+  preferences: DevicePreferences;
+  notifications: () => void;
+  library: () => void;
+  pendingAttachment?: LibraryItem;
+  attachmentHandled: () => void;
+}) {
   const { home, locate, voice } = conversation;
   const { session, machine, uploads } = home;
   const { generation, environment, messages } = session;
   const { t } = useLanguage();
   const { constrained } = useKeyboardLayout();
   const editor = useEditor(home.active, null);
+  const dialog = useDialog();
+  const { attachments } = editor;
+  useEffect(() => {
+    if (!pendingAttachment || !conversation.visible) return;
+    if (!attachments.attach(pendingAttachment, t(fileTypeLabel(pendingAttachment.blob.mime))))
+      dialog(t('fileLimit'));
+    attachmentHandled();
+  }, [pendingAttachment, conversation.visible, attachments, t, dialog, attachmentHandled]);
   const callStatus = useCallStatus(session);
   const seconds = useCallCountdown(constrained && callStatus === 'listening');
   const status = conversationStatus(session);
@@ -109,6 +128,7 @@ export function ChatScreen({
         <Composer
           {...editor}
           bot={null}
+          library={library}
           canSubmit
           generation={generation}
           control={machine.control}

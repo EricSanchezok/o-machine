@@ -78,7 +78,13 @@ declare class CoreBridge extends NativeModule<Events> {
     command: BotCommand,
     argument: string,
   ): Promise<string | null>;
-  submit(generation: string, bot: string | null, revision: string, files: string[]): Promise<void>;
+  submit(
+    generation: string,
+    bot: string | null,
+    revision: string,
+    files: string[],
+    references: string,
+  ): Promise<void>;
   pick(source: InputSource): Promise<LocalFile[]>;
   releaseFile(id: string): void;
   openFile(
@@ -88,13 +94,13 @@ declare class CoreBridge extends NativeModule<Events> {
     mime: string,
     name: string,
   ): Promise<void>;
-  exportPhoto(
+  exportFile(
     generation: string,
     kind: 'blob' | 'local',
     id: string,
     mime: string,
     name: string,
-    action: 'copy' | 'save',
+    action: 'copy' | 'save' | 'share',
   ): Promise<void>;
   requestMicrophonePermission(): Promise<void>;
   updateRecordingIntent(id: string, active: boolean): void;

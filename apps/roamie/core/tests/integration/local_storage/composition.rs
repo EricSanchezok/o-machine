@@ -109,7 +109,7 @@ fn outbox_commit_consumes_only_the_submitted_revision() -> TestResult {
     let first = store.save_composition(&pairing, None, empty.revision, "First".into(), None)?;
     let latest = other.save_composition(&pairing, None, first, "Friday".into(), None)?;
     assert!(matches!(
-        store.enqueue_composition(&mut session, first, &[]),
+        store.enqueue_composition(&mut session, first, &[], &[]),
         Err(StorageError::Domain(RoamieError::StaleOperation))
     ));
     store.transition(&mut session, |chat| {
@@ -119,7 +119,7 @@ fn outbox_commit_consumes_only_the_submitted_revision() -> TestResult {
         other.open_composition(&pairing, None)?.content.text,
         "Friday"
     );
-    store.enqueue_composition(&mut session, latest, &[])?;
+    store.enqueue_composition(&mut session, latest, &[], &[])?;
     assert!(
         other
             .save_composition(&pairing, None, latest, "late save".into(), None)
@@ -153,7 +153,11 @@ fn a_failed_queue_write_preserves_the_editor() -> TestResult {
     db.execute_batch(
         "CREATE TRIGGER fail_write BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'full'); END;",
     )?;
-    assert!(store.enqueue_composition(&mut session, key, &[]).is_err());
+    assert!(
+        store
+            .enqueue_composition(&mut session, key, &[], &[])
+            .is_err()
+    );
     drop(store);
     let mut store = LocalStore::open(&paths)?;
     let restored = store.open_composition(&pairing, None)?;

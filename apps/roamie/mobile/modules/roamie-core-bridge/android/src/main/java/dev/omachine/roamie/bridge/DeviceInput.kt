@@ -73,7 +73,7 @@ internal class DeviceInput(private val files: PrivateMedia, private val activity
         return current.uri
     }
 
-    suspend fun saveImage(type: String, label: String): android.net.Uri? {
+    suspend fun saveDocument(type: String, label: String): android.net.Uri? {
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType(type).putExtra(Intent.EXTRA_TITLE, label)
         return launch(intent)?.data?.data

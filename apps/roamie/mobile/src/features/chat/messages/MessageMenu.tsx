@@ -111,7 +111,7 @@ export function MessageMenu({
             disabled={busy}
             onPress={() =>
               perform(() =>
-                native.exportPhoto(
+                native.exportFile(
                   generation,
                   'blob',
                   photo.blob_id,
@@ -128,7 +128,7 @@ export function MessageMenu({
             disabled={busy}
             onPress={() =>
               perform(() =>
-                native.exportPhoto(
+                native.exportFile(
                   generation,
                   'blob',
                   photo.blob_id,

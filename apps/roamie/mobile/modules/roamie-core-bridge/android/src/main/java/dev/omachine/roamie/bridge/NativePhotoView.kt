@@ -41,7 +41,7 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
         this.source = source
         this.read = read
         val purpose = source?.get("purpose")
-        image.scaleType = if (purpose == "viewer" || purpose == "gallery") {
+        image.scaleType = if (purpose == "viewer" || purpose == "original" || purpose == "gallery") {
             ImageView.ScaleType.FIT_CENTER
         } else {
             ImageView.ScaleType.CENTER_CROP

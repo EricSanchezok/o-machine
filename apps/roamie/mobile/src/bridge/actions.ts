@@ -3,6 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import type {
+  AttachmentPage,
+  AttachmentQuery,
   Bot,
   BotCursor,
   BotDirectoryPage,
@@ -17,6 +19,7 @@ import type {
 
 // Keep the request and its result adjacent. Every entry has a closed Rust variant.
 export type ScreenActions = {
+  attachments: [{ query: AttachmentQuery }, AttachmentPage];
   earlier_messages: [{ before: string | null }, number];
   quote: [{ event_id: string }, Message | null];
   discard_message: [{ message: string }, null];

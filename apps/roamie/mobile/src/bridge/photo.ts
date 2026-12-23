@@ -29,7 +29,9 @@ export type ThumbnailRequest = PhotoIdentity & {
   purpose?: 'timeline' | 'library';
 };
 export type PhotoSource =
-  ThumbnailRequest | (PhotoIdentity & { purpose?: 'gallery' }) | (Photo & { purpose: 'viewer' });
+  | ThumbnailRequest
+  | (PhotoIdentity & { purpose?: 'gallery' })
+  | (Photo & { purpose: 'viewer' | 'original' });
 
 export type PhotoLoad = { width: number; height: number; requestId: string };
 

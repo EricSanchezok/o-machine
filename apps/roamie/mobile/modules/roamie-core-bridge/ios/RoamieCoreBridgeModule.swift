@@ -29,8 +29,8 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 view.bind(source) { [weak self] in
                     guard let device = self?.device else { return nil }
                     return try await device.runtime.withSession(generation) { session in
-                        if purpose == "viewer", let mime, name != nil {
-                            if kind == "blob" {
+                        if purpose == "viewer" || purpose == "original", let mime, name != nil {
+                            if kind == "blob", purpose == "viewer" {
                                 let token = MediaCancellation()
                                 let bytes = try await withTaskCancellationHandler {
                                     try await session.viewerPhotoPreview(blobId: id, cancellation: token)
@@ -165,11 +165,11 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 }
             }
         }
-        AsyncFunction("submit") { (generation: String, bot: String?, revision: String, files: [String],
+        AsyncFunction("submit") { (generation: String, bot: String?, revision: String, files: [String], references: String,
                                    promise: Promise) in
             self.perform(promise) { device in
                 try await device.submit(generation: generation, bot: bot, revision: revision,
-                                        files: files)
+                                        files: files, references: references)
                 return nil
             }
         }
@@ -199,22 +199,38 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 return nil
             }
         }
-        AsyncFunction("exportPhoto") { (generation: String, kind: String, id: String, mime: String,
+        AsyncFunction("exportFile") { (generation: String, kind: String, id: String, mime: String,
                                        name: String, action: String, promise: Promise) in
             self.perform(promise) { device in
-                try await device.runtime.withSession(generation) { session in
+                // Recheck before handing off the file. Returning from a system
+                // picker can change generations after a successful export.
+                let session = try device.runtime.session(generation)
+                if action == "copy" {
                     let photo = try await device.media.photo(session: session, kind: kind, id: id, mime: mime)
                     defer { try? FileManager.default.removeItem(at: photo.file) }
-                    switch action {
-                    case "copy":
-                        let data = try await photo.copyData()
-                        _ = try device.runtime.session(generation)
-                        UIPasteboard.general.setData(data, forPasteboardType: photo.type.identifier)
-                    case "save":
-                        _ = try device.runtime.session(generation)
-                        try await device.picker.save(photo.file, from: self.presenter())
-                    default: throw HostFailure.invalidAttachment
-                    }
+                    let data = try await photo.copyData()
+                    _ = try device.runtime.session(generation)
+                    UIPasteboard.general.setData(data, forPasteboardType: photo.type.identifier)
+                    return nil
+                }
+                let original: URL
+                if mime.lowercased().hasPrefix("image/") {
+                    original = try await device.media.photo(session: session, kind: kind, id: id, mime: mime).file
+                } else {
+                    original = try await device.media.preview(session: session, kind: kind, id: id, mime: mime, name: name)
+                }
+                let file = try await device.media.prepareExport(original, name: name)
+                let directory = file.deletingLastPathComponent()
+                var shared = false
+                defer { if !shared { try? FileManager.default.removeItem(at: directory) } }
+                _ = try device.runtime.session(generation)
+                switch action {
+                case "save":
+                    try await device.picker.save(file, from: self.presenter())
+                case "share":
+                    try device.presentShare(file, from: self.presenter(), removeAfter: directory)
+                    shared = true
+                default: throw HostFailure.invalidAttachment
                 }
                 return nil
             }

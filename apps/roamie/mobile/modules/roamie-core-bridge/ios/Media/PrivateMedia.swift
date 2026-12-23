@@ -132,14 +132,15 @@ actor PrivateMedia {
     }
 
     func submit(_ ids: [String], revision: String,
-                session: SessionHandle, bot: String?) async throws {
+                session: SessionHandle, bot: String?, references: String) async throws {
         let media = try await stage(ids, revision: revision)
         if let bot {
+            guard references == "[]" else { throw HostFailure.invalidAttachment }
             let uploads = try await upload(media, to: session)
             try Task.checkCancellation()
             _ = try await session.sendBotComposition(botId: bot, revision: revision, uploads: uploads)
         } else {
-            _ = try await session.enqueueComposition(revision: revision, media: media)
+            _ = try await session.enqueueCompositionWithHistory(revision: revision, media: media, references: references)
         }
     }
 
@@ -174,6 +175,28 @@ actor PrivateMedia {
             uploads.append(blob)
         }
         return uploads
+    }
+
+    /// Preserve the display name only inside a new, private directory.
+    /// Keep the validated extension chosen for the actual file.
+    func prepareExport(_ file: URL, name: String) throws -> URL {
+        let directory = previews.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let manager = FileManager.default
+        do {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+            let stem = (ImportedFile.label(name) as NSString).deletingPathExtension
+            let label = stem.isEmpty || stem == "." || stem == ".." ? "Roamie" : stem
+            let destination = directory.appendingPathComponent(label).appendingPathExtension(file.pathExtension)
+            guard destination.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL else {
+                throw HostFailure.invalidAttachment
+            }
+            try manager.moveItem(at: file, to: destination)
+            return destination
+        } catch {
+            try? manager.removeItem(at: directory)
+            try? manager.removeItem(at: file)
+            throw error
+        }
     }
 
     static func previewExtension(mime: String, name: String? = nil) throws -> String {

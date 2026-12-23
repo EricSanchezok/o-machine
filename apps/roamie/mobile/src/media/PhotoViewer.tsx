@@ -34,7 +34,7 @@ import {
   type PhotoOrigin,
   thumbnailTransform,
 } from './photoGeometry';
-import { hasSize, loadedPage, photoPages } from './photoPages';
+import { hasSize, loadedPage, photoPages, requestOriginal } from './photoPages';
 import { usePhotoGestures } from './usePhotoGestures';
 
 // A system picker can background the app and replace its session. Keep the
@@ -45,12 +45,16 @@ export function PhotoViewer({
   photos,
   selection,
   reply,
+  useInChat,
+  showInChat,
   onSelect,
   dismiss,
 }: {
   photos: Photo[];
   selection: SelectedPhoto;
   reply?: () => void;
+  useInChat?: () => void;
+  showInChat?: () => void;
   onSelect: (photo: SelectedPhoto) => void;
   dismiss: () => void;
 }) {
@@ -98,6 +102,8 @@ export function PhotoViewer({
       setControls={setControls}
       options={options}
       showOptions={() => setOptions(true)}
+      useInChat={useInChat}
+      showInChat={showInChat}
       reply={
         reply &&
         (() => {
@@ -129,6 +135,8 @@ function PhotoPage({
   options,
   showOptions,
   reply,
+  useInChat,
+  showInChat,
   move,
   close,
 }: {
@@ -141,6 +149,8 @@ function PhotoPage({
   options: boolean;
   showOptions: () => void;
   reply?: () => void;
+  useInChat?: () => void;
+  showInChat?: () => void;
   move: (index: number) => void;
   close: () => void;
 }) {
@@ -156,7 +166,12 @@ function PhotoPage({
   const count = photos.length;
   const { name } = photo;
   const loaded = hasSize(selection.image);
-  const dimensions = loaded ? selection.image : selection.preview;
+  const dimensions = hasSize(selection.originalSize)
+    ? selection.originalSize
+    : loaded
+      ? selection.image
+      : selection.preview;
+  const loadOriginal = () => setWindowPages((current) => requestOriginal(current, index, photo));
   const frame = { width, height };
   const inset = space.regular + Math.max(insets.left, insets.right);
   const stage = {
@@ -252,6 +267,19 @@ function PhotoPage({
                         }
                       />
                     )}
+                    {active &&
+                      page.original &&
+                      (!page.originalSize || hasSize(page.originalSize)) && (
+                        <NativePhoto
+                          style={StyleSheet.absoluteFill}
+                          source={page.original}
+                          onPhotoLoad={({ nativeEvent }) => {
+                            const source = page.original;
+                            if (source)
+                              setWindowPages((current) => loadedPage(current, source, nativeEvent));
+                          }}
+                        />
+                      )}
                     {active && !hasSize(extent) && !page.image && (
                       <ActivityIndicator style={StyleSheet.absoluteFill} color={colors.viewerInk} />
                     )}
@@ -308,7 +336,7 @@ function PhotoPage({
               testID="photo-options"
             />
           </Animated.View>
-          {failed && (
+          {failed && !hasSize(selection.preview) && (
             <Text tone="viewerInk" style={{ textAlign: 'center' }}>
               {t('photoUnavailable')}
             </Text>
@@ -331,6 +359,15 @@ function PhotoPage({
                 }}
               />
             )}
+            {selection.original && !hasSize(selection.originalSize) && (
+              <Action
+                testID="photo-original-status"
+                tone="viewer"
+                busy={!selection.originalSize}
+                label={t(selection.originalSize ? 'retryOriginal' : 'loadingOriginal')}
+                onPress={loadOriginal}
+              />
+            )}
             {count > 1 && <PhotoStrip photos={photos} index={index} move={move} />}
             {reply && (
               <Action
@@ -347,7 +384,21 @@ function PhotoPage({
       )}
       {options && (
         <Overlay dismiss={close}>
-          <PhotoActions photo={photo} loaded={loaded} dismiss={close} />
+          <PhotoActions
+            useInChat={useInChat}
+            showInChat={showInChat}
+            photo={photo}
+            loadOriginal={
+              loaded && !selection.original && photo.kind === 'blob'
+                ? () => {
+                    close();
+                    loadOriginal();
+                  }
+                : undefined
+            }
+            loaded={loaded}
+            dismiss={close}
+          />
         </Overlay>
       )}
     </View>

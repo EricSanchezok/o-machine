@@ -5,7 +5,6 @@
 import X from 'lucide-react-native/icons/x';
 import { ScrollView, View } from 'react-native';
 import type { Photo } from '../../../bridge/photo';
-import type { LocalFile } from '../../../bridge/types';
 import { Action } from '../../../design/primitives/Action';
 import { useTheme } from '../../../design/Theme';
 import { radius, size, space } from '../../../design/tokens';
@@ -14,20 +13,29 @@ import { fileTypeLabel, formatBytes } from '../../../i18n/locale';
 import { Attachment } from '../../../media/Attachment';
 import { PhotoTile } from '../../../media/PhotoTile';
 import type { SelectedPhoto } from '../../../media/PhotoViewer';
+import type { DraftFile } from './draftFiles';
 
 type Props = {
   generation: string;
-  files: LocalFile[];
+  files: DraftFile[];
   photos: Photo[];
   openPhoto: (selection: SelectedPhoto) => void;
-  remove: (file: LocalFile) => void;
+  remove: (file: DraftFile) => void;
   disabled: boolean;
 };
 
-export function draftPhotos(files: LocalFile[], generation: string): Photo[] {
-  return files
-    .filter((file) => fileTypeLabel(file.mime) === 'fileImage')
-    .map(({ id, name, mime }) => ({ generation, kind: 'local', id, name, mime }));
+function isPhoto(file: DraftFile) {
+  return fileTypeLabel(file.mime) === 'fileImage';
+}
+
+export function draftPhotos(files: DraftFile[], generation: string): Photo[] {
+  return files.filter(isPhoto).map((file) => ({
+    generation,
+    kind: 'position' in file ? 'blob' : 'local',
+    id: 'blobId' in file ? file.blobId : file.id,
+    name: file.name,
+    mime: file.mime,
+  }));
 }
 
 export function DraftAttachments({
@@ -40,6 +48,7 @@ export function DraftAttachments({
 }: Props) {
   const { t, language } = useLanguage();
   const { colors } = useTheme();
+  const photoFiles = files.filter(isPhoto);
   return (
     <ScrollView
       horizontal
@@ -52,7 +61,7 @@ export function DraftAttachments({
       }}
     >
       {files.map((file) => {
-        const index = photos.findIndex((photo) => photo.id === file.id);
+        const index = photoFiles.indexOf(file);
         const close = (
           <Action
             label={t('removeFile', { name: file.name })}
@@ -69,12 +78,14 @@ export function DraftAttachments({
             <View key={file.id} style={{ width: size.menu }}>
               <Attachment
                 generation={generation}
-                id={file.id}
-                kind="local"
+                id={'blobId' in file ? file.blobId : file.id}
+                kind={'position' in file ? 'blob' : 'local'}
                 compact
                 name={file.name}
                 mime={file.mime}
-                detail={formatBytes(file.bytes, language)}
+                detail={
+                  'bytes' in file ? formatBytes(file.bytes, language) : t(fileTypeLabel(file.mime))
+                }
                 trailing={close}
               />
             </View>
@@ -92,7 +103,7 @@ export function DraftAttachments({
             <PhotoTile
               photo={photos[index]}
               square={size.thumbnail}
-              open={(origin) => openPhoto({ id: file.id, index, origin })}
+              open={(origin) => openPhoto({ id: photos[index].id, index, origin })}
             />
             {close}
           </View>

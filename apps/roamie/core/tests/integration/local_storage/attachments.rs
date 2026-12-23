@@ -287,3 +287,105 @@ fn a_live_attachment_waits_for_the_confirmed_cursor_then_appears_once() -> TestR
     assert_eq!(read(&mut store, &pairing, &query, 10)?.items.len(), 1);
     Ok(())
 }
+
+#[test]
+fn draft_reuse_resolves_only_matching_history_and_preserves_mixed_order_after_restart() -> TestResult
+{
+    use o_machine_roamie_core::{
+        contract::{
+            attachments::HistoryAttachment, blob::MessageAttachment, identifiers::LocalAttachmentId,
+        },
+        storage::StagedAttachment,
+    };
+    let root = tempfile::tempdir()?;
+    let dirs = layout(root.path())?;
+    let id = identity(1)?;
+    let mut store = LocalStore::open(&dirs)?;
+    let pairing = register(&mut store, &id)?;
+    let mut session = store.restore_session(&pairing, &id, online(), 1)?;
+    let source = message(
+        &id,
+        15,
+        vec![
+            Part::text("specs"),
+            attachment("test.pdf", "application/pdf"),
+            attachment("ring.wav", "audio/wav"),
+        ],
+    );
+    store.commit_history_page(&mut session, None, vec![source], false, &id)?;
+    let page = read(&mut store, &pairing, &AttachmentQuery::default(), 10)?;
+    let mut selected = page
+        .items
+        .iter()
+        .zip([0, 2])
+        .map(|(item, draft_index)| HistoryAttachment {
+            draft_index,
+            position: item.position,
+            blob_id: item.blob.blob_id.clone(),
+        })
+        .collect::<Vec<_>>();
+    let revision = store.open_composition(&pairing, None)?.revision;
+    let file = StagedAttachment {
+        local_message_id: revision,
+        attachment_id: LocalAttachmentId::new(99)?,
+        mime: "text/plain".into(),
+        name: Some("local.txt".into()),
+        content: b"new".to_vec(),
+    };
+    let staged = std::slice::from_ref(&file);
+    let mut forged = selected[0].clone();
+    forged.blob_id = BlobId::from_content(b"other");
+    assert!(
+        store
+            .enqueue_composition(&mut session, revision, staged, &[forged])
+            .is_err()
+    );
+    let mut text = selected[0].clone();
+    text.position.part_index = 0;
+    assert!(
+        store
+            .enqueue_composition(&mut session, revision, staged, &[text])
+            .is_err()
+    );
+    selected.reverse();
+    assert!(
+        store
+            .enqueue_composition(&mut session, revision, staged, &selected)
+            .is_err()
+    );
+    selected.reverse();
+    assert_eq!(session.chat()?.outbox_entries().len(), 0);
+    let other_id = identity(2)?;
+    let other = register(&mut store, &other_id)?;
+    let mut sibling = store.restore_session(&other, &other_id, online(), 1)?;
+    let other_draft = store.open_composition(&other, None)?;
+    assert!(
+        store
+            .enqueue_composition(&mut sibling, other_draft.revision, &[], &selected[..1])
+            .is_err()
+    );
+    store.enqueue_composition(&mut session, revision, staged, &selected)?;
+    drop(store);
+    let mut store = LocalStore::open(&dirs)?;
+    let restored = store.restore_session(&pairing, &id, online(), 1)?;
+    let entry = restored
+        .chat()?
+        .outbox_entries()
+        .next()
+        .ok_or("missing draft")?;
+    assert!(
+        entry.message.content.attachments
+            == vec![
+                MessageAttachment::Uploaded {
+                    blob: page.items[0].blob.clone()
+                },
+                MessageAttachment::Staged {
+                    attachment_id: file.attachment_id
+                },
+                MessageAttachment::Uploaded {
+                    blob: page.items[1].blob.clone()
+                },
+            ]
+    );
+    Ok(())
+}

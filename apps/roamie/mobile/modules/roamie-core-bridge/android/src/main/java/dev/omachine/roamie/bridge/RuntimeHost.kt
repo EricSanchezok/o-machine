@@ -224,6 +224,22 @@ internal class RuntimeHost(
             }
         }
 
+    // Android may resume the same installation with a fresh network session while
+    // the system file picker is open. Check the owner before writing to the URI.
+    suspend fun requireExportOwner(instance: String) = lifecycle.withLock {
+        withRuntime { worker ->
+            val session = worker.currentSession() ?: throw HostFailure("stale_session")
+            session.use {
+                if (it.pairingInstanceId() != instance) throw HostFailure("stale_session")
+                val status = worker.status()
+                if (status.version?.sessionId != it.id() ||
+                    status.environment?.authentication != AuthenticationState.AUTHENTICATED ||
+                    status.environment?.planes?.control != true
+                ) throw HostFailure("stale_session")
+            }
+        }
+    }
+
     /** Resolve the exact installation while holding the selection lock and release every FFI handle. */
     suspend fun withPairing(
         instance: String,

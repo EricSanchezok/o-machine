@@ -40,7 +40,7 @@ test('Back protects unsent selections and releases late picker results once', ()
 test('leaving during draft flush or upload retains private files until delivery settles', () => {
   for (const delivered of [true, false]) {
     const { files, leave, released, changes } = editor();
-    assert.deepEqual(files.beginSend(), ['one']);
+    assert.deepEqual(files.beginSend(), { files: ['one'], references: [] });
     assert.throws(() => files.beginSend());
     files.remove(photo);
     assert.equal(files.hasUnsent, false);
@@ -77,7 +77,7 @@ test('a failed upload keeps the selection but a reserved revision owns its files
   files.finishSend(false);
   assert.equal(files.hasUnsent, true);
   assert.deepEqual(released, []);
-  assert.deepEqual(files.beginSend(), ['one']);
+  assert.deepEqual(files.beginSend(), { files: ['one'], references: [] });
   files.finishSend(true);
   assert.equal(files.hasUnsent, false);
   assert.deepEqual(changes, [
@@ -90,4 +90,55 @@ test('a failed upload keeps the selection but a reserved revision owns its files
   files.add([second]);
   leave();
   assert.deepEqual(released, ['one', 'two']);
+});
+
+test('reuse preserves part order and never releases a remote blob as a local file', () => {
+  const { files, leave, released } = editor();
+  const position = { event_id: '18446744073709551615', part_index: 2 };
+  const item = {
+    position,
+    created_at_ms: 0,
+    blob: { blob_id: 'remote', mime: 'application/pdf', name: 'notes.pdf' },
+  };
+  assert.ok(files.attach(item, 'PDF'));
+  assert.ok(files.attach(item, 'PDF'));
+  files.add([second]);
+  const other = { event_id: '17', part_index: 1 };
+  assert.ok(
+    files.attach({ ...item, position: other, blob: { ...item.blob, name: 'draft.pdf' } }, 'PDF'),
+  );
+  assert.deepEqual(files.beginSend(), {
+    files: ['one', 'two'],
+    references: [
+      { draft_index: 1, position, blob_id: 'remote' },
+      { draft_index: 3, position: other, blob_id: 'remote' },
+    ],
+  });
+  assert.equal(files.attach(item, 'PDF'), false);
+  files.finishSend(false);
+  leave();
+  assert.deepEqual(released, ['one', 'two']);
+});
+
+test('a mixed draft enforces the native file count before handing off', () => {
+  const { files, leave, released } = editor();
+  const batch = Array.from({ length: 8 }, (_, index) => ({ ...photo, id: String(index) }));
+  assert.equal(files.add(batch), false);
+  assert.deepEqual(
+    released,
+    batch.map((file) => file.id),
+  );
+  assert.equal(files.add(batch.slice(0, 7)), true);
+  assert.equal(
+    files.attach(
+      {
+        position: { event_id: '1', part_index: 1 },
+        created_at_ms: 0,
+        blob: { blob_id: 'remote', mime: 'application/pdf', name: null },
+      },
+      'PDF',
+    ),
+    false,
+  );
+  leave();
 });

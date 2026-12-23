@@ -67,7 +67,9 @@ internal class PrivateMedia(private val context: Context) {
         }
     }
 
-    fun uri(file: File): Uri = FileProvider.getUriForFile(context, context.packageName + ".media", file)
+    fun uri(file: File, label: String? = null): Uri =
+        if (label == null) FileProvider.getUriForFile(context, context.packageName + ".media", file)
+        else FileProvider.getUriForFile(context, context.packageName + ".media", file, label)
 
     private fun importAndRegister(
         input: InputStream,
@@ -183,7 +185,7 @@ internal class PrivateMedia(private val context: Context) {
         }
     }
 
-    private suspend fun preview(
+    suspend fun preview(
         session: SessionHandle, kind: String, id: String, mime: String, name: String,
     ): PreviewFile {
         val local = if (kind == "local") entries[id] ?: throw HostFailure("invalid_attachment") else null

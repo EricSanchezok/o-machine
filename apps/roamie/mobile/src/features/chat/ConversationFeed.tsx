@@ -85,13 +85,14 @@ export const ConversationFeed = memo(function ConversationFeed({
   const [requestedHistory, setRequestedHistory] = useState(false);
   const clock = useMemo(() => conversationClock(language), [language]);
   const { rows, newestFirst, following, showJump, pause, goToLatest, events } = viewport;
-  const { referenced, dismiss, highlight, unmeasured } = useMessageTarget(
-    generation,
-    visible,
-    target,
-    targetHandled,
-    viewport,
-  );
+  const {
+    viewport: listFrame,
+    destination,
+    referenced,
+    dismiss,
+    highlight,
+    unmeasured,
+  } = useMessageTarget(generation, visible, target, targetHandled, viewport);
   const [headerHeight, setHeaderHeight] = useState<number>(size.action + space.regular);
   const [selection, setSelection] = useState<MessageSelection>();
   const [returnEvent, setReturnEvent] = useState<string>();
@@ -103,7 +104,7 @@ export const ConversationFeed = memo(function ConversationFeed({
 
   const timeOffset = useSharedValue(0);
   const live = visible && !constrained && status === 'connected';
-  const reading = live && !selection && !referenced && !preview;
+  const reading = live && !target && !selection && !referenced && !preview;
   const arrivals = useArrivals(live && following && !reduceMotion ? rows : undefined);
 
   function select(value: MessageSelection) {
@@ -171,7 +172,7 @@ export const ConversationFeed = memo(function ConversationFeed({
               locateQuote={locateQuote(item.pending.replyTo)}
             />
           ) : (
-            <View>
+            <View ref={target === item.message.event_id ? destination : undefined}>
               <MessageBody
                 generation={generation}
                 user={item.message.role === 'user'}
@@ -207,18 +208,19 @@ export const ConversationFeed = memo(function ConversationFeed({
   }
   return (
     <>
-      <View style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
+      <View ref={listFrame} style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
         <FlatList
           inverted
           data={newestFirst}
           keyExtractor={(item) => item.key}
           renderItem={renderRow}
-          onScrollToIndexFailed={({ index }) => unmeasured(index)}
+          onScrollToIndexFailed={unmeasured}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
           showsVerticalScrollIndicator={false}
           {...events}
           onScrollBeginDrag={() => {
+            if (target) targetHandled();
             setReturnEvent(undefined);
             pause();
           }}

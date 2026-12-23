@@ -23,6 +23,9 @@ export function PhotoTile({
   surface = 'timeline',
   square,
   open,
+  onHold,
+  disabled,
+  label,
   alternatives,
   highlighted,
   lifted,
@@ -33,6 +36,9 @@ export function PhotoTile({
   square?: number;
   open?: (origin?: PhotoAnchor) => void;
   alternatives?: ActionAlternatives;
+  onHold?: () => void;
+  disabled?: boolean;
+  label?: string;
   highlighted?: boolean;
   lifted?: boolean;
 }) {
@@ -141,8 +147,11 @@ export function PhotoTile({
   return open ? (
     <Action
       {...alternatives}
+      disabled={disabled}
       testID={ratio ? 'photo-preview' : loading ? 'photo-loading' : 'photo-placeholder'}
-      label={t('openFile', { name })}
+      label={label ?? t('openFile', { name })}
+      onLongPress={onHold}
+      delayLongPress={motion.hold}
       accessibilityHint={unavailable ? t('previewUnavailable') : undefined}
       onFocus={() => setFocused(true)}
       onBlur={() => setFocused(false)}

@@ -15,6 +15,15 @@ export type Machine = Pairing & { label: string };
 export type PairingPreview = { id: string; machine_id: string; expires_at_ms: number };
 export type Connection = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 export type BlobInfo = { blob_id: string; mime: string; name: string | null };
+export type AttachmentCategory = 'photo' | 'document' | 'other';
+export type AttachmentPosition = { event_id: string; part_index: number };
+export type LibraryItem = { position: AttachmentPosition; created_at_ms: number; blob: BlobInfo };
+export type AttachmentQuery = {
+  category: AttachmentCategory | null;
+  search: string;
+  after: AttachmentPosition | null;
+};
+export type AttachmentPage = { items: LibraryItem[]; next: AttachmentPosition | null };
 export type Part =
   { kind: 'text'; text: string } | { kind: 'blob'; blob: BlobInfo } | { kind: 'unsupported' };
 export type Message = {

@@ -14,7 +14,10 @@ use crate::{
         StagedAttachment, UploadFailure, UploadId, VoiceAction, VoiceSnapshot,
     },
 };
-use o_machine_roamie_core::contract::identifiers::ChannelEventId;
+use o_machine_roamie_core::{
+    RoamieError,
+    contract::{attachments::HistoryAttachment, identifiers::ChannelEventId},
+};
 
 #[derive(uniffi::Record)]
 pub struct Composition {
@@ -72,13 +75,31 @@ impl SessionHandle {
         revision: String,
         media: Vec<StagedAttachment>,
     ) -> Result<MessageEnqueueReceipt, BridgeError> {
+        self.enqueue_composition_with_history(revision, media, "[]".to_owned())
+            .await
+    }
+
+    pub async fn enqueue_composition_with_history(
+        &self,
+        revision: String,
+        media: Vec<StagedAttachment>,
+        references: String,
+    ) -> Result<MessageEnqueueReceipt, BridgeError> {
+        if references.len() > 16 * 1024 {
+            return Err(RoamieError::InvalidAttachment.into());
+        }
+        let reused: Vec<HistoryAttachment> =
+            serde_json::from_str(&references).map_err(|_| RoamieError::InvalidAttachment)?;
+        if !reused.is_empty() && media.len() + reused.len() > 8 {
+            return Err(RoamieError::InvalidAttachment.into());
+        }
         let parts = media
             .into_iter()
             .map(TryInto::try_into)
             .collect::<Result<_, _>>()?;
         Ok(self
             .session
-            .enqueue_composition(revision.try_into()?, parts)
+            .enqueue_composition(revision.try_into()?, parts, reused)
             .await?
             .into())
     }

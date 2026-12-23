@@ -88,10 +88,10 @@ class RoamieCoreBridgeModule : Module() {
                 val name = source?.get("name")
                 if (generation == null || id == null || kind == null) {
                     view.bind()
-                } else if (purpose == "viewer" && mime != null && name != null) {
+                } else if ((purpose == "viewer" || purpose == "original") && mime != null && name != null) {
                     view.bind(source) {
                         host.withSession(generation) { session ->
-                            val preview = if (kind == "blob") {
+                            val preview = if (kind == "blob" && purpose == "viewer") {
                                 withMediaCancellation { token -> session.viewerPhotoPreview(id, token) }
                             } else null
                             if (preview != null) {
@@ -337,25 +337,36 @@ class RoamieCoreBridgeModule : Module() {
         AsyncFunction("openFile") Coroutine { generation: String, kind: String, id: String, mime: String, name: String ->
             deviceOperation { host.withSession(generation) { media.open(it, kind, id, mime, name) } }
         }
-        AsyncFunction("exportPhoto") Coroutine { generation: String, kind: String, id: String, mime: String, name: String, action: String ->
+        AsyncFunction("exportFile") Coroutine { generation: String, kind: String, id: String, mime: String, name: String, action: String ->
             deviceOperation {
                 var temporary: PreviewFile? = null
                 try {
-                    val photo = host.withSession(generation) {
-                        media.photo(it, kind, id, mime, name).also { file -> temporary = file }
+                    val (owner, attachment) = host.withSession(generation) {
+                        val instance = it.pairingInstanceId()
+                        val file = if (action == "copy" || mediaType(mime).startsWith("image/")) {
+                            media.photo(it, kind, id, mime, name)
+                        } else {
+                            media.preview(it, kind, id, mime, name)
+                        }
+                        temporary = file
+                        instance to file
                     }
+                    val stem = mediaDisplayName(name).substringBeforeLast('.').ifBlank { "Roamie" }
+                    val label = "$stem.${attachment.file.extension}"
                     when (action) {
-                        "copy" -> {
-                            photo.copy(application, media.uri(photo.file))
-                            // The OS needs the grant until paste. Use the same
-                            // expiring preview directory as an external viewer.
+                        "copy", "share" -> {
+                            val uri = media.uri(attachment.file, label)
+                            if (action == "copy") attachment.copy(application, uri)
+                            else attachment.share(application, uri)
+                            // External readers use the same expiring directory as a file viewer.
                             temporary = null
-                            media.releasePreview(photo.file, delete = false)
+                            media.releasePreview(attachment.file, delete = false)
                         }
                         "save" -> {
-                            val destination = input.saveImage(photo.mime, "Roamie.${photo.file.extension}")
+                            val destination = input.saveDocument(attachment.mime, label)
                             if (destination != null) {
-                                host.withSession(generation) { photo.save(application, destination) }
+                                host.requireExportOwner(owner)
+                                attachment.save(application, destination)
                             }
                         }
                         else -> throw HostFailure("invalid_attachment")
@@ -363,13 +374,14 @@ class RoamieCoreBridgeModule : Module() {
                 } finally { temporary?.let { media.releasePreview(it.file, delete = true) } }
             }
         }
-        AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, files: List<String> ->
+        AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, files: List<String>, references: String ->
             deviceOperation {
                 host.withSession(generation) { session ->
                     val staged = media.stage(files, revision)
                     if (bot == null) {
-                        session.enqueueComposition(revision, staged)
+                        session.enqueueCompositionWithHistory(revision, staged, references)
                     } else {
+                        if (references != "[]") throw HostFailure("invalid_attachment")
                         session.sendBotComposition(bot, revision, media.upload(session, staged))
                     }
                     Unit

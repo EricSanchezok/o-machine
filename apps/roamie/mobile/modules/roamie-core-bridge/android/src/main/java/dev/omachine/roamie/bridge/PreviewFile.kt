@@ -95,6 +95,16 @@ internal data class PreviewFile(val file: File, val mime: String) {
         clipboard.setPrimaryClip(ClipData.newUri(context.contentResolver, "Roamie", uri))
     }
 
+    fun share(context: Context, uri: Uri) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            clipData = ClipData.newUri(context.contentResolver, "Roamie", uri)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
     fun save(context: Context, destination: Uri) {
         requireDocumentGrant(context, destination, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         val output = context.contentResolver.openOutputStream(destination, "wt")

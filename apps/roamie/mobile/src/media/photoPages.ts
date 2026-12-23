@@ -7,11 +7,14 @@ import type { Extent } from './photoGeometry';
 
 type GallerySource = Pick<Photo, 'generation' | 'kind' | 'id'> & { purpose: 'gallery' };
 type ViewerSource = Photo & { purpose: 'viewer' };
+type OriginalSource = Photo & { purpose: 'original' };
 type Page = {
   key: string;
   index: number;
   gallery: GallerySource;
   viewer?: ViewerSource;
+  original?: OriginalSource;
+  originalSize?: Extent;
   preview?: Extent;
   image?: Extent;
   attempt: number;
@@ -48,7 +51,16 @@ export function photoPages(photos: Photo[], index: number, previous: Page[] = []
       page.viewer &&
       (!hasSize(page.image) || Math.abs(position - index) > 1)
     ) {
-      return { ...page, viewer: undefined, image: undefined };
+      return {
+        ...page,
+        viewer: undefined,
+        image: undefined,
+        original: undefined,
+        originalSize: undefined,
+      };
+    }
+    if (position !== index && page.original) {
+      return { ...page, original: undefined, originalSize: undefined };
     }
     return page;
   });
@@ -57,14 +69,29 @@ export function photoPages(photos: Photo[], index: number, previous: Page[] = []
     : pages;
 }
 
+// Only the active page may own an original. Leave the lower resolution
+// surfaces in place throughout a download, an error and an explicit retry.
+export function requestOriginal(pages: Page[], position: number, photo: Photo): Page[] {
+  return pages.map((page) =>
+    page.index === position
+      ? { ...page, original: { ...photo, purpose: 'original' }, originalSize: undefined }
+      : page,
+  );
+}
+
 export function loadedPage(
   pages: Page[],
-  source: GallerySource | ViewerSource,
+  source: GallerySource | ViewerSource | OriginalSource,
   size: Extent,
 ): Page[] {
   const position = pages.findIndex((page) => page[source.purpose] === source);
   if (position < 0) return pages;
-  const field = source.purpose === 'gallery' ? 'preview' : 'image';
+  const field =
+    source.purpose === 'gallery'
+      ? 'preview'
+      : source.purpose === 'viewer'
+        ? 'image'
+        : 'originalSize';
   const previous = pages[position][field];
   if (previous?.width === size.width && previous.height === size.height) return pages;
   const next = pages.slice();

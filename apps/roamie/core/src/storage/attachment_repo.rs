@@ -5,6 +5,7 @@
 //! An occurrence is identified by the source event and its original part
 //! position. A blob can occur more than once, even in the same message.
 
+use crate::RoamieError;
 use proto::attachment::AttachmentCategory;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -14,7 +15,11 @@ use super::{
     history_repo::decode_message,
 };
 use crate::contract::{
-    attachments::{AttachmentPage, AttachmentPosition, AttachmentQuery, MessageAttachmentEntry},
+    attachments::{
+        AttachmentPage, AttachmentPosition, AttachmentQuery, HistoryAttachment,
+        MessageAttachmentEntry,
+    },
+    blob::MessageAttachment,
     chat::{ChatMessage, ChatPart},
 };
 
@@ -213,4 +218,40 @@ fn backfill_boundary(connection: &Connection, pairing: &Pairing) -> StorageResul
             |row| row.get(0),
         )
         .optional()?)
+}
+
+/// Resolve every occurrence against its source message in the same snapshot
+/// as the editor revision. Neither filenames nor blob authority come from JS.
+pub(super) fn insert_history_attachments(
+    snapshot: &Connection,
+    pairing: &Pairing,
+    parts: &mut Vec<MessageAttachment>,
+    reused: &[HistoryAttachment],
+) -> StorageResult<()> {
+    if reused.is_empty() {
+        return Ok(());
+    }
+    let mut select = snapshot.prepare(
+        "SELECT event_id,local_id,projection FROM history JOIN pairings USING(pairing_id)
+         WHERE pairing_id=?1 AND event_id=?2 AND event_id<=cursor",
+    )?;
+    let mut previous = None;
+    for reference in reused {
+        let index = reference.draft_index as usize;
+        if index > parts.len() || previous.is_some_and(|last| last >= index) {
+            return Err(RoamieError::InvalidAttachment.into());
+        }
+        let position = reference.position;
+        let mut rows = select.query(params![pairing.id, event_key(position.event_id)])?;
+        let message = decode_message(rows.next()?.ok_or(RoamieError::InvalidAttachment)?)?;
+        let Some(ChatPart::Blob { blob }) = message.parts.get(position.part_index as usize) else {
+            return Err(RoamieError::InvalidAttachment.into());
+        };
+        if blob.blob_id != reference.blob_id {
+            return Err(RoamieError::InvalidAttachment.into());
+        }
+        parts.insert(index, MessageAttachment::Uploaded { blob: blob.clone() });
+        previous = Some(index);
+    }
+    Ok(())
 }

@@ -10,6 +10,8 @@ export type Destination =
   | 'settings'
   | 'notifications'
   | 'profile'
+  | 'library'
+  | 'pickLibrary'
   | 'diagnostics'
   | 'voice'
   | 'speech'

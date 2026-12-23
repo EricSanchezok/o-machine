@@ -18,7 +18,14 @@ import { failureCode, failureTitle } from '../bridge/failure';
 import { connectedHome, isSelectableMachine } from '../bridge/home';
 import { ReportFailure, useCommand } from '../bridge/operations';
 import { serviceKind } from '../bridge/services';
-import type { ActiveHome, Bot, DevicePreferences, Home, SavePreference } from '../bridge/types';
+import type {
+  ActiveHome,
+  Bot,
+  DevicePreferences,
+  Home,
+  LibraryItem,
+  SavePreference,
+} from '../bridge/types';
 import { DialogContext, useDialogHost } from '../design/primitives/Dialog';
 import { RouteActive } from '../design/primitives/Overlay';
 import { usePageBack } from '../design/primitives/Page';
@@ -31,6 +38,7 @@ import { ChatScreen } from '../features/chat/ChatScreen';
 import { ConnectionStorageScreen } from '../features/chat/ConnectionStorageScreen';
 import { ConversationProfileScreen } from '../features/chat/ConversationProfileScreen';
 import { ShareScreen } from '../features/chat/ShareScreen';
+import { LibraryScreen } from '../features/library/LibraryScreen';
 import { MachinesScreen } from '../features/machines/MachinesScreen';
 import { OnboardingScreen } from '../features/onboarding/OnboardingScreen';
 import { ServiceScreen, ServicesScreen } from '../features/services/ServicesScreen';
@@ -308,6 +316,8 @@ function ConversationNavigator({
     lastWindow = rememberRoutes(home.active, Dimensions.get('window'), stack, callBoundary);
   }, [home.active, stack, callBoundary]);
   const [menu, setMenu] = useState(false);
+  const [pendingAttachment, setPendingAttachment] = useState<LibraryItem>();
+  const attachmentHandled = useCallback(() => setPendingAttachment(undefined), []);
   const [messageTarget, setMessageTarget] = useState<string>();
   const clearTarget = useCallback(() => setMessageTarget(undefined), []);
   const route = stack.at(-1);
@@ -401,12 +411,31 @@ function ConversationNavigator({
             }}
           />
         );
+      case 'library':
+      case 'pickLibrary':
+        return (
+          <LibraryScreen
+            home={home}
+            back={back}
+            picking={route === 'pickLibrary'}
+            allowPhotoDownloads={allowPhotoDownloads && !sharing}
+            showMessage={(eventId) => {
+              setMessageTarget(eventId);
+              main();
+            }}
+            attach={(item) => {
+              setPendingAttachment(item);
+              main();
+            }}
+          />
+        );
       case 'profile':
         return (
           <ConversationProfileScreen
             home={home}
             visible={visible && !sharing}
             back={back}
+            library={() => open('library')}
             activity={() => open('activity')}
             bots={() => open('bots')}
             services={() => open('services')}
@@ -515,6 +544,9 @@ function ConversationNavigator({
             }}
             notifications={() => open('notifications')}
             details={() => open('profile')}
+            library={() => open('pickLibrary')}
+            pendingAttachment={pendingAttachment}
+            attachmentHandled={attachmentHandled}
             activity={() => open('activity')}
             voice={() => open('voice')}
           />

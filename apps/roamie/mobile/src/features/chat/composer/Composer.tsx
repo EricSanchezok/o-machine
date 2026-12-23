@@ -18,6 +18,7 @@ import { native } from '../../../bridge/client';
 import { draftTextLimit } from '../../../bridge/editor';
 import { useCommand } from '../../../bridge/operations';
 import type { InputSource } from '../../../bridge/types';
+import { LibraryIcon } from '../../../design/glyphs';
 import { Action, Row } from '../../../design/primitives/Action';
 import { AnchoredMenu } from '../../../design/primitives/AnchoredMenu';
 import { useDialog } from '../../../design/primitives/Dialog';
@@ -55,6 +56,7 @@ type ComposerProps = ReturnType<typeof useEditor> & {
   locateQuote?: () => void;
   focusRequest?: number;
   playing?: boolean;
+  library?: () => void;
   stopBot?: () => void;
 };
 
@@ -102,7 +104,8 @@ export function Composer(props: ComposerProps) {
     void run(async () => {
       setPicking(true);
       try {
-        attachments.add(await native.pick(source));
+        if (!attachments.add(await native.pick(source)) && attachments.mounted)
+          showDialog(t('fileLimit'));
       } finally {
         setPicking(false);
       }
@@ -374,6 +377,14 @@ export function Composer(props: ComposerProps) {
           <Row title={t('photo')} icon={ImageIcon} onPress={() => pick('photo')} />
           <Row title={t('camera')} icon={Camera} onPress={() => pick('camera')} />
           <Row title={t('file')} icon={File} onPress={() => pick('file')} />
+          {props.library && (
+            <Row
+              title={t('library')}
+              icon={LibraryIcon}
+              testID="pick-library"
+              onPress={props.library}
+            />
+          )}
         </AnchoredMenu>
       )}
     </View>

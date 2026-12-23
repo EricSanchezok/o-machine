@@ -77,9 +77,9 @@ final class DeviceHost {
         try await runtime.redeem(uri)
     }
 
-    func submit(generation: String, bot: String?, revision: String, files: [String]) async throws {
+    func submit(generation: String, bot: String?, revision: String, files: [String], references: String) async throws {
         try await runtime.withSession(generation) { session in
-            try await media.submit(files, revision: revision, session: session, bot: bot)
+            try await media.submit(files, revision: revision, session: session, bot: bot, references: references)
         }
     }
 
@@ -100,10 +100,19 @@ final class DeviceHost {
         Signal \(view.environment.signal)
         Outbox \(view.chat.outbox.count)
         """
+        try presentShare(text, from: presenter)
+    }
+
+    func presentShare(_ item: Any, from presenter: UIViewController, removeAfter: URL? = nil) throws {
         guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else {
             throw HostFailure.unavailable
         }
-        let sheet = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        let sheet = UIActivityViewController(activityItems: [item], applicationActivities: nil)
+        if let removeAfter {
+            sheet.completionWithItemsHandler = { _, _, _, _ in
+                try? FileManager.default.removeItem(at: removeAfter)
+            }
+        }
         if let popover = sheet.popoverPresentationController {
             let bounds = presenter.view.bounds
             popover.sourceView = presenter.view

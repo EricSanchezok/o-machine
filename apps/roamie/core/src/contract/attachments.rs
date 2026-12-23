@@ -5,7 +5,7 @@
 //! A library entry is the occurrence of an attachment in its source message.
 
 use super::{blob::UploadedBlob, identifiers::ChannelEventId};
-use proto::attachment::AttachmentCategory;
+use proto::{BlobId, attachment::AttachmentCategory};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,4 +34,14 @@ pub struct MessageAttachmentEntry {
 pub struct AttachmentPage {
     pub items: Vec<MessageAttachmentEntry>,
     pub next: Option<AttachmentPosition>,
+}
+
+/// A selection carries identity and order only. The authenticated history
+/// supplies the original name and media type when the user actually sends.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryAttachment {
+    pub draft_index: u32,
+    pub position: AttachmentPosition,
+    pub blob_id: BlobId,
 }

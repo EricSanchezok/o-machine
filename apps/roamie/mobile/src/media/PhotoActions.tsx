@@ -7,6 +7,10 @@ import ChevronRight from 'lucide-react-native/icons/chevron-right';
 import Copy from 'lucide-react-native/icons/copy';
 import Download from 'lucide-react-native/icons/download';
 import ExternalLink from 'lucide-react-native/icons/external-link';
+import Maximize from 'lucide-react-native/icons/maximize';
+import MessageCircle from 'lucide-react-native/icons/message-circle';
+import Paperclip from 'lucide-react-native/icons/paperclip';
+import Share from 'lucide-react-native/icons/share';
 import { ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import Animated, { FadeInDown } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -85,10 +89,16 @@ export function PhotoStrip({
 export function PhotoActions({
   photo,
   loaded,
+  loadOriginal,
+  useInChat,
+  showInChat,
   dismiss,
 }: {
   photo: Photo;
   loaded: boolean;
+  loadOriginal?: () => void;
+  useInChat?: () => void;
+  showInChat?: () => void;
   dismiss: () => void;
 }) {
   const { t } = useLanguage();
@@ -96,13 +106,15 @@ export function PhotoActions({
   const { run, busy } = useCommand();
   const { generation, kind, id, mime, name } = photo;
   const insets = useSafeAreaInsets();
-  function performPhotoAction(action: 'copy' | 'save' | 'open') {
-    dismiss();
-    void run(() =>
-      action === 'open'
-        ? native.openFile(generation, kind, id, mime, name)
-        : native.exportPhoto(generation, kind, id, mime, name, action),
-    );
+  function performPhotoAction(action: 'copy' | 'save' | 'share' | 'open') {
+    void run(async () => {
+      try {
+        if (action === 'open') await native.openFile(generation, kind, id, mime, name);
+        else await native.exportFile(generation, kind, id, mime, name, action);
+      } finally {
+        dismiss();
+      }
+    });
   }
   return (
     <View
@@ -130,36 +142,72 @@ export function PhotoActions({
           paddingVertical: space.tiny,
         }}
       >
-        <ScrollView bounces={false} style={{ flexGrow: 0 }}>
-          {loaded && (
-            <>
+        {busy ? (
+          <Action busy tone="viewer" label={t('preparingFile')} />
+        ) : (
+          <ScrollView bounces={false} style={{ flexGrow: 0 }}>
+            {loadOriginal && (
               <Action
-                label={t('copyPhoto')}
                 tone="viewer"
-                icon={Copy}
-                disabled={busy}
+                icon={Maximize}
+                label={t('viewOriginal')}
+                testID="photo-original"
+                onPress={loadOriginal}
                 style={{ justifyContent: 'flex-start', backgroundColor: undefined }}
-                onPress={() => performPhotoAction('copy')}
               />
+            )}
+            {useInChat && (
               <Action
-                label={t('savePhoto')}
                 tone="viewer"
-                icon={Download}
-                disabled={busy}
+                icon={Paperclip}
+                label={t('useInChat')}
+                onPress={useInChat}
                 style={{ justifyContent: 'flex-start', backgroundColor: undefined }}
-                onPress={() => performPhotoAction('save')}
               />
-            </>
-          )}
-          <Action
-            label={t('openIn')}
-            tone="viewer"
-            icon={ExternalLink}
-            disabled={busy}
-            style={{ justifyContent: 'flex-start', backgroundColor: undefined }}
-            onPress={() => performPhotoAction('open')}
-          />
-        </ScrollView>
+            )}
+            {showInChat && (
+              <Action
+                tone="viewer"
+                icon={MessageCircle}
+                label={t('showInChat')}
+                onPress={showInChat}
+                style={{ justifyContent: 'flex-start', backgroundColor: undefined }}
+              />
+            )}
+            {loaded && (
+              <>
+                <Action
+                  label={t('copyPhoto')}
+                  tone="viewer"
+                  icon={Copy}
+                  style={{ justifyContent: 'flex-start', backgroundColor: undefined }}
+                  onPress={() => performPhotoAction('copy')}
+                />
+                <Action
+                  label={t('savePhoto')}
+                  tone="viewer"
+                  icon={Download}
+                  style={{ justifyContent: 'flex-start', backgroundColor: undefined }}
+                  onPress={() => performPhotoAction('save')}
+                />
+              </>
+            )}
+            <Action
+              label={t('shareFile')}
+              tone="viewer"
+              icon={Share}
+              style={{ justifyContent: 'flex-start', backgroundColor: undefined }}
+              onPress={() => performPhotoAction('share')}
+            />
+            <Action
+              label={t('openIn')}
+              tone="viewer"
+              icon={ExternalLink}
+              style={{ justifyContent: 'flex-start', backgroundColor: undefined }}
+              onPress={() => performPhotoAction('open')}
+            />
+          </ScrollView>
+        )}
       </Animated.View>
     </View>
   );
