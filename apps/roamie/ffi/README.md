@@ -48,7 +48,7 @@ In `home_view`, each pending message owns its `staged_files` map. Keys are decim
 
 ### Reuse a conversation attachment
 
-Read the [paired library](../README.md#compose-and-transfer-attachments) with the `attachments` screen action. Use `enqueue_composition_with_history` on the active session when sending a mixed draft. Pass the draft revision, the new uploads and a JSON array of [references](../core/src/contract/attachments.rs) containing `draft_index`, `position` and `blob_id`. Keep `position.event_id` as a decimal string. The mixed selection accepts up to eight files. Existing callers can continue using `enqueue_composition` for new uploads alone.
+Read the [paired library](../README.md#compose-and-transfer-attachments) with the `attachments` screen action. Use `enqueue_composition` on the active session when sending a mixed draft. Pass the draft revision, the new uploads and a JSON array of [references](../core/src/contract/attachments.rs) containing `draft_index`, `position` and `blob_id`. Keep `position.event_id` as a decimal string. Pass an empty array for new uploads alone. The bridge bounds the JSON to 16 KiB and decodes it once. Core limits new drafts to eight files across both sources.
 
 ### Streamed files
 

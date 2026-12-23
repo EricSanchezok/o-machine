@@ -8,7 +8,7 @@ use o_machine_roamie_core::{
         attachments::{AttachmentPage, AttachmentQuery},
         machine::SessionId,
     },
-    storage::{AttachmentRead, StorageError},
+    storage::StorageError,
 };
 use proto::{
     BlobId,
@@ -44,7 +44,7 @@ fn read(
     query: &AttachmentQuery,
     limit: usize,
 ) -> TestResult<AttachmentPage> {
-    let AttachmentRead::Ready(page) = store.read_attachments(pairing, query, limit)? else {
+    let Some(page) = store.index_and_read_attachments(pairing, query, limit)? else {
         return Err("unexpected pending backfill".into());
     };
     Ok(page)
@@ -115,11 +115,11 @@ fn keyset_pages_preserve_duplicate_positions_and_search_only_the_containing_mess
     }
     assert!(read(&mut store, &sibling, &query, 10)?.items.is_empty());
     assert!(matches!(
-        store.read_attachments(&pairing, &query, 0),
+        store.index_and_read_attachments(&pairing, &query, 0),
         Err(StorageError::InvalidWindow)
     ));
     assert!(matches!(
-        store.read_attachments(
+        store.index_and_read_attachments(
             &pairing,
             &AttachmentQuery {
                 search: "x".repeat(257),
@@ -179,7 +179,7 @@ fn index_failure_rolls_back_the_page_and_cascade_removal_cannot_leak_into_a_new_
     );
     let next = register(&mut store, &id)?;
     assert!(matches!(
-        store.read_attachments(&pairing, &AttachmentQuery::default(), 10),
+        store.index_and_read_attachments(&pairing, &AttachmentQuery::default(), 10),
         Err(StorageError::PairingRemoved)
     ));
     assert!(
@@ -218,10 +218,11 @@ fn v7_backfill_survives_restart_and_continues_past_the_live_window() -> TestResu
         search: "page-1.txt".into(),
         ..Default::default()
     };
-    assert!(matches!(
-        store.read_attachments(&pairing, &query, 10)?,
-        AttachmentRead::Indexing
-    ));
+    assert!(
+        store
+            .index_and_read_attachments(&pairing, &query, 10)?
+            .is_none()
+    );
     drop(store);
     let mut store = LocalStore::open(&dirs)?;
     let oldest = read(&mut store, &pairing, &query, 10)?;
@@ -387,5 +388,52 @@ fn draft_reuse_resolves_only_matching_history_and_preserves_mixed_order_after_re
                 },
             ]
     );
+    Ok(())
+}
+
+#[test]
+fn a_draft_limits_local_and_history_attachments_together_without_consuming_the_revision()
+-> TestResult {
+    use o_machine_roamie_core::{
+        RoamieError,
+        contract::{attachments::HistoryAttachment, identifiers::LocalAttachmentId},
+        storage::StagedAttachment,
+    };
+    let root = tempfile::tempdir()?;
+    let id = identity(1)?;
+    let mut store = LocalStore::open(&layout(root.path())?)?;
+    let pairing = register(&mut store, &id)?;
+    let mut session = store.restore_session(&pairing, &id, online(), 10)?;
+    let event = message(&id, 15, vec![attachment("brief.pdf", "application/pdf")]);
+    store.commit_history_page(&mut session, None, vec![event], false, &id)?;
+    let page = read(&mut store, &pairing, &AttachmentQuery::default(), 1)?;
+    let item = &page.items[0];
+    let revision = store.open_composition(&pairing, None)?.revision;
+    let files = (1..=9)
+        .map(|number| {
+            Ok(StagedAttachment {
+                local_message_id: revision,
+                attachment_id: LocalAttachmentId::new(number)?,
+                mime: "text/plain".into(),
+                name: Some(format!("{number}.txt")),
+                content: vec![42],
+            })
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    let history = [HistoryAttachment {
+        draft_index: 0,
+        position: item.position,
+        blob_id: item.blob.blob_id.clone(),
+    }];
+    for (uploads, references) in [(&files[..], &[][..]), (&files[..8], &history[..])] {
+        assert!(matches!(
+            store.enqueue_composition(&mut session, revision, uploads, references),
+            Err(StorageError::Domain(RoamieError::InvalidAttachment))
+        ));
+        assert_eq!(session.chat()?.outbox_entries().len(), 0);
+        assert_eq!(store.open_composition(&pairing, None)?.revision, revision);
+    }
+    store.enqueue_composition(&mut session, revision, &files[..7], &history)?;
+    assert_eq!(session.chat()?.outbox_entries().len(), 1);
     Ok(())
 }

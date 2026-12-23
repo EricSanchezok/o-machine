@@ -70,36 +70,27 @@ impl RoamieRuntimeHandle {
 
 #[uniffi::export]
 impl SessionHandle {
+    /// Native code owns the upload bytes. Parse the editor's bounded reference
+    /// list once here. Only typed selections enter the session.
     pub async fn enqueue_composition(
         &self,
         revision: String,
         media: Vec<StagedAttachment>,
+        references_json: String,
     ) -> Result<MessageEnqueueReceipt, BridgeError> {
-        self.enqueue_composition_with_history(revision, media, "[]".to_owned())
-            .await
-    }
-
-    pub async fn enqueue_composition_with_history(
-        &self,
-        revision: String,
-        media: Vec<StagedAttachment>,
-        references: String,
-    ) -> Result<MessageEnqueueReceipt, BridgeError> {
-        if references.len() > 16 * 1024 {
+        const MAX_REFERENCE_BYTES: usize = 16 * 1024;
+        if references_json.len() > MAX_REFERENCE_BYTES {
             return Err(RoamieError::InvalidAttachment.into());
         }
-        let reused: Vec<HistoryAttachment> =
-            serde_json::from_str(&references).map_err(|_| RoamieError::InvalidAttachment)?;
-        if !reused.is_empty() && media.len() + reused.len() > 8 {
-            return Err(RoamieError::InvalidAttachment.into());
-        }
+        let references: Vec<HistoryAttachment> =
+            serde_json::from_str(&references_json).map_err(|_| RoamieError::InvalidAttachment)?;
         let parts = media
             .into_iter()
             .map(TryInto::try_into)
             .collect::<Result<_, _>>()?;
         Ok(self
             .session
-            .enqueue_composition(revision.try_into()?, parts, reused)
+            .enqueue_composition(revision.try_into()?, parts, references)
             .await?
             .into())
     }

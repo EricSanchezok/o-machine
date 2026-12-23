@@ -379,7 +379,7 @@ class RoamieCoreBridgeModule : Module() {
                 host.withSession(generation) { session ->
                     val staged = media.stage(files, revision)
                     if (bot == null) {
-                        session.enqueueCompositionWithHistory(revision, staged, references)
+                        session.enqueueComposition(revision, staged, references)
                     } else {
                         if (references != "[]") throw HostFailure("invalid_attachment")
                         session.sendBotComposition(bot, revision, media.upload(session, staged))

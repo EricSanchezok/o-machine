@@ -5,7 +5,7 @@
 //! A library entry is the occurrence of an attachment in its source message.
 
 use super::{blob::UploadedBlob, identifiers::ChannelEventId};
-use proto::{BlobId, attachment::AttachmentCategory};
+use proto::{AttachmentCategory, BlobId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

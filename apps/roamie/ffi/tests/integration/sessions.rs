@@ -336,7 +336,32 @@ async fn verify_offline_composition(
             None,
         )
         .await?;
-    active.enqueue_composition(key.clone(), vec![]).await?;
+    for references in ["[{}]".to_owned(), format!("[]{}", " ".repeat(16 * 1024))] {
+        let error = active
+            .enqueue_composition(key.clone(), vec![], references)
+            .await
+            .err()
+            .ok_or("accepted invalid history references")?;
+        assert_eq!(error.failure().code, FailureCode::InvalidAttachment);
+    }
+    let files = (1..=9)
+        .map(|index| o_machine_roamie_ffi::types::StagedAttachment {
+            local_message_id: key.clone(),
+            attachment_id: index.to_string(),
+            mime: "text/plain".into(),
+            name: None,
+            content: vec![42],
+        })
+        .collect();
+    let error = active
+        .enqueue_composition(key.clone(), files, "[]".into())
+        .await
+        .err()
+        .ok_or("accepted nine local files")?;
+    assert_eq!(error.failure().code, FailureCode::InvalidAttachment);
+    active
+        .enqueue_composition(key.clone(), vec![], "[]".into())
+        .await?;
     assert!(
         runtime
             .open_composition(instance, None)
@@ -347,7 +372,7 @@ async fn verify_offline_composition(
     );
     assert!(
         active
-            .enqueue_composition(key.clone(), vec![])
+            .enqueue_composition(key.clone(), vec![], "[]".into())
             .await
             .is_err()
     );

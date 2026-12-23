@@ -141,7 +141,7 @@ actor PrivateMedia {
             try Task.checkCancellation()
             _ = try await session.sendBotComposition(botId: bot, revision: revision, uploads: uploads)
         } else {
-            _ = try await session.enqueueCompositionWithHistory(revision: revision, media: media, references: references)
+            _ = try await session.enqueueComposition(revision: revision, media: media, referencesJson: references)
         }
     }
 

@@ -260,3 +260,37 @@ fn definitive_refusal_stops_automatic_retry_and_allows_explicit_discard() -> Tes
     assert!(chat.recovery_state().outbox.is_empty());
     Ok(())
 }
+
+#[test]
+fn a_new_attachment_limit_never_invalidates_a_previously_queued_delivery() -> TestResult {
+    let (mut chat, id) = session()?;
+    let local = LocalMessageId::new(92)?;
+    let mut message = send(local, "before upgrade");
+    let file = MessageAttachment::Uploaded {
+        blob: UploadedBlob {
+            blob_id: BlobId::from_content(b"sample"),
+            mime: "text/plain".into(),
+            name: None,
+        },
+    };
+    message.draft.attachments = vec![file.clone(); 9];
+    assert_eq!(
+        chat.enqueue_message(message.clone(), &id),
+        Err(RoamieError::InvalidAttachment)
+    );
+    message.draft.attachments.pop();
+    chat.enqueue_message(message, &id)?;
+    let mut state = chat.recovery_state();
+    state.outbox[0].message.content.attachments.push(file);
+    let next = id.successor(id.channel.clone())?;
+    let recovered = o_machine_roamie_core::ChatSession::recover(state, next, online())?;
+    assert_eq!(
+        recovered.snapshot().chat.outbox[0]
+            .message
+            .content
+            .attachments
+            .len(),
+        9
+    );
+    Ok(())
+}

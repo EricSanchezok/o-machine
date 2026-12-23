@@ -113,29 +113,31 @@ impl LocalStore {
         session: &mut StoredSession,
         revision: LocalMessageId,
         media: &[StagedAttachment],
-        reused: &[HistoryAttachment],
+        references: &[HistoryAttachment],
     ) -> StorageResult<MessageEnqueueReceipt> {
+        // Reject oversized selections before resolving any history or staging bytes.
+        MessageDraft::check_attachment_count(media.len().saturating_add(references.len()))?;
         let session_id = session.chat()?.version().session_id.clone();
         let snapshot = self.pairing_snapshot(&session.pairing)?;
         let mut composition = read(&snapshot, &session.pairing, "")?
             .filter(|draft| draft.revision == revision)
             .ok_or(RoamieError::StaleOperation)?;
-        for part in media {
-            if part.local_message_id != revision {
+        for upload in media {
+            if upload.local_message_id != revision {
                 return Err(RoamieError::InvalidAttachment.into());
             }
             composition
                 .content
                 .attachments
                 .push(MessageAttachment::Staged {
-                    attachment_id: part.attachment_id,
+                    attachment_id: upload.attachment_id,
                 });
         }
         super::attachment_repo::insert_history_attachments(
             &snapshot,
             &session.pairing,
             &mut composition.content.attachments,
-            reused,
+            references,
         )?;
         drop(snapshot);
         let input = SendMessageInput {

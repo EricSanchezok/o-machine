@@ -6,7 +6,7 @@
 //! position. A blob can occur more than once, even in the same message.
 
 use crate::RoamieError;
-use proto::attachment::AttachmentCategory;
+use proto::AttachmentCategory;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
@@ -81,22 +81,15 @@ pub(super) fn index_attachments(
     Ok(())
 }
 
-/// A pending result asks the runtime to yield to other session work before
-/// continuing. A ready result is complete up to its exclusive next position.
-pub enum AttachmentRead {
-    Indexing,
-    Ready(AttachmentPage),
-}
-
 impl LocalStore {
-    /// One bounded step. Only selected, synchronized channel messages are
-    /// eligible. No blob store, network connection or live history is touched.
-    pub fn read_attachments(
+    /// Advance at most one legacy batch and return a complete page if available.
+    /// None means more indexing is needed. An empty library returns an empty page.
+    pub fn index_and_read_attachments(
         &mut self,
         pairing: &Pairing,
         query: &AttachmentQuery,
         limit: usize,
-    ) -> StorageResult<AttachmentRead> {
+    ) -> StorageResult<Option<AttachmentPage>> {
         if !(1..=100).contains(&limit) || query.search.chars().count() > 256 {
             return Err(StorageError::InvalidWindow);
         }
@@ -108,14 +101,14 @@ impl LocalStore {
             self.index_older_messages(pairing)?;
         }
         let snapshot = self.pairing_snapshot(pairing)?;
-        let through = backfill_boundary(&snapshot, pairing)?;
+        let unindexed = highest_unindexed_event(&snapshot, pairing)?;
         let category = query.category.map(AttachmentCategory::as_str);
         let search = query.search.trim().to_lowercase();
         // An uncommon query should scan the index once, not once per batch.
-        if through.is_some() && (!search.is_empty() || category.is_some()) {
-            return Ok(AttachmentRead::Indexing);
+        if unindexed.is_some() && (!search.is_empty() || category.is_some()) {
+            return Ok(None);
         }
-        let (upper, part) = query
+        let (upper, after_part_index) = query
             .after
             .map_or((u64::MAX.to_be_bytes(), -1), |position| {
                 (event_key(position.event_id), i64::from(position.part_index))
@@ -140,9 +133,9 @@ impl LocalStore {
         ))?;
         let mut rows = statement.query(params![
             pairing.id,
-            through.unwrap_or_default(),
+            unindexed.unwrap_or_default(),
             upper,
-            part,
+            after_part_index,
             category,
             search,
             u32::try_from(limit + 1).map_err(|_| StorageError::InvalidWindow)?
@@ -162,18 +155,18 @@ impl LocalStore {
         }
         let next = if rows.next()?.is_some() {
             items.last().map(|item| item.position)
-        } else if through.is_some() {
-            return Ok(AttachmentRead::Indexing);
+        } else if unindexed.is_some() {
+            return Ok(None);
         } else {
             None
         };
-        Ok(AttachmentRead::Ready(AttachmentPage { items, next }))
+        Ok(Some(AttachmentPage { items, next }))
     }
 
     fn index_older_messages(&mut self, pairing: &Pairing) -> StorageResult<()> {
         let transaction = self.write()?;
         pairing.require_current(&transaction)?;
-        let Some(through) = backfill_boundary(&transaction, pairing)? else {
+        let Some(unindexed) = highest_unindexed_event(&transaction, pairing)? else {
             return Ok(());
         };
         let mut remaining = None;
@@ -182,7 +175,7 @@ impl LocalStore {
                 "SELECT event_id,local_id,projection FROM history
                  WHERE pairing_id=?1 AND event_id<=?2 ORDER BY event_id DESC LIMIT ?3",
             )?;
-            let mut rows = statement.query(params![pairing.id, through, BACKFILL_BATCH + 1])?;
+            let mut rows = statement.query(params![pairing.id, unindexed, BACKFILL_BATCH + 1])?;
             for _ in 0..BACKFILL_BATCH {
                 let Some(row) = rows.next()? else {
                     break;
@@ -210,7 +203,11 @@ impl LocalStore {
     }
 }
 
-fn backfill_boundary(connection: &Connection, pairing: &Pairing) -> StorageResult<Option<[u8; 8]>> {
+// The v8 column 'through' is an inclusive upper bound on remaining events.
+fn highest_unindexed_event(
+    connection: &Connection,
+    pairing: &Pairing,
+) -> StorageResult<Option<[u8; 8]>> {
     Ok(connection
         .query_row(
             "SELECT through FROM attachment_backfill WHERE pairing_id=?1",
@@ -226,9 +223,9 @@ pub(super) fn insert_history_attachments(
     snapshot: &Connection,
     pairing: &Pairing,
     parts: &mut Vec<MessageAttachment>,
-    reused: &[HistoryAttachment],
+    references: &[HistoryAttachment],
 ) -> StorageResult<()> {
-    if reused.is_empty() {
+    if references.is_empty() {
         return Ok(());
     }
     let mut select = snapshot.prepare(
@@ -236,7 +233,7 @@ pub(super) fn insert_history_attachments(
          WHERE pairing_id=?1 AND event_id=?2 AND event_id<=cursor",
     )?;
     let mut previous = None;
-    for reference in reused {
+    for reference in references {
         let index = reference.draft_index as usize;
         if index > parts.len() || previous.is_some_and(|last| last >= index) {
             return Err(RoamieError::InvalidAttachment.into());

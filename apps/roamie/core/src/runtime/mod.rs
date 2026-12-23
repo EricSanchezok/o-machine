@@ -5,6 +5,7 @@
 //! One mobile session owner per host. The host supplies a Tokio runtime with I/O and timers.
 //! Native audio sinks enqueue work and return promptly. They must not reenter the worker.
 
+mod attachments;
 mod blob;
 mod bot;
 mod channels;

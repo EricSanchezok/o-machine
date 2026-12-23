@@ -67,10 +67,10 @@ impl SessionHandle {
         &self,
         revision: LocalMessageId,
         media: Vec<StagedAttachment>,
-        reused: Vec<HistoryAttachment>,
+        references: Vec<HistoryAttachment>,
     ) -> RuntimeResult<MessageEnqueueReceipt> {
         self.call(move |session, resources| {
-            if (!media.is_empty() || !reused.is_empty())
+            if (!media.is_empty() || !references.is_empty())
                 && !session.pairing.profile().planes.control
             {
                 return Err(RuntimeError::PermissionDenied);
@@ -79,7 +79,7 @@ impl SessionHandle {
                 &mut session.stored,
                 revision,
                 &media,
-                &reused,
+                &references,
             )?)
         })
         .await

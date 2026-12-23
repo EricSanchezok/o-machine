@@ -60,6 +60,7 @@ impl SessionHandle {
         content: &MessageDraft,
     ) -> RuntimeResult<BotInstructionReceipt> {
         require_exact_bot_id(bot_id)?;
+        MessageDraft::check_attachment_count(content.attachments.len())?;
         let instruction =
             self.prepare_bot_instruction(bot_id, content, Priority::Normal, share_id.get())?;
         self.deliver_bot_instruction(&instruction).await
@@ -89,6 +90,9 @@ impl SessionHandle {
             .await?;
         if revision != draft.revision || (draft.awaiting_receipt && !uploads.is_empty()) {
             return Err(RoamieError::StaleOperation.into());
+        }
+        if !draft.awaiting_receipt {
+            MessageDraft::check_attachment_count(uploads.len())?;
         }
         draft.content.attachments.extend(
             uploads

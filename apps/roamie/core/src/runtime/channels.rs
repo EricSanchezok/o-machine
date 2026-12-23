@@ -8,12 +8,11 @@ use super::{RuntimeError, RuntimeResult, SessionHandle};
 use crate::{
     RoamieError,
     contract::{
-        attachments::{AttachmentPage, AttachmentQuery},
         chat::{ChatMessage, MessageReference},
         identifiers::ChannelEventId,
         machine::{ChannelIdentity, SessionId},
     },
-    storage::{AttachmentRead, StorageError},
+    storage::StorageError,
 };
 use proto::control::EventGetRequest;
 
@@ -42,35 +41,6 @@ pub struct ReadOnlyPage {
 }
 
 impl SessionHandle {
-    /// Read the current pairing's committed files without changing the live
-    /// conversation window. Let the worker service incoming events and switch
-    /// sessions between bounded legacy batches.
-    pub async fn attachments(
-        &self,
-        query: AttachmentQuery,
-        limit: usize,
-    ) -> RuntimeResult<AttachmentPage> {
-        loop {
-            let request = query.clone();
-            let read = self
-                .call(move |session, resources| {
-                    session
-                        .stored
-                        .chat()?
-                        .environment()
-                        .require_authenticated()?;
-                    Ok(resources
-                        .store
-                        .read_attachments(&session.pairing, &request, limit)?)
-                })
-                .await?;
-            match read {
-                AttachmentRead::Ready(page) => return Ok(page),
-                AttachmentRead::Indexing => tokio::task::yield_now().await,
-            }
-        }
-    }
-
     /// An exact lookup never changes the loaded window or authorizes playback.
     pub async fn quoted_message(
         &self,
