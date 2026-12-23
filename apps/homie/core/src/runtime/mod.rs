@@ -6,6 +6,7 @@
 //! (`machine`, `chat`, `bot`, `extension`, `workspace`, `avatar`, `settings`, `telemetry`,
 //! `oracle`, `blob`) and reactive [`HomieEvent`] broadcast streams.
 
+mod attachments;
 mod avatar;
 mod blob;
 pub mod bot;
@@ -268,7 +269,11 @@ impl SharedRuntime {
                 entry.item.uploaded_bytes = None;
                 entry.item.blob_id = None;
                 entry.item.presigned_url = None;
-                entry.item.error = Some(reason.to_owned());
+                entry.item.error = Some(if entry.canonical_path.is_none() {
+                    "请从资料空间重新添加".to_owned()
+                } else {
+                    reason.to_owned()
+                });
                 changed = true;
             }
             if !changed {

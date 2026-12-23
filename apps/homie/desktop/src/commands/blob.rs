@@ -7,9 +7,9 @@
 //! directory, and cached native OS attachment opening.
 
 use o_machine_homie_core::contract::{
-    BlobDownloadInput, BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput,
-    BlobPresignInput, BlobPresignOutput, BlobReadTextInput, BlobReadTextOutput,
-    BlobStageUploadsInput, BlobUploadItem,
+    AttachmentReference, BlobDownloadInput, BlobDownloadOutput, BlobOpenNativeInput,
+    BlobOpenNativeOutput, BlobPresignInput, BlobPresignOutput, BlobPreviewInput, BlobReadTextInput,
+    BlobReadTextOutput, BlobStageUploadsInput, BlobUploadItem,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::{AppHandle, State};
@@ -128,5 +128,32 @@ pub(crate) async fn homie_blob_presign(
         .runtime()
         .presign_blob(&input)
         .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Reuse the selected attachment without transferring the original.
+#[tauri::command]
+
+pub(crate) async fn homie_blob_stage_history(
+    state: State<'_, HomieAppState>,
+    input: AttachmentReference,
+) -> Result<BlobUploadItem, HomieErrorPayload> {
+    state
+        .runtime()
+        .stage_history_attachment(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Grant a local URL for one image size in this session.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn homie_blob_preview(
+    state: State<'_, HomieAppState>,
+    input: BlobPreviewInput,
+) -> Result<String, HomieErrorPayload> {
+    state
+        .runtime()
+        .blob_preview_url(&input)
         .map_err(|err| map_err(&err))
 }

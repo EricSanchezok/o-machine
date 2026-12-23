@@ -12,7 +12,15 @@ import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
-import { ArrowUpIcon, CloseIcon, PlusIcon, ReplyIcon, StopIcon, UrgentIcon } from '@/design/icons';
+import {
+  ArrowUpIcon,
+  CloseIcon,
+  FolderOpenIcon,
+  PlusIcon,
+  ReplyIcon,
+  StopIcon,
+  UrgentIcon,
+} from '@/design/icons';
 import {
   ComposerAttachmentStrip,
   evaluateStagedAttachments,
@@ -25,10 +33,15 @@ import type { ChatReplyTarget } from '@/features/chat/MessageStream';
 
 export interface ChatComposerProps {
   replyTarget: ChatReplyTarget | null;
+  onOpenLibrary?: () => void;
   onClearReplyTarget: () => void;
 }
 
-export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerProps) {
+export function ChatComposer({
+  replyTarget,
+  onOpenLibrary,
+  onClearReplyTarget,
+}: ChatComposerProps) {
   const sendMessage = useHomieStore((s) => s.sendMessage);
   const cancelTurn = useHomieStore((s) => s.cancelTurn);
   const interactAvatar = useHomieStore((s) => s.interactAvatar);
@@ -270,6 +283,17 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
         >
           <PlusIcon className="h-4 w-4" />
         </IconButton>
+        {onOpenLibrary && (
+          <IconButton
+            label="资料空间"
+            tooltipSide="top"
+            disabled={disabled}
+            onClick={onOpenLibrary}
+            className="h-8 w-8"
+          >
+            <FolderOpenIcon className="h-4 w-4" />
+          </IconButton>
+        )}
 
         <textarea
           ref={textareaRef}

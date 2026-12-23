@@ -18,6 +18,8 @@ export const HOMIE_COMMANDS = {
   CHAT_CANCEL: 'homie_chat_cancel',
   CHAT_LOAD_HISTORY: 'homie_chat_load_history',
   CHAT_SEARCH: 'homie_chat_search',
+  CHAT_ATTACHMENTS: 'homie_chat_attachments',
+  CHAT_ATTACHMENT_SOURCE: 'homie_chat_attachment_source',
   BOT_SNAPSHOT: 'homie_bot_snapshot',
   BOT_QUERY: 'homie_bot_query',
   BOT_OPEN: 'homie_bot_open',
@@ -89,6 +91,8 @@ export const HOMIE_COMMANDS = {
   BLOB_DOWNLOAD: 'homie_blob_download',
   BLOB_OPEN_NATIVE: 'homie_blob_open_native',
   BLOB_PRESIGN: 'homie_blob_presign',
+  BLOB_STAGE_HISTORY: 'homie_blob_stage_history',
+  BLOB_PREVIEW: 'homie_blob_preview',
 } as const;
 
 export type HomieCommandName = (typeof HOMIE_COMMANDS)[keyof typeof HOMIE_COMMANDS];

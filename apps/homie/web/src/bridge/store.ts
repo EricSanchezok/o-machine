@@ -13,6 +13,7 @@ import {
   DEFAULT_WORKSPACE,
 } from '@/bridge/defaults';
 import type {
+  AttachmentReference,
   AvatarIntent,
   AvatarInteraction,
   BlobUploadItem,
@@ -125,6 +126,7 @@ interface HomieStoreState {
   clearPetAttachments: (uploadId?: string) => Promise<PetOverlayState>;
   setPetBubbleFolded: (folded: boolean) => Promise<PetOverlayState>;
 
+  attachToChat: (reference: AttachmentReference) => Promise<void>;
   stageBlobUploads: (paths: string[]) => Promise<BlobUploadItem[]>;
   cancelBlobUpload: (uploadId: string) => Promise<void>;
   retryBlobUpload: (uploadId: string) => Promise<BlobUploadItem>;
@@ -180,7 +182,7 @@ function applyMachineUpdate(
     prev.machine.activeMachine !== null && prev.machine.activeMachine !== machine.activeMachine;
   if (
     switchedHost ||
-    (prev.machine.connection === 'connected' && machine.connection === 'offline')
+    (prev.machine.connection === 'connected' && machine.connection !== 'connected')
   ) {
     clearAttachmentSession();
   }
@@ -735,6 +737,20 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     const petOverlay = await homieBridge.setPetBubbleFolded(folded);
     set({ petOverlay });
     return petOverlay;
+  },
+
+  attachToChat: async (reference) => {
+    const machine = get().machine.activeMachine;
+    const file = await homieBridge.stageHistoryAttachment(reference);
+    const current = get().machine;
+    if (current.activeMachine !== machine || current.connection !== 'connected') {
+      await homieBridge.cancelBlobUpload(file.uploadId);
+      return;
+    }
+    set((prev) => ({
+      blobUploads: { ...prev.blobUploads, [file.uploadId]: file },
+      chatDraftUploadIds: [...prev.chatDraftUploadIds, file.uploadId],
+    }));
   },
 
   stageBlobUploads: async (paths) => {

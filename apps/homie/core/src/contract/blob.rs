@@ -36,7 +36,7 @@ pub enum BlobUploadStage {
 pub struct BlobUploadItem {
     /// Stable monotonic client staging identifier (`upl_<seq>`).
     pub upload_id: String,
-    /// Original approved local filesystem path (for per-composer deduplication and retry).
+    /// Approved local path for retry. Empty for a ready conversation reference.
     pub local_path: String,
     /// Human-readable display filename (extension synced when transcoded, e.g. `.png` -> `.jpg`).
     pub name: String,
@@ -96,6 +96,10 @@ pub struct BlobStageUploadsInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobReadTextInput {
+    /// Select the same authenticated session as the source library page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Content-addressed blob identifier (`sha256:...`).
     pub blob_id: String,
     /// Optional maximum byte cap (clamped to `1..=MAX_BLOB_TEXT_PREVIEW_BYTES`).
@@ -122,6 +126,10 @@ pub struct BlobReadTextOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobDownloadInput {
+    /// Bind a library action to the session which supplied the selected file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Content-addressed blob identifier (`sha256:...`).
     pub blob_id: String,
     /// Optional original filename hint from message metadata.
@@ -147,6 +155,10 @@ pub struct BlobDownloadOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobOpenNativeInput {
+    /// Bind a library action to the session which supplied the selected file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Content-addressed blob identifier (`sha256:...`).
     pub blob_id: String,
     /// Optional original filename hint so macOS/OS selects the right default application.

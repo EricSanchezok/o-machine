@@ -420,6 +420,18 @@ hasMore: boolean,
  */
 nextBeforeId: number | null, };
 
+export type AttachmentQuery = { session: string | null, beforeId: string | null, category: 'photo' | 'document' | 'other' | null, search: string, };
+
+export type AttachmentReference = { session: string, eventId: string, partIndex: number, blobId: string, };
+
+export type ConversationAttachment = { reference: AttachmentReference, createdAtMs: number, category: 'photo' | 'document' | 'other', name: string | null, mime: string, };
+
+export type AttachmentPage = { session: string, items: Array<ConversationAttachment>, nextBeforeId: string | null, };
+
+export type PreviewSize = "thumbnail" | "viewer";
+
+export type BlobPreviewInput = { session: string, blobId: string, size: PreviewSize, };
+
 export type BotRunState = "idle" | "running" | "failed" | "cancelled" | "closed";
 
 export type BotToolStatus = "running" | "staged" | "ok" | "error";
@@ -2005,7 +2017,7 @@ export type BlobUploadItem = {
  */
 uploadId: string,
 /**
- * Original approved local filesystem path (for per-composer deduplication and retry).
+ * Approved local path for retry. Empty for a ready conversation reference.
  */
 localPath: string,
 /**
@@ -2057,6 +2069,10 @@ paths: Array<string>, };
 
 export type BlobReadTextInput = {
 /**
+ * Select the same authenticated session as the source library page.
+ */
+session?: string,
+/**
  * Content-addressed blob identifier (`sha256:...`).
  */
 blobId: string,
@@ -2085,6 +2101,10 @@ truncated: boolean, };
 
 export type BlobDownloadInput = {
 /**
+ * Bind a library action to the session which supplied the selected file.
+ */
+session?: string,
+/**
  * Content-addressed blob identifier (`sha256:...`).
  */
 blobId: string,
@@ -2112,6 +2132,10 @@ fileName: string,
 byteLen: number, };
 
 export type BlobOpenNativeInput = {
+/**
+ * Bind a library action to the session which supplied the selected file.
+ */
+session?: string,
 /**
  * Content-addressed blob identifier (`sha256:...`).
  */

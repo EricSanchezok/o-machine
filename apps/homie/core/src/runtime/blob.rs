@@ -6,8 +6,6 @@
 //! authenticated UTF-8 text preview, Chrome-style collision-free Downloads save, and cached native
 //! OS opening shared identically across Foreground chat, specialist Bots, and Pet composers.
 
-use std::fs::OpenOptions;
-use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -21,10 +19,9 @@ use sdk::{GatewayError, OMachineClient};
 use tokio::io::AsyncReadExt as _;
 
 use crate::contract::{
-    BlobDownloadInput, BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput,
-    BlobPresignInput, BlobPresignOutput, BlobReadTextInput, BlobReadTextOutput,
-    BlobStageUploadsInput, BlobUploadItem, BlobUploadStage, ChatPart, ConnectionState,
-    DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES, HomieEvent, MAX_BLOB_TEXT_PREVIEW_BYTES,
+    AttachmentReference, BlobPresignInput, BlobPresignOutput, BlobReadTextInput,
+    BlobReadTextOutput, BlobStageUploadsInput, BlobUploadItem, BlobUploadStage, ChatPart,
+    ConnectionState, DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES, HomieEvent, MAX_BLOB_TEXT_PREVIEW_BYTES,
 };
 use crate::error::{HomieError, Result};
 use crate::runtime::chat::detect_attachment_mime;
@@ -47,6 +44,7 @@ const STREAM_PROGRESS_CEILING: f32 = 0.92;
 const PRESIGN_PROGRESS_MARK: f32 = 0.95;
 
 mod protocol;
+mod transfer;
 
 pub(super) use protocol::is_local_attachment_url;
 pub use protocol::{
@@ -70,7 +68,8 @@ pub(super) fn clear_local_attachment_urls(parts: &mut [ChatPart]) {
 #[derive(Debug)]
 pub(crate) struct StagedBlobUpload {
     pub(crate) item: BlobUploadItem,
-    pub(crate) canonical_path: PathBuf,
+    // History selections have no filesystem authority and cannot enter the retry worker.
+    pub(crate) canonical_path: Option<PathBuf>,
     pub(crate) session_gen: u64,
     pub(crate) presigned_expires_at_ms: Option<i64>,
     pub(crate) attempt_gen: u64,
@@ -102,6 +101,70 @@ impl HomieRuntime {
     /// Returns all currently tracked staged composer attachment uploads in insertion order.
     pub fn blob_upload_snapshot(&self) -> Vec<BlobUploadItem> {
         self.shared.read_state().blob_upload_snapshot()
+    }
+
+    /// Use the existing ready queue without downloading the file, trusting `WebView`
+    /// metadata, or authorizing a path for any future upload attempt.
+    pub async fn stage_history_attachment(
+        &self,
+        reference: &AttachmentReference,
+    ) -> Result<BlobUploadItem> {
+        let (session, event) = self.attachment_event(reference).await?;
+        let Some(Part::Blob { id, mime, name }) = event
+            .kind
+            .message_parts()
+            .get(reference.part_index as usize)
+        else {
+            return Err(HomieError::NotFound("conversation attachment".into()));
+        };
+        let meta = session
+            .cancel
+            .run_until_cancelled(session.client.blobs().head(id))
+            .await
+            .ok_or(HomieError::NotConnected)??;
+        let seq = self.shared.next_upload_seq();
+        let item = BlobUploadItem {
+            upload_id: format!("upl_{seq}"),
+            local_path: String::new(),
+            name: name.clone().unwrap_or_default(),
+            mime: mime.clone(),
+            is_image: proto::attachment::AttachmentCategory::from_mime(mime)
+                == proto::attachment::AttachmentCategory::Photo,
+            stage: BlobUploadStage::Ready,
+            progress: 1.0,
+            original_bytes: meta.size_bytes,
+            uploaded_bytes: Some(meta.size_bytes),
+            blob_id: Some(id.to_string()),
+            presigned_url: None,
+            error: None,
+        };
+        let snapshot = {
+            let mut state = self.shared.write_state();
+            if !self.shared.is_current_session(session.generation)
+                || state.connection != ConnectionState::Connected
+            {
+                return Err(HomieError::NotConnected);
+            }
+            if state.blob_uploads.len() >= MAX_STAGED_BLOB_UPLOADS {
+                return Err(HomieError::InvalidArgument(
+                    "remove an attachment before adding more files".into(),
+                ));
+            }
+            state.blob_uploads.insert(
+                seq,
+                StagedBlobUpload {
+                    item: item.clone(),
+                    canonical_path: None,
+                    session_gen: session.generation,
+                    presigned_expires_at_ms: None,
+                    attempt_gen: 1,
+                    cancel: CancelToken::new(),
+                },
+            );
+            state.blob_upload_snapshot()
+        };
+        self.shared.emit(HomieEvent::BlobUploadsChanged(snapshot));
+        Ok(item)
     }
 
     /// Validates approved local paths, registers them immediately in `RuntimeState.blob_uploads`,
@@ -172,7 +235,7 @@ impl HomieRuntime {
                     seq,
                     StagedBlobUpload {
                         item,
-                        canonical_path: inspected.canonical,
+                        canonical_path: Some(inspected.canonical),
                         session_gen,
                         presigned_expires_at_ms: None,
                         attempt_gen: 1,
@@ -272,6 +335,11 @@ impl HomieRuntime {
                     "attachment upload was not found or already removed".to_owned(),
                 ));
             };
+            let canonical_path = entry.canonical_path.clone().ok_or_else(|| {
+                HomieError::InvalidArgument(
+                    "select this file from the conversation library again".into(),
+                )
+            })?;
             let old_cancel = std::mem::replace(&mut entry.cancel, CancelToken::new());
             entry.attempt_gen = entry.attempt_gen.saturating_add(1);
             entry.session_gen = session.generation;
@@ -286,7 +354,7 @@ impl HomieRuntime {
             let job = UploadWorkerJob {
                 seq,
                 attempt_gen: entry.attempt_gen,
-                canonical_path: entry.canonical_path.clone(),
+                canonical_path,
                 client: session.client.clone(),
                 session_gen: session.generation,
                 session_cancel: session.cancel.clone(),
@@ -312,9 +380,16 @@ impl HomieRuntime {
             .max_bytes
             .unwrap_or(DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES)
             .clamp(1, MAX_BLOB_TEXT_PREVIEW_BYTES);
-        let client = self.active_session()?.client;
-
-        let (bytes, total_bytes) = match client.blobs().download_range(&blob_id, 0, cap - 1).await {
+        let session = self.attachment_session(input.session.as_deref())?;
+        let range = session
+            .cancel
+            .run_until_cancelled(session.client.blobs().download_range(&blob_id, 0, cap - 1))
+            .await
+            .ok_or(HomieError::NotConnected)?;
+        if !self.shared.is_current_session(session.generation) {
+            return Err(HomieError::NotConnected);
+        }
+        let (bytes, total_bytes) = match range {
             Ok(pair) => pair,
             Err(GatewayError::RangeNotSatisfiable { total_bytes: 0 }) => (Bytes::new(), 0),
             Err(err) => return Err(err.into()),
@@ -338,80 +413,6 @@ impl HomieRuntime {
             text,
             total_bytes,
             truncated,
-        })
-    }
-
-    /// Downloads a server blob directly into the user's configured download directory using
-    /// Chrome-style atomic collision-free naming (`report.md`, `report (1).md`, ...).
-    pub async fn download_blob(&self, input: &BlobDownloadInput) -> Result<BlobDownloadOutput> {
-        let blob_id = parse_blob_id(&input.blob_id)?;
-        let client = self.active_session()?.client;
-        let blob = client.blobs().download(&blob_id).await?;
-
-        let effective_name = input.suggested_name.as_deref().or(blob.name.as_deref());
-        let effective_mime = input.mime.as_deref().or(Some(blob.mime.as_str()));
-        let sanitized = sanitize_download_filename(effective_name, effective_mime);
-        let download_dir = self.resolved_download_dir();
-        let byte_len = u64::try_from(blob.bytes.len()).unwrap_or(u64::MAX);
-        let payload = blob.bytes;
-
-        let (saved_path, file_name) = tokio::task::spawn_blocking(move || {
-            allocate_and_write_unique_file(&download_dir, &sanitized, &payload)
-        })
-        .await
-        .map_err(|err| HomieError::Store(format!("download worker panicked: {err}")))??;
-
-        Ok(BlobDownloadOutput {
-            saved_path: saved_path.display().to_string(),
-            file_name,
-            byte_len,
-        })
-    }
-
-    /// Materializes a server blob into Homie's content-addressed local cache
-    /// (`<homie_dir>/cache/blobs/<hash_prefix>/<sanitized_name>`) for native OS preview, reusing
-    /// the cached file immediately when already present on disk.
-    pub async fn prepare_native_blob_file(
-        &self,
-        input: &BlobOpenNativeInput,
-    ) -> Result<BlobOpenNativeOutput> {
-        let blob_id = parse_blob_id(&input.blob_id)?;
-        let cache_root = self.shared.store.layout().blob_cache_dir().to_path_buf();
-        let cache_bucket = cache_root.join(blob_cache_key(&blob_id));
-
-        if let Some(suggested) = input.suggested_name.as_deref() {
-            let pre_name = sanitize_download_filename(Some(suggested), input.mime.as_deref());
-            let cached_path = cache_bucket.join(&pre_name);
-            if tokio::fs::symlink_metadata(&cached_path)
-                .await
-                .is_ok_and(|meta| meta.file_type().is_file())
-            {
-                return Ok(BlobOpenNativeOutput {
-                    opened_path: cached_path.display().to_string(),
-                });
-            }
-        }
-
-        let client = self.active_session()?.client;
-        let blob = client.blobs().download(&blob_id).await?;
-        let effective_name = input.suggested_name.as_deref().or(blob.name.as_deref());
-        let effective_mime = input.mime.as_deref().or(Some(blob.mime.as_str()));
-        let sanitized = sanitize_download_filename(effective_name, effective_mime);
-        let target_path = cache_bucket.join(&sanitized);
-        let payload = blob.bytes;
-
-        let written_path = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-            std::fs::create_dir_all(&cache_bucket)?;
-            host::fs::write_bytes_atomic(&target_path, &payload)
-                .map_err(|err| HomieError::Store(format!("write cached blob failed: {err}")))?;
-            prune_blob_cache_dir(&cache_root, MAX_BLOB_CACHE_BYTES, MAX_BLOB_CACHE_BUCKETS);
-            Ok(target_path)
-        })
-        .await
-        .map_err(|err| HomieError::Store(format!("blob cache worker panicked: {err}")))??;
-
-        Ok(BlobOpenNativeOutput {
-            opened_path: written_path.display().to_string(),
         })
     }
 
@@ -1293,53 +1294,6 @@ fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
     } else {
         bytes
     }
-}
-
-fn allocate_and_write_unique_file(
-    dir: &Path,
-    filename: &str,
-    bytes: &[u8],
-) -> Result<(PathBuf, String)> {
-    std::fs::create_dir_all(dir)?;
-    let (stem, ext) = split_filename_stem_ext(filename);
-
-    for attempt in 0..=MAX_COLLISION_ATTEMPTS {
-        let candidate_name = if attempt == 0 {
-            filename.to_owned()
-        } else if let Some(ext_with_dot) = ext {
-            format!("{stem} ({attempt}){ext_with_dot}")
-        } else {
-            format!("{stem} ({attempt})")
-        };
-        let candidate_path = dir.join(&candidate_name);
-
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate_path)
-        {
-            Ok(mut file) => {
-                let write_res = (|| -> std::io::Result<()> {
-                    file.write_all(bytes)?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                if let Err(err) = write_res {
-                    drop(file);
-                    let _ = std::fs::remove_file(&candidate_path);
-                    return Err(HomieError::Io(err));
-                }
-                return Ok((candidate_path, candidate_name));
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(HomieError::Io(err)),
-        }
-    }
-
-    Err(HomieError::Store(format!(
-        "too many existing copies of '{filename}' in '{}'",
-        dir.display()
-    )))
 }
 
 fn split_filename_stem_ext(filename: &str) -> (&str, Option<&str>) {

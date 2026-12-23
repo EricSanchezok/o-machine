@@ -13,6 +13,9 @@ import {
   DEFAULT_WORKSPACE,
 } from '@/bridge/defaults';
 import {
+  type AttachmentPage,
+  type AttachmentQuery,
+  type AttachmentReference,
   type AvatarIntent,
   type AvatarInteraction,
   type BlobDownloadInput,
@@ -21,6 +24,7 @@ import {
   type BlobOpenNativeOutput,
   type BlobPresignInput,
   type BlobPresignOutput,
+  type BlobPreviewInput,
   type BlobReadTextInput,
   type BlobReadTextOutput,
   type BlobStageUploadsInput,
@@ -35,6 +39,7 @@ import {
   type BotTalkInput,
   type BotThreadSnapshot,
   type ChatHistoryInput,
+  type ChatMessage,
   type ChatSearchInput,
   type ChatSearchResult,
   type ChatSnapshot,
@@ -181,6 +186,16 @@ export const homieBridge = {
   async loadHistory(input: ChatHistoryInput): Promise<ChatSnapshot> {
     if (!isTauriRuntime()) return DEFAULT_CHAT;
     return invoke<ChatSnapshot>(HOMIE_COMMANDS.CHAT_LOAD_HISTORY, { input });
+  },
+
+  async chatAttachments(input: AttachmentQuery): Promise<AttachmentPage> {
+    if (!isTauriRuntime()) throw new Error('请先连接 O-Machine');
+    return invoke<AttachmentPage>(HOMIE_COMMANDS.CHAT_ATTACHMENTS, { input });
+  },
+
+  async chatAttachmentSource(input: AttachmentReference): Promise<ChatMessage> {
+    if (!isTauriRuntime()) throw new Error('请先连接 O-Machine');
+    return invoke<ChatMessage>(HOMIE_COMMANDS.CHAT_ATTACHMENT_SOURCE, { input });
   },
 
   async searchHistory(input: ChatSearchInput): Promise<ChatSearchResult> {
@@ -635,6 +650,16 @@ export const homieBridge = {
   async stageBlobUploads(input: BlobStageUploadsInput): Promise<BlobUploadItem[]> {
     if (!isTauriRuntime()) return [];
     return invoke<BlobUploadItem[]>(HOMIE_COMMANDS.BLOB_STAGE_UPLOADS, { input });
+  },
+
+  async stageHistoryAttachment(input: AttachmentReference): Promise<BlobUploadItem> {
+    if (!isTauriRuntime()) throw new Error('请先连接 O-Machine');
+    return invoke<BlobUploadItem>(HOMIE_COMMANDS.BLOB_STAGE_HISTORY, { input });
+  },
+
+  async blobPreview(input: BlobPreviewInput): Promise<string> {
+    if (!isTauriRuntime()) throw new Error('请先连接 O-Machine');
+    return invoke<string>(HOMIE_COMMANDS.BLOB_PREVIEW, { input });
   },
 
   async cancelBlobUpload(uploadId: string): Promise<void> {

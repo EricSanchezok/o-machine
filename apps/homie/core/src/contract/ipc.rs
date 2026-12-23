@@ -42,6 +42,10 @@ pub const CMD_CHAT_CANCEL: &str = "homie_chat_cancel";
 pub const CMD_CHAT_LOAD_HISTORY: &str = "homie_chat_load_history";
 /// Search persisted `Timeline::Channel` messages via `event.search`.
 pub const CMD_CHAT_SEARCH: &str = "homie_chat_search";
+/// Read one page of files in the active conversation.
+pub const CMD_CHAT_ATTACHMENTS: &str = "homie_chat_attachments";
+/// Resolve a library entry to its original message.
+pub const CMD_CHAT_ATTACHMENT_SOURCE: &str = "homie_chat_attachment_source";
 
 // ---------------------------------------------------------------------------
 // Domain 3: bot (specialist Bot roster, threads, spawn, talk, patch, stop, close)
@@ -223,6 +227,10 @@ pub const CMD_BLOB_DOWNLOAD: &str = "homie_blob_download";
 pub const CMD_BLOB_OPEN_NATIVE: &str = "homie_blob_open_native";
 /// Mint (or refresh) a short-lived inline presigned download URL for any content-addressed server blob.
 pub const CMD_BLOB_PRESIGN: &str = "homie_blob_presign";
+/// Place a verified history reference in the active draft.
+pub const CMD_BLOB_STAGE_HISTORY: &str = "homie_blob_stage_history";
+/// Issue a session-only URL for one bounded image size.
+pub const CMD_BLOB_PREVIEW: &str = "homie_blob_preview";
 
 // ---------------------------------------------------------------------------
 // Pushed events (1:1 per domain + live custom extension signal stream)
@@ -286,6 +294,8 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("CHAT_CANCEL", CMD_CHAT_CANCEL),
     ("CHAT_LOAD_HISTORY", CMD_CHAT_LOAD_HISTORY),
     ("CHAT_SEARCH", CMD_CHAT_SEARCH),
+    ("CHAT_ATTACHMENTS", CMD_CHAT_ATTACHMENTS),
+    ("CHAT_ATTACHMENT_SOURCE", CMD_CHAT_ATTACHMENT_SOURCE),
     ("BOT_SNAPSHOT", CMD_BOT_SNAPSHOT),
     ("BOT_QUERY", CMD_BOT_QUERY),
     ("BOT_OPEN", CMD_BOT_OPEN),
@@ -378,6 +388,8 @@ pub const ALL_IPC_COMMANDS: &[(&str, &str)] = &[
     ("BLOB_DOWNLOAD", CMD_BLOB_DOWNLOAD),
     ("BLOB_OPEN_NATIVE", CMD_BLOB_OPEN_NATIVE),
     ("BLOB_PRESIGN", CMD_BLOB_PRESIGN),
+    ("BLOB_STAGE_HISTORY", CMD_BLOB_STAGE_HISTORY),
+    ("BLOB_PREVIEW", CMD_BLOB_PREVIEW),
 ];
 
 /// Complete ordered table of canonical IPC events exported into TypeScript bindings.

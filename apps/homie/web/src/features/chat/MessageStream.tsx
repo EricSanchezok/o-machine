@@ -2,8 +2,10 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   Fragment,
   type ReactNode,
+  type Ref,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -605,11 +607,16 @@ function TypingDotsBubble({
   );
 }
 
+export interface MessageStreamHandle {
+  locate: (eventId: number) => boolean;
+}
+
 export interface MessageStreamProps {
+  ref?: Ref<MessageStreamHandle>;
   onReply: (target: ChatReplyTarget) => void;
 }
 
-export function MessageStream({ onReply }: MessageStreamProps) {
+export function MessageStream({ onReply, ref }: MessageStreamProps) {
   const hydrated = useHomieStore((s) => s.hydrated);
   const panelOpen = useHomieStore((s) => s.panelOpen);
   const activeMachine = useHomieStore((s) => s.machine.activeMachine);
@@ -674,9 +681,9 @@ export function MessageStream({ onReply }: MessageStreamProps) {
 
   const handleJumpTo = useCallback((eventId: number) => {
     const container = viewportRef.current;
-    if (!container) return;
+    if (!container) return false;
     const targetEl = container.querySelector<HTMLElement>(`[data-event-id="${eventId}"]`);
-    if (!targetEl) return;
+    if (!targetEl) return false;
     targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
     setHighlightedEventId(null);
     requestAnimationFrame(() => {
@@ -689,7 +696,10 @@ export function MessageStream({ onReply }: MessageStreamProps) {
       highlightTimerRef.current = null;
       setHighlightedEventId(null);
     }, 1300);
+    return true;
   }, []);
+
+  useImperativeHandle(ref, () => ({ locate: handleJumpTo }), [handleJumpTo]);
 
   const handleCancelSingleTurn = useCallback(
     (turnId: number) => {

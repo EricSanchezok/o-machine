@@ -44,6 +44,8 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         chat::homie_chat_cancel,
         chat::homie_chat_load_history,
         chat::homie_chat_search,
+        chat::homie_chat_attachments,
+        chat::homie_chat_attachment_source,
         // Domain 3: bot
         bot::homie_bot_snapshot,
         bot::homie_bot_query,
@@ -124,5 +126,7 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + S
         blob::homie_blob_download,
         blob::homie_blob_open_native,
         blob::homie_blob_presign,
+        blob::homie_blob_stage_history,
+        blob::homie_blob_preview,
     ]
 }

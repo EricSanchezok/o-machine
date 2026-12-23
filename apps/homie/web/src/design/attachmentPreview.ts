@@ -6,6 +6,7 @@ import { resolveFileMeta } from '@/design/fileMeta';
 export type AttachmentPreviewKind = 'text' | 'image';
 
 export interface AttachmentPreviewTarget {
+  session?: string;
   blobId: string;
   name: string;
   mime: string;
@@ -74,12 +75,14 @@ export function isTextPreviewableAttachment(name: string, mime?: string | null):
 
 /** Downloads a server blob directly into the user's configured download folder with a Finder reveal action. */
 export async function triggerAttachmentDownload(input: {
+  session?: string;
   blobId: string;
   name?: string | null;
   mime?: string | null;
 }): Promise<boolean> {
   try {
     const out = await homieBridge.downloadBlob({
+      session: input.session,
       blobId: input.blobId,
       suggestedName: input.name ?? null,
       mime: input.mime ?? null,
@@ -103,12 +106,14 @@ export async function triggerAttachmentDownload(input: {
 
 /** Materializes a server blob in Homie's cache and opens it with the OS default application. */
 export async function triggerAttachmentNativeOpen(input: {
+  session?: string;
   blobId: string;
   name?: string | null;
   mime?: string | null;
 }): Promise<boolean> {
   try {
     await homieBridge.openBlobNative({
+      session: input.session,
       blobId: input.blobId,
       suggestedName: input.name ?? null,
       mime: input.mime ?? null,

@@ -601,6 +601,7 @@ async fn blob_read_text_handles_utf8_bom_empty_and_multibyte_truncation() -> Tes
 
     let full = runtime
         .read_blob_text(&BlobReadTextInput {
+            session: None,
             blob_id: md_receipt.id.as_str().to_owned(),
             max_bytes: None,
         })
@@ -612,6 +613,7 @@ async fn blob_read_text_handles_utf8_bom_empty_and_multibyte_truncation() -> Tes
     // "# 焊" = 2 ASCII bytes + 3 UTF-8 bytes; requesting 4 bytes cuts right inside '焊'.
     let partial = runtime
         .read_blob_text(&BlobReadTextInput {
+            session: None,
             blob_id: md_receipt.id.as_str().to_owned(),
             max_bytes: Some(4),
         })
@@ -630,6 +632,7 @@ async fn blob_read_text_handles_utf8_bom_empty_and_multibyte_truncation() -> Tes
         .await?;
     let bom_out = runtime
         .read_blob_text(&BlobReadTextInput {
+            session: None,
             blob_id: bom_receipt.id.as_str().to_owned(),
             max_bytes: None,
         })
@@ -646,6 +649,7 @@ async fn blob_read_text_handles_utf8_bom_empty_and_multibyte_truncation() -> Tes
         .await?;
     let empty_out = runtime
         .read_blob_text(&BlobReadTextInput {
+            session: None,
             blob_id: empty_receipt.id.as_str().to_owned(),
             max_bytes: None,
         })
@@ -714,45 +718,35 @@ async fn blob_download_dedup_and_native_cache_work_end_to_end() -> TestResult {
         ))
         .await?;
 
-    let first_dl = runtime
-        .download_blob(&BlobDownloadInput {
-            blob_id: md_receipt.id.as_str().to_owned(),
-            suggested_name: Some("welding-robot-brief.md".to_owned()),
-            mime: Some("text/markdown".to_owned()),
-        })
-        .await?;
+    let download = BlobDownloadInput {
+        session: None,
+        blob_id: md_receipt.id.to_string(),
+        suggested_name: Some("welding-robot-brief.md".to_owned()),
+        mime: Some("text/markdown".to_owned()),
+    };
+    let first_dl = runtime.download_blob(&download).await?;
     assert_eq!(first_dl.file_name, "welding-robot-brief.md");
     assert_eq!(first_dl.byte_len, u64::try_from(markdown.len())?);
     assert_eq!(fs::read_to_string(&first_dl.saved_path)?, markdown);
-
-    let second_dl = runtime
-        .download_blob(&BlobDownloadInput {
-            blob_id: md_receipt.id.as_str().to_owned(),
-            suggested_name: Some("welding-robot-brief.md".to_owned()),
-            mime: Some("text/markdown".to_owned()),
-        })
-        .await?;
+    let second_dl = runtime.download_blob(&download).await?;
     assert_eq!(second_dl.file_name, "welding-robot-brief (1).md");
     assert_ne!(second_dl.saved_path, first_dl.saved_path);
     assert_eq!(fs::read_to_string(&second_dl.saved_path)?, markdown);
 
-    let first_open = runtime
-        .prepare_native_blob_file(&BlobOpenNativeInput {
-            blob_id: md_receipt.id.as_str().to_owned(),
-            suggested_name: Some("welding-robot-brief.md".to_owned()),
-            mime: Some("text/markdown".to_owned()),
-        })
-        .await?;
+    let mut open = BlobOpenNativeInput {
+        session: None,
+        blob_id: download.blob_id,
+        suggested_name: download.suggested_name,
+        mime: download.mime,
+    };
+    let first_open = runtime.prepare_native_blob_file(&open).await?;
     assert_eq!(fs::read_to_string(&first_open.opened_path)?, markdown);
-
-    let second_open = runtime
-        .prepare_native_blob_file(&BlobOpenNativeInput {
-            blob_id: md_receipt.id.as_str().to_owned(),
-            suggested_name: Some("welding-robot-brief.md".to_owned()),
-            mime: Some("text/markdown".to_owned()),
-        })
-        .await?;
+    fs::write(&first_open.opened_path, vec![b'x'; markdown.len()])?;
+    let second_open = runtime.prepare_native_blob_file(&open).await?;
     assert_eq!(second_open.opened_path, first_open.opened_path);
+    assert_eq!(fs::read_to_string(&second_open.opened_path)?, markdown);
+    open.session = Some("retired".into());
+    assert!(runtime.prepare_native_blob_file(&open).await.is_err());
 
     assert!(runtime.is_allowed_reveal_path(std::path::Path::new(&first_dl.saved_path)));
     assert!(runtime.is_allowed_reveal_path(std::path::Path::new(&first_open.opened_path)));

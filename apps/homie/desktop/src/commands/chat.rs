@@ -5,7 +5,8 @@
 //! IPC commands for Domain 2 (`chat`): channel timeline, multimodal send, history, and search.
 
 use o_machine_homie_core::contract::{
-    ChatHistoryInput, ChatSearchInput, ChatSearchResult, ChatSnapshot, SendMessageInput,
+    AttachmentPage, AttachmentQuery, AttachmentReference, ChatHistoryInput, ChatMessage,
+    ChatSearchInput, ChatSearchResult, ChatSnapshot, SendMessageInput,
 };
 use o_machine_homie_core::error::HomieErrorPayload;
 use tauri::State;
@@ -69,6 +70,34 @@ pub(crate) async fn homie_chat_search(
     state
         .runtime()
         .search_history(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// List a bounded page of files from the active conversation.
+#[tauri::command]
+
+pub(crate) async fn homie_chat_attachments(
+    state: State<'_, HomieAppState>,
+    input: AttachmentQuery,
+) -> Result<AttachmentPage, HomieErrorPayload> {
+    state
+        .runtime()
+        .chat_attachments(&input)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
+/// Find the exact source of an attachment.
+#[tauri::command]
+
+pub(crate) async fn homie_chat_attachment_source(
+    state: State<'_, HomieAppState>,
+    input: AttachmentReference,
+) -> Result<ChatMessage, HomieErrorPayload> {
+    state
+        .runtime()
+        .chat_attachment_source(&input)
         .await
         .map_err(|err| map_err(&err))
 }

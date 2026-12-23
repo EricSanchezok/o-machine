@@ -200,7 +200,7 @@ function TextPreviewSheet({
     setViewMode('rendered');
 
     void homieBridge
-      .readBlobText({ blobId: target.blobId, maxBytes: null })
+      .readBlobText({ session: target.session, blobId: target.blobId, maxBytes: null })
       .then((res) => {
         if (!cancelled) {
           setData(res);
@@ -217,7 +217,7 @@ function TextPreviewSheet({
     return () => {
       cancelled = true;
     };
-  }, [target.blobId, reloadTick]);
+  }, [target.session, target.blobId, reloadTick]);
 
   const previewBytes = useMemo(
     () => (data ? new TextEncoder().encode(data.text).byteLength : 0),
@@ -256,23 +256,25 @@ function TextPreviewSheet({
     if (downloading) return;
     setDownloading(true);
     await triggerAttachmentDownload({
+      session: target.session,
       blobId: target.blobId,
       name: target.name,
       mime: target.mime,
     });
     setDownloading(false);
-  }, [downloading, target.blobId, target.mime, target.name]);
+  }, [downloading, target.session, target.blobId, target.mime, target.name]);
 
   const handleOpenNative = useCallback(async () => {
     if (openingNative) return;
     setOpeningNative(true);
     await triggerAttachmentNativeOpen({
+      session: target.session,
       blobId: target.blobId,
       name: target.name,
       mime: target.mime,
     });
     setOpeningNative(false);
-  }, [openingNative, target.blobId, target.mime, target.name]);
+  }, [openingNative, target.session, target.blobId, target.mime, target.name]);
 
   const modeOptions = useMemo(
     () =>
@@ -443,23 +445,25 @@ function ImageLightbox({
     if (downloading) return;
     setDownloading(true);
     await triggerAttachmentDownload({
+      session: target.session,
       blobId: target.blobId,
       name: target.name,
       mime: target.mime,
     });
     setDownloading(false);
-  }, [downloading, target.blobId, target.mime, target.name]);
+  }, [downloading, target.session, target.blobId, target.mime, target.name]);
 
   const handleOpenNative = useCallback(async () => {
     if (openingNative) return;
     setOpeningNative(true);
     await triggerAttachmentNativeOpen({
+      session: target.session,
       blobId: target.blobId,
       name: target.name,
       mime: target.mime,
     });
     setOpeningNative(false);
-  }, [openingNative, target.blobId, target.mime, target.name]);
+  }, [openingNative, target.session, target.blobId, target.mime, target.name]);
 
   return (
     <BaseDialog.Root

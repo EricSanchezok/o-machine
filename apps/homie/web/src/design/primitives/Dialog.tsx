@@ -1,5 +1,5 @@
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
-import type { ReactNode } from 'react';
+import type { KeyboardEventHandler, ReactNode } from 'react';
 import { cn } from '@/design/cn';
 import { CloseIcon } from '@/design/icons';
 import { IconButton } from '@/design/primitives/IconButton';
@@ -16,6 +16,7 @@ export interface DialogProps {
   /** `modal` renders centered; `sheet` slides cleanly from the right edge of Panel. */
   variant?: 'modal' | 'sheet';
   /** `elevated` lifts backdrop & popup cleanly above an open sheet (e.g. media lightbox). */
+  onKeyDownCapture?: KeyboardEventHandler<HTMLDivElement>;
   layer?: 'default' | 'elevated';
   className?: string;
 }
@@ -34,6 +35,7 @@ export function Dialog({
   footer,
   variant = 'modal',
   layer = 'default',
+  onKeyDownCapture,
   className,
 }: DialogProps) {
   const hasBody =
@@ -49,6 +51,7 @@ export function Dialog({
           )}
         />
         <BaseDialog.Popup
+          onKeyDownCapture={onKeyDownCapture}
           className={cn(
             'homie-tactile fixed flex flex-col overflow-hidden outline-none transition-[transform,opacity] duration-150 ease-out',
             layer === 'elevated' ? 'z-70 bg-elevated' : 'z-50',

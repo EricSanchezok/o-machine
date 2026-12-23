@@ -407,6 +407,7 @@ function formatStagedTooltip(item: BlobUploadItem, displayName: string): string 
     return `${displayName} · 上传中 ${Math.round(item.progress * 100)}%`;
   }
   if (item.stage === 'failed') {
+    if (!item.localPath) return `${displayName} · 请从资料空间重新添加`;
     return `${displayName} · 上传失败（点击重试）${item.error ? `：${item.error}` : ''}`;
   }
   const finalBytes = item.uploadedBytes ?? item.originalBytes;
@@ -429,7 +430,8 @@ function StagedUploadCard({
   variant?: 'default' | 'compact';
   tooltipSide?: 'top' | 'bottom';
 }) {
-  const displayName = fileBasename(item.name);
+  const displayName = fileBasename(item.name) || (item.isImage ? '图片' : '文件');
+  const canRetry = item.stage === 'failed' && Boolean(item.localPath);
   const meta = resolveFileMeta(displayName, item.mime);
   const Icon = meta.Icon;
   const tooltipText = formatStagedTooltip(item, displayName);
@@ -451,7 +453,7 @@ function StagedUploadCard({
                 <CircularUploadRing indeterminate />
               ) : item.stage === 'uploading' ? (
                 <CircularUploadRing progress={item.progress} />
-              ) : item.stage === 'failed' ? (
+              ) : canRetry ? (
                 <button
                   type="button"
                   aria-label={`重试上传 ${displayName}`}
@@ -508,7 +510,9 @@ function StagedUploadCard({
       : item.stage === 'uploading'
         ? `上传中 ${Math.round(item.progress * 100)}%`
         : item.stage === 'failed'
-          ? '上传失败 · 点此重试'
+          ? canRetry
+            ? '上传失败 · 点此重试'
+            : '请从资料空间重新添加'
           : `${meta.extLabel} · ${formatBytes(item.uploadedBytes ?? item.originalBytes)}`;
 
   return (
@@ -522,7 +526,7 @@ function StagedUploadCard({
             : 'bg-wash hover:bg-wash-hover',
         )}
       >
-        {item.stage === 'failed' ? (
+        {canRetry ? (
           <button
             type="button"
             onClick={onRetry}
@@ -704,17 +708,18 @@ export function MessageAttachmentGroup({
 
   if (parts.length === 0) return null;
 
-  const images: (AttachmentChatPart & { presignedUrl: string })[] = [];
-  const videos: (AttachmentChatPart & { presignedUrl: string })[] = [];
-  const files: AttachmentChatPart[] = [];
+  type Occurrence = AttachmentChatPart & { position: number };
+  const images: (Occurrence & { presignedUrl: string })[] = [];
+  const videos: (Occurrence & { presignedUrl: string })[] = [];
+  const files: Occurrence[] = [];
 
-  for (const part of parts) {
+  for (const [position, part] of parts.entries()) {
     if (part.mime.startsWith('image/') && part.presignedUrl) {
-      images.push({ ...part, presignedUrl: part.presignedUrl });
+      images.push({ ...part, position, presignedUrl: part.presignedUrl });
     } else if (part.mime.startsWith('video/') && part.presignedUrl) {
-      videos.push({ ...part, presignedUrl: part.presignedUrl });
+      videos.push({ ...part, position, presignedUrl: part.presignedUrl });
     } else {
-      files.push(part);
+      files.push({ ...part, position });
     }
   }
 
@@ -729,7 +734,7 @@ export function MessageAttachmentGroup({
     >
       {singleImage ? (
         <button
-          key={`${msgId}-img-${singleImage.blobId}`}
+          key={`${msgId}-img-${singleImage.position}-${singleImage.blobId}`}
           type="button"
           aria-label={`预览 ${singleImage.name ?? '图片'}`}
           onClick={() =>
@@ -757,7 +762,7 @@ export function MessageAttachmentGroup({
         <div className="grid max-w-72 grid-cols-2 gap-1.5">
           {images.map((img) => (
             <button
-              key={`${msgId}-img-${img.blobId}`}
+              key={`${msgId}-img-${img.position}-${img.blobId}`}
               type="button"
               aria-label={`预览 ${img.name ?? '图片'}`}
               onClick={() =>
@@ -785,7 +790,7 @@ export function MessageAttachmentGroup({
 
       {videos.map((vid) => (
         <div
-          key={`${msgId}-vid-${vid.blobId}`}
+          key={`${msgId}-vid-${vid.position}-${vid.blobId}`}
           className={cn('flex max-w-full flex-col gap-1', align === 'end' && 'items-end')}
         >
           <ResilientBlobVideo
@@ -815,7 +820,7 @@ export function MessageAttachmentGroup({
         <div className={cn('flex max-w-full flex-wrap gap-1.5', align === 'end' && 'justify-end')}>
           {files.map((file) => (
             <AttachmentFileCard
-              key={`${msgId}-file-${file.blobId}`}
+              key={`${msgId}-file-${file.position}-${file.blobId}`}
               blobId={file.blobId}
               name={file.name ?? file.blobId.slice(0, 14)}
               mime={file.mime}
