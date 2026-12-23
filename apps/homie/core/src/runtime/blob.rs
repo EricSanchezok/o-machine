@@ -23,7 +23,7 @@ use crate::runtime::chat::detect_attachment_mime;
 use crate::runtime::image_compress::is_compressible_raster_mime;
 
 /// Default TTL (`240s`, within server `1..=300s` bounds) requested for `blob.presign`.
-pub const DEFAULT_PRESIGN_TTL_SECS: u64 = 240;
+pub(super) const DEFAULT_PRESIGN_TTL_SECS: u64 = 240;
 
 pub(crate) const MAX_CONCURRENT_BLOB_UPLOADS: usize = 4;
 
@@ -45,7 +45,7 @@ pub use native_cache::prune_blob_cache_dir;
 pub(super) use previews::SessionPreviews;
 pub use protocol::{
     ProtocolBlobResponse, ProtocolByteRangeOutcome, SessionBlobUrls, parse_protocol_blob_id,
-    parse_protocol_byte_range, resolve_presigned_url,
+    parse_protocol_byte_range,
 };
 
 /// Discard direct tickets and local handles when retaining message history across a manual reconnect.

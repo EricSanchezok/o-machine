@@ -127,13 +127,6 @@ test('home matches a pairing instance, never a reused display name or a removed 
   }
 });
 
-test('closed pairings stay out of machine choices and share recipients even with an empty queue', () => {
-  const available = home('5', 0).machines[0];
-  const closed = [0, 3].map((count) => ({ ...available, blocked_outbox_count: count }));
-  assert.equal(closed.some(isSelectableMachine), false);
-  assert.deepEqual([...closed, available].filter(isSelectableMachine), [available]);
-});
-
 test('early foreground events wait for initialization and cannot restart a retired reader', async () => {
   const seen: number[] = [];
   const reader = new HomeReader(

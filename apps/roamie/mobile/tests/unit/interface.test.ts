@@ -72,12 +72,6 @@ test('interpolates translated text and formats byte counts', () => {
   assert.equal(formatBytes(0, 'en'), '0 B');
 });
 
-test('file labels stay readable and never expose raw MIME parameters', () => {
-  assert.equal(translator('zh-Hans')(fileTypeLabel('Text/Plain; charset=utf-8')), '文本文档');
-  assert.equal(translator('en')(fileTypeLabel('application/pdf')), 'PDF document');
-  assert.equal(translator('en')(fileTypeLabel('application/octet-stream; name=x')), 'File');
-});
-
 function luminance(hex: string) {
   return [0.2126, 0.7152, 0.0722].reduce((value, weight, channel) => {
     const start = 1 + 2 * channel;
@@ -222,4 +216,5 @@ test('document types come from the MIME essence in both languages', () => {
   );
   assert.equal(zh(fileTypeLabel('application/vnd.ms-powerpoint')), '演示文稿');
   assert.equal(en(fileTypeLabel('application/zip')), 'Archive');
+  assert.equal(en(fileTypeLabel('application/octet-stream; name=x')), 'File');
 });

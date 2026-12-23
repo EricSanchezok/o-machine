@@ -43,7 +43,7 @@ use crate::store::{HomieStore, LoadedMachine, PersistedSettings, PersistedWorksp
 pub use blob::{
     ProtocolBlobResponse, ProtocolByteRangeOutcome, SessionBlobUrls, is_macos_package_bundle,
     is_safe_native_open_extension, parse_protocol_blob_id, parse_protocol_byte_range,
-    prune_blob_cache_dir, resolve_presigned_url, sanitize_download_filename,
+    prune_blob_cache_dir, sanitize_download_filename,
 };
 pub use bot::{
     BotThreadState, LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, compute_bot_policy_patch,

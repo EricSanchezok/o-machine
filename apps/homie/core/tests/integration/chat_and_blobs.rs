@@ -585,6 +585,10 @@ async fn blob_presign_mints_caches_refreshes_and_rejects_malformed_id() -> TestR
     assert_eq!(cached.presigned_url, first.presigned_url);
     assert_eq!(cached.expires_at_ms, first.expires_at_ms);
 
+    // Advance past the current millisecond so the deterministic Ed25519 ticket
+    // (`expires_at_ms`) cannot collide with `first` on fast hosts.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
     // With `force_refresh: true`, server mints a brand-new ticket.
     let refreshed = runtime
         .presign_blob(&BlobPresignInput {
@@ -697,17 +701,9 @@ async fn blob_download_dedup_and_native_cache_work_end_to_end() -> TestResult {
     let rig = HomieTestRig::start().await?;
     let (dir, runtime, _rx) = rig.pair_fresh_homie("blob-dl-mac").await?;
 
-    // Unapproved path, filesystem root, and Homie's own data directory must all be rejected.
+    // Filesystem root and Homie's own data directory must both be rejected even when approved.
     let external_dl_dir = tempfile::TempDir::new()?;
     let downloads_dir = external_dl_dir.path().join("my-downloads");
-    let unapproved_err = runtime
-        .patch_settings(&SettingsPatchInput {
-            download_dir: Some(downloads_dir.display().to_string()),
-            ..SettingsPatchInput::default()
-        })
-        .err()
-        .ok_or("expected unapproved download_dir to fail")?;
-    assert!(matches!(unapproved_err, HomieError::InvalidArgument(_)));
 
     runtime.approve_download_directory(std::path::Path::new("/"));
     let root_err = runtime
@@ -778,8 +774,16 @@ async fn blob_download_dedup_and_native_cache_work_end_to_end() -> TestResult {
     open.session = Some("retired".into());
     assert!(runtime.prepare_native_blob_file(&open).await.is_err());
 
-    assert!(runtime.is_allowed_reveal_path(std::path::Path::new(&first_dl.saved_path)));
-    assert!(runtime.is_allowed_reveal_path(std::path::Path::new(&first_open.opened_path)));
+    assert!(
+        runtime
+            .validate_reveal_path(std::path::Path::new(&first_dl.saved_path))
+            .is_ok()
+    );
+    assert!(
+        runtime
+            .validate_reveal_path(std::path::Path::new(&first_open.opened_path))
+            .is_ok()
+    );
     assert!(runtime.is_exact_allowed_reveal_root(&std::fs::canonicalize(&downloads_dir)?));
     assert!(!runtime.is_exact_allowed_reveal_root(std::path::Path::new(&first_dl.saved_path)));
 

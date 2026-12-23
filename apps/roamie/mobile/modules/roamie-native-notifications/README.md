@@ -39,13 +39,7 @@ Changing a relay, even to a second origin the build trusts, does not transfer de
 
 ## Verify a Huawei distribution
 
-Generate Android with a Huawei client profile and install the notification module's debug test APK. The [SDK tests](android/tests/providers/huawei/HuaweiDeliveryTest.kt) exercise Push Kit data decoding and the Android tap URI for both types of alert without contacting HMS.
-
-```sh
-adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.notifications.HuaweiDeliveryTest dev.omachine.roamie.notifications.test/androidx.test.runner.AndroidJUnitRunner
-```
-
-On a signed build with a matching Huawei project, check actual receipt on a Huawei phone. Grant permission at first use, pair a machine with one trusted broker and stay in the conversation. Check for automatic verification. Repeat with the app in the background and tap the verification prompt. Then receive an ordinary alert, tap it after process eviction and verify the highlighted message. Record the outcome of each step without retaining push addresses or hints. A healthy relay and a successful provider submission alone do not establish receipt.
+Generate Android with a Huawei client profile. On a signed build with a matching Huawei project, check actual receipt on a Huawei phone. Grant permission at first use, pair a machine with one trusted broker and stay in the conversation. Check for automatic verification. Repeat with the app in the background and tap the verification prompt. Then receive an ordinary alert, tap it after process eviction and verify the highlighted message. Record the outcome of each step without retaining push addresses or hints. A healthy relay and a successful provider submission alone do not establish receipt.
 
 ## References and redistribution
 

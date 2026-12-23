@@ -275,18 +275,8 @@ pub fn parse_protocol_byte_range(
     }
 }
 
-/// Formats a direct presigned URL or the unbound path of an Iroh attachment.
-/// An unbound path cannot authorize a local request. Use [`HomieRuntime::presign_blob`]
-/// for a renderable URL tied to the active session.
-pub fn resolve_presigned_url(base_endpoint: &str, url_path: &str) -> String {
-    if proto::is_iroh_endpoint(base_endpoint) {
-        let path_without_query = url_path.split('?').next().unwrap_or(url_path);
-        let origin = local_blob_protocol_origin();
-        if path_without_query.starts_with('/') {
-            return format!("{origin}{path_without_query}");
-        }
-        return format!("{origin}/{path_without_query}");
-    }
+/// Formats a direct presigned URL from a non-Iroh base endpoint and relative path.
+fn resolve_presigned_url(base_endpoint: &str, url_path: &str) -> String {
     let trimmed_base = base_endpoint.trim_end_matches('/');
     if url_path.starts_with('/') {
         format!("{trimmed_base}{url_path}")

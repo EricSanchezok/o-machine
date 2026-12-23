@@ -27,9 +27,6 @@ use crate::runtime::HomieRuntime;
 use crate::runtime::reducer::ForegroundActivity;
 use crate::runtime::session::spawn_blob_hydration;
 
-// Preserve the original public imports for clients of the chat module.
-pub use super::blob::{DEFAULT_PRESIGN_TTL_SECS, resolve_presigned_url};
-
 const DEFAULT_HISTORY_LIMIT: usize = 50;
 const DEFAULT_SEARCH_LIMIT: usize = 25;
 

@@ -36,7 +36,7 @@ Include split transport frames, stalled producers, incompatible services, exact 
 
 ## Evidence
 
-[Task tests](../../apps/roamie/mobile/modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/ConversationTaskTest.kt) cover duplicate tasks and interrupted permission prompts. [Entry tests](../../apps/roamie/mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/IncomingTest.kt) cover the early tap. [Huawei SDK tests](../../apps/roamie/mobile/modules/roamie-native-notifications/android/tests/providers/huawei/HuaweiDeliveryTest.kt) cover payload decoding and Android intent parsing. Track physical receipt independently.
+[Task tests](../../apps/roamie/mobile/modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/ConversationTaskTest.kt) cover duplicate tasks and interrupted permission prompts. [Entry tests](../../apps/roamie/mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/IncomingTest.kt) cover the early tap. [Transport tests](../../apps/roamie/mobile/modules/roamie-native-notifications/android/tests/unit/TransportTest.kt) cover versioned notification hint validation. Track physical receipt independently.
 
 [Progressive playback tests](../../extensions/speech/tests/integration/progressive.rs) cover a stalled provider, exact reconstruction, actor separation, idle expiry, stale requests and changed destinations. [Client tests](../../extensions/speech/tests/integration/client.rs) verify required-action compatibility and that a failed, changed or ambiguous response retires the cursor. The optional cloud test measures first audio and completion on fixed Mandarin and English phrases.
 

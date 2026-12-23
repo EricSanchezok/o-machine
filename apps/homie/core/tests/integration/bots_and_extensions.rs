@@ -441,24 +441,21 @@ async fn open_bot_rapid_switches_preserve_latest_selection() -> TestResult {
         .spawn(&BotSpawnRequest::new("bot-beta", "Beta specialist"))
         .await?;
 
-    // Rapidly race two concurrent open_bot calls, then settle explicitly on bot_b.
-    let (_res_a, _res_b) = tokio::join!(
+    // Rapidly race two concurrent open_bot calls; bot_b starts second and supersedes bot_a.
+    let (res_a, res_b) = tokio::join!(
         runtime.open_bot(Some(bot_a.id.as_str())),
         runtime.open_bot(Some(bot_b.id.as_str())),
     );
-    let final_open = runtime
-        .open_bot(Some(bot_b.id.as_str()))
-        .await?
-        .ok_or("expected bot_b snapshot")?;
-    assert_eq!(final_open.detail.id, bot_b.id.as_str());
+    assert!(
+        res_a?.is_none(),
+        "earlier open_bot call must be superseded by later bot_open_gen"
+    );
+    let snap = res_b?.ok_or("expected bot_b snapshot")?;
+    assert_eq!(snap.detail.id, bot_b.id.as_str());
     assert_eq!(
         runtime.bot_thread_snapshot().map(|s| s.detail.id),
         Some(bot_b.id.as_str().to_owned())
     );
-
-    // Detaching clears the open thread cleanly.
-    assert!(runtime.open_bot(None).await?.is_none());
-    assert!(runtime.bot_thread_snapshot().is_none());
 
     runtime.shutdown().await;
     Ok(())

@@ -275,8 +275,6 @@ fn download_dir_patches_resets_and_confines_reveal_allowlist() -> TestResult {
     );
 
     // Reveal allowlist permits files in custom download dir & cache/blobs, rejects outside files.
-    assert!(runtime.is_allowed_reveal_path(&custom_file));
-    assert!(!runtime.is_allowed_reveal_path(&outside_file));
     assert!(runtime.validate_reveal_path(&custom_file).is_ok());
     assert!(matches!(
         runtime.validate_reveal_path(&outside_file),
