@@ -3,10 +3,14 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { useCallback, useMemo, useRef, useState } from 'react';
-import type { FlatList, NativeScrollEvent, NativeSyntheticEvent } from 'react-native';
+import type { FlatList, NativeScrollEvent, NativeSyntheticEvent, ViewToken } from 'react-native';
 import { size, space } from '../../../design/tokens';
 
 type ReadingPosition = 'latest' | 'near' | 'away';
+
+// The virtualized render window can span many screens. Count only rows that
+// stay in the viewport, including a message taller than the screen.
+const viewabilityConfig = { minimumViewTime: 200, viewAreaCoveragePercentThreshold: 1 };
 
 // In an inverted list zero is the newest message. Ignore overscroll, tiny
 // drags and viewport changes that do not hide a meaningful amount of text.
@@ -27,6 +31,20 @@ export function useConversationList<Item>(rows: readonly Item[], browsingHistory
   const list = useRef<FlatList<Item>>(null);
   const newestFirst = useMemo(() => rows.slice().reverse(), [rows]);
   const [position, setPosition] = useState<ReadingPosition>('latest');
+  const [visibleKeys, setVisibleKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const onViewableItemsChanged = useCallback(
+    ({ viewableItems }: { viewableItems: ViewToken<Item>[] }) => {
+      setVisibleKeys((previous) => {
+        if (
+          previous.size === viewableItems.length &&
+          viewableItems.every(({ key }) => previous.has(key))
+        )
+          return previous;
+        return new Set(viewableItems.map(({ key }) => key));
+      });
+    },
+    [],
+  );
   const returning = useRef(false);
   const following = position === 'latest' && !browsingHistory;
   const goToLatest = useCallback((animated = false) => {
@@ -51,12 +69,15 @@ export function useConversationList<Item>(rows: readonly Item[], browsingHistory
       rows,
       list,
       newestFirst,
+      visibleKeys,
       following,
       browsingHistory,
       showJump: position === 'away' || browsingHistory,
       pause,
       goToLatest,
       events: {
+        viewabilityConfig,
+        onViewableItemsChanged,
         onScrollBeginDrag: pause,
         onScroll: measure,
         scrollEventThrottle: 32,
@@ -65,6 +86,17 @@ export function useConversationList<Item>(rows: readonly Item[], browsingHistory
         maintainVisibleContentPosition: following ? undefined : { minIndexForVisible: 0 },
       },
     }),
-    [rows, newestFirst, following, position, browsingHistory, pause, goToLatest, measure],
+    [
+      rows,
+      newestFirst,
+      visibleKeys,
+      following,
+      position,
+      browsingHistory,
+      pause,
+      goToLatest,
+      measure,
+      onViewableItemsChanged,
+    ],
   );
 }

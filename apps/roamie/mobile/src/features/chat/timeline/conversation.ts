@@ -15,7 +15,7 @@ export type ConversationRow =
       message: Message;
       showDate: boolean;
       quoteId: string | null;
-      reply?: ReplyState;
+      replyFailed: boolean;
     };
 
 const groupInterval = 5 * 60 * 1000;
@@ -33,10 +33,10 @@ function startsGroup(previous: Message | undefined, current: Message) {
 // Render each delivery once, including the snapshot where the outbox and
 // authoritative history overlap. The local ID survives the receipt so the
 // same cell can become a delivered message without a second entrance.
-export function conversationRows(
+export function conversationTimeline(
   session: Pick<Session, 'messages' | 'pending' | 'turns' | 'cancellable_turn_ids'>,
   uploads: readonly Upload[],
-): ConversationRow[] {
+) {
   const replies = new Map<string, ReplyState>();
   for (const { turn, anchor } of placeTurns(session)) {
     if (anchor && replies.get(anchor) !== 'working') {
@@ -60,14 +60,15 @@ export function conversationRows(
       message,
       showDate,
       quoteId: repeat ? null : message.reply_to,
-      reply: replies.get(message.event_id),
+      replyFailed: replies.get(message.event_id) === 'failed',
     };
   });
   for (const pending of outboxRows(session.pending, uploads).rows) {
     if (!delivered.has(pending.id))
       rows.push({ key: `local/${pending.id}`, kind: 'pending', pending });
   }
-  return rows;
+  // Keep the live signal outside delivery identity, receipt ordering and arrival animations.
+  return { rows, preparingReply: Array.from(replies.values()).includes('working') };
 }
 
 // Only animate the live tail. Paging back, reconnecting, receiving an ACK,

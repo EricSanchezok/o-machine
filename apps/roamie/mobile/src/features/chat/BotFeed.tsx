@@ -112,6 +112,9 @@ export function BotFeed({
                 selectInput={setInput}
                 reuseText={reuseText}
                 item={item}
+                allowPhotoDownloads={
+                  connected && !constrained && viewport.visibleKeys.has(item.key)
+                }
                 working={working && last === item.row}
                 generation={generation}
                 inspect={inspect}

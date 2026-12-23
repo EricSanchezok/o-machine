@@ -99,7 +99,11 @@ class RoamieCoreBridgeModule : Module() {
                         host.withSession(generation) { session ->
                             when (kind) {
                                 "local" -> media.thumbnail(id)
-                                "blob" -> session.cachedPhotoThumbnail(id)
+                                "blob" -> if (purpose == "timeline") {
+                                    withMediaCancellation { token -> session.visiblePhotoThumbnail(id, token) }
+                                } else {
+                                    session.cachedPhotoThumbnail(id)
+                                }
                                 else -> null
                             }?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
                         }
@@ -352,10 +356,10 @@ class RoamieCoreBridgeModule : Module() {
                 } finally { temporary?.let { media.releasePreview(it.file, delete = true) } }
             }
         }
-        AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, files: List<String>, original: Boolean ->
+        AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, files: List<String> ->
             deviceOperation {
                 host.withSession(generation) { session ->
-                    val staged = media.stage(files, revision, original)
+                    val staged = media.stage(files, revision)
                     if (bot == null) {
                         session.enqueueComposition(revision, staged)
                     } else {

@@ -5,7 +5,7 @@
 """Check chat gestures on an already paired, synthetic Android conversation.
 
 Start in portrait with an empty editor, a short visible assistant reply and
-a cached landscape image. This test creates and cancels quotes. It never
+a small landscape photo. This test creates and cancels quotes. It never
 submits, speaks, copies or exports anything.
 """
 
@@ -72,8 +72,12 @@ def exercise(device, machine, message, photo):
            for node in ui for label in labels(node)):
         raise RuntimeError("A technical counter was visible in chat")
     preview = ("Preview " + photo, "预览 " + photo)
-    if not enabled(named(ui, *preview)):
-        raise RuntimeError("The synthetic image must be in view")
+
+    def preview_loaded(nodes):
+        tile = named(nodes, *preview)
+        return enabled(tile) and "photo-preview" in labels(tile)
+
+    ui = device.wait("inline photo before scrolling or opening it", preview_loaded)
     device.capture("chat")
 
     # Android Back may hide only the keyboard and leave focus on the field.
@@ -170,7 +174,7 @@ if __name__ == "__main__":
     parser.add_argument("--serial", required=True)
     parser.add_argument("--machine", required=True, help="Display name of the disposable pairing")
     parser.add_argument("--message", required=True, help="Exact short assistant reply")
-    parser.add_argument("--photo", required=True, help="Filename of the cached test image")
+    parser.add_argument("--photo", required=True, help="Filename of the visible test image")
     parser.add_argument("--artifacts", type=Path, help="New directory for synthetic screenshots")
     args = parser.parse_args()
     device = Device(args.serial, args.artifacts, accessible_only=True)

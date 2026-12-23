@@ -48,6 +48,7 @@ export type ConversationProps = {
 type FeedProps = ConversationProps & {
   openPhoto: (selection: SelectedMessagePhoto) => void;
   preview?: SelectedMessagePhoto;
+  preparingReply: boolean;
   viewport: ReturnType<typeof useConversationList<ConversationRow>>;
   quote: ReturnType<typeof quoteLookup>;
   reply?: (eventId: string) => void;
@@ -66,6 +67,7 @@ export const ConversationFeed = memo(function ConversationFeed({
   activity,
   voice,
   viewport,
+  preparingReply,
   openPhoto,
   preview,
   quote,
@@ -172,6 +174,7 @@ export const ConversationFeed = memo(function ConversationFeed({
               <MessageBody
                 generation={generation}
                 user={item.message.role === 'user'}
+                allowPhotoDownloads={live && !preview && viewport.visibleKeys.has(item.key)}
                 parts={item.message.parts}
                 interrupted={item.message.interrupted}
                 quote={quote(item.quoteId)}
@@ -190,12 +193,8 @@ export const ConversationFeed = memo(function ConversationFeed({
                   highlighted: highlight === item.message.event_id,
                 }}
               />
-              {item.reply && status === 'connected' && (
-                <ReplyIndicator
-                  active={live && !selection && !referenced}
-                  failed={item.reply === 'failed'}
-                  open={activity}
-                />
+              {item.replyFailed && status === 'connected' && (
+                <ReplyIndicator state="failed" open={activity} />
               )}
             </View>
           )}
@@ -229,6 +228,15 @@ export const ConversationFeed = memo(function ConversationFeed({
             paddingTop: space.regular,
             gap: space.small,
           }}
+          // The header of this inverted list stays below every delivered and pending row.
+          ListHeaderComponent={
+            preparingReply && status === 'connected' ? (
+              <ReplyIndicator
+                state={live && !selection && !referenced && !preview ? 'working' : 'paused'}
+                open={activity}
+              />
+            ) : null
+          }
           ListFooterComponent={
             first || earlierPage ? (
               <View>

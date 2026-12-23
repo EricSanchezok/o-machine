@@ -78,13 +78,7 @@ declare class CoreBridge extends NativeModule<Events> {
     command: BotCommand,
     argument: string,
   ): Promise<string | null>;
-  submit(
-    generation: string,
-    bot: string | null,
-    revision: string,
-    files: string[],
-    original: boolean,
-  ): Promise<void>;
+  submit(generation: string, bot: string | null, revision: string, files: string[]): Promise<void>;
   pick(source: InputSource): Promise<LocalFile[]>;
   releaseFile(id: string): void;
   openFile(

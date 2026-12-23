@@ -155,6 +155,16 @@ impl SessionHandle {
         execute(async move { session.cached_photo_thumbnail(id).await }).await
     }
 
+    pub async fn visible_photo_thumbnail(
+        &self,
+        blob_id: String,
+        cancellation: Arc<MediaCancellation>,
+    ) -> Result<Option<Vec<u8>>, BridgeError> {
+        let session = self.session.clone();
+        let id = blob_id.try_into()?;
+        execute(async move { cancellation.run(session.visible_photo_thumbnail(id)).await }).await
+    }
+
     pub async fn media(
         &self,
         blob_id: String,

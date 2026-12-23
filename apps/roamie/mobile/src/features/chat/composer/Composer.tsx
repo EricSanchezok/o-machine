@@ -75,7 +75,6 @@ export function Composer(props: ComposerProps) {
   const [viewer, setViewer] = useState<SelectedPhoto>();
   const photos = useMemo(() => draftPhotos(files, generation), [files, generation]);
   const [sheet, setSheet] = useState<'add' | 'review'>();
-  const [original, setOriginal] = useState(false);
   const [picking, setPicking] = useState(false);
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
   const canRecord = routeActive && !!recordingOptions;
@@ -111,7 +110,7 @@ export function Composer(props: ComposerProps) {
   }
 
   function submit() {
-    void run(() => props.send(generation, original, props.submitted));
+    void run(() => props.send(generation, props.submitted));
   }
 
   function reviewSelection() {
@@ -139,7 +138,6 @@ export function Composer(props: ComposerProps) {
             Keyboard.dismiss();
             setViewer(photo);
           }}
-          quality={{ original, change: setOriginal }}
           remove={(file) => attachments.remove(file)}
           disabled={disabled}
         />

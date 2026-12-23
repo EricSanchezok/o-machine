@@ -813,6 +813,7 @@ export const messages = {
   // Attachment descriptions
   pictureCount: ['{count} images', '{count} 张图片'],
   fileImage: ['Image', '图片'],
+  previewUnavailable: ['No preview. Tap to open', '无法预览，点按查看'],
   fileText: ['Text document', '文本文档'],
   fileVideo: ['Video', '视频'],
   fileAudio: ['Audio', '音频'],

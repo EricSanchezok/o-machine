@@ -148,7 +148,7 @@ internal class PrivateMedia(private val context: Context) {
         photoThumbnail(entry.read())
     }
 
-    suspend fun stage(ids: List<String>, revision: String, original: Boolean): List<StagedAttachment> {
+    suspend fun stage(ids: List<String>, revision: String, original: Boolean = false): List<StagedAttachment> {
         if (ids.size > MAX_PARTS || ids.distinct().size != ids.size) throw HostFailure("invalid_attachment")
         val sources = ids.map { entries[it] ?: throw HostFailure("invalid_attachment") }
         if (sources.sumOf { it.bytes } > MAX_IMPORT_BYTES) throw HostFailure("media_too_large")

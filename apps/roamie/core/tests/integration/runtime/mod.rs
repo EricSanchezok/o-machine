@@ -89,6 +89,7 @@ mod delivery;
 mod faults;
 mod media;
 mod media_links;
+mod photo_previews;
 mod progress;
 mod push_visibility;
 mod recovery;

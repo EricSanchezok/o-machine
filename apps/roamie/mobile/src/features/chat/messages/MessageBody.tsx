@@ -2,12 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useMemo, useState } from 'react';
+import { useContext, useMemo, useState } from 'react';
 import { View } from 'react-native';
 import { blobPhoto } from '../../../bridge/photo';
 import { markdownLayout, parseMarkdown } from '../../../design/markdown/content';
 import { Markdown } from '../../../design/markdown/Markdown';
 import { Action, type ActionAlternatives } from '../../../design/primitives/Action';
+import { RouteActive } from '../../../design/primitives/Overlay';
 import { Text } from '../../../design/primitives/Text';
 import { useTheme } from '../../../design/Theme';
 import { radius, space } from '../../../design/tokens';
@@ -35,6 +36,7 @@ export function MessagePart({
   inputMenu,
   preview = false,
   lifted,
+  allowPhotoDownload,
   openPhoto,
 }: {
   generation: string;
@@ -46,6 +48,7 @@ export function MessagePart({
   inputMenu?: InputMenu;
   preview?: boolean;
   lifted?: boolean;
+  allowPhotoDownload?: boolean;
   openPhoto?: (origin?: PhotoAnchor) => void;
 }) {
   const { colors } = useTheme();
@@ -95,6 +98,8 @@ export function MessagePart({
       if (fileTypeLabel(mime) === 'fileImage') {
         return (
           <PhotoTile
+            key={`${generation}/${blob_id}`}
+            allowDownload={allowPhotoDownload}
             highlighted={highlighted}
             lifted={lifted}
             alternatives={alternatives}
@@ -180,6 +185,7 @@ export function MessagePart({
 
 export function MessageBody({
   parts,
+  allowPhotoDownloads = false,
   generation,
   user = false,
   plain = user,
@@ -191,6 +197,7 @@ export function MessageBody({
   inputMenu,
 }: {
   parts: DisplayPart[];
+  allowPhotoDownloads?: boolean;
   generation: string;
   user?: boolean;
   plain?: boolean;
@@ -202,6 +209,7 @@ export function MessageBody({
   inputMenu?: InputMenu;
 }) {
   const { t } = useLanguage();
+  const active = useContext(RouteActive);
   const [expanded, setExpanded] = useState(false);
   const [viewer, setViewer] = useState<SelectedPhoto>();
   const { visible, photos } = messageParts(parts, user, expanded);
@@ -213,6 +221,7 @@ export function MessageBody({
           key={key}
           generation={generation}
           part={part}
+          allowPhotoDownload={allowPhotoDownloads && active && !viewer}
           user={user}
           plain={plain}
           conversation={conversation}

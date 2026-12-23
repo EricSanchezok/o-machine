@@ -77,9 +77,9 @@ final class DeviceHost {
         try await runtime.redeem(uri)
     }
 
-    func submit(generation: String, bot: String?, revision: String, files: [String], original: Bool) async throws {
+    func submit(generation: String, bot: String?, revision: String, files: [String]) async throws {
         try await runtime.withSession(generation) { session in
-            try await media.submit(files, revision: revision, original: original, session: session, bot: bot)
+            try await media.submit(files, revision: revision, session: session, bot: bot)
         }
     }
 

@@ -25,7 +25,7 @@ export function blobPhoto(generation: string, blob: BlobInfo, fallback: string):
 }
 
 export type PhotoSource =
-  (PhotoIdentity & { purpose?: 'gallery' }) | (Photo & { purpose: 'viewer' });
+  (PhotoIdentity & { purpose?: 'gallery' | 'timeline' }) | (Photo & { purpose: 'viewer' });
 
 export const NativePhoto = requireNativeView<
   ViewProps & {

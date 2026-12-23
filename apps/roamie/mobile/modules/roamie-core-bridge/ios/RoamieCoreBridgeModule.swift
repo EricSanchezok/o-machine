@@ -38,6 +38,11 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                         let data: Data?
                         switch kind {
                         case "local": data = try await device.media.thumbnail(id)
+                        case "blob" where purpose == "timeline":
+                            let token = MediaCancellation()
+                            data = try await withTaskCancellationHandler {
+                                try await session.visiblePhotoThumbnail(blobId: id, cancellation: token)
+                            } onCancel: { token.cancel() }
                         case "blob": data = try await session.cachedPhotoThumbnail(blobId: id)
                         default: return nil
                         }
@@ -162,10 +167,10 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             }
         }
         AsyncFunction("submit") { (generation: String, bot: String?, revision: String, files: [String],
-                                   original: Bool, promise: Promise) in
+                                   promise: Promise) in
             self.perform(promise) { device in
                 try await device.submit(generation: generation, bot: bot, revision: revision,
-                                        files: files, original: original)
+                                        files: files)
                 return nil
             }
         }

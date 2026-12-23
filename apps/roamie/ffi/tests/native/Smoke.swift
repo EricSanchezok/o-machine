@@ -104,7 +104,7 @@ struct Smoke {
         try await verifyOfflineMessage(runtime: runtime, pairing: pairing, session: session)
         host.network = .online
         try await runtime.updateHost(host: host)
-        try await verifyBotExit(runtime: runtime)
+        try await verifySessionCancellation(runtime: runtime)
         let removal = try await runtime.removePairing(pairing: pairing)
         precondition(removal == .complete && vault.isEmpty)
         try await runtime.shutdown()
@@ -112,7 +112,7 @@ struct Smoke {
         print("Swift native bridge passed")
     }
 
-    private static func verifyBotExit(runtime: RoamieRuntimeHandle) async throws {
+    private static func verifySessionCancellation(runtime: RoamieRuntimeHandle) async throws {
         let updates = runtime.subscribe()
         defer { updates.cancel() }
         var status = try await updates.latest()
@@ -121,6 +121,15 @@ struct Smoke {
             status = try await updates.changed()
         }
         guard let session = runtime.currentSession() else { preconditionFailure("missing session") }
+        let retiredPhoto = MediaCancellation()
+        retiredPhoto.cancel()
+        do {
+            let photo = "sha256:" + String(repeating: "0", count: 64)
+            _ = try await session.visiblePhotoThumbnail(blobId: photo, cancellation: retiredPhoto)
+            preconditionFailure("a cancelled thumbnail request should not reach the gateway")
+        } catch BridgeError.Failed(let failure) {
+            precondition(failure.code == .operationCancelled)
+        }
         let bot = try await session.spawnBot(name: "files", role: "review")
         let thread = try await session.openBot(botId: bot.botId)
         let observer = thread.subscribe()

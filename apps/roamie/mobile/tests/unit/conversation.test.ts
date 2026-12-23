@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Message, Pending, Session, Turn, VoiceStage } from '../../src/bridge/types';
 import { recentCallCaptions, voiceCallStatus } from '../../src/bridge/voiceCall';
-import { arrivingRows, conversationRows } from '../../src/features/chat/timeline/conversation';
+import { arrivingRows, conversationTimeline } from '../../src/features/chat/timeline/conversation';
 import { conversationClock, translator } from '../../src/i18n/locale';
 
 const noon = new Date(2026, 4, 20, 12).getTime();
@@ -31,7 +31,7 @@ function queued(id: string): Pending {
   };
 }
 function timeline(messages: Message[], pending: Pending[] = [], turns: Turn[] = []) {
-  return conversationRows({ messages, pending, turns, cancellable_turn_ids: [] }, []);
+  return conversationTimeline({ messages, pending, turns, cancellable_turn_ids: [] }, []).rows;
 }
 
 test('the voice screen and chat strip distinguish a live call from other audio', () => {
@@ -180,23 +180,38 @@ test('local date labels use the previous calendar day across a change of year', 
   }
 });
 
-test('a shared input shows one working indicator and only reports failure when work stops', () => {
-  const failed: Turn = {
-    turn_id: '11',
+test('working replies stay outside the delivery rows through split messages and pending sends', () => {
+  const live: Turn = {
+    turn_id: '12',
     trigger_event_ids: ['1', '2'],
+    failed: false,
     steps: [],
     steps_truncated: false,
     has_other_triggers: false,
-    failed: true,
   };
-  const live = { ...failed, turn_id: '12', failed: false };
-  const other = { ...live, turn_id: '13', trigger_event_ids: ['0'] };
-  const states = (turns: Turn[]) =>
-    timeline([message('1'), message('2')], [], turns).map(
-      (row) => row.kind === 'message' && row.reply,
-    );
-  assert.deepEqual(states([failed, live]), [undefined, 'working']);
-  assert.deepEqual(states([live, failed]), [undefined, 'working']);
-  assert.deepEqual(states([failed, other]), [undefined, 'failed']);
-  assert.deepEqual(states([other]), [undefined, undefined]);
+  const failed = { ...live, turn_id: '11', failed: true };
+  const hidden = { ...live, turn_id: '13', trigger_event_ids: ['0'] };
+  const messages = [message('1'), message('2')];
+  const project = (turns: Turn[], pending: Pending[] = []) =>
+    conversationTimeline({ messages, pending, turns, cancellable_turn_ids: [] }, []);
+  const first = project([failed, live]);
+  assert.equal(first.preparingReply, true);
+  assert.deepEqual(first.rows, project([live, failed]).rows);
+  assert.deepEqual(first.rows, project([]).rows);
+  messages.push(message('3', { role: 'assistant' }));
+  const split = project([live, { ...live, turn_id: '14', trigger_event_ids: ['1'] }]);
+  assert.equal(split.preparingReply, true);
+  assert.deepEqual([...arrivingRows(first.rows, split.rows)], ['event/3']);
+  messages.push(message('4', { role: 'assistant' }));
+  const pending = project([live], [queued('5')]);
+  assert.equal(pending.preparingReply, true);
+  assert.equal(pending.rows.at(-1)?.key, 'local/5');
+  assert.equal(project([]).preparingReply, false);
+  const stopped = project([failed, hidden]);
+  assert.equal(stopped.preparingReply, false);
+  assert.deepEqual(
+    stopped.rows.filter((row) => row.kind === 'message' && row.replyFailed).map((row) => row.key),
+    ['event/2'],
+  );
+  assert.equal(project([hidden]).preparingReply, false);
 });

@@ -191,6 +191,11 @@ function PhotoPage({
     { previous, next, dismiss: close, toggleControls: () => setControls(!controls), setControls },
   );
   const failed = !!dimensions && !loaded;
+  // Dragging controls the whole overlay. Fade the two button rows separately
+  // so their entrance never overrides the gesture's opacity during a pull.
+  const buttonFade = reduceMotion
+    ? undefined
+    : { entering: FadeIn.duration(motion.fade), exiting: FadeOut.duration(motion.fade) };
   return (
     <View style={{ flex: 1 }} accessibilityViewIsModal onAccessibilityEscape={close}>
       <Animated.View
@@ -246,8 +251,6 @@ function PhotoPage({
       </GestureDetector>
       {(controls || failed) && (
         <Animated.View
-          entering={reduceMotion ? undefined : FadeIn.duration(motion.fade)}
-          exiting={reduceMotion ? undefined : FadeOut.duration(motion.fade)}
           style={[
             StyleSheet.absoluteFill,
             gestures.chrome,
@@ -260,7 +263,8 @@ function PhotoPage({
           ]}
           pointerEvents="box-none"
         >
-          <View
+          <Animated.View
+            {...buttonFade}
             pointerEvents="box-none"
             style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}
           >
@@ -290,13 +294,17 @@ function PhotoPage({
               onPress={showOptions}
               testID="photo-options"
             />
-          </View>
+          </Animated.View>
           {failed && (
             <Text tone="viewerInk" style={{ textAlign: 'center' }}>
               {t('photoUnavailable')}
             </Text>
           )}
-          <View pointerEvents="box-none" style={{ alignItems: 'center', gap: space.small }}>
+          <Animated.View
+            {...buttonFade}
+            pointerEvents="box-none"
+            style={{ alignItems: 'center', gap: space.small }}
+          >
             {failed && (
               <Action
                 label={t('retry')}
@@ -318,7 +326,7 @@ function PhotoPage({
                 onPress={reply}
               />
             )}
-          </View>
+          </Animated.View>
         </Animated.View>
       )}
       {options && (

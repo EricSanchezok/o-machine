@@ -12,6 +12,8 @@ use crate::storage::StorageError;
 use proto::BlobId;
 use sha2::{Digest, Sha256};
 
+mod photos;
+
 const RANGE_BYTES: usize = 512 * 1024;
 
 /// A borrowed range. Treat bytes as provisional until the entire operation returns success.
@@ -45,37 +47,12 @@ impl SessionHandle {
     pub async fn stream_media(
         &self,
         id: &BlobId,
-        mut consume: impl FnMut(MediaChunk<'_>) -> std::io::Result<()> + Send,
+        consume: impl FnMut(MediaChunk<'_>) -> std::io::Result<()> + Send,
     ) -> RuntimeResult<()> {
         validate_blob_path(id)?;
         self.control_for(RequestClass::Download, move |client| async move {
-            let blobs = client.blobs();
-            let size = blobs.head(id).await?.size_bytes;
-            let total_bytes = usize::try_from(size).map_err(|_| StorageError::MediaTooLarge)?;
-            if !(1..=proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES).contains(&total_bytes) {
-                return Err(StorageError::MediaTooLarge.into());
-            }
-            let mut digest = Sha256::new();
-            for offset in (0..total_bytes).step_by(RANGE_BYTES) {
-                let end = (offset + RANGE_BYTES).min(total_bytes);
-                let (bytes, total) = blobs
-                    .download_range(id, offset as u64, (end - 1) as u64)
-                    .await?;
-                if total != size || bytes.len() != end - offset {
-                    return Err(RuntimeError::Protocol);
-                }
-                digest.update(&bytes);
-                consume(MediaChunk {
-                    offset,
-                    total_bytes,
-                    bytes: &bytes,
-                })
-                .map_err(StorageError::from)?;
-            }
-            if id.as_str() != super::blob::content_id(&digest.finalize()) {
-                return Err(RuntimeError::Protocol);
-            }
-            Ok(())
+            let size = client.blobs().head(id).await?.size_bytes;
+            read_verified_ranges(&client, id, size, consume).await
         })
         .await
     }
@@ -85,7 +62,7 @@ impl SessionHandle {
             .await
     }
 
-    pub(super) async fn read_cached_media(
+    async fn read_cached_media(
         &self,
         id: &BlobId,
         max_bytes: usize,
@@ -200,4 +177,38 @@ impl SessionHandle {
         })
         .await
     }
+}
+
+async fn read_verified_ranges(
+    client: &sdk::OMachineClient,
+    id: &BlobId,
+    size: u64,
+    mut consume: impl FnMut(MediaChunk<'_>) -> std::io::Result<()> + Send,
+) -> RuntimeResult<()> {
+    let blobs = client.blobs();
+    let total_bytes = usize::try_from(size).map_err(|_| StorageError::MediaTooLarge)?;
+    if !(1..=proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES).contains(&total_bytes) {
+        return Err(StorageError::MediaTooLarge.into());
+    }
+    let mut digest = Sha256::new();
+    for offset in (0..total_bytes).step_by(RANGE_BYTES) {
+        let end = (offset + RANGE_BYTES).min(total_bytes);
+        let (bytes, total) = blobs
+            .download_range(id, offset as u64, (end - 1) as u64)
+            .await?;
+        if total != size || bytes.len() != end - offset {
+            return Err(RuntimeError::Protocol);
+        }
+        digest.update(&bytes);
+        consume(MediaChunk {
+            offset,
+            total_bytes,
+            bytes: &bytes,
+        })
+        .map_err(StorageError::from)?;
+    }
+    if id.as_str() != super::blob::content_id(&digest.finalize()) {
+        return Err(RuntimeError::Protocol);
+    }
+    Ok(())
 }

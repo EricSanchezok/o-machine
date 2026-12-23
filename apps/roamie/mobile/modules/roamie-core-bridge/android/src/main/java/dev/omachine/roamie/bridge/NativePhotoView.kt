@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -67,9 +68,11 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                // An expired thumbnail is a normal cache miss. The file action remains.
+                // A missing preview still leaves the explicit file action available.
                 null
             }
+            // A failure from a retired read must not clear the new binding.
+            if (!isActive) return@launch
             image.setImageBitmap(thumbnail)
             onPhotoLoad(mapOf("width" to (thumbnail?.width ?: 0), "height" to (thumbnail?.height ?: 0)))
         }

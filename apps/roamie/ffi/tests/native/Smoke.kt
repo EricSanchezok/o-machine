@@ -64,6 +64,8 @@ private suspend fun verifyMedia(runtime: RoamieRuntimeHandle, pairing: PairingHa
                 thread.leave()
             }
         }
+        val thumbnail = withMediaCancellation { token -> session.visiblePhotoThumbnail(blob.blobId, token) }
+        check(thumbnail == null) { "An audio attachment cannot have a photo preview" }
         session.mediaLink(blob.blobId, BlobDisposition.INLINE, null).use { link ->
             check(link.currentUrl().isNotEmpty())
             check(link.metadata().expiresAtMs == link.expiresAtMs())

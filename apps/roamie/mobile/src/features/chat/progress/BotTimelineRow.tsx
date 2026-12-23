@@ -23,6 +23,7 @@ import { ProcessSummary } from './ProcessSummary';
 export function BotTimelineRow({
   item,
   generation,
+  allowPhotoDownloads,
   expanded,
   selectInput,
   reuseText,
@@ -31,6 +32,7 @@ export function BotTimelineRow({
 }: {
   item: BotItem;
   generation: string;
+  allowPhotoDownloads: boolean;
   expanded: boolean;
   selectInput: (id?: string) => void;
   reuseText?: (text: string) => void;
@@ -66,6 +68,7 @@ export function BotTimelineRow({
       )}
       <MessageBody
         conversation="bot"
+        allowPhotoDownloads={allowPhotoDownloads}
         parts={botDisplayParts(row, t, expanded)}
         inputMenu={incoming ? undefined : { expanded, toggle }}
         user={!incoming}

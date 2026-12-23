@@ -45,29 +45,28 @@ function Dot({ phase, delay }: { phase: SharedValue<number>; delay: number }) {
 }
 
 export function ReplyIndicator({
-  active,
-  failed,
+  state,
   open,
 }: {
-  active: boolean;
-  failed: boolean;
+  state: 'working' | 'paused' | 'failed';
   open: () => void;
 }) {
   const { colors, reduceMotion } = useTheme();
   const { t } = useLanguage();
+  const failed = state === 'failed';
   const phase = useSharedValue(-1);
   useEffect(() => {
-    if (!active || reduceMotion || failed) {
+    if (state !== 'working' || reduceMotion) {
       phase.value = -1;
       return;
     }
     phase.value = 0;
     phase.value = withRepeat(withTiming(1, { duration: motion.pulse, easing: Easing.linear }), -1);
     return () => cancelAnimation(phase);
-  }, [active, failed, phase, reduceMotion]);
+  }, [state, phase, reduceMotion]);
   return (
     <Action
-      testID="reply-progress"
+      testID={failed ? 'reply-failed' : 'reply-progress'}
       style={{ alignSelf: 'flex-start' }}
       label={t(failed ? 'replyFailed' : 'preparingReply')}
       accessibilityHint={t('replyProgress')}

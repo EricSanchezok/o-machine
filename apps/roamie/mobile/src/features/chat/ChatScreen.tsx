@@ -17,7 +17,7 @@ import { useEditor } from './composer/useEditor';
 import { PhotoViewer } from './media/PhotoViewer';
 import type { SelectedMessagePhoto } from './messages/MessageGesture';
 import { NotificationOffer } from './NotificationOffer';
-import { conversationRows } from './timeline/conversation';
+import { conversationTimeline } from './timeline/conversation';
 import { messageParts } from './timeline/messageParts';
 import { quoteLookup } from './timeline/messageText';
 import { useConversationList } from './timeline/useConversationList';
@@ -39,7 +39,10 @@ export function ChatScreen({
   const seconds = useCallCountdown(constrained && callStatus === 'listening');
   const status = conversationStatus(session);
   const quote = useMemo(() => quoteLookup(messages, t), [messages, t]);
-  const rows = useMemo(() => conversationRows(session, uploads), [session, uploads]);
+  const { rows, preparingReply } = useMemo(
+    () => conversationTimeline(session, uploads),
+    [session, uploads],
+  );
   const viewport = useConversationList(rows);
   const [focusRequest, setFocusRequest] = useState(0);
   const { reply: quoteMessage, replyTo } = editor;
@@ -81,6 +84,7 @@ export function ChatScreen({
           openPhoto={openPhoto}
           preview={conversation.visible ? selection : undefined}
           viewport={viewport}
+          preparingReply={preparingReply}
           quote={quote}
           reply={canReply ? reply : undefined}
         />

@@ -2,9 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Photo mode is an explicit composition choice. File sends and outbox retries never transcode.
+//! Prepare selected photos once and render bounded stills. File sends and retries keep their bytes.
 
-use super::{RuntimeError, RuntimeResult, SessionHandle};
+use super::{RuntimeError, RuntimeResult};
 use crate::storage::StagedAttachment;
 use image::{
     DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, Limits,
@@ -27,11 +27,18 @@ pub(super) const MAX_THUMBNAIL_SOURCE: usize = 8 * 1024 * 1024;
 // Full resolution decoding is the expensive step. Compose and display share
 // one slot, including cancelled work still running on the blocking pool.
 static DECODER: Semaphore = Semaphore::const_new(1);
-async fn decoder_slot() -> RuntimeResult<SemaphorePermit<'static>> {
+pub(super) async fn decoder_slot() -> RuntimeResult<SemaphorePermit<'static>> {
     DECODER
         .acquire()
         .await
         .map_err(|_| RuntimeError::RuntimeUnavailable)
+}
+
+pub(super) fn supports_photo(mime: &mime::Mime) -> bool {
+    matches!(
+        mime.essence_str(),
+        "image/jpeg" | "image/png" | "image/webp"
+    )
 }
 
 /// Prepare one explicitly selected photo before enqueue. Returns the original on an unsupported
@@ -39,12 +46,7 @@ async fn decoder_slot() -> RuntimeResult<SemaphorePermit<'static>> {
 /// Pass-through bytes can retain EXIF data. This operation is not a metadata scrubber.
 pub async fn prepare_photo(mut photo: StagedAttachment) -> RuntimeResult<StagedAttachment> {
     let mime = crate::storage::validate_media(&photo.mime, photo.content.len())?;
-    if photo.content.len() > MAX_SOURCE_BYTES
-        || !matches!(
-            mime.essence_str(),
-            "image/jpeg" | "image/png" | "image/webp"
-        )
-    {
+    if photo.content.len() > MAX_SOURCE_BYTES || !supports_photo(&mime) {
         return Ok(photo);
     }
     let permit = decoder_slot().await?;
@@ -97,30 +99,7 @@ pub async fn photo_thumbnail(bytes: Vec<u8>) -> RuntimeResult<Option<Vec<u8>>> {
     render_thumbnail(bytes, decoder_slot().await?).await
 }
 
-impl SessionHandle {
-    /// A timeline read must never start a download. Acquire the decoder before
-    /// loading bytes so a long list cannot enqueue full-size source buffers.
-    pub async fn cached_photo_thumbnail(
-        &self,
-        id: proto::BlobId,
-    ) -> RuntimeResult<Option<Vec<u8>>> {
-        let permit = decoder_slot().await?;
-        let source = self.read_cached_media(&id, MAX_THUMBNAIL_SOURCE).await?;
-        let Some(bytes) = source else { return Ok(None) };
-        let thumbnail = render_thumbnail(bytes, permit).await?;
-        self.call(move |session, _| {
-            session
-                .stored
-                .chat()?
-                .environment()
-                .require_authenticated()?;
-            Ok(thumbnail)
-        })
-        .await
-    }
-}
-
-async fn render_thumbnail(
+pub(super) async fn render_thumbnail(
     bytes: Vec<u8>,
     permit: SemaphorePermit<'static>,
 ) -> RuntimeResult<Option<Vec<u8>>> {

@@ -97,7 +97,7 @@ actor PrivateMedia {
         return try await photoThumbnail(bytes: read(file))
     }
 
-    func stage(_ ids: [String], revision: String, original: Bool) async throws -> [StagedAttachment] {
+    func stage(_ ids: [String], revision: String, original: Bool = false) async throws -> [StagedAttachment] {
         guard ids.count <= ImportedFile.maximumCount, ids.count == Set(ids).count else {
             throw HostFailure.invalidAttachment
         }
@@ -116,9 +116,9 @@ actor PrivateMedia {
         return staged
     }
 
-    func submit(_ ids: [String], revision: String, original: Bool,
+    func submit(_ ids: [String], revision: String,
                 session: SessionHandle, bot: String?) async throws {
-        let media = try await stage(ids, revision: revision, original: original)
+        let media = try await stage(ids, revision: revision)
         if let bot {
             let uploads = try await upload(media, to: session)
             try Task.checkCancellation()

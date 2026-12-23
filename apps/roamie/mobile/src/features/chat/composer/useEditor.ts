@@ -76,14 +76,14 @@ export function useEditor(instance: string, bot: string | null) {
     [editor, attachments],
   );
   const reply = useCallback((replyTo: string) => update({ replyTo }), [update]);
-  async function send(generation: string, original: boolean, onSent: () => void) {
+  async function send(generation: string, onSent: () => void) {
     const ids = attachments.beginSend();
     let sentRevision: string | undefined;
     let consumed = false;
     try {
       await editor.submit((revision) => {
         sentRevision = revision;
-        return native.submit(generation, bot, revision, latest.current.locked ? [] : ids, original);
+        return native.submit(generation, bot, revision, latest.current.locked ? [] : ids);
       });
       consumed = true;
       if (attachments.mounted) onSent();

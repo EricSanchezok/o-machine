@@ -48,7 +48,8 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
   );
   const quote = useMemo(() => quoteLookup(messages, t), [messages, t]);
   const clock = useMemo(() => conversationClock(language), [language]);
-  const { list, newestFirst, events, showJump, pause, goToLatest } = useConversationList(messages);
+  const { list, newestFirst, visibleKeys, events, showJump, pause, goToLatest } =
+    useConversationList(messages);
 
   function refresh() {
     goToLatest();
@@ -133,6 +134,7 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
               <View>
                 <MessageBody
                   parts={item.parts}
+                  allowPhotoDownloads={visibleKeys.has(item.event_id)}
                   generation={generation}
                   user={item.role === 'user'}
                   interrupted={item.interrupted}

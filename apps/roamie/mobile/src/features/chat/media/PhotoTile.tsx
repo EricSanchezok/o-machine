@@ -5,9 +5,9 @@
 import ImageIcon from 'lucide-react-native/icons/image';
 import ZoomIn from 'lucide-react-native/icons/zoom-in';
 import { useMemo, useRef, useState } from 'react';
-import { Dimensions, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Dimensions, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, withTiming } from 'react-native-reanimated';
-import { NativePhoto, type Photo } from '../../../bridge/photo';
+import { NativePhoto, type Photo, type PhotoSource } from '../../../bridge/photo';
 import { Action, type ActionAlternatives } from '../../../design/primitives/Action';
 import { Text } from '../../../design/primitives/Text';
 import { useTheme } from '../../../design/Theme';
@@ -17,6 +17,7 @@ import type { PhotoAnchor, PhotoOrigin } from './photoGeometry';
 
 export function PhotoTile({
   photo,
+  allowDownload = false,
   square,
   open,
   alternatives,
@@ -24,6 +25,7 @@ export function PhotoTile({
   lifted,
 }: {
   photo: Photo;
+  allowDownload?: boolean;
   square?: number;
   open?: (origin?: PhotoAnchor) => void;
   alternatives?: ActionAlternatives;
@@ -33,9 +35,18 @@ export function PhotoTile({
   const { colors, reduceMotion } = useTheme();
   const { t } = useLanguage();
   const { name, generation, kind, id } = photo;
-  const source = useMemo(() => ({ generation, kind, id }), [generation, kind, id]);
   const tileRef = useRef<View>(null);
-  const [ratio, setRatio] = useState<number>();
+  const [preview, setPreview] = useState<{ ratio: number; automatic: boolean }>();
+  const ratio = preview?.ratio;
+  // A cached thumbnail is already on screen. Becoming viewable must not
+  // clear and decode it a second time.
+  const automatic = allowDownload && (!ratio || preview.automatic);
+  const source = useMemo<PhotoSource>(() => {
+    const identity = { generation, kind, id };
+    return automatic ? { ...identity, purpose: 'timeline' } : identity;
+  }, [generation, kind, id, automatic]);
+  const loading = automatic && !preview?.automatic;
+  const unavailable = automatic && preview?.automatic && ratio === 0;
   const [focused, setFocused] = useState(false);
   const shape = square ? 1 : Math.max(0.62, Math.min(2.4, ratio || 1.55));
   const width = square ?? Math.min(size.picture, size.attachmentPreview * shape);
@@ -77,21 +88,26 @@ export function PhotoTile({
         sourceVisibility,
       ]}
     >
-      {ratio === 0 && (
-        <>
-          <ImageIcon size={size.icon} color={colors.secondary} />
-          {width >= size.action && (
-            <Text tone="secondary" variant="caption" numberOfLines={1}>
-              {t('fileImage')}
-            </Text>
-          )}
-        </>
+      {loading ? (
+        <ActivityIndicator color={colors.secondary} />
+      ) : (
+        ratio === 0 && (
+          <>
+            <ImageIcon size={size.icon} color={colors.secondary} />
+            {width >= size.action && (
+              <Text tone="secondary" variant="caption" numberOfLines={1}>
+                {t(unavailable ? 'previewUnavailable' : 'fileImage')}
+              </Text>
+            )}
+          </>
+        )
       )}
       <NativePhoto
         style={StyleSheet.absoluteFill}
         source={source}
         onPhotoLoad={({ nativeEvent }) => {
-          setRatio(nativeEvent.height > 0 ? nativeEvent.width / nativeEvent.height : 0);
+          const { width, height } = nativeEvent;
+          setPreview({ ratio: height > 0 ? width / height : 0, automatic });
         }}
       />
       {(highlighted || focused) && (
@@ -119,7 +135,9 @@ export function PhotoTile({
   return open ? (
     <Action
       {...alternatives}
+      testID={ratio ? 'photo-preview' : loading ? 'photo-loading' : 'photo-placeholder'}
       label={t('openFile', { name })}
+      accessibilityHint={unavailable ? t('previewUnavailable') : undefined}
       onFocus={() => setFocused(true)}
       onBlur={() => setFocused(false)}
       onPress={() => {
