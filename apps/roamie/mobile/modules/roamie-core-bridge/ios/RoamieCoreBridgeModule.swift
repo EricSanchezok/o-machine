@@ -26,7 +26,7 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 let purpose = source?["purpose"]
                 let mime = source?["mime"]
                 let name = source?["name"]
-                view.bind(fit: purpose == "viewer" || purpose == "gallery") { [weak self] in
+                view.bind(source) { [weak self] in
                     guard let device = self?.device else { return nil }
                     return try await device.runtime.withSession(generation) { session in
                         if purpose == "viewer", let mime, name != nil {
@@ -35,17 +35,9 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                             let image = try await photo.decode()
                             return UIImage(cgImage: image)
                         }
-                        let data: Data?
-                        switch kind {
-                        case "local": data = try await device.media.thumbnail(id)
-                        case "blob" where purpose == "timeline":
-                            let token = MediaCancellation()
-                            data = try await withTaskCancellationHandler {
-                                try await session.visiblePhotoThumbnail(blobId: id, cancellation: token)
-                            } onCancel: { token.cancel() }
-                        case "blob": data = try await session.cachedPhotoThumbnail(blobId: id)
-                        default: return nil
-                        }
+                        let data = try await device.media.thumbnail(
+                            session: session, kind: kind, id: id, allowDownload: purpose == "timeline"
+                        )
                         return data.flatMap { UIImage(data: $0) }
                     }
                 }

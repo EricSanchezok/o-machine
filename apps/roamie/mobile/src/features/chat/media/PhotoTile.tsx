@@ -4,16 +4,18 @@
 
 import ImageIcon from 'lucide-react-native/icons/image';
 import ZoomIn from 'lucide-react-native/icons/zoom-in';
-import { useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Dimensions, StyleSheet, View } from 'react-native';
 import Animated, { useAnimatedStyle, withTiming } from 'react-native-reanimated';
-import { NativePhoto, type Photo, type PhotoSource } from '../../../bridge/photo';
+import { NativePhoto, type Photo } from '../../../bridge/photo';
 import { Action, type ActionAlternatives } from '../../../design/primitives/Action';
+import { PageCovered, RouteActive } from '../../../design/primitives/Overlay';
 import { Text } from '../../../design/primitives/Text';
 import { useTheme } from '../../../design/Theme';
 import { motion, radius, size, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
 import type { PhotoAnchor, PhotoOrigin } from './photoGeometry';
+import { bindPreview, loadedPreview, schedulePhotoDownload } from './photoPreview';
 
 export function PhotoTile({
   photo,
@@ -34,19 +36,22 @@ export function PhotoTile({
 }) {
   const { colors, reduceMotion } = useTheme();
   const { t } = useLanguage();
-  const { name, generation, kind, id } = photo;
+  const { name } = photo;
   const tileRef = useRef<View>(null);
-  const [preview, setPreview] = useState<{ ratio: number; automatic: boolean }>();
-  const ratio = preview?.ratio;
-  // A cached thumbnail is already on screen. Becoming viewable must not
-  // clear and decode it a second time.
-  const automatic = allowDownload && (!ratio || preview.automatic);
-  const source = useMemo<PhotoSource>(() => {
-    const identity = { generation, kind, id };
-    return automatic ? { ...identity, purpose: 'timeline' } : identity;
-  }, [generation, kind, id, automatic]);
-  const loading = automatic && !preview?.automatic;
-  const unavailable = automatic && preview?.automatic && ratio === 0;
+  const active = useContext(RouteActive);
+  const covered = useContext(PageCovered);
+  const eligible = allowDownload && active && !covered && photo.kind === 'blob';
+  const [preview, setPreview] = useState(() => bindPreview(photo, eligible));
+  const binding = bindPreview(photo, eligible, preview);
+  if (binding !== preview) setPreview(binding);
+  const { source, ratio } = binding;
+  const automatic = source.purpose === 'timeline';
+  const needsDownload = eligible && !automatic && !ratio;
+  useEffect(() => {
+    if (needsDownload) return schedulePhotoDownload(source, setPreview);
+  }, [needsDownload, source]);
+  const loading = automatic && ratio === undefined;
+  const unavailable = automatic && ratio === 0;
   const [focused, setFocused] = useState(false);
   const shape = square ? 1 : Math.max(0.62, Math.min(2.4, ratio || 1.55));
   const width = square ?? Math.min(size.picture, size.attachmentPreview * shape);
@@ -105,10 +110,9 @@ export function PhotoTile({
       <NativePhoto
         style={StyleSheet.absoluteFill}
         source={source}
-        onPhotoLoad={({ nativeEvent }) => {
-          const { width, height } = nativeEvent;
-          setPreview({ ratio: height > 0 ? width / height : 0, automatic });
-        }}
+        onPhotoLoad={({ nativeEvent }) =>
+          setPreview((current) => loadedPreview(current, nativeEvent))
+        }
       />
       {(highlighted || focused) && (
         <View

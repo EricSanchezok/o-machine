@@ -109,16 +109,38 @@ for (const [platform, source] of [
       /requireNativeModule<CoreBridge>\('(\w+)'\)/.exec(client.text)[1],
     );
   });
-  test(`${platform} photos exchange only identity, preview metadata and dimensions`, () => {
+  test(`${platform} photo results pair a request ID with dimensions only`, () => {
     const declaration = read('src/bridge/photo.ts');
+    const view = read(
+      root +
+        (platform === 'ios'
+          ? 'ios/NativePhotoView.swift'
+          : 'android/src/main/java/dev/omachine/roamie/bridge/NativePhotoView.kt'),
+    );
     assert.match(declaration, /source: PhotoSource;/);
-    assert.match(declaration, /onPhotoLoad\?: .*width: number; height: number/);
+    assert.match(
+      declaration,
+      /type PhotoLoad = \{ width: number; height: number; requestId: string \}/,
+    );
+    assert.match(declaration, /onPhotoLoad\?: .*NativeSyntheticEvent<PhotoLoad>/);
     assert.match(
       source,
       /View\(NativePhotoView.*\)\s*\{[^{}]+Events\("onPhotoLoad"\)\s*Prop\("source"\)/,
     );
-    const keys = [...source.matchAll(/source\?(?:\.get\(|\[)"(\w+)"/g)].map((match) => match[1]);
-    assert.deepEqual(keys.sort(), ['generation', 'id', 'kind', 'mime', 'name', 'purpose']);
-    for (const key of keys) assert.ok(declaration.includes(`${key}:`));
+    const keys = new Set(
+      [...(source + view).matchAll(/source\?(?:\.get\(|\[)"(\w+)"/g)].map((match) => match[1]),
+    );
+    assert.deepEqual([...keys].sort(), [
+      'generation',
+      'id',
+      'kind',
+      'mime',
+      'name',
+      'purpose',
+      'requestId',
+    ]);
+    for (const key of keys) assert.match(declaration, new RegExp(`\\b${key}\\??:`));
+    const emitted = [...view.matchAll(/"(\w+)"(?:\s+to\s+|:\s+)/g)].map((match) => match[1]);
+    assert.deepEqual(emitted.sort(), ['height', 'requestId', 'width']);
   });
 }

@@ -6,6 +6,7 @@ package dev.omachine.roamie.bridge
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
 import android.widget.ImageView
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
@@ -18,7 +19,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Only rendered dimensions leave this view. Attaching again rechecks the
+/** Only dimensions and a request ID leave this view. Attaching again rechecks the
  * generation and the current cache instead of retaining a private bitmap. */
 class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
     override val shouldUseAndroidLayout = true
@@ -28,15 +29,33 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
     private var loading: Job? = null
+    private var source: Map<String, String>? = null
     private var read: (suspend () -> Bitmap?)? = null
 
     init {
         addView(image, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
-    internal fun bind(fit: Boolean = false, read: (suspend () -> Bitmap?)? = null) {
-        image.scaleType = if (fit) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+    internal fun bind(source: Map<String, String>? = null, read: (suspend () -> Bitmap?)? = null) {
+        val previous = this.source
+        this.source = source
         this.read = read
+        val purpose = source?.get("purpose")
+        image.scaleType = if (purpose == "viewer" || purpose == "gallery") {
+            ImageView.ScaleType.FIT_CENTER
+        } else {
+            ImageView.ScaleType.CENTER_CROP
+        }
+        // A change of download permission replaces the loader for future
+        // attachments, but the displayed thumbnail already belongs to this tile.
+        val displayed = (image.drawable as? BitmapDrawable)?.bitmap
+        if (displayed != null && source?.get("requestId") != null && previous?.get("requestId") != null &&
+            source["generation"] == previous["generation"] && source["kind"] == previous["kind"] &&
+            source["id"] == previous["id"]
+        ) {
+            report(displayed)
+            return
+        }
         refresh()
     }
 
@@ -54,6 +73,14 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
         loading?.cancel()
         loading = null
         image.setImageDrawable(null)
+    }
+
+    private fun report(bitmap: Bitmap?) {
+        onPhotoLoad(mapOf(
+            "width" to (bitmap?.width ?: 0),
+            "height" to (bitmap?.height ?: 0),
+            "requestId" to source?.get("requestId").orEmpty(),
+        ))
     }
 
     private fun refresh() {
@@ -74,7 +101,7 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
             // A failure from a retired read must not clear the new binding.
             if (!isActive) return@launch
             image.setImageBitmap(thumbnail)
-            onPhotoLoad(mapOf("width" to (thumbnail?.width ?: 0), "height" to (thumbnail?.height ?: 0)))
+            report(thumbnail)
         }
     }
 }

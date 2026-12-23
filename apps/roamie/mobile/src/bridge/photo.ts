@@ -24,12 +24,15 @@ export function blobPhoto(generation: string, blob: BlobInfo, fallback: string):
   };
 }
 
+export type ThumbnailRequest = PhotoIdentity & { requestId: string; purpose?: 'timeline' };
 export type PhotoSource =
-  (PhotoIdentity & { purpose?: 'gallery' | 'timeline' }) | (Photo & { purpose: 'viewer' });
+  ThumbnailRequest | (PhotoIdentity & { purpose?: 'gallery' }) | (Photo & { purpose: 'viewer' });
+
+export type PhotoLoad = { width: number; height: number; requestId: string };
 
 export const NativePhoto = requireNativeView<
   ViewProps & {
     source: PhotoSource;
-    onPhotoLoad?: (event: NativeSyntheticEvent<{ width: number; height: number }>) => void;
+    onPhotoLoad?: (event: NativeSyntheticEvent<PhotoLoad>) => void;
   }
 >('RoamieCoreBridge');

@@ -90,11 +90,21 @@ actor PrivateMedia {
         return data
     }
 
-    func thumbnail(_ id: String) async throws -> Data? {
-        guard let file = files[id], file.bytes <= 8 * 1024 * 1024, file.mime.hasPrefix("image/") else {
-            return nil
+    func thumbnail(session: SessionHandle, kind: String, id: String, allowDownload: Bool) async throws -> Data? {
+        switch kind {
+        case "local":
+            guard let file = files[id], file.bytes <= 8 * 1024 * 1024, file.mime.hasPrefix("image/") else {
+                return nil
+            }
+            return try await photoThumbnail(bytes: read(file))
+        case "blob":
+            guard allowDownload else { return try await session.cachedPhotoThumbnail(blobId: id) }
+            let token = MediaCancellation()
+            return try await withTaskCancellationHandler {
+                try await session.visiblePhotoThumbnail(blobId: id, cancellation: token)
+            } onCancel: { token.cancel() }
+        default: return nil
         }
-        return try await photoThumbnail(bytes: read(file))
     }
 
     func stage(_ ids: [String], revision: String, original: Bool = false) async throws -> [StagedAttachment] {

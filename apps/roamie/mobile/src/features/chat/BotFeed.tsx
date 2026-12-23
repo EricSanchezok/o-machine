@@ -25,6 +25,7 @@ export function BotFeed({
   viewport,
   timeline,
   connected,
+  allowPhotoDownloads,
   running,
   emptyHint,
   constrained,
@@ -37,6 +38,7 @@ export function BotFeed({
   viewport: ReturnType<typeof useConversationList<BotItem>>;
   timeline?: Timeline;
   connected: boolean;
+  allowPhotoDownloads: boolean;
   running: boolean;
   emptyHint?: string;
   constrained: boolean;
@@ -47,7 +49,7 @@ export function BotFeed({
 }) {
   const { t } = useLanguage();
   const { reduceMotion } = useTheme();
-  const { list, rows, newestFirst, following, events, showJump } = viewport;
+  const { rows, newestFirst, following, events, showJump } = viewport;
   const entering = useArrivals(connected && following && !reduceMotion ? rows : undefined);
   const [input, setInput] = useState<string>();
   const [selection, setSelection] = useState<string>();
@@ -69,7 +71,6 @@ export function BotFeed({
     <>
       <View style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
         <FlatList
-          ref={list}
           inverted
           data={newestFirst}
           keyExtractor={(item) => item.key}
@@ -113,7 +114,7 @@ export function BotFeed({
                 reuseText={reuseText}
                 item={item}
                 allowPhotoDownloads={
-                  connected && !constrained && viewport.visibleKeys.has(item.key)
+                  allowPhotoDownloads && !constrained && viewport.visibleKeys.has(item.key)
                 }
                 working={working && last === item.row}
                 generation={generation}

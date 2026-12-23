@@ -84,7 +84,7 @@ export const ConversationFeed = memo(function ConversationFeed({
   const first = session.messages[0];
   const [requestedHistory, setRequestedHistory] = useState(false);
   const clock = useMemo(() => conversationClock(language), [language]);
-  const { rows, list, newestFirst, following, showJump, pause, goToLatest, events } = viewport;
+  const { rows, newestFirst, following, showJump, pause, goToLatest, events } = viewport;
   const { referenced, dismiss, highlight, unmeasured } = useMessageTarget(
     generation,
     visible,
@@ -103,6 +103,7 @@ export const ConversationFeed = memo(function ConversationFeed({
 
   const timeOffset = useSharedValue(0);
   const live = visible && !constrained && status === 'connected';
+  const reading = live && !selection && !referenced && !preview;
   const arrivals = useArrivals(live && following && !reduceMotion ? rows : undefined);
 
   function select(value: MessageSelection) {
@@ -174,7 +175,9 @@ export const ConversationFeed = memo(function ConversationFeed({
               <MessageBody
                 generation={generation}
                 user={item.message.role === 'user'}
-                allowPhotoDownloads={live && !preview && viewport.visibleKeys.has(item.key)}
+                allowPhotoDownloads={
+                  reading && machine.control && viewport.visibleKeys.has(item.key)
+                }
                 parts={item.message.parts}
                 interrupted={item.message.interrupted}
                 quote={quote(item.quoteId)}
@@ -206,7 +209,6 @@ export const ConversationFeed = memo(function ConversationFeed({
     <>
       <View style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
         <FlatList
-          ref={list}
           inverted
           data={newestFirst}
           keyExtractor={(item) => item.key}
@@ -231,10 +233,7 @@ export const ConversationFeed = memo(function ConversationFeed({
           // The header of this inverted list stays below every delivered and pending row.
           ListHeaderComponent={
             preparingReply && status === 'connected' ? (
-              <ReplyIndicator
-                state={live && !selection && !referenced && !preview ? 'working' : 'paused'}
-                open={activity}
-              />
+              <ReplyIndicator state={reading ? 'working' : 'paused'} open={activity} />
             ) : null
           }
           ListFooterComponent={

@@ -89,13 +89,13 @@ class RoamieCoreBridgeModule : Module() {
                 if (generation == null || id == null || kind == null) {
                     view.bind()
                 } else if (purpose == "viewer" && mime != null && name != null) {
-                    view.bind(fit = true) {
+                    view.bind(source) {
                         host.withSession(generation) { session ->
                             media.withPhoto(session, kind, id, mime, name) { image -> image.decode() }
                         }
                     }
                 } else {
-                    view.bind(fit = purpose == "gallery") {
+                    view.bind(source) {
                         host.withSession(generation) { session ->
                             when (kind) {
                                 "local" -> media.thumbnail(id)

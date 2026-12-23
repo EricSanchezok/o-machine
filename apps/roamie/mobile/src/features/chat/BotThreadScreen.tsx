@@ -42,10 +42,12 @@ let nextOpening = 0;
 export function BotThreadScreen({
   home,
   bot,
+  allowPhotoDownloads,
   back,
 }: {
   home: ActiveHome;
   bot: BotTarget;
+  allowPhotoDownloads: boolean;
   back: () => void;
 }) {
   const { t } = useLanguage();
@@ -213,7 +215,7 @@ export function BotThreadScreen({
           )
         ))}
       <BotFeed
-        key={`${generation}/${attempt}`}
+        key={`${generation}/${attempt}/${canObserve}`}
         generation={generation}
         viewport={list}
         reuseText={
@@ -226,6 +228,7 @@ export function BotThreadScreen({
         }
         timeline={timeline}
         connected={connected}
+        allowPhotoDownloads={allowPhotoDownloads && connected}
         running={reading.status === 'running' && !history}
         emptyHint={emptyHint}
         constrained={constrained}

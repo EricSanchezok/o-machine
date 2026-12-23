@@ -26,13 +26,14 @@ import { useConversationList } from './timeline/useConversationList';
 type Props = {
   generation: string;
   sourceId: string;
+  allowPhotoDownloads: boolean;
   back: () => void;
 };
 
 type LoadedHistory = { before: string | null; messages: Message[] };
 const empty: LoadedHistory = { before: null, messages: [] };
 
-export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
+export function ChannelHistoryScreen({ generation, sourceId, allowPhotoDownloads, back }: Props) {
   const { t, language } = useLanguage();
   const { reduceMotion } = useTheme();
   const [history, setHistory] = useState(empty);
@@ -48,7 +49,7 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
   );
   const quote = useMemo(() => quoteLookup(messages, t), [messages, t]);
   const clock = useMemo(() => conversationClock(language), [language]);
-  const { list, newestFirst, visibleKeys, events, showJump, pause, goToLatest } =
+  const { newestFirst, visibleKeys, events, showJump, pause, goToLatest } =
     useConversationList(messages);
 
   function refresh() {
@@ -110,7 +111,6 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
       <View style={{ flex: 1 }}>
         <FlatList
           showsVerticalScrollIndicator={false}
-          ref={list}
           inverted
           data={newestFirst}
           keyExtractor={(message) => message.event_id}
@@ -134,7 +134,7 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
               <View>
                 <MessageBody
                   parts={item.parts}
-                  allowPhotoDownloads={visibleKeys.has(item.event_id)}
+                  allowPhotoDownloads={allowPhotoDownloads && visibleKeys.has(item.event_id)}
                   generation={generation}
                   user={item.role === 'user'}
                   interrupted={item.interrupted}

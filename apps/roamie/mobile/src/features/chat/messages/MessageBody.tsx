@@ -2,13 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useContext, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { View } from 'react-native';
 import { blobPhoto } from '../../../bridge/photo';
 import { markdownLayout, parseMarkdown } from '../../../design/markdown/content';
 import { Markdown } from '../../../design/markdown/Markdown';
 import { Action, type ActionAlternatives } from '../../../design/primitives/Action';
-import { RouteActive } from '../../../design/primitives/Overlay';
 import { Text } from '../../../design/primitives/Text';
 import { useTheme } from '../../../design/Theme';
 import { radius, space } from '../../../design/tokens';
@@ -209,7 +208,6 @@ export function MessageBody({
   inputMenu?: InputMenu;
 }) {
   const { t } = useLanguage();
-  const active = useContext(RouteActive);
   const [expanded, setExpanded] = useState(false);
   const [viewer, setViewer] = useState<SelectedPhoto>();
   const { visible, photos } = messageParts(parts, user, expanded);
@@ -221,7 +219,7 @@ export function MessageBody({
           key={key}
           generation={generation}
           part={part}
-          allowPhotoDownload={allowPhotoDownloads && active && !viewer}
+          allowPhotoDownload={allowPhotoDownloads && !viewer}
           user={user}
           plain={plain}
           conversation={conversation}

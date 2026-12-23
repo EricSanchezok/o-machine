@@ -87,12 +87,17 @@ impl SessionHandle {
                     let meta = client.blobs().head(id).await?;
                     let length = usize::try_from(meta.size_bytes)
                         .map_err(|_| StorageError::MediaTooLarge)?;
-                    if length > MAX_THUMBNAIL_SOURCE
+                    if !(1..=MAX_THUMBNAIL_SOURCE).contains(&length)
                         || !meta.mime.parse().is_ok_and(|mime| supports_photo(&mime))
                     {
                         return Ok(None);
                     }
-                    let mut bytes = Vec::with_capacity(length);
+                    let mut bytes = Vec::new();
+                    if bytes.try_reserve_exact(length).is_err() {
+                        // Automatic previews are optional. Never start a transfer
+                        // if its complete, verified result cannot fit in memory.
+                        return Ok(None);
+                    }
                     read_verified_ranges(&client, id, meta.size_bytes, |chunk| {
                         bytes.extend_from_slice(chunk.bytes);
                         Ok(())

@@ -8,9 +8,10 @@ import { size, space } from '../../../design/tokens';
 
 type ReadingPosition = 'latest' | 'near' | 'away';
 
-// The virtualized render window can span many screens. Count only rows that
-// stay in the viewport, including a message taller than the screen.
-const viewabilityConfig = { minimumViewTime: 200, viewAreaCoveragePercentThreshold: 1 };
+// VirtualizedList resets indices on every data replacement. Report visibility
+// immediately and let the mounted photo own its dwell time across streaming updates.
+const viewabilityConfig = { viewAreaCoveragePercentThreshold: 1 };
+const noVisibleRows: ReadonlySet<string> = new Set();
 
 // In an inverted list zero is the newest message. Ignore overscroll, tiny
 // drags and viewport changes that do not hide a meaningful amount of text.
@@ -31,7 +32,18 @@ export function useConversationList<Item>(rows: readonly Item[], browsingHistory
   const list = useRef<FlatList<Item>>(null);
   const newestFirst = useMemo(() => rows.slice().reverse(), [rows]);
   const [position, setPosition] = useState<ReadingPosition>('latest');
-  const [visibleKeys, setVisibleKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [visibleKeys, setVisibleKeys] = useState(noVisibleRows);
+  const returning = useRef(false);
+  // A retry can replace the FlatList without replacing the editor or this
+  // hook. Visibility, scroll position and any animated jump belong to the list.
+  const attach = useCallback((node: FlatList<Item> | null) => {
+    list.current = node;
+    if (!node) {
+      returning.current = false;
+      setPosition('latest');
+      setVisibleKeys(noVisibleRows);
+    }
+  }, []);
   const onViewableItemsChanged = useCallback(
     ({ viewableItems }: { viewableItems: ViewToken<Item>[] }) => {
       setVisibleKeys((previous) => {
@@ -45,7 +57,6 @@ export function useConversationList<Item>(rows: readonly Item[], browsingHistory
     },
     [],
   );
-  const returning = useRef(false);
   const following = position === 'latest' && !browsingHistory;
   const goToLatest = useCallback((animated = false) => {
     returning.current = animated;
@@ -76,6 +87,7 @@ export function useConversationList<Item>(rows: readonly Item[], browsingHistory
       pause,
       goToLatest,
       events: {
+        ref: attach,
         viewabilityConfig,
         onViewableItemsChanged,
         onScrollBeginDrag: pause,
@@ -96,6 +108,7 @@ export function useConversationList<Item>(rows: readonly Item[], browsingHistory
       pause,
       goToLatest,
       measure,
+      attach,
       onViewableItemsChanged,
     ],
   );

@@ -312,6 +312,11 @@ function ConversationNavigator({
   const clearTarget = useCallback(() => setMessageTarget(undefined), []);
   const route = stack.at(-1);
   const sharing = entry?.kind === 'share';
+  const allowPhotoDownloads =
+    visible &&
+    home.machine.control &&
+    home.session.environment.network !== 'offline' &&
+    home.session.environment.data === 'connected';
   const open = useCallback((next: Route) => {
     Keyboard.dismiss();
     setMenu(false);
@@ -456,6 +461,7 @@ function ConversationNavigator({
               key={`${generation}/${route.channel}`}
               generation={generation}
               sourceId={route.channel}
+              allowPhotoDownloads={allowPhotoDownloads}
               back={back}
             />
           );
@@ -480,7 +486,15 @@ function ConversationNavigator({
             />
           );
         }
-        return <BotThreadScreen key={route.bot.bot_id} home={home} bot={route.bot} back={back} />;
+        return (
+          <BotThreadScreen
+            key={route.bot.bot_id}
+            home={home}
+            bot={route.bot}
+            back={back}
+            allowPhotoDownloads={allowPhotoDownloads}
+          />
+        );
     }
   }
 

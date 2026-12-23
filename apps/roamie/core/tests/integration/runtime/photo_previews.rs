@@ -71,10 +71,11 @@ async fn visible_photos_fill_the_cache_once_then_render_offline() -> TestResult 
 }
 
 #[tokio::test]
-async fn automatic_previews_reject_non_images_and_large_files_before_the_first_range() -> TestResult
-{
+async fn automatic_previews_skip_empty_non_image_and_oversized_sources_before_any_range()
+-> TestResult {
     with_responses(async |connected| {
         for (mime, length) in [
+            ("image/png", 0),
             ("application/octet-stream", 32),
             ("image/png", 8 * 1024 * 1024 + 1),
         ] {

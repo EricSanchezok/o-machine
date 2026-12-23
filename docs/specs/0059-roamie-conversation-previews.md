@@ -16,7 +16,7 @@ Keep the latest activity below split replies, recognize an incoming picture with
 
 ## Plan
 
-Project pending activity separately from delivery rows. Use the shared conversation viewport to distinguish visible photos from speculative list mounts. Keep download admission and byte verification in Roamie, image display and cancellation in each native view, and labels and gestures in the phone UI.
+Project pending activity separately from delivery rows. Use the shared conversation viewport to report visible row keys immediately and retire them when the list detaches. Measure dwell time on the mounted photo so replacing stream data cannot restart its timer. Bind native results to the current request ID. Keep a decoded thumbnail across permission changes only for the same generation, kind and photo ID while attached. Keep download admission and byte verification in Roamie, image display and cancellation in each native view, and labels and gestures in the phone UI.
 
 ## Verification
 
@@ -25,6 +25,7 @@ Exercise a split answer, overlapping operations, failures, pending deliveries an
 ## Evidence
 
 - [Conversation projection tests](../../apps/roamie/mobile/tests/unit/conversation.test.ts) separate working state, failure placement and arrival identity.
+- [Preview tests](../../apps/roamie/mobile/tests/unit/photoPreview.test.ts) exercise visible time during streaming, early departure, late cache misses, retries and changes of session or photo.
 - [Gateway tests](../../apps/roamie/core/tests/integration/runtime/photo_previews.rs) exercise an empty cache, a shared download, offline replay, denied, corrupt or out-of-scope content, a stalled request and replacement of the session.
 - The [Android gesture test](../../apps/roamie/mobile/tests/e2e/android_chat_gestures.py) checks the rendered preview before opening the viewer. On Android 16, a scripted foreground reply sent text, a picture and more text before ending. The indicator stayed below the delivered rows and disappeared on completion. A synthetic QR code decoded directly from the dark-mode conversation screenshot.
 - A picture outside the Android viewport generated no blob requests. Bringing it into view generated one metadata request and one range for the small file. Revisiting it required neither. A separate run denied the initial metadata request and verified the preview after a successful explicit open.

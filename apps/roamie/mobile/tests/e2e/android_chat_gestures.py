@@ -122,7 +122,7 @@ def exercise(device, machine, message, photo):
                      and not named(nodes, *SELECT_TEXT) and not named(nodes, "photo-viewer"))
     device.capture("image-menu")
     device.adb("shell", "input", "keyevent", "BACK")
-    ui = device.wait("return from image menu", empty)
+    ui = device.wait("preview after image menu", lambda nodes: empty(nodes) and preview_loaded(nodes))
     device.tap(named(ui, *preview))
     ui = device.wait("loaded viewer", lambda nodes: enabled(named(nodes, "photo-viewer"))
                      and enabled(named(nodes, "zoom-photo"))
@@ -142,7 +142,7 @@ def exercise(device, machine, message, photo):
     device.adb("shell", "input", "swipe", x, y, x, y + bottom // 28, 310)
     device.wait("short pull springs back", lambda nodes: enabled(named(nodes, "close-photo")))
     device.adb("shell", "input", "swipe", x, y, x, y + bottom // 3, 420)
-    ui = device.wait("long pull closes viewer", empty)
+    ui = device.wait("long pull restores the preview", lambda nodes: empty(nodes) and preview_loaded(nodes))
     device.tap(named(ui, *preview))
     ui = device.wait("reply to current photo", lambda nodes: enabled(named(nodes, "reply-to-photo")))
     device.tap(named(ui, "reply-to-photo"))
@@ -165,7 +165,8 @@ def exercise(device, machine, message, photo):
     device.adb("shell", "input", "keyevent", "BACK")
     device.wait("return from profile photos", lambda nodes: enabled(named(nodes, "recent-photos")))
     device.adb("shell", "input", "keyevent", "BACK")
-    device.wait("main chat without an abandoned quote", empty)
+    device.wait("main chat with the original preview and no abandoned quote",
+                lambda nodes: empty(nodes) and preview_loaded(nodes))
     device.capture("return")
 
 
