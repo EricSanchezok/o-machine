@@ -98,12 +98,13 @@ actor PrivateMedia {
             }
             return try await photoThumbnail(bytes: read(file))
         case "blob":
-            guard purpose == "timeline" || purpose == "library" else {
+            let previewOnly = purpose == "library" || purpose == "selected"
+            guard purpose == "timeline" || previewOnly else {
                 return try await session.cachedPhotoThumbnail(blobId: id)
             }
             let token = MediaCancellation()
             return try await withTaskCancellationHandler {
-                if purpose == "library" {
+                if previewOnly {
                     return try await session.libraryPhotoThumbnail(blobId: id, cancellation: token)
                 }
                 return try await session.visiblePhotoThumbnail(blobId: id, cancellation: token)

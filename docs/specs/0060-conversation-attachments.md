@@ -1,7 +1,7 @@
 # Conversation attachments and media delivery
 
 Artifact-Version: 1
-Status: Approved
+Status: Implemented
 
 ## Intent
 
@@ -27,4 +27,9 @@ Exercise cold, warm and interrupted transfers, denial, stale results and legacy 
 
 ## Evidence
 
-Pending implementation.
+- [Transfer tests](../../crates/gateway/tests/integration/blob_download.rs) cover slow bodies, a stalled open socket, exact suffix recovery, invalid ranges and final digests. [Iroh](../../crates/gateway/tests/integration/iroh_transport.rs) exercises the same blob client. [Preview tests](../../crates/gateway/tests/integration/blob_previews.rs) cover grants, size limits, legacy negotiation and invalid responses.
+- The [local index tests](../../apps/roamie/core/tests/integration/local_storage/attachments.rs) and [desktop session tests](../../apps/homie/core/tests/integration/attachments.rs) check history traversal, scope and repeated occurrences. WebKit and Chromium exercised the desktop chat and preview views against a local Rust runtime through a test bridge, including a failed continuation and retry, keyboard navigation, source lookup and unsent reuse.
+- The [Android library scenarios](../../apps/roamie/mobile/tests/e2e/android_library.py) ran on an isolated Android 16 emulator against a temporary gateway with 42 photos and 48 other files. They located a filtered document in the chat viewport, turned past a 36-item page, selected the last photo and removed both drafts without sending.
+- With 120 ms of added delay per file request and 194,196 bytes/s per response stream, the 15 visible photos requested thumbnails and no originals. For a previously unseen photo beyond the grid, a 30,281-byte thumbnail was visible while the 1,344,985-byte viewer image was still arriving. The phone and gateway started with empty caches. Over five weak-link swipes, five offline swipes and five offline button changes, the synthetic color sequence stayed visible in all 343 recorded frames. The offline series issued no new blob requests. These observations are specific to this emulator and fixture.
+- The Android file picker saved byte-identical originals after a cut connection and a stalled connection. The server saw suffix reads starting at 507,904 and 32,768 bytes respectively. A [temporary 503](../postmortems/0012-transient-media-errors.md) kept the preview and pairing in place. One explicit retry restored the larger image without fetching the original.
+- Generated Kotlin and Swift bindings passed their live gateway probes. Swift host media tests and Mac Catalyst API checks ran without an iOS device.

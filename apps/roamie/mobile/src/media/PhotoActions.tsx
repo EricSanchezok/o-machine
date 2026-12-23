@@ -7,6 +7,7 @@ import ChevronRight from 'lucide-react-native/icons/chevron-right';
 import Copy from 'lucide-react-native/icons/copy';
 import Download from 'lucide-react-native/icons/download';
 import ExternalLink from 'lucide-react-native/icons/external-link';
+import ImageIcon from 'lucide-react-native/icons/image';
 import Maximize from 'lucide-react-native/icons/maximize';
 import MessageCircle from 'lucide-react-native/icons/message-circle';
 import Paperclip from 'lucide-react-native/icons/paperclip';
@@ -27,14 +28,17 @@ import { PhotoTile } from './PhotoTile';
 // Limit the strip to nearby, cache-only previews even in a large album.
 export function PhotoStrip({
   photos,
+  available,
   index,
   move,
 }: {
   photos: Photo[];
+  available: readonly number[];
   index: number;
   move: (index: number) => void;
 }) {
   const { width } = useWindowDimensions();
+  const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const { t } = useLanguage();
   const usable = width - (space.regular + Math.max(insets.left, insets.right)) * 2;
@@ -54,6 +58,7 @@ export function PhotoStrip({
       {photos.slice(first, first + count).map((photo, offset) => {
         const position = first + offset;
         const active = position === index;
+        const edge = active ? size.action - space.small : size.miniPhoto;
         return (
           <Action
             key={`${position}/${photo.id}`}
@@ -65,10 +70,22 @@ export function PhotoStrip({
             onPress={() => move(position)}
           >
             <View style={{ opacity: active ? 1 : 0.6 }}>
-              <PhotoTile
-                photo={photo}
-                square={active ? size.action - space.small : size.miniPhoto}
-              />
+              {available.includes(position) ? (
+                <PhotoTile photo={photo} square={edge} />
+              ) : (
+                <View
+                  style={{
+                    width: edge,
+                    height: edge,
+                    borderRadius: radius.small,
+                    backgroundColor: colors.viewerAction,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <ImageIcon size={size.smallIcon} color={colors.viewerInk} />
+                </View>
+              )}
             </View>
           </Action>
         );

@@ -19,7 +19,7 @@ class NativePhotoView: ExpoView {
         self.source = source
         self.load = load
         let purpose = source?["purpose"]
-        image.contentMode = purpose == "viewer" || purpose == "original" || purpose == "gallery" ? .scaleAspectFit : .scaleAspectFill
+        image.contentMode = purpose == "viewer" || purpose == "original" || purpose == "gallery" || purpose == "selected" ? .scaleAspectFit : .scaleAspectFill
         // A permission change only replaces the loader for future attachments.
         // Never carry a displayed image across a change of session or photo.
         if let displayed = image.image, let source, let previous,

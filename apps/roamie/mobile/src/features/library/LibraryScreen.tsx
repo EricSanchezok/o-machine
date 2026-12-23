@@ -33,8 +33,9 @@ import { floatingSurface, motion, radius, size, space } from '../../design/token
 import { useLanguage } from '../../i18n/Language';
 import { fileTypeLabel } from '../../i18n/locale';
 import { PhotoTile } from '../../media/PhotoTile';
-import { PhotoViewer, type SelectedPhoto } from '../../media/PhotoViewer';
+import type { SelectedPhoto } from '../../media/PhotoViewer';
 import { LibraryFile } from './LibraryFile';
+import { LibraryGallery } from './LibraryGallery';
 import { columnsFor, entryKey, fileCaption, filters, isPhoto } from './library';
 import { useLibrary } from './useLibrary';
 
@@ -103,7 +104,25 @@ export function LibraryScreen(props: Props) {
     </View>
   );
   return (
-    <Page scroll={false} title={t('library')} back={props.back} footer={field}>
+    <Page
+      scroll={false}
+      title={t('library')}
+      back={props.back}
+      footer={field}
+      action={
+        busy ? (
+          <ActivityIndicator
+            testID="library-transfer"
+            accessible
+            accessibilityRole="progressbar"
+            accessibilityLabel={t('preparingFile')}
+            accessibilityLiveRegion="polite"
+            color={colors.secondary}
+            style={{ width: size.action }}
+          />
+        ) : undefined
+      }
+    >
       {!constrained && (
         <View>
           <ScrollView
@@ -144,22 +163,6 @@ export function LibraryScreen(props: Props) {
           </ScrollView>
         </View>
       )}
-      {busy && (
-        <View
-          style={{
-            flexDirection: 'row',
-            justifyContent: 'center',
-            alignItems: 'center',
-            gap: space.small,
-            padding: space.small,
-          }}
-        >
-          <ActivityIndicator color={colors.secondary} />
-          <Text variant="caption" tone="secondary" accessibilityLiveRegion="polite">
-            {t('preparingFile')}
-          </Text>
-        </View>
-      )}
       <LibraryResults
         busy={busy}
         run={run}
@@ -196,16 +199,17 @@ function LibraryResults({
   const [menu, setMenu] = useState<LibraryItem>();
   const [selection, setSelection] = useState<SelectedPhoto>();
   const [visible, setVisible] = useState<ReadonlySet<string>>(new Set());
-  const results = useLibrary(generation, category, search, history.synchronization === 'current');
+  const results = useLibrary({
+    generation,
+    category,
+    search,
+    current: history.synchronization === 'current',
+  });
   const { items, loading, failed, refreshing } = results;
   const pictures = useMemo(() => items.filter(isPhoto), [items]);
   const photoIndex = useMemo(
     () => new Map(pictures.map((item, index) => [item, index])),
     [pictures],
-  );
-  const photos = useMemo(
-    () => pictures.map(({ blob }) => blobPhoto(generation, blob, t('fileImage'))),
-    [pictures, generation, t],
   );
   const columns = columnsFor(category, width, fontScale);
   const grid = columns > 1;
@@ -253,7 +257,7 @@ function LibraryResults({
       return (
         <PhotoTile
           disabled={busy}
-          photo={photos[index]}
+          photo={blobPhoto(generation, item.blob, t('fileImage'))}
           square={edge}
           surface="library"
           label={label}
@@ -375,13 +379,15 @@ function LibraryResults({
         </Sheet>
       )}
       {selection && (
-        <PhotoViewer
-          photos={photos}
+        <LibraryGallery
+          generation={generation}
+          search={search}
+          initial={{ items: pictures, next: results.next }}
           selection={selection}
           onSelect={setSelection}
           dismiss={() => setSelection(undefined)}
-          useInChat={canAttach ? () => attach(pictures[selection.index]) : undefined}
-          showInChat={() => showMessage(pictures[selection.index].position.event_id)}
+          attach={canAttach ? attach : undefined}
+          showMessage={showMessage}
         />
       )}
     </View>

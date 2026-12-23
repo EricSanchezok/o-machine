@@ -222,6 +222,12 @@ Run the [library test](tests/e2e/android_library.py) with an empty main draft an
 python3 tests/e2e/android_library.py --serial "$serial" --machine "$machine" --document Travel-note-44.txt
 ```
 
+To exercise a long album, start at the empty main draft with 37–100 photos in the paired history. Supply the first and last filenames in newest-first order and the exact count. This mode swipes once, pages through a second batch and verifies the last image and draft. It removes the attachment without sending. Run against a throttled test server to exercise late photo loads.
+
+```sh
+python3 tests/e2e/android_library.py --serial "$serial" --machine "$machine" --album Study-1.png Study-42.png 42
+```
+
 Run the [gesture test](tests/e2e/android_chat_gestures.py) from a paired, portrait emulator with a synthetic conversation and an empty draft. Keep a short left-aligned answer and a small PNG or JPEG in view. Start with an empty media cache to check loading without scrolling. Pass the machine display name, exact answer and image filename. It checks cancellation, reply, focus after Back, both message menus, Tab inside the viewer and its nested actions, a photo quote, attachments, profile and return navigation. With a docked keyboard it also checks that replying reopens the keyboard after Back. A floating handwriting toolbar does not occupy the bottom inset. It does not submit a message. Supply a new private artifact directory to retain screenshots.
 
 ```sh

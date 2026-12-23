@@ -368,7 +368,16 @@ function PhotoPage({
                 onPress={loadOriginal}
               />
             )}
-            {count > 1 && <PhotoStrip photos={photos} index={index} move={move} />}
+            {count > 1 && (
+              <PhotoStrip
+                photos={photos}
+                available={pages
+                  .filter((page) => hasSize(page.preview) || hasSize(page.image))
+                  .map((page) => page.index)}
+                index={index}
+                move={move}
+              />
+            )}
             {reply && (
               <Action
                 label={t('replyToPhoto')}

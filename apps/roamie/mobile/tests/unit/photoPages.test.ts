@@ -75,3 +75,39 @@ test('an original is explicit, cancellable on swipe, and never evicts the displa
   assert.ok(moved.every((page) => !page.original && !page.originalSize));
   assert.equal(loadedPage(moved, original, extent), moved);
 });
+
+test('a cache miss on a neighbor can only fetch a thumbnail after a deliberate selection', () => {
+  const missing = { width: 0, height: 0 };
+  const initial = photoPages(pictures, 0);
+  const waiting = photoPages(pictures, 0, loadedPage(initial, initial[1].gallery, missing));
+  assert.equal(waiting[1].gallery.purpose, 'gallery');
+  const selected = photoPages(pictures, 1, waiting);
+  const request = selected[1].gallery;
+  assert.equal(request.purpose, 'selected');
+  assert.equal(selected.filter((page) => page.gallery.purpose === 'selected').length, 1);
+  assert.equal(
+    loadedPage(selected, request, { ...extent, requestId: waiting[1].gallery.requestId }),
+    selected,
+  );
+  const shown = loadedPage(selected, request, { ...extent, requestId: request.requestId });
+  assert.deepEqual(shown[1].preview, extent);
+  const moved = photoPages(pictures, 2, shown);
+  assert.equal(moved[1].gallery.purpose, 'gallery');
+  assert.deepEqual(moved[1].preview, extent);
+  assert.equal(loadedPage(moved, request, missing), moved);
+  assert.equal(photoPages(pictures, 2, moved), moved);
+});
+
+test('local photos and fully loaded viewers never start another network thumbnail request', () => {
+  const missing = { width: 0, height: 0 };
+  const local = pictures.map((p) => ({ ...p, kind: 'local' as const }));
+  const localPages = photoPages(local, 0);
+  const localMiss = loadedPage(localPages, localPages[0].gallery, missing);
+  assert.equal(photoPages(local, 0, localMiss)[0].gallery.purpose, 'gallery');
+  const initial = photoPages(pictures, 0);
+  const viewer = initial[0].viewer;
+  assert.ok(viewer);
+  const ready = loadedPage(initial, viewer, extent);
+  const miss = loadedPage(ready, ready[0].gallery, missing);
+  assert.equal(photoPages(pictures, 0, miss)[0].gallery.purpose, 'gallery');
+});

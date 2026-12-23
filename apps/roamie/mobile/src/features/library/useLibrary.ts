@@ -12,16 +12,27 @@ const first = { after: null };
 
 // A filter owns a mounted result set. Keep completed rows on screen while
 // fetching the next page or retrying a refresh. Ignore retired session work.
-export function useLibrary(
-  generation: string,
-  category: AttachmentCategory | null,
-  search: string,
-  current: boolean,
-) {
-  const [results, setResults] = useState<Results>({
-    page: { items: [], next: null },
-    pending: first,
-  });
+export function useLibrary({
+  generation,
+  category,
+  search,
+  current = true,
+  initial,
+}: {
+  generation: string;
+  category: AttachmentCategory | null;
+  search: string;
+  current?: boolean;
+  initial?: AttachmentPage;
+}) {
+  const [results, setResults] = useState<Results>(() =>
+    initial
+      ? { page: initial }
+      : {
+          page: { items: [], next: null },
+          pending: first,
+        },
+  );
   const { page, pending, failure } = results;
   const refresh = useCallback(() => setResults(({ page }) => ({ page, pending: first })), []);
   const more = useCallback(
@@ -73,6 +84,7 @@ export function useLibrary(
   }, [current, page.items.length, refresh]);
   return {
     items: page.items,
+    next: page.next,
     loading: !!pending,
     failed: !!failure,
     refreshing: pending === first && page.items.length > 0,
