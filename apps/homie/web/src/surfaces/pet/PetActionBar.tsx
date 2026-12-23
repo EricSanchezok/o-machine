@@ -9,7 +9,7 @@ import { SPRING_SNAPPY } from '@/design/motion';
 export interface PetActionBarProps {
   dnd: boolean;
   docked: boolean;
-  panelOpen: boolean;
+  panelFrontmost: boolean;
   align: PetOverlayAlign;
   placement?: PetTrayPlacement;
   stageWidthPx: number;
@@ -85,7 +85,7 @@ const ORB_SLOT_VARIANTS: Variants = {
 export function PetActionBar({
   dnd,
   docked,
-  panelOpen,
+  panelFrontmost,
   align,
   placement = 'below',
   stageWidthPx,
@@ -146,10 +146,10 @@ export function PetActionBar({
     },
     {
       id: 'panel',
-      title: panelOpen ? '收起主面板' : '打开主面板',
+      title: panelFrontmost ? '收起主面板' : '打开主面板',
       icon: PanelExpandIcon,
       tone: 'default',
-      active: panelOpen,
+      active: panelFrontmost,
       arcY: -5,
       fromCenterX: bloomFromX(3),
       onClick: onTogglePanel,

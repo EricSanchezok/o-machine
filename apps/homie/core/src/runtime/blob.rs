@@ -43,20 +43,15 @@ pub use filenames::{
 };
 pub use native_cache::prune_blob_cache_dir;
 pub(super) use previews::SessionPreviews;
-pub(super) use protocol::is_local_attachment_url;
 pub use protocol::{
     ProtocolBlobResponse, ProtocolByteRangeOutcome, SessionBlobUrls, parse_protocol_blob_id,
     parse_protocol_byte_range, resolve_presigned_url,
 };
 
-/// Drop `WebView` handles when retaining message history across a manual reconnect.
-pub(super) fn clear_local_attachment_urls(parts: &mut [ChatPart]) {
+/// Discard direct tickets and local handles when retaining message history across a manual reconnect.
+pub(super) fn clear_attachment_urls(parts: &mut [ChatPart]) {
     for part in parts {
-        if let ChatPart::Attachment { presigned_url, .. } = part
-            && presigned_url
-                .as_deref()
-                .is_some_and(is_local_attachment_url)
-        {
+        if let ChatPart::Attachment { presigned_url, .. } = part {
             *presigned_url = None;
         }
     }
@@ -382,7 +377,7 @@ impl HomieRuntime {
     /// Mints (or returns a fresh cached) short-lived inline presigned download URL for any
     /// content-addressed `BlobId`, updating matching chat/Bot attachment caches in place.
     pub async fn presign_blob(&self, input: &BlobPresignInput) -> Result<BlobPresignOutput> {
-        let session = self.active_session()?;
+        let session = self.blob_session(input.session.as_deref())?;
         let blob_id = parse_blob_id(&input.blob_id)?;
         let blob_id_str = blob_id.as_str();
 
@@ -419,14 +414,14 @@ impl HomieRuntime {
         }
 
         let receipt = session
-            .client
-            .blobs()
-            .presign(
+            .cancel
+            .run_until_cancelled(session.client.blobs().presign(
                 &blob_id,
                 Some(DEFAULT_PRESIGN_TTL_SECS),
                 BlobDisposition::Inline,
-            )
-            .await?;
+            ))
+            .await
+            .ok_or(HomieError::NotConnected)??;
         let presigned_url = self.shared.attachment_url(session.generation, &receipt)?;
 
         {

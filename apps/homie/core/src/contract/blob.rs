@@ -179,6 +179,10 @@ pub struct BlobOpenNativeOutput {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobPresignInput {
+    /// Reject a delayed refresh if the displayed session has since been replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Content-addressed `BlobId` (`sha256:...`).
     pub blob_id: String,
     /// When `true`, bypasses any in-memory cached ticket and mints a fresh presigned URL from `oms`.
@@ -220,4 +224,20 @@ impl fmt::Debug for BlobPresignOutput {
             .field("expires_at_ms", &self.expires_at_ms)
             .finish()
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewSize {
+    Thumbnail,
+    Viewer,
+}
+
+/// The `WebView` receives an opaque, short-lived URL scoped to one rendition.
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BlobPreviewInput {
+    pub session: String,
+    pub blob_id: String,
+    pub size: PreviewSize,
 }

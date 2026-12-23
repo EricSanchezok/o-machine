@@ -131,7 +131,7 @@ impl SessionBlobUrls {
     }
 }
 
-pub(in crate::runtime) fn is_local_attachment_url(url: &str) -> bool {
+fn is_local_attachment_url(url: &str) -> bool {
     url.starts_with(local_blob_protocol_origin())
 }
 

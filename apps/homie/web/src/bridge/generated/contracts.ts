@@ -66,6 +66,10 @@ active: boolean, };
 
 export type MachineSnapshot = {
 /**
+ * Opaque lifetime of the active session. A reconnect rotates it even on the same machine.
+ */
+session?: string,
+/**
  * Active connection state.
  */
 connection: ConnectionState,
@@ -427,10 +431,6 @@ export type AttachmentReference = { session: string, eventId: string, partIndex:
 export type ConversationAttachment = { reference: AttachmentReference, createdAtMs: number, category: 'photo' | 'document' | 'other', name: string | null, mime: string, };
 
 export type AttachmentPage = { session: string, items: Array<ConversationAttachment>, nextBeforeId: string | null, };
-
-export type PreviewSize = "thumbnail" | "viewer";
-
-export type BlobPreviewInput = { session: string, blobId: string, size: PreviewSize, };
 
 export type BotRunState = "idle" | "running" | "failed" | "cancelled" | "closed";
 
@@ -1421,7 +1421,7 @@ nearEdge: PetDockSide, };
 
 export type PanelWindowState = {
 /**
- * `true` while Box 2 (`panel`) is visible and unminimized on screen.
+ * `true` while Box 2 (`panel`) is frontmost relative to external apps, including the focus grace period.
  */
 open: boolean, };
 
@@ -2009,6 +2009,10 @@ latencyMs: number,
  */
 replyPreview: string, };
 
+export type PreviewSize = "thumbnail" | "viewer";
+
+export type BlobPreviewInput = { session: string, blobId: string, size: PreviewSize, };
+
 export type BlobUploadStage = "preparing" | "uploading" | "ready" | "failed";
 
 export type BlobUploadItem = {
@@ -2156,6 +2160,10 @@ export type BlobOpenNativeOutput = {
 openedPath: string, };
 
 export type BlobPresignInput = {
+/**
+ * Reject a delayed refresh if the displayed session has since been replaced.
+ */
+session?: string,
 /**
  * Content-addressed `BlobId` (`sha256:...`).
  */

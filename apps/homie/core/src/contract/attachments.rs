@@ -49,19 +49,3 @@ pub struct AttachmentPage {
     pub items: Vec<ConversationAttachment>,
     pub next_before_id: Option<String>,
 }
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum PreviewSize {
-    Thumbnail,
-    Viewer,
-}
-
-/// The `WebView` receives an opaque, short-lived URL scoped to one rendition.
-#[derive(Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct BlobPreviewInput {
-    pub session: String,
-    pub blob_id: String,
-    pub size: PreviewSize,
-}

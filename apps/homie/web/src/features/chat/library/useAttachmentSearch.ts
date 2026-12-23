@@ -11,13 +11,13 @@ export const filters = [
 ] as const;
 
 type Cursor = Pick<AttachmentQuery, 'session' | 'beforeId'>;
-const newest: Cursor = { session: null, beforeId: null };
 const pagesPerBatch = 4;
 const tilesPerBatch = 12;
 
 // The caller keys the results by filter and query. Render each page as it
 // arrives and resume from the first missing one if a later page fails.
-export function useAttachmentSearch(filter: LibraryFilter, search: string) {
+export function useAttachmentSearch(session: string, filter: LibraryFilter, search: string) {
+  const newest: Cursor = { session, beforeId: null };
   const [items, setItems] = useState<ConversationAttachment[]>([]);
   const [request, setRequest] = useState<Cursor | null>(newest);
   const [next, setNext] = useState<Cursor | null>(newest);
@@ -56,7 +56,7 @@ export function useAttachmentSearch(filter: LibraryFilter, search: string) {
           }
         });
       },
-      search && !request.session ? 180 : 0,
+      search && !request.beforeId ? 180 : 0,
     );
     return () => {
       current = false;

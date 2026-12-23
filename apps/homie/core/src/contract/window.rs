@@ -75,7 +75,7 @@ pub struct PetDragFeedback {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelWindowState {
-    /// `true` while Box 2 (`panel`) is visible and unminimized on screen.
+    /// `true` while Box 2 (`panel`) is frontmost relative to external apps, including the focus grace period.
     pub open: bool,
 }
 

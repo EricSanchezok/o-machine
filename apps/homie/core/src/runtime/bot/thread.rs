@@ -170,15 +170,14 @@ impl BotThreadState {
         }
     }
 
-    pub(in crate::runtime) fn clear_local_attachment_urls(&mut self) {
-        self.presign_cache
-            .retain(|_, entry| !crate::runtime::blob::is_local_attachment_url(&entry.url));
+    pub(in crate::runtime) fn clear_attachment_urls(&mut self) {
+        self.presign_cache.clear();
         for message in self
             .projected_committed
             .iter_mut()
             .chain(self.optimistic_user.iter_mut())
         {
-            crate::runtime::blob::clear_local_attachment_urls(&mut message.parts);
+            crate::runtime::blob::clear_attachment_urls(&mut message.parts);
         }
     }
 

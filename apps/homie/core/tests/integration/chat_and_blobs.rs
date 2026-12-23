@@ -528,6 +528,7 @@ async fn blob_presign_mints_caches_refreshes_and_rejects_malformed_id() -> TestR
 
     let first = runtime
         .presign_blob(&BlobPresignInput {
+            session: None,
             previous_local_handle: None,
             blob_id: receipt.id.as_str().to_owned(),
             force_refresh: false,
@@ -549,6 +550,7 @@ async fn blob_presign_mints_caches_refreshes_and_rejects_malformed_id() -> TestR
     // Without `force_refresh`, cache returns the same live presigned URL without re-minting.
     let cached = runtime
         .presign_blob(&BlobPresignInput {
+            session: None,
             previous_local_handle: None,
             blob_id: receipt.id.as_str().to_owned(),
             force_refresh: false,
@@ -560,6 +562,7 @@ async fn blob_presign_mints_caches_refreshes_and_rejects_malformed_id() -> TestR
     // With `force_refresh: true`, server mints a brand-new ticket.
     let refreshed = runtime
         .presign_blob(&BlobPresignInput {
+            session: None,
             previous_local_handle: None,
             blob_id: receipt.id.as_str().to_owned(),
             force_refresh: true,
@@ -570,6 +573,7 @@ async fn blob_presign_mints_caches_refreshes_and_rejects_malformed_id() -> TestR
 
     let err = runtime
         .presign_blob(&BlobPresignInput {
+            session: None,
             previous_local_handle: None,
             blob_id: "../invalid/blob id".to_owned(),
             force_refresh: false,

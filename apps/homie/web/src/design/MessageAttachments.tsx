@@ -1,137 +1,25 @@
 import { Tooltip } from '@base-ui/react/tooltip';
 import { AnimatePresence, motion } from 'motion/react';
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import type { BlobUploadItem, ChatPart } from '@/bridge/generated';
 import {
+  AttachmentSession,
   isTextPreviewableAttachment,
-  refreshPresignedBlobUrl,
   triggerAttachmentDownload,
   triggerAttachmentNativeOpen,
   useAttachmentPreviewStore,
 } from '@/design/attachmentPreview';
+import { BlobPhoto } from '@/design/BlobPhoto';
 import { cn } from '@/design/cn';
 import { resolveFileMeta } from '@/design/fileMeta';
 import { fileBasename, formatBytes } from '@/design/format';
 import { CheckIcon, CloseIcon, ExportIcon, FileVideoIcon, RefreshIcon } from '@/design/icons';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
+import { OriginalMedia } from '@/design/OriginalMedia';
 
 const TIME_DIVIDER_GAP_MS = 5 * 60 * 1000;
 const RING_RADIUS = 7.2;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
-
-export interface ResilientBlobImageProps {
-  blobId: string;
-  initialSrc?: string | null;
-  alt: string;
-  className?: string;
-  loading?: 'eager' | 'lazy';
-  onResolvedSrc?: (url: string) => void;
-  fallback?: ReactNode;
-}
-
-/**
- * Resilient `<img>` that transparently re-mints an expired short-lived `blob.presign` URL once
- * on load error (or on mount when opened without a pre-warmed URL).
- */
-export function ResilientBlobImage({
-  blobId,
-  initialSrc,
-  alt,
-  className,
-  loading = 'lazy',
-  onResolvedSrc,
-  fallback = null,
-}: ResilientBlobImageProps) {
-  const sourceKey = `${blobId}:${initialSrc ?? ''}`;
-  const [override, setOverride] = useState<{
-    key: string;
-    src: string | null;
-    failed: boolean;
-  } | null>(null);
-  const retriedKeyRef = useRef<string | null>(null);
-  const onResolvedRef = useRef(onResolvedSrc);
-  onResolvedRef.current = onResolvedSrc;
-
-  const activeOverride = override?.key === sourceKey ? override : null;
-  const src = activeOverride ? activeOverride.src : (initialSrc ?? null);
-  const failed = activeOverride ? activeOverride.failed : false;
-
-  useEffect(() => {
-    if (src || !blobId || failed || retriedKeyRef.current === sourceKey) return;
-    retriedKeyRef.current = sourceKey;
-    let cancelled = false;
-    void refreshPresignedBlobUrl(blobId, src).then((fresh) => {
-      if (cancelled) return;
-      setOverride({ key: sourceKey, src: fresh, failed: !fresh });
-      if (fresh) {
-        onResolvedRef.current?.(fresh);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [blobId, failed, sourceKey, src]);
-
-  function handleError() {
-    if (retriedKeyRef.current === sourceKey) {
-      setOverride({ key: sourceKey, src: null, failed: true });
-      return;
-    }
-    retriedKeyRef.current = sourceKey;
-    void refreshPresignedBlobUrl(blobId, src).then((fresh) => {
-      setOverride({ key: sourceKey, src: fresh, failed: !fresh });
-      if (fresh) {
-        onResolvedRef.current?.(fresh);
-      }
-    });
-  }
-
-  if (failed || !blobId) {
-    return <>{fallback}</>;
-  }
-  if (!src) {
-    return null;
-  }
-
-  return <img src={src} alt={alt} loading={loading} onError={handleError} className={className} />;
-}
-
-function ResilientBlobVideo({
-  blobId,
-  initialSrc,
-  className,
-}: {
-  blobId: string;
-  initialSrc: string;
-  className?: string;
-}) {
-  const sourceKey = `${blobId}:${initialSrc}`;
-  const [override, setOverride] = useState<{ key: string; src: string } | null>(null);
-  const retriedKeyRef = useRef<string | null>(null);
-  const src = override?.key === sourceKey ? override.src : initialSrc;
-
-  function handleError() {
-    if (retriedKeyRef.current === sourceKey) return;
-    retriedKeyRef.current = sourceKey;
-    void refreshPresignedBlobUrl(blobId, src).then((fresh) => {
-      if (fresh) {
-        setOverride({ key: sourceKey, src: fresh });
-      }
-    });
-  }
-
-  return (
-    // biome-ignore lint/a11y/useMediaCaption: user-uploaded personal video attachments have no caption track
-    <video
-      src={src}
-      controls
-      preload="metadata"
-      playsInline
-      onError={handleError}
-      className={className}
-    />
-  );
-}
 
 export type AttachmentChatPart = Extract<ChatPart, { type: 'attachment' }>;
 
@@ -263,28 +151,15 @@ export function shouldShowTimeDivider(
   return !isSameCalendarDay(new Date(prevTimestampMs), new Date(currentTimestampMs));
 }
 
-export interface AttachmentFileCardProps {
-  /** Display filename (or path basename). */
+interface AttachmentFileCardProps {
+  session: string;
   name: string;
-  /** Optional MIME hint when filename lacks a known extension. */
-  mime?: string | null;
-  /** Content-addressed server blob ID when rendered in message history (enables preview & download). */
+  mime: string;
   blobId: string;
-  /** Optional presigned URL hint (used by image Lightbox when hydrating from generic card). */
-  presignedUrl?: string | null;
 }
 
-function MessageBlobFileCard({
-  blobId,
-  displayName,
-  mime,
-  presignedUrl,
-}: {
-  blobId: string;
-  displayName: string;
-  mime?: string | null;
-  presignedUrl?: string | null;
-}) {
+function AttachmentFileCard({ session, name, mime, blobId }: AttachmentFileCardProps) {
+  const displayName = fileBasename(name);
   const openPreview = useAttachmentPreviewStore((s) => s.openPreview);
   const meta = resolveFileMeta(displayName, mime);
   const Icon = meta.Icon;
@@ -308,21 +183,21 @@ function MessageBlobFileCard({
         blobId,
         name: displayName,
         mime: mime ?? 'text/plain',
-        presignedUrl,
+        session,
         kind: 'text',
       });
       return;
     }
     if (opening) return;
     setOpening(true);
-    await triggerAttachmentNativeOpen({ blobId, name: displayName, mime });
+    await triggerAttachmentNativeOpen({ session, blobId, name: displayName, mime });
     setOpening(false);
   }
 
   async function handleDownloadClick() {
     if (downloading) return;
     setDownloading(true);
-    const ok = await triggerAttachmentDownload({ blobId, name: displayName, mime });
+    const ok = await triggerAttachmentDownload({ session, blobId, name: displayName, mime });
     setDownloading(false);
     if (ok) {
       setJustSaved(true);
@@ -383,19 +258,6 @@ function MessageBlobFileCard({
         )}
       </motion.button>
     </div>
-  );
-}
-
-/** Unified persisted file-type attachment card used across chat and Bot message streams. */
-export function AttachmentFileCard({ name, mime, blobId, presignedUrl }: AttachmentFileCardProps) {
-  const displayName = fileBasename(name);
-  return (
-    <MessageBlobFileCard
-      blobId={blobId}
-      displayName={displayName}
-      mime={mime}
-      presignedUrl={presignedUrl}
-    />
   );
 }
 
@@ -706,24 +568,26 @@ export function MessageAttachmentGroup({
 }: MessageAttachmentGroupProps) {
   const openPreview = useAttachmentPreviewStore((s) => s.openPreview);
 
-  if (parts.length === 0) return null;
+  const session = useContext(AttachmentSession);
+  if (!session || parts.length === 0) return null;
 
   type Occurrence = AttachmentChatPart & { position: number };
-  const images: (Occurrence & { presignedUrl: string })[] = [];
-  const videos: (Occurrence & { presignedUrl: string })[] = [];
+  const images: Occurrence[] = [];
+  const videos: Occurrence[] = [];
   const files: Occurrence[] = [];
 
   for (const [position, part] of parts.entries()) {
-    if (part.mime.startsWith('image/') && part.presignedUrl) {
-      images.push({ ...part, position, presignedUrl: part.presignedUrl });
-    } else if (part.mime.startsWith('video/') && part.presignedUrl) {
-      videos.push({ ...part, position, presignedUrl: part.presignedUrl });
+    const mime = part.mime.trim().toLowerCase();
+    if (mime.startsWith('image/')) {
+      images.push({ ...part, position });
+    } else if (mime.startsWith('video/')) {
+      videos.push({ ...part, position });
     } else {
       files.push({ ...part, position });
     }
   }
 
-  const singleImage = images.length === 1 ? (images[0] ?? null) : null;
+  const singleImage = images.length === 1;
 
   return (
     <div
@@ -732,68 +596,51 @@ export function MessageAttachmentGroup({
         align === 'end' ? 'items-end' : 'items-start',
       )}
     >
-      {singleImage ? (
-        <button
-          key={`${msgId}-img-${singleImage.position}-${singleImage.blobId}`}
-          type="button"
-          aria-label={`预览 ${singleImage.name ?? '图片'}`}
-          onClick={() =>
-            openPreview({
-              blobId: singleImage.blobId,
-              name: singleImage.name ?? '图片',
-              mime: singleImage.mime,
-              presignedUrl: singleImage.presignedUrl,
-              kind: 'image',
-            })
-          }
-          className="block cursor-pointer overflow-hidden rounded-md shadow-float transition-opacity outline-none hover:opacity-92"
-        >
-          <ResilientBlobImage
-            blobId={singleImage.blobId}
-            initialSrc={singleImage.presignedUrl}
-            alt={singleImage.name ?? 'attachment'}
-            loading="lazy"
-            className="max-h-56 max-w-64 rounded-md object-cover"
-          />
-        </button>
-      ) : null}
-
-      {images.length > 1 ? (
-        <div className="grid max-w-72 grid-cols-2 gap-1.5">
-          {images.map((img) => (
+      {images.length > 0 && (
+        <div className={singleImage ? 'max-w-full' : 'grid max-w-72 grid-cols-2 gap-1.5'}>
+          {images.map((image) => (
             <button
-              key={`${msgId}-img-${img.position}-${img.blobId}`}
+              key={`${session}-${msgId}-img-${image.position}-${image.blobId}`}
               type="button"
-              aria-label={`预览 ${img.name ?? '图片'}`}
-              onClick={() =>
+              aria-label={`预览 ${image.name ?? '图片'}`}
+              onClick={(event) => {
+                const thumbnail = event.currentTarget.querySelector('img');
                 openPreview({
-                  blobId: img.blobId,
-                  name: img.name ?? '图片',
-                  mime: img.mime,
-                  presignedUrl: img.presignedUrl,
+                  session,
+                  blobId: image.blobId,
+                  name: image.name ?? '图片',
+                  mime: image.mime,
+                  presignedUrl: image.presignedUrl,
+                  thumbnail: thumbnail?.naturalWidth ? thumbnail.currentSrc : undefined,
                   kind: 'image',
-                })
-              }
-              className="block cursor-pointer overflow-hidden rounded-md shadow-float transition-opacity outline-none hover:opacity-92"
+                });
+              }}
+              className={cn(
+                'relative block max-w-full cursor-pointer overflow-hidden rounded-md bg-wash shadow-float transition-opacity outline-none hover:opacity-92',
+                singleImage ? 'h-44 w-60' : 'size-32',
+              )}
             >
-              <ResilientBlobImage
-                blobId={img.blobId}
-                initialSrc={img.presignedUrl}
-                alt={img.name ?? 'attachment'}
-                loading="lazy"
-                className="h-32 w-32 rounded-md object-cover"
+              <BlobPhoto
+                session={session}
+                blobId={image.blobId}
+                name={image.name ?? '图片'}
+                size="thumbnail"
               />
             </button>
           ))}
         </div>
-      ) : null}
+      )}
 
       {videos.map((vid) => (
         <div
           key={`${msgId}-vid-${vid.position}-${vid.blobId}`}
           className={cn('flex max-w-full flex-col gap-1', align === 'end' && 'items-end')}
         >
-          <ResilientBlobVideo
+          <OriginalMedia
+            key={JSON.stringify([session, vid.blobId, vid.presignedUrl])}
+            session={session}
+            name={vid.name ?? '视频'}
+            kind="video"
             blobId={vid.blobId}
             initialSrc={vid.presignedUrl}
             className="max-h-56 max-w-full rounded-md bg-wash shadow-float"
@@ -802,6 +649,7 @@ export function MessageAttachmentGroup({
             type="button"
             onClick={() =>
               void triggerAttachmentDownload({
+                session,
                 blobId: vid.blobId,
                 name: vid.name,
                 mime: vid.mime,
@@ -824,7 +672,7 @@ export function MessageAttachmentGroup({
               blobId={file.blobId}
               name={file.name ?? file.blobId.slice(0, 14)}
               mime={file.mime}
-              presignedUrl={file.presignedUrl}
+              session={session}
             />
           ))}
         </div>

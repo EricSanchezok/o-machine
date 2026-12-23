@@ -1,16 +1,20 @@
+import { createContext } from 'react';
 import { toast } from 'sonner';
 import { create } from 'zustand';
 import { formatBridgeError, homieBridge, isTauriRuntime } from '@/bridge/client';
 import { resolveFileMeta } from '@/design/fileMeta';
 
+export const AttachmentSession = createContext<string | undefined>(undefined);
+
 export type AttachmentPreviewKind = 'text' | 'image';
 
 export interface AttachmentPreviewTarget {
-  session?: string;
+  session: string;
   blobId: string;
   name: string;
   mime: string;
   presignedUrl?: string | null;
+  thumbnail?: string;
   kind: AttachmentPreviewKind;
 }
 
@@ -41,21 +45,22 @@ export function clearAttachmentSession(): void {
 
 /** Deduplicate one-shot media retries while keeping local grants from different sessions apart. */
 export function refreshPresignedBlobUrl(
+  session: string,
   blobId: string,
   src?: string | null,
 ): Promise<string | null> {
-  if (!isTauriRuntime() || !blobId) return Promise.resolve(null);
+  if (!isTauriRuntime() || !session || !blobId) return Promise.resolve(null);
   let previousLocalHandle: string | undefined;
   if (src?.startsWith('om-blob://') || src?.startsWith('http://om-blob.localhost/')) {
     previousLocalHandle = new URL(src).searchParams.get('handle') ?? undefined;
     if (!previousLocalHandle) return Promise.resolve(null);
   }
-  const key = `${blobId}:${previousLocalHandle ?? ''}`;
+  const key = `${session}:${blobId}:${previousLocalHandle ?? ''}`;
   const existing = inFlightRefreshes.get(key);
   if (existing) return existing;
 
   const request: Promise<string | null> = homieBridge
-    .presignBlob({ blobId, forceRefresh: true, previousLocalHandle })
+    .presignBlob({ session, blobId, forceRefresh: true, previousLocalHandle })
     .then((res) => (inFlightRefreshes.get(key) === request ? res.presignedUrl : null))
     .catch(() => null)
     .finally(() => {
@@ -75,7 +80,7 @@ export function isTextPreviewableAttachment(name: string, mime?: string | null):
 
 /** Downloads a server blob directly into the user's configured download folder with a Finder reveal action. */
 export async function triggerAttachmentDownload(input: {
-  session?: string;
+  session: string;
   blobId: string;
   name?: string | null;
   mime?: string | null;
@@ -106,7 +111,7 @@ export async function triggerAttachmentDownload(input: {
 
 /** Materializes a server blob in Homie's cache and opens it with the OS default application. */
 export async function triggerAttachmentNativeOpen(input: {
-  session?: string;
+  session: string;
   blobId: string;
   name?: string | null;
   mime?: string | null;

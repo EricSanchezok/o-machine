@@ -8,7 +8,7 @@
 //! [`render_typescript_bindings`] deterministically generates `apps/homie/web/src/bridge/generated/`,
 //! enforced by `tests/unit/ts_bindings_parity.rs` to eliminate Rust ↔ TypeScript drift.
 
-mod attachments;
+pub mod attachments;
 pub mod avatar;
 pub mod blob;
 pub mod bot;
@@ -28,8 +28,7 @@ use std::fmt::Write as _;
 use ts_rs::{Config, TS};
 
 pub use attachments::{
-    AttachmentPage, AttachmentQuery, AttachmentReference, BlobPreviewInput, ConversationAttachment,
-    PreviewSize,
+    AttachmentPage, AttachmentQuery, AttachmentReference, ConversationAttachment,
 };
 pub use avatar::{
     AvatarBotIndicator, AvatarBotStatus, AvatarCue, AvatarCueKind, AvatarGaze, AvatarIntent,
@@ -38,9 +37,9 @@ pub use avatar::{
 };
 pub use blob::{
     BlobDownloadInput, BlobDownloadOutput, BlobOpenNativeInput, BlobOpenNativeOutput,
-    BlobPresignInput, BlobPresignOutput, BlobReadTextInput, BlobReadTextOutput,
+    BlobPresignInput, BlobPresignOutput, BlobPreviewInput, BlobReadTextInput, BlobReadTextOutput,
     BlobStageUploadsInput, BlobUploadItem, BlobUploadStage, DEFAULT_BLOB_TEXT_PREVIEW_MAX_BYTES,
-    MAX_BLOB_TEXT_PREVIEW_BYTES,
+    MAX_BLOB_TEXT_PREVIEW_BYTES, PreviewSize,
 };
 pub use bot::{
     BotCapabilityGroupItem, BotDetail, BotHistoryInput, BotMountedScope, BotPatchInput,
@@ -263,8 +262,6 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_decl::<AttachmentReference>(&mut out, cfg);
     push_decl::<ConversationAttachment>(&mut out, cfg);
     push_decl::<AttachmentPage>(&mut out, cfg);
-    push_decl::<PreviewSize>(&mut out, cfg);
-    push_decl::<BlobPreviewInput>(&mut out, cfg);
 
     // Domain 3: bot
     push_bot_contracts(&mut out, cfg);
@@ -336,6 +333,8 @@ fn render_contracts_ts(cfg: &Config) -> String {
     push_oracle_contracts(&mut out, cfg);
 
     // Domain 11: blob
+    push_decl::<PreviewSize>(&mut out, cfg);
+    push_decl::<BlobPreviewInput>(&mut out, cfg);
     push_decl::<BlobUploadStage>(&mut out, cfg);
     push_decl::<BlobUploadItem>(&mut out, cfg);
     push_decl::<BlobStageUploadsInput>(&mut out, cfg);

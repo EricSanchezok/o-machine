@@ -618,7 +618,7 @@ export interface MessageStreamProps {
 
 export function MessageStream({ onReply, ref }: MessageStreamProps) {
   const hydrated = useHomieStore((s) => s.hydrated);
-  const panelOpen = useHomieStore((s) => s.panelOpen);
+  const panelFrontmost = useHomieStore((s) => s.panelFrontmost);
   const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const messages = useHomieStore((s) => s.chat.messages);
   const activity = useHomieStore((s) => s.chat.activity);
@@ -648,7 +648,7 @@ export function MessageStream({ onReply, ref }: MessageStreamProps) {
     return map;
   }, [messages]);
 
-  const liveVisible = hydrated && panelOpen;
+  const liveVisible = hydrated && panelFrontmost;
   if (prevMachineRef.current !== activeMachine) {
     prevMachineRef.current = activeMachine;
     settledIdsRef.current = new Set(messages.map((m) => m.id));

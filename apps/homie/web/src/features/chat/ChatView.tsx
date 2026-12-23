@@ -26,15 +26,17 @@ function messagePreviewText(msg: ChatMessage): string {
 
 export function ChatView() {
   const hydrated = useHomieStore((s) => s.hydrated);
-  const panelOpen = useHomieStore((s) => s.panelOpen);
+  const panelFrontmost = useHomieStore((s) => s.panelFrontmost);
   const connection = useHomieStore((s) => s.machine.connection);
   const activeMachine = useHomieStore((s) => s.machine.activeMachine);
+  const session = useHomieStore((s) => s.machine.session);
   const msgCount = useHomieStore((s) => s.chat.messages.length);
   const unreadCount = useHomieStore((s) => s.avatar.unreadCount);
   const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
 
   const canBrowse = useHomieStore(
     (s) =>
+      s.machine.session !== undefined &&
       s.machine.connection === 'connected' &&
       s.machine.machines.some((m) => m.active && m.planes.control),
   );
@@ -57,23 +59,23 @@ export function ChatView() {
   }, [activeMachine]);
 
   useEffect(() => {
-    if (!canBrowse || !panelOpen) setLibraryOpen(false);
-  }, [canBrowse, panelOpen]);
+    if (!canBrowse) setLibraryOpen(false);
+  }, [canBrowse]);
 
   // Clear pending Pet unread indicator ONLY when Panel is actually focused and viewing Chat.
   useEffect(() => {
-    if (panelOpen && unreadCount > 0 && document.hasFocus()) {
+    if (panelFrontmost && unreadCount > 0 && document.hasFocus()) {
       void dismissAvatarBubble();
     }
     function handleWindowFocus() {
       const state = useHomieStore.getState();
-      if (state.panelOpen && state.avatar.unreadCount > 0) {
+      if (state.panelFrontmost && state.avatar.unreadCount > 0) {
         void state.dismissAvatarBubble();
       }
     }
     window.addEventListener('focus', handleWindowFocus);
     return () => window.removeEventListener('focus', handleWindowFocus);
-  }, [panelOpen, unreadCount, dismissAvatarBubble]);
+  }, [panelFrontmost, unreadCount, dismissAvatarBubble]);
 
   // Bind Cmd/Ctrl+F inside Chat to open borderless inline timeline search.
   // Listen in capture phase so Escape consumes the keystroke before PanelSurface's hide handler.
@@ -206,9 +208,10 @@ export function ChatView() {
         onClearReplyTarget={handleClearReply}
         onOpenLibrary={canBrowse ? () => setLibraryOpen(true) : undefined}
       />
-      {libraryOpen && panelOpen && canBrowse && (
+      {libraryOpen && session && canBrowse && (
         <AttachmentLibrary
-          key={activeMachine}
+          key={session}
+          session={session}
           close={() => setLibraryOpen(false)}
           locate={(eventId) => stream.current?.locate(eventId) ?? false}
         />

@@ -4,7 +4,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { homieBridge } from '@/bridge/client';
 import { type PanelTabId, useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
-import { useAttachmentPreviewStore } from '@/design/attachmentPreview';
+import { AttachmentSession, useAttachmentPreviewStore } from '@/design/attachmentPreview';
 import { ErrorBoundary } from '@/design/ErrorBoundary';
 import { DarkThemeIcon, DndIcon, IconContext, LightThemeIcon, SkinIcon } from '@/design/icons';
 import { VIEW_VARIANTS } from '@/design/motion';
@@ -92,6 +92,7 @@ export function PanelSurface() {
   const panelSkin = useHomieStore((s) => s.settings.preferences.panelSkin);
   const dnd = useHomieStore((s) => s.settings.preferences.dnd);
   const patchSettings = useHomieStore((s) => s.patchSettings);
+  const session = useHomieStore((s) => s.machine.session);
   const hasAttachmentPreview = useAttachmentPreviewStore((s) => s.active !== null);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
@@ -305,7 +306,9 @@ export function PanelSurface() {
                       }
                       fallbackActionLabel="返回对话"
                     >
-                      {renderTabView(activeTab)}
+                      <AttachmentSession value={session}>
+                        {renderTabView(activeTab)}
+                      </AttachmentSession>
                     </ErrorBoundary>
                   </motion.div>
                 </AnimatePresence>

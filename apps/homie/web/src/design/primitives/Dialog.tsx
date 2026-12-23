@@ -15,8 +15,8 @@ export interface DialogProps {
   footer?: ReactNode;
   /** `modal` renders centered; `sheet` slides cleanly from the right edge of Panel. */
   variant?: 'modal' | 'sheet';
-  /** `elevated` lifts backdrop & popup cleanly above an open sheet (e.g. media lightbox). */
   onKeyDownCapture?: KeyboardEventHandler<HTMLDivElement>;
+  /** `elevated` lifts backdrop & popup cleanly above an open sheet (e.g. media lightbox). */
   layer?: 'default' | 'elevated';
   className?: string;
 }

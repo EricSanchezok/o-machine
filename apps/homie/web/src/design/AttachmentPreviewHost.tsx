@@ -8,12 +8,13 @@ import {
   triggerAttachmentNativeOpen,
   useAttachmentPreviewStore,
 } from '@/design/attachmentPreview';
+import { BlobPhoto } from '@/design/BlobPhoto';
 import { useCopyFeedback } from '@/design/clipboard';
 import { resolveFileMeta } from '@/design/fileMeta';
 import { formatBytes } from '@/design/format';
 import { CheckIcon, CloseIcon, CopyIcon, ExportIcon, ExternalLinkIcon } from '@/design/icons';
 import { Markdown } from '@/design/Markdown';
-import { ResilientBlobImage } from '@/design/MessageAttachments';
+import { OriginalMedia } from '@/design/OriginalMedia';
 import { Button, Dialog, IconButton, SegmentedTabs, Skeleton } from '@/design/primitives';
 
 type DocumentViewMode = 'rendered' | 'source';
@@ -438,6 +439,7 @@ function ImageLightbox({
   target: AttachmentPreviewTarget;
   onClose: () => void;
 }) {
+  const [original, setOriginal] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [openingNative, setOpeningNative] = useState(false);
 
@@ -480,6 +482,11 @@ function ImageLightbox({
               {target.name}
             </BaseDialog.Title>
             <div className="flex items-center gap-1">
+              {!original && (
+                <Button size="sm" variant="ghost" onClick={() => setOriginal(true)}>
+                  原图
+                </Button>
+              )}
               <Button
                 size="sm"
                 variant="ghost"
@@ -504,19 +511,25 @@ function ImageLightbox({
             </div>
           </div>
 
-          <div className="flex min-h-0 flex-1 items-center justify-center">
-            <ResilientBlobImage
-              blobId={target.blobId}
-              initialSrc={target.presignedUrl}
-              alt={target.name}
-              loading="eager"
-              className="pointer-events-auto max-h-[calc(100vh-120px)] max-w-[calc(100vw-64px)] rounded-md object-contain shadow-popover"
-              fallback={
-                <div className="pointer-events-auto rounded-md bg-elevated px-6 py-4 text-xs text-muted shadow-popover">
-                  图片预览暂不可用，请点击上方「系统打开」或「下载」查看
-                </div>
-              }
-            />
+          <div className="pointer-events-auto relative flex min-h-0 w-full flex-1 items-center justify-center">
+            {original ? (
+              <OriginalMedia
+                session={target.session}
+                blobId={target.blobId}
+                initialSrc={target.presignedUrl}
+                name={target.name}
+                kind="image"
+                className="max-h-full max-w-full rounded-md object-contain shadow-popover"
+              />
+            ) : (
+              <BlobPhoto
+                session={target.session}
+                blobId={target.blobId}
+                name={target.name}
+                thumbnail={target.thumbnail}
+                size="viewer"
+              />
+            )}
           </div>
         </BaseDialog.Popup>
       </BaseDialog.Portal>
@@ -534,7 +547,7 @@ export default function AttachmentPreviewHost() {
 
   if (!active) return null;
   if (active.kind === 'image') {
-    return <ImageLightbox target={active} onClose={closePreview} />;
+    return <ImageLightbox key={active.blobId} target={active} onClose={closePreview} />;
   }
   return <TextPreviewSheet target={active} onClose={closePreview} />;
 }

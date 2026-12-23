@@ -1,15 +1,16 @@
 import { useRef, useState } from 'react';
 import type { ConversationAttachment } from '@/bridge/generated';
+import { BlobPhoto } from '@/design/BlobPhoto';
 import { cn } from '@/design/cn';
 import { resolveFileMeta } from '@/design/fileMeta';
 import { fileBasename, formatDateTime } from '@/design/format';
 import { SearchIcon } from '@/design/icons';
 import { Button, Dialog, FilterChips, Input } from '@/design/primitives';
 import { LibraryDetail } from './LibraryDetail';
-import { LibraryPhoto } from './LibraryPhoto';
 import { filters, type LibraryFilter, useAttachmentSearch } from './useAttachmentSearch';
 
 interface LibraryProps {
+  session: string;
   close: () => void;
   locate: (eventId: number) => boolean;
 }
@@ -59,7 +60,11 @@ function LibraryResults({
   search,
   ...props
 }: LibraryProps & { filter: LibraryFilter; search: string }) {
-  const { items, next, pending, failed, loadMore } = useAttachmentSearch(filter, search);
+  const { items, next, pending, failed, loadMore } = useAttachmentSearch(
+    props.session,
+    filter,
+    search,
+  );
   const [selected, setSelected] = useState<ConversationAttachment>();
   const [thumbnail, setThumbnail] = useState<string>();
   const tiles = useRef(new Map<ConversationAttachment, HTMLButtonElement>());
@@ -102,7 +107,12 @@ function LibraryResults({
               )}
             >
               {category === 'photo' ? (
-                <LibraryPhoto reference={reference} size="thumbnail" />
+                <BlobPhoto
+                  session={reference.session}
+                  blobId={reference.blobId}
+                  name={filename}
+                  size="thumbnail"
+                />
               ) : (
                 <>
                   <span

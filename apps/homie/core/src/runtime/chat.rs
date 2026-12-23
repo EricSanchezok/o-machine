@@ -656,15 +656,14 @@ impl ChatState {
         (!compact.is_empty()).then_some(compact)
     }
 
-    pub(super) fn clear_local_attachment_urls(&mut self) {
-        self.presign_cache
-            .retain(|_, entry| !super::blob::is_local_attachment_url(&entry.url));
+    pub(super) fn clear_attachment_urls(&mut self) {
+        self.presign_cache.clear();
         for message in self
             .committed
             .values_mut()
             .chain(self.pending.iter_mut().map(|p| &mut p.message))
         {
-            super::blob::clear_local_attachment_urls(&mut message.parts);
+            super::blob::clear_attachment_urls(&mut message.parts);
         }
     }
 

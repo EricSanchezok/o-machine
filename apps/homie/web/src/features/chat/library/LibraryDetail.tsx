@@ -9,6 +9,7 @@ import {
   triggerAttachmentNativeOpen,
   useAttachmentPreviewStore,
 } from '@/design/attachmentPreview';
+import { BlobPhoto } from '@/design/BlobPhoto';
 import { cn } from '@/design/cn';
 import { resolveFileMeta } from '@/design/fileMeta';
 import { fileBasename, formatDateTime } from '@/design/format';
@@ -20,7 +21,6 @@ import {
   PlusIcon,
 } from '@/design/icons';
 import { Button, Dialog, IconButton } from '@/design/primitives';
-import { LibraryPhoto } from './LibraryPhoto';
 
 interface DetailProps {
   item: ConversationAttachment;
@@ -185,9 +185,11 @@ export function LibraryDetail({
       ) : photo ? (
         <>
           <div className="relative h-[min(55vh,420px)] overflow-hidden rounded-md">
-            <LibraryPhoto
+            <BlobPhoto
               key={`${reference.eventId}/${reference.partIndex}`}
-              reference={reference}
+              session={reference.session}
+              blobId={reference.blobId}
+              name={filename}
               size="viewer"
               thumbnail={thumbnail}
             />

@@ -78,6 +78,7 @@ const MAX_APPROVED_DOWNLOAD_DIRS: usize = 64;
 
 #[derive(Debug)]
 pub(crate) struct RuntimeState {
+    session_generation: Option<u64>,
     pub(crate) connection: ConnectionState,
     pub(crate) transport: Option<MachineConnectionTransport>,
     pub(crate) active_machine: Option<String>,
@@ -105,6 +106,9 @@ pub(crate) struct RuntimeState {
 impl RuntimeState {
     pub(crate) fn machine_snapshot(&self) -> MachineSnapshot {
         MachineSnapshot {
+            session: self
+                .session_generation
+                .map(|generation| generation.to_string()),
             connection: self.connection,
             transport: self.transport,
             active_machine: self.active_machine.clone(),
@@ -171,6 +175,7 @@ impl RuntimeState {
     }
 
     pub(crate) fn clear_session_projections(&mut self) {
+        self.session_generation = None;
         self.transport = None;
         self.chat.reset();
         self.bots.reset();
@@ -256,7 +261,7 @@ impl SharedRuntime {
             let mut guard = self.write_state();
             let mut changed = false;
             for entry in guard.blob_uploads.values_mut() {
-                if entry.session_gen == current_session_gen {
+                if entry.session_gen >= current_session_gen {
                     continue;
                 }
                 let old_cancel =
@@ -492,6 +497,7 @@ impl HomieRuntime {
         let shared = Arc::new(SharedRuntime {
             store,
             state: RwLock::new(RuntimeState {
+                session_generation: None,
                 connection,
                 transport: None,
                 active_machine,
@@ -601,6 +607,7 @@ impl HomieRuntime {
             let (machine_snap, avatar_snap) = {
                 let mut guard = self.shared.write_state();
                 guard.workspace_state = ws_state.clone();
+                guard.session_generation = None;
                 if guard.active_machine.is_some() {
                     guard.connection = ConnectionState::Offline;
                 }
@@ -646,32 +653,51 @@ impl HomieRuntime {
         loaded: &LoadedMachine,
         initial_since_id: u64,
     ) -> Result<()> {
-        let generation = self.shared.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.shared.next_bot_open_gen();
-        self.shared.stop_active_bot_stream();
+        // Failed setup must leave the working session intact. A competing
+        // switch or disconnect invalidates this attempt before publication.
+        let current = self.shared.session_gen.load(Ordering::Acquire);
+        let generation = current + 1;
         let (new_session, data_rx) = prepare_session(&self.shared, loaded, generation)?;
         let (active, machines) = self.shared.store.list_machine_summaries()?;
-
-        let previous = self
-            .shared
-            .session
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(new_session.clone());
+        if active.as_deref() != Some(loaded.name.as_str()) {
+            return Err(HomieError::NotConnected);
+        }
+        let previous = {
+            let mut slot = self
+                .shared
+                .session
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.shared
+                .session_gen
+                .compare_exchange(current, generation, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| HomieError::NotConnected)?;
+            slot.replace(new_session.clone())
+        };
+        let _ = self.shared.next_bot_open_gen();
+        self.shared.stop_active_bot_stream();
         if let Some(old) = previous {
             old.cancel.cancel();
             self.shared
                 .fail_prior_session_blob_uploads(generation, "会话已重连，请点击重试重新上传附件");
         }
 
-        let (machine_snap, avatar_snap) = {
+        let (machine_snap, avatar_snap, retained_chat, retained_thread) = {
             let mut guard = self.shared.write_state();
-            // A manual reconnect retains history but replaces the WebView grant table.
-            guard.chat.clear_local_attachment_urls();
-            if let Some(thread) = guard.bots.active_open_thread_mut() {
-                thread.clear_local_attachment_urls();
+            if !self.shared.is_current_session(generation) {
+                return Err(HomieError::NotConnected);
             }
+            // Publish retained history without stale tickets before background hydration.
+            let retained_chat = guard.session_generation.is_some().then(|| {
+                guard.chat.clear_attachment_urls();
+                guard.chat.snapshot()
+            });
+            let retained_thread = guard.bots.active_open_thread_mut().map(|thread| {
+                thread.clear_attachment_urls();
+                thread.snapshot()
+            });
             guard.active_machine = active;
+            guard.session_generation = Some(generation);
             guard.machines = machines;
             guard.connection = ConnectionState::Reconnecting;
             guard.transport = None;
@@ -679,9 +705,21 @@ impl HomieRuntime {
             guard
                 .chat
                 .set_self_source_id(Some(new_session.source_id.clone()));
-            (guard.machine_snapshot(), guard.avatar_intent())
+            (
+                guard.machine_snapshot(),
+                guard.avatar_intent(),
+                retained_chat,
+                retained_thread,
+            )
         };
         self.shared.emit(HomieEvent::MachineChanged(machine_snap));
+        if let Some(chat) = retained_chat {
+            self.shared.emit(HomieEvent::ChatChanged(chat));
+        }
+        if let Some(thread) = retained_thread {
+            self.shared
+                .emit(HomieEvent::BotThreadChanged(Some(Box::new(thread))));
+        }
         self.shared.emit(HomieEvent::AvatarChanged(avatar_snap));
 
         // Spawn background WS loops strictly AFTER publishing `Reconnecting` and installing

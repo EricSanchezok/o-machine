@@ -130,6 +130,7 @@ async fn local_media_retries_and_requests_cannot_follow_a_switch_or_reconnect() 
     assert_eq!(denied.status, 403);
     let (_, handle) = expired.split_once("?handle=").ok_or("missing handle")?;
     let mut retry = BlobPresignInput {
+        session: None,
         blob_id: format!("sha256:{}", "0".repeat(64)),
         force_refresh: true,
         previous_local_handle: Some(handle.to_owned()),
@@ -175,6 +176,7 @@ async fn local_media_retries_and_requests_cannot_follow_a_switch_or_reconnect() 
     retry.force_refresh = false;
     let fresh_b = runtime
         .presign_blob(&BlobPresignInput {
+            session: None,
             previous_local_handle: None,
             ..retry.clone()
         })
@@ -272,6 +274,7 @@ async fn preview_churn_cannot_evict_an_original_or_prevent_its_renewal() -> Test
         .ok_or("missing original handle")?;
     runtime
         .presign_blob(&BlobPresignInput {
+            session: None,
             blob_id: receipt.id.to_string(),
             force_refresh: true,
             previous_local_handle: Some(handle.into()),

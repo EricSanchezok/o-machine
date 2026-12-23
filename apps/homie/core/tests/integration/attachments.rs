@@ -4,7 +4,8 @@
 
 use o_machine_homie_core::contract::{
     AttachmentQuery, BlobDownloadInput, BlobOpenNativeInput, BlobPresignInput, BlobPreviewInput,
-    BlobReadTextInput, BlobUploadStage, ChatMessageRole, ChatPart, PreviewSize, SendMessageInput,
+    BlobReadTextInput, BlobUploadStage, ChatHistoryInput, ChatMessageRole, ChatPart, HomieEvent,
+    PreviewSize, SendMessageInput,
 };
 use proto::attachment::AttachmentCategory;
 use proto::control::{EventAppendRequest, EventAppendRole};
@@ -12,7 +13,7 @@ use proto::event::{BlobData, Part};
 
 use crate::{
     TestResult,
-    harness::{HomieTestRig, ScriptedStep, text_turn, wait_for_connected},
+    harness::{HomieTestRig, ScriptedStep, text_turn, wait_for_connected, wait_for_event},
 };
 
 async fn append(rig: &HomieTestRig, channel: &str, parts: Vec<Part>) -> TestResult<u64> {
@@ -170,8 +171,36 @@ async fn reconnect_revokes_cached_native_files_and_pending_draft_actions() -> Te
     let cached = runtime.prepare_native_blob_file(&open).await?;
     assert_eq!(std::fs::read_to_string(cached.opened_path)?, "route");
     let stale = runtime.stage_history_attachment(reference).await?;
-    runtime.reconnect_machine()?;
+    let mut sign = BlobPresignInput {
+        session: runtime.machine_snapshot().session,
+        blob_id: reference.blob_id.clone(),
+        force_refresh: false,
+        previous_local_handle: None,
+    };
+    assert_eq!(sign.session, query.session);
+    runtime
+        .load_history(&ChatHistoryInput {
+            before_id: Some(reference.event_id.parse::<u64>()? + 1),
+            limit: Some(1),
+        })
+        .await?;
+    let old_url = runtime.presign_blob(&sign).await?.presigned_url;
+    let mut events = rx.resubscribe();
+    let reconnect = runtime.reconnect_machine()?;
+    assert_ne!(sign.session, reconnect.session);
+    assert!(
+        runtime.presign_blob(&sign).await.is_err(),
+        "stale direct requests must fail before a cache hit or an HTTP read"
+    );
+    wait_for_event(&mut events, "republished channel without stale tickets", |event| {
+        let HomieEvent::ChatChanged(chat) = event else { return false };
+        chat.messages.iter().flat_map(|message| &message.parts).any(|part| {
+            matches!(part, ChatPart::Attachment { blob_id, presigned_url: None, .. } if *blob_id == sign.blob_id)
+        })
+    }).await?;
     wait_for_connected(&runtime, &mut rx).await?;
+    sign.session = reconnect.session;
+    assert_ne!(runtime.presign_blob(&sign).await?.presigned_url, old_url);
     assert!(runtime.chat_attachments(&query).await.is_err());
     assert!(runtime.stage_history_attachment(reference).await.is_err());
     assert!(runtime.chat_attachment_source(reference).await.is_err());
@@ -231,6 +260,7 @@ async fn preview_handles_cannot_be_promoted_or_reused_after_reconnect() -> TestR
         assert!(
             runtime
                 .presign_blob(&BlobPresignInput {
+                    session: None,
                     blob_id: input.blob_id.clone(),
                     force_refresh: true,
                     previous_local_handle: Some(handle.to_owned()),

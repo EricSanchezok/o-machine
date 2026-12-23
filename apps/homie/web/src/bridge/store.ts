@@ -63,7 +63,7 @@ const MAX_RECENT_EXTENSION_SIGNALS = 64;
 interface HomieStoreState {
   surface: HomieSurfaceKind;
   hydrated: boolean;
-  panelOpen: boolean;
+  panelFrontmost: boolean;
   petOverlay: PetOverlayState;
   activeTab: PanelTabId;
   previousTab: PanelTabId;
@@ -182,6 +182,7 @@ function applyMachineUpdate(
     prev.machine.activeMachine !== null && prev.machine.activeMachine !== machine.activeMachine;
   if (
     switchedHost ||
+    prev.machine.session !== machine.session ||
     (prev.machine.connection === 'connected' && machine.connection !== 'connected')
   ) {
     clearAttachmentSession();
@@ -311,7 +312,7 @@ function appendExtensionSignal(
 export const useHomieStore = create<HomieStoreState>((set, get) => ({
   surface: 'panel',
   hydrated: false,
-  panelOpen: false,
+  panelFrontmost: false,
   petOverlay: DEFAULT_PET_OVERLAY,
   activeTab: 'chat',
   previousTab: 'chat',
@@ -379,7 +380,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         avatar,
         settings,
         petOverlay,
-        panelOpen: panelState.open,
+        panelFrontmost: panelState.open,
         blobUploads: indexBlobUploads(uploads),
       });
       return;
@@ -401,7 +402,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     set({
       surface,
       hydrated: true,
-      panelOpen: panelState.open,
+      panelFrontmost: panelState.open,
       machine,
       avatar,
       chat,
@@ -444,7 +445,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     if (surface === 'panel' || surface === 'pet-tray') {
       listenerPromises.push(
         homieBridge.onEvent<PanelWindowState>(HOMIE_EVENTS.WINDOW_PANEL_STATE, (state) => {
-          set({ panelOpen: state.open });
+          set({ panelFrontmost: state.open });
         }),
         homieBridge.onEvent<BlobUploadItem[]>(HOMIE_EVENTS.BLOB_UPLOADS_CHANGED, (uploads) => {
           set({ blobUploads: indexBlobUploads(uploads) });
@@ -556,8 +557,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   reconnectMachine: async () => {
     const machine = await homieBridge.reconnectMachine();
-    clearAttachmentSession();
-    set({ machine });
+    set((prev) => applyMachineUpdate(prev, machine));
     return machine;
   },
 
@@ -705,7 +705,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   togglePanel: async () => {
     const next = await homieBridge.togglePanel();
-    set({ panelOpen: next.open });
+    set({ panelFrontmost: next.open });
     return next.open;
   },
 
