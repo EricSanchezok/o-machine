@@ -35,6 +35,17 @@ const FORM: &str = r#"<!doctype html><title>Form</title>
 const SECOND: &str = r#"<!doctype html><title>Second</title>
 <button id="open" onclick="this.textContent = 'Wrong page'">Different action</button>"#;
 
+// Redirect during the wait, once PinchTab has acknowledged the initial click.
+// A modal opened inside the click handler can prevent that acknowledgment.
+const DIALOG_FORM: &str = r#"<!doctype html><title>Form</title>
+<button id="next" onclick="setTimeout(() => location.href = '/question', 650)">Continue</button>"#;
+const QUESTION: &str = r#"<!doctype html><title>Question</title><body>Question
+<script>
+  setTimeout(() => {
+    document.body.textContent = confirm("Continue?") ? "Accepted" : "Declined";
+  }, 100);
+</script></body>"#;
+
 #[tokio::test]
 #[ignore = "requires live PinchTab + Chromium (run with --ignored)"]
 async fn addressed_history_conditions_and_popups() -> TestResult {
@@ -42,6 +53,8 @@ async fn addressed_history_conditions_and_popups() -> TestResult {
         .route("/", get(|| async { Html(FORM) }))
         .route("/second", get(|| async { Html(SECOND) }))
         .route("/trace", get(|| async { "ok" }))
+        .route("/form", get(|| async { Html(DIALOG_FORM) }))
+        .route("/question", get(|| async { Html(QUESTION) }))
         .route(
             "/other",
             get(|| async { Html("<title>Other</title><button>Other tab</button>") }),
@@ -149,6 +162,47 @@ async fn check_navigation(sessions: &SessionManager, url: &str) -> TestResult {
     assert_ne!(popup.opened_tab_ids[0], other);
     assert_eq!(popup.tabs.len(), 3);
     assert_eq!(sessions.reap_actor(&bot.label()).await.len(), 3);
+    check_dialog_destination(sessions, &bot, url, &cancel).await
+}
+
+async fn check_dialog_destination(
+    sessions: &SessionManager,
+    bot: &Actor,
+    url: &str,
+    cancel: &CancelToken,
+) -> TestResult {
+    let tab = sessions
+        .open(
+            bot,
+            OpenRequest {
+                url: Some(format!("{url}form")),
+                ..Default::default()
+            },
+            cancel,
+        )
+        .await?
+        .tab_id
+        .ok_or("missing tab")?;
+    let request = serde_json::from_value(json!({"tab":tab,"steps":[
+        {"op":"click","selector":"#next"},
+        {"op":"wait","ms":1600},
+        {"op":"dialog","accept":true}
+    ]}))?;
+    let changed = sessions
+        .act(bot, request, None, cancel)
+        .await
+        .err()
+        .ok_or("responded on a different page")?;
+    assert_eq!(changed.code(), "navigation_changed", "{changed}");
+    assert!(
+        changed.to_string().contains("steps[2] (dialog)"),
+        "{changed}"
+    );
+    let dismiss = serde_json::from_value(json!({"tab":tab,"steps":[
+        {"op":"dialog","accept":false},
+        {"op":"wait","text":"Declined","ms":2500}
+    ]}))?;
+    sessions.act(bot, dismiss, None, cancel).await?;
     Ok(())
 }
 

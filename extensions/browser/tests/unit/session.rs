@@ -42,6 +42,8 @@ enum BackendFault {
     CancelDuringClick,
     CancelAfterClick,
     DialogBlocked,
+    RedirectDuringWait,
+    LoseTabListDuringWait,
 }
 
 #[derive(Default)]
@@ -320,6 +322,21 @@ impl BrowserBackend for MockBackend {
             && let Some((_, tab)) = st.tabs.get_mut(tab_id)
         {
             "https://github.com.evil.test/login".clone_into(&mut tab.url);
+        }
+        if matches!(step, ActStep::Wait { .. }) {
+            match st.fault {
+                Some(BackendFault::RedirectDuringWait) => {
+                    let (_, tab) = st
+                        .tabs
+                        .get_mut(tab_id)
+                        .ok_or_else(|| BrowserError::NotFound(tab_id.to_owned()))?;
+                    "https://example.org/next".clone_into(&mut tab.url);
+                }
+                Some(BackendFault::LoseTabListDuringWait) => {
+                    st.fault = Some(BackendFault::ListTabs);
+                }
+                _ => {}
+            }
         }
         st.recorded_actions.push(step.clone());
         if click

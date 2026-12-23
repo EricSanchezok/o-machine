@@ -136,6 +136,50 @@ async fn cancelled_input_preserves_progress_and_popup_ownership() -> TestResult 
 }
 
 #[tokio::test]
+async fn dialog_after_input_requires_the_same_observable_page() -> TestResult {
+    for (fault, click, code) in [
+        (None, true, "navigation_changed"),
+        (
+            Some(BackendFault::RedirectDuringWait),
+            false,
+            "navigation_changed",
+        ),
+        (
+            Some(BackendFault::LoseTabListDuringWait),
+            false,
+            "backend_failed",
+        ),
+    ] {
+        let tmp = tempdir()?;
+        let (manager, backend) = make_session(tmp.path(), BrowserLimits::default())?;
+        let bot = bot_actor("b_dialog_step")?;
+        let cancel = CancelToken::new();
+        open_page(&manager, &bot, &cancel).await?;
+        backend.lock_state().fault = fault;
+        backend.lock_state().redirect_to_phishing_on_click = click;
+        let first = if click {
+            json!({"op":"click","selector":"#start"})
+        } else {
+            json!({"op":"wait","ms":50})
+        };
+        let request = serde_json::from_value(
+            json!({"steps":[first,{"op":"dialog","accept":click},{"op":"press","key":"Enter"}]}),
+        )?;
+        let error = manager
+            .act(&bot, request, None, &cancel)
+            .await
+            .err()
+            .ok_or("dialog acted after a lost page check")?;
+        assert_eq!(backend.lock_state().recorded_actions.len(), 1);
+        assert_eq!(error.code(), code);
+        let detail = error.to_string();
+        assert!(detail.contains("steps[1] (dialog)"), "{detail}");
+        assert!(detail.contains("not sent"), "{detail}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_blocked_snapshot_identifies_the_dialog_page_without_trusting_a_later_navigation()
 -> TestResult {
     let tmp = tempdir()?;

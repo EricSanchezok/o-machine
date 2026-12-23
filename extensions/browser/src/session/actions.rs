@@ -322,7 +322,6 @@ impl SessionManager {
                     .await?;
                 Ok(ActionEffect::Completed)
             }
-            ActStep::Dialog { .. } => self.backend.action(tab_id, step, cancel).await,
             _ => {
                 self.verify_current_page(tab, step, cancel).await?;
                 self.backend.action(tab_id, step, cancel).await
@@ -337,8 +336,27 @@ impl SessionManager {
         cancel: &CancelToken,
     ) -> Result<()> {
         // Redirects can settle during a preceding wait, even after a successful dispatch.
-        let url = self.backend.tab_url(&tab.tab_id, cancel).await?;
-        if url != tab.url {
+        let same_page = if matches!(step, ActStep::Dialog { .. }) {
+            // A modal can block in-page reads. Check the fresh browser tab list
+            // instead, including after a click or wait in this same batch.
+            let tabs = self
+                .backend
+                .list_tabs(&tab.instance_id, cancel)
+                .await
+                .map_err(|error| BrowserError::Conflict {
+                    code: error.code().to_owned(),
+                    message: "Could not verify the page. The dialog response was not sent. Inspect the tab before continuing."
+                        .to_owned(),
+                })?;
+            let mut matching = tabs.iter().filter(|page| page.tab_id == tab.tab_id);
+            matching
+                .next()
+                .is_some_and(|page| !page.url.is_empty() && page.url == tab.url)
+                && matching.next().is_none()
+        } else {
+            self.backend.tab_url(&tab.tab_id, cancel).await? == tab.url
+        };
+        if !same_page {
             return Err(page_changed(step));
         }
         Ok(())
