@@ -134,10 +134,6 @@ async fn enroll_push_unauthorized_records_persistent_pairing_denial() -> TestRes
         let address = address.clone();
         let fingerprint = fingerprint.clone();
         with_responses(async move |connected| {
-            let mut foreground = host();
-            foreground.device.notifications_permitted = true;
-            connected.runtime.update_host(foreground).await?;
-
             let owner = connected.session.id().channel.source_id.as_str();
             let instance = connected.session.pairing_instance_id().await?;
             let secret = "A".repeat(43);
@@ -165,6 +161,22 @@ async fn enroll_push_unauthorized_records_persistent_pairing_denial() -> TestRes
                 serde_json::to_vec(&installation)?,
             );
 
+            // The active route also triggers a foreground heartbeat. Observe its
+            // directory lookup before scripting enrollment on the same Control
+            // URL. A pending route has no heartbeat.
+            let presence = if pending_only {
+                None
+            } else {
+                Some(connected.hold_reply(PATH_CONTROL, Reply::Reject(StatusCode::SERVICE_UNAVAILABLE))?)
+            };
+            let mut foreground = host();
+            foreground.device.notifications_permitted = true;
+            connected.runtime.update_host(foreground).await?;
+            if let Some(probe) = presence {
+                probe.arrived.await?;
+                let _ = probe.release.send(());
+            }
+
             queue_directory(&connected)?;
             connected.next_reply(
                 PATH_CONTROL,
@@ -173,6 +185,10 @@ async fn enroll_push_unauthorized_records_persistent_pairing_denial() -> TestRes
                     "payload": {"relay_origin": origin, "revision": 1, "active": 0, "paused": 0}
                 })),
             )?;
+            // Let the gateway verify the token, then verify the owner. The
+            // authenticated 401 belongs to push.register itself.
+            connected.next_reply(PATH_CONTROL, Reply::Forward)?;
+            queue_directory(&connected)?;
             connected.next_reply(PATH_CONTROL, Reply::Reject(StatusCode::UNAUTHORIZED))?;
 
             let result = connected
