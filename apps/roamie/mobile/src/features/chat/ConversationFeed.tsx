@@ -89,7 +89,7 @@ export const ConversationFeed = memo(function ConversationFeed({
     referenced,
     dismiss,
     highlight,
-    unmeasured,
+    onScrollToIndexFailed,
   } = navigation;
   const [headerHeight, setHeaderHeight] = useState<number>(size.action + space.regular);
   const [selection, setSelection] = useState<MessageSelection>();
@@ -210,7 +210,7 @@ export const ConversationFeed = memo(function ConversationFeed({
           data={newestFirst}
           keyExtractor={(item) => item.key}
           renderItem={renderRow}
-          onScrollToIndexFailed={unmeasured}
+          onScrollToIndexFailed={onScrollToIndexFailed}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
           showsVerticalScrollIndicator={false}

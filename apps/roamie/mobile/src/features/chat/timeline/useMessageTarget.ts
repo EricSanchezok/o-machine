@@ -19,6 +19,7 @@ import { useTheme } from '../../../design/Theme';
 import { size, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
 import type { ConversationRow } from './conversation';
+import { nextScrollAttempt, type ScrollProgress } from './messageScroll';
 import type { useConversationList } from './useConversationList';
 
 export function useMessageTarget(
@@ -34,6 +35,7 @@ export function useMessageTarget(
   const [highlight, setHighlight] = useState<string>();
   const frame = useRef<View>(null);
   const destination = useRef<View>(null);
+  const rowsToMeasure = useRef(0);
 
   const locate = useCallback(
     (eventId: string) => {
@@ -48,10 +50,10 @@ export function useMessageTarget(
     setReferenced(undefined);
     setHighlight(undefined);
   }, []);
-  const previous = useRef(generation);
+  const previousGeneration = useRef(generation);
   useLayoutEffect(() => {
-    if (!visible || previous.current !== generation) dismiss();
-    previous.current = generation;
+    if (!visible || previousGeneration.current !== generation) dismiss();
+    previousGeneration.current = generation;
   }, [visible, generation, dismiss]);
   useEffect(() => {
     if (!highlight) return;
@@ -97,10 +99,12 @@ export function useMessageTarget(
         if (active) setTarget(undefined);
       }
     }
-    function scroll(remaining: number) {
+    function scroll(previous?: ScrollProgress) {
       const index = findIndex(eventId);
       if (index < 0) return void readReference();
-      const animated = !reduceMotion && remaining === 2 && index < 12;
+      const animated = !reduceMotion && !previous && index < 12;
+      // FlatList reports an unmeasured index during scrollToIndex.
+      rowsToMeasure.current = 0;
       if (index === 0) goToLatest(animated);
       else {
         pause();
@@ -109,14 +113,17 @@ export function useMessageTarget(
       timer = setTimeout(
         () => {
           if (isDestinationVisible()) setHighlight(eventId);
-          else if (remaining) return scroll(remaining - 1);
-          else if (!showExactMessage(eventId)) return void readReference();
+          else {
+            const next = nextScrollAttempt(previous, rowsToMeasure.current);
+            if (next) return scroll(next);
+            if (!showExactMessage(eventId)) return void readReference();
+          }
           setTarget(undefined);
         },
         animated ? 420 : 180,
       );
     }
-    const start = requestAnimationFrame(() => scroll(2));
+    const start = requestAnimationFrame(() => scroll());
     return () => {
       active = false;
       cancelAnimationFrame(start);
@@ -133,7 +140,16 @@ export function useMessageTarget(
       eventId: target?.eventId,
       locate,
       dismiss,
-      unmeasured({ index, averageItemLength }: { index: number; averageItemLength: number }) {
+      onScrollToIndexFailed({
+        index,
+        highestMeasuredFrameIndex,
+        averageItemLength,
+      }: {
+        index: number;
+        highestMeasuredFrameIndex: number;
+        averageItemLength: number;
+      }) {
+        rowsToMeasure.current = index - highestMeasuredFrameIndex;
         list.current?.scrollToOffset({ offset: index * averageItemLength, animated: false });
       },
     }),
