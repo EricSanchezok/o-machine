@@ -37,6 +37,7 @@ pub mod transport;
 pub mod wire;
 
 pub use actor::Actor;
+pub use attachment::AttachmentCategory;
 pub use bytes::Bytes;
 #[cfg(feature = "cancel")]
 pub use cancel::{CancelGuard, CancelToken};

@@ -39,7 +39,9 @@ use crate::protocol::{
     PATH_HEALTHZ,
 };
 use endpoints::{EndpointPool, ensure_endpoint_transport_allowed};
-use transport::{ClientTransport, HttpRequestBody, HttpRequestSpec, HttpResponseData};
+use transport::{
+    ClientTransport, HttpRequestBody, HttpRequestSpec, HttpResponseData, HttpResponseStream,
+};
 
 /// Callback invoked whenever [`OMachineClient`] verifies a newer [`SignedIdentityProfile`],
 /// receiving both the intact signed profile and the client's effective transport-policy-filtered
@@ -508,6 +510,7 @@ impl OMachineClient {
             .probe_and_select(
                 self.config.expected_machine_id.as_ref(),
                 self.config.connect_timeout,
+                None,
             )
             .await
     }
@@ -576,7 +579,7 @@ impl OMachineClient {
         let auth_header = bearer_header_value(&self.config.token)?;
 
         let (bytes, advertised_ver) = self
-            .run_http(HttpPolicy::BeforeSendOnly, move |transport, base| {
+            .run_http(HttpPolicy::BeforeSendOnly, move |base| {
                 let body = body.clone();
                 let auth_header = auth_header.clone();
                 async move {
@@ -585,12 +588,17 @@ impl OMachineClient {
                     req.headers.insert(AUTHORIZATION, auth_header);
                     req.headers
                         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    let resp = transport
-                        .send_http(&base, req)
+                    let resp = self
+                        .send_authenticated_http(&base, req)
                         .await
-                        .map_err(control_failure)?;
-                    self.verify_response_machine_id(resp.status, &resp.headers)
-                        .map_err(control_failure)?;
+                        .map_err(|err| match err {
+                            // Exceeding our reply budget after submission leaves the
+                            // outcome unknown. An authenticated HTTP 413 is conclusive.
+                            GatewayError::PayloadTooLarge { .. } => {
+                                GatewayError::OutcomeUnknown(err.to_string())
+                            }
+                            _ => control_failure(err),
+                        })?;
                     let ver = parse_profile_version_header(&resp.headers);
                     let resp = check_http_response(resp).map_err(control_failure)?;
                     Ok((resp.body, ver))
@@ -677,11 +685,13 @@ impl OMachineClient {
 
     pub(super) async fn get_public_bytes(&self, path: &str) -> Result<Bytes> {
         let path_owned = path.to_owned();
-        self.run_http(HttpPolicy::PublicRead, move |transport, base| {
+        self.run_http(HttpPolicy::PublicRead, move |base| {
             let path_owned = path_owned.clone();
             async move {
-                let resp = transport
-                    .send_http(&base, HttpRequestSpec::get(path_owned))
+                let resp = self
+                    .endpoints
+                    .transport()
+                    .send_handshake(&base, HttpRequestSpec::get(path_owned))
                     .await?;
                 let resp = check_http_response(resp)?;
                 Ok(resp.body)
@@ -690,28 +700,75 @@ impl OMachineClient {
         .await
     }
 
+    /// Verify bearer responses at the header boundary, including error replies.
+    async fn open_authenticated_http(
+        &self,
+        base: &str,
+        request: HttpRequestSpec,
+        body_budget: Duration,
+    ) -> Result<HttpResponseStream> {
+        let response = self
+            .endpoints
+            .transport()
+            .open_http(base, request, body_budget)
+            .await?;
+        if let Err(error) = self.verify_response_machine_id(response.status, &response.headers) {
+            self.endpoints.invalidate_verified();
+            return Err(error);
+        }
+        Ok(response)
+    }
+
+    /// Control pages may contain many events. File bodies have separate
+    /// per-consumer limits and progress deadlines.
+    async fn send_authenticated_http(
+        &self,
+        base: &str,
+        request: HttpRequestSpec,
+    ) -> Result<HttpResponseData> {
+        const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+        let budget = self.config.request_timeout;
+        let head = request.method == http::Method::HEAD;
+        let deadline = tokio::time::Instant::now() + budget;
+        let response = self.open_authenticated_http(base, request, budget).await?;
+        if head {
+            // HEAD advertises the size of a different response.
+            return Ok(HttpResponseData {
+                status: response.status,
+                headers: response.headers,
+                body: Bytes::new(),
+            });
+        }
+        tokio::time::timeout_at(deadline, response.collect(MAX_DOCUMENT_BYTES, budget))
+            .await
+            .map_err(|_| GatewayError::Timeout("HTTP response body timed out".to_owned()))?
+    }
+
     /// Discard unverified intermediary failures without accepting their body
     /// or treating them as a claim that the machine identity has changed.
     fn verify_response_machine_id(&self, status: StatusCode, headers: &HeaderMap) -> Result<()> {
         let Some(expected) = self.config.expected_machine_id.as_ref() else {
             return Ok(());
         };
-        if !headers.contains_key(HEADER_MACHINE_ID)
-            && (status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS)
-        {
+        if !headers.contains_key(HEADER_MACHINE_ID) && !status.is_success() {
             // The next credentialed request must pass a fresh health probe.
             // No trusted status exists. Control retains its unknown-outcome rule.
-            self.endpoints.invalidate_verified();
             return Err(GatewayError::Http {
                 status: 0,
                 message: format!("unverified upstream response ({status})"),
             });
         }
-        let Some(raw) = header_str(headers, HEADER_MACHINE_ID) else {
+        let mut identities = headers.get_all(HEADER_MACHINE_ID).iter();
+        let Some(raw) = identities.next().and_then(|value| value.to_str().ok()) else {
             return Err(GatewayError::IdentityVerification(format!(
                 "server response missing '{HEADER_MACHINE_ID}' header (expected '{expected}')"
             )));
         };
+        if identities.next().is_some() {
+            return Err(GatewayError::IdentityVerification(
+                "ambiguous machine identity".to_owned(),
+            ));
+        }
         let actual = MachineId::new(raw).map_err(|err| {
             GatewayError::IdentityVerification(format!(
                 "server returned invalid '{HEADER_MACHINE_ID}' header '{raw}': {err}"
@@ -728,7 +785,7 @@ impl OMachineClient {
 
     async fn run_http<T, F, Fut>(&self, policy: HttpPolicy, op: F) -> Result<T>
     where
-        F: Fn(Arc<ClientTransport>, String) -> Fut,
+        F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
         let authenticated = policy != HttpPolicy::PublicRead;
@@ -745,17 +802,13 @@ impl OMachineClient {
         } else {
             self.endpoints.active_endpoint()
         };
-        let transport = Arc::clone(self.endpoints.transport());
-        match op(transport, active).await {
+        match op(active).await {
             Ok(val) => Ok(val),
             Err(err) => {
                 let is_identity_err = matches!(
                     err,
                     GatewayError::IdentityMismatch { .. } | GatewayError::IdentityVerification(_)
                 );
-                if is_identity_err {
-                    self.endpoints.invalidate_verified();
-                }
                 let can_failover =
                     self.endpoints.len() > 1 && policy.may_fail_over(&err, is_identity_err);
                 if can_failover {
@@ -764,13 +817,13 @@ impl OMachineClient {
                         .probe_and_select(
                             self.config.expected_machine_id.as_ref(),
                             self.config.connect_timeout,
+                            None,
                         )
                         .await?;
                     if authenticated {
                         ensure_endpoint_transport_allowed(&best, self.config.allow_insecure_http)?;
                     }
-                    let retry_transport = Arc::clone(self.endpoints.transport());
-                    op(retry_transport, best).await
+                    op(best).await
                 } else {
                     Err(err)
                 }

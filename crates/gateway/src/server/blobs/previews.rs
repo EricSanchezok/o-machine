@@ -28,7 +28,7 @@ use tokio::sync::Semaphore;
 use super::{apply_cache_headers, authenticate_and_authorize_blob};
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
-    BLOB_PREVIEW_VERSION, BlobPreview, HEADER_BLOB_PREVIEW, HEADER_BLOB_PREVIEWS,
+    BLOB_PREVIEW_VERSION, BlobPreview, HEADER_BLOB_PREVIEW_SIZE, HEADER_BLOB_PREVIEW_VERSION,
     HEADER_BLOB_SOURCE,
 };
 use crate::server::{
@@ -256,19 +256,24 @@ pub(in crate::server) async fn handle(
     State(state): State<ServerState>,
     MaybePeerIp(ip): MaybePeerIp,
     headers: HeaderMap,
-    Path((raw_id, variant)): Path<(String, String)>,
+    Path((raw_id, raw_size)): Path<(String, String)>,
 ) -> Response {
     let grant = match authenticate_and_authorize_blob(&state, ip, &headers) {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let kind = match variant.as_str() {
-        "thumbnail" => BlobPreview::Thumbnail,
-        "viewer" => BlobPreview::Viewer,
-        _ => return StatusCode::NOT_FOUND.into_response(),
+    let Some(kind) = BlobPreview::from_path(&raw_size) else {
+        return error_response(&GatewayError::NotFound("unknown preview size".to_owned()));
     };
+    if !proto::id::is_valid_sha256_digest(&raw_id) {
+        return error_response(&GatewayError::InvalidArgument(
+            "invalid blob digest".to_owned(),
+        ));
+    }
     let Ok(id) = BlobId::new(&raw_id) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return error_response(&GatewayError::InvalidArgument(
+            "invalid blob identifier".to_owned(),
+        ));
     };
     let gateway = state.kernel.gateway();
     let meta = match gateway.head_blob_granted(&grant, &id).await {
@@ -285,16 +290,21 @@ pub(in crate::server) async fn handle(
         Err(err) => return error_response(&err),
     };
     let Ok(source) = HeaderValue::from_str(id.as_str()) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return error_response(&GatewayError::InvalidArgument(
+            "invalid preview source".to_owned(),
+        ));
     };
     let mut response = still.bytes.into_response();
     let headers = response.headers_mut();
     apply_cache_headers(headers, &still.etag, meta.pinned, false);
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(still.mime));
     headers.insert(HEADER_BLOB_SOURCE, source);
-    headers.insert(HEADER_BLOB_PREVIEW, HeaderValue::from_static(kind.as_str()));
     headers.insert(
-        HEADER_BLOB_PREVIEWS,
+        HEADER_BLOB_PREVIEW_SIZE,
+        HeaderValue::from_static(kind.as_str()),
+    );
+    headers.insert(
+        HEADER_BLOB_PREVIEW_VERSION,
         HeaderValue::from_static(BLOB_PREVIEW_VERSION),
     );
     response

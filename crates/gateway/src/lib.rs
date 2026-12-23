@@ -38,7 +38,7 @@ pub use proto::{
     is_iroh_endpoint,
 };
 pub use protocol::{
-    IpNet, is_secure_or_loopback_endpoint, parse_ip_net, resolve_client_ip_from_xff,
+    BlobPreview, IpNet, is_secure_or_loopback_endpoint, parse_ip_net, resolve_client_ip_from_xff,
     resolve_client_ip_from_xff_bytes,
 };
 

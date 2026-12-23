@@ -310,7 +310,10 @@ impl OMachineClient {
         let mut req = HttpRequestSpec::post(PATH_PAIR_REDEEM, HttpRequestBody::Bytes(req_body));
         req.headers
             .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let resp = pool.transport().send_http(&target_endpoint, req).await?;
+        let resp = pool
+            .transport()
+            .send_handshake(&target_endpoint, req)
+            .await?;
         let resp = check_http_response(resp)?;
         let redeemed: PairingRedeemResponse =
             serde_json::from_slice(&resp.body).map_err(|err| {

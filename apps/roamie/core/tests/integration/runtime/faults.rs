@@ -111,7 +111,7 @@ impl Responses {
                 let mut response = next.run(request).await;
                 response
                     .headers_mut()
-                    .remove(gateway::protocol::HEADER_BLOB_PREVIEWS);
+                    .remove(gateway::protocol::HEADER_BLOB_PREVIEW_VERSION);
                 return response;
             }
             Reply::CorruptBody => {

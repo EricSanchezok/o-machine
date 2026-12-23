@@ -63,15 +63,10 @@ async fn control_rejection_ends_authentication_before_returning() -> TestResult 
 #[tokio::test]
 async fn uncached_media_from_another_machine_ends_the_session() -> TestResult {
     with_responses(async |connected| {
-        connected.next_reply(&format!("{PATH_BLOBS}/uncached"), Reply::WrongMachine)?;
+        let id = proto::BlobId::from_content(b"uncached");
+        connected.next_reply(&format!("{PATH_BLOBS}/{id}"), Reply::WrongMachine)?;
         let error = RoamieError::MachineIdentityMismatch;
-        assert_eq!(
-            connected
-                .session
-                .media(proto::BlobId::new("uncached")?)
-                .await,
-            Err(error.into())
-        );
+        assert_eq!(connected.session.media(id).await, Err(error.into()));
         assert_stopped(&connected, error, AuthenticationState::IdentityMismatch).await
     })
     .await
@@ -228,11 +223,23 @@ async fn a_proxy_outage_requires_a_fresh_probe_before_reusing_the_pairing() -> T
         let id = connected.upload_blob(vec![1, 2, 3]).await?;
         let session = &connected.session;
         let path = format!("{PATH_BLOBS}/{id}");
-        connected.next_reply(&path, Reply::WithoutIdentity(StatusCode::TOO_MANY_REQUESTS))?;
-        assert_eq!(
-            session.media(id.clone()).await,
-            Err(RuntimeError::Interrupted)
-        );
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::FOUND,
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+        ] {
+            connected.next_reply(&path, Reply::WithoutIdentity(status))?;
+            assert_eq!(
+                session.media(id.clone()).await,
+                Err(RuntimeError::Interrupted),
+                "{status}"
+            );
+            assert!(connected.runtime.launch_pairing().await?.is_some());
+        }
         connected.next_reply(
             PATH_HEALTHZ,
             Reply::WithoutIdentity(StatusCode::BAD_GATEWAY),

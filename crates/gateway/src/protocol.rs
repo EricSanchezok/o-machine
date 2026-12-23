@@ -62,6 +62,14 @@ impl BlobPreview {
         }
     }
 
+    /// Parse a case-sensitive path component from a preview request.
+    #[must_use]
+    pub fn from_path(value: &str) -> Option<Self> {
+        [Self::Thumbnail, Self::Viewer]
+            .into_iter()
+            .find(|size| size.as_str() == value)
+    }
+
     /// Versioned cache and path component.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -73,11 +81,15 @@ impl BlobPreview {
 }
 
 /// Advertised on the authenticated original HEAD response.
-pub const HEADER_BLOB_PREVIEWS: &str = "x-blob-previews";
+pub const HEADER_BLOB_PREVIEW_VERSION: &str = "x-blob-previews";
+/// Original name for the preview capability version header.
+pub use HEADER_BLOB_PREVIEW_VERSION as HEADER_BLOB_PREVIEWS;
 /// Original address bound to a derivative.
 pub const HEADER_BLOB_SOURCE: &str = "x-blob-source";
 /// Size class bound to the derivative.
-pub const HEADER_BLOB_PREVIEW: &str = "x-blob-preview";
+pub const HEADER_BLOB_PREVIEW_SIZE: &str = "x-blob-preview";
+/// Original name for the response size class header.
+pub use HEADER_BLOB_PREVIEW_SIZE as HEADER_BLOB_PREVIEW;
 /// Rendition encoding and size contract.
 pub const BLOB_PREVIEW_VERSION: &str = "v1";
 

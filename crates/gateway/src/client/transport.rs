@@ -67,7 +67,6 @@ pub(super) struct HttpRequestSpec {
     pub(super) path_and_query: String,
     pub(super) headers: HeaderMap,
     pub(super) body: HttpRequestBody,
-    pub(super) max_response_bytes: Option<usize>,
 }
 
 impl HttpRequestSpec {
@@ -77,7 +76,6 @@ impl HttpRequestSpec {
             path_and_query: path_and_query.into(),
             headers: HeaderMap::new(),
             body: HttpRequestBody::Empty,
-            max_response_bytes: None,
         }
     }
 
@@ -87,7 +85,6 @@ impl HttpRequestSpec {
             path_and_query: path_and_query.into(),
             headers: HeaderMap::new(),
             body: HttpRequestBody::Empty,
-            max_response_bytes: None,
         }
     }
 
@@ -97,12 +94,11 @@ impl HttpRequestSpec {
             path_and_query: path_and_query.into(),
             headers: HeaderMap::new(),
             body,
-            max_response_bytes: None,
         }
     }
 }
 
-pub(super) fn check_response_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<()> {
+fn check_response_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<()> {
     if let Some(len) = headers
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -137,18 +133,14 @@ impl HttpResponseStream {
 
     pub(super) async fn collect(
         mut self,
-        max_bytes: Option<usize>,
+        max_bytes: usize,
         idle: Duration,
     ) -> Result<HttpResponseData> {
-        if let Some(limit) = max_bytes {
-            check_response_content_length(&self.headers, limit)?;
-        }
+        check_response_content_length(&self.headers, max_bytes)?;
         let mut body = BytesMut::new();
         while let Some(chunk) = self.next_chunk(idle).await? {
-            if let Some(limit) = max_bytes
-                && chunk.len() > limit.saturating_sub(body.len())
-            {
-                return Err(GatewayError::PayloadTooLarge { max_bytes: limit });
+            if chunk.len() > max_bytes.saturating_sub(body.len()) {
+                return Err(GatewayError::PayloadTooLarge { max_bytes });
             }
             body.extend_from_slice(&chunk);
         }
@@ -281,19 +273,24 @@ impl ClientTransport {
         }
     }
 
-    pub(super) async fn send_http(
+    /// Public health, identity and pairing documents are bounded before
+    /// deserialization. They establish identity independently of bearer calls.
+    pub(super) async fn send_handshake(
         &self,
         base_endpoint: &str,
         spec: HttpRequestSpec,
     ) -> Result<HttpResponseData> {
-        let limit = spec.max_response_bytes;
+        const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
         let deadline = tokio::time::Instant::now() + self.request_timeout;
         let response = self
             .open_http(base_endpoint, spec, self.request_timeout)
             .await?;
-        tokio::time::timeout_at(deadline, response.collect(limit, self.request_timeout))
-            .await
-            .map_err(|_| GatewayError::Timeout("HTTP response body timed out".to_owned()))?
+        tokio::time::timeout_at(
+            deadline,
+            response.collect(MAX_DOCUMENT_BYTES, self.request_timeout),
+        )
+        .await
+        .map_err(|_| GatewayError::Timeout("HTTP response body timed out".to_owned()))?
     }
 
     /// Keep the ordinary deadline for headers even when the consumer allows a

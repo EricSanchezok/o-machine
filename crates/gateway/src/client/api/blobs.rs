@@ -123,40 +123,35 @@ impl BlobsApi<'_> {
 
         let (bytes, advertised_ver) = self
             .0
-            .run_http(
-                HttpPolicy::AuthenticatedIdempotent,
-                move |transport, base| {
-                    let auth_header = auth_header.clone();
-                    let mime_header = mime_header.clone();
-                    let name = name.clone();
-                    let raw_bytes = raw_bytes.clone();
-                    let progress_cb = progress_cb.clone();
-                    async move {
-                        let path = match name.as_deref() {
-                            Some(filename) => {
-                                format!("{PATH_BLOBS}?name={}", percent_encode_utf8(filename))
-                            }
-                            None => PATH_BLOBS.to_owned(),
-                        };
-                        let body = match progress_cb {
-                            Some(on_progress) => HttpRequestBody::BytesWithProgress {
-                                bytes: raw_bytes,
-                                on_progress,
-                            },
-                            None => HttpRequestBody::Bytes(raw_bytes),
-                        };
-                        let mut req = HttpRequestSpec::post(path, body);
-                        req.headers.insert(AUTHORIZATION, auth_header);
-                        req.headers.insert(CONTENT_TYPE, mime_header);
-                        let resp = transport.send_http(&base, req).await?;
-                        self.0
-                            .verify_response_machine_id(resp.status, &resp.headers)?;
-                        let ver = parse_profile_version_header(&resp.headers);
-                        let resp = check_http_response(resp)?;
-                        Ok((resp.body, ver))
-                    }
-                },
-            )
+            .run_http(HttpPolicy::AuthenticatedIdempotent, move |base| {
+                let auth_header = auth_header.clone();
+                let mime_header = mime_header.clone();
+                let name = name.clone();
+                let raw_bytes = raw_bytes.clone();
+                let progress_cb = progress_cb.clone();
+                async move {
+                    let path = match name.as_deref() {
+                        Some(filename) => {
+                            format!("{PATH_BLOBS}?name={}", percent_encode_utf8(filename))
+                        }
+                        None => PATH_BLOBS.to_owned(),
+                    };
+                    let body = match progress_cb {
+                        Some(on_progress) => HttpRequestBody::BytesWithProgress {
+                            bytes: raw_bytes,
+                            on_progress,
+                        },
+                        None => HttpRequestBody::Bytes(raw_bytes),
+                    };
+                    let mut req = HttpRequestSpec::post(path, body);
+                    req.headers.insert(AUTHORIZATION, auth_header);
+                    req.headers.insert(CONTENT_TYPE, mime_header);
+                    let resp = self.0.send_authenticated_http(&base, req).await?;
+                    let ver = parse_profile_version_header(&resp.headers);
+                    let resp = check_http_response(resp)?;
+                    Ok((resp.body, ver))
+                }
+            })
             .await?;
         self.0.sync_identity_if_stale(advertised_ver).await;
         serde_json::from_slice(&bytes)
@@ -170,36 +165,32 @@ impl BlobsApi<'_> {
 
     /// Inspect the original and negotiate optional preview support without a body.
     pub async fn inspect(&self, id: &BlobId) -> Result<BlobInspection> {
+        validate_blob_id(id)?;
         let id_owned = id.clone();
         let auth_header = bearer_header_value(&self.0.config.token)?;
         let (meta, advertised_ver) = self
             .0
-            .run_http(
-                HttpPolicy::AuthenticatedIdempotent,
-                move |transport, base| {
-                    let id_owned = id_owned.clone();
-                    let auth_header = auth_header.clone();
-                    async move {
-                        let mut req = HttpRequestSpec::head(format!("{PATH_BLOBS}/{id_owned}"));
-                        req.headers.insert(AUTHORIZATION, auth_header);
-                        let resp = transport.send_http(&base, req).await?;
-                        self.0
-                            .verify_response_machine_id(resp.status, &resp.headers)?;
-                        let ver = parse_profile_version_header(&resp.headers);
-                        let resp = check_http_response(resp)?;
-                        let supports_previews =
-                            header_str(&resp.headers, crate::protocol::HEADER_BLOB_PREVIEWS)
-                                == Some(crate::protocol::BLOB_PREVIEW_VERSION);
-                        Ok((
-                            BlobInspection {
-                                metadata: parse_blob_meta_headers(&id_owned, &resp.headers),
-                                supports_previews,
-                            },
-                            ver,
-                        ))
-                    }
-                },
-            )
+            .run_http(HttpPolicy::AuthenticatedIdempotent, move |base| {
+                let id_owned = id_owned.clone();
+                let auth_header = auth_header.clone();
+                async move {
+                    let mut req = HttpRequestSpec::head(format!("{PATH_BLOBS}/{id_owned}"));
+                    req.headers.insert(AUTHORIZATION, auth_header);
+                    let resp = self.0.send_authenticated_http(&base, req).await?;
+                    let ver = parse_profile_version_header(&resp.headers);
+                    let resp = check_http_response(resp)?;
+                    let supports_previews =
+                        header_str(&resp.headers, crate::protocol::HEADER_BLOB_PREVIEW_VERSION)
+                            == Some(crate::protocol::BLOB_PREVIEW_VERSION);
+                    Ok((
+                        BlobInspection {
+                            metadata: parse_blob_meta_headers(&id_owned, &resp.headers),
+                            supports_previews,
+                        },
+                        ver,
+                    ))
+                }
+            })
             .await?;
         self.0.sync_identity_if_stale(advertised_ver).await;
         Ok(meta)
@@ -212,6 +203,7 @@ impl BlobsApi<'_> {
         ttl_secs: Option<u64>,
         disposition: BlobDisposition,
     ) -> Result<BlobPresignReceipt> {
+        validate_blob_id(id)?;
         let req = BlobPresignRequest {
             id: id.clone(),
             ttl_secs,
@@ -230,6 +222,15 @@ impl BlobsApi<'_> {
         let payload = self.0.control_ok("blob.sweep", req).await?;
         decode_value("blob.sweep", payload)
     }
+}
+
+fn validate_blob_id(id: &BlobId) -> Result<()> {
+    if !proto::id::is_valid_sha256_digest(id.as_str()) {
+        return Err(GatewayError::InvalidArgument(
+            "invalid blob digest".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_blob_meta_headers(id: &BlobId, headers: &HeaderMap) -> BlobMeta {

@@ -21,19 +21,20 @@
 //!   `CLI_ENV_SPECS`, `print_cli_error`) for `om-<id>` external subcommands.
 
 pub use proto;
-pub use proto::{CapabilityOutput, Presentation, PresentationDocument, PresentationFormats};
+pub use proto::{
+    AttachmentCategory, CapabilityOutput, Presentation, PresentationDocument, PresentationFormats,
+};
 
 #[cfg(feature = "client")]
 pub use gateway::protocol::{
-    BlobPreview, ByteRange, normalize_direct_endpoint_url, normalize_endpoint_url,
-    normalize_http_base_url,
+    ByteRange, normalize_direct_endpoint_url, normalize_endpoint_url, normalize_http_base_url,
 };
 #[cfg(feature = "client")]
 pub use gateway::{
     AgentExposure, BlobChunk, BlobDisposition, BlobInspection, BlobPresignReceipt,
-    BlobPresignRequest, BlobSweepReport, BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy,
-    BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi,
-    CancelToken, CapabilityGroupSummary, CapabilitySelector, CapabilitySnapshot,
+    BlobPresignRequest, BlobPreview, BlobSweepReport, BlobUploadReceipt, BlobsApi, BotPatch,
+    BotPolicy, BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkReceipt, BotTalkRequest,
+    BotsApi, CancelToken, CapabilityGroupSummary, CapabilitySelector, CapabilitySnapshot,
     CatalogModelSummary, CatalogProviderSummary, CatalogRefreshResult, ChannelLedgerSummary,
     ClientConfig, CodecKind, ConfigApi, ConfigApplyAction, ConfigCondition, ConfigEvaluation,
     ConfigFieldSpec, ConfigFieldType, ConfigReloadMode, ConfigSuggestionSource,

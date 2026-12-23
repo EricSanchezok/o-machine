@@ -239,7 +239,7 @@ pub(super) async fn handle_head(
 
     let mut resp = StatusCode::OK.into_response();
     resp.headers_mut().insert(
-        crate::protocol::HEADER_BLOB_PREVIEWS,
+        crate::protocol::HEADER_BLOB_PREVIEW_VERSION,
         HeaderValue::from_static(crate::protocol::BLOB_PREVIEW_VERSION),
     );
     apply_blob_headers(

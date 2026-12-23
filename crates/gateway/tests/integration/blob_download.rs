@@ -8,7 +8,9 @@
 use crate::TestResult;
 use gateway::{
     ClientConfig, GatewayError, OMachineClient,
-    protocol::{BlobPreview, HEADER_BLOB_PREVIEW, HEADER_BLOB_PREVIEWS, HEADER_BLOB_SOURCE},
+    protocol::{
+        BlobPreview, HEADER_BLOB_PREVIEW_SIZE, HEADER_BLOB_PREVIEW_VERSION, HEADER_BLOB_SOURCE,
+    },
 };
 use proto::BlobId;
 use std::time::Duration;
@@ -148,7 +150,7 @@ async fn progress_extends_ranges_previews_and_chunked_originals() -> TestResult 
     let headers = [
         "206 Partial Content\r\nContent-Range: bytes 1-3/4\r\nContent-Length: 3".to_owned(),
         format!(
-            "200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n{HEADER_BLOB_PREVIEWS}: v1\r\n{HEADER_BLOB_PREVIEW}: viewer\r\n{HEADER_BLOB_SOURCE}: {id}\r\nETag: \"{}\"",
+            "200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n{HEADER_BLOB_PREVIEW_VERSION}: v1\r\n{HEADER_BLOB_PREVIEW_SIZE}: viewer\r\n{HEADER_BLOB_SOURCE}: {id}\r\nETag: \"{}\"",
             BlobId::from_content(b"bcd")
         ),
         "200 OK\r\nTransfer-Encoding: chunked".to_owned(),
@@ -209,6 +211,128 @@ async fn a_stalled_body_resumes_without_waiting_for_the_socket_to_close() -> Tes
     });
     let id = BlobId::from_content(b"abcd");
     assert_eq!(client.blobs().download(&id).await?.bytes, b"abcd"[..]);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_the_body_before_the_first_byte_restarts_the_read() -> TestResult {
+    let (listener, client) = fixture().await?;
+    let server = tokio::spawn(async move {
+        for content in ["", "abc"] {
+            let (request, mut connection) = request(&listener).await?;
+            assert!(!request.contains("range:"));
+            connection
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{content}"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            connection.shutdown().await?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    let id = BlobId::from_content(b"abc");
+    assert_eq!(client.blobs().download(&id).await?.bytes, b"abc"[..]);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_digest_identifiers_are_rejected_before_any_network_read() -> TestResult {
+    let (listener, client) = fixture().await?;
+    drop(listener);
+    let id = BlobId::new("file-reference")?;
+    let api = client.blobs();
+    assert!(matches!(
+        api.head(&id).await,
+        Err(GatewayError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        api.download(&id).await,
+        Err(GatewayError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        api.download_range(&id, 0, 0).await,
+        Err(GatewayError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        api.download_preview(&id, BlobPreview::Viewer).await,
+        Err(GatewayError::InvalidArgument(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_broken_body_prefers_a_different_healthy_endpoint() -> TestResult {
+    let primary = TcpListener::bind("127.0.0.1:0").await?;
+    let backup = TcpListener::bind("127.0.0.1:0").await?;
+    let client = OMachineClient::new(ClientConfig::with_endpoints(
+        vec![
+            format!("http://{}", primary.local_addr()?),
+            format!("http://{}", backup.local_addr()?),
+        ],
+        "fixture",
+    ))?;
+    let server = tokio::spawn(async move {
+        let (_, mut connection) = request(&primary).await?;
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
+            .await?;
+        connection.shutdown().await?;
+        let (probe, mut health) = request(&backup).await?;
+        assert!(probe.starts_with("get /healthz "));
+        health.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}").await?;
+        let (retry, mut content) = request(&backup).await?;
+        assert!(retry.starts_with("get /v1/blobs/"));
+        content
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")
+            .await
+    });
+    let id = BlobId::from_content(b"abc");
+    let result =
+        tokio::time::timeout(Duration::from_secs(4), client.blobs().download(&id)).await??;
+    assert_eq!(result.bytes, b"abc"[..]);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reframed_body_is_validated_before_delivery_and_restarts_without_a_prefix() -> TestResult
+{
+    let (listener, client) = fixture().await?;
+    let server = tokio::spawn(async move {
+        for chunks in [
+            "2\r\nxy\r\n",
+            "3\r\nabc\r\n0\r\n\r\n",
+            "3\r\nbad\r\n0\r\n\r\n",
+        ] {
+            let (header, mut connection) = request(&listener).await?;
+            assert!(!header.contains("range:"));
+            connection.write_all(format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{chunks}").as_bytes()).await?;
+            connection.shutdown().await?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    let id = BlobId::from_content(b"abc");
+    let mut delivered = Vec::new();
+    let info = client
+        .blobs()
+        .download_to(&id, 3, |chunk| {
+            assert_eq!(chunk.total_bytes, 3);
+            delivered.extend_from_slice(chunk.bytes);
+            Ok(())
+        })
+        .await?;
+    assert_eq!(info.size_bytes, 3);
+    assert_eq!(delivered, b"abc");
+    let rejected = client
+        .blobs()
+        .download_to(&id, 3, |_| panic!("unverified body"))
+        .await;
+    assert!(matches!(rejected, Err(GatewayError::Codec(_))));
     server.await??;
     Ok(())
 }

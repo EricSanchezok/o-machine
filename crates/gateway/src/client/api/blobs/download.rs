@@ -8,7 +8,6 @@
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use futures_util::stream;
 use http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use proto::BlobId;
@@ -20,12 +19,13 @@ use tokio::time::timeout;
 use super::{BlobsApi, parse_blob_meta_headers};
 use crate::client::transport::{HttpRequestSpec, HttpResponseData, HttpResponseStream};
 use crate::client::{
-    HttpPolicy, bearer_header_value, header_str, http_response_error, parse_profile_version_header,
+    HttpPolicy, bearer_header_value, header_str, http_response_error, parse_content_range_total,
+    parse_profile_version_header,
 };
 use crate::error::{GatewayError, Result};
 use crate::protocol::PATH_BLOBS;
 
-const MAX_RESUMES: usize = 2;
+const MAX_BODY_RETRIES: usize = 2;
 pub(super) const MAX_TRANSFER: Duration = Duration::from_secs(3600);
 const MIN_BYTES_PER_SECOND: u64 = 16 * 1024;
 
@@ -46,12 +46,9 @@ pub(super) async fn collect_download(
     } else {
         limit as u64
     };
-    timeout(
-        transfer_budget(idle, size),
-        response.collect(Some(limit), idle),
-    )
-    .await
-    .map_err(|_| GatewayError::Timeout("blob transfer budget exhausted".to_owned()))?
+    timeout(transfer_budget(idle, size), response.collect(limit, idle))
+        .await
+        .map_err(|_| GatewayError::Timeout("blob transfer budget exhausted".to_owned()))?
 }
 
 /// An ordered block of provisional content. Publish the destination only
@@ -85,94 +82,121 @@ impl BlobsApi<'_> {
 
     /// Streams a bounded original to a synchronous sink. A transport interruption
     /// resumes from the last accepted byte. A sink error or cancellation stops
-    /// immediately. Callers must discard partial output on any failure.
+    /// immediately. Callers must discard partial output on any failure. When a
+    /// proxy omits the length, staging uses the caller's bound or the default
+    /// upload budget for callers passing `usize::MAX`.
     pub async fn download_to(
         &self,
         id: &BlobId,
         max_bytes: usize,
         mut consume: impl FnMut(BlobChunk<'_>) -> std::io::Result<()> + Send,
     ) -> Result<BlobMeta> {
-        let mut response = self.open_download(id, None).await?;
-        if response.status != StatusCode::OK || response.headers.contains_key(CONTENT_RANGE) {
-            return Err(GatewayError::Codec(
-                "expected an entire blob response".to_owned(),
-            ));
-        }
+        let (mut endpoint, mut response) = self.open_download(id, None).await?;
+        let mut total = original_length(&response, max_bytes)?;
         let mut meta = parse_blob_meta_headers(id, &response.headers);
-        let idle = self.0.config.request_timeout;
-        let total = if response.headers.contains_key(CONTENT_LENGTH) {
-            content_length(&response.headers)?
-        } else {
-            // Some proxies reframe responses as chunked. Bound the body before
-            // giving the sink an exact total. Never guess a resume offset.
-            let limit = max_bytes.min(proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES);
-            let buffered = collect_download(response, limit, idle).await?;
-            meta.size_bytes = buffered.body.len() as u64;
-            response = HttpResponseStream {
-                status: buffered.status,
-                headers: buffered.headers,
-                body: Box::pin(stream::once(async move { Ok(buffered.body) })),
-            };
-            meta.size_bytes
-        };
-        if total > max_bytes as u64 {
-            return Err(GatewayError::PayloadTooLarge { max_bytes });
-        }
-        let total_bytes =
-            usize::try_from(total).map_err(|_| GatewayError::PayloadTooLarge { max_bytes })?;
         let version = parse_profile_version_header(&response.headers);
+        let idle = self.0.config.request_timeout;
+        // A reframing proxy may omit the size. The sink still requires an
+        // exact total, so only that case needs bounded staging in memory.
+        let staging_limit = if max_bytes == usize::MAX {
+            proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES
+        } else {
+            max_bytes
+        };
+        let budget = transfer_budget(idle, total.unwrap_or(staging_limit) as u64);
         let mut digest = Sha256::new();
+        let mut staged = BytesMut::new();
         let mut offset = 0;
-        let mut resumes = 0;
-        timeout(transfer_budget(idle, total), async {
-            while offset < total_bytes {
-                let block = match response.next_chunk(idle).await {
-                    Ok(Some(bytes)) => bytes,
-                    result => {
-                        let failure = result.err().unwrap_or_else(|| GatewayError::Http {
-                            status: 0,
-                            message: "blob response ended early".to_owned(),
-                        });
-                        if offset == 0 || resumes == MAX_RESUMES || !failure.is_retryable() {
-                            return Err(failure);
-                        }
-                        resumes += 1;
-                        let start = offset as u64;
-                        response = self.open_download(id, Some((start, total - 1))).await?;
-                        if validate_range(&response, start, total - 1)? != total {
-                            return Err(GatewayError::Codec(
-                                "resumed blob size changed".to_owned(),
-                            ));
+        let mut retries = 0;
+        timeout(budget, async {
+            while total != Some(offset) {
+                let failure = match response.next_chunk(idle).await {
+                    Ok(Some(block)) => {
+                        digest.update(&block);
+                        if let Some(size) = total {
+                            if block.len() > size - offset {
+                                return Err(GatewayError::Codec(
+                                    "blob exceeds its declared length".to_owned(),
+                                ));
+                            }
+                            deliver(&block, &mut offset, size, &mut consume)?;
+                        } else {
+                            if block.len() > staging_limit - staged.len() {
+                                return Err(GatewayError::PayloadTooLarge {
+                                    max_bytes: staging_limit,
+                                });
+                            }
+                            staged.extend_from_slice(&block);
                         }
                         continue;
                     }
+                    Ok(None) if total.is_none() => break,
+                    Ok(None) => GatewayError::Http {
+                        status: 0,
+                        message: "blob response ended early".to_owned(),
+                    },
+                    Err(failure) => failure,
                 };
-                if block.len() > total_bytes - offset {
-                    return Err(GatewayError::Codec(
-                        "blob exceeds its declared length".to_owned(),
-                    ));
+                if retries == MAX_BODY_RETRIES || !failure.is_retryable() {
+                    return Err(failure);
                 }
-                for bytes in block.chunks(256 * 1024) {
-                    digest.update(bytes);
-                    consume(BlobChunk {
-                        offset,
-                        total_bytes,
-                        bytes,
-                    })?;
-                    offset += bytes.len();
+                retries += 1;
+                self.try_alternate_endpoint(&endpoint).await;
+                if offset == 0 {
+                    digest = Sha256::new();
+                    staged.clear();
+                    (endpoint, response) = self.open_download(id, None).await?;
+                    let next = original_length(&response, max_bytes)?;
+                    if let (Some(previous), Some(current)) = (total, next)
+                        && previous != current
+                    {
+                        return Err(GatewayError::Codec(
+                            "restarted blob size changed".to_owned(),
+                        ));
+                    }
+                    total = next;
+                } else {
+                    let size = total
+                        .ok_or_else(|| GatewayError::Codec("missing resume length".to_owned()))?
+                        as u64;
+                    let start = offset as u64;
+                    (endpoint, response) = self.open_download(id, Some((start, size - 1))).await?;
+                    if validate_range(&response, start, size - 1)? != size {
+                        return Err(GatewayError::Codec("resumed blob size changed".to_owned()));
+                    }
                 }
-            }
-            if BlobId::from_sha256(digest.finalize().into()) != *id {
-                return Err(GatewayError::Codec(
-                    "blob content address mismatch".to_owned(),
-                ));
             }
             Ok(())
         })
         .await
         .map_err(|_| GatewayError::Timeout("blob transfer budget exhausted".to_owned()))??;
+        if BlobId::from_sha256(digest.finalize().into()) != *id {
+            return Err(GatewayError::Codec(
+                "blob content address mismatch".to_owned(),
+            ));
+        }
+        if total.is_none() {
+            deliver(&staged, &mut offset, staged.len(), &mut consume)?;
+        }
+        meta.size_bytes = offset as u64;
         self.0.sync_identity_if_stale(version).await;
         Ok(meta)
+    }
+
+    // A body failure can follow a fast, healthy probe. Exclude that path
+    // from this election only. A single endpoint can still recover in place.
+    async fn try_alternate_endpoint(&self, failed: &str) {
+        let pool = &self.0.endpoints;
+        if pool.len() > 1 && pool.active_endpoint() == failed {
+            let config = &self.0.config;
+            let _ = pool
+                .probe_and_select(
+                    config.expected_machine_id.as_ref(),
+                    config.connect_timeout,
+                    Some(failed),
+                )
+                .await;
+        }
     }
 
     /// Downloads the inclusive range and verifies its position and length.
@@ -183,7 +207,7 @@ impl BlobsApi<'_> {
                 "invalid blob range".to_owned(),
             ));
         }
-        let response = self.open_download(id, Some((start, end))).await?;
+        let (_, response) = self.open_download(id, Some((start, end))).await?;
         let total = validate_range(&response, start, end)?;
         let length = usize::try_from(end.min(total - 1) - start + 1).map_err(|_| {
             GatewayError::PayloadTooLarge {
@@ -205,10 +229,11 @@ impl BlobsApi<'_> {
         &self,
         id: &BlobId,
         range: Option<(u64, u64)>,
-    ) -> Result<HttpResponseStream> {
+    ) -> Result<(String, HttpResponseStream)> {
+        super::validate_blob_id(id)?;
         let authorization = bearer_header_value(&self.0.config.token)?;
         self.0
-            .run_http(HttpPolicy::AuthenticatedIdempotent, |transport, base| {
+            .run_http(HttpPolicy::AuthenticatedIdempotent, |base| {
                 let authorization = authorization.clone();
                 async move {
                     let mut request = HttpRequestSpec::get(format!("{PATH_BLOBS}/{id}"));
@@ -221,13 +246,14 @@ impl BlobsApi<'_> {
                             .map_err(|e| GatewayError::InvalidArgument(e.to_string()))?;
                         request.headers.insert(RANGE, header);
                     }
-                    let response = transport.open_http(&base, request, MAX_TRANSFER).await?;
-                    self.0
-                        .verify_response_machine_id(response.status, &response.headers)?;
+                    let response = self
+                        .0
+                        .open_authenticated_http(&base, request, MAX_TRANSFER)
+                        .await?;
                     if !response.status.is_success() {
                         let data = timeout(
                             self.0.config.request_timeout,
-                            response.collect(Some(64 * 1024), self.0.config.request_timeout),
+                            response.collect(64 * 1024, self.0.config.request_timeout),
                         )
                         .await
                         .map_err(|_| {
@@ -235,11 +261,45 @@ impl BlobsApi<'_> {
                         })??;
                         return Err(http_response_error(&data));
                     }
-                    Ok(response)
+                    Ok((base, response))
                 }
             })
             .await
     }
+}
+
+fn original_length(response: &HttpResponseStream, max_bytes: usize) -> Result<Option<usize>> {
+    if response.status != StatusCode::OK || response.headers.contains_key(CONTENT_RANGE) {
+        return Err(GatewayError::Codec(
+            "expected an entire blob response".to_owned(),
+        ));
+    }
+    if !response.headers.contains_key(CONTENT_LENGTH) {
+        return Ok(None);
+    }
+    let size = content_length(&response.headers)?;
+    let size = usize::try_from(size).map_err(|_| GatewayError::PayloadTooLarge { max_bytes })?;
+    if size > max_bytes {
+        return Err(GatewayError::PayloadTooLarge { max_bytes });
+    }
+    Ok(Some(size))
+}
+
+fn deliver(
+    block: &[u8],
+    offset: &mut usize,
+    total_bytes: usize,
+    consume: &mut impl FnMut(BlobChunk<'_>) -> std::io::Result<()>,
+) -> Result<()> {
+    for bytes in block.chunks(256 * 1024) {
+        consume(BlobChunk {
+            offset: *offset,
+            total_bytes,
+            bytes,
+        })?;
+        *offset += bytes.len();
+    }
+    Ok(())
 }
 
 fn content_length(headers: &HeaderMap) -> Result<u64> {
@@ -250,9 +310,7 @@ fn content_length(headers: &HeaderMap) -> Result<u64> {
 
 fn validate_range(response: &HttpResponseStream, start: u64, end: u64) -> Result<u64> {
     let range = header_str(&response.headers, CONTENT_RANGE).unwrap_or_default();
-    let total = range
-        .rsplit_once('/')
-        .and_then(|(_, size)| size.parse::<u64>().ok())
+    let total = parse_content_range_total(range)
         .filter(|&size| size > start)
         .ok_or_else(|| GatewayError::Codec("invalid blob range total".to_owned()))?;
     let last = end.min(total - 1);

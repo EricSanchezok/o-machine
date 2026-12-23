@@ -6,7 +6,9 @@ use std::io::Cursor;
 
 use gateway::{
     ClientConfig, GatewayError, OMachineClient,
-    protocol::{BlobPreview, HEADER_BLOB_PREVIEW, HEADER_BLOB_PREVIEWS, HEADER_BLOB_SOURCE},
+    protocol::{
+        BlobPreview, HEADER_BLOB_PREVIEW_SIZE, HEADER_BLOB_PREVIEW_VERSION, HEADER_BLOB_SOURCE,
+    },
 };
 use image::{DynamicImage, ImageFormat};
 use proto::{BlobId, event::BlobData};
@@ -116,7 +118,7 @@ async fn legacy_head_and_misrouted_or_modified_images_are_distinguishable() -> T
     let id = BlobId::from_content(b"original");
     let wrong = BlobId::from_content(b"other");
     let tagged = format!(
-        "{HEADER_BLOB_PREVIEWS}: v1\r\n{HEADER_BLOB_PREVIEW}: thumbnail\r\n{HEADER_BLOB_SOURCE}: {id}\r\nETag: \"{wrong}\"\r\n"
+        "{HEADER_BLOB_PREVIEW_VERSION}: v1\r\n{HEADER_BLOB_PREVIEW_SIZE}: thumbnail\r\n{HEADER_BLOB_SOURCE}: {id}\r\nETag: \"{wrong}\"\r\n"
     );
     let server = tokio::spawn(async move {
         for headers in [String::new(), String::new(), tagged] {
@@ -138,5 +140,44 @@ async fn legacy_head_and_misrouted_or_modified_images_are_distinguishable() -> T
         ));
     }
     server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_headers_and_invalid_requests_are_readable_from_an_allowed_origin() -> TestResult {
+    let origin = "https://app.example.com";
+    let rig = GatewayTestRig::start_with_config(gateway::ServerConfig {
+        cors_allowed_origins: Some(vec![origin.to_owned()]),
+        ..Default::default()
+    })
+    .await?;
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let id = BlobId::from_content(b"test");
+    for (path, status) in [
+        (format!("{id}/previews/small"), 404),
+        ("invalid/previews/viewer".to_owned(), 400),
+    ] {
+        let response = http
+            .get(format!("{}/v1/blobs/{path}", rig.base_url))
+            .header("origin", origin)
+            .bearer_auth(TOKEN_CONTROL)
+            .send()
+            .await?;
+        assert_eq!(response.status().as_u16(), status);
+        let exposed = response
+            .headers()
+            .get("access-control-expose-headers")
+            .ok_or("missing CORS headers")?
+            .to_str()?;
+        for header in ["x-blob-previews", "x-blob-source", "x-blob-preview"] {
+            assert!(
+                exposed
+                    .split(',')
+                    .any(|name| name.trim().eq_ignore_ascii_case(header))
+            );
+        }
+        let error: serde_json::Value = serde_json::from_slice(&response.bytes().await?)?;
+        assert!(error.is_object());
+    }
     Ok(())
 }

@@ -18,7 +18,7 @@ use crate::client::{
 };
 use crate::error::{GatewayError, Result};
 use crate::protocol::{
-    BLOB_PREVIEW_VERSION, BlobPreview, HEADER_BLOB_PREVIEW, HEADER_BLOB_PREVIEWS,
+    BLOB_PREVIEW_VERSION, BlobPreview, HEADER_BLOB_PREVIEW_SIZE, HEADER_BLOB_PREVIEW_VERSION,
     HEADER_BLOB_SOURCE, PATH_BLOBS,
 };
 
@@ -38,15 +38,11 @@ impl BlobsApi<'_> {
         id: &BlobId,
         kind: BlobPreview,
     ) -> Result<Option<BlobData>> {
-        if !proto::id::is_valid_sha256_digest(id.as_str()) {
-            return Err(GatewayError::InvalidArgument(
-                "invalid preview source".to_owned(),
-            ));
-        }
+        super::validate_blob_id(id)?;
         let authorization = bearer_header_value(&self.0.config.token)?;
         let (image, version) = self
             .0
-            .run_http(HttpPolicy::AuthenticatedIdempotent, |transport, base| {
+            .run_http(HttpPolicy::AuthenticatedIdempotent, |base| {
                 let authorization = authorization.clone();
                 async move {
                     let mut req = HttpRequestSpec::get(format!(
@@ -54,9 +50,10 @@ impl BlobsApi<'_> {
                         kind.as_str()
                     ));
                     req.headers.insert(AUTHORIZATION, authorization);
-                    let response = transport.open_http(&base, req, MAX_TRANSFER).await?;
-                    self.0
-                        .verify_response_machine_id(response.status, &response.headers)?;
+                    let response = self
+                        .0
+                        .open_authenticated_http(&base, req, MAX_TRANSFER)
+                        .await?;
                     let version = parse_profile_version_header(&response.headers);
                     let response =
                         collect_download(response, kind.max_bytes(), self.0.config.request_timeout)
@@ -71,8 +68,9 @@ impl BlobsApi<'_> {
                     if response.status != StatusCode::OK
                         || response.body.is_empty()
                         || !matches!(mime, "image/png" | "image/jpeg")
-                        || header_str(headers, HEADER_BLOB_PREVIEWS) != Some(BLOB_PREVIEW_VERSION)
-                        || header_str(headers, HEADER_BLOB_PREVIEW) != Some(kind.as_str())
+                        || header_str(headers, HEADER_BLOB_PREVIEW_VERSION)
+                            != Some(BLOB_PREVIEW_VERSION)
+                        || header_str(headers, HEADER_BLOB_PREVIEW_SIZE) != Some(kind.as_str())
                         || header_str(headers, HEADER_BLOB_SOURCE) != Some(id.as_str())
                         || header_str(headers, ETAG) != Some(digest.as_str())
                     {
