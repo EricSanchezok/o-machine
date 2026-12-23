@@ -176,10 +176,10 @@ async fn library_does_not_fall_back_to_legacy_originals_but_a_timeline_tile_can(
         let session = &connected.session;
         connected.next_reply(&path, Reply::LegacyHead)?;
         connected.next_reply(&path, Reply::Reject(StatusCode::FORBIDDEN))?;
-        assert!(session.library_photo_thumbnail(id.clone()).await?.is_none());
+        assert!(session.derived_photo_thumbnail(id.clone()).await?.is_none());
         assert_eq!(session.clear_media_cache().await?, 0);
         assert_eq!(
-            session.library_photo_thumbnail(id.clone()).await,
+            session.derived_photo_thumbnail(id.clone()).await,
             Err(RuntimeError::PermissionDenied)
         );
         connected.next_reply(&path, Reply::LegacyHead)?;
@@ -188,7 +188,7 @@ async fn library_does_not_fall_back_to_legacy_originals_but_a_timeline_tile_can(
             .await?
             .ok_or("missing legacy photo")?;
         assert_eq!(
-            session.library_photo_thumbnail(id.clone()).await?,
+            session.derived_photo_thumbnail(id.clone()).await?,
             Some(preview)
         );
         assert!(session.viewer_photo_preview(id).await?.is_none());
@@ -206,7 +206,7 @@ async fn preview_sizes_coalesce_independently_and_only_an_original_can_satisfy_e
         let path = format!("{PATH_BLOBS}/{id}");
         let session = &connected.session;
         let tiny = session
-            .library_photo_thumbnail(id.clone())
+            .derived_photo_thumbnail(id.clone())
             .await?
             .ok_or("no thumbnail")?;
         let viewer_path = format!("{path}/previews/viewer");
@@ -232,7 +232,7 @@ async fn preview_sizes_coalesce_independently_and_only_an_original_can_satisfy_e
         connected.runtime.update_host(offline).await?;
         let local = connected.runtime.current_session().ok_or("lost session")?;
         assert_eq!(local.viewer_photo_preview(id.clone()).await?, Some(large));
-        assert_eq!(local.library_photo_thumbnail(id).await?, Some(tiny));
+        assert_eq!(local.derived_photo_thumbnail(id).await?, Some(tiny));
         assert_eq!(local.clear_media_cache().await?, 3);
         Ok(())
     })
@@ -253,7 +253,7 @@ async fn concurrent_sizes_share_inspection_only_while_a_transfer_is_active() -> 
         held.arrived.await?;
         let session = &connected.session;
         let small = session
-            .library_photo_thumbnail(id.clone())
+            .derived_photo_thumbnail(id.clone())
             .await?
             .ok_or("missing thumbnail")?;
         assert_eq!(image::load_from_memory(&small)?.width(), 384);
@@ -262,7 +262,7 @@ async fn concurrent_sizes_share_inspection_only_while_a_transfer_is_active() -> 
         assert_eq!(image::load_from_memory(&large)?.width(), 1280);
         assert_eq!(session.clear_media_cache().await?, 2);
         assert_eq!(
-            session.library_photo_thumbnail(id).await,
+            session.derived_photo_thumbnail(id).await,
             Err(RuntimeError::PermissionDenied)
         );
         Ok(())
@@ -276,7 +276,7 @@ async fn a_temporary_proxy_failure_preserves_the_photo_and_the_pairing() -> Test
         let id = upload_photo(&connected, 512).await?;
         let path = format!("{PATH_BLOBS}/{id}");
         let session = &connected.session;
-        let thumb = session.library_photo_thumbnail(id.clone()).await?;
+        let thumb = session.derived_photo_thumbnail(id.clone()).await?;
         assert!(thumb.is_some());
         connected.next_reply(
             &format!("{path}/previews/viewer"),
@@ -293,6 +293,90 @@ async fn a_temporary_proxy_failure_preserves_the_photo_and_the_pairing() -> Test
             Err(RuntimeError::Interrupted)
         );
         assert!(session.viewer_photo_preview(id).await?.is_some());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cached_unsupported_original_does_not_trigger_another_download_even_offline() -> TestResult
+{
+    with_responses(async |connected| {
+        let id = connected
+            .admin
+            .blobs()
+            .upload(BlobData::new("image/webp", None, vec![4, 5, 6]))
+            .await?
+            .id;
+        connected.session.media(id.clone()).await?;
+        let path = format!("{PATH_BLOBS}/{id}");
+        connected.next_reply(&path, Reply::Reject(StatusCode::FORBIDDEN))?;
+        assert_eq!(
+            connected
+                .session
+                .visible_photo_thumbnail(id.clone())
+                .await?,
+            None
+        );
+        assert_eq!(
+            connected
+                .session
+                .derived_photo_thumbnail(id.clone())
+                .await?,
+            None
+        );
+        let mut offline = host();
+        offline.network = NetworkState::Offline;
+        connected.runtime.update_host(offline).await?;
+        let local = connected
+            .runtime
+            .current_session()
+            .ok_or("missing session")?;
+        assert_eq!(local.visible_photo_thumbnail(id).await?, None);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_corrupt_original_never_suppresses_a_fresh_viewer_preview() -> TestResult {
+    with_responses(async |connected| {
+        let id = upload_photo(&connected, 58).await?;
+        connected.session.media(id.clone()).await?;
+        let database = rusqlite::Connection::open(
+            connected
+                .layout
+                .cache_directory()
+                .join("roamie/media.sqlite3"),
+        )?;
+        database.execute(
+            "UPDATE media_cache SET content = X'1234' WHERE rendition='original'",
+            [],
+        )?;
+        let image = connected
+            .session
+            .viewer_photo_preview(id)
+            .await?
+            .ok_or("missing replacement preview")?;
+        assert_eq!(image::load_from_memory(&image)?.width(), 58);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn viewer_rejects_a_pairing_retired_by_another_process() -> TestResult {
+    use o_machine_roamie_core::storage::{LocalStore, StorageError};
+    with_responses(async |connected| {
+        let id = upload_photo(&connected, 42).await?;
+        connected.session.media(id.clone()).await?;
+        let mut other = LocalStore::open(&connected.layout)?;
+        let pairing = other.pairings()?.pop().ok_or("missing pairing")?;
+        let _ = other.remove_pairing(&pairing, &crate::harness::DeviceVault::default())?;
+        assert_eq!(
+            connected.session.viewer_photo_preview(id).await,
+            Err(RuntimeError::Storage(StorageError::PairingRemoved))
+        );
         Ok(())
     })
     .await

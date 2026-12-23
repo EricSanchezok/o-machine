@@ -109,6 +109,13 @@ fn validate_schema(connection: &Connection, version: usize) -> StorageResult<()>
     if version >= 7 {
         required.push("pairing_denials");
     }
+    if version >= 8 {
+        required.extend([
+            "attachment_sources",
+            "message_attachments",
+            "attachment_backfill",
+        ]);
+    }
     let mut query = connection
         .prepare("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)")?;
     for table in required {

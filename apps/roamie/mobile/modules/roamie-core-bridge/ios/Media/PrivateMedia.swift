@@ -105,7 +105,7 @@ actor PrivateMedia {
             let token = MediaCancellation()
             return try await withTaskCancellationHandler {
                 if previewOnly {
-                    return try await session.libraryPhotoThumbnail(blobId: id, cancellation: token)
+                    return try await session.derivedPhotoThumbnail(blobId: id, cancellation: token)
                 }
                 return try await session.visiblePhotoThumbnail(blobId: id, cancellation: token)
             } onCancel: { token.cancel() }
@@ -266,7 +266,7 @@ actor PrivateMedia {
                 let writer = try PreviewWriter(destination: destination)
                 defer { writer.discard() }
                 try await withTaskCancellationHandler {
-                    try await session.streamPreview(blobId: id, writer: writer, cancellation: token)
+                    try await session.streamViewerOriginal(blobId: id, writer: writer, cancellation: token)
                 } onCancel: { token.cancel() }
                 try Task.checkCancellation()
                 try writer.finish()

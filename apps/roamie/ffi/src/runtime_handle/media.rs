@@ -165,14 +165,14 @@ impl SessionHandle {
         execute(async move { cancellation.run(session.visible_photo_thumbnail(id)).await }).await
     }
 
-    pub async fn library_photo_thumbnail(
+    pub async fn derived_photo_thumbnail(
         &self,
         blob_id: String,
         cancellation: Arc<MediaCancellation>,
     ) -> Result<Option<Vec<u8>>, BridgeError> {
         let session = self.session.clone();
         let id = blob_id.try_into()?;
-        execute(async move { cancellation.run(session.library_photo_thumbnail(id)).await }).await
+        execute(async move { cancellation.run(session.derived_photo_thumbnail(id)).await }).await
     }
 
     pub async fn viewer_photo_preview(
@@ -205,7 +205,7 @@ impl SessionHandle {
             .await
     }
 
-    pub async fn stream_preview(
+    pub async fn stream_viewer_original(
         &self,
         blob_id: String,
         writer: Box<dyn MediaWriter>,
@@ -272,7 +272,9 @@ impl SessionHandle {
             let transfer = async {
                 match policy {
                     TransferPolicy::NetworkOnly => session.stream_media(&id, write).await,
-                    TransferPolicy::CacheSmallFiles => session.stream_preview(id, write).await,
+                    TransferPolicy::CacheSmallFiles => {
+                        session.stream_viewer_original(id, write).await
+                    }
                 }
             };
             stopped

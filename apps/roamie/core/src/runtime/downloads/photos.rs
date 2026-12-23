@@ -10,133 +10,187 @@ use crate::{
         RuntimeError, RuntimeResult, SessionHandle,
         blob::validate_blob_path,
         control::RequestClass,
-        image_compress::{MAX_THUMBNAIL_SOURCE, decoder_slot, render_thumbnail, supports_photo},
+        image_compress::{
+            MAX_THUMBNAIL_SOURCE, decoder_slot, render_thumbnail, supports_photo, try_decoder_slot,
+        },
+        session::Session,
     },
-    storage::Rendition,
+    storage::{LocalStore, Rendition},
 };
 use proto::BlobId;
-use sdk::BlobPreview;
+use sdk::{BlobInspection, BlobPreview};
+use std::sync::Arc;
+use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, SemaphorePermit};
+
+const THUMBNAIL: Rendition = Rendition::Preview(BlobPreview::Thumbnail);
+const VIEWER: Rendition = Rendition::Preview(BlobPreview::Viewer);
+const THUMBNAIL_SOURCES: &[(Rendition, usize)] = &[
+    (THUMBNAIL, BlobPreview::Thumbnail.max_bytes()),
+    (VIEWER, BlobPreview::Viewer.max_bytes()),
+    (Rendition::Original, MAX_THUMBNAIL_SOURCE),
+];
+const VIEWER_SOURCES: &[(Rendition, usize)] = &[
+    (VIEWER, BlobPreview::Viewer.max_bytes()),
+    (Rendition::Original, MAX_THUMBNAIL_SOURCE),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Surface {
-    Timeline,
-    Library,
+enum PhotoRequest {
+    CachedThumbnail,
+    Thumbnail,
+    ThumbnailOrSmallOriginal,
     Viewer,
+}
+
+enum PhotoRead {
+    // None is definitive. Native viewers can use a verified original directly.
+    Ready(Option<Vec<u8>>),
+    Render(Vec<u8>, SemaphorePermit<'static>),
+    WaitForDecoder,
+    WaitForTransfer(Arc<Mutex<()>>),
+    Download {
+        owner: OwnedMutexGuard<()>,
+        inspection: Arc<OnceCell<BlobInspection>>,
+        thumbnail_slot: Option<Arc<Mutex<()>>>,
+    },
+}
+
+impl Session {
+    /// A hot read and a cold miss each need one worker visit. Only readers
+    /// waiting for this same image or an occupied decoder revisit the cache.
+    fn plan_photo_read(
+        &mut self,
+        store: &LocalStore,
+        id: BlobId,
+        request: PhotoRequest,
+        mut decoder: Option<SemaphorePermit<'static>>,
+    ) -> RuntimeResult<PhotoRead> {
+        let viewer = request == PhotoRequest::Viewer;
+        let sources = if viewer {
+            VIEWER_SOURCES
+        } else {
+            THUMBNAIL_SOURCES
+        };
+        let cached = self.read_cached_media(store, &id, sources, |rendition, bytes| {
+            if viewer {
+                return PhotoRead::Ready((rendition == VIEWER).then(|| bytes.to_vec()));
+            }
+            if rendition == THUMBNAIL {
+                return PhotoRead::Ready(Some(bytes.to_vec()));
+            }
+            // Reserve before copying a multi-megabyte source out of SQLite.
+            match decoder.take().or_else(try_decoder_slot) {
+                Some(permit) => PhotoRead::Render(bytes.to_vec(), permit),
+                None => PhotoRead::WaitForDecoder,
+            }
+        })?;
+        if let Some(hit) = cached {
+            return Ok(hit);
+        }
+        if request == PhotoRequest::CachedThumbnail {
+            return Ok(PhotoRead::Ready(None));
+        }
+        let rendition = if viewer { VIEWER } else { THUMBNAIL };
+        let transfer =
+            super::share_while_active(&mut self.downloads.pending, (id.clone(), rendition));
+        let Ok(owner) = transfer.clone().try_lock_owned() else {
+            return Ok(PhotoRead::WaitForTransfer(transfer));
+        };
+        Ok(PhotoRead::Download {
+            owner,
+            inspection: super::share_while_active(&mut self.downloads.inspections, id),
+            thumbnail_slot: (!viewer).then(|| self.downloads.thumbnail_slot.clone()),
+        })
+    }
 }
 
 impl SessionHandle {
     /// Quotes, menus and adjacent pages use verified local content only.
     pub async fn cached_photo_thumbnail(&self, id: BlobId) -> RuntimeResult<Option<Vec<u8>>> {
-        let thumbnail = (Rendition::Thumbnail, BlobPreview::Thumbnail.max_bytes());
-        if let Some((_, image)) = self.read_cached_media(&id, [thumbnail]).await? {
-            return Ok(Some(image));
+        self.read_photo(id, PhotoRequest::CachedThumbnail).await
+    }
+
+    /// Only a visible conversation photo may fetch a small legacy original.
+    pub async fn visible_photo_thumbnail(&self, id: BlobId) -> RuntimeResult<Option<Vec<u8>>> {
+        self.read_photo(id, PhotoRequest::ThumbnailOrSmallOriginal)
+            .await
+    }
+
+    /// Tiles and selected photos may download a thumbnail, never an original.
+    pub async fn derived_photo_thumbnail(&self, id: BlobId) -> RuntimeResult<Option<Vec<u8>>> {
+        self.read_photo(id, PhotoRequest::Thumbnail).await
+    }
+
+    /// None asks the native viewer to open the original through its file decoder.
+    pub async fn viewer_photo_preview(&self, id: BlobId) -> RuntimeResult<Option<Vec<u8>>> {
+        self.read_photo(id, PhotoRequest::Viewer).await
+    }
+
+    async fn read_photo(
+        &self,
+        id: BlobId,
+        request: PhotoRequest,
+    ) -> RuntimeResult<Option<Vec<u8>>> {
+        let mut decoder = None;
+        loop {
+            let lookup = id.clone();
+            let read = self
+                .call(move |session, resources| {
+                    session.plan_photo_read(&resources.store, lookup, request, decoder)
+                })
+                .await?;
+            decoder = None;
+            match read {
+                PhotoRead::Ready(image) => return Ok(image),
+                PhotoRead::WaitForDecoder => decoder = Some(decoder_slot().await?),
+                PhotoRead::WaitForTransfer(transfer) => drop(transfer.lock().await),
+                PhotoRead::Render(bytes, permit) => {
+                    return self.make_thumbnail(id, bytes, permit).await;
+                }
+                PhotoRead::Download {
+                    owner: _owner,
+                    inspection,
+                    thumbnail_slot,
+                } => {
+                    let _slot = match thumbnail_slot {
+                        Some(slot) => Some(slot.lock_owned().await),
+                        None => None,
+                    };
+                    return self.fetch_photo(id, request, inspection).await;
+                }
+            }
         }
-        // Only one large source at a time. A concurrent view may already
-        // have produced the thumbnail while this view waited for the slot.
-        let permit = decoder_slot().await?;
-        let Some((part, source)) = self
-            .read_cached_media(
-                &id,
-                [
-                    thumbnail,
-                    (Rendition::Viewer, BlobPreview::Viewer.max_bytes()),
-                    (Rendition::Original, MAX_THUMBNAIL_SOURCE),
-                ],
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        if part == Rendition::Thumbnail {
-            return Ok(Some(source));
-        }
+    }
+
+    async fn make_thumbnail(
+        &self,
+        id: BlobId,
+        source: Vec<u8>,
+        permit: SemaphorePermit<'static>,
+    ) -> RuntimeResult<Option<Vec<u8>>> {
         let Some(image) = render_thumbnail(source, permit).await? else {
             return Ok(None);
         };
-        self.remember_download(id, Rendition::Thumbnail, image)
-            .await
-            .map(Some)
+        self.remember_download(id, THUMBNAIL, image).await.map(Some)
     }
 
-    pub async fn visible_photo_thumbnail(&self, id: BlobId) -> RuntimeResult<Option<Vec<u8>>> {
-        self.load_thumbnail(id, Surface::Timeline).await
-    }
-
-    pub async fn library_photo_thumbnail(&self, id: BlobId) -> RuntimeResult<Option<Vec<u8>>> {
-        self.load_thumbnail(id, Surface::Library).await
-    }
-
-    async fn load_thumbnail(&self, id: BlobId, surface: Surface) -> RuntimeResult<Option<Vec<u8>>> {
-        let slot = self
-            .call(|_, resources| Ok(resources.photo_download_slot.clone()))
-            .await?;
-        let _download = if let Ok(guard) = slot.try_lock() {
-            guard
-        } else {
-            // A warm tile need not wait for an unrelated transfer.
-            if let Some(image) = self.cached_photo_thumbnail(id.clone()).await? {
-                return Ok(Some(image));
-            }
-            slot.lock().await
-        };
-        if let Some(image) = self.cached_photo_thumbnail(id.clone()).await? {
-            return Ok(Some(image));
-        }
-        self.fetch_photo(id, surface).await
-    }
-
-    /// None asks the native viewer to open the original through its existing
-    /// file decoder. A previously downloaded original also works offline.
-    pub async fn viewer_photo_preview(&self, id: BlobId) -> RuntimeResult<Option<Vec<u8>>> {
-        let _owner = self.download_lock(&id, Rendition::Viewer).await?;
-        if let Some((_, image)) = self
-            .read_cached_media(&id, [(Rendition::Viewer, BlobPreview::Viewer.max_bytes())])
-            .await?
-        {
-            return Ok(Some(image));
-        }
-        let lookup = id.clone();
-        let has_original = self
-            .call(move |session, resources| {
-                session
-                    .stored
-                    .chat()?
-                    .environment()
-                    .require_authenticated()?;
-                Ok(resources
-                    .store
-                    .has_cached_original(&session.pairing, &lookup, MAX_THUMBNAIL_SOURCE)
-                    .unwrap_or(false))
-            })
-            .await?;
-        if has_original {
-            return Ok(None);
-        }
-        self.fetch_photo(id, Surface::Viewer).await
-    }
-
-    async fn fetch_photo(&self, id: BlobId, surface: Surface) -> RuntimeResult<Option<Vec<u8>>> {
+    async fn fetch_photo(
+        &self,
+        id: BlobId,
+        request: PhotoRequest,
+        inspection: Arc<OnceCell<BlobInspection>>,
+    ) -> RuntimeResult<Option<Vec<u8>>> {
         validate_blob_path(&id)?;
-        let (kind, rendition) = match surface {
-            Surface::Viewer => (BlobPreview::Viewer, Rendition::Viewer),
-            Surface::Timeline | Surface::Library => (BlobPreview::Thumbnail, Rendition::Thumbnail),
+        let size = if request == PhotoRequest::Viewer {
+            BlobPreview::Viewer
+        } else {
+            BlobPreview::Thumbnail
         };
-        // Cold, selected photos may need both sizes. Share a single HEAD while
-        // preserving independent authenticated GETs, cancellation and byte caps.
-        let lookup = id.clone();
-        let inspection = self
-            .call(move |session, _| {
-                Ok(super::share_while_active(
-                    &mut session.downloads.inspections,
-                    lookup,
-                ))
-            })
-            .await?;
         let source = &id;
         let result = self
             .control_with_admission(
                 move |_, link, resources| {
-                    if surface != Surface::Viewer {
+                    if request != PhotoRequest::Viewer {
                         resources.host.require_online()?;
                     }
                     link.requests.reserve(RequestClass::Download)
@@ -151,43 +205,37 @@ impl SessionHandle {
                         return Ok(None);
                     }
                     if info.supports_previews {
-                        let Some(image) = api.download_preview(source, kind).await? else {
+                        let Some(image) = api.download_preview(source, size).await? else {
                             return Ok(None);
                         };
                         let format = image::ImageFormat::from_mime_type(&image.mime)
                             .ok_or(RuntimeError::Protocol)?;
-                        let (width, height) = image::ImageReader::with_format(
-                            std::io::Cursor::new(&image.bytes),
-                            format,
-                        )
-                        .into_dimensions()
-                        .map_err(|_| RuntimeError::Protocol)?;
-                        if width.min(height) == 0 || width.max(height) > kind.max_edge() {
-                            return Err(RuntimeError::Protocol);
-                        }
-                        return Ok(Some((rendition, image.bytes.to_vec())));
+                        let budget = raster::DecodeBudget {
+                            max_edge: size.max_edge(),
+                            max_bytes: 16 * 1024 * 1024,
+                        };
+                        budget
+                            .open(&image.bytes, format, raster::AnimationPolicy::Skip)
+                            .ok_or(RuntimeError::Protocol)?;
+                        return Ok(Some((Rendition::Preview(size), Vec::from(image.bytes))));
                     }
-                    if surface != Surface::Timeline || meta.size_bytes > MAX_THUMBNAIL_SOURCE as u64
+                    if request != PhotoRequest::ThumbnailOrSmallOriginal
+                        || meta.size_bytes > MAX_THUMBNAIL_SOURCE as u64
                     {
                         return Ok(None);
                     }
                     let original = api.download_bounded(source, MAX_THUMBNAIL_SOURCE).await?;
-                    Ok(Some((Rendition::Original, original.bytes.to_vec())))
+                    Ok(Some((Rendition::Original, Vec::from(original.bytes))))
                 },
             )
             .await?;
-        let Some((part, bytes)) = result else {
+        let Some((rendition, bytes)) = result else {
             return Ok(None);
         };
-        let bytes = self.remember_download(id.clone(), part, bytes).await?;
-        if part != Rendition::Original {
-            return Ok(Some(bytes));
+        let bytes = self.remember_download(id.clone(), rendition, bytes).await?;
+        if rendition == Rendition::Original {
+            return self.make_thumbnail(id, bytes, decoder_slot().await?).await;
         }
-        let Some(image) = render_thumbnail(bytes, decoder_slot().await?).await? else {
-            return Ok(None);
-        };
-        self.remember_download(id, Rendition::Thumbnail, image)
-            .await
-            .map(Some)
+        Ok(Some(bytes))
     }
 }

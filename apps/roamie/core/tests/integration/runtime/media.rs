@@ -68,7 +68,7 @@ async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ra
         let large_id = connected.upload_blob(vec![7; large]).await?;
         let mut received = 0;
         session
-            .stream_preview(large_id, |chunk| {
+            .stream_viewer_original(large_id, |chunk| {
                 assert_eq!(received, chunk.offset);
                 assert_eq!(chunk.total_bytes, large);
                 assert!(chunk.bytes.len() <= 512 * 1024);
@@ -83,7 +83,7 @@ async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ra
         let id = connected.upload_blob(expected.clone()).await?;
         assert!(
             session
-                .stream_preview(id.clone(), |_| {
+                .stream_viewer_original(id.clone(), |_| {
                     Err(std::io::Error::other("full volume"))
                 })
                 .await
@@ -93,19 +93,21 @@ async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ra
         let path = format!("{PATH_BLOBS}/{id}");
         connected.next_reply(&path, Reply::CorruptBody)?;
         assert_eq!(
-            session.stream_preview(id.clone(), |_| Ok(())).await,
+            session.stream_viewer_original(id.clone(), |_| Ok(())).await,
             Err(RuntimeError::Protocol)
         );
         assert_eq!(session.clear_media_cache().await?, 0);
 
-        session.stream_preview(id.clone(), |_| Ok(())).await?;
+        session
+            .stream_viewer_original(id.clone(), |_| Ok(()))
+            .await?;
         let mut offline = host();
         offline.network = NetworkState::Offline;
         connected.runtime.update_host(offline).await?;
         let local = connected.runtime.current_session().ok_or("lost session")?;
         let mut replay = Vec::new();
         local
-            .stream_preview(id.clone(), |chunk| {
+            .stream_viewer_original(id.clone(), |chunk| {
                 assert_eq!(chunk.offset, replay.len());
                 assert!(chunk.bytes.len() <= 512 * 1024);
                 replay.extend_from_slice(chunk.bytes);
@@ -116,7 +118,7 @@ async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ra
         assert_eq!(local.clear_media_cache().await?, 1);
         assert!(
             local
-                .stream_preview(id, |_| panic!("uncached offline read"))
+                .stream_viewer_original(id, |_| panic!("uncached offline read"))
                 .await
                 .is_err()
         );

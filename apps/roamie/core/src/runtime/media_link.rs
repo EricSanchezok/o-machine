@@ -159,7 +159,7 @@ impl MediaLink {
     /// Validate a presigned blob receipt against a direct HTTP(S) endpoint.
     ///
     /// Native OS media renderers cannot load `iroh://` endpoints directly; callers must
-    /// fall back to authenticated streaming (`stream_preview` / `stream_media`) over Iroh.
+    /// fall back to authenticated streaming (`stream_viewer_original` / `stream_media`) over Iroh.
     pub fn resolve_ticket_url(
         endpoint: &str,
         receipt: &BlobPresignReceipt,

@@ -108,7 +108,7 @@ class RoamieCoreBridgeModule : Module() {
                                 "local" -> media.thumbnail(id)
                                 "blob" -> when (purpose) {
                                     "timeline" -> withMediaCancellation { token -> session.visiblePhotoThumbnail(id, token) }
-                                    "library", "selected" -> withMediaCancellation { token -> session.libraryPhotoThumbnail(id, token) }
+                                    "library", "selected" -> withMediaCancellation { token -> session.derivedPhotoThumbnail(id, token) }
                                     else -> session.cachedPhotoThumbnail(id)
                                 }
                                 else -> null

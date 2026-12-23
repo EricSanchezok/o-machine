@@ -26,6 +26,7 @@ const RANGE_BYTES: usize = 512 * 1024;
 /// releases its guard and a waiter rechecks the verified cache.
 #[derive(Default)]
 pub(super) struct SessionDownloads {
+    thumbnail_slot: Arc<Mutex<()>>,
     pending: HashMap<(BlobId, Rendition), Weak<Mutex<()>>>,
     inspections: HashMap<BlobId, Weak<OnceCell<sdk::BlobInspection>>>,
 }
@@ -41,6 +42,24 @@ fn share_while_active<K: Hash + Eq, V: Default>(table: &mut HashMap<K, Weak<V>>,
     let value = Arc::default();
     *slot = Arc::downgrade(&value);
     value
+}
+
+impl super::session::Session {
+    fn read_cached_media<T>(
+        &self,
+        store: &crate::storage::LocalStore,
+        id: &BlobId,
+        choices: &[(Rendition, usize)],
+        read: impl FnMut(Rendition, &[u8]) -> T,
+    ) -> RuntimeResult<Option<T>> {
+        self.stored.chat()?.environment().require_authenticated()?;
+        match store.read_cached_rendition(&self.pairing, id, choices, read) {
+            Ok(hit) => Ok(hit),
+            Err(StorageError::PairingRemoved) => Err(StorageError::PairingRemoved.into()),
+            // Cache health cannot block a verified network transfer.
+            Err(_) => Ok(None),
+        }
+    }
 }
 
 impl RoamieRuntime {
@@ -104,42 +123,28 @@ impl SessionHandle {
         Ok(slot.lock_owned().await)
     }
 
-    async fn read_cached_media<const N: usize>(
-        &self,
-        id: &BlobId,
-        choices: [(Rendition, usize); N],
-    ) -> RuntimeResult<Option<(Rendition, Vec<u8>)>> {
+    async fn cached_original(&self, id: &BlobId, limit: usize) -> RuntimeResult<Option<Vec<u8>>> {
         let lookup = id.clone();
         self.call(move |session, resources| {
-            session
-                .stored
-                .chat()?
-                .environment()
-                .require_authenticated()?;
-            match resources
-                .store
-                .cached_rendition(&session.pairing, &lookup, &choices)
-            {
-                Ok(hit) => Ok(hit),
-                Err(StorageError::PairingRemoved) => Err(StorageError::PairingRemoved.into()),
-                Err(_) => Ok(None),
-            }
+            session.read_cached_media(
+                &resources.store,
+                &lookup,
+                &[(Rendition::Original, limit)],
+                |_, bytes| bytes.to_vec(),
+            )
         })
         .await
     }
 
     /// Supply a temporary viewer file. Large originals stream directly. For
     /// smaller media, allow offline replay and remember only verified downloads.
-    pub async fn stream_preview(
+    pub async fn stream_viewer_original(
         &self,
         id: BlobId,
         mut consume: impl FnMut(MediaChunk<'_>) -> std::io::Result<()> + Send,
     ) -> RuntimeResult<()> {
         let _owner = self.download_lock(&id, Rendition::Original).await?;
-        if let Some((_, cached)) = self
-            .read_cached_media(&id, [(Rendition::Original, MAX_THUMBNAIL_SOURCE)])
-            .await?
-        {
+        if let Some(cached) = self.cached_original(&id, MAX_THUMBNAIL_SOURCE).await? {
             for (index, bytes) in cached.chunks(RANGE_BYTES).enumerate() {
                 consume(MediaChunk {
                     offset: index * RANGE_BYTES,
@@ -184,11 +189,8 @@ impl SessionHandle {
     /// Read a downloaded blob offline when present. A cache write failure cannot lose a successful fetch.
     pub async fn media(&self, id: BlobId) -> RuntimeResult<Vec<u8>> {
         let _owner = self.download_lock(&id, Rendition::Original).await?;
-        if let Some((_, bytes)) = self
-            .read_cached_media(
-                &id,
-                [(Rendition::Original, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)],
-            )
+        if let Some(bytes) = self
+            .cached_original(&id, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
             .await?
         {
             return Ok(bytes);
@@ -217,7 +219,7 @@ impl SessionHandle {
         self.call(move |session, resources| {
             let environment = session.stored.chat()?.environment();
             // Local thumbnails can also be produced from an offline original.
-            if rendition == Rendition::Thumbnail {
+            if rendition == Rendition::Preview(sdk::BlobPreview::Thumbnail) {
                 environment.require_authenticated()?;
             } else {
                 environment.require_delivery_connection()?;

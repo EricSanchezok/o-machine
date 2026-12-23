@@ -201,7 +201,7 @@ internal class PrivateMedia(private val context: Context) {
                 }
                 kind == "blob" -> withMediaCancellation { token ->
                     PreviewWriter(target).use { writer ->
-                        session.streamPreview(id, writer, token)
+                        session.streamViewerOriginal(id, writer, token)
                         writer.finish()
                     }
                 }

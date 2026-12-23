@@ -27,6 +27,11 @@ pub(super) const MAX_THUMBNAIL_SOURCE: usize = 8 * 1024 * 1024;
 // Full resolution decoding is the expensive step. Compose and display share
 // one slot, including cancelled work still running on the blocking pool.
 static DECODER: Semaphore = Semaphore::const_new(1);
+
+pub(super) fn try_decoder_slot() -> Option<SemaphorePermit<'static>> {
+    DECODER.try_acquire().ok()
+}
+
 pub(super) async fn decoder_slot() -> RuntimeResult<SemaphorePermit<'static>> {
     DECODER
         .acquire()

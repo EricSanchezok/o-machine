@@ -151,6 +151,7 @@ pub(super) struct HeldReply {
 }
 
 pub(super) struct Connected {
+    pub layout: o_machine_roamie_core::layout::RoamieLayout,
     pub runtime: RoamieRuntime,
     pub session: SessionHandle,
     pub vault: Arc<DeviceVault>,
@@ -294,6 +295,7 @@ pub(super) async fn with_clock(
         wait_until(&runtime, |_| true).await?;
         runtime.subscribe().wait_for(|s| s.bot_revision > 0).await?;
         let result = scenario(Connected {
+            layout: layout(root.path())?,
             runtime: runtime.clone(),
             vault,
             admin,

@@ -6,33 +6,33 @@
 //! before checking the durable pairing so retirement cannot race a late insert.
 
 use proto::BlobId;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sdk::BlobPreview;
 
+use super::media_database::CacheAccess;
 use super::{LocalStore, Pairing, StorageError, StorageResult};
+use crate::RoamieError;
 
 /// Derivatives share quota and eviction with originals, never their lookup key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Rendition {
     Original,
-    Thumbnail,
-    Viewer,
+    Preview(BlobPreview),
 }
 
 impl Rendition {
     const fn max_bytes(self) -> usize {
         match self {
             Self::Original => proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES,
-            Self::Thumbnail => BlobPreview::Thumbnail.max_bytes(),
-            Self::Viewer => BlobPreview::Viewer.max_bytes(),
+            Self::Preview(size) => size.max_bytes(),
         }
     }
 
     const fn key(self) -> &'static str {
         match self {
             Self::Original => "original",
-            Self::Thumbnail => "thumbnail-v1",
-            Self::Viewer => "viewer-v1",
+            Self::Preview(BlobPreview::Thumbnail) => "thumbnail-v1",
+            Self::Preview(BlobPreview::Viewer) => "viewer-v1",
         }
     }
 }
@@ -62,10 +62,11 @@ impl LocalStore {
             return Err(StorageError::MediaTooLarge);
         }
         self.retry_media_cleanup()?;
-        self.with_media_database(|database| {
+        self.with_media_database(CacheAccess::Renditions, |database| {
             let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
             pairing.require_current(&self.connection)?;
-            let digest = (rendition!=Rendition::Original).then(|| BlobId::from_content(content).to_string());
+            let digest = (rendition != Rendition::Original)
+                .then(|| BlobId::from_content(content).to_string());
             transaction.execute(
                 "INSERT OR REPLACE INTO media_cache(pairing_id, blob_id, rendition, digest, content) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![pairing.id, blob_id.as_str(), rendition.key(), digest, content],
@@ -89,52 +90,48 @@ impl LocalStore {
         pairing: &Pairing,
         blob_id: &BlobId,
     ) -> StorageResult<Option<Vec<u8>>> {
-        self.cached_rendition(
+        self.read_cached_rendition(
             pairing,
             blob_id,
             &[(Rendition::Original, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)],
+            |_, content| content.to_vec(),
         )
-        .map(|item| item.map(|(_, bytes)| bytes))
     }
 
-    /// Try candidates in preference order using one connection. Reject an
-    /// oversized or damaged entry before passing any bytes to a native decoder.
-    pub(crate) fn cached_rendition(
+    /// Verify candidates in preference order on a single connection. A caller
+    /// can check an original or reserve a decoder without copying the payload.
+    pub(crate) fn read_cached_rendition<T>(
         &self,
         pairing: &Pairing,
         blob_id: &BlobId,
         choices: &[(Rendition, usize)],
-    ) -> StorageResult<Option<(Rendition, Vec<u8>)>> {
+        mut read: impl FnMut(Rendition, &[u8]) -> T,
+    ) -> StorageResult<Option<T>> {
         pairing.require_current(&self.connection)?;
-        let item = self.with_media_database(|database| {
+        let item = self.with_media_database(CacheAccess::Renditions, |database| {
             let mut select = database.prepare(
                 "SELECT content, digest FROM media_cache
-                 WHERE pairing_id=?1 AND blob_id=?2 AND rendition=?3 AND length(content)<=?4",
+                 WHERE pairing_id=?1 AND blob_id=?2 AND rendition=?3 AND length(content) BETWEEN 1 AND ?4",
             )?;
-            for &(rendition, max_bytes) in choices {
-                let entry = select
-                    .query_row(
-                        params![
-                            pairing.id,
-                            blob_id.as_str(),
-                            rendition.key(),
-                            i64::try_from(max_bytes).unwrap_or(i64::MAX)
-                        ],
-                        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
-                    )
-                    .optional()?;
-                let Some((bytes, digest)) = entry else {
-                    continue;
-                };
+            for &(rendition, limit) in choices {
+                let mut rows = select.query(params![
+                    pairing.id, blob_id.as_str(), rendition.key(),
+                    i64::try_from(limit.min(rendition.max_bytes())).unwrap_or(i64::MAX)
+                ])?;
+                let Some(row) = rows.next()? else { continue };
+                let bytes = row.get_ref(0)?.as_blob().map_err(|_| StorageError::Corrupt)?;
                 let valid = match rendition {
                     Rendition::Original => {
                         !proto::id::is_valid_sha256_digest(blob_id.as_str())
-                            || BlobId::from_content(&bytes) == *blob_id
+                            || BlobId::from_content(bytes) == *blob_id
                     }
-                    _ => digest.as_deref() == Some(BlobId::from_content(&bytes).as_str()),
+                    Rendition::Preview(_) => {
+                        row.get::<_, Option<String>>(1)?.as_deref()
+                            == Some(BlobId::from_content(bytes).as_str())
+                    }
                 };
                 if valid {
-                    return Ok(Some((rendition, bytes)));
+                    return Ok(Some(read(rendition, bytes)));
                 }
             }
             Ok(None)
@@ -143,27 +140,11 @@ impl LocalStore {
         Ok(item)
     }
 
-    /// Let the file viewer consume an original once instead of allocating a
-    /// second copy just to decide whether a remote preview is necessary.
-    pub(crate) fn has_cached_original(
-        &self,
-        pairing: &Pairing,
-        blob_id: &BlobId,
-        max_bytes: usize,
-    ) -> StorageResult<bool> {
-        pairing.require_current(&self.connection)?;
-        self.with_media_database(|database|{
-            Ok(database.prepare("SELECT 1 FROM media_cache
-                WHERE pairing_id=?1 AND blob_id=?2 AND rendition='original' AND length(content)<=?3")?
-                .exists(params![pairing.id,blob_id.as_str(),i64::try_from(max_bytes).unwrap_or(i64::MAX)])?)
-        })
-    }
-
     /// Logical payload bytes for this pairing. Excludes the durable outbox and
     /// SQLite file overhead shared with other pairings.
     pub fn media_cache_bytes(&self, pairing: &Pairing) -> StorageResult<u64> {
         pairing.require_current(&self.connection)?;
-        let used: i64 = self.with_media_database(|database| {
+        let used: i64 = self.with_media_database(CacheAccess::Maintenance, |database| {
             Ok(database.query_row(
                 "SELECT coalesce(sum(length(content)),0) FROM media_cache WHERE pairing_id=?1",
                 [pairing.id],
@@ -176,13 +157,10 @@ impl LocalStore {
 
     pub fn clear_media_cache(&mut self, pairing: &Pairing) -> StorageResult<usize> {
         pairing.require_current(&self.connection)?;
-        self.with_media_database(|database| {
-            let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            pairing.require_current(&self.connection)?;
-            let removed =
-                transaction.execute("DELETE FROM media_cache WHERE pairing_id=?1", [pairing.id])?;
-            transaction.commit()?;
-            Ok(removed)
+        self.with_media_database(CacheAccess::Maintenance, |database| {
+            purge_pairing_media(database, pairing.id, || {
+                pairing.require_current(&self.connection)
+            })
         })
     }
 
@@ -197,12 +175,10 @@ impl LocalStore {
         if retired.is_empty() {
             return Ok(());
         }
-        self.with_media_database(|database| {
-            let transaction = database.transaction()?;
-            for id in &retired {
-                transaction.execute("DELETE FROM media_cache WHERE pairing_id=?1", [id])?;
+        self.with_media_database(CacheAccess::Maintenance, |database| {
+            for &id in &retired {
+                purge_pairing_media(database, id, || Ok(()))?;
             }
-            transaction.commit()?;
             Ok(())
         })?;
         let transaction = self.write()?;
@@ -212,4 +188,53 @@ impl LocalStore {
         transaction.commit()?;
         Ok(())
     }
+}
+
+/// Check live ownership after acquiring the cache writer. Retired ids are
+/// never reused and stay queued in durable storage until the purge succeeds.
+fn purge_pairing_media(
+    database: &mut Connection,
+    pairing_id: [u8; 16],
+    check_owner: impl Fn() -> StorageResult<()>,
+) -> StorageResult<usize> {
+    let delete_all = |database: &mut Connection| -> StorageResult<usize> {
+        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_owner()?;
+        let count =
+            transaction.execute("DELETE FROM media_cache WHERE pairing_id=?1", [pairing_id])?;
+        transaction.commit()?;
+        Ok(count)
+    };
+    match delete_all(database) {
+        Err(StorageError::Domain(RoamieError::StorageCapacityExceeded)) => {}
+        result => return result,
+    }
+
+    // A rollback journal can grow as large as the data it is freeing. Only
+    // this disposable connection may trade crash recovery for space. Bound
+    // memory to one entry per transaction and never drop another pairing.
+    database.execute_batch("PRAGMA journal_mode = MEMORY")?;
+    let mut through = i64::MAX;
+    let mut removed = 0;
+    loop {
+        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_owner()?;
+        let sequence = transaction
+            .query_row(
+                "DELETE FROM media_cache WHERE sequence=(
+                SELECT max(sequence) FROM media_cache WHERE pairing_id=?1 AND sequence<=?2
+             ) RETURNING sequence",
+                params![pairing_id, through],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        transaction.commit()?;
+        let Some(sequence) = sequence else { break };
+        removed += 1;
+        let Some(previous) = sequence.checked_sub(1) else {
+            break;
+        };
+        through = previous;
+    }
+    Ok(removed)
 }
