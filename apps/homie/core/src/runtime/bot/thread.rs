@@ -17,7 +17,7 @@ use crate::contract::{
     BotDetail, BotProcessBlock, BotProcessItem, BotRunState, BotSummary, BotThreadMessage,
     BotThreadSnapshot, BotToolCall, BotToolStatus, ChatMessageRole, ChatPart,
 };
-use crate::runtime::chat::{classify_message_origin, now_epoch_ms};
+use crate::runtime::chat::{classify_message_origin, now_epoch_ms, page_reaches_oldest};
 
 const PRESIGN_REFRESH_MARGIN_MS: i64 = 30_000;
 const MAX_ARGS_SUMMARY_CHARS: usize = 72;
@@ -215,9 +215,30 @@ impl BotThreadState {
             });
     }
 
+    /// After an absence longer than the catch-up window, keep an explicit path
+    /// to load older events instead of splicing two disconnected pages together.
+    pub(super) fn refresh_recent_events(
+        &mut self,
+        events: &[Event],
+        has_more: bool,
+    ) -> Vec<BlobId> {
+        if has_more
+            && let (Some(first), Some(last)) = (events.first(), self.committed.keys().next_back())
+            && first.id > *last
+        {
+            self.committed.clear();
+        }
+        self.ingest_events(events, Some(has_more))
+    }
+
     /// Ingests a historical, initial-open, or reconnect `events_before` page of `Timeline::Bot`
     /// events without allowing historical assistant timestamps to overwrite the live turn clock.
     pub fn ingest_events(&mut self, events: &[Event], has_more: Option<bool>) -> Vec<BlobId> {
+        if let Some(more) = has_more
+            && page_reaches_oldest(events, self.committed.keys().next().copied())
+        {
+            self.has_more_history = more;
+        }
         let prev_max_id = self.committed.keys().next_back().copied();
         let mut tail_saw_user = false;
         let mut tail_saw_assistant = false;
@@ -250,9 +271,6 @@ impl BotThreadState {
             self.committed.insert(ev.id, ev.clone());
         }
 
-        if let Some(more) = has_more {
-            self.has_more_history = more;
-        }
         if tail_saw_user {
             self.optimistic_user = None;
         }

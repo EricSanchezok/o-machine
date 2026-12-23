@@ -65,6 +65,7 @@ export function useAttachmentSearch(session: string, filter: LibraryFilter, sear
   }, [filter, search, request]);
 
   function loadMore() {
+    if (request || !next) return;
     setFailed(false);
     setRequest(next);
   }

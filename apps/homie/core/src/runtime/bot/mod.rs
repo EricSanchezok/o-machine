@@ -520,14 +520,20 @@ impl HomieRuntime {
         let detail = map_proto_detail(&record);
         let timeline = format!("bot:{parsed}");
 
-        // Install the initial BotThreadState BEFORE attaching/hot-swapping the per-Bot Signal stream
-        // so live frames arriving during `events_before` hydration are captured instead of dropped.
-        {
+        // Keep already loaded pages on a same-Bot reconnect. Install the target
+        // before starting the signal stream so it can receive live frames.
+        let retained = {
             let mut guard = self.shared.write_state();
-            guard
-                .bots
-                .set_open_thread(Some(BotThreadState::new(detail, session.source_id.clone())));
-        }
+            if let Some(thread) = guard.bots.open_thread_mut(parsed.as_str()) {
+                thread.replace_detail(detail);
+                true
+            } else {
+                guard
+                    .bots
+                    .set_open_thread(Some(BotThreadState::new(detail, session.source_id.clone())));
+                false
+            }
+        };
 
         let stream_cancel = if record.status == BotStatus::Closed {
             self.shared.stop_active_bot_stream();
@@ -546,8 +552,10 @@ impl HomieRuntime {
             Err(err) => {
                 if self.shared.is_current_bot_open(open_gen) {
                     self.shared.stop_active_bot_stream();
-                    self.shared.write_state().bots.set_open_thread(None);
-                    self.shared.emit(HomieEvent::BotThreadChanged(None));
+                    if !retained {
+                        self.shared.write_state().bots.set_open_thread(None);
+                        self.shared.emit(HomieEvent::BotThreadChanged(None));
+                    }
                 }
                 return Err(err.into());
             }
@@ -565,7 +573,7 @@ impl HomieRuntime {
             let Some(thread) = guard.bots.open_thread_mut(parsed.as_str()) else {
                 return Ok(None);
             };
-            let uncached = thread.ingest_events(&page.events, Some(page.has_more));
+            let uncached = thread.refresh_recent_events(&page.events, page.has_more);
             (thread.snapshot(), uncached)
         };
         self.shared

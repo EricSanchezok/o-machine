@@ -168,6 +168,7 @@ async fn bot_spawn_streams_thread_auto_titles_patches_summarizes_and_archives_re
         .ok_or("expected archived bot thread")?;
     assert_eq!(reopened.detail.status, BotRunState::Closed);
     assert!(reopened.messages.len() >= 2);
+    assert_retained_bot_history(&runtime, &bot_id).await?;
     assert!(runtime.open_bot(None).await?.is_none());
     assert!(runtime.bot_thread_snapshot().is_none());
 
@@ -180,6 +181,36 @@ async fn bot_spawn_streams_thread_auto_titles_patches_summarizes_and_archives_re
     assert_eq!(server_rec.status, BotStatus::Closed);
 
     runtime.shutdown().await;
+    Ok(())
+}
+
+async fn assert_retained_bot_history(
+    runtime: &o_machine_homie_core::HomieRuntime,
+    bot_id: &str,
+) -> TestResult {
+    let mut events = runtime.subscribe();
+    runtime.reconnect_machine()?;
+    wait_for_event(
+        &mut events,
+        "retained Bot thread without old URLs",
+        |event| {
+            let HomieEvent::BotThreadChanged(Some(thread)) = event else {
+                return false;
+            };
+            thread.detail.id == bot_id
+                && thread.messages.iter().flat_map(|m| &m.parts).any(|part| {
+                    matches!(
+                        part,
+                        o_machine_homie_core::contract::ChatPart::Attachment {
+                            presigned_url: None,
+                            ..
+                        }
+                    )
+                })
+        },
+    )
+    .await?;
+    crate::harness::wait_for_connected(runtime, &mut events).await?;
     Ok(())
 }
 

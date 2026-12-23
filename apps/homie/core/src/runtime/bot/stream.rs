@@ -291,7 +291,7 @@ fn spawn_bot_rehydrate(
         let (maybe_snap, uncached) = {
             let mut guard = shared.write_state();
             if let Some(thread) = guard.bots.open_thread_mut(bot_id.as_str()) {
-                let uncached = thread.ingest_events(&page.events, Some(page.has_more));
+                let uncached = thread.refresh_recent_events(&page.events, page.has_more);
                 (Some(thread.snapshot()), uncached)
             } else {
                 (None, Vec::new())

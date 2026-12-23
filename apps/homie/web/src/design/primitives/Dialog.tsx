@@ -15,6 +15,7 @@ export interface DialogProps {
   footer?: ReactNode;
   /** `modal` renders centered; `sheet` slides cleanly from the right edge of Panel. */
   variant?: 'modal' | 'sheet';
+  finalFocus?: () => HTMLElement | null;
   onKeyDownCapture?: KeyboardEventHandler<HTMLDivElement>;
   /** `elevated` lifts backdrop & popup cleanly above an open sheet (e.g. media lightbox). */
   layer?: 'default' | 'elevated';
@@ -35,6 +36,7 @@ export function Dialog({
   footer,
   variant = 'modal',
   layer = 'default',
+  finalFocus,
   onKeyDownCapture,
   className,
 }: DialogProps) {
@@ -51,6 +53,7 @@ export function Dialog({
           )}
         />
         <BaseDialog.Popup
+          finalFocus={finalFocus}
           onKeyDownCapture={onKeyDownCapture}
           className={cn(
             'homie-tactile fixed flex flex-col overflow-hidden outline-none transition-[transform,opacity] duration-150 ease-out',

@@ -15,6 +15,7 @@ import { useWorkspaceProjects } from '@/features/workspace/projects';
  * drill-in `BotSidebar` inside `PanelSidebar`.
  */
 export function BotsView() {
+  const session = useHomieStore((s) => s.machine.session);
   const connection = useHomieStore((s) => s.machine.connection);
   const hydrated = useHomieStore((s) => s.hydrated);
   const bots = useHomieStore((s) => s.bots.bots);
@@ -117,7 +118,7 @@ export function BotsView() {
       void openBot(null).catch(() => {});
       return;
     }
-    if (connection !== 'connected') return;
+    if (connection !== 'connected' || !session) return;
     let cancelled = false;
     void openBot(selectedBotId).catch((err) => {
       if (!cancelled) {
@@ -127,7 +128,7 @@ export function BotsView() {
     return () => {
       cancelled = true;
     };
-  }, [connection, mode, openBot, selectedBotId]);
+  }, [connection, mode, openBot, selectedBotId, session]);
 
   const activeThread =
     mode === 'bot' && botThread && botThread.detail.id === selectedBotId ? botThread : null;

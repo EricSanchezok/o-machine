@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useState } from 'react';
+import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { ChatMessage, ConversationAttachment } from '@/bridge/generated';
@@ -25,20 +25,29 @@ import { Button, Dialog, IconButton } from '@/design/primitives';
 interface DetailProps {
   item: ConversationAttachment;
   items: ConversationAttachment[];
+  continuation: {
+    available: boolean;
+    pending: boolean;
+    failed: boolean;
+    loadMore: () => void;
+  };
   thumbnail?: string;
   select: (item: ConversationAttachment) => void;
   locate: (eventId: number) => boolean;
   dismiss: () => void;
+  finalFocus: () => HTMLElement | null;
   close: () => void;
 }
 
 export function LibraryDetail({
   item,
   items,
+  continuation,
   thumbnail,
   select,
   locate,
   dismiss,
+  finalFocus,
   close,
 }: DetailProps) {
   const { reference, mime, name, category } = item;
@@ -53,8 +62,44 @@ export function LibraryDetail({
   const position = photos.indexOf(item);
   const previous = photos[position - 1];
   const next = photos[position + 1];
+  const retryPage = !next && continuation.failed;
   const text = !photo && isTextPreviewableAttachment(filename, mime);
   const busy = pending !== undefined;
+  const navigation = useRef<HTMLFieldSetElement>(null);
+  const preloadedCount = useRef(0);
+  const advanceFrom = useRef<ConversationAttachment | null>(null);
+
+  useEffect(() => {
+    if (!photo || source || busy || continuation.pending) return;
+    // Scan at most one batch per photo boundary, including a run of documents.
+    if (advanceFrom.current === item) {
+      advanceFrom.current = null;
+      if (next) select(next);
+      return;
+    }
+    if (
+      continuation.available &&
+      !continuation.failed &&
+      position >= photos.length - 2 &&
+      preloadedCount.current !== photos.length
+    ) {
+      preloadedCount.current = photos.length;
+      continuation.loadMore();
+    }
+  }, [busy, continuation, item, next, photo, photos.length, position, select, source]);
+
+  function move(direction: 'previous' | 'next') {
+    // A clicked control can become disabled at either end of the album.
+    navigation.current?.focus({ preventScroll: true });
+    advanceFrom.current = null;
+    const choice = direction === 'previous' ? previous : next;
+    if (choice) {
+      select(choice);
+    } else if (direction === 'next' && continuation.available) {
+      advanceFrom.current = item;
+      if (!continuation.pending) continuation.loadMore();
+    }
+  }
 
   function handlePhotoKey(event: KeyboardEvent<HTMLDivElement>) {
     if (
@@ -67,17 +112,15 @@ export function LibraryDetail({
       event.nativeEvent.isComposing
     )
       return;
-    const choice =
-      event.key === 'ArrowLeft' ? previous : event.key === 'ArrowRight' ? next : undefined;
-    if (choice) {
-      event.preventDefault();
-      event.stopPropagation();
-      select(choice);
-    }
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    event.stopPropagation();
+    move(event.key === 'ArrowLeft' ? 'previous' : 'next');
   }
 
   async function act(action: NonNullable<typeof pending>) {
     if (busy) return;
+    advanceFrom.current = null;
     setPending(action);
     try {
       switch (action) {
@@ -118,6 +161,7 @@ export function LibraryDetail({
   return (
     <Dialog
       open
+      finalFocus={finalFocus}
       layer="elevated"
       onKeyDownCapture={handlePhotoKey}
       title={source ? '原消息' : filename}
@@ -194,26 +238,34 @@ export function LibraryDetail({
               thumbnail={thumbnail}
             />
           </div>
-          {photos.length > 1 && (
-            <div className="mt-3 flex items-center justify-center gap-4 text-xs text-muted">
+          {(photos.length > 1 || continuation.available) && (
+            <fieldset
+              ref={navigation}
+              tabIndex={-1}
+              aria-label="浏览照片"
+              className="mt-3 flex items-center justify-center gap-4 text-xs text-muted outline-none"
+            >
               <IconButton
                 label="上一张"
                 disabled={busy || !previous}
-                onClick={() => previous && select(previous)}
+                onClick={() => move('previous')}
               >
                 <ArrowLeftIcon className="size-4" />
               </IconButton>
               <span aria-live="polite">
                 {position + 1} / {photos.length}
+                {continuation.available ? '+' : ''}
               </span>
               <IconButton
-                label="下一张"
-                disabled={busy || !next}
-                onClick={() => next && select(next)}
+                label={retryPage ? '重试加载' : '下一张'}
+                className={retryPage ? 'w-auto px-3' : undefined}
+                disabled={busy || (!next && !continuation.available)}
+                onClick={() => move('next')}
               >
-                <ArrowRightIcon className="size-4" />
+                {retryPage ? '重试加载' : <ArrowRightIcon className="size-4" />}
               </IconButton>
-            </div>
+              {!next && continuation.pending && <span role="status">加载中…</span>}
+            </fieldset>
           )}
         </>
       ) : (

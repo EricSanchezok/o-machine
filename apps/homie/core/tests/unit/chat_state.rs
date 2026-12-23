@@ -427,6 +427,15 @@ fn forward_sync_without_has_more_override_preserves_backward_history_flag() {
     let _ = chat.ingest_events(&sync_batch, None);
     assert!(chat.snapshot().has_more_history);
     assert_eq!(chat.last_seen_event_id(), 12);
+
+    let older = sample_user_event(1, "first", None, None);
+    chat.ingest_events(&[older], Some(false));
+    chat.ingest_events(&page, Some(true));
+    assert_eq!(chat.snapshot().oldest_event_id, Some(1));
+    assert!(
+        !chat.snapshot().has_more_history,
+        "rehydrating the tail must preserve the older cursor"
+    );
 }
 
 #[test]

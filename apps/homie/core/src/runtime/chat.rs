@@ -110,6 +110,15 @@ pub struct ChatState {
     presign_cache: HashMap<String, CachedPresign>,
 }
 
+/// Only a page reaching the oldest loaded event can update backward pagination.
+/// A tail refresh may have more pages even when the user has read to the start.
+pub(super) fn page_reaches_oldest(events: &[Event], oldest_loaded: Option<u64>) -> bool {
+    match (events.first(), oldest_loaded) {
+        (Some(first), Some(oldest)) => first.id <= oldest,
+        _ => true,
+    }
+}
+
 impl ChatState {
     /// Records the authenticated Homie session's `SourceId` so messages from this client stay
     /// visually silent while external/scheduler/bot origins render feather-light attribution.
@@ -234,13 +243,15 @@ impl ChatState {
         events: &[Event],
         update_has_more: Option<bool>,
     ) -> Vec<BlobId> {
+        if let Some(has_more) = update_has_more
+            && page_reaches_oldest(events, self.committed.keys().next().copied())
+        {
+            self.has_more_history = has_more;
+        }
         let mut uncached_blobs = Vec::new();
         for event in events {
             let needed = self.ingest_event(event);
             uncached_blobs.extend(needed);
-        }
-        if let Some(has_more) = update_has_more {
-            self.has_more_history = has_more;
         }
         dedup_blob_ids(uncached_blobs)
     }

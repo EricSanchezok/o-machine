@@ -163,7 +163,9 @@ function LibraryResults({
         <LibraryDetail
           {...props}
           item={selected}
+          finalFocus={() => tiles.current.get(selected) ?? null}
           items={items}
+          continuation={{ available: next !== null, pending, failed, loadMore }}
           thumbnail={thumbnail}
           select={select}
           dismiss={() => setSelected(undefined)}
