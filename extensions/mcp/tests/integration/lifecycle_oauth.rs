@@ -8,6 +8,7 @@
 //! and Google `accounts.google.com` offline refresh URL augmentation.
 
 mod http_negotiation;
+mod http_redirects;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -574,19 +575,30 @@ async fn handle_2026_token(
 
 #[derive(Clone, Default)]
 struct MockLegacy2025State {
+    reject_discovery_http: bool,
     discover_calls: Arc<AtomicUsize>,
     initialize_calls: Arc<AtomicUsize>,
     seen_init_versions: Arc<RwLock<Vec<String>>>,
-    active_session: Arc<RwLock<String>>,
-    session_counter: Arc<AtomicUsize>,
     expire_once: Arc<AtomicBool>,
 }
 
 #[tokio::test]
 async fn legacy_2025_only_server_falls_back_from_discover_and_reinits_expired_session() -> TestResult
 {
+    check_expired_legacy_session(MockLegacy2025State::default()).await
+}
+
+#[tokio::test]
+async fn legacy_session_recovers_from_expiry_after_http_discovery_failure() -> TestResult {
+    check_expired_legacy_session(MockLegacy2025State {
+        reject_discovery_http: true,
+        ..MockLegacy2025State::default()
+    })
+    .await
+}
+
+async fn check_expired_legacy_session(state: MockLegacy2025State) -> TestResult {
     let dir = tempdir()?;
-    let state = MockLegacy2025State::default();
     let ct = CancelToken::new();
 
     let app = Router::new()
@@ -669,6 +681,9 @@ async fn handle_legacy_2025_mcp(
     match method {
         "server/discover" => {
             st.discover_calls.fetch_add(1, Ordering::SeqCst);
+            if st.reject_discovery_http {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
             (
                 StatusCode::BAD_REQUEST,
                 [(
@@ -687,7 +702,7 @@ async fn handle_legacy_2025_mcp(
                 .into_response()
         }
         "initialize" => {
-            st.initialize_calls.fetch_add(1, Ordering::SeqCst);
+            let session_number = st.initialize_calls.fetch_add(1, Ordering::SeqCst) + 1;
             let ver = body["params"]["protocolVersion"]
                 .as_str()
                 .unwrap_or_default()
@@ -707,32 +722,18 @@ async fn handle_legacy_2025_mcp(
                 )
                     .into_response();
             }
-            let num = st.session_counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let sid = format!("sess-{num}");
-            st.active_session
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone_from(&sid);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(
-                    axum::http::header::CONTENT_TYPE,
-                    "application/json; charset=utf-8",
-                )
-                .header("mcp-session-id", sid)
-                .body(axum::body::Body::from(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "protocolVersion": "2025-11-25",
-                            "capabilities": { "tools": {} },
-                            "serverInfo": { "name": "exa-legacy", "version": "0.9.0" }
-                        }
-                    })
-                    .to_string(),
-                ))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            (
+                [("mcp-session-id", format!("sess-{session_number}"))],
+                json_rpc_ok(
+                    id,
+                    &json!({
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "exa-legacy", "version": "0.9.0" }
+                    }),
+                ),
+            )
+                .into_response()
         }
         "tools/list" => json_rpc_ok(
             id,
@@ -1324,6 +1325,9 @@ async fn handle_stepup_token(
 
 #[derive(Clone, Default)]
 struct MockPublicPkceState {
+    legacy_only: Arc<AtomicBool>,
+    authenticated_initializations: Arc<AtomicUsize>,
+    authenticated_discoveries: Arc<AtomicUsize>,
     base_url: Arc<RwLock<String>>,
     issued_codes: Arc<RwLock<HashMap<String, (String, String)>>>,
     valid_tokens: Arc<RwLock<Vec<String>>>,
@@ -1552,6 +1556,28 @@ async fn public_pkce_google_offline_url_restart_refresh_and_client_id_rotation()
         "existing refresh_token must be preserved when omitted by token refresh response"
     );
 
+    // A gateway can change its supported protocol without invalidating OAuth credentials.
+    state.legacy_only.store(true, Ordering::SeqCst);
+    let legacy = h.admin.mcp_reconnect("gpkce").await?;
+    assert_eq!(legacy.state, McpServerState::Ready);
+    assert_eq!(legacy.tools_count, 1);
+    assert_eq!(
+        state.authenticated_initializations.load(Ordering::SeqCst),
+        1
+    );
+    state.legacy_only.store(false, Ordering::SeqCst);
+    let discoveries = state.authenticated_discoveries.load(Ordering::SeqCst);
+    let upgraded = h.admin.mcp_reconnect("gpkce").await?;
+    assert_eq!(upgraded.state, McpServerState::Ready);
+    assert_eq!(
+        state.authenticated_discoveries.load(Ordering::SeqCst),
+        discoveries + 1
+    );
+    assert_eq!(
+        state.authenticated_initializations.load(Ordering::SeqCst),
+        1
+    );
+
     // 5. Rotate `client_id` on public PKCE client (`pub_cid_1` -> `pub_cid_2`, still `client_secret = None`).
     //    Stale credentials MUST be invalidated/cleared immediately and never sent!
     state.rotation_active.store(true, Ordering::SeqCst);
@@ -1636,7 +1662,24 @@ async fn handle_pkce_mcp(
     let method = body["method"].as_str().unwrap_or_default();
     let id = &body["id"];
     match method {
-        "server/discover" => json_rpc_ok(id, &discover_result_2026("pkce-mock", "PKCE server")),
+        "server/discover" => {
+            st.authenticated_discoveries.fetch_add(1, Ordering::SeqCst);
+            if st.legacy_only.load(Ordering::SeqCst) {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            json_rpc_ok(id, &discover_result_2026("pkce-mock", "PKCE server"))
+        }
+        "initialize" => {
+            st.authenticated_initializations
+                .fetch_add(1, Ordering::SeqCst);
+            json_rpc_ok(
+                id,
+                &json!({
+                    "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "pkce-mock", "version": "1"}
+                }),
+            )
+        }
         "tools/list" => json_rpc_ok(
             id,
             &json!({

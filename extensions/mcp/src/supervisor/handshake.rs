@@ -91,7 +91,16 @@ pub(super) async fn negotiate_http<C: StreamableHttpClient>(
     )
     .await
     {
-        HandshakeOutcome::Failed(err) if rejected_discovery::<C>(&err) => err,
+        HandshakeOutcome::Failed(err) => {
+            let Some(status) = rejected_discovery_status::<C>(&err) else {
+                return HandshakeOutcome::Failed(err);
+            };
+            tracing::debug!(
+                status,
+                "MCP discovery rejected, attempting legacy initialization"
+            );
+            err
+        }
         outcome => return outcome,
     };
 
@@ -117,16 +126,21 @@ pub(super) async fn negotiate_http<C: StreamableHttpClient>(
     }
 }
 
-fn rejected_discovery<C: StreamableHttpClient>(err: &ClientInitializeError) -> bool {
+fn rejected_discovery_status<C: StreamableHttpClient>(err: &ClientInitializeError) -> Option<u16> {
     let ClientInitializeError::TransportError { error, context } = err else {
-        return false;
+        return None;
     };
     // rmcp exposes the startup phase as a context field. Match it exactly so
     // an SDK change or an error from its own initialize fallback fails closed.
-    context == "send discover request"
-        && matches!(
-            error.error.downcast_ref::<StreamableHttpError<C::Error>>(),
-            Some(StreamableHttpError::HttpStatus(status))
-                if matches!(status.status, 500 | 501) && status.retry_after.is_none()
-        )
+    if context != "send discover request" {
+        return None;
+    }
+    let StreamableHttpError::HttpStatus(response) = error
+        .error
+        .downcast_ref::<StreamableHttpError<C::Error>>()?
+    else {
+        return None;
+    };
+    (matches!(response.status, 500 | 501) && response.retry_after.is_none())
+        .then_some(response.status)
 }

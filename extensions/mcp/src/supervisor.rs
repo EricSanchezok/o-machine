@@ -1158,6 +1158,7 @@ impl ServerActor {
 
         let mut client_builder = reqwest::Client::builder()
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .redirect(mcp_redirect_policy())
             .tcp_nodelay(true);
         if is_loopback_http_url(url.as_str()) {
             client_builder = client_builder.no_proxy();
@@ -2185,6 +2186,30 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].to_owned()
+}
+
+// Keep the same transport boundary as rmcp's default client (ADR 0087).
+// A server can receive custom credentials and a live session ID on every request.
+fn mcp_redirect_policy() -> reqwest::redirect::Policy {
+    use reqwest::StatusCode;
+    use reqwest::redirect::Policy;
+
+    Policy::custom(|attempt| {
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|start| start.origin() == attempt.url().origin());
+        if same_origin
+            && matches!(
+                attempt.status(),
+                StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+            )
+        {
+            Policy::limited(10).redirect(attempt)
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 fn build_http_headers(
