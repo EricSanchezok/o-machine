@@ -7,6 +7,8 @@
 //! 403 `insufficient_scope` step-up union, public PKCE restart/refresh/`client_id` rotation,
 //! and Google `accounts.google.com` offline refresh URL augmentation.
 
+mod http_negotiation;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};

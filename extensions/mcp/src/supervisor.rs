@@ -7,6 +7,8 @@
 //! `tools/list_changed` refreshes, jittered reconnect backoff, KV-cache anti-flapping, and
 //! atomic `CapabilitiesSync` publishing over `WS /v1/extension`.
 
+mod handshake;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -21,16 +23,14 @@ use proto::SourceId;
 use proto::capability::{CapabilityGroup, CapabilitySpec, encode_remote_capability_name};
 use proto::skill::RemoteSkillSpec;
 use rmcp::ServiceError;
-use rmcp::model::{ProtocolVersion, Tool};
+use rmcp::model::Tool;
 use rmcp::service::{
-    ClientInitializeError, ClientLifecycleMode, Peer, QuitReason, RoleClient, RunningService,
-    RunningServiceCancellationToken, serve_client_with_lifecycle,
+    ClientInitializeError, ClientLifecycleMode, Peer, QuitReason, RoleClient,
+    RunningServiceCancellationToken,
 };
 use rmcp::transport::TokioChildProcess;
 use rmcp::transport::auth::AuthClient;
-use rmcp::transport::streamable_http_client::{
-    StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
-};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use sdk::CancelToken;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -40,6 +40,10 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+use self::handshake::{
+    HandshakeOutcome, auto_lifecycle_mode, format_client_initialize_error, negotiate_http,
+    serve_mcp_client,
+};
 use crate::bridge::{
     MAX_RECENT_LOGS, McpClientHandler, McpLiveSlot, McpToolRuntime, ProgressHeartbeats,
     RuntimeAuthEvent,
@@ -1054,7 +1058,7 @@ impl ServerActor {
             self.spawn_stdio_transport(&command, &args, cwd.as_deref(), &env, &secrets.secret_env)?;
         let initial_outcome = serve_mcp_client(
             &self.shutdown,
-            handshake_timeout,
+            Instant::now() + handshake_timeout,
             handler.clone(),
             transport,
             auto_lifecycle_mode(),
@@ -1062,7 +1066,7 @@ impl ServerActor {
         .await;
 
         let final_outcome = match initial_outcome {
-            ServeClientOutcome::Failed(ref err)
+            HandshakeOutcome::Failed(ref err)
                 if matches!(err.as_ref(), ClientInitializeError::ConnectionClosed(_))
                     && !self.shutdown.is_cancelled() =>
             {
@@ -1081,7 +1085,7 @@ impl ServerActor {
                 )?;
                 serve_mcp_client(
                     &self.shutdown,
-                    handshake_timeout,
+                    Instant::now() + handshake_timeout,
                     handler,
                     fallback_transport,
                     ClientLifecycleMode::Initialize,
@@ -1092,19 +1096,19 @@ impl ServerActor {
         };
 
         let running = match final_outcome {
-            ServeClientOutcome::Connected(running) => running,
-            ServeClientOutcome::Failed(err) => {
+            HandshakeOutcome::Connected(running) => running,
+            HandshakeOutcome::Failed(err) => {
                 return Err(ConnectOutcome::Transient(format!(
                     "MCP stdio handshake failed: {}",
                     format_client_initialize_error(&err)
                 )));
             }
-            ServeClientOutcome::TimedOut => {
+            HandshakeOutcome::TimedOut => {
                 return Err(ConnectOutcome::Transient(format!(
                     "MCP stdio handshake timed out after {handshake_timeout:?}"
                 )));
             }
-            ServeClientOutcome::Cancelled => {
+            HandshakeOutcome::Cancelled => {
                 return Err(ConnectOutcome::Transient(
                     "MCP stdio handshake cancelled by shutdown".to_owned(),
                 ));
@@ -1172,13 +1176,12 @@ impl ServerActor {
             .max_error_response_size(MAX_HTTP_ERROR_BYTES);
 
         let outcome = if has_static_auth {
-            let transport = StreamableHttpClientTransport::with_client(reqwest_client, config);
-            serve_mcp_client(
+            negotiate_http(
                 &self.shutdown,
                 handshake_timeout,
                 handler,
-                transport,
-                auto_lifecycle_mode(),
+                reqwest_client,
+                config,
             )
             .await
         } else {
@@ -1211,20 +1214,19 @@ impl ServerActor {
             .await
             .map_err(|e| ConnectOutcome::Transient(e.to_string()))?;
             let auth_client = AuthClient::new(reqwest_client, auth_manager);
-            let transport = StreamableHttpClientTransport::with_client(auth_client, config);
-            serve_mcp_client(
+            negotiate_http(
                 &self.shutdown,
                 handshake_timeout,
                 handler,
-                transport,
-                auto_lifecycle_mode(),
+                auth_client,
+                config,
             )
             .await
         };
 
         let running = match outcome {
-            ServeClientOutcome::Connected(running) => running,
-            ServeClientOutcome::Failed(err)
+            HandshakeOutcome::Connected(running) => running,
+            HandshakeOutcome::Failed(err)
                 if err.is_authorization_required() || err.auth_challenge().is_some() =>
             {
                 let insufficient_scope = !err.is_authorization_required();
@@ -1246,18 +1248,18 @@ impl ServerActor {
                 };
                 return Err(ConnectOutcome::NeedsAuth { challenge, message });
             }
-            ServeClientOutcome::Failed(err) => {
+            HandshakeOutcome::Failed(err) => {
                 return Err(ConnectOutcome::Transient(format!(
                     "MCP HTTP handshake failed: {}",
                     format_client_initialize_error(&err)
                 )));
             }
-            ServeClientOutcome::TimedOut => {
+            HandshakeOutcome::TimedOut => {
                 return Err(ConnectOutcome::Transient(format!(
                     "MCP HTTP handshake timed out after {handshake_timeout:?}"
                 )));
             }
-            ServeClientOutcome::Cancelled => {
+            HandshakeOutcome::Cancelled => {
                 return Err(ConnectOutcome::Transient(
                     "MCP HTTP handshake cancelled by shutdown".to_owned(),
                 ));
@@ -1910,56 +1912,6 @@ enum CatalogSyncError {
 impl From<McpError> for CatalogSyncError {
     fn from(err: McpError) -> Self {
         Self::Other(err)
-    }
-}
-
-enum ServeClientOutcome<S: rmcp::service::Service<RoleClient>> {
-    Connected(RunningService<RoleClient, S>),
-    Failed(Box<ClientInitializeError>),
-    TimedOut,
-    Cancelled,
-}
-
-fn auto_lifecycle_mode() -> ClientLifecycleMode {
-    ClientLifecycleMode::Auto {
-        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
-    }
-}
-
-async fn serve_mcp_client<T, E, A>(
-    shutdown: &CancelToken,
-    handshake_timeout: Duration,
-    handler: McpClientHandler,
-    transport: T,
-    lifecycle: ClientLifecycleMode,
-) -> ServeClientOutcome<McpClientHandler>
-where
-    T: rmcp::transport::IntoTransport<RoleClient, E, A>,
-    E: std::error::Error + Send + Sync + 'static,
-{
-    match shutdown
-        .run_until_cancelled(tokio::time::timeout(
-            handshake_timeout,
-            serve_client_with_lifecycle(handler, transport, lifecycle),
-        ))
-        .await
-    {
-        Some(Ok(Ok(running))) => ServeClientOutcome::Connected(running),
-        Some(Ok(Err(err))) => ServeClientOutcome::Failed(Box::new(err)),
-        Some(Err(_)) => ServeClientOutcome::TimedOut,
-        None => ServeClientOutcome::Cancelled,
-    }
-}
-
-fn format_client_initialize_error(err: &ClientInitializeError) -> String {
-    match err {
-        ClientInitializeError::LegacyFallbackFailed { discover, fallback } => format!(
-            "server/discover failed ({}); legacy initialize fallback also failed ({})",
-            format_client_initialize_error(discover),
-            format_client_initialize_error(fallback),
-        ),
-        other => other.to_string(),
     }
 }
 
