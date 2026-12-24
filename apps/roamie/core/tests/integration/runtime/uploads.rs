@@ -168,16 +168,11 @@ async fn streamed_bytes_do_not_confirm_delivery_or_survive_a_discard() -> TestRe
         let first = enqueue(&connected, 1, "first").await?;
         held.arrived.await?;
         let progress = connected
-            .runtime
-            .subscribe()
-            .wait_for(|status| {
-                status
-                    .upload_progress
-                    .iter()
-                    .any(|p| p.bytes_streamed == 16 && p.id.message == first)
+            .wait_for_upload_progress(|upload| {
+                upload.id.message == first && upload.bytes_streamed == 16
             })
             .await?;
-        let original = progress.upload_progress[0];
+        let original = progress[0];
         assert_eq!(original.total_bytes, 16);
         assert!(connected.session.snapshot().await?.chat.messages.is_empty());
         connected.session.discard_unsent(first).await?;
@@ -219,15 +214,24 @@ async fn four_occupied_slots_keep_the_fifth_attachment_queued_until_capacity_ret
         let status = connected.runtime.status();
         assert_eq!(status.upload_progress.len(), 4);
         assert!(status.upload_progress.iter().all(|p| p.id.message != last));
+        assert!(matches!(
+            fifth.arrived.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
         let completed = held.pop().ok_or("missing fourth part")?;
         completed
             .release
             .send(())
             .map_err(|()| "fourth cancelled")?;
         (&mut fifth.arrived).await?;
-        let status = connected.runtime.status();
-        assert_eq!(status.upload_progress.len(), 4);
-        assert!(status.upload_progress.iter().any(|p| p.id.message == last));
+        let mut active = connected
+            .wait_for_upload_progress(|upload| upload.id.message == last)
+            .await?
+            .into_iter()
+            .map(|upload| upload.id.message.get())
+            .collect::<Vec<_>>();
+        active.sort_unstable();
+        assert_eq!(active, [1, 2, 3, 5]);
         for request in held.into_iter().chain([fifth]) {
             request.release.send(()).map_err(|()| "upload cancelled")?;
         }
@@ -260,9 +264,10 @@ async fn memory_pressure_defers_a_body_without_spending_its_retry_budget() -> Te
         connected.session.discard_unsent(first).await?;
         let _ = earlier.release.send(());
         larger.arrived.await?;
-        let progress = connected.runtime.status().upload_progress;
+        let progress = connected
+            .wait_for_upload_progress(|upload| upload.id.message == second)
+            .await?;
         assert_eq!(progress.len(), 1);
-        assert_eq!(progress[0].id.message, second);
         assert_eq!(progress[0].total_bytes, 65);
         larger
             .release
