@@ -1,41 +1,40 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 470" role="img" aria-labelledby="omd-title omd-desc" fill="none" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif">
-  <title id="omd-title">One O-Machine kernel, three independently deployed extensions</title>
-  <desc id="omd-desc">Homie and the CLI talk to the same kernel. It consults a language model. Browser on a laptop, Workspace on a build server, and Embodied on a lab PC each connect to the kernel over om-ext/1.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 565" role="img" fill="none" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif">
+  <title id="title">One agent, many machines</title>
+  <desc id="desc">Homie, Roamie and the CLI reach one O-Machine kernel, which consults a language model. Independent Workspace extensions run on both a Mac and a cloud server. The Mac also runs Browser. The server hosts Scheduler, Memory, Speech and Push. A lab PC runs Embodied.</desc>
   <style>
     @media (prefers-color-scheme: dark) {
-      [fill="#f0f7f4"] { fill: #142424; }
+      [stop-color="#c1e7d3"] { stop-color: #478f78; }
+      [stop-color="#81c3a6"] { stop-color: #366e62; }
+      [stop-color="#8acfc7"] { stop-color: #356a6b; }
+      [stop-color="#ffedbd"] { stop-color: #bf8752; }
       [stop-color="#f0f7f4"] { stop-color: #142424; }
       [stop-color="#f9f9f2"] { stop-color: #1a292c; }
       [fill="#33634b15"] { fill: #d0ecd312; }
-      [fill="#234940"] { fill: #a4cabb; }
-      [stroke="#234940"] { stroke: #a4cabb; }
-      [stroke="#688f84"] { stroke: #98b8ae; }
-      [fill="#b6d1c8"] { fill: #406962; }
-      [stroke="#b6d1c8"] { stroke: #406962; }
-      [fill="#307365"] { fill: #75b59a; }
-      [stroke="#307365"] { stroke: #75b59a; }
-      [stroke="#368172"] { stroke: #83c7ae; }
-      [fill="#81c3a6"] { fill: #366e62; }
-      [stop-color="#81c3a6"] { stop-color: #366e62; }
-      [fill="#c1e7d3"] { fill: #478f78; }
-      [stop-color="#c1e7d3"] { stop-color: #478f78; }
-      [fill="#fffef6"] { fill: #223f3e; }
-      [stroke="#fffef6"] { stroke: #223f3e; }
-      [fill="#ffebc1"] { fill: #533f31; }
-      [stop-color="#8acfc7"] { stop-color: #356a6b; }
-      [fill="#dae8df"] { fill: #0d191d; }
-      [fill="#224842"] { fill: #132924; }
+      [stroke="#a0662c"] { stroke: #ffd184; }
       [fill="#ffc46a"] { fill: #e7a554; }
+      [stroke="#234940"] { stroke: #a4cabb; }
+      [fill="#fffef6"] { fill: #223f3e; }
+      [fill="#b6d1c8"] { fill: #406962; }
+      [stroke="#307365"] { stroke: #75b59a; }
+      [fill="#dae8df"] { fill: #0d191d; }
+      [fill="#ffebc1"] { fill: #533f31; }
+      [fill="#81c3a6"] { fill: #366e62; }
+      [fill="#307365"] { fill: #75b59a; }
+      [fill="#c1e7d3"] { fill: #478f78; }
+      [fill="#a0662c"] { fill: #ffd184; }
+      [fill="#224842"] { fill: #132924; }
+      [fill="#f0f7f4"] { fill: #142424; }
+      [stroke="#b6d1c8"] { stroke: #406962; }
+      [stroke="#fffef6"] { stroke: #223f3e; }
       [fill="#ffedbd"] { fill: #bf8752; }
       [stroke="#ffedbd"] { stroke: #bf8752; }
-      [stop-color="#ffedbd"] { stop-color: #bf8752; }
-      [fill="#a0662c"] { fill: #ffd184; }
-      [stroke="#a0662c"] { stroke: #ffd184; }
       [fill="#e79054"] { fill: #ae643e; }
       [fill="#1b3d36"] { fill: #edf8ef; }
-      [fill="#4f675f"] { fill: #b6cac3; }
-      [fill="#d6ede2"] { fill: #244c41; }
+      [stroke="#688f84"] { stroke: #98b8ae; }
       [fill="#205c4e"] { fill: #bef2d5; }
+      [stroke="#368172"] { stroke: #83c7ae; }
+      [fill="#d6ede2"] { fill: #244c41; }
+      [fill="#4f675f"] { fill: #b6cac3; }
     }
   </style>
   <defs>
@@ -44,13 +43,17 @@
       <stop offset="1" stop-color="#81c3a6"/>
     </linearGradient>
     <linearGradient id="omd-fur" x1=".2" x2=".6" y1="0" y2="1">
-      <stop stop-color="#e8b173"/><stop offset="1" stop-color="#cc8445"/>
+      <stop stop-color="#e8b173"/>
+      <stop offset="1" stop-color="#cc8445"/>
     </linearGradient>
     <linearGradient id="omd-morning" x1="0" x2="0" y1="0" y2="1">
-      <stop stop-color="#8acfc7"/><stop offset="1" stop-color="#ffedbd"/>
+      <stop stop-color="#8acfc7"/>
+      <stop offset="1" stop-color="#ffedbd"/>
     </linearGradient>
     <linearGradient id="omd-dawn" x2="1" y2="1">
-      <stop stop-color="#f0f7f4"/><stop offset=".5" stop-color="#f9f9f2"/><stop offset="1" stop-color="#f0f7f4"/>
+      <stop stop-color="#f0f7f4"/>
+      <stop offset=".5" stop-color="#f9f9f2"/>
+      <stop offset="1" stop-color="#f0f7f4"/>
     </linearGradient>
     <pattern id="omd-grain" width="16" height="16" patternUnits="userSpaceOnUse">
       <circle cx="8" cy="8" r="1.05" fill="#33634b15"/>
@@ -79,7 +82,9 @@
         <path d="m47 74 17 2m5 .55 3 .4" stroke-linecap="round" stroke-width="3"/>
       </g>
       <g stroke="#294039" stroke-width="1.1">
-        <circle cx="95" cy="80" r="2.5" fill="#fff3ba"/><circle cx="103" cy="81" r="2.5" fill="#ffce72"/><circle cx="111" cy="82" r="2.5" fill="#fff3ba"/>
+        <circle cx="95" cy="80" r="2.5" fill="#fff3ba"/>
+        <circle cx="103" cy="81" r="2.5" fill="#ffce72"/>
+        <circle cx="111" cy="82" r="2.5" fill="#fff3ba"/>
       </g>
       <g transform="translate(-95 -6) scale(.307)" fill="none">
         <g stroke="#603A28" stroke-linejoin="round" stroke-linecap="round">
@@ -108,24 +113,38 @@
       <use href="#omd-spark" transform="translate(153 23) scale(.72)"/>
       <circle cx="161" cy="36" r="2.4" fill="#a0662c"/>
     </g>
-    <g id="omd-clients">
-      <ellipse fill="#dae8df" cx="99" cy="119" rx="77" ry="11"/>
-      <g stroke="#234940" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" fill="none">
-        <g transform="matrix(1 .085 0 1 25 23)">
-          <rect x="4" y="-2" width="119" height="83" rx="9" fill="#b6d1c8"/>
-          <rect width="119" height="83" rx="8" fill="#224842"/>
-          <path d="M0 17V8Q0 0 8 0H111Q119 0 119 8V17Z" fill="#fffef6"/>
-          <circle cx="10" cy="9" r="2.7" fill="#e9926e" stroke="none"/>
-          <circle cx="20" cy="9" r="2.7" fill="#f6bd64" stroke="none"/>
-          <circle cx="30" cy="9" r="2.7" fill="#67b794" stroke="none"/>
-          <path d="m12 32 8 7-8 7m16 0h13" stroke="#ffe0a2" stroke-width="3.4"/>
-          <path d="M13 59H69M14 69H50M56 69H64" stroke="#9bd6ba" stroke-width="3"/>
-        </g>
-        <path d="M108 59H161Q175 59 175 73V96Q175 109 162 109H156L157 123 137 109H108Q94 109 94 96V73Q94 59 108 59Z" fill="#b6d1c8"/>
-        <path d="M104 55H157Q171 55 171 69V92Q171 105 158 105H151L153 119 133 105H104Q90 105 90 92V69Q90 55 104 55Z" fill="url(#omd-moss)"/>
-        <g fill="#234940" stroke="none"><circle cx="114" cy="80" r="4"/><circle cx="130" cy="80" r="4"/><circle cx="146" cy="80" r="4"/></g>
-        <path d="m166 40 5-9m5 16 9-4" stroke="#a0662c" stroke-width="3"/>
+    <g id="oc-host" stroke="#234940" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+      <ellipse cx="40" cy="53" rx="37" ry="5.5" fill="#dae8df" stroke="none"/>
+      <path d="M33 38h15l2 12 9 3H23l8-3Z" fill="#b6d1c8"/>
+      <rect x="7" y="7" width="66" height="39" rx="5" fill="#fffef6"/>
+      <rect x="11" y="11" width="58" height="29" rx="2" stroke="none" fill="url(#omd-morning)"/>
+      <path d="M11 35 21 22 30 32 41 27 54 32 69 24V40H11Z" fill="#307365" stroke="none"/>
+      <path d="M59 12h11q7 0 7 7v5q0 6-7 6l-6 6v-6h-6q-7 0-7-6v-6q0-6 8-6Z" fill="#fffef6" stroke-width="1.8"/>
+      <path d="M58 21h.1m6 0h.1m6 0h.1" stroke-width="3"/>
+      <path d="M40 19v-3m-2 0q.5-4 4-2l-1 3Z" fill="#f6c094" stroke="#774a35" stroke-width="1.3"/>
+      <rect x="28" y="19" width="24" height="20" rx="8" fill="#f1b997" stroke="#654431" stroke-width="1.7"/>
+      <path d="M36 27v5m9-5v5" stroke="#533e35" stroke-width="4.4"/>
+    </g>
+    <g id="oc-mobile" stroke="#234940" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round">
+      <ellipse cx="42" cy="59" rx="24" ry="3.5" fill="#dae8df" stroke="none"/>
+      <rect x="26" y="4" width="33" height="54" rx="7.9" fill="#b6d1c8"/>
+      <rect x="22" y="3" width="34" height="54" rx="7.9" fill="#fffef6"/>
+      <path d="M34 9h10m-10 42h10" stroke-width="2.8"/>
+      <path d="M34 19h24q5 0 5 6v6q0 6-5 6H47l-6 6v-6h-7q-5 0-5-6v-6q0-6 5-6Z" fill="url(#omd-moss)" stroke-width="2"/>
+      <path d="M37 28h.1m8.3 0h.1m8.3 0h.1" stroke-width="3.6"/>
+      <path d="M16 11l-5-4m2 11H7" stroke="#a0662c" stroke-width="2.7"/>
+    </g>
+    <g id="oc-shell" stroke="#234940" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round">
+      <ellipse cx="40" cy="54" rx="36" ry="4.5" fill="#dae8df" stroke="none"/>
+      <rect x="12" y="8" width="61" height="44" rx="6" fill="#b6d1c8"/>
+      <rect x="8" y="5" width="61" height="44" rx="6" fill="#224842"/>
+      <path d="M8 17v-6q0-6 6-6h49q6 0 6 6v6Z" fill="#fffef6" stroke-width="2.1"/>
+      <g stroke="none">
+        <circle cx="16" cy="11" r="2" fill="#e88466"/>
+        <circle cx="23" cy="11" r="2" fill="#ffbb55"/>
+        <circle cx="30" cy="11" r="2" fill="#65bc94"/>
       </g>
+      <path d="m18 26 7 6-7 6m14 0h11" stroke="#fcd88c" stroke-width="3"/>
     </g>
     <g id="omd-model">
       <ellipse fill="#dae8df" cx="101" cy="119" rx="72" ry="9"/>
@@ -133,10 +152,14 @@
         <path d="M50 111A29 29 0 1 1 53 53C67 4 133 5 142 57 185 49 192 108 154 111Z" fill="#b6d1c8"/>
         <path d="M49 104C15 104 8 52 50 48C61 3 128 1 139 51C183 45 191 103 153 104Z" fill="#fffef6"/>
         <path d="M50 48Q60 47 68 54M139 51Q131 52 126 56" fill="none"/>
-        <g fill="none" stroke="#307365" stroke-width="2"><path d="m59 72 36-28 39 28-39 13-36-13H134M95 44V85"/></g>
+        <g fill="none" stroke="#307365" stroke-width="2">
+          <path d="m59 72 36-28 39 28-39 13-36-13H134M95 44V85"/>
+        </g>
         <g fill="#81c3a6" stroke-width="2">
-          <circle cx="59" cy="72" r="7.2"/><circle cx="134" cy="72" r="7.2"/>
-          <circle cx="95" cy="44" r="7" fill="#ffc46a"/><circle cx="95" cy="85" r="7" fill="#ffc46a"/>
+          <circle cx="59" cy="72" r="7.2"/>
+          <circle cx="134" cy="72" r="7.2"/>
+          <circle cx="95" cy="44" r="7" fill="#ffc46a"/>
+          <circle cx="95" cy="85" r="7" fill="#ffc46a"/>
         </g>
       </g>
       <use href="#omd-spark" x="154" y="24"/>
@@ -151,7 +174,11 @@
           <path d="M7 7H118V81H7Z" fill="url(#omd-morning)" stroke-width="1.65"/>
           <path d="M7 7H118V23H7Z" fill="#f0f7f4" stroke-width="1.65"/>
           <path d="M38 15H105" stroke="#b6d1c8" stroke-width="5"/>
-          <g stroke="none"><circle cx="14" cy="15" r="2" fill="#dd775b"/><circle cx="21" cy="15" r="2" fill="#ecad3c"/><circle cx="28" cy="15" r="2" fill="#5aaf7b"/></g>
+          <g stroke="none">
+            <circle cx="14" cy="15" r="2" fill="#dd775b"/>
+            <circle cx="21" cy="15" r="2" fill="#ecad3c"/>
+            <circle cx="28" cy="15" r="2" fill="#5aaf7b"/>
+          </g>
           <circle cx="82" cy="46" r="14" fill="#ffc46a" stroke="none"/>
           <path d="M8 59 30 43 47 56 57 48 88 68 107 55 117 61V80H8Z" stroke="none" fill="#81c3a6"/>
           <path d="M8 65Q32 53 66 69Q92 78 117 58V80H8Z" stroke="none" fill="#307365"/>
@@ -208,10 +235,16 @@
         <path d="M67 24 103 17" stroke="#ffedbd" stroke-width="4.5"/>
         <path d="M106 22 124 49 141 37 121 10Z" fill="#fffef6"/>
         <g fill="#81c3a6">
-          <circle cx="64" cy="70" r="15"/><circle cx="46" cy="29" r="15"/><circle cx="114" cy="16" r="12"/>
+          <circle cx="64" cy="70" r="15"/>
+          <circle cx="46" cy="29" r="15"/>
+          <circle cx="114" cy="16" r="12"/>
           <path d="M121 42Q121 33 133 33Q145 33 145 42V52H121Z"/>
         </g>
-        <g fill="#fffef6"><circle cx="64" cy="70" r="6"/><circle cx="46" cy="29" r="6"/><circle cx="114" cy="16" r="4.5"/></g>
+        <g fill="#fffef6">
+          <circle cx="64" cy="70" r="6"/>
+          <circle cx="46" cy="29" r="6"/>
+          <circle cx="114" cy="16" r="4.5"/>
+        </g>
         <path d="M128 53 115 65V77M138 53 151 65V77" stroke-width="5"/>
         <path d="m118 87 13-6 17 3v18l-14 6-16-4Z" fill="#e79054"/>
         <path d="m118 87 13-6 17 3-14 6Z" fill="#ffedbd"/>
@@ -220,40 +253,49 @@
       <use href="#omd-spark" transform="translate(170 55) scale(.8)"/>
     </g>
   </defs>
-
-  <rect width="390" height="470" rx="12" fill="url(#omd-dawn)"/>
-  <rect width="390" height="470" rx="12" fill="url(#omd-grain)"/>
-  <g fill="#1b3d36" font-size="17" font-weight="620" text-anchor="middle" letter-spacing="-.4">
-    <text x="65" y="32">Homie &amp; CLI</text>
-    <text x="195" y="32">Kernel</text>
-    <text x="325" y="32">Model</text>
-  </g>
-  <g stroke="#688f84" stroke-linecap="round" stroke-width="2.3">
-    <path d="M114 80H148M242 80H276" stroke-dasharray="2 6"/>
-    <path d="m120 76-6 4 6 4m22-8 6 4-6 4m106-8-6 4 6 4m22-8 6 4-6 4" stroke-width="1.8"/>
-  </g>
-  <use href="#omd-clients" transform="translate(10 42) scale(.55)"/>
-  <use href="#omd-kernel" transform="translate(135 39) scale(.6)"/>
-  <use href="#omd-model" transform="translate(270 42) scale(.55)"/>
-  <g stroke="#368172" stroke-width="2.4">
-    <path d="M195 129V153H51Q28 153 28 176V395Q28 414 47 414H57M28 225H57M28 320H57"/>
-    <g fill="#ffc46a" stroke-width="1.9">
-      <circle cx="195" cy="129" r="4"/><circle cx="57" cy="225" r="4.2"/><circle cx="57" cy="320" r="4.2"/><circle cx="57" cy="414" r="4.2"/>
+  <rect width="390" height="565" rx="12" fill="url(#omd-dawn)"/>
+  <rect width="390" height="565" rx="12" fill="url(#omd-grain)"/>
+  <g transform="translate(0 6)">
+    <use href="#oc-host" x="24" y="1"/>
+    <use href="#oc-mobile" x="155" y="1"/>
+    <use href="#oc-shell" x="285" y="1"/>
+    <g fill="#1b3d36" font-size="17" font-weight="630" text-anchor="middle">
+      <text x="64" y="79">Homie</text>
+      <text x="195" y="79">Roamie</text>
+      <text x="325" y="79">CLI</text>
     </g>
-  </g>
-  <rect x="90" y="137" width="210" height="32" rx="16" fill="#d6ede2"/>
-  <text x="195" y="159" text-anchor="middle" font-size="17.5" fill="#205c4e" font-weight="600">Extensions<tspan font-weight="500">&#160;·&#160;</tspan><tspan font-family="ui-monospace, 'SFMono-Regular', Consolas, monospace" font-size="16" font-weight="500">om-ext/1</tspan></text>
-  <use href="#omd-laptop" transform="translate(66 181) scale(.62)"/>
-  <use href="#omd-build" transform="translate(66 276) scale(.62)"/>
-  <use href="#omd-lab" transform="translate(66 370) scale(.62)"/>
-  <g font-size="20.5" letter-spacing="-.5" font-weight="650" fill="#1b3d36">
-    <text x="209" y="220">Browser</text>
-    <text x="209" y="315">Workspace</text>
-    <text x="209" y="409">Embodied</text>
-  </g>
-  <g font-size="17.6" fill="#4f675f">
-    <text x="209" y="244">on your laptop</text>
-    <text x="209" y="339">on a build server</text>
-    <text x="209" y="433">on a lab PC</text>
+    <path d="M64 91q0 14 15 14h231q15 0 15-14M195 91v25" fill="none" stroke="#688f84" stroke-width="2.4" stroke-linecap="round"/>
+    <use href="#omd-kernel" transform="translate(132 124) scale(.63)"/>
+    <use href="#omd-model" transform="translate(271 130) scale(.55)"/>
+    <g fill="#1b3d36" font-size="17.8" font-weight="620" text-anchor="middle">
+      <text x="195" y="232">Kernel</text>
+      <text x="325" y="232">Model</text>
+    </g>
+    <text x="68" y="170" text-anchor="middle" fill="#205c4e" letter-spacing="-.55" font-weight="650" font-size="17.5">O-Machine</text>
+    <g stroke="#688f84" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M120 164H136M254 164H279" stroke-dasharray="2 4.5"/>
+      <path d="m260 159-6 5 6 5m13-10 6 5-6 5"/>
+    </g>
+    <path d="M195 241V270H46Q26 270 26 289V493Q26 511 47 511H59M26 327H59M26 418H59" stroke="#368172" stroke-width="2.4"/>
+    <g fill="#ffc46a" stroke="#368172" stroke-width="2">
+      <circle cx="59" cy="327" r="4"/>
+      <circle cx="59" cy="418" r="4"/>
+      <circle cx="59" cy="511" r="4"/>
+    </g>
+    <rect x="87" y="253" width="216" height="33" rx="16.5" fill="#d6ede2"/>
+    <text x="195" y="276" text-anchor="middle" font-size="17.4" fill="#205c4e" font-weight="600">Extensions  ·  <tspan font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="16.8">om-ext/1</tspan></text>
+    <use href="#omd-laptop" transform="translate(66 292) scale(.52)"/>
+    <use href="#omd-build" transform="translate(66 381) scale(.52)"/>
+    <use href="#omd-lab" transform="translate(66 474) scale(.52)"/>
+    <g font-size="18" font-weight="640" fill="#1b3d36">
+      <text x="177" y="325">Personal Mac</text>
+      <text x="177" y="404">Cloud server</text>
+      <text x="177" y="507">Lab PC</text>
+    </g>
+    <g fill="#4f675f" font-size="16.5" letter-spacing="-.25">
+      <text x="177" y="348">Browser · Workspace</text>
+      <text x="177" y="427">Workspace · Scheduler<tspan x="177" dy="21">Memory · Speech · Push</tspan></text>
+      <text x="177" y="530">Embodied</text>
+    </g>
   </g>
 </svg>

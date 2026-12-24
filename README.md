@@ -5,6 +5,7 @@
 <p align="center">
   <a href="#get-started"><strong>Get Started</strong></a> ·
   <a href="apps/homie/README.md">Homie</a> ·
+  <a href="apps/roamie/mobile/README.md">Roamie</a> ·
   <a href="#one-agent-many-machines">Architecture</a> ·
   <a href="#make-it-yours">Extensions</a> ·
   <a href="https://arxiv.org/abs/2612.34304">Paper</a>
@@ -15,18 +16,18 @@
   <img src="docs/assets/home/principles.svg" width="100%" alt="Always Present — One agent remembers you across devices and keeps working while you’re away. Never Blocked — Keep talking while your agent works. One message can redirect several tasks at once. Distributed by Design — Run extensions on different machines. They all connect to the same agent.">
 </picture>
 
-## Meet your agent
+## One agent, wherever you are
 
-Close the chat window and O-Machine keeps working. Reach the same agent from your [terminal](deploy/README.md#installing-the-client-cli-deployinstallsh) or drop a file onto [Homie](apps/homie/README.md), its desktop companion.
+Meet [Homie](apps/homie/README.md) on your desktop. Take [Roamie](apps/roamie/mobile/README.md) with you. Or talk to the same agent from your [terminal](deploy/README.md#installing-the-client-cli-deployinstallsh).
 
 <p align="center">
   <picture>
-    <source media="(max-width: 620px)" srcset="docs/assets/home/homie-compact.png">
-    <img src="docs/assets/home/homie.png" width="100%" alt="In the terminal, you ask to keep your mornings free until ten when traveling. Later, Homie suggests visiting the garden at 10:30, after a slow breakfast.">
+    <source media="(max-width: 620px)" srcset="docs/assets/home/companions-compact.svg">
+    <img src="docs/assets/home/companions.svg" width="100%" alt="At 09:00 in Homie, you ask the Test Bot to run the test suite on the build server. At 09:15 on the train, you open the same Bot in Roamie and ask it to rerun just the two tests that failed.">
   </picture>
 </p>
 
-With [Memory](extensions/memory/) enabled, a preference you share in the terminal can shape next week’s suggestions in Homie. Each device keeps its own chat history.
+Close your laptop and catch the train. The tests keep running on the server. Open the same Bot in Roamie to check on the run or change the plan.
 
 ## A change of plans
 
@@ -55,14 +56,14 @@ One agent works on two branches of the same conversation in the foreground. Your
 
 ## One agent, many machines
 
-Each extension runs in its own process. You can run everything on one computer or put each extension on the machine with the files, apps, or hardware it needs.
+Each extension runs in its own process. You can keep everything on one computer or run each extension where it has access to the files, apps or hardware it needs.
 
 <picture>
   <source media="(max-width: 620px)" srcset="docs/assets/home/architecture-compact.svg">
-  <img src="docs/assets/home/architecture.svg" width="100%" alt="Homie and the CLI talk to the same kernel. It consults a language model. Browser on a laptop, Workspace on a build server, and Embodied on a lab PC each connect to the kernel over om-ext/1.">
+  <img src="docs/assets/home/architecture.svg" width="100%" alt="Homie, Roamie and the CLI reach one O-Machine kernel, which consults a language model. Extensions connect over om-ext/1. A Mac runs Browser and Workspace. A cloud server runs another Workspace, Scheduler, Memory, Speech and Push. A lab PC runs Embodied.">
 </picture>
 
-If your laptop goes offline in this setup, the agent loses access to its browser. The build keeps running on the server, and you can check on it from another device.
+Here, [Workspace](extensions/workspace/) runs twice. Your agent can edit code on your Mac and run tests on the cloud server. Each machine keeps its own files.
 
 [Multi-machine extensions](docs/development.md#multi-instance-and-node-bound-extension-design) · [Architecture](docs/architecture.md)
 
@@ -76,28 +77,28 @@ cd o-machine
 ./deploy/setup.sh
 ```
 
-Follow the pairing instructions for [Homie](apps/homie/README.md) or the [CLI](deploy/README.md#installing-the-client-cli-deployinstallsh). [Choose a model](skills/omachine-ops/references/models-and-config.md#llm-providers--failover-routes) and start chatting.
+Download Homie for your desktop or the Roamie APK for Android from [Releases](https://github.com/EricSanchezok/o-machine/releases/latest), or [install the CLI](deploy/README.md#installing-the-client-cli-deployinstallsh). Pair your device and [choose a model](skills/omachine-ops/references/models-and-config.md#llm-providers--failover-routes).
 
 [Deployment guide](deploy/README.md) · [Setup with a coding agent](INSTALL_PROMPT.md)
 
 ## Make it yours
 
-Choose [how your agent talks](skills/omachine-ops/references/models-and-config.md#static-prompt-slots-zone-0c--zone-b0d), teach it your routines, and connect the tools you already use.
+Choose [how your agent talks](skills/omachine-ops/references/models-and-config.md#static-prompt-slots-zone-0c--zone-b0d), teach it your routines with [skills](skills/omachine-ops/references/embodied-and-skills.md#disambiguation-om-skill-vs-om-agent-skills) and give it new abilities with extensions.
 
 <picture>
   <source media="(max-width: 620px)" srcset="docs/assets/home/customization-compact.svg">
-  <img src="docs/assets/home/customization.svg" width="100%" alt="Shape your agent’s personality, save preferences in memory, teach it skills, connect tools through MCP, give it a workspace and schedule automations.">
+  <img src="docs/assets/home/customization.svg" width="100%" alt="Remember with Memory, communicate with Speech and Push, organize with Todo and Scheduler, work with Browser and Workspace, connect with MCP and Realtime, and act through Embodied.">
 </picture>
 
-> Run the tests on my Mac and the Linux server. Only tell me about new failures.
+> Every Friday, check the libraries we use for breaking changes.
 
-Run [Workspace](extensions/workspace/) on both machines and connect your issue tracker through [MCP](skills/omachine-ops/references/extensions-and-mcp.md#mcp-extension-om-mcp). When the tests finish, [Scheduler](extensions/scheduler/) can wake your agent. It then follows your [triage skill](skills/omachine-ops/references/embodied-and-skills.md#disambiguation-om-skill-vs-om-agent-skills) to filter out known failures.
+[Scheduler](extensions/scheduler/) starts the review. [Workspace](extensions/workspace/) reads your lockfile and [Browser](extensions/browser/) checks the release notes. Follow the Bot in Roamie to get [notifications](extensions/push/) on your phone.
 
 [Browse extensions](extensions/) · [Build your own](docs/development.md#extension-authoring--ecosystem-invariants) · [Rust SDK](crates/sdk/src/ext/)
 
-## Beyond the desktop
+## Give your agent a body
 
-The [Embodied extension](extensions/embodied/) gives your agent a body. Each adapter defines what the agent can see and do in its world.
+The [Embodied extension](extensions/embodied/) connects your agent to games and simulators. Each adapter defines what the agent can see and do in its world.
 
 <p align="center">
   <a href="https://github.com/EricSanchezok/o-machine-embodied/tree/main/bodies/minecraft"><picture>
