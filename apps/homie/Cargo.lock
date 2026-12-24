@@ -1822,7 +1822,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "image",
  "iroh",
  "kernel",
  "proto",
@@ -4882,6 +4881,7 @@ dependencies = [
 name = "raster"
 version = "0.1.5"
 dependencies = [
+ "gif",
  "heifer",
  "image",
  "zune-jpeg",

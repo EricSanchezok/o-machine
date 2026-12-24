@@ -356,6 +356,19 @@ fn bot_tool_formatting_helpers_extract_priority_args_and_output() {
 
 #[test]
 fn image_import_uses_bytes_before_filename_and_recognizes_camera_extensions() {
+    assert_eq!(
+        detect_attachment_mime(Path::new("letter.txt"), b"BM sample document"),
+        "text/plain"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("letter.bmp"), b"BM sample document"),
+        "application/octet-stream"
+    );
+    for brand in [b"avis", b"msf1"] {
+        let mut sequence = b"\0\0\0\x14ftypavis\0\0\0\0avif".to_vec();
+        sequence[8..12].copy_from_slice(brand);
+        assert!(!detect_attachment_mime(Path::new("movie.avif"), &sequence).starts_with("image/"));
+    }
     let photo = include_bytes!("../../../../../crates/raster/tests/fixtures/photo.heic");
     let avif = include_bytes!("../../../../../crates/raster/tests/fixtures/alpha.avif");
     assert_eq!(

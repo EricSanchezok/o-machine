@@ -480,9 +480,62 @@ async fn camera_stills_use_only_model_supported_outputs_and_cache_by_capability(
 }
 
 #[tokio::test]
+async fn gif_output_depends_on_the_protocol_and_frame_count_even_on_a_shared_cache() -> TestResult {
+    let blobs = InMemoryBlobStore::new();
+    let cache = CompiledMediaCache::default();
+    for frames in [1, 2] {
+        let mut gif = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for shade in [15, 210].into_iter().take(frames) {
+            encoder.encode_frame(image::Frame::new(RgbaImage::from_pixel(
+                4,
+                4,
+                Rgba([shade, shade, shade, 255]),
+            )))?;
+        }
+        drop(encoder);
+        let id = store_blob(&blobs, "image/gif", "sample.gif", gif.clone()).await?;
+        let parts = vec![Part::blob(id, "image/gif", None)];
+        let items = [EventKind::CapabilityResult {
+            call_id: "animation".into(),
+            parts: parts.clone(),
+            is_error: false,
+        }];
+        for protocol in [
+            WireProtocol::OpenAiChat,
+            WireProtocol::Gemini,
+            WireProtocol::OpenAiChat,
+        ] {
+            let plan = compile_request_media(
+                &items,
+                &blobs,
+                &vision_pdf_spec(),
+                protocol,
+                &MediaPolicy::default(),
+                &cache,
+            )
+            .await?;
+            let resolved = plan.resolve_parts(0, &parts);
+            let Some(ResolvedPart::Binary { mime, bytes, .. }) = resolved.last() else {
+                return Err("missing image".into());
+            };
+            if frames == 1 && protocol == WireProtocol::OpenAiChat {
+                assert_eq!(mime, "image/gif");
+                assert_eq!(bytes.as_ref(), gif.as_slice());
+            } else {
+                assert_eq!(mime, "image/jpeg");
+                let first = image::load_from_memory(bytes)?.into_rgb8();
+                assert!(first.get_pixel(1, 1)[0].abs_diff(15) <= 2);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_transparent_tool_image_keeps_alpha_unless_the_model_requires_jpeg() -> TestResult {
     let blobs = InMemoryBlobStore::new();
-    let avif = include_bytes!("../../../raster/tests/fixtures/alpha.avif");
+    let avif = include_bytes!("../../../raster/tests/fixtures/large-alpha.avif");
     let id = store_blob(&blobs, "image/avif", "tool.avif", avif.to_vec()).await?;
     let parts = vec![Part::blob(id, "image/avif", None)];
     let items = [EventKind::CapabilityResult {
@@ -515,7 +568,7 @@ async fn a_transparent_tool_image_keeps_alpha_unless_the_model_requires_jpeg() -
         };
         assert_eq!(mime, expected);
         let pixels = image::load_from_memory(bytes)?.into_rgba8();
-        let right = pixels.get_pixel(54, 20).0;
+        let right = pixels.get_pixel(pixels.width() - 2, 20).0;
         if expected == "image/png" {
             assert!((60..=68).contains(&right[3]) && right[0] < 20);
         } else {

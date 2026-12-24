@@ -4,6 +4,7 @@
 
 package dev.omachine.roamie.bridge
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -90,12 +91,12 @@ internal class PrivateMedia(private val context: Context) {
             val length = copyAttachment(input, file, remaining)
             // A camera may encode HEIF even when its output URI ends in .jpg.
             // Inspect the immutable copy after the provider has finished.
-            val inspect = declaredMime == null || declaredMime.startsWith("image/") ||
-                declaredMime == "application/octet-stream"
+            val inspect = declaredMime == null || declaredMime.startsWith("image/", ignoreCase = true) ||
+                declaredMime.equals("application/octet-stream", ignoreCase = true)
             val detected = if (inspect) file.imageTypeHint() else null
             val mime = detected?.mime ?: declaredMime ?: throw HostFailure("invalid_attachment")
             val name = displayName ?: detected?.let { "photo.${it.suffix}" } ?: throw HostFailure("invalid_attachment")
-            val entry = Entry(file, length, mime, name, allowPhotoOptimization && isOptimizablePhoto(mime))
+            val entry = Entry(file, length, mime, name, allowPhotoOptimization && detected?.canOptimizeUpload == true)
             return register(entry) to length
         } catch (failure: Exception) {
             file.delete()
@@ -230,7 +231,7 @@ internal class PrivateMedia(private val context: Context) {
             }
             return when (export) {
                 is FileExport.UseType -> OriginalFile(target, export.mime)
-                is FileExport.InspectImage -> OriginalFile(target, mediaType(type)).verifyImage(::renameProtected)
+                is FileExport.InspectImage -> OriginalFile(target, mediaType(type)).prepareImage(requireImage, ::renameProtected)
             }
         } catch (failure: Exception) {
             target.delete()
@@ -272,7 +273,11 @@ internal class PrivateMedia(private val context: Context) {
         try {
             val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri(attachment.file), attachment.mime)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
+            try {
+                context.startActivity(intent)
+            } catch (_: ActivityNotFoundException) {
+                attachment.share(context, uri(attachment.file))
+            }
             releaseOriginal(attachment.file, delete = false)
         } catch (failure: Exception) {
             releaseOriginal(attachment.file, delete = true)

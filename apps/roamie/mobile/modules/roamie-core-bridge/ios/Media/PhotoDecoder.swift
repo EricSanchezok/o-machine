@@ -25,8 +25,20 @@ enum PhotoDecoder {
         return type
     }
 
-    // A missing Image I/O codec is recoverable only after a full, bounded
-    // decode. Neither a filename nor a signature alone permits export.
+    // Only a verified image gets an image extension. A missing codec or
+    // an over-budget preview still allows the exact original as a data file.
+    static func identify(_ file: URL) async throws -> (type: UTType, preview: Data?)? {
+        if let native = try? inspect(file) { return (native, nil) }
+        do {
+            let checked = try await compatibleOriginal(file)
+            return (checked.type, checked.preview)
+        } catch HostFailure.invalidAttachment {
+            return nil
+        } catch ImportFailure.tooLarge {
+            return nil
+        }
+    }
+
     static func compatibleOriginal(_ file: URL) async throws -> (type: UTType, preview: Data) {
         let input = try ImportedFile.openRegular(file, limit: maxLocalPhotoBytes)
         defer { try? input.close() }

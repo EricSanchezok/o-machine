@@ -75,9 +75,11 @@ async fn camera_stills_keep_original_bytes_and_publish_standard_renditions() -> 
     let api = client.blobs();
     let photo = include_bytes!("../../../raster/tests/fixtures/photo.heic").as_slice();
     let avif = include_bytes!("../../../raster/tests/fixtures/alpha.avif").as_slice();
+    let large_alpha = include_bytes!("../../../raster/tests/fixtures/large-alpha.avif").as_slice();
     for (mime, data, expected, edge) in [
         ("image/heic", photo, "image/jpeg", 384),
         ("image/avif", avif, "image/png", 64),
+        ("image/avif", large_alpha, "image/png", 384),
     ] {
         let id = api
             .upload(BlobData::new(mime, None, data.to_vec()))

@@ -75,13 +75,19 @@ actor PrivateMedia {
     // The share extension does not link the core. Reconcile picker hints
     // in the containing app before publishing any selection to the draft.
     private func identifyImage(_ file: ImportedFile, in directory: URL) throws -> ImportedFile {
-        guard file.mime.hasPrefix("image/") || file.mime == "application/octet-stream" else { return file }
-        let input = try ImportedFile.openRegular(file.location(in: directory), limit: file.bytes)
-        defer { try? input.close() }
-        guard let prefix = try input.read(upToCount: 32),
-              let detected = detectImageType(prefix: prefix), detected.mime != file.mime else { return file }
-        return ImportedFile(key: file.key, name: file.name, mime: detected.mime,
-                            bytes: file.bytes, photo: false)
+        var mime = file.mime.lowercased()
+        var canOptimizeUpload = false
+        if mime.hasPrefix("image/") || mime == "application/octet-stream" {
+            let input = try ImportedFile.openRegular(file.location(in: directory), limit: file.bytes)
+            defer { try? input.close() }
+            if let prefix = try input.read(upToCount: 32), let detected = detectImageType(prefix: prefix) {
+                mime = detected.mime
+                canOptimizeUpload = detected.canOptimizeUpload
+            }
+        }
+        let requested = file.requestedPhotoOptimization ?? file.photo
+        return ImportedFile(key: file.key, name: file.name, mime: mime, bytes: file.bytes,
+                            photo: requested && canOptimizeUpload)
     }
 
     func claimShare() throws -> PendingShare? {
@@ -222,7 +228,7 @@ actor PrivateMedia {
             let staged = directory.appendingPathComponent(".partial")
             try await write(staged)
             try Task.checkCancellation()
-            return try await OriginalFile(staged: staged, label: label, export: export) { [self] in
+            return try await OriginalFile(staged: staged, label: label, export: export, requireImage: requireImage) { [self] in
                 Task { await discardOriginal(directory) }
             }
         } catch {

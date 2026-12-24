@@ -28,9 +28,24 @@ impl RasterFormat {
         Self::Avif,
     ];
 
+    /// HEIF-family stills can contain tiled and auxiliary image planes.
+    pub const fn is_heif(self) -> bool {
+        matches!(self, Self::Heic | Self::Heif | Self::Avif)
+    }
+
+    /// Only conventional, still-capable codecs are eligible for upload
+    /// optimization. Decoding must still check for animation and budgets.
+    pub const fn can_optimize_upload(self) -> bool {
+        matches!(self, Self::Jpeg | Self::Png | Self::WebP | Self::Bmp)
+    }
+
     pub fn from_mime(mime: &str) -> Option<Self> {
         let essence = mime.split(';').next()?.trim();
-        if essence.eq_ignore_ascii_case("image/jpg") {
+        if essence.eq_ignore_ascii_case("image/x-ms-bmp") {
+            return Some(Self::Bmp);
+        }
+        if essence.eq_ignore_ascii_case("image/jpg") || essence.eq_ignore_ascii_case("image/pjpeg")
+        {
             return Some(Self::Jpeg);
         }
         Self::ALL

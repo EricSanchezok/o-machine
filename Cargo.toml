@@ -56,6 +56,7 @@ data-encoding = "2"
 deadpool-sqlite = { version = "0.15", default-features = false, features = ["rt_tokio_1"] }
 ed25519-dalek = "3.0"
 flate2 = "1"
+gif = { version = "0.14", default-features = false, features = ["std"] }
 futures-util = "0.3"
 hkdf = "0.13"
 hmac = "0.13"

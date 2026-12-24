@@ -6,7 +6,6 @@
 //! eviction and grant revocation. Only bounded derived bytes live here.
 
 use std::collections::VecDeque;
-use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, State};
@@ -16,10 +15,9 @@ use axum::http::{
 };
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use image::{DynamicImage, ImageFormat, codecs::jpeg::JpegEncoder};
 use kernel::gateway::BlobAccessGrant;
 use proto::{BlobId, store::BlobMeta};
-use raster::{AnimationPolicy, DecodeBudget, RasterFormat, Resize};
+use raster::{DecodeBudget, RasterFormat};
 use tokio::sync::Semaphore;
 
 use super::{apply_cache_headers, authenticate_and_authorize_blob};
@@ -34,10 +32,9 @@ use crate::server::{
 };
 
 const MAX_SOURCE: u64 = 24 * 1024 * 1024;
-const DECODE_BUDGET: DecodeBudget = DecodeBudget {
-    max_edge: 8192,
-    max_bytes: 80 * 1024 * 1024,
-};
+// An ordinary thumbnail and viewer can run together. A HEIF graph can
+// retain a second image for alpha, so let it borrow both 80 MiB slots.
+const DECODE_SLOT_BYTES: u64 = 80 * 1024 * 1024;
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 256;
 
@@ -74,6 +71,7 @@ struct PreviewEntry {
 pub(in crate::server) struct PreviewCache {
     entries: Mutex<VecDeque<PreviewEntry>>,
     queue: Semaphore,
+    decode_slots: Arc<Semaphore>,
     thumbnails: Arc<Semaphore>,
     viewers: Arc<Semaphore>,
 }
@@ -83,6 +81,7 @@ impl Default for PreviewCache {
         Self {
             entries: Mutex::default(),
             queue: Semaphore::new(24),
+            decode_slots: Arc::new(Semaphore::new(2)),
             thumbnails: Arc::new(Semaphore::new(1)),
             viewers: Arc::new(Semaphore::new(1)),
         }
@@ -165,18 +164,31 @@ impl PreviewCache {
             .download_blob_range_granted(grant, &meta.id, 0, source_bytes)
             .await
             .map_err(|e| map_kernel_error(&e))?;
+        let slots = if RasterFormat::detect(&bytes).is_some_and(RasterFormat::is_heif) {
+            2
+        } else {
+            1
+        };
+        let memory = Arc::clone(&self.decode_slots)
+            .acquire_many_owned(slots)
+            .await
+            .map_err(|_| GatewayError::Closed("preview decoder is closed".to_owned()))?;
+        let budget = DecodeBudget {
+            max_edge: 8192,
+            max_bytes: DECODE_SLOT_BYTES * u64::from(slots),
+        };
         let id = meta.id.clone();
         let cache = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             // Complete publication before another request can enter the lane,
             // even if the original HTTP request disconnects during decoding.
-            let _slot = slot;
+            let _admission = (slot, memory);
             if bytes.len() != source_bytes || BlobId::from_content(&bytes) != id {
                 return Err(GatewayError::Codec(
                     "preview source integrity check failed".to_owned(),
                 ));
             }
-            let outcome = match encode_preview(&bytes, size) {
+            let outcome = match encode_preview(&bytes, size, budget) {
                 Some(preview) => PreviewOutcome::Image(preview),
                 None => PreviewOutcome::Unsupported,
             };
@@ -192,39 +204,10 @@ impl PreviewCache {
     }
 }
 
-fn encode_preview(bytes: &[u8], size: BlobPreview) -> Option<EncodedPreview> {
-    let mut image = DECODE_BUDGET
-        .decode(
-            bytes,
-            AnimationPolicy::Skip,
-            Resize::Thumbnail(size.max_edge()),
-        )?
-        .pixels;
-    let mut encoded = Vec::new();
-    if image.color().has_alpha() {
-        image = DynamicImage::ImageRgba8(image.into_rgba8());
-    }
-    let transparent = image
-        .as_rgba8()
-        .is_some_and(|rgba| rgba.pixels().any(|pixel| pixel[3] < 255));
-    let mime = if transparent {
-        image
-            .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
-            .ok()?;
-        "image/png"
-    } else {
-        let quality = match size {
-            BlobPreview::Thumbnail => 76,
-            BlobPreview::Viewer => 86,
-        };
-        JpegEncoder::new_with_quality(&mut encoded, quality)
-            .encode_image(&image.into_rgb8())
-            .ok()?;
-        "image/jpeg"
-    };
-    if encoded.len() > size.max_bytes() {
-        return None;
-    }
+fn encode_preview(bytes: &[u8], size: BlobPreview, budget: DecodeBudget) -> Option<EncodedPreview> {
+    let preview = budget.preview(bytes, size.max_edge(), size.max_bytes())?;
+    let mime = preview.format.mime();
+    let encoded = preview.bytes;
     let etag = format!("\"{}\"", BlobId::from_content(&encoded));
     Some(EncodedPreview {
         bytes: Bytes::from(encoded),

@@ -251,16 +251,18 @@ impl SessionHandle {
                         let Some(image) = api.download_preview(source, size).await? else {
                             return Ok(None);
                         };
-                        let format = image::ImageFormat::from_mime_type(&image.mime)
-                            .ok_or(RuntimeError::Protocol)?;
-                        let budget = raster::DecodeBudget {
-                            max_edge: size.max_edge(),
-                            max_bytes: 16 * 1024 * 1024,
-                        };
-                        budget
-                            .open(&image.bytes, format, raster::AnimationPolicy::Skip)
-                            .ok_or(RuntimeError::Protocol)?;
-                        return Ok(Some((Rendition::Preview(size), Vec::from(image.bytes))));
+                        return tokio::task::spawn_blocking(move || {
+                            if !raster::Preview::accepts_header(
+                                &image.bytes,
+                                &image.mime,
+                                size.max_edge(),
+                            ) {
+                                return Err(RuntimeError::Protocol);
+                            }
+                            Ok(Some((Rendition::Preview(size), Vec::from(image.bytes))))
+                        })
+                        .await
+                        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
                     }
                     if request != PhotoRequest::ThumbnailOrSmallOriginal
                         || meta.size_bytes > MAX_CACHED_ORIGINAL_BYTES as u64

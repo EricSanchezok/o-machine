@@ -196,7 +196,9 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                         session: session, kind: kind, id: id, mime: mime, name: name
                     )
                     _ = try device.runtime.session(generation)
-                    try DocumentPreview.show(file, from: presenter)
+                    if try !DocumentPreview.showIfSupported(file, from: presenter) {
+                        try device.presentShare(file.file, from: presenter, retaining: file)
+                    }
                 }
                 return nil
             }

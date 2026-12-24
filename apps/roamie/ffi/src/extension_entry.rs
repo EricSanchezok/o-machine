@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 pub struct ImageFileType {
     pub mime: String,
     pub suffix: String,
+    pub can_optimize_upload: bool,
 }
 
 /// Detect the encoding before showing a camera or provider file in a draft.
@@ -32,6 +33,7 @@ pub fn detect_image_type(prefix: Vec<u8>) -> Option<ImageFileType> {
     Some(ImageFileType {
         mime: format.mime().to_owned(),
         suffix: format.extension().to_owned(),
+        can_optimize_upload: format.can_optimize_upload(),
     })
 }
 

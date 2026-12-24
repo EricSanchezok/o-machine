@@ -21,16 +21,16 @@ const MAX_AGE: Duration = Duration::from_secs(120);
 
 pub(in crate::runtime) struct SessionPreviews {
     photos: Mutex<HashMap<BlobId, Arc<CachedPhoto>>>,
-    thumbnails: Semaphore,
-    viewers: Semaphore,
+    thumbnails: Arc<Semaphore>,
+    viewers: Arc<Semaphore>,
 }
 
 impl Default for SessionPreviews {
     fn default() -> Self {
         Self {
             photos: Mutex::default(),
-            thumbnails: Semaphore::new(3),
-            viewers: Semaphore::new(2),
+            thumbnails: Arc::new(Semaphore::new(3)),
+            viewers: Arc::new(Semaphore::new(2)),
         }
     }
 }
@@ -95,8 +95,8 @@ impl SessionPreviews {
             return Ok(cached.clone());
         }
         let admit = || async {
-            let slot = slots
-                .acquire()
+            let slot = Arc::clone(slots)
+                .acquire_owned()
                 .await
                 .map_err(|_| GatewayError::Connect("preview queue closed".into()))?;
             if !authorized() {
@@ -117,20 +117,21 @@ impl SessionPreviews {
         }
         let result = image
             .get_or_try_init(|| async {
-                let _slot = admit().await?;
+                let slot = admit().await?;
                 let Some(data) = blobs.download_preview(id, size).await? else {
                     return Ok::<_, GatewayError>(None);
                 };
-                let budget = raster::DecodeBudget {
-                    max_edge: size.max_edge(),
-                    max_bytes: 16 * 1024 * 1024,
-                };
-                let format = image::ImageFormat::from_mime_type(&data.mime)
-                    .ok_or_else(|| GatewayError::Codec("invalid preview type".into()))?;
-                budget
-                    .open(&data.bytes, format, raster::AnimationPolicy::Skip)
-                    .ok_or_else(|| GatewayError::Codec("invalid preview dimensions".into()))?;
-                Ok(Some(data))
+                tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    if !raster::Preview::accepts_header(&data.bytes, &data.mime, size.max_edge()) {
+                        return Err(GatewayError::Codec(
+                            "invalid preview dimensions or type".into(),
+                        ));
+                    }
+                    Ok(Some(data))
+                })
+                .await
+                .map_err(|_| GatewayError::Codec("preview validation failed".into()))?
             })
             .await?;
         let mut photos = self

@@ -4,6 +4,7 @@
 
 //! Regression tests exercise admission before allocating a frame.
 
+mod animation;
 mod stills;
 
 use std::io::Cursor;

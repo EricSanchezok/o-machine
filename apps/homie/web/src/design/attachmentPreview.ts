@@ -12,7 +12,6 @@ export interface AttachmentPreviewTarget {
   blobId: string;
   name: string;
   mime: string;
-  presignedUrl?: string | null;
   thumbnail?: string;
   kind: AttachmentPreviewKind;
 }
@@ -42,8 +41,8 @@ export function clearAttachmentSession(): void {
   useAttachmentPreviewStore.getState().closePreview();
 }
 
-/** Deduplicate one-shot media retries while keeping local grants from different sessions apart. */
-export function refreshPresignedBlobUrl(
+/** Let native check expiry before an original open. Only a known failed video URL needs renewal. */
+export function resolveMediaUrl(
   session: string,
   blobId: string,
   src?: string | null,
@@ -54,12 +53,13 @@ export function refreshPresignedBlobUrl(
     previousLocalHandle = new URL(src).searchParams.get('handle') ?? undefined;
     if (!previousLocalHandle) return Promise.resolve(null);
   }
-  const key = `${session}:${blobId}:${previousLocalHandle ?? ''}`;
+  const forceRefresh = !!src;
+  const key = JSON.stringify([session, blobId, forceRefresh, previousLocalHandle]);
   const existing = inFlightRefreshes.get(key);
   if (existing) return existing;
 
   const request: Promise<string | null> = homieBridge
-    .presignBlob({ session, blobId, forceRefresh: true, previousLocalHandle })
+    .presignBlob({ session, blobId, forceRefresh, previousLocalHandle })
     .then((res) => (inFlightRefreshes.get(key) === request ? res.presignedUrl : null))
     .catch(() => null)
     .finally(() => {

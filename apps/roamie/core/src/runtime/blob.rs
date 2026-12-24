@@ -85,8 +85,12 @@ pub(super) async fn upload_verified(
     .await
     .map_err(|_| RuntimeError::RuntimeUnavailable)??;
     let expected = body.bytes.len();
-    let photo = (expected <= MAX_CACHED_ORIGINAL_BYTES && body.mime.starts_with("image/"))
-        .then(|| body.bytes.clone());
+    let photo = (expected <= MAX_CACHED_ORIGINAL_BYTES
+        && body
+            .mime
+            .parse::<mime::Mime>()
+            .is_ok_and(|kind| kind.type_() == mime::IMAGE))
+    .then(|| body.bytes.clone());
     let receipt = client.blobs().upload_with_progress(body, progress).await?;
     if receipt.id != expected_id
         || usize::try_from(receipt.size_bytes).ok() != Some(expected)

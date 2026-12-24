@@ -4,7 +4,9 @@
 
 //! Fixtures are synthetic red and blue halves encoded with Heifer 1.9:
 //! 10-bit HEVC (single image and grid), and AV1 with a quarter-opaque right
-//! half. No camera images, external assets or encoder dependency are needed.
+//! half. The 12 MP alpha AVIF uses the same red and blue halves encoded by
+//! libavif's avifenc (-s 9). The 4x4 grid reuses the primary AV1 color tile of
+//! alpha.avif. No camera images, external assets or encoder dependencies.
 
 use super::TestResult;
 use image::{DynamicImage, GenericImageView, ImageFormat};
@@ -127,6 +129,21 @@ fn heif_and_avif_preserve_geometry_and_alpha_without_raw_passthrough() -> TestRe
 
 #[test]
 fn tiled_photos_fit_the_working_budget_and_invalid_limits_fail_closed() -> TestResult {
+    // A HeifWriter 4x4 AV1 grid using the color plane from alpha.avif.
+    // Full assembly requires 576 KiB under the decoder's working-set cap.
+    let av1_grid = include_bytes!("../fixtures/grid.avif");
+    let constrained = DecodeBudget {
+        max_bytes: 256 * 1024,
+        ..MOBILE
+    };
+    let tile = constrained
+        .decode(av1_grid, AnimationPolicy::Skip, Resize::Thumbnail(64))
+        .ok_or("bounded AV1 grid")?
+        .pixels;
+    assert_eq!(tile.dimensions(), (64, 48));
+    for row in [0, 16, 31, 47] {
+        assert!(tile.get_pixel(1, row)[0] > 220 && tile.get_pixel(10, row)[2] > 220);
+    }
     let smaller = DecodeBudget {
         max_bytes: 16 * 1024 * 1024,
         ..MOBILE

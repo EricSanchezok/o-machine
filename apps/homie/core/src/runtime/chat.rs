@@ -1244,7 +1244,11 @@ pub fn detect_attachment_mime(path: &Path, bytes: &[u8]) -> String {
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase);
 
-    if let Some(kind) = infer::get(bytes) {
+    // A second, weaker signature detector must not override a rejected
+    // bitmap header or mistake an image sequence for a still.
+    if let Some(kind) =
+        infer::get(bytes).filter(|kind| raster::RasterFormat::from_mime(kind.mime_type()).is_none())
+    {
         let detected = kind.mime_type();
         if detected == "application/zip"
             && let Some(refined) = refine_zip_container_mime(ext.as_deref())
@@ -1257,7 +1261,11 @@ pub fn detect_attachment_mime(path: &Path, bytes: &[u8]) -> String {
         return detected.to_owned();
     }
 
-    infer_extension_mime(ext.as_deref()).to_owned()
+    let hint = infer_extension_mime(ext.as_deref());
+    if !bytes.is_empty() && raster::RasterFormat::from_mime(hint).is_some() {
+        return "application/octet-stream".to_owned();
+    }
+    hint.to_owned()
 }
 
 fn refine_zip_container_mime(ext: Option<&str>) -> Option<&'static str> {

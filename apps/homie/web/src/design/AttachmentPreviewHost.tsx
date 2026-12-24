@@ -428,12 +428,12 @@ function ImageLightbox({
   target: AttachmentPreviewTarget;
   onClose: () => void;
 }) {
-  const [original, setOriginal] = useState(false);
+  const [rendition, setRendition] = useState<'preview' | 'original' | 'unavailable'>('preview');
   const [downloading, setDownloading] = useState(false);
   const [openingNative, setOpeningNative] = useState(false);
 
   const restorePreview = useCallback(() => {
-    setOriginal(false);
+    setRendition('unavailable');
     toast.info('原图暂时无法显示，已切回预览');
   }, []);
 
@@ -476,8 +476,8 @@ function ImageLightbox({
               {target.name}
             </BaseDialog.Title>
             <div className="flex items-center gap-1">
-              {!original && (
-                <Button size="sm" variant="ghost" onClick={() => setOriginal(true)}>
+              {rendition === 'preview' && (
+                <Button size="sm" variant="ghost" onClick={() => setRendition('original')}>
                   原图
                 </Button>
               )}
@@ -506,11 +506,10 @@ function ImageLightbox({
           </div>
 
           <div className="pointer-events-auto relative flex min-h-0 w-full flex-1 items-center justify-center">
-            {original ? (
+            {rendition === 'original' ? (
               <OriginalMedia
                 session={target.session}
                 blobId={target.blobId}
-                initialSrc={target.presignedUrl}
                 name={target.name}
                 kind="image"
                 onUnavailable={restorePreview}

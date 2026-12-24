@@ -181,6 +181,24 @@ struct MediaProbe {
         CGImageDestinationAddImage(output, source, nil)
         precondition(CGImageDestinationFinalize(output))
         let bytes = try Data(contentsOf: file)
+        let inbox = try ShareInbox(root: root.appendingPathComponent("mixed-photo-inbox"))
+        let incoming = try inbox.begin()
+        var picks: [ImportedFile] = []
+        for (mime, photo) in [("Image/JPEG", true), ("image/jpeg", false), ("Image/HEIC", true)] {
+            let original = try ImportedFile.copy(file, to: incoming, type: .jpeg, photo: photo, remaining: bytes.count)
+            picks.append(ImportedFile(key: original.key, name: original.name, mime: mime, bytes: bytes.count,
+                                      photo: photo && mime != "Image/HEIC", requestedPhotoOptimization: photo))
+        }
+        try inbox.publish(ShareContents(text: "", files: picks, created: Date()), from: incoming)
+        guard let batch = try inbox.claim() else { throw ImportFailure.invalid }
+        let imported = try await media.accept(batch)
+        precondition(imported.map { $0.file.photo } == [true, false, true])
+        precondition(imported.allSatisfy { $0.file.mime == "image/png" })
+        for item in imported {
+            let staged = try await media.stage([item.id], revision: localIdentifier(), original: true)
+            precondition(staged.first?.content == bytes)
+            await media.release(item.id)
+        }
         let derivatives = try await PhotoDecoder.preview(bytes)
         precondition(derivatives.width == 1280 && derivatives.height == 10)
         let temporary = root.appendingPathComponent("RoamieAttachments/previews", isDirectory: true)
@@ -210,8 +228,22 @@ struct MediaProbe {
             try await Task.sleep(for: .milliseconds(5))
         }
         precondition(!FileManager.default.fileExists(atPath: published.path))
+        let rawURL: URL
         do {
-            _ = try await media.makeOriginal(name: "image.txt", mime: " image/png") { url in
+            let unrecognized = Data("plain text".utf8)
+            let raw = try await media.makeOriginal(name: "image.txt", mime: "image/png") { url in
+                try unrecognized.write(to: url)
+            }
+            precondition(raw.imageType == nil && raw.file.pathExtension == "bin")
+            let exportedData = try await raw.copyData()
+            precondition(exportedData == unrecognized)
+            rawURL = raw.file
+        }
+        for _ in 0..<200 where FileManager.default.fileExists(atPath: rawURL.path) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        do {
+            _ = try await media.makeOriginal(name: "image.txt", mime: " image/png", requireImage: true) { url in
                 try Data("plain text".utf8).write(to: url)
             }
             fatalError("Malformed image accepted")

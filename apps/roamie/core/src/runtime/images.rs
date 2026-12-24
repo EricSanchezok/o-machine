@@ -10,9 +10,8 @@ use image::{
     DynamicImage, ImageEncoder, ImageFormat,
     codecs::{jpeg::JpegEncoder, png::PngEncoder},
 };
-use raster::{AnimationPolicy, DecodeBudget, Resize};
+use raster::{AnimationPolicy, DecodeBudget, RasterFormat};
 use sdk::BlobPreview;
-use std::io::Cursor;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 const TARGET_BYTES: usize = 1024 * 1024;
@@ -40,19 +39,15 @@ pub(super) async fn decoder_slot() -> RuntimeResult<SemaphorePermit<'static>> {
         .map_err(|_| RuntimeError::RuntimeUnavailable)
 }
 
-fn can_optimize_upload(mime: &mime::Mime) -> bool {
-    matches!(
-        mime.essence_str(),
-        "image/jpeg" | "image/png" | "image/webp"
-    )
-}
-
 /// Prepare one explicitly selected photo before enqueue. Returns the original on an unsupported
 /// format, animation, codec failure, excessive decode cost or lack of a smaller encoding.
 /// Pass-through bytes can retain EXIF data. This operation is not a metadata scrubber.
 pub async fn prepare_photo(mut photo: StagedAttachment) -> RuntimeResult<StagedAttachment> {
     let mime = crate::storage::validate_media(&photo.mime, photo.content.len())?;
-    if photo.content.len() > MAX_LOCAL_PHOTO_BYTES || !can_optimize_upload(&mime) {
+    let Some(format) = RasterFormat::from_mime(mime.essence_str()) else {
+        return Ok(photo);
+    };
+    if photo.content.len() > MAX_LOCAL_PHOTO_BYTES || !format.can_optimize_upload() {
         return Ok(photo);
     }
     let permit = decoder_slot().await?;
@@ -61,7 +56,7 @@ pub async fn prepare_photo(mut photo: StagedAttachment) -> RuntimeResult<StagedA
     executor
         .spawn_blocking(move || {
             let _permit = permit;
-            if let Some(encoded) = optimize(&photo.content, mime.essence_str()) {
+            if let Some(encoded) = optimize(&photo.content, format.mime()) {
                 photo.content = encoded.content;
                 encoded.format.to_mime_type().clone_into(&mut photo.mime);
                 if let Some(name) = &mut photo.name {
@@ -139,21 +134,9 @@ pub(super) async fn render_preview(
     executor
         .spawn_blocking(move || {
             let _permit = permit;
-            let image = DECODE_BUDGET
-                .decode(
-                    &bytes,
-                    AnimationPolicy::Skip,
-                    Resize::Thumbnail(size.max_edge()),
-                )?
-                .pixels;
-            let mut output = Cursor::new(Vec::new());
-            // Normalize high-depth sources before encoding. A tile that
-            // cannot pass the cache read limit must never be published.
-            DynamicImage::ImageRgba8(image.into_rgba8())
-                .write_to(&mut output, ImageFormat::Png)
-                .ok()?;
-            let bytes = output.into_inner();
-            (bytes.len() <= size.max_bytes()).then_some(bytes)
+            DECODE_BUDGET
+                .preview(&bytes, size.max_edge(), size.max_bytes())
+                .map(|preview| preview.bytes)
         })
         .await
         .map_err(|_| RuntimeError::RuntimeUnavailable)

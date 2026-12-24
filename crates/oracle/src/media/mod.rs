@@ -178,6 +178,8 @@ pub async fn compile_request_media(
         RasterFormat::Gif,
     ]
     .into_iter()
+    // Gemini can receive a converted still, but not an inline GIF.
+    .filter(|format| protocol != WireProtocol::Gemini || *format != RasterFormat::Gif)
     .filter(|format| model_spec.supports_mime(format.mime()))
     .collect();
     let profile = MediaCompileKey {
@@ -392,6 +394,10 @@ fn preflight_size_gate(
     None
 }
 
+// Reserve before loading original bytes. Cancellation must not free an image
+// slot while a blocking decoder still owns its buffers.
+static IMAGE_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 async fn load_and_compile_asset(
     input: &SingleBlobInput<'_>,
 ) -> kernel::Result<Option<CompiledAsset>> {
@@ -413,6 +419,13 @@ async fn load_and_compile_asset(
             return Ok(Some(cached));
         }
 
+        let image_slot = if is_image {
+            Some(IMAGE_WORKERS.acquire().await.map_err(|_| {
+                KernelError::InvalidArgument("image compiler unavailable".to_owned())
+            })?)
+        } else {
+            None
+        };
         let raw = match input.blobs.get(input.id).await {
             Ok(data) => data.bytes,
             Err(KernelError::BlobNotFound(_)) => return Ok(None),
@@ -424,6 +437,7 @@ async fn load_and_compile_asset(
         let image_formats = input.profile.image_formats.clone();
 
         let compiled = tokio::task::spawn_blocking(move || {
+            let _slot = image_slot;
             if is_image {
                 compile_image(raw, max_edge_px, &image_formats, &policy)
             } else {

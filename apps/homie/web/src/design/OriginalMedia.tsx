@@ -1,17 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
-import { refreshPresignedBlobUrl } from '@/design/attachmentPreview';
+import { resolveMediaUrl } from '@/design/attachmentPreview';
 
-interface OriginalMediaProps {
+type OriginalMediaProps = {
   session: string;
   blobId: string;
-  initialSrc?: string | null;
-  kind: 'image' | 'video';
   name: string;
   className: string;
   onUnavailable?: () => void;
-}
+} & ({ kind: 'image'; initialSrc?: never } | { kind: 'video'; initialSrc?: string | null });
 
-/** Only videos and explicit original opens need a full-file URL. Renew once per source. */
+// An <img> cannot distinguish codec errors from expired grants. Resolve a fresh
+// grant before its first load, then fall back without downloading twice.
 export function OriginalMedia({
   session,
   blobId,
@@ -21,7 +20,7 @@ export function OriginalMedia({
   className,
   onUnavailable,
 }: OriginalMediaProps) {
-  const [refresh, setRefresh] = useState(!initialSrc);
+  const [resolve, setResolve] = useState(!initialSrc);
   const [renewed, setRenewed] = useState<string>();
   const [failed, setFailed] = useState(false);
 
@@ -31,9 +30,9 @@ export function OriginalMedia({
   }, [onUnavailable]);
 
   useEffect(() => {
-    if (!refresh) return;
+    if (!resolve) return;
     let current = true;
-    void refreshPresignedBlobUrl(session, blobId, initialSrc).then((url) => {
+    void resolveMediaUrl(session, blobId, initialSrc).then((url) => {
       if (!current) return;
       if (url) setRenewed(url);
       else reportFailure();
@@ -41,14 +40,14 @@ export function OriginalMedia({
     return () => {
       current = false;
     };
-  }, [session, blobId, initialSrc, refresh, reportFailure]);
+  }, [session, blobId, initialSrc, resolve, reportFailure]);
 
   function handleError() {
-    if (refresh) reportFailure();
-    else setRefresh(true);
+    if (resolve) reportFailure();
+    else setResolve(true);
   }
 
-  const src = refresh ? renewed : initialSrc;
+  const src = resolve ? renewed : initialSrc;
   if (failed || !src) {
     return (
       <span role="status" className="rounded-md bg-floating px-3 py-2 text-xs text-muted">

@@ -3,10 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Bounded raster decoding shared by the server and companion apps. Consumers
-//! own source byte limits, scheduling, target geometry, encoding and fallback.
+//! own source byte limits, scheduling, target geometry and fallback.
 
+mod encoding;
 mod format;
 mod heif;
+mod preview;
 mod webp;
 
 use std::io::Cursor;
@@ -18,7 +20,9 @@ use image::{
 };
 use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
 
+pub use encoding::{JpegOptions, composite_rgba_on_white, encode_png};
 pub use format::RasterFormat;
+pub use preview::Preview;
 
 /// Fit within the given longest edge without upscaling. The filter applies
 /// to conventional rasters. HEIF uses the codec's integrated area reduction
@@ -84,7 +88,7 @@ impl DecodeBudget {
             RasterFormat::Bmp => ImageFormat::Bmp,
             RasterFormat::Gif => ImageFormat::Gif,
         };
-        let mut decoder = self.open(bytes, codec, animation)?;
+        let (mut decoder, animated) = self.inspect(bytes, codec, animation)?;
         let orientation = decoder.orientation().ok()?;
         let (width, height) = decoder.dimensions();
         let mut pixels = DynamicImage::from_decoder(decoder).ok()?;
@@ -98,7 +102,9 @@ impl DecodeBudget {
         pixels.apply_orientation(orientation);
         Some(DecodedImage {
             pixels,
-            passthrough_format: (!downscale && orientation == Orientation::NoTransforms)
+            passthrough_format: (!animated
+                && !downscale
+                && orientation == Orientation::NoTransforms)
                 .then_some(format),
         })
     }
@@ -111,17 +117,26 @@ impl DecodeBudget {
         format: ImageFormat,
         animation: AnimationPolicy,
     ) -> Option<Box<dyn ImageDecoder + 'a>> {
+        self.inspect(bytes, format, animation)
+            .map(|(decoder, _)| decoder)
+    }
+
+    fn inspect<'a>(
+        self,
+        bytes: &'a [u8],
+        format: ImageFormat,
+        animation: AnimationPolicy,
+    ) -> Option<(Box<dyn ImageDecoder + 'a>, bool)> {
         let mut limits = Limits::default();
         limits.max_image_width = Some(self.max_edge);
         limits.max_image_height = Some(self.max_edge);
         limits.max_alloc = Some(self.max_bytes);
         let input = Cursor::new(bytes);
+        let mut animated = false;
         let decoder: Box<dyn ImageDecoder + '_> = match format {
             ImageFormat::Png => {
                 let decoder = PngDecoder::with_limits(input, limits).ok()?;
-                if animation == AnimationPolicy::Skip && decoder.is_apng().ok()? {
-                    return None;
-                }
+                animated = decoder.is_apng().ok()?;
                 Box::new(decoder)
             }
             ImageFormat::Jpeg => {
@@ -133,13 +148,20 @@ impl DecodeBudget {
             ImageFormat::WebP => {
                 webp::check_container(bytes, self)?;
                 let decoder = WebPDecoder::new(input).ok()?;
-                if animation == AnimationPolicy::Skip && decoder.has_animation() {
-                    return None;
-                }
+                animated = decoder.has_animation();
                 Box::new(decoder)
             }
             ImageFormat::Gif if animation == AnimationPolicy::Skip => return None,
             ImageFormat::Bmp | ImageFormat::Gif => {
+                if format == ImageFormat::Gif {
+                    // Scan headers only, retaining passthrough for a verified
+                    // single-frame GIF on models that actually accept it.
+                    let mut options = gif::DecodeOptions::new();
+                    options.skip_frame_decoding(true);
+                    let mut headers = options.read_info(bytes).ok()?;
+                    headers.next_frame_info().ok()??;
+                    animated = headers.next_frame_info().ok()?.is_some();
+                }
                 let mut reader = ImageReader::with_format(input, format);
                 reader.limits(limits);
                 Box::new(reader.into_decoder().ok()?)
@@ -147,8 +169,11 @@ impl DecodeBudget {
             _ => return None,
         };
         let (width, height) = decoder.dimensions();
+        if animated && animation == AnimationPolicy::Skip {
+            return None;
+        }
         self.check_dimensions(width, height)?;
-        (decoder.total_bytes() <= self.max_bytes).then_some(decoder)
+        (decoder.total_bytes() <= self.max_bytes).then_some((decoder, animated))
     }
 
     fn check_dimensions(self, width: u32, height: u32) -> Option<()> {

@@ -59,15 +59,6 @@ class MediaImportTest {
         }
     }
 
-    @Test fun photoOptimizationEligibilityFollowsResolvedMimeType() {
-        assertTrue(isOptimizablePhoto("image/jpeg"))
-        assertTrue(isOptimizablePhoto("image/png"))
-        assertTrue(isOptimizablePhoto("image/webp"))
-        assertFalse(isOptimizablePhoto("image/gif"))
-        assertFalse(isOptimizablePhoto("application/pdf"))
-        assertFalse(isOptimizablePhoto("application/octet-stream"))
-    }
-
     @Test fun sweepingTemporaryMediaClearsPlaintextPreviewsAndOrphansWhileSparingActiveFiles() {
         val root = Files.createTempDirectory("roamie-sweep").toFile()
         try {

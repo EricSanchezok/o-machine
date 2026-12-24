@@ -31,46 +31,45 @@ private const val MAX_SOURCE_PIXELS = 160_000_000L
 /** A verified native temporary file. Choose the export type from the decoder,
  * never from the name supplied by another user or a document provider. */
 internal class OriginalFile(val file: File, val mime: String, private val preview: ByteArray? = null) {
-    suspend fun verifyImage(rename: (File, File) -> Boolean = File::renameTo): OriginalFile {
-        if (!mime.startsWith("image/")) throw HostFailure("invalid_attachment")
+    suspend fun prepareImage(requireImage: Boolean, rename: (File, File) -> Boolean = File::renameTo): OriginalFile {
+        if (!mediaType(mime).startsWith("image/")) throw HostFailure("invalid_attachment")
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, bounds)
         val platform = mediaType(bounds.outMimeType)
         val hint = file.imageTypeHint()
-        val fallback: ByteArray?
-        val type: ImageFileType
-        if (platform.startsWith("image/") && bounds.outWidth > 0 && bounds.outHeight > 0) {
-            if (bounds.outWidth > MAX_SOURCE_EDGE || bounds.outHeight > MAX_SOURCE_EDGE ||
-                bounds.outWidth.toLong() * bounds.outHeight > MAX_SOURCE_PIXELS) {
-                throw HostFailure("invalid_attachment")
-            }
-            // Android reports the generic HEIF container for several codecs.
-            // Preserve the precise encoding after the decoder has verified it.
-            type = hint ?: ImageFileType(platform, MimeTypeMap.getSingleton().getExtensionFromMimeType(platform)
-                ?: throw HostFailure("invalid_attachment"))
-            fallback = null
-        } else {
-            type = hint ?: throw HostFailure("invalid_attachment")
-            fallback = compatibilityPreview()
+        val native = platform.startsWith("image/") && bounds.outWidth in 1..MAX_SOURCE_EDGE &&
+            bounds.outHeight in 1..MAX_SOURCE_EDGE && bounds.outWidth.toLong() * bounds.outHeight <= MAX_SOURCE_PIXELS
+        val fallback = if (!native && hint != null) compatibilityPreview() else null
+        val type = when {
+            native -> hint ?: MimeTypeMap.getSingleton().getExtensionFromMimeType(platform)?.let { ImageFileType(platform, it, false) }
+            fallback != null -> hint
+            else -> null
         }
-        if (file.extension.equals(type.suffix, ignoreCase = true)) return OriginalFile(file, type.mime, fallback)
-        val corrected = File(file.parentFile, "${UUID.randomUUID()}.${type.suffix}")
-        if (!rename(file, corrected)) throw HostFailure("unavailable")
-        return OriginalFile(corrected, type.mime, fallback)
+        if (requireImage && type == null) throw HostFailure("invalid_attachment")
+        // Keep unknown data inert, without trusting the incoming suffix.
+        val exportMime = type?.mime ?: "application/octet-stream"
+        val suffix = type?.suffix ?: "bin"
+        val target = if (file.extension.equals(suffix, ignoreCase = true)) file else {
+            val corrected = File(file.parentFile, "${UUID.randomUUID()}.$suffix")
+            if (!rename(file, corrected)) throw HostFailure("unavailable")
+            corrected
+        }
+        return OriginalFile(target, exportMime, if (requireImage) fallback else null)
     }
 
-    private suspend fun compatibilityPreview(): ByteArray {
-        if (file.length() !in 1..MAX_LOCAL_PHOTO_BYTES) throw HostFailure("invalid_attachment")
-        return previewOriginalPhoto(file.readBytes()) ?: throw HostFailure("invalid_attachment")
+    private suspend fun compatibilityPreview(): ByteArray? {
+        if (file.length() !in 1..MAX_LOCAL_PHOTO_BYTES) return null
+        return previewOriginalPhoto(file.readBytes())
     }
 
     suspend fun decode(): Bitmap {
+        if (!mime.startsWith("image/")) throw HostFailure("invalid_attachment")
         // Some platform codecs can read bounds but fail on the first pixel.
         // Only recover codec failures. Do not swallow cancellation or OOM.
         val bytes = preview ?: try {
             return decodeNative()
         } catch (_: IOException) {
-            compatibilityPreview()
+            compatibilityPreview() ?: throw HostFailure("invalid_attachment")
         }
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: throw HostFailure("invalid_attachment")
     }

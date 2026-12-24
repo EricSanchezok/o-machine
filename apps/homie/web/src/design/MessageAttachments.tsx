@@ -567,7 +567,6 @@ export function MessageAttachmentGroup({
                   blobId: image.blobId,
                   name: image.name ?? '图片',
                   mime: image.mime,
-                  presignedUrl: image.presignedUrl,
                   thumbnail: thumbnail?.naturalWidth ? thumbnail.currentSrc : undefined,
                   kind: 'image',
                 });
