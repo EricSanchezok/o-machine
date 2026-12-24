@@ -5,6 +5,7 @@
 //! Provider credentials and URLs stay on OMS. Read-aloud can access only the text
 //! the voice state machine has already authorized for that operation.
 
+mod dictation;
 mod phrases;
 mod settings;
 pub use phrases::split_for_reading;
@@ -103,9 +104,19 @@ impl SessionHandle {
         operation: VoiceOperationId,
         audio: Vec<u8>,
     ) -> RuntimeResult<String> {
+        self.require_recognition(operation).await?;
+        self.control(|client| async move {
+            require_service(&client, &namespace).await?;
+            Ok(SpeechClient::new(&client, &namespace)?
+                .recognize(&audio)
+                .await?)
+        })
+        .await
+    }
+
+    async fn require_recognition(&self, operation: VoiceOperationId) -> RuntimeResult<()> {
         self.call(move |session, _| {
-            let voice = session.stored.chat()?.voice_snapshot();
-            if voice.recognition
+            if session.stored.chat()?.voice_snapshot().recognition
                 != (SpeechRecognitionState::Finalizing {
                     operation_id: operation,
                 })
@@ -113,13 +124,6 @@ impl SessionHandle {
                 return Err(RoamieError::StaleOperation.into());
             }
             Ok(())
-        })
-        .await?;
-        self.control(|client| async move {
-            require_service(&client, &namespace).await?;
-            Ok(SpeechClient::new(&client, &namespace)?
-                .recognize(&audio)
-                .await?)
         })
         .await
     }

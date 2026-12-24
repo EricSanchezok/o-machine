@@ -12,8 +12,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::{
     contract::{
         MAX_TRANSCRIPT_BYTES, MAX_VOICE_BYTES, PREVIEW, PreviewLanguage, PreviewRequest, RECOGNIZE,
-        ReadingPart, RecognitionRequest, STATUS, SYNTHESIZE, SpeechStatus, SynthesisRequest,
-        SynthesizedAudio, Transcript, valid_id, valid_synthesis_speed, valid_utterance,
+        RECOGNIZE_PART, ReadingPart, RecognitionPart, RecognitionRequest, STATUS, SYNTHESIZE,
+        SpeechStatus, SynthesisRequest, SynthesizedAudio, Transcript, valid_id,
+        valid_synthesis_speed, valid_utterance,
     },
     wave,
 };
@@ -41,15 +42,26 @@ impl<'a> SpeechClient<'a> {
     }
 
     pub async fn recognize(&self, bytes: &[u8]) -> sdk::Result<String> {
+        self.recognize_at(bytes, None).await
+    }
+
+    /// Supply a revision only if the service advertises recognition of individual parts.
+    pub async fn recognize_at(&self, bytes: &[u8], revision: Option<u64>) -> sdk::Result<String> {
         wave::check_capture(bytes).map_err(invalid_wave)?;
-        let reply: Transcript = self
-            .call(
-                RECOGNIZE,
-                RecognitionRequest {
-                    wave_base64: STANDARD.encode(bytes),
+        let wave_base64 = STANDARD.encode(bytes);
+        let reply: Transcript = if let Some(revision) = revision {
+            self.call(
+                RECOGNIZE_PART,
+                RecognitionPart {
+                    wave_base64,
+                    revision,
                 },
             )
-            .await?;
+            .await?
+        } else {
+            self.call(RECOGNIZE, RecognitionRequest { wave_base64 })
+                .await?
+        };
         if reply.text.trim().is_empty() || reply.text.len() > MAX_TRANSCRIPT_BYTES {
             return Err(GatewayError::Codec("invalid speech transcript".into()));
         }

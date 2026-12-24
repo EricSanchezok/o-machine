@@ -266,9 +266,10 @@ impl Session {
         if let Some((id, when)) = self.reply_wait
             && when <= now
         {
-            resources.store.transition(&mut self.stored, |chat| {
+            let effect = resources.store.transition(&mut self.stored, |chat| {
                 chat.expire_reply_wait(id, &self.id)
             })?;
+            resources.emit(&self.id, Some(effect));
             self.reply_wait = None;
         }
         if self

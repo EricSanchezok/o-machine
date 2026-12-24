@@ -56,12 +56,16 @@ async fn begin(
         .voice(VoiceAction::SpeechEnded(operation_id))
         .await?;
     let finish = effects.recv().await.ok_or("missing finish")?;
-    assert!(matches!(
-        finish.effect,
-        VoiceEffect::FinishCapture { operation_id: finished, .. } if finished == operation_id
-    ));
+    let VoiceEffect::TranscribeUtterance {
+        operation_id: recognition,
+        ..
+    } = finish.effect
+    else {
+        return Err("missing recognition".into());
+    };
+    assert_ne!(recognition, operation_id);
     session
-        .submit_transcript(operation_id, LocalMessageId::new(1)?, "question".to_owned())
+        .submit_transcript(recognition, LocalMessageId::new(1)?, "question".to_owned())
         .await?;
     Ok(())
 }
@@ -111,12 +115,14 @@ async fn foreground_reply_is_spoken_once_and_background_invalidates_the_micropho
         session
             .voice(VoiceAction::PlaybackFinished(operation_id))
             .await?;
-        let VoiceEffect::StartCapture {
-            operation_id: next, ..
-        } = effects.recv().await.ok_or("no next turn")?.effect
+        let o_machine_roamie_core::contract::voice::VoiceCaptureState::Listening {
+            operation_id: next,
+            ..
+        } = session.voice_snapshot().await?.capture
         else {
-            return Err("expected another utterance".into());
+            return Err("recorder was released".into());
         };
+        assert!(effects.try_recv().is_err());
         let mut background = voice_host();
         background.application = ApplicationState::Background;
         runtime.update_host(background).await?;
@@ -170,6 +176,14 @@ async fn unanswered_hands_free_wait_expires_without_speech_or_reopening_capture(
             s.voice == VoiceSnapshot::default() && s.chat.outbox.is_empty()
         })
         .await?;
+        assert_eq!(
+            effects
+                .recv()
+                .await
+                .ok_or("timeout did not release microphone")?
+                .effect,
+            VoiceEffect::StopAudio
+        );
         assert!(effects.try_recv().is_err());
         runtime.shutdown().await?;
         Ok(())

@@ -83,9 +83,6 @@ pub enum VoiceAction {
     Play {
         event_id: String,
     },
-    SpeechDuringPlayback {
-        operation_id: String,
-    },
     PlaybackFinished {
         operation_id: String,
     },
@@ -114,9 +111,6 @@ impl TryFrom<VoiceAction> for runtime::VoiceAction {
             }
             VoiceAction::Finish { operation_id } => Self::Finish(operation_id.try_into()?),
             VoiceAction::Play { event_id } => Self::Play(event_id.try_into()?),
-            VoiceAction::SpeechDuringPlayback { operation_id } => {
-                Self::SpeechDuringPlayback(operation_id.try_into()?)
-            }
             VoiceAction::PlaybackFinished { operation_id } => {
                 Self::PlaybackFinished(operation_id.try_into()?)
             }
@@ -150,6 +144,10 @@ pub enum VoiceEffect {
         operation_id: String,
         input_format: VoiceInputFormat,
     },
+    TranscribeUtterance {
+        operation_id: String,
+        capture_id: String,
+    },
     FinishCapture {
         operation_id: String,
         input_format: VoiceInputFormat,
@@ -170,6 +168,13 @@ impl From<voice::VoiceEffect> for VoiceEffect {
             } => Self::StartCapture {
                 operation_id: operation_id.into(),
                 input_format: input_format.into(),
+            },
+            voice::VoiceEffect::TranscribeUtterance {
+                operation_id,
+                capture_id,
+            } => Self::TranscribeUtterance {
+                operation_id: operation_id.into(),
+                capture_id: capture_id.into(),
             },
             voice::VoiceEffect::FinishCapture {
                 operation_id,

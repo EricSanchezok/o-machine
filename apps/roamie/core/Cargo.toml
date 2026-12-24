@@ -21,6 +21,10 @@ path = "tests/unit/main.rs"
 name = "integration"
 path = "tests/integration/main.rs"
 
+[[example]]
+name = "replay-capture"
+path = "tests/benchmark/replay.rs"
+
 [dependencies]
 om-ext-ui = { path = "../../../extensions/ui", default-features = false, features = ["client", "sandbox"] }
 earshot.workspace = true
@@ -48,6 +52,7 @@ om-ext-todo = { path = "../../../extensions/todo", default-features = false, fea
 om-ext-speech = { path = "../../../extensions/speech", default-features = false, features = ["client"] }
 
 [dev-dependencies]
+base64 = "0.22"
 futures-util = "0.3"
 om-ext-speech = { path = "../../../extensions/speech", default-features = false, features = ["host"] }
 om-ext-push = { path = "../../../extensions/push", default-features = false, features = ["host"] }

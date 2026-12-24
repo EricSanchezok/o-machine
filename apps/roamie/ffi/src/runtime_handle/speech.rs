@@ -120,6 +120,29 @@ impl SessionHandle {
         .await
     }
 
+    /// Recognize closed microphone input and enqueue only a complete transcript.
+    pub async fn transcribe_utterance(
+        &self,
+        namespace: String,
+        operation_id: String,
+        local_message_id: String,
+        capture: Arc<crate::capture::SpeechCapture>,
+    ) -> Result<bool, BridgeError> {
+        let session = self.session.clone();
+        let input = Arc::clone(&capture.input);
+        execute(async move {
+            session
+                .transcribe_utterance(
+                    namespace,
+                    operation_id.try_into()?,
+                    local_message_id.try_into()?,
+                    input,
+                )
+                .await
+        })
+        .await
+    }
+
     pub async fn prepare_reading(
         &self,
         namespace: String,

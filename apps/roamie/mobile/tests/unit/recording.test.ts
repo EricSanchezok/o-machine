@@ -10,7 +10,7 @@ import {
   shouldCancelRecording,
 } from '../../src/bridge/recording';
 import type { Session } from '../../src/bridge/types';
-import { voiceCallStatus } from '../../src/bridge/voiceCall';
+import { callInputLevel, voiceCallStatus } from '../../src/bridge/voiceCall';
 import { HoldGesture } from '../../src/features/chat/composer/recordingGesture';
 
 test('recorded time, warnings and stopped clips follow the device sample count', () => {
@@ -80,7 +80,11 @@ test('preparing speech and a skipped turn stay distinct from actual playback and
     capture: { state: 'listening', speech_detected: false },
     playback: { state: 'idle' },
   };
-  const status = voiceCallStatus;
+  const status = (
+    session: Pick<Session, 'voice' | 'avatar'>,
+    audio: Parameters<typeof voiceCallStatus>[1],
+  ) =>
+    voiceCallStatus({ generation: 'active', ...session }, { callGeneration: 'active', ...audio });
   const listening = { voice, avatar: 'listening' } as const;
   assert.equal(status(listening, { muted: false }), 'preparingMic');
   assert.equal(status(listening, { muted: false, elapsedMs: 0 }), 'listening');
@@ -102,4 +106,65 @@ test('preparing speech and a skipped turn stay distinct from actual playback and
   voice.playback = { state: 'playing' };
   assert.equal(status({ voice, avatar: 'speaking' }, { muted: false }), 'preparingVoice');
   assert.equal(status({ voice, avatar: 'speaking' }, { muted: false, playing: true }), 'speaking');
+});
+
+test('start stays cancellable until both sources settle, regardless of command receipt order', () => {
+  for (const receipt of [0, 1, 2]) {
+    for (const frameFirst of [true, false]) {
+      const session: Pick<Session, 'voice' | 'generation' | 'avatar'> = {
+        generation: 'current',
+        avatar: 'idle',
+        voice: { mode: null, capture: { state: 'idle' }, playback: { state: 'idle' } },
+      };
+      let audio: Parameters<typeof voiceCallStatus>[1] = { muted: false };
+      let starting = true;
+      let ready = false;
+      const events = frameFirst ? ['frame', 'snapshot'] : ['snapshot', 'frame'];
+      events.splice(receipt, 0, 'receipt');
+      assert.equal(voiceCallStatus(session, audio), null);
+      assert.equal(voiceCallStatus(session, audio, starting), 'preparingMic');
+      for (const event of events) {
+        if (event === 'frame') {
+          audio = { ...audio, elapsedMs: 0, inputLevel: 0, callGeneration: session.generation };
+          ready = true;
+        }
+        if (event === 'snapshot') {
+          session.voice.mode = 'hands_free';
+          session.voice.capture = { state: 'listening', speech_detected: false };
+          session.avatar = 'listening';
+        }
+        if (event !== 'receipt') starting = false;
+        assert.equal(
+          voiceCallStatus(session, audio, starting),
+          ready ? 'listening' : 'preparingMic',
+        );
+        assert.equal(callInputLevel(session.generation, audio), ready ? 0 : undefined);
+      }
+    }
+  }
+});
+
+test('an old frame, a muted call and the speaker cannot light the microphone meter', () => {
+  const voice: Session['voice'] = {
+    mode: 'hands_free',
+    capture: { state: 'listening', speech_detected: false },
+    playback: { state: 'idle' },
+  };
+  const audio = {
+    muted: false,
+    elapsedMs: 0,
+    inputLevel: 0.08,
+    level: 1,
+    playing: true,
+    callGeneration: 'live',
+  };
+  for (const avatar of ['waiting', 'transcribing', 'speaking'] as const) {
+    const session = { generation: 'live', voice, avatar };
+    assert.equal(voiceCallStatus(session, audio), avatar);
+    assert.equal(callInputLevel('live', audio), 0.08);
+    assert.equal(voiceCallStatus({ ...session, generation: 'other' }, audio), 'preparingMic');
+    assert.equal(callInputLevel('other', audio), undefined);
+    assert.equal(callInputLevel('live', { ...audio, muted: true }), undefined);
+    assert.equal(callInputLevel('live', { ...audio, inputLevel: undefined }), undefined);
+  }
 });

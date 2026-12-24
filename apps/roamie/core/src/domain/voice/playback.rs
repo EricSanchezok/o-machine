@@ -11,10 +11,7 @@ use crate::{
         chat::{ChatMessage, ChatMessageRole, ChatPart},
         identifiers::{ChannelEventId, VoiceOperationId},
         machine::SessionId,
-        voice::{
-            SpeechPlaybackState, VoiceConversationState, VoiceEffect, VoiceInteractionMode,
-            VoiceSnapshot,
-        },
+        voice::{SpeechPlaybackState, VoiceEffect, VoiceInteractionMode, VoiceSnapshot},
     },
 };
 
@@ -108,9 +105,7 @@ impl ChatSession {
 
     fn begin_playback(&mut self, event_id: ChannelEventId) -> Result<VoiceEffect> {
         let operation_id = self.next_voice_operation()?;
-        self.voice.live_replies.clear();
-        self.voice.confirmed_answers.clear();
-        self.voice.snapshot.conversation = VoiceConversationState::Idle;
+        self.voice.clear_wait();
         self.voice.snapshot.playback = SpeechPlaybackState::Playing {
             operation_id,
             event_id,
@@ -121,34 +116,13 @@ impl ChatSession {
         })
     }
 
-    /// Native output has already stopped and the detector retained the leading
-    /// samples. The playback ID arbitrates with a concurrent natural completion.
-    pub fn on_speech_during_playback(
-        &mut self,
-        operation_id: VoiceOperationId,
-        session_id: &SessionId,
-    ) -> Result<VoiceEffect> {
-        self.require_active(session_id)?;
-        if self.voice.snapshot.mode != Some(VoiceInteractionMode::HandsFree) {
-            return Err(RoamieError::StaleOperation);
-        }
-        let Some(
-            effect @ VoiceEffect::StartCapture {
-                operation_id: next, ..
-            },
-        ) = self.on_playback_finished(operation_id, session_id)?
-        else {
-            return Err(RoamieError::InvalidTransition);
-        };
-        self.on_speech_detected(next, session_id)?;
-        Ok(effect)
-    }
-
+    /// The microphone keeps its operation across a reading, including a word
+    /// that begins before the last output buffer drains.
     pub fn on_playback_finished(
         &mut self,
         operation_id: VoiceOperationId,
         session_id: &SessionId,
-    ) -> Result<Option<VoiceEffect>> {
+    ) -> Result<()> {
         self.require_active(session_id)?;
         let SpeechPlaybackState::Playing {
             operation_id: active,
@@ -160,15 +134,12 @@ impl ChatSession {
         if active != operation_id {
             return Err(RoamieError::StaleOperation);
         }
-        let effect = if let (Some(VoiceInteractionMode::HandsFree), Some(format)) =
-            (self.voice.snapshot.mode, self.voice.snapshot.input_format)
-        {
-            Some(self.begin_capture(VoiceInteractionMode::HandsFree, format)?)
+        if self.voice.snapshot.mode == Some(VoiceInteractionMode::HandsFree) {
+            self.voice.snapshot.playback = SpeechPlaybackState::Idle;
         } else {
             self.voice.reset();
-            None
-        };
+        }
         self.advance_revision(Projection::Voice);
-        Ok(effect)
+        Ok(())
     }
 }

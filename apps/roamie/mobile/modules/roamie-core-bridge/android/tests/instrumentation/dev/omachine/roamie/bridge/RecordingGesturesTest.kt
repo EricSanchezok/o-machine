@@ -18,6 +18,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
+import org.junit.Before
 import org.junit.Test
 
 private const val ROAMIE_PACKAGE = "dev.omachine.roamie"
@@ -29,7 +30,7 @@ private const val ROAMIE_PACKAGE = "dev.omachine.roamie"
 class RecordingGesturesTest {
     private val automation by lazy { InstrumentationRegistry.getInstrumentation().uiAutomation }
 
-    @Test fun cancelAndReleaseDoNotLeaveAnOpenMicrophone() {
+    @Before fun requireDisposableComposer() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("recordingGestures") == "1")
         check(Build.HARDWARE == "ranchu") { "This probe requires the Android emulator" }
         // Library instrumentation runs in the probe APK, separately from the installed app.
@@ -43,7 +44,41 @@ class RecordingGesturesTest {
         }
         await("Open an empty, ready composer") { find("recording-control")?.isEnabled == true }
         assertFalse(microphoneActive())
+    }
 
+    @Test fun muteAndLosingForegroundCloseTheCallMicrophone() {
+        tap("voice-chat")
+        await("Could not enter voice chat") { find("start-call")?.isEnabled == true }
+        tap("start-call")
+        await("The first input frame never reached the call") {
+            find("call-microphone") != null && find("call-mute")?.isEnabled == true && microphoneActive()
+        }
+        tap("call-mute")
+        await("Muting left capture open") {
+            find("call-microphone") == null && find("call-mute")?.isEnabled == true && !microphoneActive()
+        }
+        tap("call-mute")
+        await("Unmuting did not restore input") { find("call-microphone") != null && microphoneActive() }
+        tap("collapse-call")
+        await("Collapsing a foreground call ended capture") {
+            find("voice-chat")?.isEnabled == true && microphoneActive()
+        }
+        tap("voice-chat")
+        await("Returning to the call lost its microphone") {
+            find("end-call")?.isEnabled == true && find("call-microphone") != null && microphoneActive()
+        }
+        check(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+        await("The call kept recording in the background") { !microphoneActive() }
+        shellOutput("am start -W -n dev.omachine.roamie/.MainActivity")
+        await("Returning to the app left a call open") {
+            find("roamie_task_cover") == null && (find("start-call") != null || find("recording-control") != null)
+        }
+        assertFalse("Resuming the app reopened the call microphone", microphoneActive())
+        if (find("start-call") != null) tap("collapse-call")
+        await("Return to an empty composer") { find("recording-control")?.isEnabled == true }
+    }
+
+    @Test fun cancelAndReleaseDoNotLeaveAnOpenMicrophone() {
         // Keep the hangup control reachable while Android changes audio routes.
         tap("voice-chat")
         await("Could not enter voice chat") { find("start-call")?.isEnabled == true }

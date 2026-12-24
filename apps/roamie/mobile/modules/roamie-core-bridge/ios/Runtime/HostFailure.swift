@@ -24,6 +24,7 @@ enum HostFailure: String, Error {
     case audioFailure = "audio_failure"
     case audioTimeout = "audio_timeout"
     case audioEmpty = "audio_empty"
+    case audioTooLong = "audio_too_long"
     case audioLimit = "audio_limit"
     case audioInterrupted = "audio_interrupted"
     case audioOutputLost = "audio_output_lost"

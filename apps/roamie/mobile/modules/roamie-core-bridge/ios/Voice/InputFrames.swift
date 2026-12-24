@@ -26,6 +26,6 @@ final class InputFrames: @unchecked Sendable {
             paused = observation.pausePlayback
             publish(observation)
         }
-        return observation.signal == .none || observation.signal == .start
+        return observation.signal != .limitReached
     }
 }

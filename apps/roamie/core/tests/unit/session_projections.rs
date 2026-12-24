@@ -149,10 +149,14 @@ fn authorized_background_playback_never_reopens_the_microphone() -> TestResult {
         background.application = ApplicationState::Background;
         assert_eq!(chat.update_environment(background, &id)?, None);
         assert_eq!(chat.avatar_intent(), AvatarIntent::Speaking);
+        assert_eq!(
+            chat.voice_snapshot().capture,
+            o_machine_roamie_core::contract::voice::VoiceCaptureState::Idle
+        );
         if resume {
             chat.update_environment(online(), &id)?;
         }
-        assert_eq!(chat.on_playback_finished(operation_id, &id)?, None);
+        chat.on_playback_finished(operation_id, &id)?;
         assert_eq!(chat.voice_snapshot(), VoiceSnapshot::default());
     }
     Ok(())

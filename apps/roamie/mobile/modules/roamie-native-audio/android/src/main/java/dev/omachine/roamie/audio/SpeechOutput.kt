@@ -62,7 +62,7 @@ class SpeechOutput(forCall: Boolean, private val onMeter: (Double) -> Unit) : Au
                     if (written == 0) delay(4)
                     position += written
                 }
-                if (++frames % 3 == 0 && !stopped) onMeter(playbackLevel(frame, count))
+                if ((++frames == 1 || frames % 3 == 0) && !stopped) onMeter(playbackLevel(frame, count))
             }
         } finally {
             frame.fill(0)

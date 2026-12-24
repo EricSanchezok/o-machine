@@ -20,6 +20,7 @@ use crate::{
         },
         identifiers::{ChannelEventId, LocalAttachmentId, LocalMessageId},
         machine::SessionId,
+        voice::VoiceEffect,
     },
 };
 
@@ -160,7 +161,7 @@ impl ChatSession {
         &mut self,
         message_id: LocalMessageId,
         session_id: &SessionId,
-    ) -> Result<()> {
+    ) -> Result<Option<VoiceEffect>> {
         self.require_active(session_id)?;
         let entry = self
             .conversation
@@ -176,8 +177,7 @@ impl ChatSession {
         }
         self.conversation.outbox.shift_remove(&message_id);
         self.advance_revision(Projection::Conversation);
-        self.stop_waiting_for(message_id);
-        Ok(())
+        Ok(self.stop_waiting_for(message_id))
     }
 
     /// The same immutable payload and key are used on every transport attempt.
@@ -233,7 +233,7 @@ impl ChatSession {
         &mut self,
         attempt: &DeliveryAttempt,
         failure: DeliveryFailure,
-    ) -> Result<()> {
+    ) -> Result<Option<VoiceEffect>> {
         self.require_active(&attempt.session_id)?;
         let entry = self
             .conversation
@@ -255,15 +255,20 @@ impl ChatSession {
             MessageDeliveryState::OutcomeUnknown
         };
         self.advance_revision(Projection::Conversation);
-        if refused {
-            self.stop_waiting_for(attempt.local_message_id);
-        }
-        Ok(())
+        Ok(if refused {
+            self.stop_waiting_for(attempt.local_message_id)
+        } else {
+            None
+        })
     }
 
     /// A turn-zero error carries no idempotency key. Only an isolated, first-send
     /// validation failure can establish refusal. Fence the connection after ambiguity.
-    pub(super) fn handle_data_error(&mut self, code: &str, retryable: bool) -> Result<()> {
+    pub(super) fn handle_data_error(
+        &mut self,
+        code: &str,
+        retryable: bool,
+    ) -> Result<Option<VoiceEffect>> {
         let mut in_flight = self
             .conversation
             .outbox
@@ -286,10 +291,11 @@ impl ChatSession {
             self.conversation.reconnect_required = true;
         }
         self.advance_revision(Projection::Conversation);
-        if refused {
-            self.stop_waiting_for(local_id);
-        }
-        Ok(())
+        Ok(if refused {
+            self.stop_waiting_for(local_id)
+        } else {
+            None
+        })
     }
 
     pub(super) fn acknowledge_delivery(

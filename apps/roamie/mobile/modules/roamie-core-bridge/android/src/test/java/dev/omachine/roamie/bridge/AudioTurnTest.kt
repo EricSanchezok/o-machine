@@ -15,50 +15,17 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import uniffi.o_machine_roamie_ffi.VoiceAction
 
 class AudioTurnTest {
-    @Test fun aShortInterruptionEndsOnceOnTheNewOperation() {
-        val turn = AudioTurn("session", "playback")
-        turn.awaitingCapture = true
-        assertNull(turn.endSpeech())
-        assertEquals(listOf(VoiceAction.SpeechEnded("recording")), turn.adoptCapture("recording"))
-        assertNull(turn.endSpeech())
-        assertFailsWith<IllegalStateException> { turn.adoptCapture("another") }
-    }
-
-    @Test fun aLongInterruptionEndsAfterAdoption() {
-        val turn = AudioTurn("session", "playback")
-        turn.awaitingCapture = true
-        assertTrue(turn.adoptCapture("recording").isEmpty())
-        assertEquals("recording", turn.endSpeech()?.operationId)
-        assertNull(turn.endSpeech())
-    }
-
-    @Test fun anAnswerDuringNaturalHandoffStartsAndEndsOnTheNewOperation() {
-        val turn = AudioTurn("session", "playback", handsFree = true)
-        turn.awaitingCapture = true
-        assertNull(turn.startSpeech())
-        assertNull(turn.endSpeech())
-        assertEquals(
-            listOf(VoiceAction.SpeechDetected("next"), VoiceAction.SpeechEnded("next")),
-            turn.adoptCapture("next"),
-        )
-        assertNull(turn.endSpeech())
-    }
-
-    @Test fun anAnswerAfterHandoffUsesTheNewOperationImmediately() {
-        val turn = AudioTurn("session", "playback", handsFree = true)
-        turn.awaitingCapture = true
-        assertTrue(turn.adoptCapture("next").isEmpty())
-        assertEquals("next", turn.startSpeech()?.operationId)
-        assertEquals("next", turn.endSpeech()?.operationId)
-    }
-
-    @Test fun aNormalRecordingEndsWithoutPlayback() {
-        val turn = AudioTurn("session", "recording")
-        assertEquals("recording", turn.endSpeech()?.operationId)
-        assertNull(turn.endSpeech())
+    @Test fun stoppingOneReplyRetainsTheCallAndTheMicrophoneIdentity() {
+        val call = AudioTurn("session", "microphone", handsFree = true)
+        call.playback = "reply"
+        call.playing = true
+        call.stopPlayback()
+        assertFalse(call.playing)
+        assertFalse(call.silenced)
+        assertNull(call.playback)
+        assertEquals("microphone", call.operation)
     }
 
     @Test fun guardedCaptureNeverInvokesFramesAfterCloseUnderConcurrentReader() {

@@ -31,7 +31,9 @@ struct AudioProbe {
     private static func detect(rate: Double, speech: [Float]) throws {
         let source = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
         let input = try InputConverter(source: source)
-        let capture = SpeechCapture(mode: .bargeIn)
+        let capture = SpeechCapture(mode: .handsFree)
+        precondition(capture.preparePlayback())
+        capture.playbackStarted()
         var signals: [SpeechSignal] = []
         var position = 0
         var finished = false
@@ -39,7 +41,7 @@ struct AudioProbe {
         var elapsedMs = 0
         var frames = 0
         let chunks = [257, 101, 512, 420, 129, 89]
-        for index in 0..<600 {
+        for index in 0..<900 {
             let count = chunks[index % chunks.count]
             guard !finished else { break }
             let buffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(count))!
@@ -65,9 +67,11 @@ struct AudioProbe {
                 return value.signal != .end
             }
         }
-        precondition(paused && signals == [.start, .end] && (50...100).contains(frames))
-        let utterance = try capture.finishWave()
-        precondition(utterance.count == 44 + elapsedMs * 32 && elapsedMs >= 900)
+        precondition(paused && signals == [.start, .end] && (70...150).contains(frames))
+        precondition(elapsedMs >= 900 && !capture.preparePlayback())
+        let next = try capture.acceptFrame(pcm: Data(count: 640), echoControlled: true)
+        precondition(next.signal == .none && next.elapsedMs == 0)
+        capture.discard()
         input.discard()
         print("Converted", Int(rate), "Hz into", frames, "frames")
     }

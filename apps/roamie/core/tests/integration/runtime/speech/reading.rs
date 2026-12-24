@@ -4,36 +4,31 @@
 
 //! Verify operation fencing across `prepare_reading` and `SpeechReading::next_wave`.
 
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use gateway::{GatewayServer, ServerConfig};
-use kernel::gateway::{ControlContext, ControlNamespace};
 use o_machine_roamie_core::{
     RoamieError,
     contract::{
         identifiers::{ChannelEventId, LocalMessageId, VoiceOperationId},
         lifecycle::ApplicationState,
-        machine::{MachineProfile, SessionId},
-        voice::{SpeechAvailability, VoiceEffect, VoiceInputFormat, VoiceInteractionMode},
+        voice::{VoiceEffect, VoiceInputFormat, VoiceInteractionMode},
     },
-    runtime::{AudioRequest, HostState, RoamieRuntime, RuntimeConfig, RuntimeError, VoiceAction},
-    storage::{CredentialKind, LocalStore, Pairing, SecretBytes},
+    runtime::{AudioRequest, RoamieRuntime, RuntimeConfig, RuntimeError, VoiceAction},
 };
 use proto::{
-    ControlActionSpec, ControlServiceSpec, InterfaceContract, PlaneAccess, TokenPolicy, Value,
+    TokenPolicy, Value,
     control::{EventAppendRequest, EventAppendRole},
     event::Part,
 };
 use sdk::CreatePairingRequest;
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
-use super::super::{enroll, host, operator, wait_until};
+use super::super::{enroll, operator, wait_until};
+use super::scripted::{
+    ScriptedSpeech, open_loopback_full, speech_spec, status_payload, voice_host,
+};
 use crate::{
     bots_and_voice::OrdinaryReply,
     harness::{DeviceVault, Loopback, TestResult},
@@ -42,96 +37,6 @@ use crate::{
 
 const SAMPLE_WAVE_B64: &str = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQIAAAAQAA==";
 
-struct ScriptedResponse {
-    result: kernel::Result<Value>,
-    barrier: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
-}
-
-#[derive(Default)]
-struct ScriptedSpeech {
-    replies: Mutex<VecDeque<ScriptedResponse>>,
-}
-
-impl ScriptedSpeech {
-    fn push(&self, result: kernel::Result<Value>) {
-        self.replies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(ScriptedResponse {
-                result,
-                barrier: None,
-            });
-    }
-
-    fn hold(&self, result: kernel::Result<Value>) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (arrived_tx, arrived_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        self.replies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(ScriptedResponse {
-                result,
-                barrier: Some((arrived_tx, release_rx)),
-            });
-        (arrived_rx, release_tx)
-    }
-}
-
-#[async_trait]
-impl ControlNamespace for ScriptedSpeech {
-    async fn handle(
-        &self,
-        _action: &str,
-        _payload: Value,
-        _ctx: ControlContext,
-    ) -> kernel::Result<Value> {
-        let next = self
-            .replies
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front()
-            .ok_or_else(|| kernel::KernelError::InvalidArgument("unexpected speech call".into()))?;
-        if let Some((arrived, release)) = next.barrier {
-            let _ = arrived.send(());
-            let _ = release.await;
-        }
-        next.result
-    }
-}
-
-fn speech_spec(namespace: &str, progressive: bool) -> ControlServiceSpec {
-    let mut actions = vec![
-        ControlActionSpec::new("status", "status"),
-        ControlActionSpec::new("recognize", "recognize"),
-        ControlActionSpec::new("synthesize", "synthesize"),
-        ControlActionSpec::new("preview", "preview"),
-    ];
-    if progressive {
-        actions.push(ControlActionSpec::new("synthesize_next", "synthesize_next"));
-    }
-    let mut spec = ControlServiceSpec::new(namespace).with_actions(actions);
-    spec.interface = InterfaceContract::parse("speech@1.1").ok();
-    spec
-}
-
-fn status_payload() -> Value {
-    json!({
-        "configured": true,
-        "revision": 3,
-        "voice": "Cherry",
-        "voices": ["Cherry"],
-        "provider": "mock",
-        "recognition_model": "asr",
-        "synthesis_model": "tts",
-        "recognition_provider": "mock",
-        "synthesis_provider": "mock",
-        "recognition_state": "configured",
-        "synthesis_state": "configured",
-        "synthesis_speed": 1.0,
-        "voice_labels": {}
-    })
-}
-
 fn block_payload(more: bool) -> Value {
     json!({
         "wave_base64": SAMPLE_WAVE_B64,
@@ -139,15 +44,6 @@ fn block_payload(more: bool) -> Value {
         "voice": "Cherry",
         "more": more
     })
-}
-
-fn voice_host(allow_background_playback: bool) -> HostState {
-    let mut state = host();
-    state.device.voice.microphone_permitted = true;
-    state.device.voice.allow_background_playback = allow_background_playback;
-    state.device.voice.recognition = SpeechAvailability::OnlineOnly;
-    state.device.voice.playback = SpeechAvailability::OnlineOnly;
-    state
 }
 
 async fn start_manual_playback(
@@ -184,9 +80,15 @@ async fn start_hands_free_reply(
         .voice(VoiceAction::SpeechDetected(capture_op))
         .await?;
     session.voice(VoiceAction::SpeechEnded(capture_op)).await?;
-    let _ = effects.recv().await;
+    let VoiceEffect::TranscribeUtterance {
+        operation_id: recognition,
+        ..
+    } = effects.recv().await.ok_or("missing finish")?.effect
+    else {
+        return Err("expected transcription".into());
+    };
     session
-        .submit_transcript(capture_op, LocalMessageId::new(77)?, "hello".into())
+        .submit_transcript(recognition, LocalMessageId::new(77)?, "hello".into())
         .await?;
     let VoiceEffect::PlayReply { operation_id, .. } =
         effects.recv().await.ok_or("missing reply playback")?.effect
@@ -194,48 +96,6 @@ async fn start_hands_free_reply(
         return Err("expected PlayReply".into());
     };
     Ok(operation_id)
-}
-
-async fn open_loopback_full(
-    root: &std::path::Path,
-    id: &SessionId,
-    endpoints: Vec<String>,
-) -> TestResult<(
-    RoamieRuntime,
-    Pairing,
-    mpsc::UnboundedReceiver<AudioRequest>,
-)> {
-    let dirs = layout(root)?;
-    let vault = Arc::new(DeviceVault::default());
-    let mut store = LocalStore::open(&dirs)?;
-    let pairing = store.register_pairing(MachineProfile {
-        channel: id.channel.clone(),
-        display_name: "Personal".to_owned(),
-        planes: PlaneAccess {
-            data: true,
-            control: true,
-            extension: false,
-        },
-    })?;
-    store.set_credential(
-        &pairing,
-        CredentialKind::BearerToken,
-        Some(&SecretBytes::new(b"roamie-loopback-full".to_vec())?),
-        vault.as_ref(),
-    )?;
-    let (audio_tx, effects) = mpsc::unbounded_channel();
-    let runtime = RoamieRuntime::open(
-        dirs,
-        vault,
-        voice_host(true),
-        RuntimeConfig::default(),
-        move |request| {
-            let _ = audio_tx.send(request);
-        },
-    )
-    .await?;
-    runtime.set_endpoints(&pairing, endpoints).await?;
-    Ok((runtime, pairing, effects))
 }
 
 #[tokio::test]

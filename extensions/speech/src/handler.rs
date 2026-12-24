@@ -23,8 +23,8 @@ use crate::{
     config::{self, Route, Synthesis},
     contract::{
         ACTIONS, INTERFACE, MAX_TEXT_CHARACTERS, PREVIEW, PreviewLanguage, PreviewRequest,
-        RECOGNIZE, RecognitionRequest, STATUS, SYNTHESIZE, SYNTHESIZE_NEXT, SynthesisRequest,
-        SynthesizedAudio, Transcript, valid_utterance,
+        RECOGNIZE, RECOGNIZE_PART, RecognitionPart, RecognitionRequest, STATUS, SYNTHESIZE,
+        SYNTHESIZE_NEXT, SynthesisRequest, SynthesizedAudio, Transcript, valid_utterance,
     },
     providers::{PROVIDER_TIMEOUT, Providers},
     readings::ActiveReadings,
@@ -84,7 +84,8 @@ impl SpeechService {
                 "Speech requires authenticated Control access",
             ));
         };
-        if namespace != self.namespace || !(ACTIONS.contains(&action) || action == SYNTHESIZE_NEXT)
+        if namespace != self.namespace
+            || !(ACTIONS.contains(&action) || matches!(action, SYNTHESIZE_NEXT | RECOGNIZE_PART))
         {
             return Err(ExtensionHandlerError::not_found("Unknown Speech operation"));
         }
@@ -111,6 +112,18 @@ impl SpeechService {
         .map_err(|_| ExtensionHandlerError::unavailable("Speech request timed out"))?
     }
 
+    async fn recognize(&self, encoded: &str, config: &ExtensionConfigSnapshot) -> Result<Value> {
+        let bytes =
+            wave::decode(encoded, wave::MAX_CAPTURE_BYTES).map_err(|_| invalid_request())?;
+        wave::check_capture(&bytes).map_err(|_| invalid_request())?;
+        let recognition = Route::recognition(config);
+        let text = self
+            .providers
+            .recognize(recognition.connection()?, recognition.model, encoded, bytes)
+            .await?;
+        encode(Transcript { text })
+    }
+
     async fn perform(
         &self,
         action: &str,
@@ -119,22 +132,20 @@ impl SpeechService {
         actor: &str,
     ) -> Result<Value> {
         let (bytes, voice, revision) = match action {
-            RECOGNIZE => {
-                let request: RecognitionRequest = decode(payload)?;
-                let bytes = wave::decode(&request.wave_base64, wave::MAX_CAPTURE_BYTES)
-                    .map_err(|_| invalid_request())?;
-                wave::check_capture(&bytes).map_err(|_| invalid_request())?;
-                let recognition = Route::recognition(config);
-                let text = self
-                    .providers
-                    .recognize(
-                        recognition.connection()?,
-                        recognition.model,
-                        &request.wave_base64,
-                        bytes,
-                    )
-                    .await?;
-                return encode(Transcript { text });
+            RECOGNIZE | RECOGNIZE_PART => {
+                let encoded = if action == RECOGNIZE_PART {
+                    let part: RecognitionPart = decode(payload)?;
+                    if part.revision != config.revision {
+                        return Err(ExtensionHandlerError::new(
+                            "revision_changed",
+                            "Speech settings changed during dictation. Start a new recording.",
+                        ));
+                    }
+                    part.wave_base64
+                } else {
+                    decode::<RecognitionRequest>(payload)?.wave_base64
+                };
+                return self.recognize(&encoded, config).await;
             }
             SYNTHESIZE => {
                 let request: SynthesisRequest = decode(payload)?;
@@ -251,10 +262,16 @@ fn actions() -> Vec<ControlActionSpec> {
         })
     };
     let revision = json!({"type": "integer", "minimum": 0});
-    let recognition = schema(
-        &["wave_base64"],
+    let wave = json!({
+        "type": "string", "maxLength": wave::MAX_CAPTURE_BYTES.div_ceil(3) * 4,
+        "description": "Base64-encoded mono PCM16 WAVE at 16 kHz, 100 ms to 30 seconds."
+    });
+    let recognition = schema(&["wave_base64"], json!({"wave_base64": wave}));
+    let part = schema(
+        &["wave_base64", "revision"],
         json!({
-            "wave_base64": {"type": "string", "maxLength": wave::MAX_CAPTURE_BYTES.div_ceil(3) * 4}
+            "wave_base64": wave,
+            "revision": {"type": "integer", "minimum": 0, "description": "Loaded Speech revision selected before the first part."}
         }),
     );
     let mut reading = schema(
@@ -298,6 +315,11 @@ fn actions() -> Vec<ControlActionSpec> {
             "Recognize at most 30 seconds of 16 kHz mono PCM16 WAVE",
         )
         .with_input_schema(recognition),
+        ControlActionSpec::new(
+            RECOGNIZE_PART,
+            "Transcribe a recording part only while the selected settings remain active",
+        )
+        .with_input_schema(part),
         ControlActionSpec::new(
             SYNTHESIZE,
             "Synthesize one utterance using the loaded voice",

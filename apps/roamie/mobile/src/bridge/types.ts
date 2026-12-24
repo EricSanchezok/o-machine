@@ -180,6 +180,8 @@ export type DevicePreferences = {
 };
 export type AudioState = {
   level: number;
+  inputLevel?: number;
+  callGeneration?: string;
   muted: boolean;
   previewOwner?: string;
   recordingId?: string;

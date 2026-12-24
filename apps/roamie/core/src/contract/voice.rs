@@ -105,6 +105,10 @@ pub enum VoiceEffect {
         operation_id: VoiceOperationId,
         input_format: VoiceInputFormat,
     },
+    TranscribeUtterance {
+        operation_id: VoiceOperationId,
+        capture_id: VoiceOperationId,
+    },
     FinishCapture {
         operation_id: VoiceOperationId,
         input_format: VoiceInputFormat,

@@ -70,7 +70,10 @@ fn ambiguous_failure_preserves_every_intent_and_fences_the_connection() -> TestR
 #[test]
 fn only_definite_rejection_ends_a_voice_wait_and_allows_discard() -> TestResult {
     let (mut chat, id) = awaiting_ack()?;
-    chat.apply_data_frame(error("invalid_argument", false), &id)?;
+    assert_eq!(
+        chat.apply_data_frame(error("invalid_argument", false), &id)?,
+        Some(o_machine_roamie_core::contract::voice::VoiceEffect::StopAudio)
+    );
     assert_eq!(chat.voice_snapshot(), VoiceSnapshot::default());
     chat.discard_unsent_message(LocalMessageId::new(700)?, &id)?;
     assert_eq!(

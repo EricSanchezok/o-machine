@@ -10,7 +10,8 @@ use o_machine_roamie_core::{
         identifiers::{ChannelEventId, LocalAttachmentId, LocalMessageId},
         lifecycle::{ApplicationState, NetworkState},
         voice::{
-            SpeechAvailability, VoiceEffect, VoiceInputFormat, VoiceInteractionMode, VoiceSnapshot,
+            SpeechAvailability, VoiceCaptureState, VoiceEffect, VoiceInputFormat,
+            VoiceInteractionMode, VoiceSnapshot,
         },
     },
 };
@@ -21,11 +22,11 @@ use proto::{
 };
 
 use super::fixtures::{
-    TestResult, awaiting_reply, echo, live, online, replay, reply, session, start,
+    TestResult, ack, awaiting_reply, echo, live, online, replay, reply, session, start,
 };
 
 #[test]
-fn hands_free_speaks_only_a_new_attributable_reply_and_reopens_once() -> TestResult {
+fn hands_free_speaks_only_a_new_attributable_reply_on_the_existing_recorder() -> TestResult {
     let (mut chat, id) = awaiting_reply()?;
     let mut interrupted = reply(&id, 13, Some(8));
     interrupted.interrupted = true;
@@ -70,13 +71,10 @@ fn hands_free_speaks_only_a_new_attributable_reply_and_reopens_once() -> TestRes
         ),
         Err(RoamieError::InvalidTransition)
     );
-    let Some(VoiceEffect::StartCapture {
-        operation_id: next, ..
-    }) = chat.on_playback_finished(operation_id, &id)?
-    else {
-        return Err("capture did not resume".into());
-    };
-    assert_ne!(operation_id, next);
+    let recorder = chat.voice_snapshot().capture;
+    assert!(matches!(recorder, VoiceCaptureState::Listening { .. }));
+    chat.on_playback_finished(operation_id, &id)?;
+    assert_eq!(chat.voice_snapshot().capture, recorder);
     assert_eq!(
         chat.on_playback_finished(operation_id, &id),
         Err(RoamieError::StaleOperation)
@@ -95,10 +93,9 @@ fn skipping_a_failed_reading_cannot_replay_it_or_reopen_a_muted_call() -> TestRe
     else {
         return Err("missing playback".into());
     };
-    assert!(matches!(
-        chat.resume_listening(operation_id, &id)?,
-        VoiceEffect::StartCapture { .. }
-    ));
+    let recorder = chat.voice_snapshot().capture;
+    chat.resume_listening(operation_id, &id)?;
+    assert_eq!(chat.voice_snapshot().capture, recorder);
     assert_eq!(chat.apply_data_frame(message, &id)?, None);
     chat.interrupt_voice(&id)?;
     assert_eq!(
@@ -117,23 +114,61 @@ fn interrupting_playback_consumes_the_old_operation_and_keeps_the_first_onset() 
     else {
         return Err("missing playback".into());
     };
-    let VoiceEffect::StartCapture {
-        operation_id: next, ..
-    } = chat.on_speech_during_playback(operation_id, &id)?
+    let VoiceCaptureState::Listening {
+        operation_id: input,
+        ..
+    } = chat.voice_snapshot().capture
     else {
-        return Err("missing capture".into());
+        return Err("playback lost the microphone".into());
     };
-    assert_ne!(next, operation_id);
+    chat.on_speech_detected(input, &id)?;
     assert_eq!(
         chat.on_playback_finished(operation_id, &id),
         Err(RoamieError::StaleOperation)
     );
     assert_eq!(
-        chat.on_speech_during_playback(operation_id, &id),
+        chat.on_speech_detected(operation_id, &id),
         Err(RoamieError::StaleOperation)
     );
-    assert!(matches!(chat.on_speech_ended(next, &id)?,
-        Some(VoiceEffect::FinishCapture { operation_id: finished, .. }) if finished == next));
+    assert!(matches!(chat.on_speech_ended(input, &id)?,
+        Some(VoiceEffect::TranscribeUtterance { operation_id: finished, .. }) if finished != input && finished != operation_id));
+    Ok(())
+}
+
+#[test]
+fn a_follow_up_while_waiting_retires_the_previous_reply_and_timer() -> TestResult {
+    let (mut chat, id) = awaiting_reply()?;
+    let VoiceCaptureState::Listening { operation_id, .. } = chat.voice_snapshot().capture else {
+        return Err("no recorder while waiting".into());
+    };
+    chat.on_speech_detected(operation_id, &id)?;
+    assert_eq!(
+        chat.apply_data_frame(live(reply(&id, 9, Some(8))), &id)?,
+        None
+    );
+    let Some(VoiceEffect::TranscribeUtterance {
+        operation_id: recognition,
+        ..
+    }) = chat.on_speech_ended(operation_id, &id)?
+    else {
+        return Err("missing follow-up".into());
+    };
+    let next = LocalMessageId::new(701)?;
+    chat.submit_transcript(recognition, next, "只看今天的".into(), &id)?;
+    chat.prepare_delivery(next, &id)?;
+    chat.apply_data_frame(ack(next, 10), &id)?;
+    assert_eq!(
+        chat.expire_reply_wait(LocalMessageId::new(700)?, &id),
+        Err(RoamieError::StaleOperation)
+    );
+    assert_eq!(
+        chat.apply_data_frame(live(reply(&id, 11, Some(8))), &id)?,
+        None
+    );
+    assert!(
+        matches!(chat.apply_data_frame(live(reply(&id, 12, Some(10))), &id)?,
+        Some(VoiceEffect::PlayReply { event_id, .. }) if event_id.get() == 12)
+    );
     Ok(())
 }
 
@@ -262,7 +297,7 @@ fn manual_history_playback_does_not_need_microphone_permission() -> TestResult {
     else {
         return Err("missing manual playback".into());
     };
-    assert_eq!(chat.on_playback_finished(operation_id, &id)?, None);
+    chat.on_playback_finished(operation_id, &id)?;
     assert_eq!(chat.snapshot().voice, VoiceSnapshot::default());
     Ok(())
 }

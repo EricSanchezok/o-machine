@@ -17,12 +17,13 @@ import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import { recordingTime } from '../../bridge/recording';
 import type { ActiveHome, VoiceCommand } from '../../bridge/types';
-import { recentCallCaptions, voiceCallStatus } from '../../bridge/voiceCall';
+import { callInputLevel, recentCallCaptions, voiceCallStatus } from '../../bridge/voiceCall';
 import { Action, Row } from '../../design/primitives/Action';
 import { Page } from '../../design/primitives/Page';
 import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
-import { isNarrowColumn, size, space } from '../../design/tokens';
+import { useTheme } from '../../design/Theme';
+import { isNarrowColumn, radius, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { callLayout } from './callLayout';
 
@@ -48,13 +49,16 @@ export function VoiceScreen({
   const { session } = home;
   const { run, busy } = useCommand();
   const audio = useAudio();
-  const [startingCall, setStartingCall] = useState(false);
+  const [startingCall, setStartingCall] = useState<string>();
   const [openPanel, setOpenPanel] = useState<'privacy' | 'route'>();
-  const status = voiceCallStatus(session, audio) ?? (startingCall ? 'preparingMic' : null);
+  const status = voiceCallStatus(session, audio, startingCall === session.generation);
+  const input = callInputLevel(session.generation, audio);
+  const receiving =
+    session.voice.capture.state === 'listening' && session.voice.capture.speech_detected;
   const starting = status === 'preparingMic';
   const time = status === 'listening' ? recordingTime(audio) : null;
   const avatarStage = starting || status === 'preparingVoice' ? 'waiting' : session.avatar;
-  const liveAudio = status !== null && !audio.muted;
+  const liveAudio = status !== null && status !== 'muted';
   const avatarSize = status ? layout.avatarSize : layout.idleAvatarSize;
   const captionCount = status ? layout.captionCount : 0;
   const captions = useMemo(
@@ -72,18 +76,31 @@ export function VoiceScreen({
     if (!status && openPanel === 'route') setOpenPanel(undefined);
   }, [status, openPanel]);
 
+  // A command receipt says nothing about the order of the next session
+  // snapshot and device event. Keep hangup available until one takes over.
+  useEffect(() => {
+    if (
+      session.voice.mode === 'hands_free' ||
+      audio.callGeneration === session.generation ||
+      audio.error ||
+      !visible
+    )
+      setStartingCall(undefined);
+  }, [session.generation, session.voice.mode, audio.callGeneration, audio.error, visible]);
+
   function command(action: VoiceCommand, argument = '') {
     void run(() => native.voice(session.generation, action, argument));
   }
 
   function startCall() {
-    onCallStart();
-    setStartingCall(true);
     void run(async () => {
+      onCallStart();
+      setStartingCall(session.generation);
       try {
         await native.voice(session.generation, 'hands_free', '');
-      } finally {
-        setStartingCall(false);
+      } catch (error) {
+        setStartingCall(undefined);
+        throw error;
       }
     });
   }
@@ -112,11 +129,12 @@ export function VoiceScreen({
       {status && (
         <Action
           tone="surface"
-          label={t(audio.muted ? 'unmute' : 'mute')}
+          testID="call-mute"
+          label={t(status === 'muted' ? 'unmute' : 'mute')}
           iconOnly
-          icon={audio.muted ? MicOff : Mic}
+          icon={status === 'muted' ? MicOff : Mic}
           disabled={busy || starting}
-          onPress={() => command(audio.muted ? 'unmute' : 'mute')}
+          onPress={() => command(status === 'muted' ? 'unmute' : 'mute')}
         />
       )}
       <Action
@@ -167,6 +185,7 @@ export function VoiceScreen({
           iconOnly
           tone="floating"
           icon={ChevronDown}
+          testID="collapse-call"
           label={t('collapse')}
           onPress={minimize}
         />
@@ -186,22 +205,28 @@ export function VoiceScreen({
         {avatarSize > 0 && (
           <RoamieAvatar
             state={liveAudio ? avatarStage : 'idle'}
-            level={liveAudio ? audio.level : 0}
+            level={liveAudio ? (status === 'speaking' ? audio.level : (input ?? 0)) : 0}
             visible={visible && !openPanel}
             size={avatarSize}
           />
         )}
         {status && (
-          <Text
-            variant="body"
-            tone={time?.countdown ? 'danger' : 'secondary'}
-            accessibilityLiveRegion="polite"
-            style={{ textAlign: 'center' }}
-          >
-            {time?.countdown
-              ? t('utteranceRemaining', { count: time.seconds })
-              : t(status === 'speaking' ? 'interruptHint' : status)}
-          </Text>
+          <View style={{ alignItems: 'center', gap: space.tiny }}>
+            <Text
+              variant="body"
+              tone={time?.countdown ? 'danger' : 'secondary'}
+              accessibilityLiveRegion="polite"
+              style={{ textAlign: 'center' }}
+              testID="call-status"
+            >
+              {time?.countdown
+                ? t('utteranceRemaining', { count: time.seconds })
+                : t(status === 'speaking' ? 'interruptHint' : status)}
+            </Text>
+            {liveAudio && input !== undefined && (
+              <MicrophoneMeter level={input} receiving={receiving} />
+            )}
+          </View>
         )}
         {captions.map((caption) => (
           <Text
@@ -238,5 +263,40 @@ export function VoiceScreen({
         </Sheet>
       )}
     </Page>
+  );
+}
+
+function MicrophoneMeter({ level, receiving }: { level: number; receiving: boolean }) {
+  const { colors, reduceMotion } = useTheme();
+  const { t } = useLanguage();
+  return (
+    <View
+      testID="call-microphone"
+      style={{ flexDirection: 'row', alignItems: 'center', gap: space.snug }}
+    >
+      <Mic size={size.smallIcon} color={colors.live} />
+      <Text variant="caption" tone="live" style={{ flexShrink: 1 }}>
+        {t(receiving ? 'micReceiving' : 'micReady')}
+      </Text>
+      {!reduceMotion && (
+        <View
+          style={{
+            width: size.action,
+            height: space.snug,
+            borderRadius: radius.round,
+            backgroundColor: colors.liveSurface,
+          }}
+        >
+          <View
+            style={{
+              width: `${Math.round(100 * Math.sqrt(level))}%`,
+              height: space.snug,
+              borderRadius: radius.round,
+              backgroundColor: colors.live,
+            }}
+          />
+        </View>
+      )}
+    </View>
   );
 }

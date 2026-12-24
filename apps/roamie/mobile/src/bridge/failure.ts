@@ -70,6 +70,8 @@ export function failureTitle(error: unknown) {
       return 'invalidMedia';
     case 'media_too_large':
       return 'mediaTooLarge';
+    case 'audio_too_long':
+      return 'utteranceLimit';
     case 'audio_limit':
       return 'audioLimit';
     case 'delivery_outcome_unknown':

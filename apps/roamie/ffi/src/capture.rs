@@ -5,8 +5,8 @@
 //! One synchronous capture buffer per native recorder. Samples never enter a UI event.
 
 use crate::BridgeError;
-use o_machine_roamie_core::{RoamieError, capture::CaptureBuffer};
-use std::sync::{Mutex, MutexGuard};
+use o_machine_roamie_core::capture::MicrophoneInput;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 pub type CaptureMode = o_machine_roamie_core::capture::CaptureMode;
@@ -16,7 +16,6 @@ pub type SpeechSignal = o_machine_roamie_core::capture::SpeechSignal;
 pub enum CaptureMode {
     Hold,
     HandsFree,
-    BargeIn,
 }
 
 #[uniffi::remote(Enum)]
@@ -40,15 +39,7 @@ pub struct CaptureObservation {
 
 #[derive(uniffi::Object)]
 pub struct SpeechCapture {
-    buffer: Mutex<Option<CaptureBuffer>>,
-}
-
-impl SpeechCapture {
-    fn lock(&self) -> MutexGuard<'_, Option<CaptureBuffer>> {
-        self.buffer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+    pub(crate) input: Arc<MicrophoneInput>,
 }
 
 #[uniffi::export]
@@ -56,7 +47,7 @@ impl SpeechCapture {
     #[uniffi::constructor]
     pub fn new(mode: CaptureMode) -> Self {
         Self {
-            buffer: Mutex::new(Some(CaptureBuffer::new(mode))),
+            input: Arc::new(MicrophoneInput::new(mode)),
         }
     }
 
@@ -66,27 +57,28 @@ impl SpeechCapture {
         pcm: Vec<u8>,
         echo_controlled: bool,
     ) -> Result<CaptureObservation, BridgeError> {
-        let frame = Zeroizing::new(pcm);
         Ok(self
-            .lock()
-            .as_mut()
-            .ok_or(RoamieError::StaleOperation)?
-            .accept_frame(&frame, echo_controlled)?)
+            .input
+            .accept_frame(&Zeroizing::new(pcm), echo_controlled)?)
     }
 
-    /// Keep the recorder across an automatic return to listening.
+    pub fn prepare_playback(&self) -> bool {
+        self.input.prepare_playback()
+    }
+
+    pub fn playback_started(&self) {
+        self.input.playback_started();
+    }
+
     pub fn playback_finished(&self) {
-        if let Some(buffer) = self.lock().as_mut() {
-            buffer.playback_finished();
-        }
+        self.input.playback_finished();
     }
 
     pub fn finish_wave(&self) -> Result<Vec<u8>, BridgeError> {
-        let buffer = self.lock().take().ok_or(RoamieError::StaleOperation)?;
-        Ok(buffer.finish_wave()?)
+        Ok(self.input.finish_wave()?)
     }
 
     pub fn discard(&self) {
-        self.lock().take();
+        self.input.discard();
     }
 }

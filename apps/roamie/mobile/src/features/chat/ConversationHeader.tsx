@@ -132,6 +132,7 @@ export function CallStrip({
 }) {
   const { t } = useLanguage();
   const { busy, run } = useCommand();
+  const { run: hangUp } = useCommand();
   const muted = status === 'muted';
   const seconds = useCallCountdown(status === 'listening');
   const label = seconds ? t('utteranceRemaining', { count: seconds }) : t(status);
@@ -157,8 +158,7 @@ export function CallStrip({
         iconOnly
         icon={PhoneOff}
         tone="danger"
-        disabled={busy}
-        onPress={() => run(() => native.voice(generation, 'stop', ''))}
+        onPress={() => hangUp(() => native.voice(generation, 'stop', ''))}
       />
     </View>
   );

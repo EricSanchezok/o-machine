@@ -14,8 +14,8 @@ use crate::{
         identifiers::{LocalAttachmentId, LocalMessageId, VoiceOperationId},
         machine::SessionId,
         voice::{
-            SpeechRecognitionState, VoiceCaptureState, VoiceConversationState, VoiceEffect,
-            VoiceInputFormat, VoiceInteractionMode, VoiceSnapshot,
+            SpeechPlaybackState, SpeechRecognitionState, VoiceCaptureState, VoiceConversationState,
+            VoiceEffect, VoiceInputFormat, VoiceInteractionMode, VoiceSnapshot,
         },
     },
 };
@@ -41,6 +41,9 @@ impl ChatSession {
         mode: VoiceInteractionMode,
         input_format: VoiceInputFormat,
     ) -> Result<VoiceEffect> {
+        if mode == VoiceInteractionMode::HandsFree && input_format != VoiceInputFormat::Dictation {
+            return Err(RoamieError::InvalidTransition);
+        }
         if mode == VoiceInteractionMode::HandsFree && self.delivery_requires_reconnect() {
             return Err(RoamieError::DeliveryReconciliationRequired);
         }
@@ -82,6 +85,10 @@ impl ChatSession {
         session_id: &SessionId,
     ) -> Result<()> {
         if !self.require_listening(operation_id, session_id)? {
+            // Onset takes precedence even when the previous reply is still
+            // queued for playback. It does not cancel a send or its trajectory.
+            self.voice.clear_wait();
+            self.voice.snapshot.playback = SpeechPlaybackState::Idle;
             self.voice.snapshot.capture = VoiceCaptureState::Listening {
                 operation_id,
                 speech_detected: true,
@@ -97,14 +104,34 @@ impl ChatSession {
         operation_id: VoiceOperationId,
         session_id: &SessionId,
     ) -> Result<Option<VoiceEffect>> {
-        if self.require_listening(operation_id, session_id)?
-            && self.voice.snapshot.mode == Some(VoiceInteractionMode::HandsFree)
+        if !self.require_listening(operation_id, session_id)?
+            || self.voice.snapshot.mode != Some(VoiceInteractionMode::HandsFree)
         {
-            return self
-                .finish_voice_capture(operation_id, session_id)
-                .map(Some);
+            return Ok(None);
         }
-        Ok(None)
+        let effect = if self.voice.snapshot.recognition == SpeechRecognitionState::Idle {
+            let recognition = self.next_voice_operation()?;
+            self.voice.snapshot.recognition = SpeechRecognitionState::Finalizing {
+                operation_id: recognition,
+            };
+            Some(VoiceEffect::TranscribeUtterance {
+                operation_id: recognition,
+                capture_id: operation_id,
+            })
+        } else {
+            self.voice.queued_utterances = self
+                .voice
+                .queued_utterances
+                .checked_add(1)
+                .ok_or(RoamieError::CounterExhausted)?;
+            None
+        };
+        self.voice.snapshot.capture = VoiceCaptureState::Listening {
+            operation_id,
+            speech_detected: false,
+        };
+        self.advance_revision(Projection::Voice);
+        Ok(effect)
     }
 
     pub fn finish_voice_capture(
@@ -113,6 +140,9 @@ impl ChatSession {
         session_id: &SessionId,
     ) -> Result<VoiceEffect> {
         self.require_listening(operation_id, session_id)?;
+        if self.voice.snapshot.mode != Some(VoiceInteractionMode::PushToTalk) {
+            return Err(RoamieError::InvalidTransition);
+        }
         let input_format = self
             .voice
             .snapshot
@@ -135,6 +165,55 @@ impl ChatSession {
         })
     }
 
+    /// Return true while this worker owns another closed utterance. A live
+    /// continuation has its own endpoint and will wake a fresh worker.
+    pub(crate) fn accept_utterance(
+        &mut self,
+        operation_id: VoiceOperationId,
+        message: LocalMessageId,
+        text: &str,
+        microphone_busy: bool,
+        session_id: &SessionId,
+    ) -> Result<bool> {
+        self.require_active(session_id)?;
+        let state = self.voice.snapshot;
+        if state.mode != Some(VoiceInteractionMode::HandsFree)
+            || state.recognition != (SpeechRecognitionState::Finalizing { operation_id })
+        {
+            return Err(RoamieError::StaleOperation);
+        }
+        let mut transcript = self.voice.prefix.to_string();
+        if !transcript.is_empty() {
+            transcript.push('\n');
+        }
+        transcript.push_str(text.trim());
+        if transcript.len() > om_ext_speech::MAX_TRANSCRIPT_BYTES * 8 {
+            return Err(RoamieError::InvalidAttachment);
+        }
+        let more = self.voice.queued_utterances > 0;
+        if more
+            || microphone_busy
+            || matches!(
+                state.capture,
+                VoiceCaptureState::Listening {
+                    speech_detected: true,
+                    ..
+                }
+            )
+        {
+            self.voice.prefix = zeroize::Zeroizing::new(transcript);
+            if more {
+                self.voice.queued_utterances -= 1;
+            } else {
+                self.voice.snapshot.recognition = SpeechRecognitionState::Idle;
+            }
+            self.advance_revision(Projection::Voice);
+        } else {
+            self.enqueue_transcript(message, transcript, session_id)?;
+        }
+        Ok(more)
+    }
+
     pub fn submit_transcript(
         &mut self,
         operation_id: VoiceOperationId,
@@ -147,6 +226,27 @@ impl ChatSession {
         {
             return Err(RoamieError::StaleOperation);
         }
+        if self.voice.queued_utterances != 0
+            || !self.voice.prefix.is_empty()
+            || matches!(
+                self.voice.snapshot.capture,
+                VoiceCaptureState::Listening {
+                    speech_detected: true,
+                    ..
+                }
+            )
+        {
+            return Err(RoamieError::InvalidTransition);
+        }
+        self.enqueue_transcript(local_message_id, text, session_id)
+    }
+
+    fn enqueue_transcript(
+        &mut self,
+        local_message_id: LocalMessageId,
+        text: String,
+        session_id: &SessionId,
+    ) -> Result<MessageEnqueueReceipt> {
         self.submit_voice_message(
             local_message_id,
             MessageDraft {
@@ -191,8 +291,7 @@ impl ChatSession {
             session_id,
         )?;
         if self.voice.snapshot.mode == Some(VoiceInteractionMode::HandsFree) {
-            self.voice.snapshot.capture = VoiceCaptureState::Idle;
-            self.voice.snapshot.recognition = SpeechRecognitionState::Idle;
+            self.voice.clear_recognition();
             self.voice.snapshot.conversation =
                 VoiceConversationState::AwaitingReply { local_message_id };
         } else {

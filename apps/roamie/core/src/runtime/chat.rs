@@ -196,9 +196,10 @@ impl SessionHandle {
 
     pub async fn discard_unsent(&self, id: LocalMessageId) -> RuntimeResult<()> {
         self.call(move |session, resources| {
-            resources.store.transition(&mut session.stored, |chat| {
+            let effect = resources.store.transition(&mut session.stored, |chat| {
                 chat.discard_unsent_message(id, &session.id)
             })?;
+            resources.emit(&session.id, effect);
             session.uploads.discard(id);
             Ok(())
         })

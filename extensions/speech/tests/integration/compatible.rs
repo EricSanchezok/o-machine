@@ -240,3 +240,31 @@ async fn upstream_errors_are_bounded_redacted_and_never_redirected() -> TestResu
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_changed_revision_cannot_redirect_later_dictation_parts() -> TestResult {
+    let mut fixture = Fixture::start().await?;
+    let mut wave = vec![1; wave::HEADER_BYTES + 3200];
+    wave::finalize_capture(&mut wave)?;
+    let part = json!({"wave_base64":STANDARD.encode(&wave), "revision":5});
+    let action = om_ext_speech::RECOGNIZE_PART;
+    assert_eq!(
+        fixture.call(action, part.clone()).await?["text"],
+        "Hello, 你好。"
+    );
+    fixture.requests.try_recv()?;
+    fixture.snapshot.revision = 6;
+    assert_eq!(
+        fixture.call(action, part.clone()).await,
+        Err("revision_changed".into())
+    );
+    assert!(
+        fixture
+            .call(action, json!({"wave_base64":part["wave_base64"]}))
+            .await
+            .is_err()
+    );
+    assert!(fixture.call("recognize", part).await.is_err());
+    assert!(fixture.requests.try_recv().is_err());
+    Ok(())
+}

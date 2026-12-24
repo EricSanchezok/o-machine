@@ -6,14 +6,12 @@ package dev.omachine.roamie.bridge
 
 import dev.omachine.roamie.audio.Microphone
 import dev.omachine.roamie.audio.SpeechOutput
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import uniffi.o_machine_roamie_ffi.CaptureObservation
 import uniffi.o_machine_roamie_ffi.SpeechCapture
 import uniffi.o_machine_roamie_ffi.SpeechReading
-import uniffi.o_machine_roamie_ffi.VoiceAction
 
 /** Serializes audio-thread frame ingestion against coordinator finish/close,
  * preventing use-after-close if the microphone reader outlives stopAndAwait(). */
@@ -40,19 +38,14 @@ internal class GuardedCapture<T : AutoCloseable>(private val handle: T) : AutoCl
 
 internal class AudioTurn(
     val generation: String,
-    operation: String?,
+    val operation: String?,
     val previewOwner: String? = null,
     val handsFree: Boolean = false,
     val recordingId: String? = null,
 ) {
     val preview: Boolean get() = previewOwner != null
-    val playbackClaimed = AtomicBoolean()
-    var operation = operation
-        private set
-    var awaitingCapture = false
-    private var speechBeforeAdoption = false
-    private var endRequested = false
-    var capture: GuardedCapture<SpeechCapture>? = null
+    @Volatile var playback: String? = null
+    @Volatile var capture: GuardedCapture<SpeechCapture>? = null
     @Volatile var observation: CaptureObservation? = null
     @Volatile var playing = false
     @Volatile var silenced = false
@@ -61,33 +54,18 @@ internal class AudioTurn(
     @Volatile var output: SpeechOutput? = null
     @Volatile var work: Job? = null
 
-    // Both ends of a short answer can arrive while Rust assigns the next
-    // capture. A barge-in already announced its start through SpeechDuringPlayback.
-    fun startSpeech(): VoiceAction.SpeechDetected? {
-        if (!awaitingCapture) return VoiceAction.SpeechDetected(checkNotNull(operation))
-        speechBeforeAdoption = true
-        return null
-    }
-
-    fun endSpeech(): VoiceAction.SpeechEnded? {
-        if (endRequested) return null
-        endRequested = true
-        if (awaitingCapture) return null
-        return VoiceAction.SpeechEnded(checkNotNull(operation))
-    }
-
-    fun adoptCapture(id: String): List<VoiceAction> {
-        check(awaitingCapture)
-        operation = id
-        awaitingCapture = false
-        return buildList {
-            if (speechBeforeAdoption) add(VoiceAction.SpeechDetected(id))
-            if (endRequested) add(VoiceAction.SpeechEnded(id))
-        }
+    fun stopPlayback() {
+        playback = null
+        playing = false
+        work?.cancel()
+        output?.close()
+        output = null
+        capture?.useIfOpen { it.playbackFinished() }
     }
 
     fun silence() {
         silenced = true
+        capture?.useIfOpen { it.discard() }
         work?.cancel()
         output?.stop()
         microphone?.silence()
