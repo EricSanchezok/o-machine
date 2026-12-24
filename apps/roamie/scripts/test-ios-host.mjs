@@ -99,7 +99,7 @@ withTemporaryDirectory((scratch) => {
     ...runtime, ...voice, ...media, ...presentation, ...notifications, progress,
     join(core, "System", "ProgressCoordinator.swift"),
     hint, join(core, "System", "RoamieSystemEntry.swift"), join(core, "System", "DeviceLifecycle.swift"),
-    join(core, "DeviceHost.swift"), join(core, "KeychainSecretVault.swift")]);
+    join(core, "System", "PhoneLocation.swift"), join(core, "DeviceHost.swift"), join(core, "KeychainSecretVault.swift")]);
   run("swiftc", [...ios, "-typecheck", "-application-extension", "-warnings-as-errors",
     "-module-name", "RoamieNotification", strings, hint, ...swift("mobile/targets/ios/notification-service")]);
   run("swiftc", [...ios, "-typecheck", "-application-extension", "-warnings-as-errors",

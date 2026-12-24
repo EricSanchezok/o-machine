@@ -126,7 +126,7 @@ test('Apple extension targets have isolated sources, private entitlements and on
       join(root, 'Roamie', `${locale}.lproj`, 'InfoPlist.strings'),
       'utf8',
     );
-    for (const permission of ['Camera', 'Microphone', 'LocalNetwork']) {
+    for (const permission of ['Camera', 'Microphone', 'LocalNetwork', 'LocationWhenInUse']) {
       assert.ok(usage.includes(`NS${permission}UsageDescription`));
     }
   }

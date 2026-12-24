@@ -1,10 +1,12 @@
 {
   "en": {
+    "NSLocationWhenInUseUsageDescription": "Share this phone’s approximate area and, on request, its current position with your O-Machine while Roamie is open.",
     "NSCameraUsageDescription": "Scan a pairing code or take a photo to send.",
     "NSMicrophoneUsageDescription": "Use the microphone for voice conversations, dictation and voice messages.",
     "NSLocalNetworkUsageDescription": "Connect to your O-Machine on this network."
   },
   "zh-Hans": {
+    "NSLocationWhenInUseUsageDescription": "使用 Roamie 时，向你的 O-Machine 提供此手机的大致位置，并按需获取当前位置。",
     "NSCameraUsageDescription": "扫描配对码或拍摄要发送的照片。",
     "NSMicrophoneUsageDescription": "使用麦克风进行语音对话、听写或录制语音消息。",
     "NSLocalNetworkUsageDescription": "连接同一网络中的 O-Machine。"

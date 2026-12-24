@@ -11,6 +11,8 @@ import o_machine_roamie_ffi
 final class RuntimeHost {
     private var worker: RoamieRuntimeHandle?
     private var subscription: StatusSubscription?
+    private let location: LocationSensor?
+    private var locationTask: Task<Void, Never>?
     private var observation: Task<Void, Never>?
     private var startup: Task<Void, Error>?
     private var pendingHostUpdate: Task<Void, Error>?
@@ -22,7 +24,8 @@ final class RuntimeHost {
     var onConnected: (() -> Void)?
     var onStatus: ((RuntimeStatus) -> Void)?
 
-    init(state: HostState) {
+    init(state: HostState, location: LocationSensor? = nil) {
+        self.location = location
         self.state = state
     }
 
@@ -46,6 +49,9 @@ final class RuntimeHost {
             // not install an observer or activate a pairing after that point.
             guard !closed else { throw HostFailure.closed }
             observe(runtime.subscribe())
+            if let location {
+                locationTask = Task { try? await runtime.serveLocation(platform: .ios, sensor: location) }
+            }
             if let pairing = try await runtime.launchPairing() {
                 guard !closed else { throw HostFailure.closed }
                 do { _ = try await runtime.activate(pairing: pairing) }
@@ -158,6 +164,8 @@ final class RuntimeHost {
     }
 
     private func stopObserving() {
+        locationTask?.cancel()
+        locationTask = nil
         observation?.cancel()
         subscription?.cancel()
         observation = nil

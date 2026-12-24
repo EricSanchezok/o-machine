@@ -40,6 +40,7 @@ proto = { workspace = true, features = ["verify"] }
 sdk = { workspace = true, features = ["client"] }
 # The service contracts compile without any host process, extension CLI or tool registration.
 om-ext-embodied = { path = "../../../extensions/embodied", default-features = false }
+om-ext-location = { path = "../../../extensions/location", default-features = false }
 om-ext-mcp = { path = "../../../extensions/mcp", default-features = false }
 om-ext-memory = { path = "../../../extensions/memory", default-features = false }
 om-ext-push = { path = "../../../extensions/push", default-features = false, features = ["ext-client"] }

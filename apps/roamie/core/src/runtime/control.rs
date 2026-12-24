@@ -21,6 +21,7 @@ pub(super) enum RequestClass {
     Interactive,
     Cancellation,
     Download,
+    Location,
 }
 
 /// Per connection. A slow range consumer or a burst of history reads must
@@ -29,6 +30,7 @@ pub(super) struct RequestLimits {
     interactive: Arc<Semaphore>,
     cancellation: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
+    location: Arc<Semaphore>,
 }
 
 impl RequestLimits {
@@ -37,6 +39,8 @@ impl RequestLimits {
             interactive: Arc::new(Semaphore::new(4)),
             cancellation: Arc::new(Semaphore::new(2)),
             downloads: Arc::new(Semaphore::new(4)),
+            // One long poll per phone must leave the interactive pool intact.
+            location: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -45,6 +49,7 @@ impl RequestLimits {
             RequestClass::Interactive => &self.interactive,
             RequestClass::Cancellation => &self.cancellation,
             RequestClass::Download => &self.downloads,
+            RequestClass::Location => &self.location,
         }
     }
 

@@ -294,3 +294,19 @@ impl From<connection::SessionEnvironment> for SessionEnvironment {
         }
     }
 }
+
+mirror_enum!(
+    LocationPurpose,
+    runtime::LocationPurpose,
+    Permission,
+    Coarse,
+    Current
+);
+mirror_enum!(
+    LocationPermission,
+    runtime::LocationPermission,
+    Undetermined,
+    Denied,
+    Approximate,
+    Precise
+);

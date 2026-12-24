@@ -30,7 +30,7 @@ final class DeviceHost {
         let caches = try manager.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         directories = try StorageLocation.runtime(support: support, caches: caches)
         media = try PrivateMedia(caches: caches)
-        runtime = RuntimeHost(state: DeviceLifecycle.initial)
+        runtime = RuntimeHost(state: DeviceLifecycle.initial, location: PhoneLocation())
         voice = VoiceCoordinator(host: runtime, device: VoiceDevice(), recordingIntent: recordingIntent)
         notifications = NotificationCoordinator(host: runtime, vault: NativeSecretVault(bridge: vault))
         lifecycle = DeviceLifecycle(host: runtime, voice: voice, notifications: notifications, media: media)

@@ -34,6 +34,14 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+fn control_response(id: &MachineId, value: &serde_json::Value) -> Response {
+    Response::builder()
+        .header(HEADER_MACHINE_ID, id.as_str())
+        .header("content-type", "application/json")
+        .body(Body::from(value.to_string()))
+        .unwrap_or_default()
+}
+
 pub(super) enum Reply {
     PauseBody,
     Forward,
@@ -41,6 +49,10 @@ pub(super) enum Reply {
     WithoutIdentity(StatusCode),
     WrongMachine,
     Control(serde_json::Value),
+    CaptureControl(
+        oneshot::Sender<proto::wire::ControlRequest>,
+        serde_json::Value,
+    ),
     CorruptBody,
     LegacyHead,
 }
@@ -100,12 +112,14 @@ impl Responses {
         }
         let (status, machine) = match reply {
             Reply::Forward | Reply::PauseBody => return next.run(request).await,
-            Reply::Control(value) => {
-                return Response::builder()
-                    .header(HEADER_MACHINE_ID, id.as_str())
-                    .header("content-type", "application/json")
-                    .body(Body::from(value.to_string()))
-                    .unwrap_or_default();
+            Reply::Control(value) => return control_response(id, &value),
+            Reply::CaptureControl(sender, value) => {
+                if let Ok(bytes) = axum::body::to_bytes(request.into_body(), 8192).await
+                    && let Ok(input) = serde_json::from_slice(&bytes)
+                {
+                    let _ = sender.send(input);
+                }
+                return control_response(id, &value);
             }
             Reply::LegacyHead => {
                 let mut response = next.run(request).await;
