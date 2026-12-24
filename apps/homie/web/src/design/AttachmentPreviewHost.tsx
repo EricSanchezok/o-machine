@@ -1,5 +1,6 @@
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { BlobReadTextOutput } from '@/bridge/generated';
 import {
@@ -431,6 +432,11 @@ function ImageLightbox({
   const [downloading, setDownloading] = useState(false);
   const [openingNative, setOpeningNative] = useState(false);
 
+  const restorePreview = useCallback(() => {
+    setOriginal(false);
+    toast.info('原图暂时无法显示，已切回预览');
+  }, []);
+
   const handleDownload = useCallback(async () => {
     if (downloading) return;
     setDownloading(true);
@@ -507,6 +513,7 @@ function ImageLightbox({
                 initialSrc={target.presignedUrl}
                 name={target.name}
                 kind="image"
+                onUnavailable={restorePreview}
                 className="max-h-full max-w-full rounded-md object-contain shadow-popover"
               />
             ) : (

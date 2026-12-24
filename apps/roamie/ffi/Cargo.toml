@@ -26,6 +26,7 @@ path = "tests/integration/main.rs"
 serde.workspace = true
 serde_json.workspace = true
 proto = { workspace = true, features = ["cancel"] }
+raster.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 tokio-util.workspace = true
 zeroize.workspace = true

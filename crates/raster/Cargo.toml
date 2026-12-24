@@ -12,7 +12,8 @@ description = "Bounded raster decoding for O-Machine image consumers"
 test = false
 
 [dependencies]
-image.workspace = true
+heifer = { version = "1.9.0", default-features = false, features = ["heic", "avif"] }
+image = { workspace = true, features = ["bmp"] }
 zune-jpeg.workspace = true
 
 [lints]

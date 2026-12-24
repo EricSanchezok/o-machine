@@ -12,13 +12,22 @@ import o_machine_roamie_ffi
 final class OriginalFile: Sendable {
     let file: URL
     let imageType: UTType?
+    let compatibilityPreview: Data?
     private let release: @Sendable () -> Void
 
-    init(staged: URL, label: String, export: FileExport, release: @escaping @Sendable () -> Void) throws {
+    init(staged: URL, label: String, export: FileExport, release: @escaping @Sendable () -> Void) async throws {
         let suffix: String
         switch export {
         case .inspectImage:
-            let type = try PhotoDecoder.inspect(staged)
+            let type: UTType
+            if let native = try? PhotoDecoder.inspect(staged) {
+                type = native
+                compatibilityPreview = nil
+            } else {
+                let checked = try await PhotoDecoder.compatibleOriginal(staged)
+                type = checked.type
+                compatibilityPreview = checked.preview
+            }
             guard let ext = type.preferredFilenameExtension, !ext.isEmpty, ext.count <= 10,
                   ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
                 throw HostFailure.invalidAttachment
@@ -27,6 +36,7 @@ final class OriginalFile: Sendable {
             suffix = ext
         case let .useType(_, ext):
             imageType = nil
+            compatibilityPreview = nil
             suffix = ext
         }
         var stem = (ImportedFile.label(label) as NSString).deletingPathExtension

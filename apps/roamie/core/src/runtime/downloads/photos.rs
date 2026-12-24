@@ -8,16 +8,15 @@
 use crate::{
     runtime::{
         RuntimeError, RuntimeResult, SessionHandle,
-        blob::validate_blob_path,
+        blob::{MAX_CACHED_ORIGINAL_BYTES, validate_blob_path},
         control::RequestClass,
-        image_compress::{
-            MAX_THUMBNAIL_SOURCE, decoder_slot, render_thumbnail, supports_photo, try_decoder_slot,
-        },
+        images::{decoder_slot, render_preview, try_decoder_slot},
         session::Session,
     },
     storage::{LocalStore, Rendition},
 };
-use proto::BlobId;
+use proto::{AttachmentCategory, BlobId};
+use raster::RasterFormat;
 use sdk::{BlobInspection, BlobPreview};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard, SemaphorePermit};
@@ -27,11 +26,11 @@ const VIEWER: Rendition = Rendition::Preview(BlobPreview::Viewer);
 const THUMBNAIL_SOURCES: &[(Rendition, usize)] = &[
     (THUMBNAIL, BlobPreview::Thumbnail.max_bytes()),
     (VIEWER, BlobPreview::Viewer.max_bytes()),
-    (Rendition::Original, MAX_THUMBNAIL_SOURCE),
+    (Rendition::Original, MAX_CACHED_ORIGINAL_BYTES),
 ];
 const VIEWER_SOURCES: &[(Rendition, usize)] = &[
     (VIEWER, BlobPreview::Viewer.max_bytes()),
-    (Rendition::Original, MAX_THUMBNAIL_SOURCE),
+    (Rendition::Original, MAX_CACHED_ORIGINAL_BYTES),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,8 +41,17 @@ enum PhotoRequest {
     Viewer,
 }
 
+impl PhotoRequest {
+    fn size(self) -> BlobPreview {
+        match self {
+            Self::Viewer => BlobPreview::Viewer,
+            _ => BlobPreview::Thumbnail,
+        }
+    }
+}
+
 enum PhotoRead {
-    // None is definitive. Native viewers can use a verified original directly.
+    // Native viewers can use a verified conventional original directly.
     Ready(Option<Vec<u8>>),
     Render(Vec<u8>, SemaphorePermit<'static>),
     WaitForDecoder,
@@ -63,20 +71,37 @@ impl Session {
         store: &LocalStore,
         id: BlobId,
         request: PhotoRequest,
+        local_render_failed: bool,
         mut decoder: Option<SemaphorePermit<'static>>,
     ) -> RuntimeResult<PhotoRead> {
         let viewer = request == PhotoRequest::Viewer;
-        let sources = if viewer {
+        let target = Rendition::Preview(request.size());
+        // After a failed local conversion, a concurrent transfer may have
+        // filled the exact slot. Do not select the failed input again.
+        let exact = [(target, request.size().max_bytes())];
+        let sources = if local_render_failed {
+            &exact[..]
+        } else if viewer {
             VIEWER_SOURCES
         } else {
             THUMBNAIL_SOURCES
         };
         let cached = self.read_cached_media(store, &id, sources, |rendition, bytes| {
-            if viewer {
-                return PhotoRead::Ready((rendition == VIEWER).then(|| bytes.to_vec()));
-            }
-            if rendition == THUMBNAIL {
+            if rendition == target {
                 return PhotoRead::Ready(Some(bytes.to_vec()));
+            }
+            // A complete original without a raster signature is a file.
+            // Never repeatedly ask the server to decode those same bytes.
+            let Some(format) = RasterFormat::detect(bytes) else {
+                return PhotoRead::Ready(None);
+            };
+            if viewer
+                && matches!(
+                    format,
+                    RasterFormat::Jpeg | RasterFormat::Png | RasterFormat::WebP
+                )
+            {
+                return PhotoRead::Ready(None);
             }
             // Reserve before copying a multi-megabyte source out of SQLite.
             match decoder.take().or_else(try_decoder_slot) {
@@ -90,9 +115,7 @@ impl Session {
         if request == PhotoRequest::CachedThumbnail {
             return Ok(PhotoRead::Ready(None));
         }
-        let rendition = if viewer { VIEWER } else { THUMBNAIL };
-        let transfer =
-            super::share_while_active(&mut self.downloads.pending, (id.clone(), rendition));
+        let transfer = super::share_while_active(&mut self.downloads.pending, (id.clone(), target));
         let Ok(owner) = transfer.clone().try_lock_owned() else {
             return Ok(PhotoRead::WaitForTransfer(transfer));
         };
@@ -129,14 +152,24 @@ impl SessionHandle {
     async fn read_photo(
         &self,
         id: BlobId,
-        request: PhotoRequest,
+        mut request: PhotoRequest,
     ) -> RuntimeResult<Option<Vec<u8>>> {
         let mut decoder = None;
+        let mut local_render_failed = false;
         loop {
             let lookup = id.clone();
             let read = self
                 .call(move |session, resources| {
-                    session.plan_photo_read(&resources.store, lookup, request, decoder)
+                    if local_render_failed && !resources.host.can_connect() {
+                        return Ok(PhotoRead::Ready(None));
+                    }
+                    session.plan_photo_read(
+                        &resources.store,
+                        lookup,
+                        request,
+                        local_render_failed,
+                        decoder,
+                    )
                 })
                 .await?;
             decoder = None;
@@ -145,7 +178,18 @@ impl SessionHandle {
                 PhotoRead::WaitForDecoder => decoder = Some(decoder_slot().await?),
                 PhotoRead::WaitForTransfer(transfer) => drop(transfer.lock().await),
                 PhotoRead::Render(bytes, permit) => {
-                    return self.make_thumbnail(id, bytes, permit).await;
+                    let rendered = self
+                        .make_preview(id.clone(), request.size(), bytes, permit)
+                        .await?;
+                    if rendered.is_some() || request == PhotoRequest::CachedThumbnail {
+                        return Ok(rendered);
+                    }
+                    // The server may have a larger decode budget. Never fetch
+                    // the same original a second time from a legacy server.
+                    local_render_failed = true;
+                    if request == PhotoRequest::ThumbnailOrSmallOriginal {
+                        request = PhotoRequest::Thumbnail;
+                    }
                 }
                 PhotoRead::Download {
                     owner: _owner,
@@ -162,16 +206,19 @@ impl SessionHandle {
         }
     }
 
-    async fn make_thumbnail(
+    async fn make_preview(
         &self,
         id: BlobId,
+        size: BlobPreview,
         source: Vec<u8>,
         permit: SemaphorePermit<'static>,
     ) -> RuntimeResult<Option<Vec<u8>>> {
-        let Some(image) = render_thumbnail(source, permit).await? else {
+        let Some(image) = render_preview(source, size, permit).await? else {
             return Ok(None);
         };
-        self.remember_download(id, THUMBNAIL, image).await.map(Some)
+        self.cache_rendition(id, Rendition::Preview(size), image)
+            .await
+            .map(Some)
     }
 
     async fn fetch_photo(
@@ -181,11 +228,7 @@ impl SessionHandle {
         inspection: Arc<OnceCell<BlobInspection>>,
     ) -> RuntimeResult<Option<Vec<u8>>> {
         validate_blob_path(&id)?;
-        let size = if request == PhotoRequest::Viewer {
-            BlobPreview::Viewer
-        } else {
-            BlobPreview::Thumbnail
-        };
+        let size = request.size();
         let source = &id;
         let result = self
             .control_with_admission(
@@ -200,7 +243,7 @@ impl SessionHandle {
                     let info = inspection.get_or_try_init(|| api.inspect(source)).await?;
                     let meta = &info.metadata;
                     if meta.size_bytes == 0
-                        || !meta.mime.parse().is_ok_and(|mime| supports_photo(&mime))
+                        || AttachmentCategory::from_mime(&meta.mime) != AttachmentCategory::Photo
                     {
                         return Ok(None);
                     }
@@ -220,11 +263,17 @@ impl SessionHandle {
                         return Ok(Some((Rendition::Preview(size), Vec::from(image.bytes))));
                     }
                     if request != PhotoRequest::ThumbnailOrSmallOriginal
-                        || meta.size_bytes > MAX_THUMBNAIL_SOURCE as u64
+                        || meta.size_bytes > MAX_CACHED_ORIGINAL_BYTES as u64
+                        || !matches!(
+                            RasterFormat::from_mime(&meta.mime),
+                            Some(RasterFormat::Jpeg | RasterFormat::Png | RasterFormat::WebP)
+                        )
                     {
                         return Ok(None);
                     }
-                    let original = api.download_bounded(source, MAX_THUMBNAIL_SOURCE).await?;
+                    let original = api
+                        .download_bounded(source, MAX_CACHED_ORIGINAL_BYTES)
+                        .await?;
                     Ok(Some((Rendition::Original, Vec::from(original.bytes))))
                 },
             )
@@ -232,9 +281,11 @@ impl SessionHandle {
         let Some((rendition, bytes)) = result else {
             return Ok(None);
         };
-        let bytes = self.remember_download(id.clone(), rendition, bytes).await?;
+        let bytes = self.cache_rendition(id.clone(), rendition, bytes).await?;
         if rendition == Rendition::Original {
-            return self.make_thumbnail(id, bytes, decoder_slot().await?).await;
+            return self
+                .make_preview(id, size, bytes, decoder_slot().await?)
+                .await;
         }
         Ok(Some(bytes))
     }

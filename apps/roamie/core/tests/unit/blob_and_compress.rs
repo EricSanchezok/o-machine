@@ -184,6 +184,30 @@ async fn animations_mislabeled_and_unsupported_files_remain_byte_exact() -> Test
 }
 
 #[tokio::test]
+async fn still_previews_never_replace_animations_with_one_frame() -> TestResult {
+    for bytes in [png(false, true)?, animated_webp()?, animated_gif()] {
+        assert_eq!(
+            o_machine_roamie_core::runtime::photo_thumbnail(bytes).await?,
+            None
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_local_draft_can_exceed_the_automatic_download_limit() -> TestResult {
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2048, 1536).write_to(&mut encoded, image::ImageFormat::Bmp)?;
+    let bytes = encoded.into_inner();
+    assert!(bytes.len() > 8 * 1024 * 1024);
+    let tile = o_machine_roamie_core::runtime::photo_thumbnail(bytes)
+        .await?
+        .ok_or("local draft thumbnail")?;
+    assert_eq!(image::load_from_memory(&tile)?.width(), 384);
+    Ok(())
+}
+
+#[tokio::test]
 async fn deep_color_thumbnails_fit_the_negotiated_read_budget() -> TestResult {
     let mut image = image::DynamicImage::new_rgba16(384, 384);
     let pixels = image.as_mut_rgba16().ok_or("missing rgba16 image")?;

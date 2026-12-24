@@ -8,11 +8,10 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::metadata::Orientation;
-use image::{DynamicImage, ImageEncoder as _, ImageFormat, Rgb, RgbImage};
+use image::{DynamicImage, ImageEncoder as _, Rgb, RgbImage, RgbaImage};
 use proto::Bytes;
 use proto::oracle::MediaPolicy;
-use raster::{AnimationPolicy, DecodeBudget};
+use raster::{AnimationPolicy, DecodeBudget, RasterFormat, Resize};
 
 use crate::media::cache::CompiledAsset;
 
@@ -26,93 +25,64 @@ const DECODE_BUDGET: DecodeBudget = DecodeBudget {
 const JPEG_QUALITY_LADDER: [u8; 3] = [85, 75, 65];
 const FALLBACK_DOWNSCALE_EDGE_PX: u32 = 1_024;
 
-/// Decodes, validates, applies EXIF orientation, resizes, and compresses `raw` image bytes under
-/// `policy` and `max_edge_px`.
-pub(crate) fn compile_image(
+/// Prefer unchanged native bytes when the current model accepts them. All
+/// other stills are encoded from the source, independently of UI renditions.
+pub(super) fn compile_image(
     raw: Bytes,
-    declared_mime: &str,
     max_edge_px: u32,
-    allow_jpeg: bool,
+    outputs: &[RasterFormat],
     policy: &MediaPolicy,
 ) -> CompiledAsset {
-    let Some(format) = image::guess_format(&raw)
-        .ok()
-        .or_else(|| ImageFormat::from_mime_type(declared_mime))
-    else {
-        return CompiledAsset::Rejected("unsupported image format".to_owned());
-    };
-    let Some(mut decoder) = DECODE_BUDGET.open(&raw, format, AnimationPolicy::FirstFrame) else {
+    let Some(decoded) = DECODE_BUDGET.decode(
+        &raw,
+        AnimationPolicy::FirstFrame,
+        Resize::Lanczos3(max_edge_px),
+    ) else {
         return CompiledAsset::Rejected(
             "image is corrupted, unsupported or too large to decode".to_owned(),
         );
     };
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let (width, height) = decoder.dimensions();
-    let Ok(mut img) = DynamicImage::from_decoder(decoder) else {
-        return CompiledAsset::Rejected("image is corrupted or incomplete".to_owned());
-    };
-
-    // Lossless fast-path: valid native format, upright EXIF, within edge & target size budgets.
-    if let Some(native_mime) = native_inline_image_mime(format)
-        && orientation == Orientation::NoTransforms
-        && width.max(height) <= max_edge_px
-        && raw.len() <= policy.target_image_bytes
-        && raw.len() <= policy.max_image_bytes
+    if let Some(format) = decoded.passthrough_format
+        && outputs.contains(&format)
+        && raw.len() <= policy.target_image_bytes.min(policy.max_image_bytes)
     {
         return CompiledAsset::Ready {
-            mime: native_mime.to_owned(),
+            mime: format.mime().to_owned(),
             bytes: raw,
         };
     }
 
-    img.apply_orientation(orientation);
-    if img.width().max(img.height()) > max_edge_px {
-        img = img.resize(max_edge_px, max_edge_px, FilterType::Lanczos3);
+    let allow_jpeg = outputs.contains(&RasterFormat::Jpeg);
+    let image = decoded.pixels;
+    if allow_jpeg && !image.color().has_alpha() {
+        return encode_jpeg_ladder(image.into_rgb8(), policy);
     }
-
-    let has_alpha = has_non_opaque_alpha(&img);
-    if has_alpha || !allow_jpeg {
-        if let Ok(png_bytes) = encode_png(&img)
-            && png_bytes.len() <= policy.max_image_bytes
-        {
-            return CompiledAsset::Ready {
-                mime: "image/png".to_owned(),
-                bytes: Bytes::from(png_bytes),
-            };
-        }
-        if !allow_jpeg {
-            return CompiledAsset::Rejected(format!(
-                "PNG image exceeds max_image_bytes ({} bytes) and active model disallows JPEG transcoding",
-                policy.max_image_bytes
-            ));
-        }
-        let flattened = composite_rgba_on_white(&img);
-        return encode_jpeg_ladder(&flattened, policy);
+    let rgba = image.into_rgba8();
+    let transparent = rgba.pixels().any(|pixel| pixel[3] < u8::MAX);
+    if (transparent || !allow_jpeg)
+        && outputs.contains(&RasterFormat::Png)
+        && let Ok(png) = encode_png(&rgba)
+        && png.len() <= policy.max_image_bytes
+    {
+        return CompiledAsset::Ready {
+            mime: "image/png".to_owned(),
+            bytes: Bytes::from(png),
+        };
     }
-
-    let rgb = img.to_rgb8();
-    encode_jpeg_ladder(&rgb, policy)
+    if !allow_jpeg {
+        return CompiledAsset::Rejected(
+            "cannot fit this image into a format accepted by the active model".to_owned(),
+        );
+    }
+    let rgb = if transparent {
+        composite_rgba_on_white(&rgba)
+    } else {
+        DynamicImage::ImageRgba8(rgba).into_rgb8()
+    };
+    encode_jpeg_ladder(rgb, policy)
 }
 
-const fn native_inline_image_mime(format: ImageFormat) -> Option<&'static str> {
-    match format {
-        ImageFormat::Png => Some("image/png"),
-        ImageFormat::Jpeg => Some("image/jpeg"),
-        ImageFormat::WebP => Some("image/webp"),
-        ImageFormat::Gif => Some("image/gif"),
-        _ => None,
-    }
-}
-
-fn has_non_opaque_alpha(img: &DynamicImage) -> bool {
-    if !img.color().has_alpha() {
-        return false;
-    }
-    img.to_rgba8().pixels().any(|px| px[3] < u8::MAX)
-}
-
-fn composite_rgba_on_white(img: &DynamicImage) -> RgbImage {
-    let rgba = img.to_rgba8();
+fn composite_rgba_on_white(rgba: &RgbaImage) -> RgbImage {
     let (width, height) = rgba.dimensions();
     RgbImage::from_fn(width, height, |px, py| {
         let [red, green, blue, alpha_byte] = rgba.get_pixel(px, py).0;
@@ -126,8 +96,7 @@ fn composite_rgba_on_white(img: &DynamicImage) -> RgbImage {
     })
 }
 
-fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, image::ImageError> {
-    let rgba = img.to_rgba8();
+fn encode_png(rgba: &RgbaImage) -> Result<Vec<u8>, image::ImageError> {
     let (w, h) = rgba.dimensions();
     let mut buf = Vec::new();
     let encoder =
@@ -144,11 +113,12 @@ fn encode_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, image::ImageError
     Ok(buf)
 }
 
-fn encode_jpeg_ladder(rgb: &RgbImage, policy: &MediaPolicy) -> CompiledAsset {
+fn encode_jpeg_ladder(rgb: RgbImage, policy: &MediaPolicy) -> CompiledAsset {
     let mut best: Option<Vec<u8>> = None;
+    let target = policy.target_image_bytes.min(policy.max_image_bytes);
     for quality in JPEG_QUALITY_LADDER {
-        if let Ok(encoded) = encode_jpeg(rgb, quality) {
-            if encoded.len() <= policy.target_image_bytes {
+        if let Ok(encoded) = encode_jpeg(&rgb, quality) {
+            if encoded.len() <= target {
                 return CompiledAsset::Ready {
                     mime: "image/jpeg".to_owned(),
                     bytes: Bytes::from(encoded),
@@ -161,16 +131,16 @@ fn encode_jpeg_ladder(rgb: &RgbImage, policy: &MediaPolicy) -> CompiledAsset {
     }
 
     if rgb.width().max(rgb.height()) > FALLBACK_DOWNSCALE_EDGE_PX {
-        let smaller = DynamicImage::ImageRgb8(rgb.clone())
+        let smaller = DynamicImage::ImageRgb8(rgb)
             .resize(
                 FALLBACK_DOWNSCALE_EDGE_PX,
                 FALLBACK_DOWNSCALE_EDGE_PX,
                 FilterType::Lanczos3,
             )
-            .to_rgb8();
+            .into_rgb8();
         for quality in [75_u8, 65_u8] {
             if let Ok(encoded) = encode_jpeg(&smaller, quality) {
-                if encoded.len() <= policy.target_image_bytes {
+                if encoded.len() <= target {
                     return CompiledAsset::Ready {
                         mime: "image/jpeg".to_owned(),
                         bytes: Bytes::from(encoded),

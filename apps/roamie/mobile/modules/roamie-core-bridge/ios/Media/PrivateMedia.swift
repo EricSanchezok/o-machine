@@ -58,7 +58,8 @@ actor PrivateMedia {
         try batch.contents.validate(in: batch.directory, now: Date())
         var received: [LocalFile] = []
         do {
-            for file in batch.contents.files {
+            for imported in batch.contents.files {
+                let file = try identifyImage(imported, in: batch.directory)
                 try FileManager.default.moveItem(at: file.location(in: batch.directory), to: file.location(in: imports))
                 let id = localIdentifier()
                 files[id] = file
@@ -69,6 +70,18 @@ actor PrivateMedia {
             received.forEach { release($0.id) }
             throw error
         }
+    }
+
+    // The share extension does not link the core. Reconcile picker hints
+    // in the containing app before publishing any selection to the draft.
+    private func identifyImage(_ file: ImportedFile, in directory: URL) throws -> ImportedFile {
+        guard file.mime.hasPrefix("image/") || file.mime == "application/octet-stream" else { return file }
+        let input = try ImportedFile.openRegular(file.location(in: directory), limit: file.bytes)
+        defer { try? input.close() }
+        guard let prefix = try input.read(upToCount: 32),
+              let detected = detectImageType(prefix: prefix), detected.mime != file.mime else { return file }
+        return ImportedFile(key: file.key, name: file.name, mime: detected.mime,
+                            bytes: file.bytes, photo: false)
     }
 
     func claimShare() throws -> PendingShare? {
@@ -95,7 +108,7 @@ actor PrivateMedia {
     func thumbnail(session: SessionHandle, kind: String, id: String, policy: String?) async throws -> Data? {
         switch kind {
         case "local":
-            guard let file = files[id], file.bytes <= 8 * 1024 * 1024, file.mime.hasPrefix("image/") else {
+            guard let file = files[id], file.bytes <= PhotoDecoder.maxLocalPhotoBytes, file.mime.hasPrefix("image/") else {
                 return nil
             }
             return try await photoThumbnail(bytes: read(file))
@@ -209,7 +222,7 @@ actor PrivateMedia {
             let staged = directory.appendingPathComponent(".partial")
             try await write(staged)
             try Task.checkCancellation()
-            return try OriginalFile(staged: staged, label: label, export: export) { [self] in
+            return try await OriginalFile(staged: staged, label: label, export: export) { [self] in
                 Task { await discardOriginal(directory) }
             }
         } catch {

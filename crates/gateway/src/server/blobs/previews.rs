@@ -19,7 +19,7 @@ use bytes::Bytes;
 use image::{DynamicImage, ImageFormat, codecs::jpeg::JpegEncoder};
 use kernel::gateway::BlobAccessGrant;
 use proto::{BlobId, store::BlobMeta};
-use raster::{AnimationPolicy, DecodeBudget};
+use raster::{AnimationPolicy, DecodeBudget, RasterFormat, Resize};
 use tokio::sync::Semaphore;
 
 use super::{apply_cache_headers, authenticate_and_authorize_blob};
@@ -130,9 +130,11 @@ impl PreviewCache {
         meta: &BlobMeta,
         size: BlobPreview,
     ) -> Result<PreviewOutcome> {
-        let Some(format) = source_format(meta) else {
+        if !(1..=MAX_SOURCE).contains(&meta.size_bytes)
+            || RasterFormat::from_mime(&meta.mime).is_none()
+        {
             return Ok(PreviewOutcome::Unsupported);
-        };
+        }
         if let Some(hit) = self.lookup(&meta.id, size) {
             return Ok(hit);
         }
@@ -174,7 +176,7 @@ impl PreviewCache {
                     "preview source integrity check failed".to_owned(),
                 ));
             }
-            let outcome = match encode_preview(&bytes, format, size) {
+            let outcome = match encode_preview(&bytes, size) {
                 Some(preview) => PreviewOutcome::Image(preview),
                 None => PreviewOutcome::Unsupported,
             };
@@ -190,30 +192,14 @@ impl PreviewCache {
     }
 }
 
-fn source_format(meta: &BlobMeta) -> Option<ImageFormat> {
-    if !(1..=MAX_SOURCE).contains(&meta.size_bytes) {
-        return None;
-    }
-    let mime = meta.mime.split(';').next()?.trim();
-    match mime.to_ascii_lowercase().as_str() {
-        "image/jpeg" => Some(ImageFormat::Jpeg),
-        "image/png" => Some(ImageFormat::Png),
-        "image/webp" => Some(ImageFormat::WebP),
-        _ => None,
-    }
-}
-
-fn encode_preview(bytes: &[u8], format: ImageFormat, size: BlobPreview) -> Option<EncodedPreview> {
-    let mut decoder = DECODE_BUDGET.open(bytes, format, AnimationPolicy::Skip)?;
-    let (width, height) = decoder.dimensions();
-    let orientation = decoder.orientation().ok()?;
-    let mut image = DynamicImage::from_decoder(decoder).ok()?;
-    let edge = size.max_edge();
-    if width.max(height) > edge {
-        image = image.thumbnail(edge, edge);
-    }
-    image.apply_orientation(orientation);
-
+fn encode_preview(bytes: &[u8], size: BlobPreview) -> Option<EncodedPreview> {
+    let mut image = DECODE_BUDGET
+        .decode(
+            bytes,
+            AnimationPolicy::Skip,
+            Resize::Thumbnail(size.max_edge()),
+        )?
+        .pixels;
     let mut encoded = Vec::new();
     if image.color().has_alpha() {
         image = DynamicImage::ImageRgba8(image.into_rgba8());

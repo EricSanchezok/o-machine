@@ -422,6 +422,111 @@ async fn store_blob(
 }
 
 #[tokio::test]
+async fn camera_stills_use_only_model_supported_outputs_and_cache_by_capability() -> TestResult {
+    let blobs = InMemoryBlobStore::new();
+    let photo = include_bytes!("../../../raster/tests/fixtures/photo.heic");
+    let id = store_blob(&blobs, "image/heic", "photo.heic", photo.to_vec()).await?;
+    let items = vec![EventKind::User {
+        parts: vec![Part::blob(
+            id.clone(),
+            "image/heic",
+            Some("photo.heic".to_owned()),
+        )],
+    }];
+    let EventKind::User { parts } = &items[0] else {
+        return Err("missing parts".into());
+    };
+    let cache = CompiledMediaCache::default();
+    for protocol in [
+        WireProtocol::OpenAiChat,
+        WireProtocol::OpenAiResponses,
+        WireProtocol::Anthropic,
+        WireProtocol::Gemini,
+    ] {
+        for target in ["image/jpeg", "image/png", "text/plain"] {
+            let mut model = vision_pdf_spec();
+            model.supported_mimes = vec![target.to_owned()];
+            let plan = compile_request_media(
+                &items,
+                &blobs,
+                &model,
+                protocol,
+                &MediaPolicy::default(),
+                &cache,
+            )
+            .await?;
+            let resolved = plan.resolve_parts(0, parts);
+            if target == "text/plain" {
+                assert!(matches!(resolved.as_slice(), [ResolvedPart::Text(_)]));
+                continue;
+            }
+            let Some(ResolvedPart::Binary {
+                mime,
+                bytes,
+                id: actual,
+                ..
+            }) = resolved.last()
+            else {
+                return Err(format!("missing {target} for {protocol:?}").into());
+            };
+            assert_eq!(actual, &id);
+            assert_eq!(mime, target);
+            assert_eq!(image::guess_format(bytes)?.to_mime_type(), target);
+            assert_eq!(image::load_from_memory(bytes)?.width(), 640);
+        }
+    }
+    assert_eq!(blobs.get(&id).await?.bytes.as_ref(), photo);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_transparent_tool_image_keeps_alpha_unless_the_model_requires_jpeg() -> TestResult {
+    let blobs = InMemoryBlobStore::new();
+    let avif = include_bytes!("../../../raster/tests/fixtures/alpha.avif");
+    let id = store_blob(&blobs, "image/avif", "tool.avif", avif.to_vec()).await?;
+    let parts = vec![Part::blob(id, "image/avif", None)];
+    let items = [EventKind::CapabilityResult {
+        call_id: "chart".to_owned(),
+        parts: parts.clone(),
+        is_error: false,
+    }];
+    let cache = CompiledMediaCache::default();
+    // Both profiles accept JPEG, so a cache keyed by JPEG alone would leak
+    // the flattened result to a model that can preserve transparency.
+    for (accept, expected) in [
+        ("image/jpeg", "image/jpeg"),
+        ("image/*", "image/png"),
+        ("image/jpeg", "image/jpeg"),
+    ] {
+        let mut model = vision_pdf_spec();
+        model.supported_mimes = vec![accept.to_owned()];
+        let plan = compile_request_media(
+            &items,
+            &blobs,
+            &model,
+            WireProtocol::OpenAiChat,
+            &MediaPolicy::default(),
+            &cache,
+        )
+        .await?;
+        let resolved = plan.resolve_parts(0, &parts);
+        let Some(ResolvedPart::Binary { mime, bytes, .. }) = resolved.last() else {
+            return Err("missing tool image".into());
+        };
+        assert_eq!(mime, expected);
+        let pixels = image::load_from_memory(bytes)?.into_rgba8();
+        let right = pixels.get_pixel(54, 20).0;
+        if expected == "image/png" {
+            assert!((60..=68).contains(&right[3]) && right[0] < 20);
+        } else {
+            assert_eq!(right[3], 255);
+            assert!(right[0] > 170 && right[2] > 220);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn validates_pdf_pages_encryption_and_enforces_reverse_order_request_budget() -> TestResult {
     let blobs = InMemoryBlobStore::new();
     let ok_pdf = store_blob(&blobs, "application/pdf", "ok.pdf", make_valid_pdf(2)?).await?;

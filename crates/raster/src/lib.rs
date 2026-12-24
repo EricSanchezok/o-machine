@@ -2,16 +2,39 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Decode admission shared by the server and companion apps. Callers own
-//! source byte limits, scheduling, resizing, encoding and fallback behavior.
+//! Bounded raster decoding shared by the server and companion apps. Consumers
+//! own source byte limits, scheduling, target geometry, encoding and fallback.
 
+mod format;
+mod heif;
 mod webp;
 
 use std::io::Cursor;
 
 use image::codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder};
-use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{
+    DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, imageops::FilterType,
+    metadata::Orientation,
+};
 use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
+
+pub use format::RasterFormat;
+
+/// Fit within the given longest edge without upscaling. The filter applies
+/// to conventional rasters. HEIF uses the codec's integrated area reduction
+/// so tiled photos can be decoded without allocating the whole canvas.
+#[derive(Clone, Copy)]
+pub enum Resize {
+    Thumbnail(u32),
+    Lanczos3(u32),
+}
+
+pub struct DecodedImage {
+    pub pixels: DynamicImage,
+    /// Set only when the original can represent the same upright frame at
+    /// the requested size. The consumer still chooses its output formats.
+    pub passthrough_format: Option<RasterFormat>,
+}
 
 /// Pixel output and codec working space have different costs. Enforce
 /// both before requesting metadata or allocating a full image.
@@ -33,6 +56,53 @@ pub enum AnimationPolicy {
 }
 
 impl DecodeBudget {
+    /// Decode the actual bytes, never a filename or a provider's MIME hint.
+    pub fn decode(
+        self,
+        bytes: &[u8],
+        animation: AnimationPolicy,
+        resize: Resize,
+    ) -> Option<DecodedImage> {
+        let edge = match resize {
+            Resize::Thumbnail(edge) | Resize::Lanczos3(edge) => edge,
+        }
+        .min(self.max_edge);
+        if edge == 0 {
+            return None;
+        }
+        let format = RasterFormat::detect(bytes)?;
+        let codec = match format {
+            RasterFormat::Heic | RasterFormat::Heif | RasterFormat::Avif => {
+                return Some(DecodedImage {
+                    pixels: heif::decode(bytes, self, edge)?,
+                    passthrough_format: None,
+                });
+            }
+            RasterFormat::Jpeg => ImageFormat::Jpeg,
+            RasterFormat::Png => ImageFormat::Png,
+            RasterFormat::WebP => ImageFormat::WebP,
+            RasterFormat::Bmp => ImageFormat::Bmp,
+            RasterFormat::Gif => ImageFormat::Gif,
+        };
+        let mut decoder = self.open(bytes, codec, animation)?;
+        let orientation = decoder.orientation().ok()?;
+        let (width, height) = decoder.dimensions();
+        let mut pixels = DynamicImage::from_decoder(decoder).ok()?;
+        let downscale = width.max(height) > edge;
+        if downscale {
+            pixels = match resize {
+                Resize::Thumbnail(_) => pixels.thumbnail(edge, edge),
+                Resize::Lanczos3(_) => pixels.resize(edge, edge, FilterType::Lanczos3),
+            };
+        }
+        pixels.apply_orientation(orientation);
+        Some(DecodedImage {
+            pixels,
+            passthrough_format: (!downscale && orientation == Orientation::NoTransforms)
+                .then_some(format),
+        })
+    }
+
     /// Inspect a source under bounded metadata, dimension and output budgets.
     /// On rejection callers can still offer the unmodified file.
     pub fn open<'a>(

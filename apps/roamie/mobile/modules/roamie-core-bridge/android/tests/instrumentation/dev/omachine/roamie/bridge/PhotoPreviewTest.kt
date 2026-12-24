@@ -13,6 +13,7 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.runBlocking
 import uniffi.o_machine_roamie_ffi.FileExport
 import uniffi.o_machine_roamie_ffi.fileExport
 import org.junit.After
@@ -52,7 +53,7 @@ class PhotoPreviewTest {
         return file
     }
 
-    private fun rejected(action: () -> Unit) {
+    private inline fun rejected(action: () -> Unit) {
         try {
             action()
             fail("Unexpected attachment acceptance")
@@ -61,7 +62,59 @@ class PhotoPreviewTest {
         }
     }
 
-    @Test fun previewUsesDecodedTypeAndKeepsOriginalExportBytes() {
+    @Test fun cameraUsesPrivateBytesForDraftThumbnailAndOriginalSend() = runBlocking {
+        val media = PrivateMedia(context)
+        val fixtures = InstrumentationRegistry.getInstrumentation().context.assets
+        for ((name, mime, width) in listOf(
+            Triple("photo.heic", "image/heic", 384),
+            Triple("alpha.avif", "image/avif", 64),
+        )) {
+            val bytes = fixtures.open(name).use { it.readBytes() }
+            val capture = File(root, "camera.jpg").apply { writeBytes(bytes) }
+            val imported = media.importCamera(capture)
+            val id = imported.getValue("id") as String
+            try {
+                capture.writeBytes(byteArrayOf(0))
+                assertEquals(mime, imported["mime"])
+                assertEquals("photo." + name.substringAfterLast('.'), imported["name"])
+                assertEquals(false, imported["photo"])
+                val preview = requireNotNull(media.thumbnail(id))
+                val image = requireNotNull(BitmapFactory.decodeByteArray(preview, 0, preview.size))
+                assertEquals(width, image.width)
+                image.recycle()
+                for (original in listOf(false, true)) {
+                    val staged = media.stage(listOf(id), "1", original).single()
+                    assertEquals(mime, staged.mime)
+                    assertArrayEquals(bytes, staged.content)
+                }
+            } finally {
+                media.release(id)
+            }
+        }
+    }
+
+    @Test fun originalsStayViewableAndKeepTheirEncodingAcrossAndroidVersions() = runBlocking {
+        for ((name, mime, width) in listOf(
+            Triple("photo.heic", "image/heic", 640),
+            Triple("alpha.avif", "image/avif", 64),
+        )) {
+            val content = context.assets.open(name).use { it.readBytes() }
+            val input = File(root, "picked.tmp").apply { writeBytes(content) }
+            val verified = OriginalFile(input, "image/jpeg").verifyImage()
+            assertEquals(mime, verified.mime)
+            assertEquals(name.substringAfterLast('.'), verified.file.extension)
+            assertArrayEquals(content, verified.file.readBytes())
+            val image = verified.decode()
+            try {
+                assertEquals(width, image.width)
+                assertTrue(Color.red(image.getPixel(width / 4, 8)) > 200)
+            } finally {
+                image.recycle()
+            }
+        }
+    }
+
+    @Test fun previewUsesDecodedTypeAndKeepsOriginalExportBytes() = runBlocking {
         val source = picture("camera.jpg", 4096, 32, Bitmap.CompressFormat.PNG)
         val original = source.readBytes()
         val verified = OriginalFile(source, "image/jpeg").verifyImage()
@@ -74,7 +127,7 @@ class PhotoPreviewTest {
         assertArrayEquals(original, verified.file.readBytes())
     }
 
-    @Test fun displayFollowsCameraOrientation() {
+    @Test fun displayFollowsCameraOrientation() = runBlocking {
         val source = picture("camera.jpg", 16, 48, Bitmap.CompressFormat.JPEG)
         ExifInterface(source.path).apply {
             setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_ROTATE_90.toString())
@@ -116,7 +169,7 @@ class PhotoPreviewTest {
         }
     }
 
-    @Test fun reflectedCameraImagePreservesCornerOrderAndExportBytes() {
+    @Test fun reflectedCameraImagePreservesCornerOrderAndExportBytes() = runBlocking {
         val source = File(root, "mirrored.jpg")
         val bitmap = Bitmap.createBitmap(32, 64, Bitmap.Config.ARGB_8888)
         try {
@@ -146,7 +199,7 @@ class PhotoPreviewTest {
         }
     }
 
-    @Test fun malformedAndOversizedInputsCannotBecomePreviewImages() {
+    @Test fun malformedAndOversizedInputsCannotBecomePreviewImages() = runBlocking {
         val invalid = File(root, "claim.png").apply { writeText("This is not an image") }
         rejected { OriginalFile(invalid, "image/png").verifyImage() }
         val tooWide = picture("line.png", 65537, 1, Bitmap.CompressFormat.PNG)
@@ -155,7 +208,7 @@ class PhotoPreviewTest {
         rejected { OriginalFile(tiny, "application/octet-stream").verifyImage() }
     }
 
-    @Test fun saveRequiresAnExternalDocumentWithWritePermission() {
+    @Test fun saveRequiresAnExternalDocumentWithWritePermission() = runBlocking {
         val source = picture("source.png", 4, 4, Bitmap.CompressFormat.PNG)
         val photo = OriginalFile(source, "image/png").verifyImage()
         val existing = File(root, "existing.txt").apply { writeText("Keep this file") }

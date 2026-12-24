@@ -21,6 +21,7 @@ use kernel::store::BlobStore;
 use proto::event::{EventKind, Part};
 use proto::oracle::MediaPolicy;
 use proto::{BlobId, Bytes};
+use raster::RasterFormat;
 
 pub use cache::{
     CompiledMediaCache, DEFAULT_MEDIA_CACHE_MAX_BYTES, DEFAULT_MEDIA_CACHE_MAX_ENTRIES,
@@ -122,42 +123,23 @@ pub const fn protocol_default_max_image_edge(protocol: WireProtocol) -> u32 {
     }
 }
 
-/// Returns `true` when `protocol` accepts inline payloads of `mime` (including transcodable
-/// `image/bmp` and the common `image/jpg` alias).
+/// Source formats that can be compiled for this protocol. Only standard
+/// wire formats can leave the image compiler, even for wildcard models.
 #[must_use]
 pub fn protocol_supports_inline_mime(protocol: WireProtocol, mime: &str) -> bool {
     let lower = normalize_mime_essence(mime);
+    if RasterFormat::from_mime(&lower).is_some() || lower == "application/pdf" {
+        return true;
+    }
     match protocol {
         WireProtocol::OpenAiChat => {
-            matches!(
-                lower.as_str(),
-                "image/png"
-                    | "image/jpeg"
-                    | "image/webp"
-                    | "image/gif"
-                    | "image/bmp"
-                    | "application/pdf"
-                    | "audio/wav"
-                    | "audio/mp3"
-                    | "audio/mpeg"
-            )
+            matches!(lower.as_str(), "audio/wav" | "audio/mp3" | "audio/mpeg")
         }
-        WireProtocol::OpenAiResponses | WireProtocol::Anthropic => {
-            matches!(
-                lower.as_str(),
-                "image/png"
-                    | "image/jpeg"
-                    | "image/webp"
-                    | "image/gif"
-                    | "image/bmp"
-                    | "application/pdf"
-            )
-        }
+        WireProtocol::OpenAiResponses | WireProtocol::Anthropic => false,
         WireProtocol::Gemini => {
             lower.starts_with("image/")
                 || lower.starts_with("audio/")
                 || lower.starts_with("video/")
-                || lower == "application/pdf"
         }
     }
 }
@@ -189,13 +171,21 @@ pub async fn compile_request_media(
     let max_edge_px = policy
         .max_image_edge_px
         .unwrap_or_else(|| protocol_default_max_image_edge(protocol));
-    let allow_jpeg = model_spec.supports_mime("image/jpeg");
+    let image_formats = [
+        RasterFormat::Jpeg,
+        RasterFormat::Png,
+        RasterFormat::WebP,
+        RasterFormat::Gif,
+    ]
+    .into_iter()
+    .filter(|format| model_spec.supports_mime(format.mime()))
+    .collect();
     let profile = MediaCompileKey {
         kind: CompiledMediaKind::Image,
         max_edge_px,
         target_image_bytes: policy.target_image_bytes,
         max_image_bytes: policy.max_image_bytes,
-        allow_jpeg,
+        image_formats,
         max_pdf_bytes: policy.max_pdf_bytes,
         max_pdf_pages: policy.max_pdf_pages,
     };
@@ -226,7 +216,7 @@ pub async fn compile_request_media(
                     model_spec,
                     protocol,
                     policy,
-                    profile,
+                    profile: &profile,
                     cache,
                 },
                 &mut remaining_blobs,
@@ -248,7 +238,7 @@ struct SingleBlobInput<'a> {
     model_spec: &'a ModelSpec,
     protocol: WireProtocol,
     policy: &'a MediaPolicy,
-    profile: MediaCompileKey,
+    profile: &'a MediaCompileKey,
     cache: &'a CompiledMediaCache,
 }
 
@@ -265,7 +255,7 @@ async fn compile_single_blob(
             "not directly viewable on the active provider protocol; inspect with a specialist tool or inform the user that this media format cannot be viewed directly",
         )));
     }
-    if !model_supports_blob_mime(input.model_spec, input.essence) {
+    if !model_supports_source(&input) {
         return Ok(ResolvedPart::Text(format_blob_placeholder(
             input.id,
             input.essence,
@@ -357,11 +347,13 @@ async fn compile_single_blob(
     }
 }
 
-fn model_supports_blob_mime(model_spec: &ModelSpec, essence: &str) -> bool {
-    if essence == "image/bmp" {
-        return model_spec.supports_mime("image/jpeg") || model_spec.supports_mime("image/png");
+fn model_supports_source(input: &SingleBlobInput<'_>) -> bool {
+    if let Some(source) = RasterFormat::from_mime(input.essence) {
+        return input.profile.image_formats.iter().any(|&target| {
+            target == source || matches!(target, RasterFormat::Jpeg | RasterFormat::Png)
+        });
     }
-    model_spec.supports_mime(essence)
+    input.model_spec.supports_mime(input.essence)
 }
 
 fn preflight_size_gate(
@@ -407,7 +399,7 @@ async fn load_and_compile_asset(
     let is_pdf = input.essence == "application/pdf";
 
     if is_image || is_pdf {
-        let mut profile = input.profile;
+        let mut profile = input.profile.clone();
         profile.kind = if is_pdf {
             CompiledMediaKind::Pdf
         } else {
@@ -428,13 +420,12 @@ async fn load_and_compile_asset(
         };
 
         let policy = *input.policy;
-        let declared_mime = input.essence.to_owned();
         let max_edge_px = input.profile.max_edge_px;
-        let allow_jpeg = input.profile.allow_jpeg;
+        let image_formats = input.profile.image_formats.clone();
 
         let compiled = tokio::task::spawn_blocking(move || {
             if is_image {
-                compile_image(raw, &declared_mime, max_edge_px, allow_jpeg, &policy)
+                compile_image(raw, max_edge_px, &image_formats, &policy)
             } else {
                 validate_pdf(raw, &policy)
             }

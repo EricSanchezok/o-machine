@@ -152,7 +152,7 @@ adb -s "$serial" install -r modules/roamie-core-bridge/android/build/outputs/apk
 adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.RuntimeStartupTest dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-Run the [native photo tests](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/PhotoPreviewTest.kt) with the same test APK. They create their own images, check orientation and original bytes, reject invalid or oversized images, and verify that a save destination needs an external write grant.
+Run the [native photo tests](modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/PhotoPreviewTest.kt) with the same test APK on the oldest supported Android version and a current version. They use synthetic images and [encoded stills](../../../crates/raster/tests/unit/stills.rs) to check camera type correction, draft thumbnails, orientation, compatibility decoding, original bytes, invalid inputs, size limits and external save grants.
 
 ```sh
 adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.PhotoPreviewTest dev.omachine.roamie.bridge.test/androidx.test.runner.AndroidJUnitRunner

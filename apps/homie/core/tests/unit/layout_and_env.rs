@@ -164,6 +164,12 @@ fn prune_blob_cache_dir_evicts_oldest_buckets_by_count_and_bytes() -> crate::Tes
 
 #[test]
 fn sanitize_download_filename_strips_traversal_and_infers_mime_extensions() {
+    for extension in ["heic", "heif", "avif"] {
+        assert_eq!(
+            sanitize_download_filename(None, Some(&format!("image/{extension}"))),
+            format!("attachment.{extension}")
+        );
+    }
     assert_eq!(
         sanitize_download_filename(
             Some("../../welding-robot-brief.md"),

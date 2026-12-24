@@ -71,12 +71,136 @@ async fn visible_photos_fill_the_cache_once_then_render_offline() -> TestResult 
 }
 
 #[tokio::test]
+async fn camera_stills_work_in_drafts_the_library_and_offline_without_optimizing_the_original()
+-> TestResult {
+    let bytes = include_bytes!("../../../../../../crates/raster/tests/fixtures/photo.heic");
+    with_responses(async |connected| {
+        let id = connected
+            .admin
+            .blobs()
+            .upload(BlobData::new(
+                "image/heif",
+                Some("phone.heif".into()),
+                bytes.to_vec(),
+            ))
+            .await?
+            .id;
+        let session = &connected.session;
+        let path = format!("{PATH_BLOBS}/{id}");
+        connected.next_reply(&path, Reply::Forward)?;
+        connected.next_reply(&path, Reply::Reject(StatusCode::FORBIDDEN))?;
+        let tile = session
+            .derived_photo_thumbnail(id.clone())
+            .await?
+            .ok_or("missing library tile")?;
+        assert_eq!(image::load_from_memory(&tile)?.width(), 384);
+        // The request following HEAD must use the thumbnail route, never an original read.
+        assert!(session.media(id.clone()).await.is_err());
+        let viewer = session
+            .viewer_photo_preview(id.clone())
+            .await?
+            .ok_or("missing large preview")?;
+        assert_eq!(image::load_from_memory(&viewer)?.width(), 640);
+        assert_eq!(session.media(id.clone()).await?, bytes.as_slice());
+        let mut offline = host();
+        offline.network = NetworkState::Offline;
+        connected.runtime.update_host(offline).await?;
+        let local = connected.runtime.current_session().ok_or("lost session")?;
+        assert_eq!(local.cached_photo_thumbnail(id.clone()).await?, Some(tile));
+        assert_eq!(local.viewer_photo_preview(id).await?, Some(viewer));
+        Ok(())
+    })
+    .await?;
+    let draft = o_machine_roamie_core::runtime::photo_thumbnail(bytes.to_vec())
+        .await?
+        .ok_or("missing draft")?;
+    assert_eq!(image::load_from_memory(&draft)?.width(), 384);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cached_camera_original_can_fill_both_sizes_after_disconnect() -> TestResult {
+    with_responses(async |connected| {
+        let bytes = include_bytes!("../../../../../../crates/raster/tests/fixtures/photo.heic");
+        let id = connected
+            .admin
+            .blobs()
+            .upload(BlobData::new(
+                "image/jpeg",
+                Some("old.jpg".into()),
+                bytes.to_vec(),
+            ))
+            .await?
+            .id;
+        connected.session.media(id.clone()).await?;
+        let mut offline = host();
+        offline.network = NetworkState::Offline;
+        connected.runtime.update_host(offline).await?;
+        let local = connected.runtime.current_session().ok_or("lost session")?;
+        let tile = local
+            .cached_photo_thumbnail(id.clone())
+            .await?
+            .ok_or("offline tile")?;
+        let viewer = local
+            .viewer_photo_preview(id.clone())
+            .await?
+            .ok_or("offline viewer")?;
+        assert_eq!(image::load_from_memory(&tile)?.width(), 384);
+        assert_eq!(image::load_from_memory(&viewer)?.width(), 640);
+        assert_eq!(local.media(id).await?, bytes.as_slice());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn local_decode_budget_cannot_hide_an_available_server_thumbnail() -> TestResult {
+    with_responses(async |connected| {
+        // cjpeg -progressive on a solid 2304 x 1920 RGB PPM. Coefficients
+        // and pixels cost 67.5 MiB, between the mobile and gateway budgets.
+        let bytes = include_bytes!("../../fixtures/progressive-photo.jpg");
+        let id = connected
+            .admin
+            .blobs()
+            .upload(BlobData::new("image/jpeg", None, bytes.to_vec()))
+            .await?
+            .id;
+        let session = &connected.session;
+        session.media(id.clone()).await?;
+        assert_eq!(session.cached_photo_thumbnail(id.clone()).await?, None);
+        let path = format!("{PATH_BLOBS}/{id}");
+        connected.next_reply(&path, Reply::LegacyHead)?;
+        connected.next_reply(&path, Reply::Reject(StatusCode::FORBIDDEN))?;
+        assert_eq!(session.visible_photo_thumbnail(id.clone()).await?, None);
+        // No repeated download of the original, even for a visible timeline row.
+        assert_eq!(
+            session.derived_photo_thumbnail(id.clone()).await,
+            Err(RuntimeError::PermissionDenied)
+        );
+        let tile = session
+            .derived_photo_thumbnail(id.clone())
+            .await?
+            .ok_or("missing online preview")?;
+        assert_eq!(image::load_from_memory(&tile)?.width(), 384);
+        assert_eq!(
+            session.cached_photo_thumbnail(id.clone()).await?,
+            Some(tile)
+        );
+        assert_eq!(session.media(id).await?, bytes.as_slice());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn automatic_previews_skip_empty_non_image_and_oversized_sources_before_any_range()
 -> TestResult {
     with_responses(async |connected| {
         for (mime, length) in [
             ("image/png", 0),
             ("application/octet-stream", 32),
+            ("image/heic", 33),
+            ("image/avif", 34),
             ("image/png", 8 * 1024 * 1024 + 1),
         ] {
             let id = connected

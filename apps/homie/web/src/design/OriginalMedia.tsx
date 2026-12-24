@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { refreshPresignedBlobUrl } from '@/design/attachmentPreview';
 
 interface OriginalMediaProps {
@@ -8,6 +8,7 @@ interface OriginalMediaProps {
   kind: 'image' | 'video';
   name: string;
   className: string;
+  onUnavailable?: () => void;
 }
 
 /** Only videos and explicit original opens need a full-file URL. Renew once per source. */
@@ -18,10 +19,16 @@ export function OriginalMedia({
   kind,
   name,
   className,
+  onUnavailable,
 }: OriginalMediaProps) {
   const [refresh, setRefresh] = useState(!initialSrc);
   const [renewed, setRenewed] = useState<string>();
   const [failed, setFailed] = useState(false);
+
+  const reportFailure = useCallback(() => {
+    setFailed(true);
+    onUnavailable?.();
+  }, [onUnavailable]);
 
   useEffect(() => {
     if (!refresh) return;
@@ -29,15 +36,15 @@ export function OriginalMedia({
     void refreshPresignedBlobUrl(session, blobId, initialSrc).then((url) => {
       if (!current) return;
       if (url) setRenewed(url);
-      else setFailed(true);
+      else reportFailure();
     });
     return () => {
       current = false;
     };
-  }, [session, blobId, initialSrc, refresh]);
+  }, [session, blobId, initialSrc, refresh, reportFailure]);
 
   function handleError() {
-    if (refresh) setFailed(true);
+    if (refresh) reportFailure();
     else setRefresh(true);
   }
 

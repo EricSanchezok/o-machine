@@ -69,6 +69,53 @@ async fn authorized_previews_are_bounded_and_never_replace_the_original() -> Tes
 }
 
 #[tokio::test]
+async fn camera_stills_keep_original_bytes_and_publish_standard_renditions() -> TestResult {
+    let rig = GatewayTestRig::start().await?;
+    let client = rig.client(TOKEN_CONTROL)?;
+    let api = client.blobs();
+    let photo = include_bytes!("../../../raster/tests/fixtures/photo.heic").as_slice();
+    let avif = include_bytes!("../../../raster/tests/fixtures/alpha.avif").as_slice();
+    for (mime, data, expected, edge) in [
+        ("image/heic", photo, "image/jpeg", 384),
+        ("image/avif", avif, "image/png", 64),
+    ] {
+        let id = api
+            .upload(BlobData::new(mime, None, data.to_vec()))
+            .await?
+            .id;
+        let preview = api
+            .download_preview(&id, BlobPreview::Thumbnail)
+            .await?
+            .ok_or("missing camera thumbnail")?;
+        assert_eq!(preview.mime, expected);
+        let pixels = image::load_from_memory(&preview.bytes)?.into_rgba8();
+        assert_eq!(pixels.width(), edge);
+        assert!(pixels.get_pixel(0, 0)[0] > 220);
+        let right = pixels.get_pixel(edge - 1, 0);
+        assert!(right[2] > 220);
+        assert_eq!(right[3] < 100, mime == "image/avif");
+        assert_eq!(api.download(&id).await?.bytes.as_ref(), data);
+    }
+    // Some camera intents label their output JPEG regardless of the returned bytes.
+    let source = include_bytes!("../../../raster/tests/fixtures/large.heic");
+    let id = api
+        .upload(BlobData::new(
+            "image/jpeg",
+            Some("photo.jpg".into()),
+            source.to_vec(),
+        ))
+        .await?
+        .id;
+    let preview = api
+        .download_preview(&id, BlobPreview::Viewer)
+        .await?
+        .ok_or("missing viewer image")?;
+    let image = image::load_from_memory(&preview.bytes)?;
+    assert_eq!((image.width(), image.height()), (1280, 960));
+    Ok(())
+}
+
+#[tokio::test]
 async fn unsupported_and_malformed_images_offer_no_implicit_original() -> TestResult {
     let rig = GatewayTestRig::start().await?;
     let client = rig.client(TOKEN_CONTROL)?;

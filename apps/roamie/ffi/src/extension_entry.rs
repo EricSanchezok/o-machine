@@ -13,6 +13,28 @@ use crate::{
 use o_machine_roamie_core::{contract::machine, runtime};
 use zeroize::Zeroizing;
 
+/// Import metadata only. The prefix never authorizes decoding or export.
+#[derive(uniffi::Record)]
+pub struct ImageFileType {
+    pub mime: String,
+    pub suffix: String,
+}
+
+/// Detect the encoding before showing a camera or provider file in a draft.
+/// Native callers pass the first 32 bytes of their private copy.
+#[uniffi::export]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "UniFFI maps owned bytes to Kotlin ByteArray and Swift Data, like the other photo entry points."
+)]
+pub fn detect_image_type(prefix: Vec<u8>) -> Option<ImageFileType> {
+    let format = raster::RasterFormat::detect(&prefix)?;
+    Some(ImageFileType {
+        mime: format.mime().to_owned(),
+        suffix: format.extension().to_owned(),
+    })
+}
+
 #[uniffi::export]
 pub fn preview_pairing(uri: String, now_ms: i64) -> Result<PairingPreview, BridgeError> {
     let preview = machine::PairingPreview::from_uri(&Zeroizing::new(uri), now_ms)?;
@@ -25,6 +47,11 @@ pub fn preview_pairing(uri: String, now_ms: i64) -> Result<PairingPreview, Bridg
 #[uniffi::export]
 pub async fn photo_thumbnail(bytes: Vec<u8>) -> Result<Option<Vec<u8>>, BridgeError> {
     execute(async move { runtime::photo_thumbnail(bytes).await }).await
+}
+
+#[uniffi::export]
+pub async fn preview_original_photo(bytes: Vec<u8>) -> Result<Option<Vec<u8>>, BridgeError> {
+    execute(async move { runtime::preview_original_photo(bytes).await }).await
 }
 
 #[uniffi::export]

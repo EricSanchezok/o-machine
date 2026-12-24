@@ -25,6 +25,9 @@ use sdk::OMachineClient;
 use std::sync::Arc;
 use tokio::time::Instant;
 
+/// Bound the in-memory copy retained by uploads, viewer transfers and legacy photo requests.
+pub(super) const MAX_CACHED_ORIGINAL_BYTES: usize = 8 * 1024 * 1024;
+
 /// The SDK places the ID directly into the request path.
 pub(super) fn validate_blob_path(id: &BlobId) -> RuntimeResult<()> {
     if matches!(id.as_str(), "." | "..")
@@ -82,9 +85,8 @@ pub(super) async fn upload_verified(
     .await
     .map_err(|_| RuntimeError::RuntimeUnavailable)??;
     let expected = body.bytes.len();
-    let photo = (expected <= super::image_compress::MAX_THUMBNAIL_SOURCE
-        && body.mime.starts_with("image/"))
-    .then(|| body.bytes.clone());
+    let photo = (expected <= MAX_CACHED_ORIGINAL_BYTES && body.mime.starts_with("image/"))
+        .then(|| body.bytes.clone());
     let receipt = client.blobs().upload_with_progress(body, progress).await?;
     if receipt.id != expected_id
         || usize::try_from(receipt.size_bytes).ok() != Some(expected)

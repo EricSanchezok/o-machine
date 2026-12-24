@@ -4,6 +4,8 @@
 
 //! Regression tests exercise admission before allocating a frame.
 
+mod stills;
+
 use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat};

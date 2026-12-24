@@ -81,14 +81,21 @@ internal class PrivateMedia(private val context: Context) {
     private fun importAndRegister(
         input: InputStream,
         remaining: Long,
-        mime: String,
-        name: String,
-        photo: Boolean,
+        allowPhotoOptimization: Boolean,
+        declaredMime: String? = null,
+        displayName: String? = null,
     ): Pair<Map<String, Any>, Long> {
         val file = newImport("picked-", ".bin", directory)
         try {
             val length = copyAttachment(input, file, remaining)
-            val entry = Entry(file, length, mime, name, photo && isOptimizablePhoto(mime))
+            // A camera may encode HEIF even when its output URI ends in .jpg.
+            // Inspect the immutable copy after the provider has finished.
+            val inspect = declaredMime == null || declaredMime.startsWith("image/") ||
+                declaredMime == "application/octet-stream"
+            val detected = if (inspect) file.imageTypeHint() else null
+            val mime = detected?.mime ?: declaredMime ?: throw HostFailure("invalid_attachment")
+            val name = displayName ?: detected?.let { "photo.${it.suffix}" } ?: throw HostFailure("invalid_attachment")
+            val entry = Entry(file, length, mime, name, allowPhotoOptimization && isOptimizablePhoto(mime))
             return register(entry) to length
         } catch (failure: Exception) {
             file.delete()
@@ -106,7 +113,9 @@ internal class PrivateMedia(private val context: Context) {
     }
 
     fun importCamera(capture: File): Map<String, Any> =
-        capture.inputStream().use { importAndRegister(it, MAX_IMPORT_BYTES, "image/jpeg", "photo.jpg", true).first }
+        capture.inputStream().use {
+            importAndRegister(it, MAX_IMPORT_BYTES, allowPhotoOptimization = true).first
+        }
 
     fun importDocuments(sources: List<Uri>, allowPhotoOptimization: Boolean): List<Map<String, Any>> {
         if (sources.size > MAX_PARTS) throw HostFailure("media_too_large")
@@ -125,9 +134,9 @@ internal class PrivateMedia(private val context: Context) {
                     importAndRegister(
                         it,
                         remaining,
-                        mime,
-                        mediaDisplayName(name),
-                        allowPhotoOptimization && isOptimizablePhoto(mime),
+                        allowPhotoOptimization,
+                        declaredMime = mime,
+                        displayName = mediaDisplayName(name),
                     )
                 }
                 imported.add(display)
@@ -151,7 +160,7 @@ internal class PrivateMedia(private val context: Context) {
     // Read one selected file at a time. Originals never cross into JavaScript.
     suspend fun thumbnail(id: String): ByteArray? = thumbnailRead.withLock {
         val entry = entries[id] ?: return@withLock null
-        if (!entry.mime.startsWith("image/") || entry.bytes !in 1..8L * 1024 * 1024) {
+        if (!entry.mime.startsWith("image/") || entry.bytes !in 1..MAX_LOCAL_PHOTO_BYTES) {
             return@withLock null
         }
         photoThumbnail(entry.read())
@@ -221,7 +230,7 @@ internal class PrivateMedia(private val context: Context) {
             }
             return when (export) {
                 is FileExport.UseType -> OriginalFile(target, export.mime)
-                is FileExport.InspectImage -> verifiedImage(OriginalFile(target, mediaType(type)))
+                is FileExport.InspectImage -> OriginalFile(target, mediaType(type)).verifyImage(::renameProtected)
             }
         } catch (failure: Exception) {
             target.delete()
@@ -232,13 +241,11 @@ internal class PrivateMedia(private val context: Context) {
 
     // Keep renaming the temporary file and moving its cleanup exemption atomic with a sweep.
     @Synchronized
-    private fun verifiedImage(source: OriginalFile): OriginalFile {
-        val image = source.verifyImage()
-        if (image.file != source.file) {
-            protect(image.file)
-            unprotect(source.file)
-        }
-        return image
+    private fun renameProtected(source: File, destination: File): Boolean {
+        if (!source.renameTo(destination)) return false
+        protect(destination)
+        unprotect(source)
+        return true
     }
 
     suspend fun decodeOriginal(
@@ -261,14 +268,14 @@ internal class PrivateMedia(private val context: Context) {
     }
 
     suspend fun open(session: SessionHandle, kind: String, id: String, mime: String, name: String) {
-        val (target, type) = original(session, kind, id, mime, name)
+        val attachment = original(session, kind, id, mime, name)
         try {
-            val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri(target), type)
+            val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri(attachment.file), attachment.mime)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
-            releaseOriginal(target, delete = false)
+            releaseOriginal(attachment.file, delete = false)
         } catch (failure: Exception) {
-            releaseOriginal(target, delete = true)
+            releaseOriginal(attachment.file, delete = true)
             throw failure
         }
     }

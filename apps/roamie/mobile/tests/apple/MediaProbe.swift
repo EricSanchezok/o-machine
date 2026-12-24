@@ -245,10 +245,28 @@ struct MediaProbe {
             CGImageDestinationAddImage(encoder, source, nil)
             if CGImageDestinationFinalize(encoder) {
                 let data = heic as Data
+                let type = detectImageType(prefix: Data(data.prefix(32)))
+                precondition(type?.mime == "image/heic" && type?.suffix == "heic")
+                let draft = try await photoThumbnail(bytes: data)
+                precondition(draft != nil)
                 let actual = try await restarted.makeOriginal(name: "test.heif", mime: "image/heif") { url in
                     try data.write(to: url)
                 }
                 precondition(actual.imageType == .heic && actual.file.pathExtension == "heic")
+                let checked = try await PhotoDecoder.compatibleOriginal(actual.file)
+                let fallback = try await PhotoDecoder.preview(checked.preview)
+                precondition(checked.type == .heic && fallback.width == 1280)
+                let queue = try ShareInbox(root: root.appendingPathComponent("photo-inbox"))
+                let work = try queue.begin()
+                let imported = try ImportedFile.copy(actual.file, to: work, name: "camera.jpg",
+                                                     type: .jpeg, photo: true, remaining: data.count)
+                try queue.publish(ShareContents(text: "", files: [imported], created: Date()), from: work)
+                guard let claim = try queue.claim() else { throw ImportFailure.invalid }
+                let photos = try await restarted.accept(claim)
+                precondition(photos.count == 1 && photos[0].file.mime == "image/heic" && !photos[0].file.photo)
+                let staged = try await restarted.stage([photos[0].id], revision: localIdentifier(), original: false)
+                precondition(staged[0].content == data)
+                await restarted.release(photos[0].id)
                 print("HEIC bytes declared as HEIF retain their decoded type")
             }
         }

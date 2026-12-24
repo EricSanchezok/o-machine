@@ -1233,9 +1233,12 @@ pub fn generate_idempotency_key() -> String {
     format!("homie-{ts}-{suffix:016x}")
 }
 
-/// Detects a canonical IANA MIME type from raw magic bytes via `infer`, refining ZIP/XML
-/// container formats (such as `.docx`/`.xlsx`/`.pptx`/`.svg`) and falling back to extension lookup.
+/// Prefer raster signatures, then general content detection with ZIP/XML
+/// refinement. A suffix is a hint when the bytes do not identify a format.
 pub fn detect_attachment_mime(path: &Path, bytes: &[u8]) -> String {
+    if let Some(format) = raster::RasterFormat::detect(bytes) {
+        return format.mime().to_owned();
+    }
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -1278,12 +1281,10 @@ fn infer_extension_mime(ext: Option<&str>) -> &'static str {
     if let Some(ooxml) = refine_zip_container_mime(ext) {
         return ooxml;
     }
+    if let Some(format) = ext.and_then(raster::RasterFormat::from_extension) {
+        return format.mime();
+    }
     match ext {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("bmp") => "image/bmp",
         Some("svg") => "image/svg+xml",
         Some("pdf") => "application/pdf",
         Some("doc") => "application/msword",

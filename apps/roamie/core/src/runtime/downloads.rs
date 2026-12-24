@@ -5,8 +5,9 @@
 //! Stream directly to the caller with bounded backpressure. Only complete, verified bytes enter the cache.
 
 use super::{
-    RoamieRuntime, RuntimeError, RuntimeResult, SessionHandle, blob::validate_blob_path,
-    control::RequestClass, image_compress::MAX_THUMBNAIL_SOURCE,
+    RoamieRuntime, RuntimeError, RuntimeResult, SessionHandle,
+    blob::{MAX_CACHED_ORIGINAL_BYTES, validate_blob_path},
+    control::RequestClass,
 };
 use crate::storage::{Rendition, StorageError};
 use proto::BlobId;
@@ -144,7 +145,7 @@ impl SessionHandle {
         mut consume: impl FnMut(MediaChunk<'_>) -> std::io::Result<()> + Send,
     ) -> RuntimeResult<()> {
         let _owner = self.download_lock(&id, Rendition::Original).await?;
-        if let Some(cached) = self.cached_original(&id, MAX_THUMBNAIL_SOURCE).await? {
+        if let Some(cached) = self.cached_original(&id, MAX_CACHED_ORIGINAL_BYTES).await? {
             for (index, bytes) in cached.chunks(RANGE_BYTES).enumerate() {
                 consume(MediaChunk {
                     offset: index * RANGE_BYTES,
@@ -167,7 +168,7 @@ impl SessionHandle {
         }
         let mut cache = None;
         self.stream_media(&id, |chunk| {
-            if chunk.offset == 0 && chunk.total_bytes <= MAX_THUMBNAIL_SOURCE {
+            if chunk.offset == 0 && chunk.total_bytes <= MAX_CACHED_ORIGINAL_BYTES {
                 let mut buffer = Vec::new();
                 if buffer.try_reserve_exact(chunk.total_bytes).is_ok() {
                     cache = Some(buffer);
@@ -180,8 +181,7 @@ impl SessionHandle {
         })
         .await?;
         if let Some(bytes) = cache {
-            self.remember_download(id, Rendition::Original, bytes)
-                .await?;
+            self.cache_rendition(id, Rendition::Original, bytes).await?;
         }
         Ok(())
     }
@@ -206,11 +206,10 @@ impl SessionHandle {
             Ok(())
         })
         .await?;
-        self.remember_download(id, Rendition::Original, content)
-            .await
+        self.cache_rendition(id, Rendition::Original, content).await
     }
 
-    async fn remember_download(
+    async fn cache_rendition(
         &self,
         id: BlobId,
         rendition: Rendition,
@@ -218,11 +217,11 @@ impl SessionHandle {
     ) -> RuntimeResult<Vec<u8>> {
         self.call(move |session, resources| {
             let environment = session.stored.chat()?.environment();
-            // Local thumbnails can also be produced from an offline original.
-            if rendition == Rendition::Preview(sdk::BlobPreview::Thumbnail) {
-                environment.require_authenticated()?;
-            } else {
-                environment.require_delivery_connection()?;
+            // Both preview sizes can come from a verified offline original.
+            // The download path itself validates the connection for remote reads.
+            match rendition {
+                Rendition::Preview(_) => environment.require_authenticated()?,
+                Rendition::Original => environment.require_delivery_connection()?,
             }
             if content.len() <= resources.config.media_budget_bytes
                 && let Err(StorageError::PairingRemoved) = resources.store.cache_rendition(
