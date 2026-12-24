@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "gateway"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2246,7 +2246,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "host"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -3141,7 +3141,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3859,7 +3859,7 @@ dependencies = [
 
 [[package]]
 name = "o-machine-homie-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -3891,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "o-machine-homie-desktop"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "host",
  "image",
@@ -4166,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-todo"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "proto",
  "sdk",
@@ -4177,7 +4177,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-ui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -4626,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4800,7 +4800,7 @@ dependencies = [
 
 [[package]]
 name = "raster"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "gif",
  "heifer",
@@ -5189,7 +5189,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sdk"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "gateway",
  "proto",
@@ -5702,7 +5702,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "storage"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "bytes",

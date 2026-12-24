@@ -2,7 +2,7 @@ schema_version = 2
 
 [extension]
 package = "omachine/push"
-version = "0.1.5"
+version = "0.1.6"
 name = "Push Notification Broker"
 description = "Private per-installation mobile notification delivery through a configured relay"
 protocol = "om-ext/1"

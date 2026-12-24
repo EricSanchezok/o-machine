@@ -8,6 +8,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 
 
+
+## [v0.1.6] - 2026-12-24
+
+### Features
+
+- **ui**: draw and explore native visual answers in Homie and Roamie (`cdc241f`)
+- **ui**: delegate visual answers with a session-scoped visualize skill (`57891f7`)
+- **ui**: deliver interactive answers to Homie and Roamie (`d18b394`)
+- **todo**: bind task completions to a reviewed item and revision (`100fb3a`)
+
+### Fixes
+
+- **ui**: meter calculations and preserve interactive answers across reconnects (`721cd5f`)
+- **media**: bound still decoding and preserve original exports across clients (`4257eea`)
+- **media**: render camera stills across previews and model inputs (`9b66d15`)
+
+### Other Changes
+
+- showcase Homie, Roamie and distributed extensions on the homepage (`abc9c78`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.5...v0.1.6
 ## [v0.1.5] - 2026-12-23
 
 ### Features
