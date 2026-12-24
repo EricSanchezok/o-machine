@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by [0051](0051-foreground-contact-actions-and-explicit-conversation-reads.md)
 Class: feature
 
 ## Context and Problem Statement
@@ -31,7 +31,7 @@ O-Machines need a message channel that lets separate machines and authorized loc
 
 The Contact extension uses the existing machine identity and a receiver-verified, single-use invitation redemption to bind each peer's authorized client profile. The Gateway exposes only public signed-envelope ingress, invitation redemption, and a local Contact-client route authenticated by a Contact-only profile credential. It hands ingress to the extension as a typed contract; the extension enforces local relationship policy and persists each message in a bounded SQLite WAL inbox before returning a receipt. The sender persists signed messages to a bounded outbox and retries delivery with increasing backoff until the signed expiry; `message.status` returns only the status owned by the caller's CLI profile.
 
-Each accepted message wakes a persistent Bot bound to its remote machine, authorized remote profile, and thread. The Bot receives only the Contact reply capability by default, with its destination fixed by the extension. A local owner can explicitly add selected capability groups per peer; Memory groups remain unavailable in this phase. Relationship policy changes stop current peer Bots before the next message can spawn a Bot under the new policy. Peer messages and Bot history do not enter Foreground, and the extension has no Memory interface or runtime dependency.
+Each accepted message wakes a persistent Bot bound to its remote machine, authorized remote profile, and thread. The Bot receives only the Contact reply capability by default, with its destination fixed by the extension. A local owner can explicitly add selected capability groups per peer; Memory groups remain unavailable in this phase. Relationship policy changes stop current peer Bots before the next message can spawn a Bot under the new policy. Peer messages and Bot history do not enter Foreground automatically; the explicit bounded-read refinement is recorded in [0051](0051-foreground-contact-actions-and-explicit-conversation-reads.md). The extension has no Memory interface or runtime dependency.
 
 Phase 1 attachments carry bounded inline bytes protected by the message signature and validated by MIME sniffing and size limits. A Contact CLI profile file is created with private directory and file permissions; the O-Machine stores only the credential digest and applies profile operation, contact, and message-rate scopes.
 

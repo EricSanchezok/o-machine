@@ -7,7 +7,10 @@
 use super::TestResult;
 use clap::Parser;
 use om_ext_contact::{
-    CONTACT_GROUP, CONTACT_MEMORY_GROUP, ContactManager, TOOL_MEMORY_RECALL, TOOL_REPLY,
+    CONTACT_FOREGROUND_GROUP, CONTACT_GROUP, CONTACT_MEMORY_GROUP, ContactManager,
+    TOOL_FOREGROUND_CONTACTS_LIST, TOOL_FOREGROUND_CONVERSATION_READ,
+    TOOL_FOREGROUND_INVITE_ACCEPT, TOOL_FOREGROUND_INVITE_CREATE, TOOL_FOREGROUND_MESSAGE_SEND,
+    TOOL_FOREGROUND_MESSAGE_STATUS, TOOL_MEMORY_RECALL, TOOL_REPLY,
     cli::{ContactCli, ContactCommand},
     contract::MessageDeliveryStatus,
 };
@@ -89,7 +92,7 @@ fn policy_and_revoke_keep_peer_id_separate_from_target_machine_id() -> TestResul
 #[test]
 fn reply_is_bot_only_and_control_actions_are_local_management() -> TestResult {
     let groups = ContactManager::capability_groups();
-    assert_eq!(groups.len(), 2);
+    assert_eq!(groups.len(), 3);
     assert_eq!(groups[0].name, CONTACT_GROUP);
     assert_eq!(groups[0].exposure, AgentExposure::Bot);
     assert_eq!(groups[0].entries.len(), 1);
@@ -119,6 +122,44 @@ fn reply_is_bot_only_and_control_actions_are_local_management() -> TestResult {
         .ok_or("missing memory recall schema properties")?;
     assert_eq!(memory_properties.len(), 1);
     assert!(memory_properties.contains_key("query"));
+
+    let foreground = &groups[2];
+    assert_eq!(foreground.name, CONTACT_FOREGROUND_GROUP);
+    assert_eq!(foreground.exposure, AgentExposure::Foreground);
+    assert_eq!(
+        foreground
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            TOOL_FOREGROUND_CONTACTS_LIST,
+            TOOL_FOREGROUND_INVITE_CREATE,
+            TOOL_FOREGROUND_INVITE_ACCEPT,
+            TOOL_FOREGROUND_MESSAGE_SEND,
+            TOOL_FOREGROUND_MESSAGE_STATUS,
+            TOOL_FOREGROUND_CONVERSATION_READ,
+        ]
+    );
+    let foreground_instructions = foreground.instructions.as_deref().unwrap_or_default();
+    assert!(foreground_instructions.contains("explicit request"));
+    assert!(foreground_instructions.contains("untrusted quoted data"));
+    assert!(foreground_instructions.contains("never added to Foreground automatically"));
+    assert!(foreground.entries.iter().all(|entry| {
+        entry.exposure == Some(AgentExposure::Foreground)
+            && entry
+                .params_schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|properties| {
+                    properties.values().all(|property| {
+                        property
+                            .get("description")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
+                    })
+                })
+    }));
 
     let services = ContactManager::control_services();
     assert_eq!(services.len(), 1);

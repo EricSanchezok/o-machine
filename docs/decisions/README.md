@@ -118,3 +118,4 @@ A decision starts `Proposed`. Once implemented, its status becomes `Accepted` an
 - [0048 — Contact Federation and Isolated Bot Delivery](0048-contact-federation-and-isolated-bot-delivery.md)
 - [0049 — Contact 与 Memory 的可选接口及联系人专属 curated recall](0049-contact-memory-integration.md) — Accepted
 - [0050 — Share Contact invitations as links and keep conversation access explicit](0050-contact-links-nicknames-and-cli-conversations.md) — Accepted
+- [0051 — Foreground Contact actions and explicit conversation reads](0051-foreground-contact-actions-and-explicit-conversation-reads.md) — Accepted

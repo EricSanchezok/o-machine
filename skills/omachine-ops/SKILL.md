@@ -1,7 +1,7 @@
 ---
 name: omachine-ops
 version: 1.0.0
-description: "Use for day-2 O-Machine operations via `om` / `oms`: managing LLM providers, failover routes, and 4-slot config; installing/upgrading/configuring extensions and MCP servers; configuring Embodied Cerebellums and Bodies; managing cloud Bot skills vs local agent skills; and inspecting bots, events, traces, usage, and backups."
+description: "Use for day-2 O-Machine operations via `om` / `oms`: managing LLM providers, failover routes, and 4-slot config; installing/upgrading/configuring extensions and MCP servers; configuring Embodied Cerebellums and Bodies; using owner-scoped Contact profiles; managing cloud Bot skills vs local agent skills; and inspecting bots, events, traces, usage, and backups."
 metadata:
   requires:
     bins: ["om"]
@@ -27,6 +27,7 @@ om <extension> --help
 |---|---|---|
 | Models, providers, failover routes, 4-slot config, static prompt slots, compaction | `om model`, `om config`, `om slot`, `om timeline` | [`references/models-and-config.md`](references/models-and-config.md) |
 | Extensions lifecycle, `NeedsConfig`, lockfile sync, trust keys, MCP servers | `om ext`, `om mcp` | [`references/extensions-and-mcp.md`](references/extensions-and-mcp.md) |
+| Federated contacts and owner-scoped external CLI Agent access | `om contact` | [`references/extensions-and-mcp.md`](references/extensions-and-mcp.md) |
 | Embodied Cerebellums & Bodies (`stdio` / `reverse-ws`), cloud `om skill` vs local `om agent-skills` | `om embodied`, `om skill`, `om agent-skills` | [`references/embodied-and-skills.md`](references/embodied-and-skills.md) |
 | Diagnostics, traces, event search, specialist bots, usage, `ask`/`chat`, `oms` backup/restore | `om host doctor`, `om trace`, `om events`, `om bot`, `om usage`, `om ask`, `oms backup` | [`references/diagnostics-and-chat.md`](references/diagnostics-and-chat.md) |
 

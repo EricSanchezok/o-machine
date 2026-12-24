@@ -24,10 +24,26 @@ pub use rpc::{
 pub const CONTACT_EXTENSION_ID: &str = "contact";
 /// Bot-only capability group.
 pub const CONTACT_GROUP: &str = "contact";
+/// Foreground-only owner actions exposed while the Contact extension is running.
+pub const CONTACT_FOREGROUND_GROUP: &str = "contact_foreground";
 /// Separate Bot capability group granted only when local Memory consent is enabled.
 pub const CONTACT_MEMORY_GROUP: &str = "contact_memory";
+/// Internal owner profile used by Foreground-created Contact relationships.
+pub const FOREGROUND_PROFILE_ID: &str = "foreground";
 /// Bot tool for sending an explicit reply to its bound peer and thread.
 pub const TOOL_REPLY: &str = "reply";
+/// Foreground tool for listing accepted contacts.
+pub const TOOL_FOREGROUND_CONTACTS_LIST: &str = "contacts_list";
+/// Foreground tool for creating a one-time invitation link.
+pub const TOOL_FOREGROUND_INVITE_CREATE: &str = "invite_create";
+/// Foreground tool for accepting a one-time invitation link.
+pub const TOOL_FOREGROUND_INVITE_ACCEPT: &str = "invite_accept";
+/// Foreground tool for sending an explicit text message.
+pub const TOOL_FOREGROUND_MESSAGE_SEND: &str = "message_send";
+/// Foreground tool for checking one outbound message's delivery state.
+pub const TOOL_FOREGROUND_MESSAGE_STATUS: &str = "message_status";
+/// Foreground tool for explicitly reading one accepted contact's recent conversation.
+pub const TOOL_FOREGROUND_CONVERSATION_READ: &str = "conversation_read";
 /// Bot tool for bounded recall from this O-Machine's curated Memory banks.
 pub const TOOL_MEMORY_RECALL: &str = "memory_recall";
 /// Contact Control Plane namespace.
