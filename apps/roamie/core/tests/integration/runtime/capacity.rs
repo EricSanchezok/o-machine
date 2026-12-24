@@ -225,9 +225,14 @@ async fn retry_before_deferred_part(retry: Retry) -> TestResult {
         let next_attempt = connected.hold_reply(path, Reply::Forward)?;
         let running = connected.hold_reply("/v1/blobs?name=running", Reply::Forward)?;
         let later = connected.hold_reply("/v1/blobs?name=later", Reply::Forward)?;
-        connected.enqueue_attachment(1, "first", 8).await?;
+        let first = connected.enqueue_attachment(1, "first", 8).await?;
         failure.arrived.await?;
-        connected.enqueue_attachment(2, "running", 48).await?;
+        let initial_progress = connected
+            .wait_for_upload_progress(|upload| upload.id.message == first)
+            .await?;
+        assert_eq!(initial_progress.len(), 1);
+        let initial = initial_progress[0];
+        let running_id = connected.enqueue_attachment(2, "running", 48).await?;
         running.arrived.await?;
         connected.enqueue_attachment(3, "later", 48).await?;
         failure
@@ -252,7 +257,17 @@ async fn retry_before_deferred_part(retry: Retry) -> TestResult {
             }
         }
         tokio::time::timeout(Duration::from_secs(2), next_attempt.arrived).await??;
-        assert_eq!(connected.runtime.status().upload_progress.len(), 2);
+        let progress = connected
+            .wait_for_upload_progress(|upload| {
+                upload.id == initial.id && upload.attempt != initial.attempt
+            })
+            .await?;
+        assert_eq!(progress.len(), 2);
+        assert!(
+            progress
+                .iter()
+                .any(|upload| upload.id.message == running_id)
+        );
         next_attempt
             .release
             .send(())

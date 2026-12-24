@@ -22,7 +22,7 @@ use o_machine_roamie_core::{
         blob::MessageAttachment,
         identifiers::{LocalAttachmentId, LocalMessageId},
     },
-    runtime::{RoamieRuntime, RuntimeConfig, SessionHandle},
+    runtime::{RoamieRuntime, RuntimeConfig, SessionHandle, UploadProgress},
     storage::StagedAttachment,
 };
 use proto::{BlobId, BotId, MachineId, Signal, event::BlobData, store::BotStatus};
@@ -162,6 +162,20 @@ pub(super) struct Connected {
 }
 
 impl Connected {
+    /// HTTP can reach a held reply before the worker publishes the new attempts.
+    /// Return the whole snapshot that first shows the expected upload.
+    pub(super) async fn wait_for_upload_progress(
+        &self,
+        matches_upload: impl Fn(&UploadProgress) -> bool,
+    ) -> TestResult<Vec<UploadProgress>> {
+        let status = self
+            .runtime
+            .subscribe()
+            .wait_for(|status| status.upload_progress.iter().any(&matches_upload))
+            .await?;
+        Ok(status.upload_progress)
+    }
+
     pub(super) async fn spawn_bot(&self) -> TestResult<BotId> {
         let revision = self.runtime.status().bot_revision;
         let bot = self.session.spawn_bot("task".into(), "test".into()).await?;
