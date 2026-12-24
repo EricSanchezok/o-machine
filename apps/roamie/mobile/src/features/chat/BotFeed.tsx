@@ -21,6 +21,7 @@ import type { useConversationList } from './timeline/useConversationList';
 
 export function BotFeed({
   generation,
+  visible,
   viewport,
   timeline,
   connected,
@@ -33,6 +34,7 @@ export function BotFeed({
   reuseText,
 }: {
   generation: string;
+  visible: boolean;
   viewport: ReturnType<typeof useConversationList<BotItem>>;
   timeline?: Timeline;
   connected: boolean;
@@ -110,7 +112,9 @@ export function BotFeed({
                 selectInput={setInput}
                 reuseText={reuseText}
                 item={item}
-                inViewport={!constrained && viewport.visibleKeys.has(item.key)}
+                inViewport={
+                  visible && !selected && !constrained && viewport.visibleKeys.has(item.key)
+                }
                 connected={connected}
                 working={working && last === item.row}
                 generation={generation}

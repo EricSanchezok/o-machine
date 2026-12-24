@@ -25,8 +25,8 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
   useLayoutEffect,
+  useMemo,
   useState,
   useSyncExternalStore,
 } from 'react';
@@ -56,6 +56,7 @@ import { CompleteTodo } from './CompleteTodo';
 
 type Destination = {
   thread: string;
+  active: boolean;
   prepareReply?: (text: string) => void;
 };
 
@@ -77,7 +78,8 @@ export function InteractiveAnswer({
   const { colors, reduceMotion } = useTheme();
   const { t } = useLanguage();
   const destination = useContext(AnswerDestination);
-  const thread = destination?.thread ?? 'history';
+  const thread = destination?.thread ?? '';
+  const active = !!destination?.active;
   const screen = useWindowDimensions();
   const narrow = isNarrowColumn(screen.width, screen.fontScale);
   // The navigator is keyed by pairing and the row by occurrence and document.
@@ -89,11 +91,14 @@ export function InteractiveAnswer({
   const [controller] = useState(
     () => new AnswerController({ thread, event_id: eventId, document_id: documentId }, send),
   );
-  useLayoutEffect(() => controller.reconnect(send), [controller, send]);
-  const { view, busy, failed } = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
-  const { body, expandedBody, lead, reply, inset, expandable, zoomable } = answerLayout(
-    view?.elements ?? [],
-    !!destination?.prepareReply,
+  const { view, busy, failed, inputEpoch } = useSyncExternalStore(
+    controller.subscribe,
+    controller.getSnapshot,
+  );
+  const canReply = !!destination?.prepareReply;
+  const { body, expandedBody, lead, reply, inset, expandable, zoomable } = useMemo(
+    () => answerLayout(view?.elements ?? [], canReply),
+    [view, canReply],
   );
   const [canvas, setCanvas] = useState<'inline' | 'open' | 'zoom'>('inline');
   const safe = useSafeAreaInsets();
@@ -104,10 +109,10 @@ export function InteractiveAnswer({
   function closeCanvas() {
     setCanvas('inline');
   }
-  useEffect(() => {
-    // A prepared answer remains usable even while the transport reconnects.
-    if (visible && (connected || !controller.getSnapshot().failed)) controller.open();
-  }, [visible, connected, controller]);
+  useLayoutEffect(
+    () => controller.observe(send, active && (visible || expanded), connected),
+    [controller, send, active, visible, expanded, connected],
+  );
 
   function group(
     nodes: AnswerElement[],
@@ -200,7 +205,9 @@ export function InteractiveAnswer({
         return <Table table={node} preview={surface === 'message'} />;
       case 'Diagram':
       case 'Drawing':
-        return <Illustration figure={node} update={update} zoom={enlarged && zoom} />;
+        return (
+          <Illustration disabled={failed} figure={node} update={update} zoom={enlarged && zoom} />
+        );
       case 'Image': {
         const large = enlarged && zoom;
         const picture = (
@@ -226,12 +233,13 @@ export function InteractiveAnswer({
       }
       case 'NumberInput':
       case 'TextInput':
-        return <AnswerInput field={node} update={update} />;
+        return <AnswerInput key={inputEpoch} disabled={failed} field={node} update={update} />;
       case 'Slider':
-        return <AnswerSlider slider={node} update={update} busy={busy} />;
+        return <AnswerSlider disabled={failed} slider={node} update={update} busy={busy} />;
       case 'Toggle':
         return (
           <ToggleRow
+            disabled={failed}
             title={node.label}
             checked={node.value}
             change={(value) => update({ type: 'change', id: node.id, value })}
@@ -239,7 +247,15 @@ export function InteractiveAnswer({
         );
       case 'Select':
       case 'Tabs':
-        return <AnswerChoice choice={node} update={update} compact={narrow} />;
+        return (
+          <AnswerChoice
+            key={inputEpoch}
+            disabled={failed}
+            choice={node}
+            update={update}
+            compact={narrow}
+          />
+        );
       case 'LocalButton':
         return (
           <Action
@@ -259,17 +275,23 @@ export function InteractiveAnswer({
           />
         );
       case 'CompleteTodo':
-        return destination?.prepareReply && !failed ? (
+        return canReply && connected && !failed ? (
           <CompleteTodo key={generation} generation={generation} target={node} />
         ) : null;
     }
   }
 
+  if (!destination) return null;
   if (view && !failed && !reply && !lead && !body.length && !resets) return null;
+  const showReset = view?.reset === 'modified' && !failed;
   const reset = resets && (
-    <View style={{ width: size.action, height: size.action }}>
-      {view?.reset === 'modified' && !failed && (
+    <View
+      pointerEvents={showReset ? 'box-none' : 'none'}
+      style={{ width: size.action, height: size.action }}
+    >
+      {showReset && (
         <Animated.View
+          pointerEvents="box-none"
           entering={reduceMotion ? undefined : FadeIn.duration(motion.fade)}
           exiting={reduceMotion ? undefined : FadeOut.duration(motion.fade)}
         >
@@ -278,6 +300,7 @@ export function InteractiveAnswer({
             icon={RotateCcw}
             tone="subtle"
             testID="answer-reset"
+            disabled={busy || failed}
             label={t('answerReset')}
             onPress={() => {
               Keyboard.dismiss();
@@ -290,7 +313,7 @@ export function InteractiveAnswer({
   );
   const recovery =
     failed &&
-    (!connected && !view ? (
+    (!connected ? (
       <Text variant="detail" tone="secondary">
         {t('answerOffline')}
       </Text>
@@ -306,7 +329,7 @@ export function InteractiveAnswer({
         <Text variant="detail" tone="secondary" style={{ flexShrink: 1 }}>
           {t(view ? 'answerChanged' : 'answerUnavailable')}
         </Text>
-        <Action label={t('retry')} onPress={controller.open} tone="subtle" />
+        <Action disabled={busy} label={t('retry')} onPress={controller.open} tone="subtle" />
       </View>
     ));
   const floating = !lead && !expandable && resets;
@@ -335,6 +358,7 @@ export function InteractiveAnswer({
       )}
       {(lead || showTools) && (
         <View
+          pointerEvents="box-none"
           style={[
             { flexDirection: 'row', alignItems: 'center' },
             floating && {
@@ -346,7 +370,7 @@ export function InteractiveAnswer({
           ]}
         >
           {lead && <View style={{ flex: 1 }}>{render(lead)}</View>}
-          <View style={{ marginLeft: 'auto', flexDirection: 'row' }}>
+          <View pointerEvents="box-none" style={{ marginLeft: 'auto', flexDirection: 'row' }}>
             {reset}
             {expandable && (
               <Action

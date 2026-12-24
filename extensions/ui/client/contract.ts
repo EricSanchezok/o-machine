@@ -92,5 +92,6 @@ export type AnswerView = {
   revision: string;
   reset: 'hidden' | 'initial' | 'modified';
   elements: AnswerElement[];
+  /** Reads carry all images. Edits return an empty map and reuse immutable images from the last read. */
   images: Record<string, string>;
 };

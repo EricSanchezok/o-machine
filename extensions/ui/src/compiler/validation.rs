@@ -38,7 +38,8 @@ enum Binding {
 
 impl Answer {
     pub(crate) fn validate(&self) -> AnswerResult<()> {
-        if self.resources.len() > proto::presentation::MAX_PRESENTATION_ASSETS {
+        if self.resources.len() + self.aliases.len() > proto::presentation::MAX_PRESENTATION_ASSETS
+        {
             return Err(invalid(
                 "Use up to 32 assets including the optional program.",
             ));
@@ -63,6 +64,21 @@ impl Answer {
                 return Err(field_error(
                     &resource.name,
                     "Give each resource a unique name.",
+                ));
+            }
+        }
+        for (name, target) in &self.aliases {
+            let kind = bindings
+                .get(target.as_str())
+                .copied()
+                .ok_or_else(|| invalid("Reference an existing data or image resource."))?;
+            if !identifier(name)
+                || self.aliases.contains_key(target)
+                || kind == Binding::Reserved
+                || bindings.insert(name, kind).is_some()
+            {
+                return Err(invalid(
+                    "Use distinct names for data or images and reference the original name directly.",
                 ));
             }
         }

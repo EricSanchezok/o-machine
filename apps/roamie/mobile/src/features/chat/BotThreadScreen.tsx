@@ -45,10 +45,12 @@ let nextOpening = 0;
 
 export function BotThreadScreen({
   home,
+  visible,
   bot,
   back,
 }: {
   home: ActiveHome;
+  visible: boolean;
   bot: BotTarget;
   back: () => void;
 }) {
@@ -77,7 +79,8 @@ export function BotThreadScreen({
   if (!canObserve) emptyHint = t(closed ? 'botHistoryOffline' : 'botDraftOffline');
   else if (connected && !closed) emptyHint = t('botStart');
   const [attempt, setAttempt] = useState(0);
-  const timeline = canObserve && live?.generation === generation ? (history ?? live) : undefined;
+  // The route is keyed by pairing and Bot, not by the transient transport.
+  const timeline = history ?? live;
   const items = useMemo(() => botItems(timeline?.rows ?? []), [timeline]);
   const list = useConversationList(items, !!history);
   const cursor = useRef<BotHistoryCursor | undefined>(undefined);
@@ -230,6 +233,7 @@ export function BotThreadScreen({
       <AnswerDestination
         value={{
           thread: `bot/${id}`,
+          active: visible,
           prepareReply:
             !closed && editor.ready && !editor.locked && !editor.saveFailed
               ? (text) => {
@@ -240,7 +244,7 @@ export function BotThreadScreen({
         }}
       >
         <BotFeed
-          key={`${generation}/${attempt}/${canObserve}`}
+          visible={visible && !mode && !leaving}
           generation={generation}
           viewport={list}
           reuseText={

@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Behavioral coverage of the production compiler and client interpreter.
+mod assets;
 mod calculations;
 mod documents;
 mod drawings;

@@ -56,6 +56,7 @@ data-encoding = "2"
 deadpool-sqlite = { version = "0.15", default-features = false, features = ["rt_tokio_1"] }
 ed25519-dalek = "3.0"
 flate2 = "1"
+getrandom = "0.4"
 gif = { version = "0.14", default-features = false, features = ["std"] }
 futures-util = "0.3"
 hkdf = "0.13"
@@ -110,6 +111,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "registry"] }
 url = "2"
+wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "portable-dispatch"] }
 webpki-roots = "1"
 zune-jpeg = { version = "0.5.15", default-features = false }
 zeroize = { version = "1.9", features = ["derive"] }
@@ -130,6 +132,10 @@ dbg_macro = "deny"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
+
+# Keep metered guest instructions within the same time budget in debug builds.
+[profile.dev.package.wasmi]
+opt-level = 2
 
 [profile.release]
 # Strip debug symbols for ~40-60% smaller release binaries/containers while keeping

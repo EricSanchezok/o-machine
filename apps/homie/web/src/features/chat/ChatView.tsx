@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from 'motion/react';
-import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { ChatMessage, ChatPart } from '@/bridge/generated';
@@ -32,6 +32,7 @@ export function ChatView() {
   const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const session = useHomieStore((s) => s.machine.session);
   const editor = useRef<ReplyEditor>(null);
+  const destination = useMemo(() => ({ thread: 'main', editor }), []);
   const msgCount = useHomieStore((s) => s.chat.messages.length);
   const unreadCount = useHomieStore((s) => s.avatar.unreadCount);
   const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
@@ -204,7 +205,7 @@ export function ChatView() {
         ) : null}
       </AnimatePresence>
 
-      <AnswerDestination value={{ session, thread: 'main', editor }}>
+      <AnswerDestination value={destination}>
         <MessageStream ref={stream} onReply={setReplyTarget} />
       </AnswerDestination>
       <ChatComposer

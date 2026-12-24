@@ -80,6 +80,7 @@ const MAX_APPROVED_DOWNLOAD_DIRS: usize = 64;
 #[derive(Debug)]
 pub(crate) struct RuntimeState {
     session_generation: Option<u64>,
+    answer_generation: u64,
     pub(crate) connection: ConnectionState,
     pub(crate) transport: Option<MachineConnectionTransport>,
     pub(crate) active_machine: Option<String>,
@@ -110,6 +111,9 @@ impl RuntimeState {
             session: self
                 .session_generation
                 .map(|generation| generation.to_string()),
+            answer_session: self
+                .session_generation
+                .map(|_| self.answer_generation.to_string()),
             connection: self.connection,
             transport: self.transport,
             active_machine: self.active_machine.clone(),
@@ -504,6 +508,7 @@ impl HomieRuntime {
             store,
             state: RwLock::new(RuntimeState {
                 session_generation: None,
+                answer_generation: 0,
                 connection,
                 transport: None,
                 active_machine,
@@ -673,11 +678,12 @@ impl HomieRuntime {
         // switch or disconnect invalidates this attempt before publication.
         let current = self.shared.session_gen.load(Ordering::Acquire);
         let generation = current + 1;
-        let (new_session, data_rx) = prepare_session(&self.shared, loaded, generation)?;
+        let (mut new_session, data_rx) = prepare_session(&self.shared, loaded, generation)?;
         let (active, machines) = self.shared.store.list_machine_summaries()?;
         if active.as_deref() != Some(loaded.name.as_str()) {
             return Err(HomieError::NotConnected);
         }
+        let mut reused_generation = None;
         let previous = {
             let mut slot = self
                 .shared
@@ -688,6 +694,16 @@ impl HomieRuntime {
                 .session_gen
                 .compare_exchange(current, generation, Ordering::AcqRel, Ordering::Acquire)
                 .map_err(|_| HomieError::NotConnected)?;
+            if let Some(old) = slot.as_ref()
+                && old.choice_scope == new_session.choice_scope
+                && old.planes == new_session.planes
+                && !old.cancel.is_cancelled()
+            {
+                // Only local computation and revision locks survive. All RPCs,
+                // attachment grants and action confirmations remain generation-bound.
+                new_session.answers = Arc::clone(&old.answers);
+                reused_generation = Some(old.generation);
+            }
             slot.replace(new_session.clone())
         };
         let _ = self.shared.next_bot_open_gen();
@@ -713,6 +729,9 @@ impl HomieRuntime {
                 thread.snapshot()
             });
             guard.active_machine = active;
+            if reused_generation.is_none() || reused_generation != guard.session_generation {
+                guard.answer_generation = generation;
+            }
             guard.session_generation = Some(generation);
             guard.machines = machines;
             guard.connection = ConnectionState::Reconnecting;

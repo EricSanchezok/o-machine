@@ -27,7 +27,9 @@ export {
   needsFullRow,
   previewBars,
   previewRows,
+  textWidth,
   usesBarColumns,
   usesSegments,
   usesStackedReadings,
 } from './layout';
+export { answerMessages } from './messages';

@@ -32,7 +32,7 @@ impl UiService {
             .with_description(env!("CARGO_PKG_DESCRIPTION"))
             .with_version(env!("CARGO_PKG_VERSION"))
             .with_platform(proto::current_platform_target())
-            .with_capability_groups(vec![catalog::tools()?]))
+            .with_capability_groups(vec![catalog::capability_group()?]))
     }
 }
 
@@ -62,8 +62,10 @@ impl ExtensionHandler for UiService {
         ctx: ExtensionCallContext,
     ) -> Result<CapabilityOutput, ExtensionHandlerError> {
         match (group, name) {
-            (catalog::GROUP, catalog::CATALOG) => Ok(CapabilityOutput::text(catalog::GUIDE)),
-            (catalog::GROUP, catalog::COMPOSE) => {
+            (catalog::UI_GROUP, catalog::UI_CATALOG) => {
+                Ok(CapabilityOutput::text(catalog::CATALOG_TEXT))
+            }
+            (catalog::UI_GROUP, catalog::UI_COMPOSE) => {
                 let result = ctx
                     .cancel()
                     .run_until_cancelled(compose(ctx.omachine(), args))

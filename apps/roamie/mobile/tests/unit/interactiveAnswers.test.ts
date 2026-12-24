@@ -115,6 +115,42 @@ test('a transport retry keeps a settled answer and directs later edits to the ne
   unsubscribe();
 });
 
+test('a late failure after the same connection recovered gets one read and no repeated edit', async () => {
+  for (const readSucceeds of [true, false]) {
+    const requests: AnswerRequest[] = [];
+    let fail!: () => void;
+    const send = async (request: AnswerRequest) => {
+      requests.push(request);
+      if (requests.length === 1) return result('0');
+      if (requests.length === 2)
+        return new Promise<AnswerView>((_, reject) => {
+          fail = () => reject(new Error('connection interrupted'));
+        });
+      if (!readSucceeds && requests.length === 3) throw new Error('read failed');
+      return result('1');
+    };
+    const controller = new AnswerController(occurrence, send);
+    const unsubscribe = controller.subscribe(() => {});
+    controller.open();
+    await settled();
+    const interaction = { type: 'press', id: 'add' } as const;
+    controller.update(interaction);
+    controller.update(interaction);
+    controller.observe(send, true, false);
+    controller.observe(send, true, true);
+    fail();
+    await settled();
+    assert.deepEqual(requests, [
+      occurrence,
+      { ...occurrence, interaction, revision: '0' },
+      occurrence,
+    ]);
+    assert.equal(controller.getSnapshot().failed, !readSucceeds);
+    assert.equal(controller.getSnapshot().busy, false);
+    unsubscribe();
+  }
+});
+
 test('a transport retry reconciles an uncertain edit without replaying or accepting late replies', async () => {
   for (const outcome of ['saved', 'lost']) {
     let finish!: () => void;
@@ -142,6 +178,80 @@ test('a transport retry reconciles an uncertain edit without replaying or accept
     assert.equal(controller.getSnapshot().failed, false);
     unsubscribe();
   }
+});
+
+test('a failed card retries on a new connection only when visible', async () => {
+  const controller = new AnswerController(occurrence, async () => {
+    throw new Error('offline');
+  });
+  const unsubscribe = controller.subscribe(() => {});
+  controller.open();
+  await settled();
+  assert.equal(controller.getSnapshot().failed, true);
+  const reads: AnswerRequest[] = [];
+  controller.reconnect(async (request) => {
+    reads.push(request);
+    return result('0');
+  }, false);
+  await settled();
+  assert.equal(reads.length, 0);
+  controller.reconnect(async (request) => {
+    reads.push(request);
+    return result('0');
+  });
+  await settled();
+  assert.deepEqual(reads, [occurrence]);
+  assert.equal(controller.getSnapshot().failed, false);
+  unsubscribe();
+});
+
+test('leaving the viewport cancels deferred reads and a visible retry uses the current link', async () => {
+  const reads: AnswerRequest[] = [];
+  const send = async (input: AnswerRequest) => {
+    reads.push(input);
+    if (reads.length === 1) throw new Error('offline');
+    return result('0');
+  };
+  const controller = new AnswerController(occurrence, send);
+  const unsubscribe = controller.subscribe(() => {});
+  for (let i = 0; i < 20; i++) controller.observe(send, true, true)?.();
+  controller.observe(send, false, true);
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.equal(reads.length, 0);
+  controller.open();
+  await settled();
+  assert.equal(controller.getSnapshot().failed, true);
+  assert.equal(controller.observe(send, true, false), undefined);
+  controller.observe(send, true, true);
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.deepEqual(reads, [occurrence, occurrence]);
+  assert.equal(controller.getSnapshot().failed, false);
+  unsubscribe();
+});
+
+test('only a settled change can reset and invalidate pending field text once', async () => {
+  const requests: AnswerRequest[] = [];
+  const controller = new AnswerController(occurrence, async (request) => {
+    requests.push(request);
+    return result(request.interaction?.type === 'change' ? '1' : '0');
+  });
+  const unsubscribe = controller.subscribe(() => {});
+  controller.open();
+  await settled();
+  controller.update({ type: 'reset' });
+  controller.update({ type: 'change', id: 'qty', value: 2 });
+  controller.update({ type: 'reset' });
+  await settled();
+  assert.equal(controller.getSnapshot().inputEpoch, 0);
+  controller.update({ type: 'reset' });
+  controller.update({ type: 'reset' });
+  await settled();
+  assert.equal(controller.getSnapshot().inputEpoch, 1);
+  assert.deepEqual(
+    requests.map((r) => r.interaction?.type),
+    [undefined, 'change', 'reset'],
+  );
+  unsubscribe();
 });
 
 test('a lost reply requires a fresh read and cannot duplicate an action', async () => {

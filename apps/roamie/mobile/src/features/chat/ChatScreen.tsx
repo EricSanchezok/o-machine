@@ -115,6 +115,7 @@ export function ChatScreen({
         <AnswerDestination
           value={{
             thread: 'main',
+            active: conversation.visible,
             prepareReply: canReply
               ? (text) => {
                   if (editor.append(text)) setFocusRequest((current) => current + 1);

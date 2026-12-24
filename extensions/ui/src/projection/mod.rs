@@ -9,7 +9,7 @@ mod chart;
 mod drawing;
 use crate::contract::{Answer, AnswerError, AnswerResult, Element, Widget, invalid};
 use serde_json::{Value, json};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 /// V1 readers ignored extra record columns. Diagnose malformed optional
 /// annotations during composition without breaking those historical records.
@@ -32,31 +32,66 @@ impl Purpose {
     }
 }
 
-struct Fields<'a> {
+struct Projection<'a> {
     purpose: Purpose,
-    drawings: drawing::DrawingBudget,
     answer: &'a Answer,
     state: &'a Value,
     output: &'a Value,
     data: &'a Value,
-    remaining: usize,
 }
 
-/// Check even initially hidden illustrations and fixed scenes alongside
-/// calculated fields. Only the reader knows which ones are visible together.
-#[cfg(feature = "host")]
-pub(crate) fn check_inline_drawings(
-    answer: &Answer,
-    data: &serde_json::Map<String, Value>,
-) -> AnswerResult<()> {
-    for widget in answer.widgets() {
-        if let Widget::Drawing { source, select, .. } = widget
-            && let Some(scene) = data.get(source)
-        {
-            drawing::DrawingBudget::default().check(scene, answer, select.as_deref())?;
+#[derive(Clone, Copy, Default)]
+struct ViewSize {
+    bytes: usize,
+    shapes: usize,
+    points: usize,
+}
+
+impl ViewSize {
+    fn include(&mut self, other: Self) -> AnswerResult<()> {
+        self.bytes += other.bytes;
+        self.shapes += other.shapes;
+        self.points += other.points;
+        if self.shapes > 256 || self.points > 3072 {
+            return Err(invalid(
+                "Keep all visible drawings together within 256 shapes and 3072 points.",
+            ));
+        }
+        if self.bytes > 256 * 1024 {
+            return Err(AnswerError::Computation);
+        }
+        Ok(())
+    }
+
+    fn peak(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.max(other.bytes),
+            shapes: self.shapes.max(other.shapes),
+            points: self.points.max(other.points),
         }
     }
-    Ok(())
+}
+
+// A selector shows at most one of its values. Group by visibility condition
+// across layout containers, then charge each selector's largest alternative.
+// The reader only visits the visible path and never allocates alternatives.
+#[derive(Default)]
+struct ViewBudget<'a> {
+    size: ViewSize,
+    selectors: BTreeMap<&'a str, BTreeMap<&'a str, Self>>,
+}
+
+impl ViewBudget<'_> {
+    fn finish(mut self) -> AnswerResult<ViewSize> {
+        for alternatives in self.selectors.into_values() {
+            let mut largest = ViewSize::default();
+            for branch in alternatives.into_values() {
+                largest = largest.peak(branch.finish()?);
+            }
+            self.size.include(largest)?;
+        }
+        Ok(self.size)
+    }
 }
 
 /// Keep fixed-data checks and client rendering on the same vocabulary.
@@ -68,16 +103,16 @@ pub(crate) fn render(
     output: &Value,
     data: &Value,
 ) -> AnswerResult<Vec<Value>> {
-    let mut fields = Fields {
+    let projection = Projection {
         purpose,
-        drawings: drawing::DrawingBudget::default(),
         answer,
         state,
         output,
         data,
-        remaining: 256 * 1024,
     };
-    let elements = fields.children(&answer.elements)?;
+    let mut budget = ViewBudget::default();
+    let elements = projection.children(&answer.elements, &mut budget)?;
+    budget.finish()?;
     if elements.is_empty() {
         return Err(invalid(
             "Show at least one component at the starting values.",
@@ -86,53 +121,106 @@ pub(crate) fn render(
     Ok(elements)
 }
 
-impl<'a> Fields<'a> {
-    fn lookup(&self, key: &str) -> AnswerResult<&'a Value> {
+impl<'a> Projection<'a> {
+    fn resolve(&self, key: &str) -> Option<&'a Value> {
         self.state
             .get(key)
             .or_else(|| self.output.get(key))
             .or_else(|| self.data.get(key))
-            .ok_or(AnswerError::Computation)
+    }
+
+    fn lookup(&self, key: &str) -> AnswerResult<&'a Value> {
+        self.resolve(key).ok_or(AnswerError::Computation)
     }
 
     fn text(&self, template: &str) -> AnswerResult<String> {
-        crate::compiler::interpolate(template, |key| scalar(self.lookup(key)?))
+        crate::compiler::interpolate(template, |key| self.scalar_field(key))
     }
 
-    fn children(&mut self, elements: &[Element]) -> AnswerResult<Vec<Value>> {
+    fn scalar_field(&self, key: &str) -> AnswerResult<String> {
+        match self.resolve(key) {
+            Some(value) => scalar(value),
+            // Only a declared file or program result can be missing at preflight.
+            None if self.purpose.checks_authoring() => Ok(String::new()),
+            None => Err(AnswerError::Computation),
+        }
+    }
+
+    fn children(
+        &self,
+        elements: &'a [Element],
+        budget: &mut ViewBudget<'a>,
+    ) -> AnswerResult<Vec<Value>> {
         let mut rendered = Vec::with_capacity(elements.len());
+        let preflight = self.purpose.checks_authoring();
         for element in elements {
-            if let Some(key) = &element.when {
-                let value = self.lookup(key)?;
-                let visible = if let Some(expected) = &element.equals {
-                    &scalar(value)? == expected
-                } else {
-                    value.as_bool().ok_or(AnswerError::Computation)?
-                };
-                if !visible {
-                    continue;
-                }
+            let visible = match element.when.as_deref().map(|key| self.resolve(key)) {
+                None => true,
+                Some(Some(value)) => match &element.equals {
+                    Some(expected) => &scalar(value)? == expected,
+                    None => value.as_bool().ok_or(AnswerError::Computation)?,
+                },
+                Some(None) if self.purpose.checks_authoring() => true,
+                Some(None) => return Err(AnswerError::Computation),
+            };
+            if !visible && !preflight {
+                continue;
             }
-            let mut node = self.widget(&element.widget)?;
-            let bytes = serde_json::to_vec(&node).map_err(|_| AnswerError::Computation)?;
-            self.remaining = self
-                .remaining
-                .checked_sub(bytes.len())
-                .ok_or(AnswerError::Computation)?;
+            let branch = if preflight && let Some(key) = element.when.as_deref() {
+                let value = element.equals.as_deref().unwrap_or("true");
+                let choices = budget.selectors.entry(key).or_default();
+                choices.entry(value).or_default()
+            } else {
+                &mut *budget
+            };
+            let mut size = ViewSize::default();
+            let mut node = self.widget(&element.widget, &mut size)?;
+            size.bytes = serde_json::to_vec(&node)
+                .map_err(|_| AnswerError::Computation)?
+                .len();
+            branch.size.include(size)?;
             if !element.children.is_empty() {
-                let children = self.children(&element.children)?;
+                let children = self.children(&element.children, branch)?;
                 if children.is_empty() {
                     continue;
                 }
                 node["children"] = Value::Array(children);
             }
-            rendered.push(node);
+            if visible {
+                rendered.push(node);
+            }
         }
         Ok(rendered)
     }
 
-    fn widget(&mut self, widget: &Widget) -> AnswerResult<Value> {
-        let mut node = serde_json::to_value(widget).map_err(|_| AnswerError::Computation)?;
+    fn widget(&self, widget: &Widget, size: &mut ViewSize) -> AnswerResult<Value> {
+        // An external file or calculation can supply one figure without
+        // preventing validation of the other, already known figures.
+        let mut node = match widget {
+            Widget::Chart { source, .. }
+            | Widget::Path { source, .. }
+            | Widget::Table { source, .. }
+            | Widget::Drawing { source, .. }
+                if self.purpose.checks_authoring() && self.resolve(source).is_none() =>
+            {
+                return Ok(Value::Null);
+            }
+            Widget::Chart { style, .. } => json!({"type":"Chart","style":style}),
+            Widget::Table { .. } => json!({"type":"Table"}),
+            Widget::Drawing { label, select, .. } => {
+                let mut node = json!({"type":"Drawing","label":label});
+                if let Some(id) = select {
+                    node["select"] = id.clone().into();
+                }
+                node
+            }
+            Widget::Image { label, source } => json!({
+                "type":"Image", "label":label,
+                "source": self.answer.aliases.get(source).unwrap_or(source)
+            }),
+            Widget::Path { label, .. } => json!({"type":"Path","label":label}),
+            _ => serde_json::to_value(widget).map_err(|_| AnswerError::Computation)?,
+        };
         if let Some((id, _)) = widget.control() {
             node["value"] = self.lookup(id)?.clone();
         }
@@ -152,7 +240,7 @@ impl<'a> Fields<'a> {
             } => {
                 let query = filter
                     .as_deref()
-                    .map(|key| self.lookup(key).and_then(scalar))
+                    .map(|key| self.scalar_field(key))
                     .transpose()?
                     .unwrap_or_default();
                 let (columns, rows, total) = table(self.lookup(source)?, &query, sort.as_deref(), self.purpose)
@@ -166,7 +254,9 @@ impl<'a> Fields<'a> {
                 if let Some(id) = select {
                     node["value"] = self.lookup(id)?.clone();
                 }
-                self.drawings.check(scene, self.answer, select.as_deref())?;
+                let figure = drawing::validate(scene, self.answer, select.as_deref())?;
+                size.shapes = figure.shapes;
+                size.points = figure.points;
                 node["scene"] = scene.clone();
             }
             Widget::Path { source, .. } => {
@@ -236,12 +326,14 @@ fn table(
     let Some(first) = records.first() else {
         return Ok((json!([]), json!([]), 0));
     };
-    let columns: Vec<_> = first
+    let mut columns: Vec<_> = first
         .as_object()
         .filter(|r| (1..=8).contains(&r.len()))
         .ok_or(AnswerError::Computation)?
         .keys()
         .collect();
+    // Keep table order independent of serde_json feature unification by the host.
+    columns.sort_unstable();
     if columns.iter().any(|s| s.len() > 128) {
         return Err(AnswerError::Computation);
     }

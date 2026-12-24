@@ -17,7 +17,7 @@ import {
   usesBarColumns,
   usesStackedReadings,
 } from '@o-machine/interactive-answers';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import { GestureDetector } from 'react-native-gesture-handler';
 import Svg, { Circle, Line, Polygon, Polyline } from 'react-native-svg';
@@ -30,7 +30,7 @@ import { horizontalScrub } from './horizontalScrub';
 
 export function Chart({ chart, surface }: { chart: AnswerChart; surface: ReadingSurface }) {
   const { t } = useLanguage();
-  const geometry = chartGeometry(chart);
+  const geometry = useMemo(() => chartGeometry(chart), [chart]);
   if (!geometry.marks.length) return <Text tone="secondary">{t('answerEmpty')}</Text>;
   return (
     <View style={{ gap: space.small }}>
@@ -84,9 +84,9 @@ function Reading({
               }
         }
       >
-        {mark.readings.map(({ stroke, dash, color, name, value }) => (
+        {mark.readings.map(({ dash, color, name, value }) => (
           <View
-            key={stroke}
+            key={name ?? ''}
             style={{
               flexDirection: 'row',
               gap: space.tiny,
@@ -147,9 +147,9 @@ function Bars({
   const columns = !compact && usesBarColumns(marks);
   const stacked = !columns && usesStackedReadings(geometry, compact);
 
-  function track({ y, stroke, color }: ChartMark['readings'][number]) {
+  function track({ y, name, color }: ChartMark['readings'][number]) {
     return (
-      <View key={stroke} style={{ height: space.snug }}>
+      <View key={name ?? ''} style={{ height: space.snug }}>
         <View
           style={{
             ...barSegment(y, baseline),
@@ -186,9 +186,9 @@ function Bars({
             rowGap: space.tiny,
           }}
         >
-          {geometry.series.map(({ stroke, color, name }) => (
+          {geometry.series.map(({ color, name }) => (
             <View
-              key={stroke}
+              key={name ?? ''}
               style={{
                 flexDirection: 'row',
                 maxWidth: '100%',
@@ -213,7 +213,7 @@ function Bars({
       )}
       {visible.map((mark) => (
         <View
-          key={mark.x}
+          key={mark.index}
           accessibilityState={{ selected: mark.index === chart.selected_index }}
           accessible
           accessibilityLabel={pointDescription(chart, mark.index, t('answerValue'))}
@@ -235,7 +235,7 @@ function Bars({
               <View style={{ flex: 1 }}>
                 {mark.readings.map((reading) => (
                   <View
-                    key={reading.stroke}
+                    key={reading.name ?? ''}
                     style={{ flexDirection: 'row', alignItems: 'center', gap: space.tiny }}
                   >
                     <View style={{ flex: 1 }}>{track(reading)}</View>
@@ -363,9 +363,9 @@ function Trend({
                   strokeDasharray="3 4"
                 />
               )}
-              {geometry.series.map(({ stroke, dash, samples, color }) => (
+              {geometry.series.map(({ name, stroke, dash, samples, color }) => (
                 <Polyline
-                  key={stroke}
+                  key={name ?? ''}
                   points={samples.map((p) => `${x(p.x)},${y(p.y)}`).join(' ')}
                   stroke={palette[color]}
                   strokeWidth={stroke === 'dashed' ? 2 : 2.5}
@@ -375,14 +375,14 @@ function Trend({
                   fill="none"
                 />
               ))}
-              {current.readings.map(({ stroke, y: position, color: key }) => {
+              {current.readings.map(({ name, stroke, y: position, color: key }) => {
                 const color = palette[key];
                 const cx = x(current.x);
                 const cy = y(position);
                 if (stroke === 'dotted') {
                   return (
                     <Polygon
-                      key={stroke}
+                      key={name ?? ''}
                       points={`${cx},${cy - 5} ${cx + 5},${cy} ${cx},${cy + 5} ${cx - 5},${cy}`}
                       fill={color}
                       stroke={colors.canvas}
@@ -392,7 +392,7 @@ function Trend({
                 const hollow = stroke === 'dashed';
                 return (
                   <Circle
-                    key={stroke}
+                    key={name ?? ''}
                     cx={cx}
                     cy={cy}
                     r={hollow ? 5 : 4}

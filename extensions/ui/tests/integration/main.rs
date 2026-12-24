@@ -51,6 +51,38 @@ async fn download(
     Ok(([(CONTENT_TYPE, mime)], bytes))
 }
 
+// The loopback server only has a rendition for this known synthetic
+// 12 MP input. Missing, substituted and unsupported originals stay unavailable.
+async fn thumbnail(
+    Path(id): Path<String>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    if id
+        != BlobId::from_content(include_bytes!(
+            "../../../../crates/raster/tests/fixtures/large-alpha.avif"
+        ))
+        .as_str()
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let image = image::RgbaImage::from_pixel(2, 1, image::Rgba([23, 44, 55, 100]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let bytes = bytes.into_inner();
+    let digest = format!("\"{}\"", BlobId::from_content(&bytes));
+    Ok((
+        [
+            ("content-type", "image/png".to_owned()),
+            ("x-blob-previews", "v1".to_owned()),
+            ("x-blob-preview", "thumbnail".to_owned()),
+            ("x-blob-source", id),
+            ("etag", digest),
+        ],
+        bytes,
+    ))
+}
+
 struct Files {
     client: OMachineClient,
     store: Store,
@@ -63,6 +95,7 @@ impl Files {
         let app = Router::new()
             .route("/v1/blobs", post(upload))
             .route("/v1/blobs/{id}", get(download))
+            .route("/v1/blobs/{id}/previews/thumbnail", get(thumbnail))
             .with_state(store.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
@@ -84,12 +117,13 @@ impl Files {
             .await?)
     }
 
-    async fn put(&self, mime: &str, source: &'static str) -> BlobId {
-        let id = BlobId::from_content(source.as_bytes());
-        self.store.lock().await.insert(
-            id.to_string(),
-            (mime.to_owned(), Bytes::from_static(source.as_bytes())),
-        );
+    async fn put(&self, mime: &str, source: impl Into<Bytes>) -> BlobId {
+        let bytes = source.into();
+        let id = BlobId::from_content(&bytes);
+        self.store
+            .lock()
+            .await
+            .insert(id.to_string(), (mime.to_owned(), bytes));
         id
     }
 }
@@ -151,10 +185,22 @@ async fn a_file_based_answer_survives_disconnect_and_rejects_a_replayed_change()
         .await?;
     assert_eq!(initial.view.elements[1]["value"], "24");
     assert!(initial.saved.is_none());
+    // Hold the first transition through persistence. Only this occurrence
+    // waits for the writer. A second presentation of the same blob is free.
+    let mut other = request(false);
+    other.event_id = "26".into();
+    let waiting =
+        session.transition::<AnswerError>(prepared.clone(), request(true), async { Ok(None) });
+    tokio::pin!(waiting);
+    tokio::select! {
+        result = session.transition::<AnswerError>(prepared.clone(), other, async { Ok(None) }) => {
+            assert_eq!(result?.view.revision, "0");
+        },
+        _ = &mut waiting => return Err("concurrent write to the same occurrence".into()),
+        () = tokio::time::sleep(std::time::Duration::from_secs(2)) => return Err("session-wide write lock".into()),
+    }
     drop(initial);
-    let updated = session
-        .transition::<AnswerError>(prepared.clone(), request(true), async { Ok(None) })
-        .await?;
+    let updated = waiting.await?;
     assert_eq!(updated.view.elements[1]["value"], "36");
     assert_eq!(updated.view.revision, "1");
     let saved = updated.saved.clone();

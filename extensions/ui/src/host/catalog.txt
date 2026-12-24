@@ -6,13 +6,13 @@ Stack, Row and Grid take children without layout attributes. The reader chooses 
 
 Inputs
 Slider id="n" label="Days" min="1" max="10" step="1" value="3" requires equal steps including the default. NumberInput takes id, label, numeric value and optional min and max. Toggle takes id, label and true/false value. TextInput takes id, label and optional value. Tabs and Select take id, label, options="A|B|C" and value="A". Use 2–12 unique choices. LocalButton takes id and label and triggers only a local press event.
-Continue message="Check {n} days" prepares an editable reply. CompleteTodo bot="exact-bot-id" item="2" revision="7" opens a review of a verified existing task only. Neither sends or writes automatically.
+Continue message="Check {n} days" prepares an editable, unsent reply.
 
 Figures
 Use source="name" for a named data input, a JSON file or a separate program result, never a control ID. Put units in the heading. Omit program for fixed data.
 Chart style="bar" (default) or "line" takes up to 64 numbers or [{"label":"Mon","value":12}]. Values are finite numbers, labels omit amounts. Use lines for time, volume or price across a range. Use short bars for discrete categories. For 2–3 lines or grouped bars write ONE point per label, e.g. [{"label":"Mon","series":"A","value":12,"compare":{"B":10,"C":9}},{"label":"Tue","series":"A","value":15,"compare":{"B":14,"C":16}}]. Omit C for two series. Always name the first line with series as well as naming the others in compare. Same names throughout. Never concatenate traces. Keep the primary series meaningful alone. Labels and series names allow 128 UTF-8 bytes each.
 Lines space points equally unless every point has a strictly increasing numeric x. For a slider with a chart over its range use selected:true on the CURRENT point only, in bars or lines. Do not also mark a threshold. Bind changing amounts in text or omit them. Example program body: return {curve:[1,2,3,4].map(n=>({x:n,label:String(n),value:n*n,selected:n===state.n}))};
-Table takes up to 4096 flat records with consistent keys, up to 8 columns. Aim for 2–3 columns on phones. Avoid a matrix for values already controlled by sliders. First 40 matches appear. Optional filter="textInputId" and sort="columnName" (ascending). For bare strokes only, adjacent Path label="..." tags share a frame of 2–512 [x,y] pairs each, 0–100 from top left. Image label="..." uses a named still image file.
+Table takes up to 4096 flat records with consistent keys, up to 8 columns in sorted key order. Aim for 2–3 columns on phones. Avoid a matrix for values already controlled by sliders. First 40 matches appear. Optional filter="textInputId" and sort="columnName" (ascending). For bare strokes only, adjacent Path label="..." tags share a frame of 2–512 [x,y] pairs each, 0–100 from top left. Image label="..." uses a named still image file.
 Example input: {"layout":"<Heading>Deliveries</Heading><Chart source=\"orders\"/>","data":{"orders":[{"label":"Mon","value":12},{"label":"Tue","value":18}]}}
 
 Drawing
@@ -23,7 +23,7 @@ Each shape uses type and these exact fields:
 - line or arrow from:[x,y] to:[x,y]. dimension adds text (automatic ticks and caption).
 - polyline or polygon points:[[x,y],...]. curve points:[start,control,end] or [start,control1,control2,end]. arc cx cy r start end (degrees clockwise from right). Optional arrow:true on curves, arcs or polylines.
 - text x y text (short string), optional anchor (middle by default, start or end), size (9–36, prefer 13–15), color.
-- group shapes:[...] and optional translate:[x,y], rotate (degrees clockwise), scale (positive number). Draw children around local [0,0], then scale, rotate and translate. Keep captions outside rotating groups.
+- group shapes:[...] and optional translate:[x,y], rotate (degrees clockwise), scale (0.05–16 for each group and for the product of nested scales). Draw children around local [0,0], then scale, rotate and translate. Keep captions outside rotating groups.
 For strokes and shapes use optional color (stroke), fill, strokeWidth (0–16), dashed:true, opacity (0–1). Colors only ink, muted, paper, blue, teal, green, gold, orange, red, violet, none. Leave paper transparent by default. No markup, URLs or actions. For inspection give an important shape or group a short label and optional note. Use type:"text" for always visible captions. Optional Drawing select="choiceId" links labeled parts to existing Tabs or Select options with identical names.
 Aim for 320×180–220. Prefer 4 or fewer short captions, 12–16 units each. Keep long sentences, formulas and totals out of the drawing. Leave margins for arrows and labels at both extremes. Avoid overlaps. Use 1–2 accent colors. Limit sides to 64–1024, aspect ratio 0.5–4, coordinates to ±4096, 128 shapes, 1536 points, four nested groups and 24 labels per drawing. See the drawing reference in the visualization skill for an example.
 

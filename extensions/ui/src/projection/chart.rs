@@ -47,28 +47,31 @@ pub(super) fn project(
         if label.len() > 128 {
             return Err(invalid("Keep each chart label within 128 UTF-8 bytes."));
         }
-        let value = amount(observation.get("value").unwrap_or(observation))?;
+        let value = chart_value(observation.get("value").unwrap_or(observation))?;
         points.push(json!({"label":label, "value":value}));
     }
     node["points"] = Value::Array(points);
 
     // Ignore unrecognized historical columns independently. A legacy 'x'
     // column must not suppress a valid comparison, or vice versa.
-    if let Some(comparison) = annotation(purpose, comparison(observations))? {
+    if let Some(comparison) = optional_annotation(purpose, comparison(observations))? {
         node["comparison"] = comparison;
     }
-    if let Some(index) = annotation(purpose, selected_index(observations))? {
+    if let Some(index) = optional_annotation(purpose, selected_index(observations))? {
         node["selected_index"] = index.into();
     }
     if matches!(style, ChartStyle::Line)
-        && let Some(positions) = annotation(purpose, positions(observations))?
+        && let Some(positions) = optional_annotation(purpose, positions(observations))?
     {
         node["positions"] = positions.into();
     }
     Ok(())
 }
 
-fn annotation<T>(purpose: Purpose, value: AnswerResult<Option<T>>) -> AnswerResult<Option<T>> {
+fn optional_annotation<T>(
+    purpose: Purpose,
+    value: AnswerResult<Option<T>>,
+) -> AnswerResult<Option<T>> {
     if purpose.checks_authoring() {
         value
     } else {
@@ -169,7 +172,7 @@ fn comparison(rows: &[Value]) -> AnswerResult<Option<Value>> {
                 })
                 .and_then(|map| map.get(name))
                 .ok_or_else(|| invalid(SERIES_HINT))?;
-            values.push(amount(value)?);
+            values.push(chart_value(value)?);
         }
         others.push(json!({"name":name,"values":values}));
     }
@@ -208,7 +211,7 @@ fn selected_index(rows: &[Value]) -> AnswerResult<Option<usize>> {
     Ok(selected)
 }
 
-fn amount(value: &Value) -> AnswerResult<f64> {
+fn chart_value(value: &Value) -> AnswerResult<f64> {
     value.as_f64().filter(|n| n.abs() <= 1e15).ok_or_else(|| {
         invalid("Use a finite numeric chart value within ±1 quadrillion. Put units in the heading.")
     })

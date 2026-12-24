@@ -3,11 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
-import { useCallback, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import { request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
-import { useResource } from '../../bridge/operations';
 import type { Message } from '../../bridge/types';
 import { Action } from '../../design/primitives/Action';
 import { EdgeFade } from '../../design/primitives/EdgeFade';
@@ -17,6 +16,7 @@ import { useTheme } from '../../design/Theme';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { conversationClock } from '../../i18n/locale';
+import { AnswerDestination } from './messages/answers/InteractiveAnswer';
 import { HistoryBoundary } from './messages/HistoryBoundary';
 import { JumpToLatest } from './messages/JumpToLatest';
 import { MessageBody } from './messages/MessageBody';
@@ -26,27 +26,45 @@ import { useConversationList } from './timeline/useConversationList';
 
 type Props = {
   generation: string;
+  connected: boolean;
+  visible: boolean;
   sourceId: string;
   back: () => void;
 };
 
-type LoadedHistory = { before: string | null; messages: Message[] };
-const empty: LoadedHistory = { before: null, messages: [] };
+type ChannelPage = { before: string | null; messages: Message[] };
 
-export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
+export function ChannelHistoryScreen({ generation, sourceId, visible, connected, back }: Props) {
   const { t, language } = useLanguage();
   const { reduceMotion } = useTheme();
-  const [history, setHistory] = useState(empty);
-  const page = useResource(
-    useCallback(
-      () => request(generation, 'channel_history', { source_id: sourceId, before: history.before }),
-      [generation, sourceId, history.before],
-    ),
+  const destination = useMemo(
+    () => ({ thread: `channel/${sourceId}`, active: visible }),
+    [sourceId, visible],
   );
-  const messages = useMemo(
-    () => (page.value ? page.value.messages.concat(history.messages) : history.messages),
-    [page.value, history.messages],
-  );
+  // The route is scoped to a pairing and source. Keep the last successful
+  // page while a connection rotates or a refresh is outstanding.
+  const [history, setHistory] = useState<ChannelPage>({ before: null, messages: [] });
+  const [pending, setPending] = useState<ChannelPage | null>(history);
+  const [error, setError] = useState<unknown>();
+  const { messages, before } = history;
+  const loading = !!pending && connected && visible && !error;
+  useEffect(() => {
+    if (!visible || !connected || !pending) return;
+    let active = true;
+    setError(undefined);
+    void request(generation, 'channel_history', { source_id: sourceId, before: pending.before })
+      .then((page) => {
+        if (!active) return;
+        setHistory({ before: page.next_before, messages: page.messages.concat(pending.messages) });
+        setPending(null);
+      })
+      .catch((failure) => {
+        if (active) setError(failure);
+      });
+    return () => {
+      active = false;
+    };
+  }, [generation, sourceId, visible, connected, pending]);
   const quote = useMemo(() => quoteLookup(messages, t), [messages, t]);
   const clock = useMemo(() => conversationClock(language), [language]);
   const { newestFirst, visibleKeys, events, showJump, pause, goToLatest } =
@@ -59,33 +77,31 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
   );
   function refresh() {
     goToLatest();
-    if (history.before === null) page.refresh();
-    else setHistory(empty);
+    setPending({ before: null, messages: [] });
   }
 
   function historyStart() {
-    if (page.error) {
+    if (!connected) return messages.length ? null : <Text tone="secondary">{t('offline')}</Text>;
+    if (error && pending) {
       return (
         <View style={{ gap: space.small }}>
-          <Text tone="danger">{t(failureTitle(page.error))}</Text>
-          <Action label={t('retry')} onPress={page.refresh} />
+          <Text tone="danger">{t(failureTitle(error))}</Text>
+          <Action label={t('retry')} onPress={() => setPending({ ...pending })} />
         </View>
       );
     }
     if (!messages.length) {
-      return <Text tone="secondary">{t(page.loading ? 'loading' : 'empty')}</Text>;
+      return <Text tone="secondary">{t(loading ? 'loading' : 'empty')}</Text>;
     }
-    const before = page.value?.next_before;
-    const atStart = !before && !page.loading;
-    if (atStart && history.before === null) return null;
+    if (!before) return null;
     return (
       <HistoryBoundary
-        atStart={atStart}
-        loading={page.loading}
+        atStart={false}
+        loading={loading}
         loadEarlier={() => {
           if (!before) return;
           pause();
-          setHistory({ before, messages });
+          setPending(history);
         }}
       />
     );
@@ -103,7 +119,8 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
             iconOnly
             icon={RefreshCw}
             label={t('refresh')}
-            busy={page.loading}
+            busy={loading}
+            disabled={!connected}
             onPress={refresh}
           />
         </View>
@@ -117,51 +134,54 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
         {t('readOnly')}
       </Text>
       <View style={{ flex: 1 }}>
-        <FlatList
-          showsVerticalScrollIndicator={false}
-          inverted
-          data={newestFirst}
-          keyExtractor={(message) => message.event_id}
-          {...events}
-          contentContainerStyle={{
-            paddingHorizontal: space.regular,
-            paddingVertical: space.regular,
-            flexGrow: 1,
-            justifyContent: 'flex-end',
-            gap: space.small,
-          }}
-          ListFooterComponent={historyStart()}
-          renderItem={({ item, index }) => {
-            // A minute ends on the newer side of the row. Prepending history
-            // can then never remove a time label from the current anchor.
-            const next = newestFirst[index - 1];
-            const showTime =
-              !next ||
-              Math.floor(next.created_at_ms / 60_000) !== Math.floor(item.created_at_ms / 60_000);
-            return (
-              <View>
-                <MessageBody
-                  eventId={item.event_id}
-                  parts={item.parts}
-                  inViewport={visibleKeys.has(item.event_id)}
-                  generation={generation}
-                  user={item.role === 'user'}
-                  interrupted={item.interrupted}
-                  quote={quote(item.reply_to)}
-                />
-                {showTime && (
-                  <Text
-                    tone="secondary"
-                    variant="caption"
-                    style={{ alignSelf: 'center', marginVertical: space.small }}
-                  >
-                    {clock.group(item.created_at_ms)}
-                  </Text>
-                )}
-              </View>
-            );
-          }}
-        />
+        <AnswerDestination value={destination}>
+          <FlatList
+            showsVerticalScrollIndicator={false}
+            inverted
+            data={newestFirst}
+            keyExtractor={(message) => message.event_id}
+            {...events}
+            contentContainerStyle={{
+              paddingHorizontal: space.regular,
+              paddingVertical: space.regular,
+              flexGrow: 1,
+              justifyContent: 'flex-end',
+              gap: space.small,
+            }}
+            ListFooterComponent={historyStart()}
+            renderItem={({ item, index }) => {
+              // A minute ends on the newer side of the row. Prepending history
+              // can then never remove a time label from the current anchor.
+              const next = newestFirst[index - 1];
+              const showTime =
+                !next ||
+                Math.floor(next.created_at_ms / 60_000) !== Math.floor(item.created_at_ms / 60_000);
+              return (
+                <View>
+                  <MessageBody
+                    eventId={item.event_id}
+                    parts={item.parts}
+                    connected={connected}
+                    inViewport={visible && visibleKeys.has(item.event_id)}
+                    generation={generation}
+                    user={item.role === 'user'}
+                    interrupted={item.interrupted}
+                    quote={quote(item.reply_to)}
+                  />
+                  {showTime && (
+                    <Text
+                      tone="secondary"
+                      variant="caption"
+                      style={{ alignSelf: 'center', marginVertical: space.small }}
+                    >
+                      {clock.group(item.created_at_ms)}
+                    </Text>
+                  )}
+                </View>
+              );
+            }}
+          />
+        </AnswerDestination>
         <EdgeFade edge="top" height={space.small} />
         <EdgeFade edge="bottom" height={space.medium} />
         {!jumpInHeader && jump}

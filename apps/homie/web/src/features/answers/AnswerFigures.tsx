@@ -58,10 +58,12 @@ function Mark({ mark, selected }: { mark: FigureMark; selected?: string }) {
 
 export function Illustration({
   figure,
+  disabled,
   update,
   zoom,
 }: {
   figure: Figure;
+  disabled: boolean;
   update: (event: Interaction) => void;
   zoom: boolean;
 }) {
@@ -75,7 +77,7 @@ export function Illustration({
   );
   function choose(id?: string) {
     if (binding) {
-      if (id && id !== current?.id) update({ type: 'change', id: binding, value: id });
+      if (!disabled && id && id !== current?.id) update({ type: 'change', id: binding, value: id });
     } else setFocus(id === current?.id ? undefined : id);
   }
   return (
@@ -132,13 +134,14 @@ export function Illustration({
             parts[0]?.label
           ) : (
             <Select
-              label={label('parts')}
+              disabled={disabled && !!binding}
+              label={label('answerParts')}
               value={current?.id ?? ''}
-              placeholder={label('parts')}
+              placeholder={label('answerParts')}
               className="max-w-full bg-transparent text-secondary"
               onValueChange={(id) => choose(id || undefined)}
               options={[
-                { value: '', label: label('overview') },
+                { value: '', label: label('answerOverview') },
                 ...parts.map((part) => ({ value: part.id, label: part.label })),
               ]}
             />
@@ -156,7 +159,7 @@ export function Illustration({
 export function Table({ table, preview }: { table: AnswerTable; preview: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const rows = !preview || expanded ? table.rows : table.rows.slice(0, previewRows);
-  if (!table.rows.length) return <span className="text-secondary">{label('empty')}</span>;
+  if (!table.rows.length) return <span className="text-secondary">{label('answerEmpty')}</span>;
   return (
     <div>
       <div className="overflow-x-auto">
@@ -193,7 +196,7 @@ export function Table({ table, preview }: { table: AnswerTable; preview: boolean
       </div>
       {preview && table.rows.length > previewRows && (
         <Disclosure
-          title={expanded ? label('collapse') : showCount(table.rows.length)}
+          title={expanded ? label('answerCollapse') : showCount(table.rows.length)}
           expanded={expanded}
           toggle={() => setExpanded(!expanded)}
         />

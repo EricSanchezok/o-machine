@@ -24,12 +24,21 @@ import { horizontalScrub } from './horizontalScrub';
 
 type Update = (event: Interaction) => void;
 
-export function AnswerInput({ field, update }: { field: AnswerField; update: Update }) {
+export function AnswerInput({
+  field,
+  disabled,
+  update,
+}: {
+  field: AnswerField;
+  disabled: boolean;
+  update: Update;
+}) {
   const { t } = useLanguage();
   const { colors } = useTheme();
   const [editing, setEditing] = useState<string>();
   const text = editing ?? String(field.value);
   function change(next: string) {
+    if (disabled) return;
     setEditing(next);
     const value = fieldValue(field, next);
     if (value !== undefined) update({ type: 'change', id: field.id, value });
@@ -40,6 +49,8 @@ export function AnswerInput({ field, update }: { field: AnswerField; update: Upd
         {field.label}
       </Text>
       <Field
+        editable={!disabled}
+        accessibilityState={{ disabled }}
         label={field.label}
         placeholder={t(field.type === 'NumberInput' ? 'answerNumber' : 'answerText')}
         value={text}
@@ -65,10 +76,12 @@ const thumbRadius = space.wide / 2;
 
 export function AnswerSlider({
   slider,
+  disabled,
   update,
   busy,
 }: {
   slider: Slider;
+  disabled: boolean;
   update: Update;
   busy: boolean;
 }) {
@@ -79,12 +92,13 @@ export function AnswerSlider({
   const [value, setValue] = useState(slider.value);
   const { label, min, max, step, id } = slider;
   useEffect(() => {
-    if (busy) return;
+    if (busy && !disabled) return;
     lastValue.current = slider.value;
     setValue(slider.value);
-  }, [slider.value, busy]);
+  }, [slider.value, busy, disabled]);
 
   function change(fraction: number) {
+    if (disabled) return;
     const next = sliderValue(slider, fraction);
     if (next === lastValue.current) return;
     lastValue.current = next;
@@ -114,16 +128,17 @@ export function AnswerSlider({
           iconOnly
           icon={Minus}
           tone="subtle"
-          disabled={value <= min}
+          disabled={disabled || value <= min}
           onPress={() => adjust(-1)}
         />
-        <GestureDetector gesture={horizontalScrub(move)}>
+        <GestureDetector gesture={horizontalScrub(move, !disabled)}>
           <View
             accessible
             accessibilityRole="adjustable"
+            accessibilityState={{ disabled }}
             accessibilityLabel={label}
             accessibilityValue={{ min, max, now: value }}
-            accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
+            accessibilityActions={disabled ? [] : [{ name: 'increment' }, { name: 'decrement' }]}
             onAccessibilityAction={({ nativeEvent }) => {
               if (nativeEvent.actionName === 'increment') adjust(1);
               if (nativeEvent.actionName === 'decrement') adjust(-1);
@@ -174,7 +189,7 @@ export function AnswerSlider({
           iconOnly
           icon={Plus}
           tone="subtle"
-          disabled={value >= max}
+          disabled={disabled || value >= max}
           onPress={() => adjust(1)}
         />
       </View>

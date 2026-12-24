@@ -483,7 +483,12 @@ function ConversationNavigator({
         if ('channel' in route) {
           return (
             <ChannelHistoryScreen
-              key={`${generation}/${route.channel}`}
+              key={route.channel}
+              visible={visible && !sharing && !menu}
+              connected={
+                home.session.environment.data === 'connected' &&
+                home.session.environment.network !== 'offline'
+              }
               generation={generation}
               sourceId={route.channel}
               back={back}
@@ -510,7 +515,15 @@ function ConversationNavigator({
             />
           );
         }
-        return <BotThreadScreen key={route.bot.bot_id} home={home} bot={route.bot} back={back} />;
+        return (
+          <BotThreadScreen
+            key={route.bot.bot_id}
+            visible={visible && !sharing && !menu}
+            home={home}
+            bot={route.bot}
+            back={back}
+          />
+        );
     }
   }
 

@@ -21,7 +21,7 @@ The repository is organized into four orthogonal top-level zones (`crates/`, `ex
 o-machine/
 ├── crates/                 # Pure Rust core libraries and feature-gated backend adapters
 │   ├── proto/              # Zero-dependency serializable contracts (id, contract, permissions, time, transport, identity[/verify], pairing, actor, cancel, capability, policy, skill, event, presentation, hook, signal, extension/{mod,config,graph,trust,lockfile}, telemetry, oracle, store, runtime, control, wire, compat)
-│   ├── raster/             # Bounded still decoding and preview encoding for Gateway, Oracle, Homie and Roamie
+│   ├── raster/             # Bounded still decoding and preview encoding for Gateway, Oracle, UI, Homie and Roamie
 │   ├── kernel/             # Pure microkernel (store/telemetry/oracle <- hook/signal/skill <- capability <- runtime <- bot <- foreground <- gateway)
 │   ├── storage/            # Persistence backends gated by Cargo features (in_memory/, sqlite/, fs/, postgres/, s3/)
 │   ├── oracle/             # Multi-vendor LLM routing, multimodal media compilation, SSE streaming assembly, structured error classification, and unified backoff+failover scheduling
@@ -91,7 +91,7 @@ flowchart LR
 
 [Message presentations](specs/0055-message-presentations.md) travel on existing messages. `proto` defines the reference and document format, the kernel verifies dependencies, owns retention, and projects each reader's Control, Data, and Signal view, and the gateway transports capability headers and bounded blob transfers. SDK clients opt in per connection. Renderer catalogs and actions belong to their producers and clients.
 
-[Interactive answers](../extensions/ui/README.md) use one complete presentation per message. The optional UI extension owns the [delegation guidance and composition tools](decisions/0096-delegated-visual-answers.md). Foreground routes and delivers the answer. The subject Bot can load the extension's visualization Skill and compose the presentation. Homie and Roamie link the extension's client library for resource checks and local calculation. Their renderers share the typed view, [figure geometry and format selection](decisions/0097-native-illustrations.md), layout rules and gesture ordering. Each app owns its session, local storage, theme, native controls and confirmations. [ADR 0095](decisions/0095-local-interactive-answers.md) describes the isolation boundary.
+[Interactive answers](../extensions/ui/README.md) use one complete presentation per message. The optional UI extension owns the [delegation guidance and composition tools](decisions/0096-delegated-visual-answers.md). Foreground routes and delivers the answer. The subject Bot can load the extension's visualization Skill and compose the presentation. Homie and Roamie link the extension's client library for resource checks and local calculation. Their renderers share the typed view, [figure geometry and format selection](decisions/0097-native-illustrations.md), layout rules and gesture ordering. Each app owns its session, local storage, theme, native controls and confirmations. [ADR 0095](decisions/0095-local-interactive-answers.md) describes local rendering. [ADR 0099](decisions/0099-metered-answer-calculations.md) covers compile-only composition and isolated execution.
 
 ## Reliability and performance invariants
 

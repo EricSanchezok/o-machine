@@ -5,21 +5,21 @@
 use proto::capability::{AgentExposure, CapabilityEffect, CapabilityGroup, CapabilitySpec};
 use serde_json::json;
 
-pub(super) const INTERFACE: &str = "ui@1.2";
-pub(super) const GROUP: &str = "ui";
-pub(super) const CATALOG: &str = "catalog";
-pub(super) const COMPOSE: &str = "compose";
+pub(super) const UI_INTERFACE: &str = "ui@1.2";
+pub(super) const UI_GROUP: &str = "ui";
+pub(super) const UI_CATALOG: &str = "catalog";
+pub(super) const UI_COMPOSE: &str = "compose";
 
 const CLAIM: &str = concat!(
     "For comparisons, trends, choices, shapes, motion or mechanisms, ",
-    "delegate to ONE subject Bot with this group and the visualization skill. Simple cases count. ",
+    "delegate to ONE subject Bot with this group and the visualize skill. Simple cases count. ",
     "Ask for ONE figure. Wait silently. Forward corrections once to that Bot. Keep other constraints. ",
     "Deliver ONCE with the matching presentation and 1–2 plain sentences. Never invent currency, units or periods. For trends use only observed points. Use plain math, no LaTeX. ",
     "Skip isolated facts, one-off sums and text-only requests.",
 );
 
 const INSTRUCTIONS: &str = concat!(
-    "Read the visualization skill if available. Check {{tool:catalog}} for syntax and use {{tool:compose}} once ready. ",
+    "Read the visualize skill if available. Check {{tool:catalog}} for syntax and use {{tool:compose}} once ready. ",
     "Choose ONE focal figure. For mechanisms and spatial questions draw the actual parts with Drawing, labels and arrows. ",
     "Link positions to the cause. No second plot in the drawing. For trends or prices use Chart style=line, for categories use Chart style=bar. Never draw axes by hand. ",
     "Show one result, the margin and only controls that matter. Use plain math symbols. No LaTeX, repeated numbers, extra charts, tables or gesture instructions. ",
@@ -28,9 +28,9 @@ const INSTRUCTIONS: &str = concat!(
     "Never narrate tools or copy private data into code.",
 );
 
-pub(super) fn tools() -> Result<CapabilityGroup, String> {
+pub(super) fn capability_group() -> Result<CapabilityGroup, String> {
     let catalog = CapabilitySpec::new(
-        CATALOG,
+        UI_CATALOG,
         "Look up drawing shapes, layout, chart and calculation syntax before composing an answer. Immediate, read-only. Check before drawing.",
         json!({"type": "object", "properties": {}, "additionalProperties": false}),
     )
@@ -46,7 +46,7 @@ pub(super) fn tools() -> Result<CapabilityGroup, String> {
             "kind": {
                 "type": "string",
                 "enum": ["data", "image"],
-                "description": "data for JSON, image for a still JPEG, PNG or WebP."
+                "description": "data for JSON up to 512 KiB. image for a still JPEG, PNG, WebP, BMP, HEIC, HEIF or AVIF up to 2 MiB."
             },
             "blob_id": {
                 "type": "string",
@@ -57,7 +57,7 @@ pub(super) fn tools() -> Result<CapabilityGroup, String> {
         "additionalProperties": false
     });
     let compose = CapabilitySpec::new(
-        COMPOSE,
+        UI_COMPOSE,
         "Build a visual answer when seeing or changing something helps more than prose. Waits for syntax checks and temporary storage. No code runs and no message is sent. Forward the presentation ID with a concise standalone conclusion. See {{tool:catalog}} for syntax.",
         json!({
             "type": "object",
@@ -86,9 +86,9 @@ pub(super) fn tools() -> Result<CapabilityGroup, String> {
         }),
     );
     Ok(CapabilityGroup {
-        name: GROUP.into(),
+        name: UI_GROUP.into(),
         exposure: AgentExposure::Bot,
-        interface: Some(proto::InterfaceContract::parse(INTERFACE)?),
+        interface: Some(proto::InterfaceContract::parse(UI_INTERFACE)?),
         claim: Some(CLAIM.into()),
         instructions: Some(INSTRUCTIONS.into()),
         entries: vec![catalog, compose],
@@ -96,4 +96,4 @@ pub(super) fn tools() -> Result<CapabilityGroup, String> {
     })
 }
 
-pub(super) const GUIDE: &str = include_str!("catalog.txt");
+pub(super) const CATALOG_TEXT: &str = include_str!("catalog.txt");

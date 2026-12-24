@@ -9,8 +9,8 @@ use proto::{BlobId, id::is_valid_sha256_digest};
 use sdk::OMachineClient;
 use serde::Deserialize;
 use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -46,9 +46,10 @@ impl AnswerRequest {
 
 type Cache = VecDeque<(BlobId, Arc<PreparedAnswer>)>;
 
+#[derive(Default)]
 pub struct AnswerSession {
     cache: Mutex<Cache>,
-    updates: Arc<Semaphore>,
+    writers: Mutex<HashMap<String, Weak<Semaphore>>>,
 }
 
 /// The write permit remains held until the host checks its session and commits
@@ -57,15 +58,6 @@ pub struct Transition {
     pub view: AnswerView,
     pub saved: Option<Vec<u8>>,
     _permit: OwnedSemaphorePermit,
-}
-
-impl Default for AnswerSession {
-    fn default() -> Self {
-        Self {
-            cache: Mutex::default(),
-            updates: Arc::new(Semaphore::new(1)),
-        }
-    }
 }
 
 // Bound untrusted work even when the caller cancels and starts a new session.
@@ -103,38 +95,49 @@ impl AnswerSession {
         request: AnswerRequest,
         read_choices: impl Future<Output = Result<Option<Vec<u8>>, E>> + Send,
     ) -> Result<Transition, E> {
-        let permit = self
-            .updates
-            .clone()
+        let occurrence = request.occurrence()?;
+        let writer = {
+            let mut writers = self.writers.lock().map_err(|_| AnswerError::Stale)?;
+            writers.retain(|_, writer| writer.strong_count() > 0);
+            if let Some(writer) = writers.get(&occurrence).and_then(Weak::upgrade) {
+                writer
+            } else {
+                let writer = Arc::new(Semaphore::new(1));
+                writers.insert(occurrence, Arc::downgrade(&writer));
+                writer
+            }
+        };
+        let permit = writer
             .acquire_owned()
             .await
             .map_err(|_| AnswerError::Stale)?;
-        let saved = read_choices.await?;
+        let stored_bytes = read_choices.await?;
         let work = WORKERS.acquire().await.map_err(|_| AnswerError::Stale)?;
-        Ok(tokio::task::spawn_blocking(move || {
+        let (view, saved) = tokio::task::spawn_blocking(move || {
             let _work = work;
-            let saved = saved
+            let previous = stored_bytes
                 .as_deref()
                 .filter(|b| b.len() <= super::MAX_CHOICES_BYTES)
                 .and_then(|b| serde_json::from_slice::<Choices>(b).ok());
             if let Some(revision) = request.revision
-                && revision != saved.as_ref().map_or(0, |c| c.revision).to_string()
+                && revision != previous.as_ref().map_or(0, |c| c.revision).to_string()
             {
                 return Err(AnswerError::Stale);
             }
-            let (view, next) = answer.interact(saved.as_ref(), request.interaction.as_ref())?;
-            let saved = request
+            let (view, next) = answer.interact(previous.as_ref(), request.interaction.as_ref())?;
+            let encoded_choices = request
                 .interaction
                 .map(|_| serde_json::to_vec(&next))
                 .transpose()
                 .map_err(|_| AnswerError::Stale)?;
-            Ok(Transition {
-                view,
-                saved,
-                _permit: permit,
-            })
+            Ok((view, encoded_choices))
         })
         .await
-        .map_err(|_| AnswerError::Computation)??)
+        .map_err(|_| AnswerError::Computation)??;
+        Ok(Transition {
+            view,
+            saved,
+            _permit: permit,
+        })
     }
 }

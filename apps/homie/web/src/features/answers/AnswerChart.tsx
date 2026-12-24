@@ -16,14 +16,14 @@ import {
   usesBarColumns,
   usesStackedReadings,
 } from '@o-machine/interactive-answers';
-import { type PointerEvent, useState } from 'react';
+import { type PointerEvent, useMemo, useState } from 'react';
 import { Disclosure } from './AnswerControls';
 import { figureColor } from './figureColors';
 import { label, showCount } from './labels';
 
 export function Chart({ chart, surface }: { chart: AnswerChart; surface: ReadingSurface }) {
-  const geometry = chartGeometry(chart);
-  if (!geometry.marks.length) return <span className="text-secondary">{label('empty')}</span>;
+  const geometry = useMemo(() => chartGeometry(chart), [chart]);
+  if (!geometry.marks.length) return <span className="text-secondary">{label('answerEmpty')}</span>;
   return (
     <figure className="space-y-2">
       {chart.style === 'line' && chart.points.length > 1 ? (
@@ -64,8 +64,8 @@ function Reading({
           stacked ? 'grid min-w-0 gap-1' : 'flex min-w-0 flex-wrap justify-end gap-x-3 gap-y-1'
         }
       >
-        {mark.readings.map(({ stroke, color, name, dash, value }) => (
-          <span key={stroke} className="inline-flex min-w-0 items-center gap-1.5">
+        {mark.readings.map(({ color, name, dash, value }) => (
+          <span key={name ?? ''} className="inline-flex min-w-0 items-center gap-1.5">
             {mark.readings.length > 1 && (
               <>
                 <svg aria-hidden width="18" height="8" className="shrink-0">
@@ -81,7 +81,7 @@ function Reading({
                   />
                 </svg>
                 <span className="min-w-0 grow text-xs text-secondary">
-                  {name ?? label('value')}
+                  {name ?? label('answerValue')}
                 </span>
               </>
             )}
@@ -107,10 +107,10 @@ function Bars({
   const visible = previewBars(marks, chart.selected_index, !preview || expanded);
   const columns = usesBarColumns(marks);
   const stacked = !columns && usesStackedReadings(geometry);
-  function track({ y, stroke, color }: ChartMark['readings'][number]) {
+  function track({ y, name, color }: ChartMark['readings'][number]) {
     const { left, width } = barSegment(y, baseline);
     return (
-      <svg key={stroke} aria-hidden className="h-1.5 w-full overflow-visible">
+      <svg key={name ?? ''} aria-hidden className="h-1.5 w-full overflow-visible">
         <rect x={left} width={width} height="100%" rx="3" fill={figureColor(color)} />
         {low < 0 && high > 0 && (
           <rect y="-2" width="1" height="10" x={`${100 - baseline}%`} fill={figureColor('muted')} />
@@ -126,22 +126,22 @@ function Bars({
           aria-hidden
           className="flex flex-wrap justify-end gap-x-4 gap-y-1 text-xs text-secondary"
         >
-          {geometry.series.map(({ stroke, color, name }) => (
-            <span key={stroke} className="inline-flex min-w-0 items-center gap-1.5">
+          {geometry.series.map(({ color, name }) => (
+            <span key={name ?? ''} className="inline-flex min-w-0 items-center gap-1.5">
               <svg aria-hidden width="12" height="4" className="shrink-0">
                 <rect width="12" height="4" rx="2" fill={figureColor(color)} />
               </svg>
-              <span className="min-w-0">{name ?? label('value')}</span>
+              <span className="min-w-0">{name ?? label('answerValue')}</span>
             </span>
           ))}
         </div>
       )}
       {visible.map((mark) => (
         <div
-          key={mark.x}
+          key={mark.index}
           aria-current={mark.index === chart.selected_index}
           role="img"
-          aria-label={pointDescription(chart, mark.index, label('value'))}
+          aria-label={pointDescription(chart, mark.index, label('answerValue'))}
           className={
             columns ? 'grid grid-cols-[23%_minmax(0,1fr)] items-center gap-2' : 'space-y-1'
           }
@@ -161,7 +161,7 @@ function Bars({
                 {mark.readings.map((reading) => (
                   <div
                     className="grid grid-cols-[minmax(0,1fr)_6ch] items-center gap-1 text-xs tabular-nums"
-                    key={reading.stroke}
+                    key={reading.name ?? ''}
                   >
                     {track(reading)}
                     <span className="text-right font-medium">{reading.value}</span>
@@ -183,7 +183,7 @@ function Bars({
       ))}
       {preview && marks.length > previewRows && (
         <Disclosure
-          title={expanded ? label('collapse') : showCount(marks.length)}
+          title={expanded ? label('answerCollapse') : showCount(marks.length)}
           expanded={expanded}
           toggle={() => setExpanded(!expanded)}
         />
@@ -261,9 +261,9 @@ function Trend({
                   vectorEffect="non-scaling-stroke"
                 />
               )}
-              {geometry.series.map(({ stroke, dash, color, samples }) => (
+              {geometry.series.map(({ name, stroke, dash, color, samples }) => (
                 <polyline
-                  key={stroke}
+                  key={name ?? ''}
                   points={samples.map((p) => `${p.x},${p.y}`).join(' ')}
                   stroke={figureColor(color)}
                   strokeWidth={stroke === 'dashed' ? 2 : 2.5}
@@ -275,9 +275,9 @@ function Trend({
                 />
               ))}
             </svg>
-            {current?.readings.map(({ stroke, y, color }) => (
+            {current?.readings.map(({ name, stroke, y, color }) => (
               <svg
-                key={stroke}
+                key={name ?? ''}
                 width="12"
                 height="12"
                 aria-hidden
@@ -309,8 +309,8 @@ function Trend({
               step={1}
               value={index}
               className="absolute inset-0 m-0 h-full w-full cursor-crosshair opacity-0"
-              aria-label={label('inspect')}
-              aria-valuetext={pointDescription(chart, index, label('value'))}
+              aria-label={label('answerInspect')}
+              aria-valuetext={pointDescription(chart, index, label('answerValue'))}
               onChange={(e) => inspect(e.currentTarget.valueAsNumber)}
               onPointerDown={(e) => {
                 e.preventDefault();

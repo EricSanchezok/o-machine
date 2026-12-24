@@ -63,17 +63,17 @@ pub(super) async fn publish(
             executable: false,
         });
     }
-    let guide = RemoteSkillSpec {
+    let skill = RemoteSkillSpec {
         name: metadata.name,
         description: metadata.description,
         files,
         requires: vec![InterfaceRequirement {
-            interface: InterfaceContract::parse(catalog::INTERFACE)?,
-            operations: vec![catalog::CATALOG.into(), catalog::COMPOSE.into()],
+            interface: InterfaceContract::parse(catalog::UI_INTERFACE)?,
+            operations: vec![catalog::UI_CATALOG.into(), catalog::UI_COMPOSE.into()],
         }],
     };
     sender
-        .sync_skills(vec![guide])
+        .sync_skills(vec![skill])
         .await
         .map_err(|_| "skill synchronization failed".to_owned())
 }

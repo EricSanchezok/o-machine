@@ -2,7 +2,7 @@
   "name": "@o-machine/interactive-answers",
   "private": true,
   "version": "1.0.0",
-  "description": "Native view contract and interaction ordering for om-ui-v1 and om-ui-v2",
+  "description": "Native view contract and interaction ordering for om-ui-v1 through om-ui-v3",
   "type": "module",
   "exports": "./index.ts",
   "types": "./index.ts",

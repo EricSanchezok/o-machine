@@ -23,3 +23,5 @@ For a step-by-step exercise store only the progress that cannot be derived from 
 ```
 
 Use a draft only if the reader benefits from continuing the conversation with their current selection. Include the selected facts in its text. It is editable and unsent. A local button cannot contact anyone, book anything or update a service.
+
+For a requested checklist action, use `<CompleteTodo bot="exact-bot-id" item="2" revision="7"/>` only when a connected checklist tool just returned the existing open item, its owner and exact revision. Use the values from that result. This opens a review for the reader to confirm. It never completes the task by itself. When the tool or any identifier is missing, omit the action.

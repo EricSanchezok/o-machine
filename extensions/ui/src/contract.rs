@@ -7,10 +7,12 @@
 use proto::{BlobId, PresentationDocument, PresentationFormats};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 pub const FORMAT: &str = "om-ui-v1";
 pub const ILLUSTRATION_FORMAT: &str = "om-ui-v2";
-const SUPPORTED_FORMATS: [&str; 2] = [FORMAT, ILLUSTRATION_FORMAT];
+pub const SHARED_ASSET_FORMAT: &str = "om-ui-v3";
+const SUPPORTED_FORMATS: [&str; 3] = [FORMAT, ILLUSTRATION_FORMAT, SHARED_ASSET_FORMAT];
 pub const MAX_LAYOUT_BYTES: usize = 48 * 1024;
 pub const MAX_PROGRAM_BYTES: usize = 48 * 1024;
 pub const MAX_DATA_BYTES: usize = 512 * 1024;
@@ -36,6 +38,11 @@ pub enum AnswerError {
     Invalid(String),
     #[error("A referenced file is unavailable. Use an existing file or reply with text.")]
     Unavailable,
+    /// Preserve verified authorization and identity failures until the
+    /// consuming runtime can apply its normal session policy.
+    #[cfg(feature = "client")]
+    #[error("The answer could not be downloaded.")]
+    Download(#[from] sdk::GatewayError),
     #[error(
         "The calculation exceeded its limits or returned invalid data. Simplify it or reply with text."
     )]
@@ -81,6 +88,9 @@ impl ResourceKind {
 pub struct Answer {
     pub(crate) elements: Vec<Element>,
     pub(crate) resources: Vec<Resource>,
+    /// Additional names refer directly to a listed resource. No alias chains.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) aliases: BTreeMap<String, String>,
 }
 
 impl Answer {
@@ -89,6 +99,7 @@ impl Answer {
         let answer = Self {
             elements: crate::compiler::parse(layout)?,
             resources,
+            aliases: BTreeMap::new(),
         };
         answer.validate()?;
         Ok(answer)
@@ -96,7 +107,9 @@ impl Answer {
 
     // Keep ordinary charts and historical diagrams readable on v1 clients.
     fn format(&self) -> &'static str {
-        if self
+        if !self.aliases.is_empty() {
+            SHARED_ASSET_FORMAT
+        } else if self
             .widgets()
             .any(|widget| matches!(widget, Widget::Drawing { .. } | Widget::Details { .. }))
         {
@@ -110,18 +123,38 @@ impl Answer {
         if assets.len() != self.resources.len() {
             return Err(invalid("Include one file for each named resource."));
         }
+        let mut manifest = self.clone();
+        let mut unique = Vec::with_capacity(assets.len());
+        let mut resources: Vec<Resource> = Vec::with_capacity(assets.len());
+        for (resource, id) in manifest.resources.into_iter().zip(assets) {
+            if let Some(position) = unique.iter().position(|existing| existing == &id) {
+                let original = &resources[position];
+                if original.kind != resource.kind || resource.kind == ResourceKind::Program {
+                    return Err(invalid("Use a separate file for each kind of input."));
+                }
+                manifest
+                    .aliases
+                    .insert(resource.name, original.name.clone());
+            } else {
+                resources.push(resource);
+                unique.push(id);
+            }
+        }
+        manifest.resources = resources;
         let Value::Object(content) =
-            serde_json::to_value(self).map_err(|_| invalid("Invalid layout."))?
+            serde_json::to_value(&manifest).map_err(|_| invalid("Invalid layout."))?
         else {
             return Err(invalid("Invalid document."));
         };
         let document = PresentationDocument {
             version: 1,
-            format: self.format().to_owned(),
+            format: manifest.format().to_owned(),
             content,
-            assets,
+            assets: unique,
         };
-        document.to_blob().map_err(invalid)?;
+        document
+            .to_blob()
+            .map_err(|_| invalid("Use valid file IDs and a simpler layout with less nesting."))?;
         Ok(document)
     }
 
@@ -132,6 +165,11 @@ impl Answer {
         document.to_blob().map_err(invalid)?;
         let answer: Self = serde_json::from_value(Value::Object(document.content.clone()))
             .map_err(|_| invalid("Invalid component or resource."))?;
+        if !answer.aliases.is_empty() && document.format != SHARED_ASSET_FORMAT {
+            return Err(invalid(
+                "Use the shared asset format for additional resource names.",
+            ));
+        }
         if document.format == FORMAT && answer.format() != FORMAT {
             return Err(invalid(
                 "Use the illustration format for Drawing and Details.",

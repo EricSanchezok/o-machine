@@ -29,8 +29,14 @@ export type LayoutElement =
   | Exclude<AnswerElement, AnswerPath>
   | { type: 'Diagram'; paths: AnswerPath[] };
 
-function textWidth(text: string) {
-  return Array.from(text).reduce((sum, char) => sum + (char.charCodeAt(0) >= 0x2e80 ? 2 : 1), 0);
+// Approximate glyph width in narrow character units for both renderers.
+export function textWidth(text: string, limit = Infinity) {
+  let width = 0;
+  for (const char of text) {
+    width += char.charCodeAt(0) >= 0x2e80 ? 2 : 1;
+    if (width >= limit) return limit;
+  }
+  return width;
 }
 
 // Large numerals work for a concise amount. For a sentence or formula,

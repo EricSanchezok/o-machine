@@ -10,12 +10,15 @@ import { Button, SegmentedTabs, Select } from '@/design/primitives';
 
 export function AnswerChoice({
   choice,
+  disabled,
   update,
 }: {
   choice: Choice;
+  disabled: boolean;
   update: (event: Interaction) => void;
 }) {
   const props = {
+    disabled,
     label: choice.label,
     value: choice.value,
     options: choice.options.map((value) => ({ value, label: value })),

@@ -70,6 +70,11 @@ export type MachineSnapshot = {
  */
 session?: string,
 /**
+ * Local lifetime of mounted answers. Only a reconnect with unchanged
+ * pairing credentials and permissions can retain this identifier.
+ */
+answerSession?: string,
+/**
  * Active connection state.
  */
 connection: ConnectionState,

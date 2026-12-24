@@ -19,56 +19,40 @@ const BUDGET_HINT: &str = "Simplify the drawing. Use at most 128 shapes, 1536 po
 const POINT_HINT: &str =
     "Use numeric [x,y] pairs within ±4096. A curve needs three or four points, including its ends.";
 
-/// Limit total native display work even if a layout repeats the same source.
-#[derive(Default)]
-pub(super) struct DrawingBudget {
-    shapes: usize,
-    points: usize,
-}
-
-impl DrawingBudget {
-    pub(super) fn check(
-        &mut self,
-        scene: &Value,
-        answer: &Answer,
-        select: Option<&str>,
-    ) -> AnswerResult<()> {
-        check_keys(scene, &[&["width", "height", "shapes"]])?;
-        let width = number(&scene["width"], 64.0, 1024.0, CANVAS_HINT)?;
-        let height = number(&scene["height"], 64.0, 1024.0, CANVAS_HINT)?;
-        if !(0.5..=4.0).contains(&(width / height)) {
-            return Err(invalid(CANVAS_HINT));
-        }
-        let mut figure = Figure::default();
-        figure.visit(&scene["shapes"], 0, 1.0)?;
-        if let Some(key) = select {
-            let options = answer.choice_options(key).ok_or(AnswerError::Computation)?;
-            if figure.labels.is_empty()
-                || figure
-                    .labels
-                    .iter()
-                    .any(|name| !options.iter().any(|item| item == name))
-            {
-                return Err(invalid(
-                    "Give selectable parts labels matching options of the linked Tabs or Select.",
-                ));
-            }
-        }
-        self.shapes += figure.shapes;
-        self.points += figure.points;
-        if self.shapes > 256 || self.points > 3072 {
+/// Validate one figure. The projection accounts for the complete visible view.
+pub(super) fn validate<'a>(
+    scene: &'a Value,
+    answer: &Answer,
+    select: Option<&str>,
+) -> AnswerResult<Figure<'a>> {
+    check_keys(scene, &[&["width", "height", "shapes"]])?;
+    let width = number(&scene["width"], 64.0, 1024.0, CANVAS_HINT)?;
+    let height = number(&scene["height"], 64.0, 1024.0, CANVAS_HINT)?;
+    if !(0.5..=4.0).contains(&(width / height)) {
+        return Err(invalid(CANVAS_HINT));
+    }
+    let mut figure = Figure::default();
+    figure.visit(&scene["shapes"], 0, 1.0)?;
+    if let Some(key) = select {
+        let options = answer.choice_options(key).ok_or(AnswerError::Computation)?;
+        if figure.labels.is_empty()
+            || figure
+                .labels
+                .iter()
+                .any(|name| !options.iter().any(|item| item == name))
+        {
             return Err(invalid(
-                "Keep all visible drawings together within 256 shapes and 3072 points.",
+                "Give selectable parts labels matching options of the linked Tabs or Select.",
             ));
         }
-        Ok(())
     }
+    Ok(figure)
 }
 
 #[derive(Default)]
-struct Figure<'a> {
-    shapes: usize,
-    points: usize,
+pub(super) struct Figure<'a> {
+    pub(super) shapes: usize,
+    pub(super) points: usize,
     labels: BTreeSet<&'a str>,
 }
 

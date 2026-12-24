@@ -6,13 +6,15 @@ import { Gesture } from 'react-native-gesture-handler';
 
 // Let the conversation keep vertical drags. A tap and a horizontal scrub
 // select the same position without also activating the surrounding message.
-export function horizontalScrub(move: (x: number) => void) {
+export function horizontalScrub(move: (x: number) => void, enabled = true) {
   const drag = Gesture.Pan()
+    .enabled(enabled)
     .activeOffsetX([-5, 5])
     .failOffsetY([-8, 8])
     .runOnJS(true)
     .onUpdate(({ x }) => move(x));
   const tap = Gesture.Tap()
+    .enabled(enabled)
     .runOnJS(true)
     .onEnd(({ x }, ok) => {
       if (ok) move(x);

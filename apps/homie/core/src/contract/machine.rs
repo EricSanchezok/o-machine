@@ -109,6 +109,11 @@ pub struct MachineSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub session: Option<String>,
+    /// Local lifetime of mounted answers. Only a reconnect with unchanged
+    /// pairing credentials and permissions can retain this identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub answer_session: Option<String>,
     /// Active connection state.
     pub connection: ConnectionState,
     /// Live Data connection path, or `None` when disconnected or the path is unknown.

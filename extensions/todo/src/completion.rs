@@ -33,14 +33,15 @@ pub struct CompletionReview {
     goal: Option<String>,
 }
 
-fn unavailable() -> GatewayError {
+fn invalid_completion_target() -> GatewayError {
     GatewayError::InvalidArgument("Reopen the current checklist to review this task.".to_owned())
 }
 
 impl CompletionTarget {
     /// No selector is guessed when there is more than one compatible provider.
     pub async fn review(self, client: &OMachineClient) -> sdk::Result<CompletionReview> {
-        let interface = InterfaceContract::parse("todo@1.0").map_err(|_| unavailable())?;
+        let interface =
+            InterfaceContract::parse("todo@1.0").map_err(|_| invalid_completion_target())?;
         let mut services = client
             .runtime()
             .controls()
@@ -57,9 +58,9 @@ impl CompletionTarget {
                         .iter()
                         .all(|name| service.actions.iter().any(|a| a.name == *name))
             });
-        let service = services.next().ok_or_else(unavailable)?;
+        let service = services.next().ok_or_else(invalid_completion_target)?;
         if services.next().is_some() {
-            return Err(unavailable());
+            return Err(invalid_completion_target());
         }
         let request = TodoGetRequest {
             bot_id: self.bot.clone(),
@@ -70,16 +71,16 @@ impl CompletionTarget {
         let list = response
             .list
             .filter(|list| list.bot_id == self.bot && list.revision.to_string() == self.revision)
-            .ok_or_else(unavailable)?;
+            .ok_or_else(invalid_completion_target)?;
         let item = list
             .items
             .into_iter()
             .find(|i| i.id == self.item && !i.status.is_terminal())
-            .ok_or_else(unavailable)?;
+            .ok_or_else(invalid_completion_target)?;
         Ok(CompletionReview {
             target: self,
             namespace: service.namespace,
-            owner: service.owner.ok_or_else(unavailable)?,
+            owner: service.owner.ok_or_else(invalid_completion_target)?,
             title: item.title,
             goal: list.goal,
         })
@@ -91,9 +92,13 @@ impl CompletionReview {
     /// owner and exact display details, then change only the reviewed status.
     pub async fn confirm(self, client: &OMachineClient) -> sdk::Result<()> {
         if self.target.clone().review(client).await? != self {
-            return Err(unavailable());
+            return Err(invalid_completion_target());
         }
-        let revision: u64 = self.target.revision.parse().map_err(|_| unavailable())?;
+        let revision: u64 = self
+            .target
+            .revision
+            .parse()
+            .map_err(|_| invalid_completion_target())?;
         let request = TodoUpdateRequest {
             bot_id: self.target.bot,
             expected_revision: Some(revision),

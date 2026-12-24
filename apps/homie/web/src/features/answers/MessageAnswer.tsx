@@ -5,6 +5,7 @@
 import {
   AnswerController,
   type AnswerElement,
+  type AnswerRequest,
   answerLayout,
   elementKey,
   fitsThreeColumns,
@@ -14,12 +15,16 @@ import {
   type LayoutElement,
   needsFullRow,
   type ReadingSurface,
+  sliderValue,
 } from '@o-machine/interactive-answers';
 import {
   createContext,
+  memo,
   type RefObject,
+  useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -27,6 +32,7 @@ import {
 } from 'react';
 import { homieBridge } from '@/bridge/client';
 import type { ChatPart } from '@/bridge/generated';
+import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { ExpandDetailIcon, ResetIcon, ZoomInIcon, ZoomOutIcon } from '@/design/icons';
 import { Button, Dialog, IconButton, Slider, Switch } from '@/design/primitives';
@@ -40,7 +46,6 @@ import { label } from './labels';
 export type ReplyEditor = { append: (text: string) => void };
 type Destination = {
   thread: string;
-  session?: string;
   editor: RefObject<ReplyEditor | null> | null;
 };
 
@@ -48,13 +53,17 @@ export const AnswerDestination = createContext<Destination | null>(null);
 
 export function MessageAnswer({ message }: { message: { id: string; parts: ChatPart[] } }) {
   const destination = useContext(AnswerDestination);
+  const session = useHomieStore((s) => s.machine.session);
+  const answerSession = useHomieStore((s) => s.machine.answerSession);
+  const connected = useHomieStore((s) => s.machine.connection === 'connected');
   const part = message.parts.find((part) => part.type === 'presentation');
-  if (!destination?.session || !part) return null;
-  const { session, thread, editor } = destination;
+  if (!destination || !session || !part) return null;
+  const { thread, editor } = destination;
   return (
     <AnswerCard
-      key={JSON.stringify([session, thread, message.id, part.documentId])}
+      key={JSON.stringify([answerSession ?? session, thread, message.id, part.documentId])}
       session={session}
+      connected={connected}
       thread={thread}
       editor={editor}
       eventId={message.id}
@@ -63,32 +72,38 @@ export function MessageAnswer({ message }: { message: { id: string; parts: ChatP
   );
 }
 
-function AnswerCard({
+const AnswerCard = memo(function AnswerCard({
   session,
+  connected,
   thread,
   editor,
   eventId,
   documentId,
 }: Destination & {
   session: string;
+  connected: boolean;
   eventId: string;
   documentId: string;
 }) {
   const panel = useRef<HTMLDivElement>(null);
-  const controller = useMemo(
-    () =>
-      new AnswerController({ document_id: documentId, event_id: eventId, thread }, (request) =>
-        homieBridge.interactiveAnswer(session, request),
-      ),
-    [session, thread, eventId, documentId],
+  const [visible, setVisible] = useState(false);
+  const send = useCallback(
+    (input: AnswerRequest) => homieBridge.interactiveAnswer(session, input),
+    [session],
   );
-  const { view, busy, failed } = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+  const [controller] = useState(
+    () => new AnswerController({ document_id: documentId, event_id: eventId, thread }, send),
+  );
+  const { view, busy, failed, inputEpoch } = useSyncExternalStore(
+    controller.subscribe,
+    controller.getSnapshot,
+  );
   const [canvas, setCanvas] = useState<'inline' | 'open' | 'zoom'>('inline');
   const expanded = canvas !== 'inline';
   const zoom = canvas === 'zoom';
-  const { body, expandedBody, lead, reply, inset, expandable, zoomable } = answerLayout(
-    view?.elements ?? [],
-    !!editor,
+  const { body, expandedBody, lead, reply, inset, expandable, zoomable } = useMemo(
+    () => answerLayout(view?.elements ?? [], !!editor),
+    [view, editor],
   );
   const resets = !!view && view.reset !== 'hidden';
   const modified = view?.reset === 'modified';
@@ -97,14 +112,15 @@ function AnswerCard({
     const node = panel.current;
     if (!node) return;
     const observer = new IntersectionObserver(([entry]) => {
-      if (entry?.isIntersecting) {
-        observer.disconnect();
-        controller.open();
-      }
+      setVisible(!!entry?.isIntersecting);
     });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [controller]);
+  }, []);
+  useLayoutEffect(
+    () => controller.observe(send, visible || expanded, connected),
+    [controller, send, visible, expanded, connected],
+  );
 
   function group(
     nodes: AnswerElement[],
@@ -201,12 +217,14 @@ function AnswerCard({
         return <Chart chart={node} surface={surface} />;
       case 'Diagram':
       case 'Drawing':
-        return <Illustration figure={node} update={update} zoom={enlarged && zoom} />;
+        return (
+          <Illustration figure={node} disabled={failed} update={update} zoom={enlarged && zoom} />
+        );
       case 'Table':
         return <Table table={node} preview={surface === 'message'} />;
       case 'TextInput':
       case 'NumberInput':
-        return <AnswerInput field={node} update={update} />;
+        return <AnswerInput key={inputEpoch} disabled={failed} field={node} update={update} />;
       case 'Slider':
         return (
           <div>
@@ -215,13 +233,20 @@ function AnswerCard({
               <span className="font-semibold text-accent tabular-nums">{node.value}</span>
             </div>
             <Slider
+              disabled={failed}
               className="w-full"
               label={node.label}
               min={node.min}
               max={node.max}
               step={node.step}
               value={node.value}
-              onValueChange={(value) => update({ type: 'change', id: node.id, value })}
+              onValueChange={(value) =>
+                update({
+                  type: 'change',
+                  id: node.id,
+                  value: sliderValue(node, (value - node.min) / (node.max - node.min)),
+                })
+              }
             />
           </div>
         );
@@ -230,6 +255,7 @@ function AnswerCard({
           <div className="flex items-center justify-between gap-2">
             {node.label}
             <Switch
+              disabled={failed}
               checked={node.value}
               label={node.label}
               onCheckedChange={(value) => update({ type: 'change', id: node.id, value })}
@@ -238,7 +264,7 @@ function AnswerCard({
         );
       case 'Tabs':
       case 'Select':
-        return <AnswerChoice choice={node} update={update} />;
+        return <AnswerChoice disabled={failed} choice={node} update={update} />;
       case 'LocalButton':
         return (
           <Button
@@ -256,11 +282,13 @@ function AnswerCard({
             variant="primary"
             onClick={() => editor?.current?.append(node.message)}
           >
-            {label('continue')}
+            {label('answerContinue')}
           </Button>
         );
       case 'CompleteTodo':
-        return editor && !failed ? <CompleteTodo session={session} target={node} /> : null;
+        return editor && !failed && connected ? (
+          <CompleteTodo key={session} session={session} target={node} />
+        ) : null;
     }
   }
 
@@ -274,7 +302,7 @@ function AnswerCard({
       aria-hidden={!modified}
     >
       <IconButton
-        label={label('reset')}
+        label={label('answerReset')}
         disabled={!modified || busy || failed}
         className="text-secondary focus-visible:bg-wash-hover"
         onClick={() => controller.update({ type: 'reset' })}
@@ -285,10 +313,12 @@ function AnswerCard({
   );
   const recovery = failed && (
     <div className="flex items-center justify-between gap-2 text-xs text-secondary">
-      {label(view ? 'changed' : 'unavailable')}
-      <Button variant="ghost" size="sm" onClick={controller.open}>
-        {label('retry')}
-      </Button>
+      {label(!connected ? 'answerOffline' : view ? 'answerChanged' : 'answerUnavailable')}
+      {connected && (
+        <Button disabled={busy} variant="ghost" size="sm" onClick={controller.open}>
+          {label('retry')}
+        </Button>
+      )}
     </div>
   );
   return (
@@ -310,6 +340,7 @@ function AnswerCard({
           className={cn(
             'flex items-center gap-1',
             !lead && !expandable && 'absolute top-2.5 right-2 z-10',
+            !lead && !expandable && !modified && 'pointer-events-none',
           )}
         >
           {lead && <div className="min-w-0 flex-1">{render(lead)}</div>}
@@ -317,7 +348,7 @@ function AnswerCard({
             {reset}
             {expandable && (
               <IconButton
-                label={label('expand')}
+                label={label('answerEnlarge')}
                 className="text-secondary focus-visible:bg-wash-hover"
                 onClick={() => setCanvas('open')}
               >
@@ -334,7 +365,7 @@ function AnswerCard({
         <Dialog
           open
           onOpenChange={(open) => setCanvas(open ? 'open' : 'inline')}
-          title={lead?.type === 'Heading' ? lead.text : label('expanded')}
+          title={lead?.type === 'Heading' ? lead.text : label('answerExpanded')}
           closeLabel={label('close')}
           layer="elevated"
           className="w-[min(820px,calc(100%-24px))]"
@@ -349,7 +380,7 @@ function AnswerCard({
                 {reset}
                 {zoomable && (
                   <IconButton
-                    label={label(zoom ? 'zoomOut' : 'zoomIn')}
+                    label={label(zoom ? 'answerZoomOut' : 'answerZoomIn')}
                     onClick={() => setCanvas(zoom ? 'open' : 'zoom')}
                     className="text-secondary focus-visible:bg-wash-hover"
                   >
@@ -369,4 +400,4 @@ function AnswerCard({
       )}
     </div>
   );
-}
+});

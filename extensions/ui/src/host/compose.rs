@@ -6,12 +6,16 @@ use proto::{BlobId, Presentation, Value, event::BlobData, id::is_valid_sha256_di
 use sdk::OMachineClient;
 use serde::Deserialize;
 use serde_json::Map;
+use std::collections::BTreeMap;
 
 use crate::contract::{
     Answer, AnswerError, AnswerResult, MAX_COMBINED_DATA_BYTES, MAX_LAYOUT_BYTES,
     MAX_PROGRAM_BYTES, MAX_TOTAL_BYTES, Resource, ResourceKind, invalid,
 };
 use crate::projection::{self, Purpose};
+
+// Cancellation must not free capacity while a blocking compilation is live.
+static COMPILERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 const MAX_INLINE_DATA_BYTES: usize = 16 * 1024;
 
@@ -84,8 +88,6 @@ pub async fn compose(client: &OMachineClient, args: Value) -> AnswerResult<Prese
             kind: input.kind,
         });
     }
-    let fixed_inputs =
-        !resources.iter().any(|r| r.kind == ResourceKind::Data) && request.program.is_none();
     let mut uploads = Vec::new();
     for (name, value) in &request.data {
         let bytes = serde_json::to_vec(value)
@@ -107,27 +109,20 @@ pub async fn compose(client: &OMachineClient, args: Value) -> AnswerResult<Prese
         None
     };
     let answer = Answer::compile(&layout, resources)?;
-    projection::check_inline_drawings(&answer, &request.data)?;
-    if fixed_inputs {
-        let state = Value::Object(answer.initial_state());
-        projection::render(
-            Purpose::Preflight,
-            &answer,
-            &state,
-            &Value::Null,
-            &Value::Object(request.data),
-        )?;
-    }
-    let inline_bytes: usize = uploads.iter().map(|data| data.bytes.len()).sum();
-    check_file_sizes(
-        client,
-        &request.resources,
-        inline_bytes,
-        program.as_ref().map_or(0, String::len),
-    )
-    .await?;
+    projection::render(
+        Purpose::Preflight,
+        &answer,
+        &Value::Object(answer.initial_state()),
+        &Value::Null,
+        &Value::Object(request.data),
+    )?;
     if let Some(source) = program {
+        let permit = COMPILERS
+            .acquire()
+            .await
+            .map_err(|_| AnswerError::Computation)?;
         let source = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             crate::javascript::check_syntax(&source)?;
             Ok::<_, AnswerError>(source)
         })
@@ -147,16 +142,23 @@ async fn store_answer(
     // Build and validate the complete ordered manifest before writing any
     // temporary files, including duplicate content across different names.
     let mut assets: Vec<_> = files.into_iter().map(|file| file.blob_id).collect();
-    let existing = assets.len();
-    assets.extend(uploads.iter().map(|file| BlobId::from_content(&file.bytes)));
-    let document = answer.document(assets)?;
-    for (file, expected) in uploads.into_iter().zip(&document.assets[existing..]) {
+    let mut pending = BTreeMap::new();
+    for file in uploads {
+        let id = BlobId::from_content(&file.bytes);
+        if !assets.contains(&id) {
+            pending.insert(id.clone(), file);
+        }
+        assets.push(id);
+    }
+    let document = answer.document(assets.clone())?;
+    check_asset_sizes(client, &answer.resources, &assets, &pending).await?;
+    for (expected, file) in pending {
         let receipt = client
             .blobs()
             .upload(file)
             .await
             .map_err(|_| AnswerError::Unavailable)?;
-        if &receipt.id != expected {
+        if receipt.id != expected {
             return Err(AnswerError::Unavailable);
         }
     }
@@ -167,24 +169,40 @@ async fn store_answer(
         .map_err(|_| AnswerError::Unavailable)
 }
 
-async fn check_file_sizes(
+async fn check_asset_sizes(
     client: &OMachineClient,
-    files: &[InputResource],
-    inline_bytes: usize,
-    program_bytes: usize,
+    resources: &[Resource],
+    assets: &[BlobId],
+    pending: &BTreeMap<BlobId, BlobData>,
 ) -> AnswerResult<()> {
-    let mut budget = MAX_TOTAL_BYTES - inline_bytes - program_bytes;
-    let mut data_budget = MAX_COMBINED_DATA_BYTES - inline_bytes;
-    for resource in files {
-        let meta = client
-            .blobs()
-            .head(&resource.blob_id)
-            .await
-            .map_err(|_| AnswerError::Unavailable)?;
-        let size = usize::try_from(meta.size_bytes).map_err(|_| AnswerError::Unavailable)?;
-        if size == 0 || size > budget.min(resource.kind.byte_limit()) {
+    // Files are transferred once per digest. A JSON alias still becomes
+    // a separate value in the interpreter's input, so charge every name.
+    let mut sizes = BTreeMap::new();
+    let mut transfer_budget = MAX_TOTAL_BYTES;
+    let mut data_budget = MAX_COMBINED_DATA_BYTES;
+    for (resource, id) in resources.iter().zip(assets) {
+        let size = if let Some(&known) = sizes.get(id) {
+            known
+        } else {
+            let size = if let Some(file) = pending.get(id) {
+                file.bytes.len()
+            } else {
+                let meta = client
+                    .blobs()
+                    .head(id)
+                    .await
+                    .map_err(|_| AnswerError::Unavailable)?;
+                usize::try_from(meta.size_bytes).map_err(|_| AnswerError::Unavailable)?
+            };
+            transfer_budget = transfer_budget
+                .checked_sub(size)
+                .ok_or_else(|| invalid("Reduce the distinct files to 4 MiB total."))?;
+            sizes.insert(id, size);
+            size
+        };
+        if size == 0 || size > resource.kind.byte_limit() {
             return Err(invalid(
-                "Reduce data files to 512 KiB each, images to 2 MiB each and all resources to 4 MiB total.",
+                "Use nonempty files up to 512 KiB for JSON, 2 MiB for an image and 48 KiB for a program.",
             ));
         }
         if resource.kind == ResourceKind::Data {
@@ -192,7 +210,6 @@ async fn check_file_sizes(
                 .checked_sub(size)
                 .ok_or_else(|| invalid("Reduce the combined JSON input to 1 MiB."))?;
         }
-        budget -= size;
     }
     Ok(())
 }

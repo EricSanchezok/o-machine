@@ -12,6 +12,7 @@ import {
   partAt,
   partOpacity,
   previewRows,
+  textWidth,
 } from '@o-machine/interactive-answers';
 import { useMemo, useState } from 'react';
 import { ScrollView, useWindowDimensions, View } from 'react-native';
@@ -86,10 +87,12 @@ function Mark({
 
 export function Illustration({
   figure,
+  disabled,
   update,
   zoom,
 }: {
   figure: Figure;
+  disabled: boolean;
   update: (event: Interaction) => void;
   zoom: boolean;
 }) {
@@ -114,11 +117,11 @@ export function Illustration({
   const displayHeight = (displayWidth * height) / width;
   function choose(id?: string) {
     if (binding) {
-      if (id && current?.id !== id) update({ type: 'change', id: binding, value: id });
+      if (!disabled && id && current?.id !== id) update({ type: 'change', id: binding, value: id });
     } else setFocus(id === current?.id ? undefined : id);
   }
   const tap = Gesture.Tap()
-    .enabled(parts.length > 0)
+    .enabled(parts.length > 0 && !(disabled && binding))
     .maxDistance(10)
     .runOnJS(true)
     .onEnd(({ x, y }, ok) => {
@@ -187,16 +190,12 @@ export function Illustration({
 // its cells once per result so expanding the preview never shifts a header.
 function columnWidths(table: AnswerTable, fontScale: number) {
   const unit = typography.action.fontSize * 0.52 * fontScale;
-  function units(text: string) {
-    let count = 0;
-    for (const char of text) {
-      count += char.charCodeAt(0) >= 0x2e80 ? 2 : 1;
-      if (count >= 12) return 12;
-    }
-    return count;
-  }
   return table.columns.map((header, column) => {
-    const count = Math.max(5, units(header), ...table.rows.map((row) => units(row[column] ?? '')));
+    const count = Math.max(
+      5,
+      textWidth(header, 12),
+      ...table.rows.map((row) => textWidth(row[column] ?? '', 12)),
+    );
     return Math.ceil(count * unit) + space.tiny * 2;
   });
 }
@@ -204,7 +203,7 @@ function columnWidths(table: AnswerTable, fontScale: number) {
 export function Table({ table, preview }: { table: AnswerTable; preview: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const { fontScale } = useWindowDimensions();
-  const widths = columnWidths(table, fontScale);
+  const widths = useMemo(() => columnWidths(table, fontScale), [table, fontScale]);
   const minimum = widths.reduce((sum, value) => sum + value, 0);
   const [viewport, setViewport] = useState(0);
   const extra = Math.max(0, viewport - minimum) / Math.max(1, widths.length);

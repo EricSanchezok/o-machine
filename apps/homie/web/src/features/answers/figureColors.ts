@@ -4,8 +4,8 @@
 
 import { type DrawingColor, drawingColors } from '@o-machine/interactive-answers';
 
-// Both Homie skins set color-scheme. CSS reacts to theme changes without
-// rebuilding the geometry or attaching observers to individual answers.
+// The document theme supplies the shared palette, including on WebKit
+// versions that predate the CSS light-dark() function.
 export function figureColor(name: DrawingColor) {
   switch (name) {
     case 'ink':
@@ -17,6 +17,6 @@ export function figureColor(name: DrawingColor) {
     case 'none':
       return 'none';
     default:
-      return `light-dark(${drawingColors.light[name]}, ${drawingColors.dark[name]})`;
+      return `var(--figure-${name}, ${drawingColors.light[name]})`;
   }
 }

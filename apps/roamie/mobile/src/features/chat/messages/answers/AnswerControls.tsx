@@ -18,11 +18,13 @@ type PickerOption = { value: string; label: string };
 export function Picker({
   label,
   options,
+  disabled = false,
   value,
   choose,
 }: {
   label: string;
   options: PickerOption[];
+  disabled?: boolean;
   value: string;
   choose: (id: string) => void;
 }) {
@@ -33,6 +35,7 @@ export function Picker({
     <>
       <Action
         label={label}
+        disabled={disabled}
         accessibilityValue={{ text: current }}
         accessibilityState={{ expanded: open }}
         style={{
@@ -48,7 +51,7 @@ export function Picker({
         </Text>
         <ChevronDown size={size.smallIcon} color={colors.secondary} />
       </Action>
-      {open && (
+      {!disabled && open && (
         <Sheet title={label} dismiss={() => setOpen(false)}>
           {options.map((option) => (
             <Action
@@ -79,10 +82,12 @@ export function Picker({
 
 export function AnswerChoice({
   choice,
+  disabled,
   compact,
   update,
 }: {
   choice: Choice;
+  disabled: boolean;
   compact: boolean;
   update: (event: Interaction) => void;
 }) {
@@ -138,6 +143,7 @@ export function AnswerChoice({
             return (
               <Action
                 key={value}
+                disabled={disabled}
                 accessibilityRole="radio"
                 label={value}
                 accessibilityState={{ checked: active }}
@@ -159,6 +165,7 @@ export function AnswerChoice({
         </View>
       ) : (
         <Picker
+          disabled={disabled}
           label={choice.label}
           value={choice.value}
           choose={choose}
