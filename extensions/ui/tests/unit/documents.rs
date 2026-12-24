@@ -185,3 +185,87 @@ fn image_previews_are_bounded_verified_and_transferred_once() -> TestResult {
     assert_eq!(changed.elements[0]["source"], "cover");
     Ok(())
 }
+
+#[test]
+fn authoring_diagnostics_locate_errors_without_quoting_values() -> TestResult {
+    for (layout, context) in [
+        (r#"<Metric label="{total}" value="7"/>"#, "fixed label"),
+        (
+            r#"<Slider label="N" id="count" min="0" max="10" value="confidential"/>"#,
+            "finite numbers",
+        ),
+        (
+            r#"<Grid columns="confidential"><Text>x</Text></Grid>"#,
+            "columns",
+        ),
+        ("<Section><Text>x</Text></Section>", "label"),
+        (
+            r#"<Chart style="confidential" source="counts"/>"#,
+            "bar or line",
+        ),
+        ("<WidgetWithNoDefinition/>", "component name"),
+    ] {
+        let source = format!("<Text>ok</Text>\n  {layout}");
+        let error = Answer::compile(&source, vec![])
+            .err()
+            .ok_or("expected an error")?
+            .to_string();
+        assert!(
+            error.contains(context) && error.contains("line 2, column 3"),
+            "{error}"
+        );
+        assert!(!error.contains("confidential"));
+    }
+    let invalid = r#"<Slider id="count" label="N" min="1" step="2" max="5" value="2"/>"#;
+    let hint = Answer::compile(invalid, vec![])
+        .err()
+        .ok_or("expected a step error")?
+        .to_string();
+    assert!(hint.contains("count") && hint.contains("step"));
+    Ok(())
+}
+
+#[test]
+fn a_legacy_chart_still_displays_its_primary_values_despite_other_record_columns() -> TestResult {
+    let data = br#"[{"label":"Day","value":4,"series":null,"compare":{"a":true},"x":"west","selected":1}]"#.to_vec();
+    let doc = Answer::compile(
+        r#"<Chart source="readings" style="line"/>"#,
+        vec![Resource {
+            name: "readings".into(),
+            kind: ResourceKind::Data,
+        }],
+    )?
+    .document(vec![BlobId::from_content(&data)])?;
+    let prepared = PreparedAnswer::from_bytes(&doc, vec![data])?;
+    let view = prepared.interact(None, None)?.0;
+    let chart = &view.elements[0];
+    assert_eq!(chart["points"], json!([{"label":"Day","value":4.0}]));
+    for field in ["comparison", "positions", "selected_index"] {
+        assert!(chart.get(field).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn unrelated_legacy_series_remain_readable_without_a_false_connection() -> TestResult {
+    let data =
+        br#"[{"label":"Jan","value":8,"series":"A"},{"label":"Feb","value":2,"series":"B"}]"#
+            .to_vec();
+    let doc = Answer::compile(
+        r#"<Chart source="readings" style="line"/>"#,
+        vec![Resource {
+            name: "readings".into(),
+            kind: ResourceKind::Data,
+        }],
+    )?
+    .document(vec![BlobId::from_content(&data)])?;
+    let prepared = PreparedAnswer::from_bytes(&doc, vec![data])?;
+    let view = prepared.interact(None, None)?.0;
+    let chart = &view.elements[0];
+    assert_eq!(chart["style"], "bar");
+    assert_eq!(
+        chart["points"],
+        json!([{"label":"Jan","value":8.0},{"label":"Feb","value":2.0}])
+    );
+    Ok(())
+}

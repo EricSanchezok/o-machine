@@ -225,7 +225,7 @@ export function MessageBody({
         part.kind === 'presentation' ? (
           occurrence && (
             <InteractiveAnswer
-              key={`${generation}/${occurrence}/${part.document_id}`}
+              key={`${occurrence}/${part.document_id}`}
               generation={generation}
               eventId={occurrence}
               documentId={part.document_id}

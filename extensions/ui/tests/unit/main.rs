@@ -24,3 +24,52 @@ fn program(layout: &str, body: &str) -> Result<PreparedAnswer, Box<dyn std::erro
     let document = answer.document(vec![BlobId::from_content(&bytes)])?;
     Ok(PreparedAnswer::from_bytes(&document, vec![bytes])?)
 }
+
+#[test]
+fn the_installed_guide_and_authoring_group_share_a_bot_only_interface() -> TestResult {
+    use om_ext_ui::host::UiService;
+    use proto::{
+        ExtensionManifest, InterfaceContract, SourceId, UpcallKind,
+        capability::{AgentExposure, validate_capability_group_contracts},
+        event::Source,
+    };
+
+    let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
+    manifest.validate()?;
+    assert!(manifest.permissions.upcalls.contains(&UpcallKind::Skill));
+    assert!(
+        manifest
+            .permissions
+            .upcalls
+            .contains(&UpcallKind::Capability)
+    );
+    let source = Source::new(SourceId::new("ext:illustrations")?, "extension");
+    let registration = UiService::registration(source)?;
+    let [group] = registration.capability_groups.as_slice() else {
+        return Err("expected a single authoring group".into());
+    };
+    let interface = group
+        .interface
+        .as_ref()
+        .ok_or("missing authoring interface")?;
+    assert!(
+        manifest
+            .contracts
+            .provides
+            .iter()
+            .any(|c| c.to_string() == interface.to_string())
+    );
+    assert!(interface.satisfies(&InterfaceContract::parse("ui@1.0")?));
+    assert_eq!(group.exposure, AgentExposure::Bot);
+    validate_capability_group_contracts(
+        &group.name,
+        group.interface.as_ref(),
+        &group.requires,
+        &group.entries,
+        group.exposure,
+    )?;
+    for operation in ["catalog", "compose"] {
+        assert!(group.entries.iter().any(|entry| entry.name == operation));
+    }
+    Ok(())
+}

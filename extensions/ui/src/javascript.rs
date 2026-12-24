@@ -45,11 +45,7 @@ fn isolated<T>(
                 "memory",
                 format!("\"use strict\";\n{source}"),
             ))
-            .map_err(|_| {
-                invalid(
-                    "Check the JavaScript function body. Return an object of named display values.",
-                )
-            })?;
+            .map_err(|_| syntax_error(&ctx, source))?;
         run(&ctx, function)
     })?;
     // Never execute a queued job or accept a result that overran its budget
@@ -58,6 +54,38 @@ fn isolated<T>(
         return Err(AnswerError::Computation);
     }
     Ok(result)
+}
+
+// Do not echo exception strings. They can contain private program fragments.
+// QuickJS inserts two constructor lines before our strict-mode directive.
+fn syntax_error(ctx: &Ctx<'_>, source: &str) -> AnswerError {
+    let caught = ctx.catch();
+    let exception = caught.as_exception();
+    let line = exception
+        .and_then(rquickjs::Exception::stack)
+        .and_then(|stack| {
+            let position = stack.lines().next()?.split_once("<input>:")?.1;
+            let line = position
+                .split(':')
+                .next()?
+                .parse::<usize>()
+                .ok()?
+                .checked_sub(3)?;
+            Some(line.clamp(1, source.lines().count().max(1)))
+        });
+    let location = line.map_or_else(String::new, |n| format!(" near line {n}"));
+    let hint = match exception.and_then(rquickjs::Exception::message).as_deref() {
+        Some("RegExp are not supported") => {
+            "Regular expressions are unavailable. Use string operations or arithmetic rounding."
+        }
+        Some("invalid redefinition of parameter name") => {
+            "Do not redeclare state, event, resources or memory. Choose a separate local variable."
+        }
+        _ => {
+            "Check quotes, brackets and expressions. Supply a function body with a return statement, without Markdown fences."
+        }
+    };
+    AnswerError::Invalid(format!("Invalid calculation{location}. {hint}"))
 }
 
 #[cfg(feature = "host")]

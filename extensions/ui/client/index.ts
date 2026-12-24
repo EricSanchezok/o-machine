@@ -4,5 +4,22 @@
 
 export type * from './contract';
 export { AnswerController } from './controller';
-export { chartGeometry, fieldValue, sliderValue } from './geometry';
-export { answerLayout, elementKey } from './layout';
+export type { ChartGeometry, ChartMark } from './geometry';
+export {
+  barSegment,
+  chartGeometry,
+  diagramGeometry,
+  fieldValue,
+  nearestPoint,
+  pointDescription,
+  sliderValue,
+} from './geometry';
+export type { LayoutElement } from './layout';
+export {
+  answerLayout,
+  elementKey,
+  groupPaths,
+  needsFullRow,
+  previewBars,
+  previewRows,
+} from './layout';

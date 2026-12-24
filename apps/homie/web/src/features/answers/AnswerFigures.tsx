@@ -3,125 +3,105 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import {
-  type AnswerChart,
   type AnswerPath,
   type AnswerTable,
-  chartGeometry,
+  diagramGeometry,
+  previewRows,
 } from '@o-machine/interactive-answers';
-import { label, rowCount } from './labels';
+import { useState } from 'react';
+import { Button } from '@/design/primitives';
+import { label, rowCount, showAll } from './labels';
 
-export function Chart({ chart }: { chart: AnswerChart }) {
-  const { marks, baseline, stride } = chartGeometry(chart.points);
-  if (!marks.length) return <span className="text-secondary">{label('empty')}</span>;
-  const width = Math.max(260, marks.length * 72);
-  const x = (position: number) => (width * position) / 100;
+export function Diagram({ paths }: { paths: AnswerPath[] }) {
+  const [focus, setFocus] = useState<string>();
+  const { viewBox, compact, caption, lines } = diagramGeometry(paths, focus);
   return (
-    <div className="overflow-x-auto">
-      <div style={{ minWidth: width }}>
-        <svg
-          viewBox={`0 0 ${width} 100`}
-          preserveAspectRatio="none"
-          className="h-32 w-full text-accent"
-          aria-hidden
-        >
-          <line
-            x1="0"
-            y1={baseline}
-            x2={width}
-            y2={baseline}
+    <figure className="space-y-1">
+      <svg className={compact ? 'h-36 w-full' : 'h-52 w-full'} viewBox={viewBox} role="img">
+        <title>{caption}</title>
+        {lines.map(({ key, points, closed, prominent, opacity }) => (
+          <polyline
+            key={key}
+            points={points}
+            className={prominent ? 'text-accent' : 'text-secondary'}
             stroke="currentColor"
-            className="text-muted"
+            strokeWidth={prominent ? 1.3 : 1}
+            opacity={opacity}
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            fill={closed ? 'currentColor' : 'none'}
+            fillOpacity={0.12}
           />
-          {chart.style === 'line' && (
-            <polyline
-              points={marks.map((p) => `${x(p.x)},${p.y}`).join(' ')}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinejoin="round"
-            />
-          )}
-          {marks.map((mark) =>
-            chart.style === 'line' ? (
-              <circle key={mark.x} cx={x(mark.x)} cy={mark.y} r="3" fill="currentColor" />
-            ) : (
-              <rect
-                key={mark.x}
-                x={x(mark.x - stride * 0.28)}
-                width={x(stride * 0.56)}
-                y={Math.min(mark.y, baseline)}
-                height={Math.abs(mark.y - baseline)}
-                rx="4"
-                fill="currentColor"
-              />
-            ),
-          )}
-        </svg>
-        <div className="flex text-center text-xs">
-          {marks.map(({ x, label, value }) => (
-            <div key={x} className="min-w-0 flex-1 px-1">
-              <div className="truncate text-secondary" title={label}>
-                {label}
-              </div>
-              <div className="font-medium break-all tabular-nums">{value}</div>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export function Diagram({ path }: { path: AnswerPath }) {
-  return (
-    <figure>
-      <svg className="h-52 w-full text-accent" viewBox="-2 -2 104 104" role="img">
-        <title>{path.label}</title>
-        <polyline
-          points={path.points.map(([x, y]) => `${x},${y}`).join(' ')}
-          stroke="currentColor"
-          strokeWidth="1.2"
-          strokeLinejoin="round"
-          strokeLinecap="round"
-          fill="none"
-        />
+        ))}
       </svg>
-      <figcaption className="text-center text-xs text-muted">{path.label}</figcaption>
+      <figcaption className="flex flex-wrap justify-center gap-1 text-xs text-secondary">
+        {lines.length === 1
+          ? caption
+          : lines.map(({ key, label, selected }) => (
+              <Button
+                key={key}
+                variant={selected ? 'primary' : 'soft'}
+                aria-pressed={selected}
+                className="h-auto min-h-8 max-w-full whitespace-normal"
+                onClick={() => setFocus(selected ? undefined : key)}
+              >
+                {label}
+              </Button>
+            ))}
+      </figcaption>
     </figure>
   );
 }
 
 export function Table({ table }: { table: AnswerTable }) {
+  const [expanded, setExpanded] = useState(false);
+  const rows = expanded ? table.rows : table.rows.slice(0, previewRows);
   if (!table.rows.length) return <span className="text-secondary">{label('empty')}</span>;
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-left text-xs">
-        <thead>
-          <tr>
-            {table.columns.map((column) => (
-              <th scope="col" key={column} className="px-3 py-2 font-medium text-secondary">
-                {column}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {table.rows.map((row, index) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: duplicate, stateless rows are valid
-            <tr key={index} className="odd:bg-wash">
-              {row.map((value, i) => (
-                <td
-                  key={table.columns[i]}
-                  className="min-w-24 max-w-60 px-3 py-2 break-words tabular-nums"
+    <div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-xs">
+          <thead>
+            <tr>
+              {table.columns.map((column) => (
+                <th
+                  scope="col"
+                  key={column}
+                  className="max-w-60 px-2 py-2 font-medium text-secondary break-words"
                 >
-                  {value}
-                </td>
+                  {column}
+                </th>
               ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
-      {table.total > table.rows.length && (
+          </thead>
+          <tbody>
+            {rows.map((row, index) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: duplicate, stateless rows are valid
+              <tr key={index} className="odd:bg-wash">
+                {row.map((value, i) => (
+                  <td
+                    key={table.columns[i]}
+                    className="min-w-14 max-w-60 px-2 py-2 break-words tabular-nums"
+                  >
+                    {value}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {table.rows.length > previewRows && (
+        <Button
+          variant="ghost"
+          className="w-full"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? label('collapse') : showAll(table.rows.length)}
+        </Button>
+      )}
+      {table.total > table.rows.length && rows.length === table.rows.length && (
         <p className="pt-1 text-xs text-muted">{rowCount(table.rows.length, table.total)}</p>
       )}
     </div>

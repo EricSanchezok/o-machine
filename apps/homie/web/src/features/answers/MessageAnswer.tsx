@@ -7,6 +7,9 @@ import {
   type AnswerElement,
   answerLayout,
   elementKey,
+  groupPaths,
+  type LayoutElement,
+  needsFullRow,
 } from '@o-machine/interactive-answers';
 import {
   createContext,
@@ -21,7 +24,8 @@ import { homieBridge } from '@/bridge/client';
 import type { ChatPart } from '@/bridge/generated';
 import { cn } from '@/design/cn';
 import { Button, Slider, Switch } from '@/design/primitives';
-import { Chart, Diagram, Table } from './AnswerFigures';
+import { Chart } from './AnswerChart';
+import { Diagram, Table } from './AnswerFigures';
 import { AnswerInput } from './AnswerInput';
 import { CompleteTodo } from './CompleteTodo';
 import { label } from './labels';
@@ -94,12 +98,15 @@ function AnswerCard({
           columns && 'grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))]',
         )}
       >
-        {nodes.map((node, position) => {
+        {groupPaths(nodes, columns).map((node, position) => {
           const content = render(node);
           if (!content) return null;
           const key = elementKey(node, position);
           return (
-            <div key={key} className="min-w-0">
+            <div
+              key={key}
+              className={cn('min-w-0', columns && needsFullRow(node) && 'col-span-full')}
+            >
               {content}
             </div>
           );
@@ -108,7 +115,7 @@ function AnswerCard({
     );
   }
 
-  function render(node: AnswerElement) {
+  function render(node: LayoutElement) {
     const { update } = controller;
     switch (node.type) {
       case 'Stack':
@@ -143,8 +150,8 @@ function AnswerCard({
         );
       case 'Chart':
         return <Chart chart={node} />;
-      case 'Path':
-        return <Diagram path={node} />;
+      case 'Diagram':
+        return <Diagram paths={node.paths} />;
       case 'Table':
         return <Table table={node} />;
       case 'TextInput':

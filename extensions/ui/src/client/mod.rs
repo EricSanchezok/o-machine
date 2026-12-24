@@ -5,13 +5,15 @@
 //! Local interaction is a transition from a saved choice set to a native view.
 //! No network or service handles enter a transition.
 
-mod render;
 mod resources;
 mod session;
 pub use resources::PreparedAnswer;
 pub use session::{AnswerRequest, AnswerSession, Transition};
 
 use crate::contract::{AnswerError, AnswerResult, Widget};
+#[cfg(feature = "sandbox")]
+use crate::javascript::calculate;
+use crate::projection::{self, Purpose};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -112,7 +114,8 @@ impl PreparedAnswer {
             return Err(AnswerError::Stale);
         }
         let output = if let Some(source) = self.program.as_deref() {
-            let (values, memory) = self.calculate(source, &next, &event)?;
+            let (values, memory) =
+                calculate(source, &next.state, &event, &self.data, &next.memory)?;
             next.memory = memory;
             values
         } else {
@@ -125,7 +128,13 @@ impl PreparedAnswer {
         {
             return Err(AnswerError::Computation);
         }
-        let elements = self.render(&next.state, &output)?;
+        let elements = projection::render(
+            Purpose::Display,
+            &self.answer,
+            &next.state,
+            &output,
+            &self.data,
+        )?;
         // Keep the same amount of space for the reset affordance throughout a drag.
         let reset = if state.is_empty()
             && !self
@@ -154,24 +163,16 @@ impl PreparedAnswer {
             next,
         ))
     }
+}
 
-    #[cfg(feature = "sandbox")]
-    fn calculate(
-        &self,
-        source: &str,
-        choices: &Choices,
-        event: &Value,
-    ) -> AnswerResult<(Value, Value)> {
-        crate::javascript::calculate(source, &choices.state, event, &self.data, &choices.memory)
-    }
-
-    #[cfg(not(feature = "sandbox"))]
-    fn calculate(
-        &self,
-        _source: &str,
-        _choices: &Choices,
-        _event: &Value,
-    ) -> AnswerResult<(Value, Value)> {
-        Err(AnswerError::Computation)
-    }
+// Readers compiled without the interpreter can still display static answers.
+#[cfg(not(feature = "sandbox"))]
+fn calculate(
+    _source: &str,
+    _state: &Value,
+    _event: &Value,
+    _resources: &Value,
+    _memory: &Value,
+) -> AnswerResult<(Value, Value)> {
+    Err(AnswerError::Computation)
 }

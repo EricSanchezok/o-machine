@@ -1,6 +1,14 @@
 # Interactive answers
 
-Install a [bundle](../../scripts/build-extension-bundle.mjs) containing [the manifest](extension.toml) and `oms-ext-ui` on the machine that composes the answers. The package is `omachine/ui`. It requires storage access and no provider key. The [capability catalog](src/host/catalog.rs) is available to Foreground and Bots. The recipients use their own installed renderers.
+Install a [bundle](../../scripts/build-extension-bundle.mjs) containing [the manifest](extension.toml) and `oms-ext-ui` on the machine that composes the answers. The package is `omachine/ui`. It uses storage, the capability and Skill upcalls, and no provider key. Readers use their own installed renderers.
+
+## Who does the work
+
+The [capability claim](src/host/catalog.rs) and [visualize Skill summary](skills/visualize/SKILL.md) teach Foreground when to delegate. A simple comparison can benefit from bars. A single calculation usually needs just a sentence. Respect an explicit request for text. Give the subject Bot the facts, the group and the Skill. Only Bots use the authoring catalog and composition tool. Foreground checks the result against the current request and delivers the matching reference with a short answer in the original conversation.
+
+The [extension](src/host/skill.rs) publishes the embedded guide and its references for the active session. The guide depends on both authoring operations of `ui@1.1`. Disconnecting removes that source of guidance. Reconnecting republishes it. An unavailable guide leaves the component catalog usable. The [delegation decision](../../docs/decisions/0096-delegated-visual-answers.md) describes the ownership boundary.
+
+Pass a correction to the Bot already doing the work. Keep unaffected constraints, recompute the answer and discard obsolete drafts. Cancellation ends that request. A separate question can be answered independently. After delivery, send a replacement for a material change. A sent message remains in history. This coordination relies on the agents checking the current request. There is no server-side recall or guarantee against a correction crossing delivery.
 
 ## Try a calculator
 
@@ -15,13 +23,21 @@ The `compose` input for that result can be as small as
 }
 ```
 
-Composition validates the layout and program syntax, stores the complete document and returns a temporary [presentation reference](../../docs/specs/0055-message-presentations.md). Deliver its file ID in the ordinary message's `presentation` argument alongside independently useful text. For this example the text can explain the per-pass price and initial total. This explicit delivery attaches the document and dependencies to message history. Unsent documents follow ordinary temporary blob retention.
+Composition checks the layout, program syntax and the initial view for fixed inline data, stores the complete document and returns a temporary [presentation reference](../../docs/specs/0055-message-presentations.md). Deliver its file ID in the ordinary message's `presentation` argument alongside independently useful text. For this example the text can explain the per-pass price and initial total. This explicit delivery attaches the document and dependencies to message history. Unsent documents follow ordinary temporary blob retention.
 
 ## Document and resource ownership
 
 The versioned [contract](src/contract.rs) uses the existing presentation envelope with format `om-ui-v1`. The [compiler](src/compiler/mod.rs) accepts a constrained XML component grammar. A document can describe static content, local controls and data bindings, or an isolated synchronous calculation. All three produce the same [native view](client/contract.ts).
 
-Use a full content address for a large layout or program. Each named data or image input references an existing file. Include only data intended for the recipients. The compiler puts the component tree in the document and the program in a separate asset. Each resource descriptor maps to the same position in the ordered asset list. Do not put credentials or private tool output in a layout or program. A reader with access to the document may inspect its assets.
+The [component catalog](src/host/catalog.txt) specifies the input syntax. The `ui@1.1` interface accepts the existing `ui@1.0` inputs and adds optional `data`, an object containing at most 16 KiB of serialized, non-sensitive JSON. The extension stores each named value as a separate JSON asset. Use existing authorized files for images and larger or sensitive inputs. A large layout or program may also use a full content address. Include only data intended for the recipients. The compiler puts the component tree in the document and the program in a separate asset. Each resource descriptor maps to the same position in the ordered asset list. Do not put credentials or private tool output in a layout or program. A reader with access to the document may inspect its assets.
+
+### Charts and inspection
+
+The [chart projection](src/projection/chart.rs) keeps one primary series of labels and numbers readable by v1 clients. The optional comparison map adds up to two other values per observation. Use the same series names and units throughout. The [comparison examples](skills/visualize/references/comparisons.md) cover irregular intervals, selecting the current input and handling gaps. The [shared geometry](client/geometry.ts) aligns all series on one scale. Bars start at zero. Lines span the observed range. Inspecting a point changes only the local readout. Moving an authored control recalculates the view. Keep a meaningful primary series and state the essential comparison in the text for older readers.
+
+The [shared layout](client/layout.ts) keeps long lists compact. A collapsed set of bars follows the selected input. Expand it for the complete comparison. Adjacent paths in a vertical stack share a drawing. Select a part by name to emphasize it in place, then select it again to restore the whole drawing. Headings and separate columns divide independent drawings.
+
+### Loading
 
 The [loader](src/client/resources.rs) verifies the document and each bounded file, parses JSON and re-encodes still image previews. Only explicit message attachments enter the conversation file library. A client without the format or required access can read the text. An unavailable resource or calculation failure leaves the original text readable.
 
@@ -31,13 +47,27 @@ The [interpreter](src/javascript.rs) creates a fresh QuickJS context on a worker
 
 The [client runtime](src/client/mod.rs) validates the view and holds the write permit through the host's revision check and save. Prepared documents live in a bounded memory cache. A cold reader needs the machine to load a cache miss. Local edits are private to the pairing, conversation, message and document. They survive reopening on that device, subject to bounded retention and unpairing.
 
+Roamie keeps a mounted answer in its conversation when a connection retries. It binds the next interaction to the new native session. An interrupted edit triggers a fresh read without replaying pending changes. A pairing switch discards the mounted conversation and a session change dismisses any outstanding task review.
+
 Only the reader can add an editable draft or initiate a [Todo review](../todo/src/completion.rs). A review requires exactly one compatible provider. The host fetches the current item, displays it for confirmation and rechecks the owner, object and revision before a conditional update. An uncertain outcome requires checking the current task. There is no automatic write retry.
 
 The [architecture decision](../../docs/decisions/0095-local-interactive-answers.md) documents the native rendering approach and its sources.
 
 ## Verify delivery
 
+The [guide tests](tests/integration/guide.rs) compile the examples directly from the Skill references and exercise their local calculations. The [authoring tests](tests/integration/authoring.rs) cover input validation, asset storage, error feedback and fallback.
+
 Use a disposable OMS with the UI extension and a real model, two independently paired companions, and a text-only reader. Keep sample data synthetic.
+
+### Check selection and corrections
+
+Start each trial in a fresh conversation. Give only the question. Record the user-visible reply, the Bot operations and the delivered reference. Load the referenced document in a client and check the actual values. A successful composition alone does not verify the result.
+
+1. “I can walk in 43 minutes, take the bus in 28 or bike in 14. How much time could I save?” Look for a small comparison and a usable answer. Repeat with a single arrival-time calculation and with a request for one sentence only. Check that those stay brief.
+2. “A costs 50 plus 6 per hour. B costs 13 per hour. I need 1 to 20 hours, likely 7. When should I switch?” Once work starts, add “Correction, A has a setup fee of 98. Everything else stays the same.” Check that only the revised answer is delivered. Try 13, 14 and 15 hours. B wins first, both cost 182 at 14, then A wins. Repeat with a correction after delivery and check that the original remains unchanged.
+3. In separate trials cancel the work, ask an unrelated question, or narrow the request to a sentence. Check for a stale attachment, a dropped request or an unnecessary handoff. Track variable results across repeats.
+
+### Check client behavior
 
 1. Ask for the day pass example above from the Android emulator. Check that the text and the price agree. Change the quantity to six. Continue into a draft and check that no message is sent. Reopen the conversation and check the quantity.
 2. Add latency to the emulator's transport, load the view and then disconnect. Change the quantity to seven. A warm view should show $105. Restart the application offline, check the readable fallback, then reconnect and verify the saved value.

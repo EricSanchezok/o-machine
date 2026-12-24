@@ -49,7 +49,14 @@ export type AnswerField =
   | { type: 'TextInput'; id: string; label: string; value: string };
 
 export type ChartPoint = { label: string; value: number };
-export type AnswerChart = { type: 'Chart'; style: 'bar' | 'line'; points: ChartPoint[] };
+export type AnswerChart = {
+  type: 'Chart';
+  style: 'bar' | 'line';
+  points: ChartPoint[];
+  comparison?: { primary: string | null; others: { name: string; values: number[] }[] };
+  positions?: number[];
+  selected_index?: number;
+};
 export type AnswerTable = { type: 'Table'; columns: string[]; rows: string[][]; total: number };
 export type AnswerPath = { type: 'Path'; label: string; points: [number, number][] };
 

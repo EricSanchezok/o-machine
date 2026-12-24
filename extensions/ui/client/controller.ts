@@ -4,6 +4,7 @@
 
 import type { AnswerIdentity, AnswerRequest, AnswerView, Interaction } from './contract';
 
+type Send = (request: AnswerRequest) => Promise<AnswerView>;
 type Snapshot = { view?: AnswerView; busy: boolean; failed: boolean };
 
 // One instance per mounted occurrence. Every edit uses the revision returned
@@ -13,12 +14,25 @@ export class AnswerController {
   private readonly subscribers = new Set<() => void>();
   private readonly queue: Interaction[] = [];
   private readonly identity: AnswerIdentity;
-  private readonly send: (request: AnswerRequest) => Promise<AnswerView>;
+  private send: Send;
+  private requestSequence = 0;
   private snapshot: Snapshot = { busy: false, failed: false };
 
-  constructor(identity: AnswerIdentity, send: (request: AnswerRequest) => Promise<AnswerView>) {
+  constructor(identity: AnswerIdentity, send: Send) {
     this.identity = identity;
     this.send = send;
+  }
+
+  // Only the connection to the same mounted occurrence may rotate. A
+  // settled view remains valid. An interrupted edit may already have been
+  // saved, so reload its revision without replaying any queued interactions.
+  reconnect(send: Send) {
+    if (this.send === send) return;
+    this.send = send;
+    if (this.snapshot.busy) {
+      this.queue.length = 0;
+      void this.run();
+    }
   }
 
   getSnapshot = () => this.snapshot;
@@ -54,6 +68,7 @@ export class AnswerController {
   }
 
   private async run(interaction?: Interaction) {
+    const sequence = ++this.requestSequence;
     let view = this.snapshot.view;
     this.publish({ view, busy: true, failed: false });
     try {
@@ -63,11 +78,13 @@ export class AnswerController {
             ? { ...this.identity, interaction, revision: view.revision }
             : this.identity;
         const result = await this.send(request);
+        if (sequence !== this.requestSequence) return;
         view = { ...result, images: interaction && view ? view.images : result.images };
         interaction = this.queue.shift();
         this.publish({ view, busy: !!interaction, failed: false });
-      } while (interaction);
+      } while (interaction && sequence === this.requestSequence);
     } catch {
+      if (sequence !== this.requestSequence) return;
       this.queue.length = 0;
       this.publish({ view, busy: false, failed: true });
     }

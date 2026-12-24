@@ -5,32 +5,63 @@
 //! Resolve inert fields on the native side. Programs cannot emit controls,
 //! actions, style, external links or arbitrary view types.
 
-use super::PreparedAnswer;
-use crate::contract::{AnswerError, AnswerResult, Element, Widget};
+mod chart;
+use crate::contract::{Answer, AnswerError, AnswerResult, Element, Widget, invalid};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 
+/// V1 readers ignored extra record columns. Diagnose malformed optional
+/// annotations during composition without breaking those historical records.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    #[cfg(feature = "host")]
+    Preflight,
+    #[cfg(feature = "client")]
+    Display,
+}
+
+impl Purpose {
+    fn checks_authoring(self) -> bool {
+        match self {
+            #[cfg(feature = "host")]
+            Self::Preflight => true,
+            #[cfg(feature = "client")]
+            Self::Display => false,
+        }
+    }
+}
+
 struct Fields<'a> {
+    purpose: Purpose,
     state: &'a Value,
     output: &'a Value,
     data: &'a Value,
     remaining: usize,
 }
 
-impl PreparedAnswer {
-    pub(super) fn render(&self, state: &Value, output: &Value) -> AnswerResult<Vec<Value>> {
-        let mut fields = Fields {
-            state,
-            output,
-            data: &self.data,
-            remaining: 256 * 1024,
-        };
-        let elements = fields.children(&self.answer.elements)?;
-        if elements.is_empty() {
-            return Err(AnswerError::Computation);
-        }
-        Ok(elements)
+/// Keep fixed-data checks and client rendering on the same vocabulary.
+/// The producer can project a static document without invoking any program.
+pub(crate) fn render(
+    purpose: Purpose,
+    answer: &Answer,
+    state: &Value,
+    output: &Value,
+    data: &Value,
+) -> AnswerResult<Vec<Value>> {
+    let mut fields = Fields {
+        purpose,
+        state,
+        output,
+        data,
+        remaining: 256 * 1024,
+    };
+    let elements = fields.children(&answer.elements)?;
+    if elements.is_empty() {
+        return Err(invalid(
+            "Show at least one component at the starting values.",
+        ));
     }
+    Ok(elements)
 }
 
 impl Fields<'_> {
@@ -67,7 +98,11 @@ impl Fields<'_> {
                 .checked_sub(bytes.len())
                 .ok_or(AnswerError::Computation)?;
             if !element.children.is_empty() {
-                node["children"] = Value::Array(self.children(&element.children)?);
+                let children = self.children(&element.children)?;
+                if children.is_empty() {
+                    continue;
+                }
+                node["children"] = Value::Array(children);
             }
             rendered.push(node);
         }
@@ -85,7 +120,9 @@ impl Fields<'_> {
             }
             Widget::Metric { value, .. } => node["value"] = self.text(value)?.into(),
             Widget::Continue { message } => node["message"] = self.text(message)?.into(),
-            Widget::Chart { source, .. } => node["points"] = chart_points(self.lookup(source)?)?,
+            Widget::Chart { source, style } => {
+                chart::project(self.lookup(source)?, *style, self.purpose, &mut node)?;
+            }
             Widget::Table {
                 source,
                 filter,
@@ -96,7 +133,8 @@ impl Fields<'_> {
                     .map(|key| self.lookup(key).and_then(scalar))
                     .transpose()?
                     .unwrap_or_default();
-                let (columns, rows, total) = table(self.lookup(source)?, &query, sort.as_deref())?;
+                let (columns, rows, total) = table(self.lookup(source)?, &query, sort.as_deref(), self.purpose)
+                    .map_err(|_| invalid("Use up to 4096 records with the same 1–8 columns. Sort by an existing column. Use scalar cells up to 512 UTF-8 bytes."))?;
                 node["columns"] = columns;
                 node["rows"] = rows;
                 node["total"] = total.into();
@@ -105,7 +143,7 @@ impl Fields<'_> {
                 let points = self
                     .lookup(source)?
                     .as_array()
-                    .ok_or(AnswerError::Computation)?;
+                    .ok_or_else(|| invalid("Give Path an array of [x,y] points."))?;
                 if !(2..=512).contains(&points.len())
                     || !points.iter().all(|p| {
                         p.as_array().is_some_and(|pair| {
@@ -116,7 +154,9 @@ impl Fields<'_> {
                         })
                     })
                 {
-                    return Err(AnswerError::Computation);
+                    return Err(invalid(
+                        "Use 2–512 [x,y] points with both coordinates between 0 and 100.",
+                    ));
                 }
                 node["points"] = Value::Array(points.clone());
             }
@@ -139,32 +179,6 @@ fn scalar(value: &Value) -> AnswerResult<String> {
     }
 }
 
-fn chart_points(value: &Value) -> AnswerResult<Value> {
-    let points = value
-        .as_array()
-        .filter(|pts| pts.len() <= 64)
-        .ok_or(AnswerError::Computation)?;
-    let mut result = Vec::with_capacity(points.len());
-    for (index, p) in points.iter().enumerate() {
-        let label = p
-            .get("label")
-            .map(scalar)
-            .transpose()?
-            .unwrap_or_else(|| (index + 1).to_string());
-        if label.len() > 128 {
-            return Err(AnswerError::Computation);
-        }
-        let amount = p
-            .get("value")
-            .unwrap_or(p)
-            .as_f64()
-            .filter(|n| n.abs() <= 1e15)
-            .ok_or(AnswerError::Computation)?;
-        result.push(json!({"label":label,"value":amount}));
-    }
-    Ok(Value::Array(result))
-}
-
 fn compare(left: Option<&Value>, right: Option<&Value>) -> Ordering {
     match (left, right) {
         (Some(a), Some(b)) => match (a.as_f64(), b.as_f64()) {
@@ -179,7 +193,12 @@ fn compare(left: Option<&Value>, right: Option<&Value>) -> Ordering {
     }
 }
 
-fn table(source: &Value, query: &str, sort: Option<&str>) -> AnswerResult<(Value, Value, usize)> {
+fn table(
+    source: &Value,
+    query: &str,
+    sort: Option<&str>,
+    purpose: Purpose,
+) -> AnswerResult<(Value, Value, usize)> {
     let records = source
         .as_array()
         .filter(|r| r.len() <= 4096)
@@ -196,10 +215,30 @@ fn table(source: &Value, query: &str, sort: Option<&str>) -> AnswerResult<(Value
     if columns.iter().any(|s| s.len() > 128) {
         return Err(AnswerError::Computation);
     }
+    if purpose.checks_authoring()
+        && sort.is_some_and(|key| !columns.iter().any(|c| c.as_str() == key))
+    {
+        return Err(AnswerError::Computation);
+    }
     let query = query.to_lowercase();
     let mut matches = Vec::new();
     for record in records {
         let fields = record.as_object().ok_or(AnswerError::Computation)?;
+        // A filter or the 40-row preview must not hide mistakes in later
+        // records. Older documents may deliberately contain sparse columns.
+        if purpose.checks_authoring() {
+            if fields.len() != columns.len() {
+                return Err(AnswerError::Computation);
+            }
+            for column in &columns {
+                let value = fields
+                    .get(column.as_str())
+                    .ok_or(AnswerError::Computation)?;
+                if scalar(value)?.len() > 512 {
+                    return Err(AnswerError::Computation);
+                }
+            }
+        }
         if query.is_empty()
             || fields
                 .values()

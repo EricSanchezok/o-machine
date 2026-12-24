@@ -5,10 +5,22 @@
 import {
   AnswerController,
   type AnswerElement,
+  type AnswerRequest,
   answerLayout,
   elementKey,
+  groupPaths,
+  type LayoutElement,
+  needsFullRow,
 } from '@o-machine/interactive-answers';
-import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { ActivityIndicator, Image, useWindowDimensions, View } from 'react-native';
 import { request } from '../../../../bridge/client';
 import { Action } from '../../../../design/primitives/Action';
@@ -17,7 +29,8 @@ import { ToggleRow } from '../../../../design/primitives/ToggleRow';
 import { useTheme } from '../../../../design/Theme';
 import { isNarrowColumn, radius, space } from '../../../../design/tokens';
 import { useLanguage } from '../../../../i18n/Language';
-import { Chart, Diagram, Table } from './AnswerFigures';
+import { Chart } from './AnswerChart';
+import { Diagram, Table } from './AnswerFigures';
 import { AnswerInput, AnswerSlider } from './AnswerInputs';
 import { CompleteTodo } from './CompleteTodo';
 
@@ -47,13 +60,16 @@ export function InteractiveAnswer({
   const thread = destination?.thread ?? 'history';
   const screen = useWindowDimensions();
   const narrow = isNarrowColumn(screen.width, screen.fontScale);
-  const controller = useMemo(
-    () =>
-      new AnswerController({ thread, event_id: eventId, document_id: documentId }, (input) =>
-        request(generation, 'interactive_answer', { request: input }),
-      ),
-    [thread, generation, eventId, documentId],
+  // The navigator is keyed by pairing and the row by occurrence and document.
+  // A transport retry must not collapse a tall answer or move the reader.
+  const send = useCallback(
+    (input: AnswerRequest) => request(generation, 'interactive_answer', { request: input }),
+    [generation],
   );
+  const [controller] = useState(
+    () => new AnswerController({ thread, event_id: eventId, document_id: documentId }, send),
+  );
+  useLayoutEffect(() => controller.reconnect(send), [controller, send]);
   const { view, busy, failed } = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   const { body, reply } = answerLayout(view?.elements ?? [], !!destination?.prepareReply);
   useEffect(() => {
@@ -71,12 +87,15 @@ export function InteractiveAnswer({
           flexWrap: horizontal ? 'wrap' : 'nowrap',
         }}
       >
-        {nodes.map((node, position) => {
+        {groupPaths(nodes, columns).map((node, position) => {
           const content = render(node);
           if (!content) return null;
           const key = elementKey(node, position);
           return (
-            <View key={key} style={horizontal && { flexGrow: 1, flexBasis: '46%' }}>
+            <View
+              key={key}
+              style={horizontal && { flexGrow: 1, flexBasis: needsFullRow(node) ? '100%' : '46%' }}
+            >
               {content}
             </View>
           );
@@ -85,7 +104,7 @@ export function InteractiveAnswer({
     );
   }
 
-  function render(node: AnswerElement) {
+  function render(node: LayoutElement) {
     const { update } = controller;
     switch (node.type) {
       case 'Row':
@@ -122,8 +141,8 @@ export function InteractiveAnswer({
         return <Chart chart={node} />;
       case 'Table':
         return <Table table={node} />;
-      case 'Path':
-        return <Diagram path={node} />;
+      case 'Diagram':
+        return <Diagram paths={node.paths} />;
       case 'Image':
         return (
           <Image
@@ -186,7 +205,7 @@ export function InteractiveAnswer({
         );
       case 'CompleteTodo':
         return destination?.prepareReply && !failed ? (
-          <CompleteTodo generation={generation} target={node} />
+          <CompleteTodo key={generation} generation={generation} target={node} />
         ) : null;
     }
   }

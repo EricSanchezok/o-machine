@@ -9,7 +9,7 @@ protocol = "om-ext/1"
 api_level = 1
 
 [contracts]
-provides = ["ui@1.0"]
+provides = ["ui@1.1"]
 
 [runtime]
 command = "bin/oms-ext-ui"
@@ -17,5 +17,5 @@ args = []
 pass_env = []
 
 [permissions]
-upcalls = ["capability"]
+upcalls = ["capability", "skill"]
 syscalls = ["storage"]

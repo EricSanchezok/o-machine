@@ -13,13 +13,14 @@ import Minus from 'lucide-react-native/icons/minus';
 import Plus from 'lucide-react-native/icons/plus';
 import { useEffect, useRef, useState } from 'react';
 import { View } from 'react-native';
-import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { GestureDetector } from 'react-native-gesture-handler';
 import { Action } from '../../../../design/primitives/Action';
 import { Field } from '../../../../design/primitives/Field';
 import { Text } from '../../../../design/primitives/Text';
 import { useTheme } from '../../../../design/Theme';
 import { radius, size, space } from '../../../../design/tokens';
 import { useLanguage } from '../../../../i18n/Language';
+import { horizontalScrub } from './horizontalScrub';
 
 type Update = (event: Interaction) => void;
 
@@ -59,6 +60,9 @@ export function AnswerInput({ field, update }: { field: AnswerField; update: Upd
   );
 }
 
+// Keep the entire thumb touchable, including the half beyond each end of the track.
+const thumbRadius = space.wide / 2;
+
 export function AnswerSlider({
   slider,
   update,
@@ -70,7 +74,7 @@ export function AnswerSlider({
 }) {
   const { t } = useLanguage();
   const { colors } = useTheme();
-  const width = useRef(0);
+  const trackWidth = useRef(0);
   const lastValue = useRef(slider.value);
   const [value, setValue] = useState(slider.value);
   const { label, min, max, step, id } = slider;
@@ -88,22 +92,11 @@ export function AnswerSlider({
     update({ type: 'change', id, value: next });
   }
   function move(x: number) {
-    if (width.current > 0) change(x / width.current);
+    if (trackWidth.current > 0) change((x - thumbRadius) / trackWidth.current);
   }
   function adjust(direction: number) {
     change((lastValue.current + direction * step - min) / (max - min));
   }
-  // Vertical drags remain with the surrounding conversation.
-  const drag = Gesture.Pan()
-    .activeOffsetX([-5, 5])
-    .failOffsetY([-8, 8])
-    .runOnJS(true)
-    .onUpdate(({ x }) => move(x));
-  const tap = Gesture.Tap()
-    .runOnJS(true)
-    .onEnd(({ x }, ok) => {
-      if (ok) move(x);
-    });
   const progress = `${((value - min) / (max - min)) * 100}%` as const;
   return (
     <View style={{ gap: space.tiny }}>
@@ -115,7 +108,7 @@ export function AnswerSlider({
           {String(value)}
         </Text>
       </View>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.regular }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.tiny }}>
         <Action
           label={t('answerDecrease', { name: label })}
           iconOnly
@@ -124,7 +117,7 @@ export function AnswerSlider({
           disabled={value <= min}
           onPress={() => adjust(-1)}
         />
-        <GestureDetector gesture={Gesture.Race(drag, tap)}>
+        <GestureDetector gesture={horizontalScrub(move)}>
           <View
             accessible
             accessibilityRole="adjustable"
@@ -135,13 +128,18 @@ export function AnswerSlider({
               if (nativeEvent.actionName === 'increment') adjust(1);
               if (nativeEvent.actionName === 'decrement') adjust(-1);
             }}
-            onLayout={(e) => {
-              width.current = e.nativeEvent.layout.width;
+            style={{
+              height: size.action,
+              flex: 1,
+              justifyContent: 'center',
+              paddingHorizontal: thumbRadius,
             }}
-            style={{ height: size.action, flex: 1, justifyContent: 'center' }}
           >
             <View
               pointerEvents="none"
+              onLayout={(e) => {
+                trackWidth.current = e.nativeEvent.layout.width;
+              }}
               style={{
                 height: space.snug,
                 borderRadius: radius.round,
@@ -161,7 +159,7 @@ export function AnswerSlider({
                 style={{
                   position: 'absolute',
                   left: progress,
-                  transform: [{ translateX: -space.medium }],
+                  transform: [{ translateX: -thumbRadius }],
                   height: space.wide,
                   width: space.wide,
                   borderRadius: radius.round,

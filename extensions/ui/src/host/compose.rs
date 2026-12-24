@@ -5,17 +5,23 @@
 use proto::{BlobId, Presentation, Value, event::BlobData, id::is_valid_sha256_digest};
 use sdk::OMachineClient;
 use serde::Deserialize;
+use serde_json::Map;
 
 use crate::contract::{
     Answer, AnswerError, AnswerResult, MAX_COMBINED_DATA_BYTES, MAX_LAYOUT_BYTES,
     MAX_PROGRAM_BYTES, MAX_TOTAL_BYTES, Resource, ResourceKind, invalid,
 };
+use crate::projection::{self, Purpose};
+
+const MAX_INLINE_DATA_BYTES: usize = 16 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Composition {
     layout: String,
     program: Option<String>,
+    #[serde(default)]
+    data: Map<String, Value>,
     #[serde(default)]
     resources: Vec<InputResource>,
 }
@@ -48,32 +54,47 @@ async fn source_text(client: &OMachineClient, input: String, limit: usize) -> An
 }
 
 /// The caller can reuse the reference with any of the standard messaging tools.
-/// Only syntax is checked here. No generated function runs on the producer.
+/// Fixed inputs can be checked here. Generated functions never run on the producer.
 pub async fn compose(client: &OMachineClient, args: Value) -> AnswerResult<Presentation> {
     let request: Composition = serde_json::from_value(args).map_err(|_| {
-        invalid("Provide layout and optionally program and named file resources. Consult the component catalog.")
+        invalid("Provide layout and optional program, data object and named file resources. Consult the component catalog.")
     })?;
-    if request.resources.len() + usize::from(request.program.is_some())
+    if request.resources.len() + request.data.len() + usize::from(request.program.is_some())
         > proto::presentation::MAX_PRESENTATION_ASSETS
     {
         return Err(invalid(
-            "Use up to 32 files including the optional program.",
+            "Use at most 32 sources including named data and the optional program.",
+        ));
+    }
+    if serde_json::to_vec(&request.data).map_or(true, |bytes| bytes.len() > MAX_INLINE_DATA_BYTES) {
+        return Err(invalid(
+            "Limit inline data to 16 KiB of JSON. Reference larger inputs as files.",
         ));
     }
     let layout = source_text(client, request.layout, MAX_LAYOUT_BYTES).await?;
     let mut resources = Vec::new();
-    let mut assets = Vec::new();
-    for input in request.resources {
+    for input in &request.resources {
         if !is_valid_sha256_digest(&input.blob_id) || input.kind == ResourceKind::Program {
             return Err(invalid(
                 "Give each data or image resource an existing file ID.",
             ));
         }
         resources.push(Resource {
-            name: input.name,
+            name: input.name.clone(),
             kind: input.kind,
         });
-        assets.push(input.blob_id);
+    }
+    let fixed_inputs =
+        !resources.iter().any(|r| r.kind == ResourceKind::Data) && request.program.is_none();
+    let mut uploads = Vec::new();
+    for (name, value) in &request.data {
+        let bytes = serde_json::to_vec(value)
+            .map_err(|_| invalid("Use valid JSON for each data source."))?;
+        resources.push(Resource {
+            name: name.clone(),
+            kind: ResourceKind::Data,
+        });
+        uploads.push(BlobData::new("application/json", None, bytes));
     }
     let program = if let Some(input) = request.program {
         let source = source_text(client, input, MAX_PROGRAM_BYTES).await?;
@@ -86,12 +107,77 @@ pub async fn compose(client: &OMachineClient, args: Value) -> AnswerResult<Prese
         None
     };
     let answer = Answer::compile(&layout, resources)?;
-    let mut budget = MAX_TOTAL_BYTES - program.as_ref().map_or(0, String::len);
-    let mut data_budget = MAX_COMBINED_DATA_BYTES;
-    for (resource, id) in answer.resources.iter().zip(&assets) {
+    if fixed_inputs {
+        let state = Value::Object(answer.initial_state());
+        projection::render(
+            Purpose::Preflight,
+            &answer,
+            &state,
+            &Value::Null,
+            &Value::Object(request.data),
+        )?;
+    }
+    let inline_bytes: usize = uploads.iter().map(|data| data.bytes.len()).sum();
+    check_file_sizes(
+        client,
+        &request.resources,
+        inline_bytes,
+        program.as_ref().map_or(0, String::len),
+    )
+    .await?;
+    if let Some(source) = program {
+        let source = tokio::task::spawn_blocking(move || {
+            crate::javascript::check_syntax(&source)?;
+            Ok::<_, AnswerError>(source)
+        })
+        .await
+        .map_err(|_| AnswerError::Computation)??;
+        uploads.push(BlobData::new("text/javascript", None, source.into_bytes()));
+    }
+    store_answer(client, &answer, request.resources, uploads).await
+}
+
+async fn store_answer(
+    client: &OMachineClient,
+    answer: &Answer,
+    files: Vec<InputResource>,
+    uploads: Vec<BlobData>,
+) -> AnswerResult<Presentation> {
+    // Build and validate the complete ordered manifest before writing any
+    // temporary files, including duplicate content across different names.
+    let mut assets: Vec<_> = files.into_iter().map(|file| file.blob_id).collect();
+    let existing = assets.len();
+    assets.extend(uploads.iter().map(|file| BlobId::from_content(&file.bytes)));
+    let document = answer.document(assets)?;
+    for (file, expected) in uploads.into_iter().zip(&document.assets[existing..]) {
+        let receipt = client
+            .blobs()
+            .upload(file)
+            .await
+            .map_err(|_| AnswerError::Unavailable)?;
+        if &receipt.id != expected {
+            return Err(AnswerError::Unavailable);
+        }
+    }
+    client
+        .blobs()
+        .upload_presentation(&document)
+        .await
+        .map_err(|_| AnswerError::Unavailable)
+}
+
+async fn check_file_sizes(
+    client: &OMachineClient,
+    files: &[InputResource],
+    inline_bytes: usize,
+    program_bytes: usize,
+) -> AnswerResult<()> {
+    let mut budget = MAX_TOTAL_BYTES - inline_bytes - program_bytes;
+    let mut data_budget = MAX_COMBINED_DATA_BYTES - inline_bytes;
+    for resource in files {
         let meta = client
             .blobs()
-            .head(id)
+            .head(&resource.blob_id)
             .await
             .map_err(|_| AnswerError::Unavailable)?;
         let size = usize::try_from(meta.size_bytes).map_err(|_| AnswerError::Unavailable)?;
@@ -107,29 +193,5 @@ pub async fn compose(client: &OMachineClient, args: Value) -> AnswerResult<Prese
         }
         budget -= size;
     }
-    if let Some(source) = program {
-        let source = tokio::task::spawn_blocking(move || {
-            crate::javascript::check_syntax(&source)?;
-            Ok::<_, AnswerError>(source)
-        })
-        .await
-        .map_err(|_| AnswerError::Computation)??;
-        let data = BlobData::new("text/javascript", None, source.into_bytes());
-        let expected = BlobId::from_content(&data.bytes);
-        let receipt = client
-            .blobs()
-            .upload(data)
-            .await
-            .map_err(|_| AnswerError::Unavailable)?;
-        if receipt.id != expected {
-            return Err(AnswerError::Unavailable);
-        }
-        assets.push(receipt.id);
-    }
-    let document = answer.document(assets)?;
-    client
-        .blobs()
-        .upload_presentation(&document)
-        .await
-        .map_err(|_| AnswerError::Unavailable)
+    Ok(())
 }

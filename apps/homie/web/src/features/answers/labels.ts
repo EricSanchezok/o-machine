@@ -12,6 +12,11 @@ const labels = {
   reset: ['Reset', '重置'],
   continue: ['Continue in chat', '继续聊'],
   empty: ['No matching data', '没有匹配的数据'],
+  value: ['Value', '数值'],
+  inspect: ['Explore data points', '查看各点数值'],
+  preview: ['Preview', '预览'],
+  current: ['Selected', '当前'],
+  collapse: ['Show less', '收起'],
   range: ['Enter a value within the range', '请输入范围内的数值'],
   review: ['Review task', '查看待办'],
   confirm: ['Mark this task as done?', '将这项待办标为完成？'],
@@ -30,4 +35,8 @@ export function label(key: keyof typeof labels) {
 
 export function rowCount(shown: number, total: number) {
   return english() ? `Showing ${shown} of ${total}` : `已显示 ${shown} 条，共 ${total} 条`;
+}
+
+export function showAll(count: number) {
+  return english() ? `Show all ${count}` : `查看全部 ${count} 项`;
 }

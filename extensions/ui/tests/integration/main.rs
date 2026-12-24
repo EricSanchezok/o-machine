@@ -3,6 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Real SDK requests over loopback with a controllable, content-addressed store.
+mod authoring;
+mod guide;
+
 use axum::{
     Json, Router,
     body::Bytes,
@@ -11,7 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use om_ext_ui::{
-    client::{AnswerRequest, AnswerSession, Interaction},
+    client::{AnswerRequest, AnswerSession, Interaction, PreparedAnswer},
     contract::AnswerError,
     host::compose,
 };
@@ -72,6 +75,13 @@ impl Files {
             store,
             server,
         })
+    }
+
+    async fn prepare(&self, args: Value) -> TestResult<Arc<PreparedAnswer>> {
+        let reference = compose(&self.client, args).await?;
+        Ok(AnswerSession::default()
+            .load(&self.client, reference.blob_id)
+            .await?)
     }
 
     async fn put(&self, mime: &str, source: &'static str) -> BlobId {
