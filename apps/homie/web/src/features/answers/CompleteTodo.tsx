@@ -21,7 +21,7 @@ export function CompleteTodo({ session, target }: { session: string; target: Tod
       const { bot, item, revision } = target;
       setReview(await homieBridge.reviewTodo(session, { bot, item, revision }));
     } catch {
-      toast.error(label('checkTask'));
+      toast.error(label('answerTaskUnavailable'));
     } finally {
       setBusy(false);
     }
@@ -34,7 +34,7 @@ export function CompleteTodo({ session, target }: { session: string; target: Tod
       await homieBridge.confirmTodo(session, review);
       setDone(true);
     } catch {
-      toast.error(label('checkTask'));
+      toast.error(label('answerTaskUnavailable'));
     } finally {
       setBusy(false);
       setReview(undefined);
@@ -44,20 +44,20 @@ export function CompleteTodo({ session, target }: { session: string; target: Tod
   return (
     <>
       <Button disabled={busy || done} onClick={reviewTask}>
-        {label(done ? 'done' : 'review')}
+        {label(done ? 'answerTaskDone' : 'answerReviewTask')}
       </Button>
       <ConfirmDialog
         open={!!review}
         busy={busy}
         busyLabel={label('saving')}
-        title={label('confirm')}
+        title={label('answerConfirmTask')}
         tone="primary"
         description={review?.goal ?? undefined}
         onOpenChange={(open) => {
           if (!open) setReview(undefined);
         }}
         cancelLabel={label('cancel')}
-        confirmLabel={label('mark')}
+        confirmLabel={label('answerCompleteTask')}
         onConfirm={confirmTask}
       >
         <p className="select-text break-words text-sm text-primary">{review?.title}</p>

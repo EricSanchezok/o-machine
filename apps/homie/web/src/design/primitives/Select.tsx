@@ -1,6 +1,8 @@
 import { Select as BaseSelect } from '@base-ui/react/select';
+import { useContext } from 'react';
 import { cn } from '@/design/cn';
 import { CaretDownIcon, CheckIcon } from '@/design/icons';
+import { DialogLayerContext } from './dialogLayer';
 
 export interface SelectOption<T extends string = string> {
   value: T;
@@ -32,6 +34,7 @@ export function Select<T extends string = string>({
   align = 'start',
   className,
 }: SelectProps<T>) {
+  const layer = useContext(DialogLayerContext);
   const selected = options.find((opt) => opt.value === value);
 
   return (
@@ -56,7 +59,12 @@ export function Select<T extends string = string>({
       </BaseSelect.Trigger>
 
       <BaseSelect.Portal>
-        <BaseSelect.Positioner sideOffset={6} align={align} collisionPadding={8} className="z-60">
+        <BaseSelect.Positioner
+          sideOffset={6}
+          align={align}
+          collisionPadding={8}
+          className={layer === 'elevated' ? 'z-80' : 'z-60'}
+        >
           <BaseSelect.Popup className="homie-tactile min-w-[168px] max-w-[280px] origin-(--transform-origin) rounded-md p-1 outline-none transition-[transform,opacity] duration-150 ease-out data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0">
             <BaseSelect.List className="homie-scroll max-h-60 space-y-0.5 overflow-y-auto">
               {options.map((opt) => (

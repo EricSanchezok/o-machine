@@ -120,3 +120,20 @@ fn only_a_synchronous_result_may_update_the_native_view() -> TestResult {
     assert_eq!(compiled.interact(None, None)?.0.reset, ResetState::Hidden);
     Ok(())
 }
+
+#[test]
+fn returning_to_a_decimal_step_restores_the_default_and_keeps_output_exact() -> TestResult {
+    let compiled = program(
+        r#"<Slider id="n" label="Price" min="0" max="1" step="0.1" value="0.3"/><Text>{n}</Text>"#,
+        "return {};",
+    )?;
+    let edit = Interaction::Change {
+        id: "n".into(),
+        value: json!(0.1 + 0.2),
+    };
+    let (view, _) = compiled.interact(None, Some(&edit))?;
+    assert_eq!(view.elements[0]["value"], json!(0.3));
+    assert_eq!(view.elements[1]["text"], "0.3");
+    assert_eq!(view.reset, ResetState::Initial);
+    Ok(())
+}

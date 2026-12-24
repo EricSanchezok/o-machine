@@ -87,6 +87,7 @@ type Reading = {
   connection: Connection;
   name?: string;
   status?: Bot['status'];
+  opening?: string;
   live?: Timeline;
   history?: Timeline;
   viewport: number;
@@ -103,15 +104,15 @@ export const initialReading: Reading = { connection: 'connecting', viewport: 0 }
 // the live tail. None of those transitions may revive the old browsing copy.
 export function botReading(previous: Reading, change: Change): Reading {
   const next = previous.viewport + 1;
-  // A new observer owns its history. The last known title and permanent closure
-  // belong to this Bot, even between observers.
+  // Rows belong to this paired Bot. A native paging cursor and any pending
+  // decisions belong to only one opening. Never promote retained rows to live.
   const identity = {
     name: previous.name,
     status: previous.status === 'closed' ? previous.status : undefined,
   };
   switch (change.kind) {
     case 'open':
-      return { ...identity, connection: 'connecting', viewport: next };
+      return { ...previous, ...identity, connection: 'connecting', viewport: next };
     case 'failed':
       return { ...identity, connection: 'disconnected', viewport: next };
     case 'latest':
@@ -127,9 +128,16 @@ export function botReading(previous: Reading, change: Change): Reading {
         return previous;
       return { ...previous, history: change.page, viewport: next };
     case 'snapshot': {
-      const { connection, generation, bot, timeline } = change.update;
+      const { connection, generation, bot, opening, timeline } = change.update;
       const name = change.update.name ?? identity.name;
       const status = identity.status ?? change.update.status;
+      if (
+        !timeline &&
+        (connection === 'connecting' || connection === 'reconnecting') &&
+        previous.live?.bot_id === bot
+      ) {
+        return { ...previous, ...identity, name, connection, viewport: next };
+      }
       if (connection === 'disconnected' || !timeline) {
         return { name, status, connection, viewport: next };
       }
@@ -137,7 +145,16 @@ export function botReading(previous: Reading, change: Change): Reading {
       if (live.generation !== generation || live.bot_id !== bot) {
         return { ...identity, connection: 'disconnected', viewport: next };
       }
-      return { ...previous, live, name, status, connection };
+      const sameCursor = previous.opening === opening && previous.live?.generation === generation;
+      return {
+        live,
+        name,
+        status,
+        connection,
+        opening,
+        history: sameCursor ? previous.history : undefined,
+        viewport: sameCursor ? previous.viewport : next,
+      };
     }
   }
 }

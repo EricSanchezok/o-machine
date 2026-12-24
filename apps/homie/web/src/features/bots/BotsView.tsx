@@ -135,6 +135,13 @@ export function BotsView() {
   const activeThread =
     mode === 'bot' && botThread && botThread.detail.id === selectedBotId ? botThread : null;
 
+  const answerBot = activeThread?.detail.id;
+  const canReply = activeThread?.detail.status !== 'closed';
+  const destination = useMemo(
+    () => (answerBot ? { thread: `bot/${answerBot}`, editor: canReply ? editor : null } : null),
+    [answerBot, canReply],
+  );
+
   const draftProjectMeta = draftProject
     ? projects.find(
         (p) => p.node === draftProject.node && p.workspaceId === draftProject.workspaceId,
@@ -169,13 +176,7 @@ export function BotsView() {
           ) : null}
         </div>
       ) : activeThread ? (
-        <AnswerDestination
-          value={{
-            session,
-            thread: `bot/${activeThread.detail.id}`,
-            editor: activeThread.detail.status === 'closed' ? null : editor,
-          }}
-        >
+        <AnswerDestination value={destination}>
           <BotMessageStream thread={activeThread} />
         </AnswerDestination>
       ) : (

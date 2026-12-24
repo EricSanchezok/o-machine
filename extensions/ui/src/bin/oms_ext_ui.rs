@@ -13,8 +13,9 @@ async fn main() -> Result<(), String> {
         return Ok(());
     };
     let client = environment.build_client().map_err(|err| err.to_string())?;
-    let connection =
-        ExtensionClient::connect(client, UiService::registration(environment.source()));
-    run_extension_daemon(connection, Arc::new(UiService)).await;
+    let registration = UiService::registration(environment.source())?;
+    let connection = ExtensionClient::connect(client.clone(), registration);
+    let service = UiService::new(client, connection.sender());
+    run_extension_daemon(connection, Arc::new(service)).await;
     Ok(())
 }

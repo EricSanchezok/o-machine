@@ -15,6 +15,7 @@
 
 pub mod config;
 pub mod contract;
+#[cfg(any(feature = "host", feature = "client"))]
 pub mod env;
 pub mod render;
 

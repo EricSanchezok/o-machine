@@ -7,6 +7,7 @@
 
 use std::sync::Mutex;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kernel::CancelToken;
 use kernel::oracle::{Context, FinishReason, InferDelta, InferRequest, Oracle};
 use kernel::store::BlobStore;
@@ -214,6 +215,73 @@ async fn openai_chat_preserves_tool_error_flag_and_dedups_repeated_function_name
     );
     assert_eq!(outcome.turn.calls[0].name, "get_weather");
     assert_eq!(outcome.turn.calls[0].args, json!({ "city": "Tokyo" }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn camera_photo_reaches_the_provider_as_real_jpeg_pixels() -> TestResult {
+    let server = MockServer::start(vec![MockResponse::sse(&[
+        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ])])
+    .await?;
+    let mut config = OracleConfig::default();
+    config.providers.insert(
+        "openai".to_owned(),
+        ProviderConfig::new(
+            WireProtocol::OpenAiChat,
+            server.url(),
+            Some("test".to_owned()),
+        ),
+    );
+    let router = OracleRouter::new(config)?;
+    let blobs = InMemoryBlobStore::new();
+    let photo = include_bytes!("../../../raster/tests/fixtures/photo.heic");
+    let id = blobs
+        .put(BlobData::new("image/heic", None, photo.to_vec()))
+        .await?;
+    let context = Context {
+        system: vec![],
+        items: vec![EventKind::User {
+            parts: vec![
+                Part::text("What colors are here?"),
+                Part::blob(id, "image/heic", None),
+            ],
+        }],
+    };
+    router
+        .infer(
+            InferRequest {
+                model: "openai/gpt-5.6",
+                context: &context,
+                capabilities: &[],
+                temperature: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                extra: None,
+            },
+            &blobs,
+            &CancelToken::new(),
+            &|_| {},
+        )
+        .await?;
+
+    let body = server.recorded()[0].json_body()?;
+    let parts = body["messages"][0]["content"]
+        .as_array()
+        .ok_or("missing user parts")?;
+    let url = parts
+        .iter()
+        .find_map(|part| part["image_url"]["url"].as_str())
+        .ok_or("provider received no image")?;
+    let encoded = url
+        .strip_prefix("data:image/jpeg;base64,")
+        .ok_or("unexpected wire type")?;
+    let pixels =
+        image::load_from_memory_with_format(&STANDARD.decode(encoded)?, image::ImageFormat::Jpeg)?
+            .into_rgb8();
+    assert_eq!(pixels.dimensions(), (640, 320));
+    assert!(pixels[(40, 40)][0] > 220 && pixels[(600, 40)][2] > 220);
     Ok(())
 }
 

@@ -3,10 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::{MAX_DEPTH, MAX_ELEMENTS};
-use crate::contract::{Answer, AnswerResult, Element, ResourceKind, Widget, invalid};
+use crate::contract::{Answer, AnswerError, AnswerResult, Element, ResourceKind, Widget, invalid};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn identifier(name: &str) -> bool {
+pub(super) fn identifier(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 48
         && name.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -16,9 +16,20 @@ fn identifier(name: &str) -> bool {
         && !matches!(name, "constructor" | "prototype" | "__proto__")
 }
 
+fn field_error(name: &str, hint: &str) -> AnswerError {
+    if identifier(name) {
+        AnswerError::Invalid(format!("Field {name}. {hint}"))
+    } else {
+        invalid(
+            "Use a plain field name starting with a letter, up to 48 ASCII letters, digits, - or _. Compute expressions in the program.",
+        )
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Binding {
     Control,
+    Choice,
     Data,
     Image,
     // Program files and button IDs identify behavior, never a display value.
@@ -27,7 +38,8 @@ enum Binding {
 
 impl Answer {
     pub(crate) fn validate(&self) -> AnswerResult<()> {
-        if self.resources.len() > proto::presentation::MAX_PRESENTATION_ASSETS {
+        if self.resources.len() + self.aliases.len() > proto::presentation::MAX_PRESENTATION_ASSETS
+        {
             return Err(invalid(
                 "Use up to 32 assets including the optional program.",
             ));
@@ -49,8 +61,24 @@ impl Answer {
             if !identifier(&resource.name)
                 || bindings.insert(resource.name.as_str(), kind).is_some()
             {
+                return Err(field_error(
+                    &resource.name,
+                    "Give each resource a unique name.",
+                ));
+            }
+        }
+        for (name, target) in &self.aliases {
+            let kind = bindings
+                .get(target.as_str())
+                .copied()
+                .ok_or_else(|| invalid("Reference an existing data or image resource."))?;
+            if !identifier(name)
+                || self.aliases.contains_key(target)
+                || kind == Binding::Reserved
+                || bindings.insert(name, kind).is_some()
+            {
                 return Err(invalid(
-                    "Give resources unique names starting with a letter.",
+                    "Use distinct names for data or images and reference the original name directly.",
                 ));
             }
         }
@@ -68,17 +96,24 @@ impl Answer {
                 (id.as_str(), Binding::Reserved)
             } else if let Some((id, value)) = widget.control() {
                 if !widget.accepts(&value) {
-                    return Err(invalid(
+                    return Err(field_error(
+                        id,
                         "Set the initial value within its range, step or options.",
                     ));
                 }
-                (id, Binding::Control)
+                let kind = if matches!(widget, Widget::Tabs { .. } | Widget::Select { .. }) {
+                    Binding::Choice
+                } else {
+                    Binding::Control
+                };
+                (id, kind)
             } else {
                 continue;
             };
             if !identifier(id) || bindings.insert(id, kind).is_some() {
-                return Err(invalid(
-                    "Give controls and resources unique IDs of up to 48 ASCII letters, digits, - or _, starting with a letter.",
+                return Err(field_error(
+                    id,
+                    "Give each control and resource a distinct name.",
                 ));
             }
         }
@@ -96,10 +131,13 @@ impl Answer {
             _ => false,
         };
         let check_field = |name: &str| {
-            if bindings.get(name) == Some(&Binding::Control) || data_or_output(name) {
+            if matches!(bindings.get(name), Some(Binding::Control | Binding::Choice))
+                || data_or_output(name)
+            {
                 Ok(())
             } else {
-                Err(invalid(
+                Err(field_error(
+                    name,
                     "Bind fields to control values, named JSON data or values returned by the program.",
                 ))
             }
@@ -112,15 +150,25 @@ impl Answer {
                 Widget::Image { source, .. }
                     if bindings.get(source.as_str()) != Some(&Binding::Image) =>
                 {
-                    return Err(invalid("Reference a declared image by name."));
+                    return Err(field_error(source, "Reference a declared image by name."));
                 }
                 Widget::Table { source, .. }
                 | Widget::Chart { source, .. }
                 | Widget::Path { source, .. }
+                | Widget::Drawing { source, .. }
                     if !data_or_output(source) =>
                 {
-                    return Err(invalid(
-                        "Choose a data resource or a field returned by the program.",
+                    return Err(field_error(
+                        source,
+                        "Choose a named data source or a separate field returned by the program.",
+                    ));
+                }
+                Widget::Drawing {
+                    select: Some(key), ..
+                } if bindings.get(key.as_str()) != Some(&Binding::Choice) => {
+                    return Err(field_error(
+                        key,
+                        "Bind select to a Tabs or Select control and match its options with part labels.",
                     ));
                 }
                 Widget::Table {
@@ -161,13 +209,17 @@ fn validate_tree(elements: &[Element], depth: usize, count: &mut usize) -> Answe
         }
         let container = matches!(
             element.widget,
-            Widget::Stack {} | Widget::Row {} | Widget::Grid {} | Widget::Section { .. }
+            Widget::Stack {}
+                | Widget::Row {}
+                | Widget::Grid {}
+                | Widget::Section { .. }
+                | Widget::Details { .. }
         );
         if container {
             validate_tree(&element.children, depth + 1, count)?;
         } else if !element.children.is_empty() {
             return Err(invalid(
-                "Place children inside Stack, Grid, Row or Section.",
+                "Place children inside Stack, Grid, Row, Section or Details.",
             ));
         }
         validate_widget(&element.widget)?;
@@ -241,6 +293,8 @@ fn validate_widget(widget: &Widget) -> AnswerResult<()> {
         | Widget::TextInput { label, .. }
         | Widget::Toggle { label, .. }
         | Widget::Section { label }
+        | Widget::Details { label }
+        | Widget::Drawing { label, .. }
         | Widget::LocalButton { label, .. }
         | Widget::Path { label, .. }
         | Widget::Image { label, .. } => label,

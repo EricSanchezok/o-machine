@@ -12,7 +12,10 @@ use tokio::task::spawn_blocking;
 
 impl From<AnswerError> for HomieError {
     fn from(error: AnswerError) -> Self {
-        Self::InvalidArgument(error.to_string())
+        match error {
+            AnswerError::Download(source) => Self::from(source),
+            other => Self::InvalidArgument(other.to_string()),
+        }
     }
 }
 

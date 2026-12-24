@@ -9,9 +9,10 @@
 //! byte-identical Base64 output to preserve upstream Prompt KV-Caches.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use proto::{BlobId, Bytes};
+use raster::RasterFormat;
 
 /// Default maximum cached compiled media entries (`64`).
 pub const DEFAULT_MEDIA_CACHE_MAX_ENTRIES: usize = 64;
@@ -29,13 +30,13 @@ pub(crate) enum CompiledMediaKind {
 }
 
 /// Deterministic compilation parameters that affect a cached blob's compiled bytes or validation outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct MediaCompileKey {
     pub(crate) kind: CompiledMediaKind,
     pub(crate) max_edge_px: u32,
     pub(crate) target_image_bytes: usize,
     pub(crate) max_image_bytes: usize,
-    pub(crate) allow_jpeg: bool,
+    pub(crate) image_formats: Arc<[RasterFormat]>,
     pub(crate) max_pdf_bytes: usize,
     pub(crate) max_pdf_pages: usize,
 }

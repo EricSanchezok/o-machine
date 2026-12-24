@@ -100,18 +100,47 @@ async fn a_presentation_survives_delivery_without_sharing_edits_or_credentials()
 
     verify_fresh_bot_copy(&rig, &runtime, &generation, &reference, request(false)).await?;
 
+    let fresh = verify_reconnect(&runtime, &generation, || request(false)).await?;
+
     let choices = dir.path().join("answer-choices");
     assert!(choices.read_dir()?.next().is_some());
     runtime.remove_machine("reader").await?;
+    assert!(runtime.machine_snapshot().answer_session.is_none());
     assert!(choices.read_dir()?.next().is_none());
     assert!(
         runtime
-            .interactive_answer(&generation, request(false))
+            .interactive_answer(&fresh, request(false))
             .await
             .is_err()
     );
     runtime.shutdown().await;
     Ok(())
+}
+
+async fn verify_reconnect(
+    runtime: &HomieRuntime,
+    generation: &str,
+    read: impl Fn() -> AnswerRequest,
+) -> TestResult<String> {
+    let scope = runtime
+        .machine_snapshot()
+        .answer_session
+        .ok_or("missing answer lifetime")?;
+    let next = runtime.reconnect_machine()?;
+    assert_eq!(next.answer_session, Some(scope));
+    let fresh = next.session.ok_or("missing new session")?;
+    assert_ne!(fresh, generation);
+    assert!(
+        runtime
+            .interactive_answer(generation, read())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        runtime.interactive_answer(&fresh, read()).await?.revision,
+        "1"
+    );
+    Ok(fresh)
 }
 
 async fn verify_fresh_bot_copy(

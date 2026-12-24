@@ -21,12 +21,11 @@ async fn concurrent_tiles_and_viewer_share_verified_bytes_only_in_the_issuing_se
     let requests = Arc::new(AtomicUsize::new(0));
     let rig = HomieTestRig::counting_blob_reads(Arc::clone(&requests)).await?;
     let (_root, runtime, mut events) = rig.pair_fresh_homie("cache").await?;
-    let mut buffer = std::io::Cursor::new(Vec::new());
-    image::RgbImage::new(600, 300).write_to(&mut buffer, image::ImageFormat::Png)?;
+    let photo = include_bytes!("../../../../../crates/raster/tests/fixtures/photo.heic");
     let original = rig
         .admin_client()?
         .blobs()
-        .upload(BlobData::new("image/png", None, buffer.into_inner()))
+        .upload(BlobData::new("image/heic", None, photo.to_vec()))
         .await?;
     let mut input = BlobPreviewInput {
         session: runtime
@@ -44,6 +43,8 @@ async fn concurrent_tiles_and_viewer_share_verified_bytes_only_in_the_issuing_se
     );
     assert_eq!(left.status, 200);
     assert_eq!(left.body, right.body);
+    assert_eq!(image::guess_format(&left.body)?, image::ImageFormat::Jpeg);
+    assert_eq!(image::load_from_memory(&left.body)?.width(), 384);
     assert_eq!(
         requests.load(Ordering::SeqCst),
         2,

@@ -35,6 +35,8 @@ Exercise validation, isolation budgets, computation, local state recovery, dupli
 
 ## Evidence
 
+- [Metered calculations](../decisions/0099-metered-answer-calculations.md) enforce the same limits during compilation, built-ins and serialization. [Boundary regressions](../postmortems/0014-answer-execution-boundary.md#guardrails) cover producer rejection and reader recovery. [Shared asset tests](../../extensions/ui/tests/unit/assets.rs) exercise the additive v3 format, duplicate names for one file, invalid aliases and the encoded preview budget.
+- A Chromium component run with simulated Homie IPC exercised dropdowns above a zoomed answer, decimal steps, reset and a changed session. Android 8 and 16 emulators ran the Roamie components with a test bridge. Both restored a focused draft on a single reset despite a double tap, blocked failed edits and reloaded the authoritative revision after reconnect.
 - [Document and calculation tests](../../extensions/ui/tests/unit/main.rs) cover strict composition, resource identity, conditional layout, native projections, computation budgets and recovery.
 - [Transfer and replay tests](../../extensions/ui/tests/integration/main.rs) exercise SDK storage, reuse after disconnect, stale revisions and missing assets.
 - [Task reviews](../../extensions/todo/tests/integration/completion.rs) verify provider resolution, current item details and conditional completion.

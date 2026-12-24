@@ -1,3 +1,4 @@
+import { drawingColors } from '@o-machine/interactive-answers';
 import { useEffect } from 'react';
 import { create } from 'zustand';
 import { HOMIE_EVENTS, homieBridge } from '@/bridge/client';
@@ -149,9 +150,18 @@ function resolveEffectiveTheme(theme: ThemeMode): 'light' | 'dark' {
   return 'light';
 }
 
+function applyTheme(theme: ThemeMode) {
+  const effective = resolveEffectiveTheme(theme);
+  const root = document.documentElement;
+  root.setAttribute('data-theme', effective);
+  for (const [name, value] of Object.entries(drawingColors[effective])) {
+    root.style.setProperty(`--figure-${name}`, value);
+  }
+}
+
 function handleSystemColorSchemeChange(): void {
   if (activeThemeMode === 'system' && typeof document !== 'undefined') {
-    document.documentElement.setAttribute('data-theme', resolveEffectiveTheme('system'));
+    applyTheme('system');
   }
 }
 
@@ -164,7 +174,7 @@ function applyAppearanceToDocument(theme: ThemeMode, panelSkin: string): void {
     }
   }
   if (typeof document !== 'undefined') {
-    document.documentElement.setAttribute('data-theme', resolveEffectiveTheme(theme));
+    applyTheme(theme);
     document.documentElement.setAttribute('data-skin', resolveSkinId(panelSkin));
   }
 }

@@ -252,6 +252,9 @@ fn clamp_filename_bytes(filename: &str, max_bytes: usize) -> String {
 }
 
 fn extension_for_mime(raw_mime: &str) -> Option<&'static str> {
+    if let Some(format) = raster::RasterFormat::from_mime(raw_mime) {
+        return Some(format.extension());
+    }
     let base = raw_mime
         .split(';')
         .next()
@@ -276,10 +279,6 @@ fn extension_for_mime(raw_mime: &str) -> Option<&'static str> {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Some("docx"),
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some("xlsx"),
         "application/vnd.openxmlformats-officedocument.presentationml.presentation" => Some("pptx"),
-        "image/png" => Some("png"),
-        "image/jpeg" => Some("jpg"),
-        "image/webp" => Some("webp"),
-        "image/gif" => Some("gif"),
         "image/svg+xml" => Some("svg"),
         "video/mp4" => Some("mp4"),
         "video/quicktime" => Some("mov"),

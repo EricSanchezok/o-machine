@@ -40,13 +40,16 @@ impl RequestLimits {
         }
     }
 
-    pub(super) fn reserve(&self, class: RequestClass) -> RuntimeResult<OwnedSemaphorePermit> {
-        let pool = match class {
+    pub(super) fn pool(&self, class: RequestClass) -> &Arc<Semaphore> {
+        match class {
             RequestClass::Interactive => &self.interactive,
             RequestClass::Cancellation => &self.cancellation,
             RequestClass::Download => &self.downloads,
-        };
-        Arc::clone(pool)
+        }
+    }
+
+    pub(super) fn reserve(&self, class: RequestClass) -> RuntimeResult<OwnedSemaphorePermit> {
+        Arc::clone(self.pool(class))
             .try_acquire_owned()
             .map_err(|_| RuntimeError::AtCapacity)
     }

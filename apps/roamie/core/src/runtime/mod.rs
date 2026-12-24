@@ -16,7 +16,7 @@ mod control;
 mod downloads;
 mod error;
 mod extension;
-mod image_compress;
+mod images;
 mod lifecycle;
 mod machine;
 mod media_link;
@@ -41,7 +41,7 @@ pub use bot::{
 pub use channels::{ReadOnlyChannel, ReadOnlyPage};
 pub use downloads::MediaChunk;
 pub use error::{RuntimeError, RuntimeResult};
-pub use image_compress::{photo_thumbnail, prepare_photo};
+pub use images::{photo_thumbnail, prepare_photo, preview_original_photo};
 pub use lifecycle::HostState;
 pub use machine::MobilePlatform;
 pub use media_link::MediaLink;

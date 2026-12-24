@@ -13,6 +13,7 @@ export interface SegmentedTabsProps<T extends string> {
   value: T;
   onValueChange: (value: T) => void;
   options: readonly TabOption<T>[];
+  disabled?: boolean;
   className?: string;
 }
 
@@ -23,6 +24,7 @@ export function SegmentedTabs<T extends string>({
   value,
   onValueChange,
   options,
+  disabled = false,
   className,
 }: SegmentedTabsProps<T>) {
   return (
@@ -40,6 +42,7 @@ export function SegmentedTabs<T extends string>({
           const active = opt.value === value;
           return (
             <BaseTabs.Tab
+              disabled={disabled}
               key={opt.value}
               value={opt.value}
               className={cn(

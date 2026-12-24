@@ -17,7 +17,6 @@ server = [
     "dep:kernel",
     "proto/cancel",
     "dep:axum",
-    "dep:image",
     "dep:raster",
     "proto/verify",
     "dep:tower-http",
@@ -74,7 +73,6 @@ http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
-image = { workspace = true, optional = true }
 raster = { workspace = true, optional = true }
 iroh = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
@@ -87,6 +85,7 @@ tower-service = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
+image.workspace = true
 async-trait.workspace = true
 iroh.workspace = true
 iroh-relay.workspace = true

@@ -5,13 +5,15 @@
 //! Local interaction is a transition from a saved choice set to a native view.
 //! No network or service handles enter a transition.
 
-mod render;
 mod resources;
 mod session;
 pub use resources::PreparedAnswer;
 pub use session::{AnswerRequest, AnswerSession, Transition};
 
 use crate::contract::{AnswerError, AnswerResult, Widget};
+#[cfg(feature = "sandbox")]
+use crate::javascript::calculate;
+use crate::projection::{self, Purpose};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -70,19 +72,8 @@ impl PreparedAnswer {
                 next = initial();
             }
             Some(Interaction::Change { id, value }) => {
-                let valid = self.answer.widgets().any(|widget| {
-                    widget.control().is_some_and(|(key, _)| key == id) && widget.accepts(value)
-                });
-                if !valid {
-                    return Err(AnswerError::Stale);
-                }
-                // Bridge JSON can represent the same slider step as 2 or 2.0.
-                // Keep numbers in the same representation as compiled defaults.
-                let value = value.as_f64().map_or_else(|| value.clone(), Value::from);
-                next.state
-                    .as_object_mut()
-                    .ok_or(AnswerError::Stale)?
-                    .insert(id.clone(), value);
+                let field = next.state.get_mut(id).ok_or(AnswerError::Stale)?;
+                field.clone_from(value);
                 event = json!({"type":"change","id":id});
             }
             Some(Interaction::Press { id }) => {
@@ -101,18 +92,12 @@ impl PreparedAnswer {
                 .checked_add(1)
                 .ok_or(AnswerError::Stale)?;
         }
-        let state = next.state.as_object().ok_or(AnswerError::Stale)?;
-        if !next.memory.is_object()
-            || !self.answer.widgets().all(|widget| {
-                widget
-                    .control()
-                    .is_none_or(|(id, _)| state.get(id).is_some_and(|value| widget.accepts(value)))
-            })
-        {
-            return Err(AnswerError::Stale);
-        }
+        let reset = self.validate_controls(&mut next.state)?;
+        let memory = next.memory.as_object().ok_or(AnswerError::Stale)?;
+        let initializing = matches!(action, None | Some(Interaction::Reset)) && memory.is_empty();
         let output = if let Some(source) = self.program.as_deref() {
-            let (values, memory) = self.calculate(source, &next, &event)?;
+            let (values, memory) =
+                calculate(source, &next.state, &event, &self.data, &next.memory)?;
             next.memory = memory;
             values
         } else {
@@ -125,24 +110,17 @@ impl PreparedAnswer {
         {
             return Err(AnswerError::Computation);
         }
-        let elements = self.render(&next.state, &output)?;
-        // Keep the same amount of space for the reset affordance throughout a drag.
-        let reset = if state.is_empty()
-            && !self
-                .answer
-                .widgets()
-                .any(|widget| matches!(widget, Widget::LocalButton { .. }))
-        {
-            ResetState::Hidden
-        } else if state == &self.answer.initial_state() && next.memory == json!({}) {
-            ResetState::Initial
-        } else {
-            ResetState::Modified
-        };
+        let elements = projection::render(
+            Purpose::Display,
+            &self.answer,
+            &next.state,
+            &output,
+            &self.data,
+        )?;
         Ok((
             AnswerView {
                 revision: next.revision.to_string(),
-                reset,
+                reset: self.reset_state(&next, reset, initializing)?,
                 elements,
                 // The native bridge already has these immutable previews on updates.
                 images: if action.is_none() {
@@ -155,23 +133,87 @@ impl PreparedAnswer {
         ))
     }
 
-    #[cfg(feature = "sandbox")]
-    fn calculate(
-        &self,
-        source: &str,
-        choices: &Choices,
-        event: &Value,
-    ) -> AnswerResult<(Value, Value)> {
-        crate::javascript::calculate(source, &choices.state, event, &self.data, &choices.memory)
+    /// Validate both restored and incoming values. Compare slider positions
+    /// by step, so old 0.1 + 0.2 choices reopen at an exact 0.3 default.
+    fn validate_controls(&self, state: &mut Value) -> AnswerResult<ResetState> {
+        let fields = state.as_object_mut().ok_or(AnswerError::Stale)?;
+        let mut count = 0;
+        let mut has_button = false;
+        let mut modified = false;
+        for widget in self.answer.widgets() {
+            let Some((id, default)) = widget.control() else {
+                has_button |= matches!(widget, Widget::LocalButton { .. });
+                continue;
+            };
+            count += 1;
+            let field = fields.get_mut(id).ok_or(AnswerError::Stale)?;
+            if !widget.accepts(field) {
+                return Err(AnswerError::Stale);
+            }
+            if let Some(n) = field.as_f64() {
+                *field = match widget {
+                    Widget::Slider { step, value, .. } if (n - value).abs() < step / 2.0 => {
+                        default.clone()
+                    }
+                    _ => Value::from(n),
+                };
+            }
+            modified |= *field != default;
+        }
+        if count != fields.len() {
+            return Err(AnswerError::Stale);
+        }
+        Ok(if modified {
+            ResetState::Modified
+        } else if count != 0 || has_button {
+            ResetState::Initial
+        } else {
+            ResetState::Hidden
+        })
     }
 
-    #[cfg(not(feature = "sandbox"))]
-    fn calculate(
+    fn reset_state(
         &self,
-        _source: &str,
-        _choices: &Choices,
-        _event: &Value,
-    ) -> AnswerResult<(Value, Value)> {
-        Err(AnswerError::Computation)
+        choices: &Choices,
+        controls: ResetState,
+        initializing: bool,
+    ) -> AnswerResult<ResetState> {
+        if controls != ResetState::Initial {
+            return Ok(controls);
+        }
+        // Initialization may populate memory without any edit. Cache the
+        // baseline per immutable document, never in the persisted choices.
+        if initializing {
+            let _ = self.initial_memory.set(choices.memory.clone());
+            return Ok(ResetState::Initial);
+        }
+        if self.initial_memory.get().is_none() {
+            // Cold open with a saved occurrence. Only pay for the baseline
+            // calculation if all control values have already matched.
+            let memory = if let Some(source) = &self.program {
+                let event = json!({"type":"init","id":""});
+                calculate(source, &choices.state, &event, &self.data, &json!({}))?.1
+            } else {
+                json!({})
+            };
+            let _ = self.initial_memory.set(memory);
+        }
+        Ok(if self.initial_memory.get() == Some(&choices.memory) {
+            ResetState::Initial
+        } else {
+            ResetState::Modified
+        })
     }
+}
+
+// Readers compiled without the interpreter can still display static answers.
+#[cfg(not(feature = "sandbox"))]
+fn calculate(
+    _source: &str,
+    _state: &Value,
+    _event: &Value,
+    _resources: &Value,
+    _memory: &Value,
+) -> AnswerResult<(Value, Value)> {
+    Err(AnswerError::Computation)
 }

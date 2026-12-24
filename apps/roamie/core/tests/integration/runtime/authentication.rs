@@ -274,3 +274,82 @@ async fn an_unverified_control_error_never_confirms_or_repeats_a_write() -> Test
     })
     .await
 }
+
+fn open_answer(document_id: proto::BlobId) -> om_ext_ui::client::AnswerRequest {
+    om_ext_ui::client::AnswerRequest {
+        document_id,
+        thread: "main".into(),
+        event_id: "1".into(),
+        interaction: None,
+        revision: None,
+    }
+}
+
+#[tokio::test]
+async fn answer_download_rejections_have_the_same_authentication_scope_as_control() -> TestResult {
+    with_responses(async |connected| {
+        let id = proto::BlobId::from_content(b"answer");
+        let path = format!("{PATH_BLOBS}/{id}");
+        connected.next_reply(&path, Reply::Reject(StatusCode::FORBIDDEN))?;
+        assert!(matches!(connected.session.interactive_answer(open_answer(id.clone())).await, Err(RuntimeError::PermissionDenied)));
+        assert!(connected.runtime.launch_pairing().await?.is_some());
+        connected.next_reply(&path, Reply::Reject(StatusCode::UNAUTHORIZED))?;
+        let error = RoamieError::AuthenticationExpired;
+        assert!(matches!(connected.session.interactive_answer(open_answer(id)).await, Err(e) if e == error.into()));
+        assert_stopped(&connected,error,AuthenticationState::Expired).await
+    }).await
+}
+
+#[tokio::test]
+async fn an_answer_asset_from_another_machine_ends_the_session() -> TestResult {
+    use om_ext_ui::contract::{Answer, Resource, ResourceKind};
+    with_responses(async |connected| {
+        let id = connected.upload_blob(b"42".to_vec()).await?;
+        let answer = Answer::compile("<Text>{n}</Text>",vec![Resource{name:"n".into(),kind:ResourceKind::Data}])?;
+        let document = answer.document(vec![id.clone()])?;
+        let reference = connected.admin.blobs().upload_presentation(&document).await?;
+        connected.next_reply(&format!("{PATH_BLOBS}/{id}"),Reply::WrongMachine)?;
+        let error = RoamieError::MachineIdentityMismatch;
+        assert!(matches!(connected.session.interactive_answer(open_answer(reference.blob_id)).await, Err(e) if e == error.into()));
+        assert_stopped(&connected,error,AuthenticationState::IdentityMismatch).await
+    }).await
+}
+
+#[tokio::test]
+async fn a_visible_answer_waits_for_download_capacity_without_losing_its_request() -> TestResult {
+    with_responses(async |connected| {
+        let document =
+            om_ext_ui::contract::Answer::compile("<Text>Ready</Text>", vec![])?.document(vec![])?;
+        let reference = connected
+            .admin
+            .blobs()
+            .upload_presentation(&document)
+            .await?;
+        let mut downloads = vec![];
+        for value in 0..4 {
+            let id = connected.upload_blob(vec![value]).await?;
+            let held = connected.hold_reply(&format!("{PATH_BLOBS}/{id}"), Reply::Forward)?;
+            let session = connected.session.clone();
+            let task = tokio::spawn(async move { session.stream_media(&id, |_| Ok(())).await });
+            held.arrived.await?;
+            downloads.push((held.release, task));
+        }
+        let open = connected
+            .session
+            .interactive_answer(open_answer(reference.blob_id));
+        tokio::pin!(open);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut open)
+                .await
+                .is_err()
+        );
+        for (release, task) in downloads {
+            let _ = release.send(());
+            task.await??;
+        }
+        let view = open.await?;
+        assert_eq!(view.elements[0]["text"], "Ready");
+        Ok(())
+    })
+    .await
+}

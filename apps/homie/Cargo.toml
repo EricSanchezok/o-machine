@@ -56,6 +56,10 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
 
+# Keep metered guest instructions within the same time budget in debug builds.
+[profile.dev.package.wasmi]
+opt-level = 2
+
 [profile.release]
 # Strip debug symbols for ~40-60% smaller desktop installers while keeping fast parallel codegen.
 strip = "symbols"

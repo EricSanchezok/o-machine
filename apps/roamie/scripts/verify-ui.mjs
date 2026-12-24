@@ -369,6 +369,12 @@ if (process.argv[1] && resolve(process.argv[1]) === here) {
     ]),
   );
   const errors = verifySources(files);
+  const sharedCatalog = resolve(root, '../../../extensions/ui/client/messages.ts');
+  const answers = ts.createSourceFile(sharedCatalog, readFileSync(sharedCatalog, 'utf8'), ts.ScriptTarget.Latest, true);
+  translationProblems(answers, (node, message) => {
+    const { line } = answers.getLineAndCharacterOfPosition(node.getStart(answers));
+    errors.push('extensions/ui/client/messages.ts:' + (line + 1) + ' ' + message);
+  });
   if (!files.has('i18n/messages.ts')) errors.push('missing translation catalog');
   if (errors.length) {
     console.error(errors.join('\n'));

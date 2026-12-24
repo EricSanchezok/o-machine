@@ -4,7 +4,8 @@
 
 import type { AnswerIdentity, AnswerRequest, AnswerView, Interaction } from './contract';
 
-type Snapshot = { view?: AnswerView; busy: boolean; failed: boolean };
+type Send = (request: AnswerRequest) => Promise<AnswerView>;
+type Snapshot = { view?: AnswerView; busy: boolean; failed: boolean; inputEpoch: number };
 
 // One instance per mounted occurrence. Every edit uses the revision returned
 // by the previous edit. Collapse consecutive moves on a slider, never button
@@ -13,12 +14,50 @@ export class AnswerController {
   private readonly subscribers = new Set<() => void>();
   private readonly queue: Interaction[] = [];
   private readonly identity: AnswerIdentity;
-  private readonly send: (request: AnswerRequest) => Promise<AnswerView>;
-  private snapshot: Snapshot = { busy: false, failed: false };
+  private send: Send;
+  private requestSequence = 0;
+  private connected?: boolean;
+  private recoverOnFailure?: number;
+  private snapshot: Snapshot = { busy: false, failed: false, inputEpoch: 0 };
 
-  constructor(identity: AnswerIdentity, send: (request: AnswerRequest) => Promise<AnswerView>) {
+  constructor(identity: AnswerIdentity, send: Send) {
     this.identity = identity;
     this.send = send;
+  }
+
+  // Only the connection to the same mounted occurrence may rotate. A
+  // settled view remains valid. An interrupted edit may already have been
+  // saved, so reload its revision without replaying any queued interactions.
+  reconnect(send: Send, visible = true) {
+    if (this.send === send) return;
+    this.send = send;
+    if (!this.snapshot.busy && !this.snapshot.failed) return;
+    this.queue.length = 0;
+    if (visible) {
+      void this.run();
+    } else {
+      // Retire the old generation immediately. A later open reads the
+      // authoritative revision without fetching an off-screen document.
+      this.requestSequence++;
+      this.publish({ ...this.snapshot, busy: false, failed: true });
+    }
+  }
+
+  // List rows can pass through the viewport in a single frame. Only open
+  // after a short dwell. Already prepared documents can also open offline.
+  observe(send: Send, visible: boolean, connected: boolean) {
+    // The same transport can come online before a pending read or edit
+    // reports its failure. Reconcile it once, only if it actually fails.
+    if (!visible || !connected) this.recoverOnFailure = undefined;
+    else if (this.connected === false && this.snapshot.busy) {
+      this.recoverOnFailure = this.requestSequence;
+    }
+    this.connected = connected;
+    this.reconnect(send, visible && connected);
+    const { busy, failed, view } = this.snapshot;
+    if (!visible || busy || (failed ? !connected : !!view)) return;
+    const timer = setTimeout(this.open, 140);
+    return () => clearTimeout(timer);
   }
 
   getSnapshot = () => this.snapshot;
@@ -37,6 +76,11 @@ export class AnswerController {
 
   update = (interaction: Interaction) => {
     if (!this.snapshot.view || this.snapshot.failed || !this.subscribers.size) return;
+    if (
+      interaction.type === 'reset' &&
+      (this.snapshot.busy || this.snapshot.view.reset !== 'modified')
+    )
+      return;
     if (!this.snapshot.busy) {
       void this.run(interaction);
       return;
@@ -54,8 +98,9 @@ export class AnswerController {
   }
 
   private async run(interaction?: Interaction) {
-    let view = this.snapshot.view;
-    this.publish({ view, busy: true, failed: false });
+    const sequence = ++this.requestSequence;
+    let { view, inputEpoch } = this.snapshot;
+    this.publish({ ...this.snapshot, busy: true });
     try {
       do {
         const request =
@@ -63,13 +108,23 @@ export class AnswerController {
             ? { ...this.identity, interaction, revision: view.revision }
             : this.identity;
         const result = await this.send(request);
+        if (sequence !== this.requestSequence) return;
+        // Preserve in-progress text across ordinary change acknowledgments.
+        // A reset or recovery read invalidates drafts, even while focused.
+        if (view && (!interaction || interaction.type === 'reset')) inputEpoch++;
         view = { ...result, images: interaction && view ? view.images : result.images };
+        this.recoverOnFailure = undefined;
         interaction = this.queue.shift();
-        this.publish({ view, busy: !!interaction, failed: false });
-      } while (interaction);
+        this.publish({ view, busy: !!interaction, failed: false, inputEpoch });
+      } while (interaction && sequence === this.requestSequence);
     } catch {
+      if (sequence !== this.requestSequence) return;
       this.queue.length = 0;
-      this.publish({ view, busy: false, failed: true });
+      if (this.recoverOnFailure === sequence && this.subscribers.size) {
+        void this.run();
+        return;
+      }
+      this.publish({ view, busy: false, failed: true, inputEpoch });
     }
   }
 }

@@ -15,6 +15,7 @@ deploy/livekit.yaml
 deploy/backups/
 
 # Local runtime data & scratch
+/.codex-attachments/
 /data/
 /dist/
 /paper/

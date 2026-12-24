@@ -10,12 +10,13 @@
 use std::path::Path;
 
 use bytes::Bytes;
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+use image::codecs::png::CompressionType;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageEncoder as _, ImageFormat, Rgb, RgbImage};
-use raster::{AnimationPolicy, DecodeBudget};
+use image::{DynamicImage, ImageFormat};
+use raster::{
+    AnimationPolicy, DecodeBudget, JpegOptions, RasterFormat, composite_rgba_on_white, encode_png,
+};
 
 /// Hard pre-decode memory guard for source images (`32 MiB`, matching `crates/oracle`).
 const MAX_DECODE_SOURCE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -32,8 +33,11 @@ pub const PASSTHROUGH_IMAGE_BYTES: usize = 512 * 1024;
 /// Target compressed image byte budget (`1 MiB`, matching `DEFAULT_ORACLE_TARGET_IMAGE_BYTES`).
 pub const TARGET_CLIENT_IMAGE_BYTES: usize = 1024 * 1024;
 
-const JPEG_QUALITY_LADDER: [u8; 3] = [85, 78, 70];
-const FALLBACK_DOWNSCALE_EDGE_PX: u32 = 1_440;
+const JPEG: JpegOptions = JpegOptions {
+    qualities: [85, 78, 70],
+    fallback_edge: 1440,
+    fallback_filter: FilterType::CatmullRom,
+};
 
 /// Result of preparing a local file payload for `POST /v1/blobs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,10 +56,7 @@ pub struct PreparedBlobPayload {
 /// Animated `image/gif` and vector `image/svg+xml` are intentionally excluded.
 #[must_use]
 pub fn is_compressible_raster_mime(mime: &str) -> bool {
-    let essence = mime.split(';').next().unwrap_or_default().trim();
-    ["image/png", "image/jpeg", "image/webp", "image/bmp"]
-        .iter()
-        .any(|format| essence.eq_ignore_ascii_case(format))
+    RasterFormat::from_mime(mime).is_some_and(RasterFormat::can_optimize_upload)
 }
 
 /// Optimizes compressible raster images for fast upload while passing through non-images,
@@ -109,16 +110,19 @@ pub fn optimize_image_for_upload(
     img.apply_orientation(orientation);
 
     let encoded = if img.color().has_alpha() {
-        let rgba = img.to_rgba8();
+        let rgba = img.into_rgba8();
         if rgba.pixels().any(|px| px[3] < u8::MAX) {
             encode_alpha_aware(&rgba)
         } else {
-            let rgb = img.to_rgb8();
-            encode_jpeg_ladder(&rgb).map(|bytes| ("image/jpeg", bytes))
+            JPEG.encode(
+                DynamicImage::ImageRgba8(rgba).into_rgb8(),
+                TARGET_CLIENT_IMAGE_BYTES,
+            )
+            .map(|bytes| ("image/jpeg", bytes))
         }
     } else {
-        let rgb = img.to_rgb8();
-        encode_jpeg_ladder(&rgb).map(|bytes| ("image/jpeg", bytes))
+        JPEG.encode(img.into_rgb8(), TARGET_CLIENT_IMAGE_BYTES)
+            .map(|bytes| ("image/jpeg", bytes))
     };
 
     let Some((target_mime, encoded_bytes)) = encoded else {
@@ -160,22 +164,8 @@ const fn is_native_web_format(format: ImageFormat) -> bool {
     )
 }
 
-fn composite_rgba_on_white(rgba: &image::RgbaImage) -> RgbImage {
-    let (width, height) = rgba.dimensions();
-    RgbImage::from_fn(width, height, |px, py| {
-        let [red, green, blue, alpha_byte] = rgba.get_pixel(px, py).0;
-        let alpha = u16::from(alpha_byte);
-        let inv = 255_u16.saturating_sub(alpha);
-        let blend = |ch: u8| -> u8 {
-            let val = (u16::from(ch) * alpha + 255 * inv + 127) / 255;
-            u8::try_from(val).unwrap_or(u8::MAX)
-        };
-        Rgb([blend(red), blend(green), blend(blue)])
-    })
-}
-
 fn encode_alpha_aware(rgba: &image::RgbaImage) -> Option<(&'static str, Vec<u8>)> {
-    let png_attempt = encode_png(rgba).ok();
+    let png_attempt = encode_png(rgba, CompressionType::Fast).ok();
     if let Some(ref png) = png_attempt
         && png.len() <= TARGET_CLIENT_IMAGE_BYTES
     {
@@ -183,7 +173,7 @@ fn encode_alpha_aware(rgba: &image::RgbaImage) -> Option<(&'static str, Vec<u8>)
     }
 
     let flattened = composite_rgba_on_white(rgba);
-    let jpeg_attempt = encode_jpeg_ladder(&flattened);
+    let jpeg_attempt = JPEG.encode(flattened, TARGET_CLIENT_IMAGE_BYTES);
     match (png_attempt, jpeg_attempt) {
         (Some(png), Some(jpg)) => {
             if jpg.len() < png.len() {
@@ -196,63 +186,6 @@ fn encode_alpha_aware(rgba: &image::RgbaImage) -> Option<(&'static str, Vec<u8>)
         (Some(png), None) => Some(("image/png", png)),
         (None, None) => None,
     }
-}
-
-fn encode_png(rgba: &image::RgbaImage) -> Result<Vec<u8>, image::ImageError> {
-    let (w, h) = rgba.dimensions();
-    let mut buf = Vec::new();
-    let encoder =
-        PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, PngFilterType::Adaptive);
-    encoder.write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8)?;
-    Ok(buf)
-}
-
-fn encode_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, image::ImageError> {
-    let (w, h) = rgb.dimensions();
-    let mut buf = Vec::new();
-    let encoder = JpegEncoder::new_with_quality(&mut buf, quality);
-    encoder.write_image(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8)?;
-    Ok(buf)
-}
-
-fn encode_jpeg_ladder(rgb: &RgbImage) -> Option<Vec<u8>> {
-    let mut smallest: Option<Vec<u8>> = None;
-    for quality in JPEG_QUALITY_LADDER {
-        if let Ok(encoded) = encode_jpeg(rgb, quality) {
-            if encoded.len() <= TARGET_CLIENT_IMAGE_BYTES {
-                return Some(encoded);
-            }
-            if smallest
-                .as_ref()
-                .is_none_or(|prev| encoded.len() < prev.len())
-            {
-                smallest = Some(encoded);
-            }
-        }
-    }
-    if rgb.width().max(rgb.height()) > FALLBACK_DOWNSCALE_EDGE_PX {
-        let smaller = DynamicImage::ImageRgb8(rgb.clone())
-            .resize(
-                FALLBACK_DOWNSCALE_EDGE_PX,
-                FALLBACK_DOWNSCALE_EDGE_PX,
-                FilterType::CatmullRom,
-            )
-            .to_rgb8();
-        for quality in [75_u8, 65_u8] {
-            if let Ok(encoded) = encode_jpeg(&smaller, quality) {
-                if encoded.len() <= TARGET_CLIENT_IMAGE_BYTES {
-                    return Some(encoded);
-                }
-                if smallest
-                    .as_ref()
-                    .is_none_or(|prev| encoded.len() < prev.len())
-                {
-                    smallest = Some(encoded);
-                }
-            }
-        }
-    }
-    smallest
 }
 
 /// Keeps filename extension aligned with transcoded MIME type (`screenshot.png` -> `screenshot.jpg`).

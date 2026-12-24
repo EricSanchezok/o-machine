@@ -10,19 +10,19 @@ use image::{
     DynamicImage, ImageEncoder, ImageFormat,
     codecs::{jpeg::JpegEncoder, png::PngEncoder},
 };
-use raster::{AnimationPolicy, DecodeBudget};
+use raster::{AnimationPolicy, DecodeBudget, RasterFormat};
 use sdk::BlobPreview;
-use std::io::Cursor;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 const TARGET_BYTES: usize = 1024 * 1024;
-const MAX_SOURCE_BYTES: usize = 20 * 1024 * 1024;
+// Local files already selected by the user have a separate limit from
+// automatic original transfers and the offline original cache.
+const MAX_LOCAL_PHOTO_BYTES: usize = 20 * 1024 * 1024;
 const DECODE_BUDGET: DecodeBudget = DecodeBudget {
     max_edge: 8192,
     max_bytes: 64 * 1024 * 1024,
 };
 const MAX_EDGE: u32 = 2048;
-pub(super) const MAX_THUMBNAIL_SOURCE: usize = 8 * 1024 * 1024;
 
 // Full resolution decoding is the expensive step. Compose and display share
 // one slot, including cancelled work still running on the blocking pool.
@@ -39,19 +39,15 @@ pub(super) async fn decoder_slot() -> RuntimeResult<SemaphorePermit<'static>> {
         .map_err(|_| RuntimeError::RuntimeUnavailable)
 }
 
-pub(super) fn supports_photo(mime: &mime::Mime) -> bool {
-    matches!(
-        mime.essence_str(),
-        "image/jpeg" | "image/png" | "image/webp"
-    )
-}
-
 /// Prepare one explicitly selected photo before enqueue. Returns the original on an unsupported
 /// format, animation, codec failure, excessive decode cost or lack of a smaller encoding.
 /// Pass-through bytes can retain EXIF data. This operation is not a metadata scrubber.
 pub async fn prepare_photo(mut photo: StagedAttachment) -> RuntimeResult<StagedAttachment> {
     let mime = crate::storage::validate_media(&photo.mime, photo.content.len())?;
-    if photo.content.len() > MAX_SOURCE_BYTES || !supports_photo(&mime) {
+    let Some(format) = RasterFormat::from_mime(mime.essence_str()) else {
+        return Ok(photo);
+    };
+    if photo.content.len() > MAX_LOCAL_PHOTO_BYTES || !format.can_optimize_upload() {
         return Ok(photo);
     }
     let permit = decoder_slot().await?;
@@ -60,7 +56,7 @@ pub async fn prepare_photo(mut photo: StagedAttachment) -> RuntimeResult<StagedA
     executor
         .spawn_blocking(move || {
             let _permit = permit;
-            if let Some(encoded) = optimize(&photo.content, mime.essence_str()) {
+            if let Some(encoded) = optimize(&photo.content, format.mime()) {
                 photo.content = encoded.content;
                 encoded.format.to_mime_type().clone_into(&mut photo.mime);
                 if let Some(name) = &mut photo.name {
@@ -91,21 +87,46 @@ struct EncodedPhoto {
 }
 
 fn optimize(bytes: &[u8], mime: &str) -> Option<EncodedPhoto> {
-    let image = decode_photo(bytes, PhotoPurpose::Optimize(mime))?;
+    let format = image::guess_format(bytes).ok()?;
+    if format.to_mime_type() != mime {
+        return None;
+    }
+    let mut decoder = DECODE_BUDGET.open(bytes, format, AnimationPolicy::Skip)?;
+    let (width, height) = decoder.dimensions();
+    let edge = width.max(height);
+    if edge <= MAX_EDGE && bytes.len() <= TARGET_BYTES {
+        return None;
+    }
+    let orientation = decoder.orientation().ok()?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    if edge > MAX_EDGE {
+        image = image.thumbnail(MAX_EDGE, MAX_EDGE);
+    }
+    image.apply_orientation(orientation);
     encode_smaller(image, bytes.len())
 }
 
 /// A small, orientation-correct still for a native view. An unsupported
 /// attachment retains its regular file action.
 pub async fn photo_thumbnail(bytes: Vec<u8>) -> RuntimeResult<Option<Vec<u8>>> {
-    if bytes.len() > MAX_THUMBNAIL_SOURCE {
+    if bytes.len() > MAX_LOCAL_PHOTO_BYTES {
         return Ok(None);
     }
-    render_thumbnail(bytes, decoder_slot().await?).await
+    render_preview(bytes, BlobPreview::Thumbnail, decoder_slot().await?).await
 }
 
-pub(super) async fn render_thumbnail(
+/// An explicit open on a device without a decoder for the original. Use
+/// the private local copy, never a path supplied by the UI or a remote URL.
+pub async fn preview_original_photo(bytes: Vec<u8>) -> RuntimeResult<Option<Vec<u8>>> {
+    if bytes.len() > MAX_LOCAL_PHOTO_BYTES {
+        return Ok(None);
+    }
+    render_preview(bytes, BlobPreview::Viewer, decoder_slot().await?).await
+}
+
+pub(super) async fn render_preview(
     bytes: Vec<u8>,
+    size: BlobPreview,
     permit: SemaphorePermit<'static>,
 ) -> RuntimeResult<Option<Vec<u8>>> {
     let executor =
@@ -113,49 +134,12 @@ pub(super) async fn render_thumbnail(
     executor
         .spawn_blocking(move || {
             let _permit = permit;
-            let image = decode_photo(&bytes, PhotoPurpose::Thumbnail)?;
-            let mut output = Cursor::new(Vec::new());
-            // Normalize high-depth sources before encoding. A tile that
-            // cannot pass the cache read limit must never be published.
-            DynamicImage::ImageRgba8(image.into_rgba8())
-                .write_to(&mut output, ImageFormat::Png)
-                .ok()?;
-            let bytes = output.into_inner();
-            (bytes.len() <= BlobPreview::Thumbnail.max_bytes()).then_some(bytes)
+            DECODE_BUDGET
+                .preview(&bytes, size.max_edge(), size.max_bytes())
+                .map(|preview| preview.bytes)
         })
         .await
         .map_err(|_| RuntimeError::RuntimeUnavailable)
-}
-
-#[derive(Clone, Copy)]
-enum PhotoPurpose<'a> {
-    Optimize(&'a str),
-    Thumbnail,
-}
-
-fn decode_photo(bytes: &[u8], purpose: PhotoPurpose<'_>) -> Option<DynamicImage> {
-    let format = image::guess_format(bytes).ok()?;
-    let max_edge = match purpose {
-        PhotoPurpose::Optimize(mime) if format.to_mime_type() != mime => return None,
-        PhotoPurpose::Optimize(_) => MAX_EDGE,
-        PhotoPurpose::Thumbnail => BlobPreview::Thumbnail.max_edge(),
-    };
-    let mut decoder = DECODE_BUDGET.open(bytes, format, AnimationPolicy::Skip)?;
-    let (width, height) = decoder.dimensions();
-    let edge = width.max(height);
-    if matches!(purpose, PhotoPurpose::Optimize(_))
-        && edge <= MAX_EDGE
-        && bytes.len() <= TARGET_BYTES
-    {
-        return None;
-    }
-    let orientation = decoder.orientation().ok()?;
-    let mut image = DynamicImage::from_decoder(decoder).ok()?;
-    if edge > max_edge {
-        image = image.thumbnail(max_edge, max_edge);
-    }
-    image.apply_orientation(orientation);
-    Some(image)
 }
 
 fn encode_smaller(mut image: DynamicImage, original_size: usize) -> Option<EncodedPhoto> {

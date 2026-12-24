@@ -12,23 +12,32 @@ import o_machine_roamie_ffi
 final class OriginalFile: Sendable {
     let file: URL
     let imageType: UTType?
+    let compatibilityPreview: Data?
     private let release: @Sendable () -> Void
 
-    init(staged: URL, label: String, export: FileExport, release: @escaping @Sendable () -> Void) throws {
+    init(staged: URL, label: String, export: FileExport, requireImage: Bool,
+         release: @escaping @Sendable () -> Void) async throws {
         let suffix: String
         switch export {
         case .inspectImage:
-            let type = try PhotoDecoder.inspect(staged)
-            guard let ext = type.preferredFilenameExtension, !ext.isEmpty, ext.count <= 10,
-                  ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
-                throw HostFailure.invalidAttachment
+            if let verified = try await PhotoDecoder.identify(staged),
+               let ext = verified.type.preferredFilenameExtension, !ext.isEmpty, ext.count <= 10,
+               ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                imageType = verified.type
+                compatibilityPreview = requireImage ? verified.preview : nil
+                suffix = ext
+            } else {
+                guard !requireImage else { throw HostFailure.invalidAttachment }
+                imageType = nil
+                compatibilityPreview = nil
+                suffix = "bin"
             }
-            imageType = type
-            suffix = ext
         case let .useType(_, ext):
             imageType = nil
+            compatibilityPreview = nil
             suffix = ext
         }
+        try Task.checkCancellation()
         var stem = (ImportedFile.label(label) as NSString).deletingPathExtension
         while stem.utf8.count > 200 { stem.removeLast() }
         if stem.isEmpty || stem.hasPrefix(".") { stem = "Roamie" }

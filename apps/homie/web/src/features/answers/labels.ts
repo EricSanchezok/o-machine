@@ -2,32 +2,37 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Homie has no app-wide language preference yet. Keep every host-owned string
-// together and leave the author’s text in the language of the original answer.
+import { answerMessages } from '@o-machine/interactive-answers';
+
 const labels = {
+  ...answerMessages,
   loading: ['Loading…', '正在加载…'],
-  unavailable: ['Couldn’t open this view', '暂时无法打开'],
-  changed: ['Reload to see the latest values', '重新加载以查看最新内容'],
   retry: ['Try again', '重试'],
-  reset: ['Reset', '重置'],
-  continue: ['Continue in chat', '继续聊'],
-  empty: ['No matching data', '没有匹配的数据'],
-  range: ['Enter a value within the range', '请输入范围内的数值'],
-  review: ['Review task', '查看待办'],
-  confirm: ['Mark this task as done?', '将这项待办标为完成？'],
-  mark: ['Mark as done', '标为完成'],
+  close: ['Close', '关闭'],
   cancel: ['Cancel', '取消'],
-  done: ['Task completed', '已完成'],
   saving: ['Saving…', '正在保存…'],
-  checkTask: ['Check the latest task in your list.', '请在待办清单中查看最新状态。'],
 } as const;
 
-const english = () => navigator.language.toLowerCase().startsWith('en');
+// Match Roamie's system-language fallback. Never translate author content.
+function languageIndex() {
+  for (const tag of navigator.languages?.length ? navigator.languages : [navigator.language]) {
+    const language = tag.toLowerCase().replaceAll('_', '-');
+    if (/^en(-|$)/.test(language)) return 0;
+    if (/^zh($|-hans(-|$)|-(cn|sg)(-|$))/.test(language)) return 1;
+  }
+  return 0;
+}
 
 export function label(key: keyof typeof labels) {
-  return labels[key][english() ? 0 : 1];
+  return labels[key][languageIndex()];
+}
+
+export function showCount(count: number) {
+  return label('answerExpand').replace('{count}', String(count));
 }
 
 export function rowCount(shown: number, total: number) {
-  return english() ? `Showing ${shown} of ${total}` : `已显示 ${shown} 条，共 ${total} 条`;
+  return label('answerRowCount')
+    .replace('{shown}', String(shown))
+    .replace('{total}', String(total));
 }

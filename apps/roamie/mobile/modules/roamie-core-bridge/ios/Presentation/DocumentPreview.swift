@@ -19,10 +19,10 @@ final class DocumentPreview: QLPreviewController, QLPreviewControllerDataSource,
 
     private var item: Document?
 
-    static func show(_ file: OriginalFile, from presenter: UIViewController) throws {
+    static func showIfSupported(_ file: OriginalFile, from presenter: UIViewController) throws -> Bool {
         let document = Document(file)
-        guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil,
-              QLPreviewController.canPreviewItem(document) else {
+        guard QLPreviewController.canPreviewItem(document) else { return false }
+        guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else {
             throw HostFailure.unavailable
         }
         let preview = DocumentPreview()
@@ -30,6 +30,7 @@ final class DocumentPreview: QLPreviewController, QLPreviewControllerDataSource,
         preview.dataSource = preview
         preview.delegate = preview
         presenter.present(preview, animated: true)
+        return true
     }
 
     func numberOfPreviewItems(in controller: QLPreviewController) -> Int { item == nil ? 0 : 1 }

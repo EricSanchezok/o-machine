@@ -7,6 +7,7 @@ import MoreHorizontal from 'lucide-react-native/icons/ellipsis';
 import Pencil from 'lucide-react-native/icons/pencil';
 import Trash2 from 'lucide-react-native/icons/trash';
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { View } from 'react-native';
 import {
   type BotConfirmation,
   BotHistoryCursor,
@@ -34,18 +35,22 @@ import { ClosedBotDraft } from './composer/ClosedBotDraft';
 import { Composer } from './composer/Composer';
 import { useEditor } from './composer/useEditor';
 import { AnswerDestination } from './messages/answers/InteractiveAnswer';
+import { JumpToLatest } from './messages/JumpToLatest';
 import { ProgressChoice } from './progress/ProgressChoice';
 import { botItems } from './timeline/botConversation';
+import { visibleAnswer } from './timeline/messageParts';
 import { useConversationList } from './timeline/useConversationList';
 
 let nextOpening = 0;
 
 export function BotThreadScreen({
   home,
+  visible,
   bot,
   back,
 }: {
   home: ActiveHome;
+  visible: boolean;
   bot: BotTarget;
   back: () => void;
 }) {
@@ -74,7 +79,8 @@ export function BotThreadScreen({
   if (!canObserve) emptyHint = t(closed ? 'botHistoryOffline' : 'botDraftOffline');
   else if (connected && !closed) emptyHint = t('botStart');
   const [attempt, setAttempt] = useState(0);
-  const timeline = canObserve && live?.generation === generation ? (history ?? live) : undefined;
+  // The route is keyed by pairing and Bot, not by the transient transport.
+  const timeline = history ?? live;
   const items = useMemo(() => botItems(timeline?.rows ?? []), [timeline]);
   const list = useConversationList(items, !!history);
   const cursor = useRef<BotHistoryCursor | undefined>(undefined);
@@ -185,22 +191,33 @@ export function BotThreadScreen({
     });
   }
 
+  const jumpInHeader =
+    !constrained &&
+    list.showJump &&
+    list.rows.some(
+      ({ key, row }) => row.kind === 'message' && visibleAnswer(list.visibleKeys, key, row.parts),
+    );
+  const jump = !constrained && list.showJump && (
+    <JumpToLatest inHeader={jumpInHeader} onPress={returnToLatest} />
+  );
   return (
     <Page
       title={currentName}
       back={leave}
       scroll={false}
       action={
-        connected &&
-        !closed && (
-          <Action
-            label={t('more')}
-            iconOnly
-            icon={MoreHorizontal}
-            tone="floating"
-            onPress={() => setMode('menu')}
-          />
-        )
+        <View style={{ flexDirection: 'row' }}>
+          {jumpInHeader && jump}
+          {connected && !closed && (
+            <Action
+              label={t('more')}
+              iconOnly
+              icon={MoreHorizontal}
+              tone="floating"
+              onPress={() => setMode('menu')}
+            />
+          )}
+        </View>
       }
     >
       {!constrained &&
@@ -216,6 +233,7 @@ export function BotThreadScreen({
       <AnswerDestination
         value={{
           thread: `bot/${id}`,
+          active: visible,
           prepareReply:
             !closed && editor.ready && !editor.locked && !editor.saveFailed
               ? (text) => {
@@ -226,7 +244,7 @@ export function BotThreadScreen({
         }}
       >
         <BotFeed
-          key={`${generation}/${attempt}/${canObserve}`}
+          visible={visible && !mode && !leaving}
           generation={generation}
           viewport={list}
           reuseText={
@@ -244,7 +262,7 @@ export function BotThreadScreen({
           constrained={constrained}
           paging={paging.busy}
           loadEarlier={loadEarlier}
-          returnToLatest={returnToLatest}
+          jump={!jumpInHeader && jump}
         />
       </AnswerDestination>
       {closed ? (

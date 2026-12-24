@@ -17,6 +17,7 @@ impl From<AnswerError> for RuntimeError {
     fn from(error: AnswerError) -> Self {
         match error {
             AnswerError::Stale => RoamieError::InvalidTransition.into(),
+            AnswerError::Download(source) => Self::from(source),
             AnswerError::Unavailable => Self::Interrupted,
             AnswerError::Invalid(_) | AnswerError::Computation => Self::Protocol,
         }
@@ -49,9 +50,18 @@ impl SessionHandle {
             cached
         } else {
             let answers = &answers;
-            self.control_for(RequestClass::Download, |client| async move {
-                Ok(answers.load(&client, id).await?)
-            })
+            // Visibility can enqueue several cards at once. Wait off the
+            // session worker, within the current transport's cancellation scope.
+            self.control_with_admission(
+                |_, link, _| Ok(Arc::clone(link.requests.pool(RequestClass::Download))),
+                |client, pool| {
+                    let reservation = Arc::clone(pool).acquire_owned();
+                    async move {
+                        let _permit = reservation.await.map_err(|_| RuntimeError::Interrupted)?;
+                        Ok(answers.load(&client, id).await?)
+                    }
+                },
+            )
             .await?
         };
 

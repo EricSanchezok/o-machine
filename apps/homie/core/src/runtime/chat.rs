@@ -1233,15 +1233,22 @@ pub fn generate_idempotency_key() -> String {
     format!("homie-{ts}-{suffix:016x}")
 }
 
-/// Detects a canonical IANA MIME type from raw magic bytes via `infer`, refining ZIP/XML
-/// container formats (such as `.docx`/`.xlsx`/`.pptx`/`.svg`) and falling back to extension lookup.
+/// Prefer raster signatures, then general content detection with ZIP/XML
+/// refinement. A suffix is a hint when the bytes do not identify a format.
 pub fn detect_attachment_mime(path: &Path, bytes: &[u8]) -> String {
+    if let Some(format) = raster::RasterFormat::detect(bytes) {
+        return format.mime().to_owned();
+    }
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase);
 
-    if let Some(kind) = infer::get(bytes) {
+    // A second, weaker signature detector must not override a rejected
+    // bitmap header or mistake an image sequence for a still.
+    if let Some(kind) =
+        infer::get(bytes).filter(|kind| raster::RasterFormat::from_mime(kind.mime_type()).is_none())
+    {
         let detected = kind.mime_type();
         if detected == "application/zip"
             && let Some(refined) = refine_zip_container_mime(ext.as_deref())
@@ -1254,7 +1261,11 @@ pub fn detect_attachment_mime(path: &Path, bytes: &[u8]) -> String {
         return detected.to_owned();
     }
 
-    infer_extension_mime(ext.as_deref()).to_owned()
+    let hint = infer_extension_mime(ext.as_deref());
+    if !bytes.is_empty() && raster::RasterFormat::from_mime(hint).is_some() {
+        return "application/octet-stream".to_owned();
+    }
+    hint.to_owned()
 }
 
 fn refine_zip_container_mime(ext: Option<&str>) -> Option<&'static str> {
@@ -1278,12 +1289,10 @@ fn infer_extension_mime(ext: Option<&str>) -> &'static str {
     if let Some(ooxml) = refine_zip_container_mime(ext) {
         return ooxml;
     }
+    if let Some(format) = ext.and_then(raster::RasterFormat::from_extension) {
+        return format.mime();
+    }
     match ext {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("bmp") => "image/bmp",
         Some("svg") => "image/svg+xml",
         Some("pdf") => "application/pdf",
         Some("doc") => "application/msword",

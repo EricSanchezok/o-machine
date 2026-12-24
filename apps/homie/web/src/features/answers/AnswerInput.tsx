@@ -9,9 +9,11 @@ import { label } from './labels';
 
 export function AnswerInput({
   field,
+  disabled,
   update,
 }: {
   field: AnswerField;
+  disabled: boolean;
   update: (event: Interaction) => void;
 }) {
   const inputId = useId();
@@ -23,6 +25,7 @@ export function AnswerInput({
       <span className="text-xs text-secondary">{field.label}</span>
       <Input
         id={inputId}
+        disabled={disabled}
         value={text}
         autoComplete="off"
         maxLength={field.type === 'NumberInput' ? 28 : 512}
@@ -36,7 +39,7 @@ export function AnswerInput({
         }}
         onBlur={() => setEditing(undefined)}
       />
-      {!valid && <span className="text-xs text-err">{label('range')}</span>}
+      {!valid && <span className="text-xs text-err">{label('answerRange')}</span>}
     </label>
   );
 }

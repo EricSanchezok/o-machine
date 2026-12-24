@@ -7,6 +7,8 @@
 
 mod compiler;
 pub mod contract;
+#[cfg(any(feature = "client", feature = "host"))]
+mod projection;
 
 #[cfg(feature = "client")]
 pub mod client;

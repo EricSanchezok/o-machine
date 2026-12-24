@@ -7,6 +7,7 @@ import Mic from 'lucide-react-native/icons/mic';
 import MicOff from 'lucide-react-native/icons/mic-off';
 import Phone from 'lucide-react-native/icons/phone';
 import PhoneOff from 'lucide-react-native/icons/phone-off';
+import type { ReactNode } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useCallCountdown, usePlaying } from '../../bridge/audio';
@@ -34,7 +35,9 @@ export function ConversationHeader({
   details,
   voice,
   measured,
+  navigation,
 }: {
+  navigation?: ReactNode;
   home: ActiveHome;
   visible: boolean;
   menu: () => void;
@@ -102,6 +105,7 @@ export function ConversationHeader({
         </View>
       </Action>
       <View pointerEvents="none" style={{ flex: 1 }} />
+      {navigation}
       {machine.control && (
         <Action
           icon={Phone}
