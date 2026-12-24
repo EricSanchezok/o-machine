@@ -2,7 +2,7 @@ schema_version = 2
 
 [extension]
 package = "omachine/ui"
-version = "0.1.5"
+version = "0.1.6"
 name = "Interactive Answers"
 description = "Compose native interactive answers with charts, local controls and optional isolated computations"
 protocol = "om-ext/1"

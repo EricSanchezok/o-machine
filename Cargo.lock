@@ -1971,7 +1971,7 @@ dependencies = [
 
 [[package]]
 name = "gateway"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "host"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.23.1",
  "comfy-table",
@@ -3240,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4156,7 +4156,7 @@ dependencies = [
 
 [[package]]
 name = "o-machine-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4185,7 +4185,7 @@ dependencies = [
 
 [[package]]
 name = "o-machine-server"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4435,7 +4435,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-browser"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -4473,7 +4473,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-embodied"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -4511,7 +4511,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-mcp"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -4545,7 +4545,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-memory"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "clap",
@@ -4576,7 +4576,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-ops"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4601,7 +4601,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-push"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -4631,7 +4631,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-realtime"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "clap",
@@ -4661,7 +4661,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-scheduler"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "clap",
@@ -4689,7 +4689,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-speech"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -4709,7 +4709,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-todo"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "clap",
@@ -4736,7 +4736,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-ui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -4760,7 +4760,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-workspace"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4846,7 +4846,7 @@ dependencies = [
 
 [[package]]
 name = "oracle"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5435,7 +5435,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5645,7 +5645,7 @@ checksum = "f2d43a8c8c74056248124068fde0df374d1ddf9039e747d190f01c36faeaab08"
 
 [[package]]
 name = "raster"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "gif",
  "heifer",
@@ -5958,7 +5958,7 @@ dependencies = [
 
 [[package]]
 name = "roamie-push-relay"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -6298,7 +6298,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sdk"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "clap",
@@ -6768,7 +6768,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storage"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
