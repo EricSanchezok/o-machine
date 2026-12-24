@@ -25,7 +25,7 @@ pub(super) fn snapshot(devices: &Devices, budget: usize) -> Vec<String> {
             (false, _) => "unavailable",
             (true, Permission::Undetermined) => "may_prompt",
             (true, Permission::Approximate) => "approximate_only",
-            (true, Permission::Precise) => "available",
+            (true, Permission::Precise) => "precise_allowed",
         };
         lines.push(
             json!({

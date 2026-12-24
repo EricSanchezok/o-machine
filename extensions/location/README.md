@@ -6,11 +6,13 @@ Install the optional package with `om ext install omachine/location` on a releas
 
 ## What the agent sees
 
-The [foreground context](src/host/projection.rs) reports the current device count and lists each phone's device ID, platform, message source, live availability and latest approximate observation. The device ID stays stable across service restarts for the same pairing and source. A new pairing gets a new handle. Several phones may share a message source. An empty observation is shown as `null`. The agent chooses the phone from the conversation or asks for clarification. The service never substitutes another device.
+The [foreground context](src/host/projection.rs) reports the device count and each phone's ID, platform, message source and live access. A phone can allow a precise request (`live_fix: precise_allowed`) or only an approximate one (`live_fix: approximate_only`). In both cases, `last_observation` is an approximate reading or `null`.
+
+The device ID stays stable across service restarts for the same pairing and source. A new pairing gets a new handle. Several phones may share a message source. The agent chooses the phone from the conversation or asks for clarification. The service never substitutes another device.
 
 The `locate` tool accepts one listed `device`. A successful result includes the device, WGS 84 latitude and longitude, available precision, horizontal uncertainty in metres and UTC observation time. The reported uncertainty matters even under full system permission. The call waits at most 20 seconds. A missing fix, expired request or denied permission produces an error without coordinates.
 
-A completed tool result can be retained in the machine's ordinary [conversation history](../../crates/kernel/src/foreground/trajectory.rs) and seen by other connected [Data sessions](../../crates/kernel/src/gateway/data.rs). Grant access only on machines where that sharing is appropriate. Revocation does not erase previous conversations.
+The agent is asked to omit coordinates from replies unless requested. This guidance does not enforce redaction. A completed tool result can be retained in the machine's ordinary [conversation history](../../crates/kernel/src/foreground/trajectory.rs) and seen by other connected [Data sessions](../../crates/kernel/src/gateway/data.rs). Grant access only on machines where that sharing is appropriate. Revocation does not erase previous conversations.
 
 ## Phone connection
 

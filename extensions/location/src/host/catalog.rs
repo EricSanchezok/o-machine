@@ -28,7 +28,7 @@ pub(super) fn registration(
         interface: Some(interface.clone()),
         claim: None,
         instructions: Some(
-            "Use the current device list for availability. A phone may be far from its owner. Choose using the conversation, message source and observation times. Ask when ambiguous. Verify place names with a geographic lookup.".into()
+            "A phone may be far from its owner. Choose from the current list using the conversation, message source and observation times. Ask if unclear. Verify place names with a geographic lookup. Omit coordinates from replies unless explicitly requested.".into()
         ),
         entries: vec![CapabilitySpec::new(
             TOOL,

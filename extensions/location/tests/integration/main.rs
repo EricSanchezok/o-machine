@@ -60,6 +60,8 @@ async fn same_source_different_devices_only_selected_installation_can_answer_onc
     assert_eq!(phones[0]["message_source"], source);
     assert_eq!(phones[0]["message_source"], phones[1]["message_source"]);
     assert!(!phones.to_string().contains(&ios_key));
+    assert_eq!(phones[0]["live_fix"], "precise_allowed");
+    assert_eq!(phones[0]["last_observation"]["precision"], "approximate");
     assert_eq!(phones[0]["last_observation"]["latitude"], 31.23);
     let request = timeout(Duration::from_secs(2), ios)
         .await??
@@ -281,7 +283,7 @@ async fn dropping_a_watch_removes_live_access_but_keeps_a_dated_coarse_observati
     let phone = watch(&app.phone, &"5".repeat(32), "android");
     timeout(Duration::from_secs(3), async {
         loop {
-            if app.ask().await?[0]["live_fix"] == "available" {
+            if app.ask().await?[0]["live_fix"] == "precise_allowed" {
                 break;
             }
             sleep(Duration::from_millis(25)).await;
