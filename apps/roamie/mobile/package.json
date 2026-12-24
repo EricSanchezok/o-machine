@@ -24,6 +24,7 @@
     "ffi:sync": "node ../scripts/sync-bindings.mjs"
   },
   "dependencies": {
+    "@o-machine/interactive-answers": "file:../../../extensions/ui/client",
     "@luce-ui/bot-avatar": "0.10.2",
     "@shopify/react-native-skia": "2.6.2",
     "expo": "~57.0.34",

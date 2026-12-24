@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
+    "@o-machine/interactive-answers": "link:../../../extensions/ui/client",
     "@phosphor-icons/react": "^2.1.10",
     "@tanstack/react-table": "^9.3.1",
     "@tauri-apps/api": "^2.13.0",

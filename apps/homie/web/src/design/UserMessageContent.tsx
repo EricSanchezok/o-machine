@@ -162,7 +162,7 @@ export function UserMessageContent({
   for (const part of parts) {
     if (part.type === 'attachment') {
       attachments.push(part);
-    } else if (part.text.length > 0) {
+    } else if (part.type === 'text' && part.text.length > 0) {
       texts.push(part.text);
     }
   }

@@ -14,6 +14,8 @@ path = "src/lib.rs"
 test = false
 
 [dependencies]
+om-ext-todo = { path = "../../../extensions/todo", default-features = false, features = ["control"] }
+om-ext-ui = { path = "../../../extensions/ui", default-features = false, features = ["client", "sandbox"] }
 proto = { workspace = true, features = ["verify"] }
 host.workspace = true
 sdk = { workspace = true, features = ["client"] }

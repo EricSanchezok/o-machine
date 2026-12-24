@@ -1,0 +1,213 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Real SDK requests over loopback with a controllable, content-addressed store.
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    routing::{get, post},
+};
+use om_ext_ui::{
+    client::{AnswerRequest, AnswerSession, Interaction},
+    contract::AnswerError,
+    host::compose,
+};
+use proto::BlobId;
+use sdk::{ClientConfig, OMachineClient};
+use serde_json::{Value, json};
+use std::{collections::HashMap, sync::Arc};
+use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+
+type Store = Arc<Mutex<HashMap<String, (String, Bytes)>>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+async fn upload(State(store): State<Store>, headers: HeaderMap, bytes: Bytes) -> Json<Value> {
+    let id = BlobId::from_content(&bytes);
+    let mime = headers[CONTENT_TYPE]
+        .to_str()
+        .unwrap_or_default()
+        .to_owned();
+    let receipt = json!({"id":id,"mime":mime,"size_bytes":bytes.len()});
+    store.lock().await.insert(id.to_string(), (mime, bytes));
+    Json(receipt)
+}
+
+async fn download(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    let (mime, bytes) = store
+        .lock()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(([(CONTENT_TYPE, mime)], bytes))
+}
+
+struct Files {
+    client: OMachineClient,
+    store: Store,
+    server: JoinHandle<()>,
+}
+
+impl Files {
+    async fn start() -> TestResult<Self> {
+        let store = Store::default();
+        let app = Router::new()
+            .route("/v1/blobs", post(upload))
+            .route("/v1/blobs/{id}", get(download))
+            .with_state(store.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let client = OMachineClient::new(ClientConfig::new(endpoint, "test"))?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(Self {
+            client,
+            store,
+            server,
+        })
+    }
+
+    async fn put(&self, mime: &str, source: &'static str) -> BlobId {
+        let id = BlobId::from_content(source.as_bytes());
+        self.store.lock().await.insert(
+            id.to_string(),
+            (mime.to_owned(), Bytes::from_static(source.as_bytes())),
+        );
+        id
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_file_based_answer_survives_disconnect_and_rejects_a_replayed_change() -> TestResult {
+    let files = Files::start().await?;
+    let layout = files.put("text/plain", r#"<Slider label="Copies" id="n" min="1" max="9" value="2"/><Metric label="Price" value="{amount}"/>"#).await;
+    let program = files
+        .put(
+            "text/plain",
+            "return {amount:resources.prices.price * state.n}",
+        )
+        .await;
+    let prices = files.put("application/json", r#"{"price":12}"#).await;
+    let reference = compose(
+        &files.client,
+        json!({
+            "layout": layout,"program":program,
+            "resources":[{"name":"prices","kind":"data","blob_id":prices}]
+        }),
+    )
+    .await?;
+    let doc = files
+        .client
+        .blobs()
+        .download_presentation(&reference)
+        .await?;
+    assert_eq!(doc.assets, [prices, program]);
+    let session = AnswerSession::default();
+    let prepared = session
+        .load(&files.client, reference.blob_id.clone())
+        .await?;
+    let request = |change: bool| AnswerRequest {
+        document_id: reference.blob_id.clone(),
+        thread: "main".into(),
+        event_id: "25".into(),
+        revision: change.then(|| "0".to_owned()),
+        interaction: change.then(|| Interaction::Change {
+            id: "n".into(),
+            value: json!(3),
+        }),
+    };
+    files.server.abort();
+    assert!(Arc::ptr_eq(
+        &prepared,
+        &session
+            .load(&files.client, reference.blob_id.clone())
+            .await?
+    ));
+    let initial = session
+        .transition::<AnswerError>(prepared.clone(), request(false), async { Ok(None) })
+        .await?;
+    assert_eq!(initial.view.elements[1]["value"], "24");
+    assert!(initial.saved.is_none());
+    drop(initial);
+    let updated = session
+        .transition::<AnswerError>(prepared.clone(), request(true), async { Ok(None) })
+        .await?;
+    assert_eq!(updated.view.elements[1]["value"], "36");
+    assert_eq!(updated.view.revision, "1");
+    let saved = updated.saved.clone();
+    drop(updated);
+    assert!(matches!(
+        session
+            .transition::<AnswerError>(prepared.clone(), request(true), async { Ok(saved.clone()) })
+            .await,
+        Err(AnswerError::Stale)
+    ));
+    let restored = session
+        .transition::<AnswerError>(prepared, request(false), async { Ok(saved) })
+        .await?;
+    assert_eq!(restored.view.elements[1]["value"], "36");
+    assert!(
+        AnswerSession::default()
+            .cached(&reference.blob_id)
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn syntax_is_checked_without_execution_and_downloads_enforce_content_identity() -> TestResult
+{
+    let files = Files::start().await?;
+    let args = |code: &str| json!({"layout":"<Text>Hello</Text>","program":code});
+    assert!(compose(&files.client, args("return {:}")).await.is_err());
+    assert!(files.store.lock().await.is_empty());
+    let reference = compose(&files.client, args("throw new Error('client only');")).await?;
+    let doc = files
+        .client
+        .blobs()
+        .download_presentation(&reference)
+        .await?;
+    let session = AnswerSession::default();
+    let prepared = session
+        .load(&files.client, reference.blob_id.clone())
+        .await?;
+    assert!(matches!(
+        prepared.interact(None, None),
+        Err(AnswerError::Computation)
+    ));
+    files.store.lock().await.insert(
+        doc.assets[0].to_string(),
+        ("text/javascript".into(), Bytes::from_static(b"return {};")),
+    );
+    assert!(
+        AnswerSession::default()
+            .load(&files.client, reference.blob_id.clone())
+            .await
+            .is_err()
+    );
+    files
+        .store
+        .lock()
+        .await
+        .remove(&reference.blob_id.to_string());
+    assert!(
+        AnswerSession::default()
+            .load(&files.client, reference.blob_id)
+            .await
+            .is_err()
+    );
+    Ok(())
+}

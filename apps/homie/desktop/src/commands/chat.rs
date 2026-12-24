@@ -21,6 +21,20 @@ pub(crate) fn homie_chat_snapshot(state: State<'_, HomieAppState>) -> ChatSnapsh
     state.runtime().chat_snapshot()
 }
 
+/// Produces a bounded native view. No authored program or credentials cross IPC.
+#[tauri::command]
+pub(crate) async fn homie_interactive_answer(
+    state: State<'_, HomieAppState>,
+    session: String,
+    request: o_machine_homie_core::AnswerRequest,
+) -> Result<o_machine_homie_core::AnswerView, HomieErrorPayload> {
+    state
+        .runtime()
+        .interactive_answer(&session, request)
+        .await
+        .map_err(|err| map_err(&err))
+}
+
 /// Submits a new user message (`Priority::High` or `Urgent`) with optional local file attachments.
 #[tauri::command]
 pub(crate) async fn homie_chat_send(

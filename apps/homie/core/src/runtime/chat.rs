@@ -658,7 +658,7 @@ impl ChatState {
         let raw = target_msg.parts.iter().find_map(|part| match part {
             ChatPart::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
             ChatPart::Attachment { name, .. } => name.as_deref().or(Some("[附件]")),
-            ChatPart::Text { .. } => None,
+            ChatPart::Text { .. } | ChatPart::Presentation { .. } => None,
         })?;
         let compact = single_line_preview(raw, MAX_REPLY_PREVIEW_CHARS);
         (!compact.is_empty()).then_some(compact)
@@ -746,6 +746,13 @@ impl ChatState {
                         name: name.clone(),
                         presigned_url: cached_url,
                     });
+                }
+                Part::Data { kind, .. } if kind == proto::presentation::PRESENTATION_KIND => {
+                    if let Some(document_id) = om_ext_ui::contract::document_id(part) {
+                        parts.push(ChatPart::Presentation {
+                            document_id: document_id.to_string(),
+                        });
+                    }
                 }
                 Part::Data { kind, payload } => {
                     let rendered = serde_json::to_string_pretty(payload)

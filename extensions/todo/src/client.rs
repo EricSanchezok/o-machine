@@ -71,41 +71,41 @@ impl TodoControlClient for OMachineClient {
     }
 
     async fn todo_list(&self, req: &TodoListRequest) -> sdk::Result<TodoListResponse> {
-        call_typed(self, CONTROL_LIST, req).await
+        call_typed(self, TODO_CONTROL_NAMESPACE, CONTROL_LIST, req).await
     }
 
     async fn todo_get(&self, req: &TodoGetRequest) -> sdk::Result<TodoGetResponse> {
-        call_typed(self, CONTROL_GET, req).await
+        call_typed(self, TODO_CONTROL_NAMESPACE, CONTROL_GET, req).await
     }
 
     async fn todo_set(&self, req: &TodoSetRequest) -> sdk::Result<TodoSetResponse> {
-        call_typed(self, CONTROL_SET, req).await
+        call_typed(self, TODO_CONTROL_NAMESPACE, CONTROL_SET, req).await
     }
 
     async fn todo_update(&self, req: &TodoUpdateRequest) -> sdk::Result<TodoUpdateResponse> {
-        call_typed(self, CONTROL_UPDATE, req).await
+        call_typed(self, TODO_CONTROL_NAMESPACE, CONTROL_UPDATE, req).await
     }
 
     async fn todo_clear(&self, req: &TodoClearRequest) -> sdk::Result<TodoClearResponse> {
-        call_typed(self, CONTROL_CLEAR, req).await
+        call_typed(self, TODO_CONTROL_NAMESPACE, CONTROL_CLEAR, req).await
     }
 
     async fn todo_history_list(
         &self,
         req: &TodoHistoryListRequest,
     ) -> sdk::Result<TodoHistoryListResponse> {
-        call_typed(self, CONTROL_HISTORY_LIST, req).await
+        call_typed(self, TODO_CONTROL_NAMESPACE, CONTROL_HISTORY_LIST, req).await
     }
 
     async fn todo_history_get(
         &self,
         req: &TodoHistoryGetRequest,
     ) -> sdk::Result<TodoHistoryGetResponse> {
-        call_typed(self, CONTROL_HISTORY_GET, req).await
+        call_typed(self, TODO_CONTROL_NAMESPACE, CONTROL_HISTORY_GET, req).await
     }
 
     async fn todo_export(&self, req: &TodoExportRequest) -> sdk::Result<TodoExportResponse> {
-        call_typed(self, CONTROL_EXPORT, req).await
+        call_typed(self, TODO_CONTROL_NAMESPACE, CONTROL_EXPORT, req).await
     }
 }
 
@@ -118,12 +118,13 @@ async fn call_empty<Resp: DeserializeOwned>(
     decode_response(&op, raw)
 }
 
-async fn call_typed<Req: Serialize, Resp: DeserializeOwned>(
+pub(crate) async fn call_typed<Req: Serialize, Resp: DeserializeOwned>(
     client: &OMachineClient,
+    namespace: &str,
     action: &str,
     req: &Req,
 ) -> sdk::Result<Resp> {
-    let op = format!("{TODO_CONTROL_NAMESPACE}.{action}");
+    let op = format!("{namespace}.{action}");
     let body = serde_json::to_value(req)
         .map_err(|err| GatewayError::Codec(format!("serialize '{op}': {err}")))?;
     let raw = client.control_ok(&op, body).await?;

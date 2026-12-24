@@ -20,6 +20,7 @@ import {
 import { ITEM_VARIANTS, SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { ScrollArea } from '@/design/primitives';
 import { formatMessageOrigin, UserMessageContent } from '@/design/UserMessageContent';
+import { MessageAnswer } from '@/features/answers/MessageAnswer';
 import { BotProcessBlockView } from '@/features/bots/components/BotProcessBlockView';
 
 function extractText(parts: readonly ChatPart[]): string {
@@ -78,6 +79,7 @@ function BotMessageItem({
           <CopyTextButton text={copyableText} />
           <UserMessageContent msgId={message.id} parts={message.parts} />
         </div>
+        <MessageAnswer message={message} />
       </motion.div>
     );
   }
@@ -90,7 +92,7 @@ function BotMessageItem({
   for (const part of message.parts) {
     if (part.type === 'attachment') {
       attachments.push(part);
-    } else if (part.text.length > 0) {
+    } else if (part.type === 'text' && part.text.length > 0) {
       texts.push(part.text);
     }
   }
@@ -133,6 +135,7 @@ function BotMessageItem({
             ) : null}
           </div>
         ) : null}
+        <MessageAnswer message={message} />
       </div>
     </motion.div>
   );

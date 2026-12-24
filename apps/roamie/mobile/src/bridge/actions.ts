@@ -3,6 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import type {
+  AnswerRequest,
+  AnswerView,
+  TodoReview,
+  TodoTarget,
+} from '@o-machine/interactive-answers';
+import type {
   AttachmentPage,
   AttachmentQuery,
   Bot,
@@ -19,6 +25,9 @@ import type {
 
 // Keep the request and its result adjacent. Every entry has a closed Rust variant.
 export type ScreenActions = {
+  interactive_answer: [{ request: AnswerRequest }, AnswerView];
+  review_todo: [{ target: TodoTarget }, TodoReview];
+  confirm_todo: [{ review: TodoReview }, null];
   attachments: [{ query: AttachmentQuery }, AttachmentPage];
   earlier_messages: [{ before: string | null }, number];
   quote: [{ event_id: string }, Message | null];

@@ -32,7 +32,7 @@ import {
 
 export type MessageSelection = {
   message: Message;
-  part: Part;
+  part: Exclude<Part, { kind: 'presentation' }>;
   top: number;
 };
 
@@ -62,7 +62,7 @@ export function MessageGesture({
   children,
 }: {
   interaction: MessageInteraction;
-  part: Part;
+  part: Exclude<Part, { kind: 'presentation' }>;
   wide: boolean;
   scrollable: boolean;
   children: (alternatives?: ActionAlternatives, focused?: boolean) => ReactNode;

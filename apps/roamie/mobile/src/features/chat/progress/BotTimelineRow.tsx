@@ -24,6 +24,7 @@ export function BotTimelineRow({
   item,
   generation,
   inViewport,
+  connected,
   expanded,
   selectInput,
   reuseText,
@@ -33,6 +34,7 @@ export function BotTimelineRow({
   item: BotItem;
   generation: string;
   inViewport: boolean;
+  connected: boolean;
   expanded: boolean;
   selectInput: (id?: string) => void;
   reuseText?: (text: string) => void;
@@ -67,8 +69,10 @@ export function BotTimelineRow({
         </Text>
       )}
       <MessageBody
+        eventId={row.event_id}
         conversation="bot"
         inViewport={inViewport}
+        connected={connected}
         parts={botDisplayParts(row, t, expanded)}
         inputMenu={incoming ? undefined : { expanded, toggle }}
         user={!incoming}

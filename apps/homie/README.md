@@ -56,6 +56,10 @@ A ready upload exposes the optional session that verified the blob. A composer u
 
 The [panel draft table](web/src/bridge/draftUploads.ts) keeps chat and Bot selections separate. Pet keeps its own selection in the [native overlay](desktop/src/windows/overlay.rs). All three observe the same complete upload snapshots. Selecting files captures the machine session before opening the picker. A batch exceeding the shared limit of 128 staged attachments is rejected intact. Sending removes only the items included in that send.
 
+### Interactive answers
+
+[Interactive answers](../../extensions/ui/README.md) appear inline in chat and Bot threads on a Control-enabled pairing. Continue in the current composer or review a task in the desktop confirmation dialog. Homie stores local choices under the pairing's private data directory and removes them on unpairing.
+
 ### Shared speech
 
 In Extensions, open the settings for a supervised [Speech instance](../../extensions/speech/README.md). The default form asks for one key and offers the running service's voices. Advanced settings expose separate services, optional model overrides and voice choices. A blank key field preserves its stored value. Clear it explicitly to remove it. When an authenticated API base changes, re-enter its key or clear it before saving.

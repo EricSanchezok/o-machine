@@ -434,3 +434,37 @@ fn parse_extension_id(raw: &str) -> Result<ExtensionId> {
     ExtensionId::new(trimmed)
         .map_err(|err| HomieError::InvalidArgument(format!("invalid extension_id '{raw}': {err}")))
 }
+
+impl HomieRuntime {
+    /// Obtain the exact, live item that the user will review in the host dialog.
+    pub async fn review_todo(
+        &self,
+        generation: &str,
+        target: crate::CompletionTarget,
+    ) -> Result<crate::CompletionReview> {
+        let session = self.control_session(Some(generation))?;
+        let review = session
+            .cancel
+            .run_until_cancelled(target.review(&session.client))
+            .await
+            .ok_or(HomieError::NotConnected)??;
+        self.control_session(Some(generation))?;
+        Ok(review)
+    }
+
+    /// Only the trusted host's confirmation button invokes this command.
+    pub async fn confirm_todo(
+        &self,
+        generation: &str,
+        review: crate::CompletionReview,
+    ) -> Result<()> {
+        let session = self.control_session(Some(generation))?;
+        session
+            .cancel
+            .run_until_cancelled(review.confirm(&session.client))
+            .await
+            .ok_or(HomieError::NotConnected)??;
+        self.control_session(Some(generation))?;
+        Ok(())
+    }
+}

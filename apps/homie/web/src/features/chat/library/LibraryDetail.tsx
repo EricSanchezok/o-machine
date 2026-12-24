@@ -222,6 +222,7 @@ export function LibraryDetail({
           <span className="text-xs text-muted">{source.role === 'user' ? '我' : '助手'}</span>
           <p className="select-text whitespace-pre-wrap break-words">
             {source.parts
+              .filter((part) => part.type !== 'presentation')
               .map((part) =>
                 part.type === 'text'
                   ? part.text

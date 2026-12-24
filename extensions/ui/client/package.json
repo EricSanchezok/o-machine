@@ -1,0 +1,10 @@
+{
+  "name": "@o-machine/interactive-answers",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Native view contract and interaction ordering for om-ui-v1",
+  "type": "module",
+  "exports": "./index.ts",
+  "types": "./index.ts",
+  "sideEffects": false
+}

@@ -56,3 +56,15 @@ test('only parsed code and tables reserve a horizontal pan', () => {
   assert.equal(layout('    indented block'), 'scrollable');
   assert.equal(markdownLayout(null), 'compact');
 });
+
+test('a relayed answer follows the readable caption and stays out of the photo gallery', () => {
+  const answer: Part = { kind: 'presentation', document_id: 'card' };
+  const parts = [caption, answer, image];
+  const { visible, photos } = messageParts(parts, true, false);
+  assert.deepEqual(
+    visible.map(({ part }) => part),
+    [image, caption, answer],
+  );
+  assert.equal(visible.at(-1)?.key, 'presentation/1');
+  assert.equal(photos.length, 1);
+});

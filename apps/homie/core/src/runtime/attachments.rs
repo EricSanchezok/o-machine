@@ -45,19 +45,9 @@ fn matches_caption(parts: &[Part], needle: &str) -> bool {
 }
 
 impl HomieRuntime {
-    fn history_session(&self, expected: Option<&str>) -> Result<ActiveSession> {
-        let session = self.bound_session(expected)?;
-        if !session.planes.control {
-            return Err(HomieError::InvalidArgument(
-                "reading channel history requires Control access".into(),
-            ));
-        }
-        Ok(session)
-    }
-
     /// Scan one bounded history page, newest message first, with album parts in message order.
     pub async fn chat_attachments(&self, query: &AttachmentQuery) -> Result<AttachmentPage> {
-        let session = self.history_session(query.session.as_deref())?;
+        let session = self.control_session(query.session.as_deref())?;
         let needle = query.search.trim();
         if needle.chars().count() > 256 || needle.contains('\0') {
             return Err(HomieError::InvalidArgument(
@@ -147,7 +137,7 @@ impl HomieRuntime {
         &self,
         reference: &AttachmentReference,
     ) -> Result<(ActiveSession, Event)> {
-        let session = self.history_session(Some(&reference.session))?;
+        let session = self.control_session(Some(&reference.session))?;
         let request = EventGetRequest {
             timeline: format!("channel:{}", session.source_id),
             event_id: event_id(&reference.event_id)?,

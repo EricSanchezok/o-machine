@@ -25,7 +25,10 @@ export type AttachmentQuery = {
 };
 export type AttachmentPage = { items: LibraryItem[]; next: AttachmentPosition | null };
 export type Part =
-  { kind: 'text'; text: string } | { kind: 'blob'; blob: BlobInfo } | { kind: 'unsupported' };
+  | { kind: 'text'; text: string }
+  | { kind: 'blob'; blob: BlobInfo }
+  | { kind: 'presentation'; document_id: string }
+  | { kind: 'unsupported' };
 export type Message = {
   event_id: string;
   local_message_id: string | null;

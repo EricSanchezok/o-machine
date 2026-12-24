@@ -4,7 +4,7 @@
 
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { native } from '../../../bridge/client';
-import { Editor } from '../../../bridge/editor';
+import { draftTextLimit, Editor } from '../../../bridge/editor';
 import { ReportFailure } from '../../../bridge/operations';
 import { DraftFiles, type FileSelection } from './draftFiles';
 
@@ -67,11 +67,12 @@ export function useEditor(instance: string, bot: string | null) {
   }, [reload]);
   const update = useCallback(
     (fields: { text?: string; replyTo?: string | null }) => {
-      if (!latest.current.ready || latest.current.locked || attachments.inFlight) return;
+      if (!latest.current.ready || latest.current.locked || attachments.inFlight) return false;
       const next = { ...latest.current, ...fields };
-      if (!editor.update({ text: next.text, replyTo: next.replyTo })) return;
+      if (!editor.update({ text: next.text, replyTo: next.replyTo })) return false;
       latest.current = next;
       setValue(next);
+      return true;
     },
     [editor, attachments],
   );
@@ -119,6 +120,11 @@ export function useEditor(instance: string, bot: string | null) {
     locked: value.locked,
     replyTo: value.replyTo,
     change: (text: string) => update({ text }),
+    append(text: string) {
+      const current = latest.current.text;
+      const combined = current ? `${current}\n${text}` : text;
+      return combined.length <= draftTextLimit && update({ text: combined });
+    },
     reply,
     unquote: () => update({ replyTo: null }),
   };

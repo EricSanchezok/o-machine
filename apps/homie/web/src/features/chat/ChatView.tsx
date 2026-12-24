@@ -7,6 +7,7 @@ import { useHomieStore } from '@/bridge/store';
 import { ChatIcon, CloseIcon, FolderOpenIcon, SearchIcon } from '@/design/icons';
 import { SPRING_FLUID } from '@/design/motion';
 import { IconButton, Input } from '@/design/primitives';
+import { AnswerDestination, type ReplyEditor } from '@/features/answers/MessageAnswer';
 import { ChatComposer } from '@/features/chat/ChatComposer';
 import { AttachmentLibrary } from '@/features/chat/library/AttachmentLibrary';
 import {
@@ -30,6 +31,7 @@ export function ChatView() {
   const connection = useHomieStore((s) => s.machine.connection);
   const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const session = useHomieStore((s) => s.machine.session);
+  const editor = useRef<ReplyEditor>(null);
   const msgCount = useHomieStore((s) => s.chat.messages.length);
   const unreadCount = useHomieStore((s) => s.avatar.unreadCount);
   const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
@@ -202,8 +204,11 @@ export function ChatView() {
         ) : null}
       </AnimatePresence>
 
-      <MessageStream ref={stream} onReply={setReplyTarget} />
+      <AnswerDestination value={{ session, thread: 'main', editor }}>
+        <MessageStream ref={stream} onReply={setReplyTarget} />
+      </AnswerDestination>
       <ChatComposer
+        ref={editor}
         replyTarget={replyTarget}
         onClearReplyTarget={handleClearReply}
         onOpenLibrary={canBrowse ? () => setLibraryOpen(true) : undefined}

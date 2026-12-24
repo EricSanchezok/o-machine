@@ -33,6 +33,7 @@ import { BotFeed } from './BotFeed';
 import { ClosedBotDraft } from './composer/ClosedBotDraft';
 import { Composer } from './composer/Composer';
 import { useEditor } from './composer/useEditor';
+import { AnswerDestination } from './messages/answers/InteractiveAnswer';
 import { ProgressChoice } from './progress/ProgressChoice';
 import { botItems } from './timeline/botConversation';
 import { useConversationList } from './timeline/useConversationList';
@@ -212,27 +213,40 @@ export function BotThreadScreen({
             </Text>
           )
         ))}
-      <BotFeed
-        key={`${generation}/${attempt}/${canObserve}`}
-        generation={generation}
-        viewport={list}
-        reuseText={
-          !closed && editor.ready && !editor.locked && !editor.saveFailed && !editor.text
-            ? (text) => {
-                editor.change(text);
-                setFocusRequest((value) => value + 1);
-              }
-            : undefined
-        }
-        timeline={timeline}
-        connected={connected}
-        running={reading.status === 'running' && !history}
-        emptyHint={emptyHint}
-        constrained={constrained}
-        paging={paging.busy}
-        loadEarlier={loadEarlier}
-        returnToLatest={returnToLatest}
-      />
+      <AnswerDestination
+        value={{
+          thread: `bot/${id}`,
+          prepareReply:
+            !closed && editor.ready && !editor.locked && !editor.saveFailed
+              ? (text) => {
+                  if (editor.append(text)) setFocusRequest((current) => current + 1);
+                  else showDialog(t('answerDraftFull'));
+                }
+              : undefined,
+        }}
+      >
+        <BotFeed
+          key={`${generation}/${attempt}/${canObserve}`}
+          generation={generation}
+          viewport={list}
+          reuseText={
+            !closed && editor.ready && !editor.locked && !editor.saveFailed && !editor.text
+              ? (text) => {
+                  editor.change(text);
+                  setFocusRequest((value) => value + 1);
+                }
+              : undefined
+          }
+          timeline={timeline}
+          connected={connected}
+          running={reading.status === 'running' && !history}
+          emptyHint={emptyHint}
+          constrained={constrained}
+          paging={paging.busy}
+          loadEarlier={loadEarlier}
+          returnToLatest={returnToLatest}
+        />
+      </AnswerDestination>
       {closed ? (
         <ClosedBotDraft draft={editor} generation={generation} bot={id} connected={connected} />
       ) : (

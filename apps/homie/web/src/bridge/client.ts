@@ -1,3 +1,9 @@
+import type {
+  AnswerRequest,
+  AnswerView,
+  TodoReview,
+  TodoTarget,
+} from '@o-machine/interactive-answers';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import {
@@ -166,6 +172,18 @@ export const homieBridge = {
   },
 
   // Domain 2: chat
+  interactiveAnswer(session: string, request: AnswerRequest) {
+    return invoke<AnswerView>(HOMIE_COMMANDS.INTERACTIVE_ANSWER, { session, request });
+  },
+
+  reviewTodo(session: string, target: TodoTarget) {
+    return invoke<TodoReview>(HOMIE_COMMANDS.REVIEW_TODO, { session, target });
+  },
+
+  confirmTodo(session: string, review: TodoReview) {
+    return invoke<void>(HOMIE_COMMANDS.CONFIRM_TODO, { session, review });
+  },
+
   async getChatSnapshot(): Promise<ChatSnapshot> {
     if (!isTauriRuntime()) return DEFAULT_CHAT;
     return invoke<ChatSnapshot>(HOMIE_COMMANDS.CHAT_SNAPSHOT);

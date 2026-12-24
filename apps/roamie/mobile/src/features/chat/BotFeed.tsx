@@ -111,7 +111,8 @@ export function BotFeed({
                 selectInput={setInput}
                 reuseText={reuseText}
                 item={item}
-                inViewport={connected && !constrained && viewport.visibleKeys.has(item.key)}
+                inViewport={!constrained && viewport.visibleKeys.has(item.key)}
+                connected={connected}
                 working={working && last === item.row}
                 generation={generation}
                 inspect={inspect}

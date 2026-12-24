@@ -132,6 +132,7 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
             return (
               <View>
                 <MessageBody
+                  eventId={item.event_id}
                   parts={item.parts}
                   inViewport={visibleKeys.has(item.event_id)}
                   generation={generation}
