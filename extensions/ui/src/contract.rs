@@ -2,13 +2,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Portable, inert om-ui-v1 vocabulary. The same checks apply to every producer.
+//! Portable, inert answer vocabulary. The same checks apply to every producer.
 
 use proto::{BlobId, PresentationDocument, PresentationFormats};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub const FORMAT: &str = "om-ui-v1";
+pub const ILLUSTRATION_FORMAT: &str = "om-ui-v2";
+const SUPPORTED_FORMATS: [&str; 2] = [FORMAT, ILLUSTRATION_FORMAT];
 pub const MAX_LAYOUT_BYTES: usize = 48 * 1024;
 pub const MAX_PROGRAM_BYTES: usize = 48 * 1024;
 pub const MAX_DATA_BYTES: usize = 512 * 1024;
@@ -17,13 +19,15 @@ pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn formats() -> PresentationFormats {
-    PresentationFormats::try_from_formats([FORMAT]).unwrap_or_default()
+    PresentationFormats::try_from_formats(SUPPORTED_FORMATS).unwrap_or_default()
 }
 
 /// A presentation for a different renderer stays invisible to this client.
 pub fn document_id(part: &proto::event::Part) -> Option<BlobId> {
     let reference = proto::Presentation::from_part(part).ok()??;
-    (reference.format == FORMAT).then_some(reference.blob_id)
+    SUPPORTED_FORMATS
+        .contains(&reference.format.as_str())
+        .then_some(reference.blob_id)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,6 +94,18 @@ impl Answer {
         Ok(answer)
     }
 
+    // Keep ordinary charts and historical diagrams readable on v1 clients.
+    fn format(&self) -> &'static str {
+        if self
+            .widgets()
+            .any(|widget| matches!(widget, Widget::Drawing { .. } | Widget::Details { .. }))
+        {
+            ILLUSTRATION_FORMAT
+        } else {
+            FORMAT
+        }
+    }
+
     pub fn document(&self, assets: Vec<BlobId>) -> AnswerResult<PresentationDocument> {
         if assets.len() != self.resources.len() {
             return Err(invalid("Include one file for each named resource."));
@@ -101,7 +117,7 @@ impl Answer {
         };
         let document = PresentationDocument {
             version: 1,
-            format: FORMAT.to_owned(),
+            format: self.format().to_owned(),
             content,
             assets,
         };
@@ -110,12 +126,17 @@ impl Answer {
     }
 
     pub fn from_document(document: &PresentationDocument) -> AnswerResult<Self> {
-        if document.version != 1 || document.format != FORMAT {
+        if document.version != 1 || !SUPPORTED_FORMATS.contains(&document.format.as_str()) {
             return Err(invalid("Unsupported answer format."));
         }
         document.to_blob().map_err(invalid)?;
         let answer: Self = serde_json::from_value(Value::Object(document.content.clone()))
             .map_err(|_| invalid("Invalid component or resource."))?;
+        if document.format == FORMAT && answer.format() != FORMAT {
+            return Err(invalid(
+                "Use the illustration format for Drawing and Details.",
+            ));
+        }
         if answer.resources.len() != document.assets.len() {
             return Err(invalid("Incomplete resource manifest."));
         }
@@ -131,6 +152,16 @@ impl Answer {
             }
         }
         state
+    }
+
+    #[cfg(any(feature = "client", feature = "host"))]
+    pub(crate) fn choice_options(&self, key: &str) -> Option<&[String]> {
+        self.widgets().find_map(|widget| match widget {
+            Widget::Tabs { id, options, .. } | Widget::Select { id, options, .. } if id == key => {
+                Some(options.as_slice())
+            }
+            _ => None,
+        })
     }
 
     pub(crate) fn widgets(&self) -> impl Iterator<Item = &Widget> {
@@ -168,6 +199,9 @@ pub(crate) enum Widget {
     Section {
         label: String,
     },
+    Details {
+        label: String,
+    },
     Heading {
         text: String,
     },
@@ -191,6 +225,12 @@ pub(crate) enum Widget {
         source: String,
         filter: Option<String>,
         sort: Option<String>,
+    },
+    Drawing {
+        source: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        select: Option<String>,
     },
     Path {
         source: String,

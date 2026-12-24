@@ -8,94 +8,153 @@ import {
   type ChartGeometry,
   type ChartMark,
   chartGeometry,
+  drawingColors,
   nearestPoint,
   pointDescription,
   previewBars,
   previewRows,
+  type ReadingSurface,
+  usesBarColumns,
+  usesStackedReadings,
 } from '@o-machine/interactive-answers';
 import { useState } from 'react';
-import { View } from 'react-native';
+import { useWindowDimensions, View } from 'react-native';
 import { GestureDetector } from 'react-native-gesture-handler';
 import Svg, { Circle, Line, Polygon, Polyline } from 'react-native-svg';
-import { Action } from '../../../../design/primitives/Action';
 import { Text } from '../../../../design/primitives/Text';
 import { useTheme } from '../../../../design/Theme';
-import { radius, space } from '../../../../design/tokens';
+import { isNarrowColumn, radius, space } from '../../../../design/tokens';
 import { useLanguage } from '../../../../i18n/Language';
+import { Disclosure } from './AnswerControls';
 import { horizontalScrub } from './horizontalScrub';
 
-const tone = { solid: 'live', dashed: 'secondary', dotted: 'ink' } as const;
-
-export function Chart({ chart }: { chart: AnswerChart }) {
+export function Chart({ chart, surface }: { chart: AnswerChart; surface: ReadingSurface }) {
   const { t } = useLanguage();
   const geometry = chartGeometry(chart);
   if (!geometry.marks.length) return <Text tone="secondary">{t('answerEmpty')}</Text>;
   return (
     <View style={{ gap: space.small }}>
-      {chart.comparison && (
-        <View style={{ flexDirection: 'row', gap: space.medium, flexWrap: 'wrap' }}>
-          {geometry.series.map(({ stroke, marker, name }) => (
-            <Text key={stroke} variant="caption" tone={tone[stroke]} style={{ flexShrink: 1 }}>
-              {marker} {name ?? t('answerValue')}
-            </Text>
-          ))}
-        </View>
-      )}
       {chart.style === 'line' && chart.points.length > 1 ? (
-        <Trend geometry={geometry} chart={chart} />
+        <Trend geometry={geometry} chart={chart} enlarged={surface === 'canvas'} />
       ) : (
-        <Bars geometry={geometry} chart={chart} />
+        <Bars geometry={geometry} chart={chart} preview={surface === 'message'} />
       )}
     </View>
   );
 }
 
-function Reading({ mark, indicator }: { mark: ChartMark; indicator?: string }) {
+function Reading({
+  mark,
+  selected,
+  stacked,
+}: {
+  mark: ChartMark;
+  selected?: boolean;
+  stacked: boolean;
+}) {
+  const { dark } = useTheme();
+  const { t } = useLanguage();
+  const palette = drawingColors[dark ? 'dark' : 'light'];
   return (
     <View
-      style={{ flexDirection: 'row', gap: space.small, flexWrap: 'wrap', alignItems: 'baseline' }}
+      style={{
+        flexDirection: 'row',
+        alignItems: stacked ? 'flex-start' : 'center',
+        gap: space.medium,
+      }}
     >
-      {indicator && (
-        <Text variant="action" tone="live">
-          {indicator}
-        </Text>
-      )}
-      <Text variant="detail" style={{ flexGrow: 1, flexShrink: 1 }}>
+      <Text
+        variant={selected ? 'action' : 'detail'}
+        tone={selected ? 'live' : 'secondary'}
+        style={stacked ? { width: '22%' } : { flexGrow: 1, maxWidth: '50%' }}
+      >
         {mark.label}
       </Text>
-      {mark.readings.map(({ stroke, marker, value }) => (
-        <Text
-          key={stroke}
-          variant="action"
-          tone={tone[stroke]}
-          style={{ fontVariant: ['tabular-nums'], flexShrink: 1 }}
-        >
-          {mark.readings.length > 1 && `${marker} `}
-          {String(value)}
-        </Text>
-      ))}
+      <View
+        style={
+          stacked
+            ? { flex: 1, gap: space.tiny }
+            : {
+                flexDirection: 'row',
+                flexShrink: 1,
+                columnGap: space.medium,
+                rowGap: space.tiny,
+                flexWrap: 'wrap',
+                justifyContent: 'flex-end',
+              }
+        }
+      >
+        {mark.readings.map(({ stroke, dash, color, name, value }) => (
+          <View
+            key={stroke}
+            style={{
+              flexDirection: 'row',
+              gap: space.tiny,
+              alignItems: 'center',
+              maxWidth: '100%',
+            }}
+          >
+            {mark.readings.length > 1 && (
+              <>
+                <Svg width={18} height={8} accessible={false}>
+                  <Line
+                    x1={1}
+                    x2={17}
+                    y1={4}
+                    y2={4}
+                    strokeWidth={2.5}
+                    stroke={palette[color]}
+                    strokeLinecap="round"
+                    strokeDasharray={dash}
+                  />
+                </Svg>
+                <Text
+                  variant="caption"
+                  tone="secondary"
+                  style={stacked ? { flex: 1 } : { flexShrink: 1 }}
+                >
+                  {name ?? t('answerValue')}
+                </Text>
+              </>
+            )}
+            <Text variant="action" style={{ fontVariant: ['tabular-nums'], flexShrink: 1 }}>
+              {String(value)}
+            </Text>
+          </View>
+        ))}
+      </View>
     </View>
   );
 }
 
-function Bars({ chart, geometry }: { chart: AnswerChart; geometry: ChartGeometry }) {
+function Bars({
+  chart,
+  geometry,
+  preview,
+}: {
+  chart: AnswerChart;
+  geometry: ChartGeometry;
+  preview: boolean;
+}) {
   const { t } = useLanguage();
-  const { colors } = useTheme();
+  const { colors, dark } = useTheme();
+  const palette = drawingColors[dark ? 'dark' : 'light'];
   const [expanded, setExpanded] = useState(false);
   const { marks, baseline, low, high } = geometry;
-  const visible = previewBars(marks, chart.selected_index, expanded);
+  const visible = previewBars(marks, chart.selected_index, !preview || expanded);
+  const { width, fontScale } = useWindowDimensions();
+  const compact = isNarrowColumn(width, fontScale);
+  const columns = !compact && usesBarColumns(marks);
+  const stacked = !columns && usesStackedReadings(geometry, compact);
 
-  function track({ y, stroke }: ChartMark['readings'][number]) {
+  function track({ y, stroke, color }: ChartMark['readings'][number]) {
     return (
-      <View
-        key={stroke}
-        style={{ height: space.snug, backgroundColor: colors.divider, borderRadius: radius.round }}
-      >
+      <View key={stroke} style={{ height: space.snug }}>
         <View
           style={{
             ...barSegment(y, baseline),
             height: '100%',
-            backgroundColor: colors[tone[stroke]],
+            backgroundColor: palette[color],
             borderRadius: radius.round,
           }}
         />
@@ -107,7 +166,7 @@ function Bars({ chart, geometry }: { chart: AnswerChart; geometry: ChartGeometry
               top: -space.hair,
               bottom: -space.hair,
               width: 1,
-              backgroundColor: colors.ink,
+              backgroundColor: colors.secondary,
             }}
           />
         )}
@@ -117,45 +176,128 @@ function Bars({ chart, geometry }: { chart: AnswerChart; geometry: ChartGeometry
 
   return (
     <View style={{ gap: space.medium }}>
+      {columns && (
+        <View
+          style={{
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            justifyContent: 'flex-end',
+            columnGap: space.regular,
+            rowGap: space.tiny,
+          }}
+        >
+          {geometry.series.map(({ stroke, color, name }) => (
+            <View
+              key={stroke}
+              style={{
+                flexDirection: 'row',
+                maxWidth: '100%',
+                alignItems: 'center',
+                gap: space.tiny,
+              }}
+            >
+              <View
+                style={{
+                  width: space.medium,
+                  height: space.tiny,
+                  borderRadius: radius.round,
+                  backgroundColor: palette[color],
+                }}
+              />
+              <Text variant="caption" tone="secondary" style={{ flexShrink: 1 }}>
+                {name ?? t('answerValue')}
+              </Text>
+            </View>
+          ))}
+        </View>
+      )}
       {visible.map((mark) => (
         <View
           key={mark.x}
           accessibilityState={{ selected: mark.index === chart.selected_index }}
           accessible
           accessibilityLabel={pointDescription(chart, mark.index, t('answerValue'))}
-          style={{ gap: space.tiny }}
+          style={
+            columns
+              ? { flexDirection: 'row', alignItems: 'center', gap: space.small }
+              : { gap: space.tiny }
+          }
         >
-          <Reading
-            mark={mark}
-            indicator={mark.index === chart.selected_index ? t('answerCurrent') : undefined}
-          />
-          {mark.readings.map(track)}
+          {columns ? (
+            <>
+              <Text
+                variant="detail"
+                tone={mark.index === chart.selected_index ? 'live' : 'secondary'}
+                style={{ width: '23%' }}
+              >
+                {mark.label}
+              </Text>
+              <View style={{ flex: 1 }}>
+                {mark.readings.map((reading) => (
+                  <View
+                    key={reading.stroke}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: space.tiny }}
+                  >
+                    <View style={{ flex: 1 }}>{track(reading)}</View>
+                    <Text
+                      variant="caption"
+                      style={{ width: '24%', textAlign: 'right', fontVariant: ['tabular-nums'] }}
+                    >
+                      {String(reading.value)}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            </>
+          ) : (
+            <>
+              <Reading
+                mark={mark}
+                stacked={stacked}
+                selected={mark.index === chart.selected_index}
+              />
+              {mark.readings.map(track)}
+            </>
+          )}
         </View>
       ))}
-      {marks.length > previewRows && (
-        <Action
-          label={expanded ? t('answerCollapse') : t('answerExpand', { count: marks.length })}
-          accessibilityState={{ expanded }}
-          onPress={() => setExpanded(!expanded)}
+      {preview && marks.length > previewRows && (
+        <Disclosure
+          title={
+            expanded ? t('answerCollapse') : t('answerExpand', { count: String(marks.length) })
+          }
+          expanded={expanded}
+          toggle={() => setExpanded(!expanded)}
         />
       )}
     </View>
   );
 }
 
-const height = 132;
 const inset = space.snug;
 
-function Trend({ chart, geometry }: { chart: AnswerChart; geometry: ChartGeometry }) {
+function Trend({
+  chart,
+  geometry,
+  enlarged,
+}: {
+  chart: AnswerChart;
+  geometry: ChartGeometry;
+  enlarged: boolean;
+}) {
+  const height = enlarged ? 216 : 144;
+  const { width, fontScale } = useWindowDimensions();
+  const stacked = usesStackedReadings(geometry, isNarrowColumn(width, fontScale));
   const { t } = useLanguage();
-  const { colors } = useTheme();
+  const { colors, dark } = useTheme();
+  const palette = drawingColors[dark ? 'dark' : 'light'];
   const { marks, low, high } = geometry;
   const [plot, setPlot] = useState({ x: 0, width: 0 });
   // Inspection is transient. A change to the answer restores its authored point.
   const [inspection, setInspection] = useState<{ chart: AnswerChart; index: number }>();
-  const index = inspection?.chart === chart ? inspection.index : chart.selected_index;
-  const current = index === undefined ? undefined : marks[index];
   const last = marks.length - 1;
+  const index = inspection?.chart === chart ? inspection.index : (chart.selected_index ?? last);
+  const current = marks[index];
   function inspect(next: number) {
     if (next !== index) setInspection({ chart, index: next });
   }
@@ -165,40 +307,20 @@ function Trend({ chart, geometry }: { chart: AnswerChart; geometry: ChartGeometr
   const scrub = horizontalScrub((offset) =>
     inspect(nearestPoint((offset - plot.x - inset) / plotWidth, marks)),
   );
-  const reading =
-    index === undefined ? t('answerInspect') : pointDescription(chart, index, t('answerValue'));
-
+  const reading = pointDescription(chart, index, t('answerValue'));
   return (
-    <View style={{ gap: space.tiny }}>
-      {current ? (
-        <Reading
-          mark={current}
-          indicator={
-            chart.selected_index !== undefined && index !== chart.selected_index
-              ? t('answerPreview')
-              : undefined
-          }
-        />
-      ) : (
-        <Text variant="detail" tone="secondary">
-          {t('answerInspect')}
-        </Text>
-      )}
+    <View style={{ gap: space.small }}>
+      <Reading mark={current} stacked={stacked} />
       <GestureDetector gesture={scrub}>
         <View
           accessible
           accessibilityRole="adjustable"
           accessibilityLabel={t('answerInspect')}
-          accessibilityValue={
-            index === undefined
-              ? undefined
-              : { text: reading, min: 1, now: index + 1, max: marks.length }
-          }
+          accessibilityValue={{ text: reading, min: 1, now: index + 1, max: marks.length }}
           accessibilityActions={[{ name: 'increment' }, { name: 'decrement' }]}
           onAccessibilityAction={({ nativeEvent }) => {
-            if (nativeEvent.actionName === 'increment') inspect(Math.min((index ?? -1) + 1, last));
-            if (nativeEvent.actionName === 'decrement')
-              inspect(Math.max((index ?? marks.length) - 1, 0));
+            if (nativeEvent.actionName === 'increment') inspect(Math.min(index + 1, last));
+            if (nativeEvent.actionName === 'decrement') inspect(Math.max(index - 1, 0));
           }}
           style={{ flexDirection: 'row', gap: space.tiny, alignItems: 'center' }}
         >
@@ -220,7 +342,7 @@ function Trend({ chart, geometry }: { chart: AnswerChart; geometry: ChartGeometr
           </View>
           <View onLayout={(event) => setPlot(event.nativeEvent.layout)} style={{ flex: 1, height }}>
             <Svg width="100%" height={height} accessible={false} pointerEvents="none">
-              {[0, 50, 100].map((tick) => (
+              {(low === high ? [50] : [0, 100]).map((tick) => (
                 <Line
                   key={tick}
                   x1={x(0)}
@@ -237,14 +359,15 @@ function Trend({ chart, geometry }: { chart: AnswerChart; geometry: ChartGeometr
                   y1={y(0)}
                   y2={y(100)}
                   stroke={colors.secondary}
-                  strokeOpacity={0.5}
+                  strokeOpacity={0.48}
+                  strokeDasharray="3 4"
                 />
               )}
-              {geometry.series.map(({ stroke, dash, samples }) => (
+              {geometry.series.map(({ stroke, dash, samples, color }) => (
                 <Polyline
                   key={stroke}
                   points={samples.map((p) => `${x(p.x)},${y(p.y)}`).join(' ')}
-                  stroke={colors[tone[stroke]]}
+                  stroke={palette[color]}
                   strokeWidth={stroke === 'dashed' ? 2 : 2.5}
                   strokeDasharray={dash}
                   strokeLinejoin="round"
@@ -252,8 +375,8 @@ function Trend({ chart, geometry }: { chart: AnswerChart; geometry: ChartGeometr
                   fill="none"
                 />
               ))}
-              {current?.readings.map(({ stroke, y: position }) => {
-                const color = colors[tone[stroke]];
+              {current.readings.map(({ stroke, y: position, color: key }) => {
+                const color = palette[key];
                 const cx = x(current.x);
                 const cy = y(position);
                 if (stroke === 'dotted') {
@@ -262,7 +385,7 @@ function Trend({ chart, geometry }: { chart: AnswerChart; geometry: ChartGeometr
                       key={stroke}
                       points={`${cx},${cy - 5} ${cx + 5},${cy} ${cx},${cy + 5} ${cx - 5},${cy}`}
                       fill={color}
-                      stroke={colors.incoming}
+                      stroke={colors.canvas}
                     />
                   );
                 }
@@ -273,8 +396,8 @@ function Trend({ chart, geometry }: { chart: AnswerChart; geometry: ChartGeometr
                     cx={cx}
                     cy={cy}
                     r={hollow ? 5 : 4}
-                    fill={hollow ? colors.incoming : color}
-                    stroke={hollow ? color : colors.incoming}
+                    fill={hollow ? colors.canvas : color}
+                    stroke={hollow ? color : colors.canvas}
                     strokeWidth={hollow ? 2 : 1}
                   />
                 );

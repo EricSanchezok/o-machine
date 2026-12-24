@@ -4,22 +4,30 @@
 
 export type * from './contract';
 export { AnswerController } from './controller';
+export type * from './drawing';
+export { drawingColors } from './drawing';
+export type { Figure, FigureGeometry, FigureMark } from './figure';
+export { figureGeometry, partAt, partOpacity } from './figure';
 export type { ChartGeometry, ChartMark } from './geometry';
 export {
   barSegment,
   chartGeometry,
-  diagramGeometry,
   fieldValue,
   nearestPoint,
   pointDescription,
   sliderValue,
 } from './geometry';
-export type { LayoutElement } from './layout';
+export type { GroupOptions, LayoutElement, ReadingSurface } from './layout';
 export {
   answerLayout,
   elementKey,
-  groupPaths,
+  fitsThreeColumns,
+  groupElements,
+  isShortValue,
   needsFullRow,
   previewBars,
   previewRows,
+  usesBarColumns,
+  usesSegments,
+  usesStackedReadings,
 } from './layout';

@@ -20,6 +20,7 @@ import { conversationClock } from '../../i18n/locale';
 import { HistoryBoundary } from './messages/HistoryBoundary';
 import { JumpToLatest } from './messages/JumpToLatest';
 import { MessageBody } from './messages/MessageBody';
+import { visibleAnswer } from './timeline/messageParts';
 import { quoteLookup } from './timeline/messageText';
 import { useConversationList } from './timeline/useConversationList';
 
@@ -51,6 +52,11 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
   const { newestFirst, visibleKeys, events, showJump, pause, goToLatest } =
     useConversationList(messages);
 
+  const jumpInHeader =
+    showJump && messages.some((item) => visibleAnswer(visibleKeys, item.event_id, item.parts));
+  const jump = showJump && (
+    <JumpToLatest inHeader={jumpInHeader} onPress={() => goToLatest(!reduceMotion)} />
+  );
   function refresh() {
     goToLatest();
     if (history.before === null) page.refresh();
@@ -91,13 +97,16 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
       back={back}
       scroll={false}
       action={
-        <Action
-          iconOnly
-          icon={RefreshCw}
-          label={t('refresh')}
-          busy={page.loading}
-          onPress={refresh}
-        />
+        <View style={{ flexDirection: 'row' }}>
+          {jumpInHeader && jump}
+          <Action
+            iconOnly
+            icon={RefreshCw}
+            label={t('refresh')}
+            busy={page.loading}
+            onPress={refresh}
+          />
+        </View>
       }
     >
       <Text
@@ -155,7 +164,7 @@ export function ChannelHistoryScreen({ generation, sourceId, back }: Props) {
         />
         <EdgeFade edge="top" height={space.small} />
         <EdgeFade edge="bottom" height={space.medium} />
-        {showJump && <JumpToLatest onPress={() => goToLatest(!reduceMotion)} />}
+        {!jumpInHeader && jump}
       </View>
     </Page>
   );

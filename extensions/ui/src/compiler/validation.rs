@@ -29,6 +29,7 @@ fn field_error(name: &str, hint: &str) -> AnswerError {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Binding {
     Control,
+    Choice,
     Data,
     Image,
     // Program files and button IDs identify behavior, never a display value.
@@ -84,7 +85,12 @@ impl Answer {
                         "Set the initial value within its range, step or options.",
                     ));
                 }
-                (id, Binding::Control)
+                let kind = if matches!(widget, Widget::Tabs { .. } | Widget::Select { .. }) {
+                    Binding::Choice
+                } else {
+                    Binding::Control
+                };
+                (id, kind)
             } else {
                 continue;
             };
@@ -109,7 +115,9 @@ impl Answer {
             _ => false,
         };
         let check_field = |name: &str| {
-            if bindings.get(name) == Some(&Binding::Control) || data_or_output(name) {
+            if matches!(bindings.get(name), Some(Binding::Control | Binding::Choice))
+                || data_or_output(name)
+            {
                 Ok(())
             } else {
                 Err(field_error(
@@ -131,11 +139,20 @@ impl Answer {
                 Widget::Table { source, .. }
                 | Widget::Chart { source, .. }
                 | Widget::Path { source, .. }
+                | Widget::Drawing { source, .. }
                     if !data_or_output(source) =>
                 {
                     return Err(field_error(
                         source,
                         "Choose a named data source or a separate field returned by the program.",
+                    ));
+                }
+                Widget::Drawing {
+                    select: Some(key), ..
+                } if bindings.get(key.as_str()) != Some(&Binding::Choice) => {
+                    return Err(field_error(
+                        key,
+                        "Bind select to a Tabs or Select control and match its options with part labels.",
                     ));
                 }
                 Widget::Table {
@@ -176,13 +193,17 @@ fn validate_tree(elements: &[Element], depth: usize, count: &mut usize) -> Answe
         }
         let container = matches!(
             element.widget,
-            Widget::Stack {} | Widget::Row {} | Widget::Grid {} | Widget::Section { .. }
+            Widget::Stack {}
+                | Widget::Row {}
+                | Widget::Grid {}
+                | Widget::Section { .. }
+                | Widget::Details { .. }
         );
         if container {
             validate_tree(&element.children, depth + 1, count)?;
         } else if !element.children.is_empty() {
             return Err(invalid(
-                "Place children inside Stack, Grid, Row or Section.",
+                "Place children inside Stack, Grid, Row, Section or Details.",
             ));
         }
         validate_widget(&element.widget)?;
@@ -256,6 +277,8 @@ fn validate_widget(widget: &Widget) -> AnswerResult<()> {
         | Widget::TextInput { label, .. }
         | Widget::Toggle { label, .. }
         | Widget::Section { label }
+        | Widget::Details { label }
+        | Widget::Drawing { label, .. }
         | Widget::LocalButton { label, .. }
         | Widget::Path { label, .. }
         | Widget::Image { label, .. } => label,

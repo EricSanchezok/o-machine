@@ -122,3 +122,26 @@ async fn scenarios_recompute_the_deadline_and_filter_records() -> TestResult {
     assert_eq!(class_list.elements[1]["rows"], json!([["Glazing", "45"]]));
     Ok(())
 }
+
+#[tokio::test]
+async fn illustrations_link_a_moving_part_and_a_choice_to_the_explanation() -> TestResult {
+    let [reel, routes] =
+        examples(include_str!("../../skills/visualize/references/drawing.md")).await?;
+    for (angle, length) in [(0, "0.0 cm"), (90, "15.7 cm"), (360, "62.8 cm")] {
+        let view = reel.interact(None, Some(&change("angle", json!(angle))))?.0;
+        let shapes = &view.elements[1]["scene"]["shapes"];
+        assert_eq!(shapes[2]["rotate"], angle);
+        assert_eq!(shapes[8]["text"], length);
+        assert_eq!(view.elements[3]["type"], "Details");
+    }
+    let bypass = routes
+        .interact(None, Some(&change("path", json!("Lower"))))?
+        .0;
+    assert_eq!(bypass.elements[0]["value"], "Lower");
+    assert!(
+        bypass.elements[2]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("bypasses"))
+    );
+    Ok(())
+}

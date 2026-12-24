@@ -29,6 +29,7 @@ import { TimestampRow } from './messages/MessageTime';
 import { PendingMessage } from './messages/PendingMessage';
 import { ReplyIndicator } from './messages/ReplyIndicator';
 import type { ConversationRow } from './timeline/conversation';
+import { visibleAnswer } from './timeline/messageParts';
 import { messageText, type quoteLookup } from './timeline/messageText';
 import { useArrivals } from './timeline/useArrivals';
 import type { useConversationList } from './timeline/useConversationList';
@@ -100,6 +101,16 @@ export const ConversationFeed = memo(function ConversationFeed({
   const canReturn =
     returnEvent && session.messages.some((message) => message.event_id === returnEvent);
 
+  const jumpInHeader =
+    (showJump || !!canReturn) &&
+    rows.some(
+      (row) =>
+        row.kind === 'message' && visibleAnswer(viewport.visibleKeys, row.key, row.message.parts),
+    );
+  const jump =
+    showJump || canReturn ? (
+      <JumpToLatest inHeader={jumpInHeader} returnToReply={!!canReturn} onPress={resumeReading} />
+    ) : null;
   const timeOffset = useSharedValue(0);
   const showing = visible && !constrained;
   const live = showing && status === 'connected';
@@ -275,11 +286,10 @@ export const ConversationFeed = memo(function ConversationFeed({
           details={details}
           voice={voice}
           measured={setHeaderHeight}
+          navigation={jumpInHeader && jump}
           visible={visible && !selection && !referenced}
         />
-        {(showJump || canReturn) && (
-          <JumpToLatest returnToReply={!!canReturn} onPress={resumeReading} />
-        )}
+        {!jumpInHeader && jump}
       </View>
       {visible && referenced && (
         <Sheet title={t('quote')} dismiss={dismiss}>

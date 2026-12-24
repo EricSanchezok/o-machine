@@ -61,6 +61,36 @@ async fn invalid_fixed_figures_fail_before_upload() -> TestResult {
 }
 
 #[tokio::test]
+async fn hidden_inline_drawings_are_checked_even_with_a_calculation() -> TestResult {
+    let files = Files::start().await?;
+    for (layout, program) in [
+        (
+            r#"<Toggle id="show" label="Show" value="false"/><Drawing label="Hub" source="hub" when="show"/>"#,
+            None,
+        ),
+        (
+            r#"<Text>{angle}</Text><Drawing source="hub" label="Hub"/>"#,
+            Some("return {angle:15}"),
+        ),
+    ] {
+        let result = compose(
+            &files.client,
+            json!({
+                "layout": layout,
+                "program": program,
+                "data": { "hub": { "width": 320, "height": 180, "shapes": [
+                    {"type":"polygon","points":[[10,10],[40,30],[60,10]],"arrow":true}
+                ] } }
+            }),
+        )
+        .await;
+        assert!(result.is_err_and(|e| e.to_string().contains("unsupported drawing fields")));
+    }
+    assert!(files.store.lock().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn filters_and_preview_limits_do_not_hide_invalid_table_records() -> TestResult {
     let files = Files::start().await?;
     let layout = r#"<TextInput id="q" label="Find" value="Blue"/><Table source="v" filter="q" sort="Count"/>"#;

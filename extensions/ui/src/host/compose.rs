@@ -107,6 +107,7 @@ pub async fn compose(client: &OMachineClient, args: Value) -> AnswerResult<Prese
         None
     };
     let answer = Answer::compile(&layout, resources)?;
+    projection::check_inline_drawings(&answer, &request.data)?;
     if fixed_inputs {
         let state = Value::Object(answer.initial_state());
         projection::render(

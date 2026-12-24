@@ -2,6 +2,8 @@
 
 Start with the question that separates the options. To judge a gap use bars from zero. For a trend use a line in time order. Keep values numeric and put a shared unit in the heading. Describe what changed in the reply. A short series can stand alone without inputs or a program.
 
+Plot recorded values at their actual sampling times. For measured series, report the first observation with a lead. Do not insert an estimated tie or assign a time between samples unless the reader asks for an estimate. An increasing signed difference can still mean a widening gap after a reversal. Compare absolute distances before saying the gap shrank. A price formula is different. You can solve it for a break-even input, then check whether the input is allowed.
+
 ```json
 {
   "layout": "<Heading>Minutes per trip</Heading><Chart source=\"trips\"/>",

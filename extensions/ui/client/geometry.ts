@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import type { AnswerChart, AnswerField, AnswerPath, Slider } from './contract';
+import type { AnswerChart, AnswerField, Slider } from './contract';
 
 // A unit interval maps to a whole step, including both endpoints.
 export function sliderValue(slider: Slider, fraction: number): number {
@@ -25,12 +25,12 @@ export function fieldValue(field: AnswerField, text: string): string | number | 
     : undefined;
 }
 
-// Match the stroke and symbol across the plot, legend and exact readings.
+// Link each line to its exact reading using both color and stroke.
 // Rust projects at most three series, aligned on the primary observations.
 const patterns = [
-  { stroke: 'solid', marker: '●', dash: undefined },
-  { stroke: 'dashed', marker: '○', dash: '6 4' },
-  { stroke: 'dotted', marker: '◆', dash: '1 5' },
+  { stroke: 'solid', color: 'teal', dash: undefined },
+  { stroke: 'dashed', color: 'orange', dash: '6 4' },
+  { stroke: 'dotted', color: 'violet', dash: '1 5' },
 ] as const;
 
 export type ChartGeometry = ReturnType<typeof chartGeometry>;
@@ -65,9 +65,9 @@ export function chartGeometry({ style, points, comparison, positions }: AnswerCh
     index,
     label,
     x: x(index),
-    readings: series.flatMap(({ stroke, marker, samples }) => {
+    readings: series.flatMap(({ stroke, dash, color, name, samples }) => {
       const sample = samples[index];
-      return sample ? [{ stroke, marker, value: sample.value, y: sample.y }] : [];
+      return sample ? [{ stroke, dash, color, name, value: sample.value, y: sample.y }] : [];
     }),
   }));
   return { series, marks, low, high, baseline: y(Math.min(high, Math.max(0, low))) };
@@ -105,39 +105,4 @@ export function pointDescription(chart: AnswerChart, index: number, defaultName:
     `${comparison.primary ?? defaultName} ${point.value}`,
     ...comparison.others.map(({ name, values }) => `${name} ${values[index]}`),
   ].join(', ');
-}
-
-// Crop unused vertical space only when the whole drawing fits a fixed
-// half-height band. Never rescale individual layers or stretch a shape.
-export function diagramGeometry(paths: AnswerPath[], focus?: string) {
-  const top =
-    paths.length > 1
-      ? [25, 0, 50].find((start) =>
-          paths.every(({ points }) => points.every(([, y]) => y >= start && y <= start + 50)),
-        )
-      : undefined;
-  const viewBox = top === undefined ? '-2 -2 104 104' : `-2 ${top - 2} 104 54`;
-  const lines = paths.map(({ label, points }, index) => {
-    const first = points[0];
-    const last = points.at(-1);
-    const closed = points.length > 2 && first?.[0] === last?.[0] && first?.[1] === last?.[1];
-    return {
-      key: `${index}/${label}`,
-      label,
-      closed,
-      points: points.map(([x, y]) => `${x},${y}`).join(' '),
-    };
-  });
-  const selected = lines.find((line) => line.key === focus);
-  return {
-    viewBox,
-    compact: top !== undefined,
-    caption: paths.map((path) => path.label).join(' · '),
-    lines: lines.map((line, index) => ({
-      ...line,
-      selected: line === selected,
-      prominent: selected ? line === selected : index === 0,
-      opacity: selected && selected !== line ? 0.3 : 1,
-    })),
-  };
 }

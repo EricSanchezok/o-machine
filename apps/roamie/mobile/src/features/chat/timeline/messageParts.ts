@@ -8,6 +8,16 @@ import type { DisplayPart } from './outbox';
 
 const initialPartLimit = 12;
 
+// A floating jump button can cover the last reading or intercept a slider.
+// Keep it in the app bar while the reader can see an interactive answer.
+export function visibleAnswer(
+  visible: ReadonlySet<string>,
+  key: string,
+  parts: readonly DisplayPart[],
+) {
+  return visible.has(key) && parts.some((part) => part.kind === 'presentation');
+}
+
 // An event identifies its parts by position. Keep that position through
 // caption layout and expansion, including two references to the same blob.
 export function messageParts(parts: readonly DisplayPart[], user: boolean, expanded: boolean) {

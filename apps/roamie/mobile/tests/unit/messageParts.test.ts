@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Part } from '../../src/bridge/types';
 import { markdownLayout, parseMarkdown } from '../../src/design/markdown/content';
-import { messageParts } from '../../src/features/chat/timeline/messageParts';
+import { messageParts, visibleAnswer } from '../../src/features/chat/timeline/messageParts';
 
 const image: Part = { kind: 'blob', blob: { blob_id: '10', mime: 'image/png', name: null } };
 const caption: Part = { kind: 'text', text: 'Lake' };
@@ -14,6 +14,14 @@ const document: Part = {
   kind: 'blob',
   blob: { blob_id: '12', mime: 'text/plain', name: 'notes.txt' },
 };
+
+test('only an answer in the visible rows moves navigation away from the reading surface', () => {
+  const visible = new Set(['now']);
+  const drawing: Part = { kind: 'presentation', document_id: 'diagram' };
+  assert.equal(visibleAnswer(visible, 'now', [caption, drawing]), true);
+  assert.equal(visibleAnswer(visible, 'past', [drawing]), false);
+  assert.equal(visibleAnswer(visible, 'now', [caption, image]), false);
+});
 
 test('a caption follows its images without changing the event or reordering assistant blocks', () => {
   const parts = [caption, image, document, image];

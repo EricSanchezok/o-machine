@@ -5,6 +5,7 @@
 //! Behavioral coverage of the production compiler and client interpreter.
 mod calculations;
 mod documents;
+mod drawings;
 
 use om_ext_ui::{
     client::PreparedAnswer,
@@ -34,6 +35,13 @@ fn the_installed_guide_and_authoring_group_share_a_bot_only_interface() -> TestR
         event::Source,
     };
 
+    let metadata = proto::skill::resolve_skill_metadata(
+        include_str!("../../skills/visualize/SKILL.md"),
+        None,
+        None,
+        None,
+    )?;
+    assert_eq!(metadata.name, "visualize");
     let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
     manifest.validate()?;
     assert!(manifest.permissions.upcalls.contains(&UpcallKind::Skill));

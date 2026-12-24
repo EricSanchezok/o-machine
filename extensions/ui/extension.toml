@@ -9,7 +9,7 @@ protocol = "om-ext/1"
 api_level = 1
 
 [contracts]
-provides = ["ui@1.1"]
+provides = ["ui@1.2"]
 
 [runtime]
 command = "bin/oms-ext-ui"

@@ -11,6 +11,7 @@ export interface DialogProps {
   description?: string;
   /** Optional pinned sub-header content (e.g. sheet tabs) rendered inside the sticky header. */
   headerExtra?: ReactNode;
+  closeLabel?: string;
   children?: ReactNode;
   footer?: ReactNode;
   /** `modal` renders centered; `sheet` slides cleanly from the right edge of Panel. */
@@ -32,6 +33,7 @@ export function Dialog({
   title,
   description,
   headerExtra,
+  closeLabel = '关闭',
   children,
   footer,
   variant = 'modal',
@@ -77,7 +79,7 @@ export function Dialog({
                 ) : null}
               </div>
               <IconButton
-                label="关闭"
+                label={closeLabel}
                 tooltipSide="left"
                 onClick={() => onOpenChange(false)}
                 className="h-7 w-7 shrink-0"

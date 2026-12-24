@@ -7,15 +7,15 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat};
-use proto::{BlobId, Presentation, PresentationDocument};
+use proto::{BlobId, PresentationDocument, presentation::MAX_PRESENTATION_BYTES};
 use raster::{AnimationPolicy, DecodeBudget};
 use sdk::OMachineClient;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 use crate::contract::{
-    Answer, AnswerError, AnswerResult, FORMAT, MAX_COMBINED_DATA_BYTES, MAX_TOTAL_BYTES,
-    ResourceKind, invalid,
+    Answer, AnswerError, AnswerResult, MAX_COMBINED_DATA_BYTES, MAX_TOTAL_BYTES, ResourceKind,
+    invalid,
 };
 
 // Limit transfers and raster decoding independently from interactive calculations.
@@ -27,6 +27,7 @@ pub struct PreparedAnswer {
     pub(super) data: Value,
     pub(super) images: BTreeMap<String, String>,
     pub(super) program: Option<String>,
+    pub(super) initial_memory: std::sync::OnceLock<Value>,
 }
 
 impl PreparedAnswer {
@@ -35,16 +36,15 @@ impl PreparedAnswer {
             .acquire()
             .await
             .map_err(|_| AnswerError::Unavailable)?;
-        let reference = Presentation {
-            version: 1,
-            format: FORMAT.to_owned(),
-            blob_id: id,
-        };
-        let document = client
+        // Occurrences store a content address, not a guessed format. The
+        // bounded download verifies that address, and the document decoder
+        // checks the MIME type and the versioned layout before fetching assets.
+        let blob = client
             .blobs()
-            .download_presentation(&reference)
+            .download_bounded(&id, MAX_PRESENTATION_BYTES)
             .await
             .map_err(|_| AnswerError::Unavailable)?;
+        let document = PresentationDocument::from_blob(&blob).map_err(invalid)?;
         let answer = Answer::from_document(&document)?;
         let mut remaining = MAX_TOTAL_BYTES;
         let mut bytes = Vec::with_capacity(document.assets.len());
@@ -118,6 +118,7 @@ impl PreparedAnswer {
             data: Value::Object(data),
             images,
             program,
+            initial_memory: std::sync::OnceLock::new(),
         })
     }
 }

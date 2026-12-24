@@ -6,6 +6,7 @@
 //! actions, style, external links or arbitrary view types.
 
 mod chart;
+mod drawing;
 use crate::contract::{Answer, AnswerError, AnswerResult, Element, Widget, invalid};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
@@ -33,10 +34,29 @@ impl Purpose {
 
 struct Fields<'a> {
     purpose: Purpose,
+    drawings: drawing::DrawingBudget,
+    answer: &'a Answer,
     state: &'a Value,
     output: &'a Value,
     data: &'a Value,
     remaining: usize,
+}
+
+/// Check even initially hidden illustrations and fixed scenes alongside
+/// calculated fields. Only the reader knows which ones are visible together.
+#[cfg(feature = "host")]
+pub(crate) fn check_inline_drawings(
+    answer: &Answer,
+    data: &serde_json::Map<String, Value>,
+) -> AnswerResult<()> {
+    for widget in answer.widgets() {
+        if let Widget::Drawing { source, select, .. } = widget
+            && let Some(scene) = data.get(source)
+        {
+            drawing::DrawingBudget::default().check(scene, answer, select.as_deref())?;
+        }
+    }
+    Ok(())
 }
 
 /// Keep fixed-data checks and client rendering on the same vocabulary.
@@ -50,6 +70,8 @@ pub(crate) fn render(
 ) -> AnswerResult<Vec<Value>> {
     let mut fields = Fields {
         purpose,
+        drawings: drawing::DrawingBudget::default(),
+        answer,
         state,
         output,
         data,
@@ -64,8 +86,8 @@ pub(crate) fn render(
     Ok(elements)
 }
 
-impl Fields<'_> {
-    fn lookup(&self, key: &str) -> AnswerResult<&Value> {
+impl<'a> Fields<'a> {
+    fn lookup(&self, key: &str) -> AnswerResult<&'a Value> {
         self.state
             .get(key)
             .or_else(|| self.output.get(key))
@@ -109,7 +131,7 @@ impl Fields<'_> {
         Ok(rendered)
     }
 
-    fn widget(&self, widget: &Widget) -> AnswerResult<Value> {
+    fn widget(&mut self, widget: &Widget) -> AnswerResult<Value> {
         let mut node = serde_json::to_value(widget).map_err(|_| AnswerError::Computation)?;
         if let Some((id, _)) = widget.control() {
             node["value"] = self.lookup(id)?.clone();
@@ -138,6 +160,14 @@ impl Fields<'_> {
                 node["columns"] = columns;
                 node["rows"] = rows;
                 node["total"] = total.into();
+            }
+            Widget::Drawing { source, select, .. } => {
+                let scene = self.lookup(source)?;
+                if let Some(id) = select {
+                    node["value"] = self.lookup(id)?.clone();
+                }
+                self.drawings.check(scene, self.answer, select.as_deref())?;
+                node["scene"] = scene.clone();
             }
             Widget::Path { source, .. } => {
                 let points = self

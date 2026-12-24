@@ -101,7 +101,7 @@ export function AnswerSlider({
   return (
     <View style={{ gap: space.tiny }}>
       <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: space.medium }}>
-        <Text variant="row" style={{ flexShrink: 1 }}>
+        <Text variant="detail" tone="secondary" style={{ flexShrink: 1 }}>
           {label}
         </Text>
         <Text variant="action" tone="live" style={{ fontVariant: ['tabular-nums'] }}>
@@ -113,7 +113,7 @@ export function AnswerSlider({
           label={t('answerDecrease', { name: label })}
           iconOnly
           icon={Minus}
-          tone="surface"
+          tone="subtle"
           disabled={value <= min}
           onPress={() => adjust(-1)}
         />
@@ -173,7 +173,7 @@ export function AnswerSlider({
           label={t('answerIncrease', { name: label })}
           iconOnly
           icon={Plus}
-          tone="surface"
+          tone="subtle"
           disabled={value >= max}
           onPress={() => adjust(1)}
         />

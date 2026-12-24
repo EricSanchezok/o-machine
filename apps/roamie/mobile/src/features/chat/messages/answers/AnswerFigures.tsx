@@ -3,70 +3,181 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import {
-  type AnswerPath,
   type AnswerTable,
-  diagramGeometry,
+  drawingColors,
+  type Figure,
+  type FigureMark,
+  figureGeometry,
+  type Interaction,
+  partAt,
+  partOpacity,
   previewRows,
 } from '@o-machine/interactive-answers';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { ScrollView, useWindowDimensions, View } from 'react-native';
-import Svg, { Polyline } from 'react-native-svg';
-import { Action } from '../../../../design/primitives/Action';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Svg, { Path, Text as SvgText } from 'react-native-svg';
 import { Text } from '../../../../design/primitives/Text';
 import { useTheme } from '../../../../design/Theme';
-import { radius, space, typography } from '../../../../design/tokens';
+import { space, typography } from '../../../../design/tokens';
 import { useLanguage } from '../../../../i18n/Language';
+import { Disclosure, Picker } from './AnswerControls';
 
-export function Diagram({ paths }: { paths: AnswerPath[] }) {
-  const { colors } = useTheme();
-  const [focus, setFocus] = useState<string>();
-  const { viewBox, compact, caption, lines } = diagramGeometry(paths, focus);
+type MarkPalette = Record<FigureMark['color'], string>;
+function Mark({
+  mark,
+  palette,
+  selected,
+}: {
+  mark: FigureMark;
+  palette: MarkPalette;
+  selected?: string;
+}) {
+  if (mark.kind === 'text') {
+    const { x, y, text, size: fontSize, rotation, anchor } = mark;
+    // The size is in the illustration's coordinate system. Keep the same
+    // weight hierarchy as other labels on the reading surface.
+    const { fontWeight } =
+      fontSize >= typography.action.fontSize ? typography.action : typography.caption;
+    const glyphs = {
+      x,
+      y,
+      textAnchor: anchor,
+      transform: rotation ? `rotate(${rotation} ${x} ${y})` : undefined,
+      fontSize,
+      fontWeight,
+      opacity: mark.opacity,
+    };
+    // Native SVG has no paint-order. Draw a fine background stroke first
+    // so labels stay legible where a guide or outline passes behind them.
+    return (
+      <>
+        {mark.halo > 0 && (
+          <SvgText
+            {...glyphs}
+            stroke={palette.paper}
+            strokeWidth={mark.halo}
+            strokeLinejoin="round"
+            fill={palette.paper}
+          >
+            {text}
+          </SvgText>
+        )}
+        <SvgText {...glyphs} fill={palette[mark.color]}>
+          {text}
+        </SvgText>
+      </>
+    );
+  }
   return (
-    <View style={{ gap: space.tiny }}>
-      <Svg
-        width="100%"
-        height={compact ? 144 : 208}
-        viewBox={viewBox}
+    <Path
+      d={mark.path}
+      stroke={palette[mark.color]}
+      strokeWidth={mark.weight}
+      strokeDasharray={mark.dashed ? '5 5' : undefined}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      fill={palette[mark.fill]}
+      fillOpacity={mark.fillOpacity}
+      opacity={partOpacity(mark, selected)}
+    />
+  );
+}
+
+export function Illustration({
+  figure,
+  update,
+  zoom,
+}: {
+  figure: Figure;
+  update: (event: Interaction) => void;
+  zoom: boolean;
+}) {
+  const { colors, dark } = useTheme();
+  const { t } = useLanguage();
+  const geometry = useMemo(() => figureGeometry(figure), [figure]);
+  const { width, height, description, parts, marks } = geometry;
+  const palette = {
+    ...drawingColors[dark ? 'dark' : 'light'],
+    ink: colors.ink,
+    muted: colors.secondary,
+    paper: colors.canvas,
+    none: 'none',
+  };
+  const [focus, setFocus] = useState<string>();
+  const binding = figure.type === 'Drawing' ? figure.select : undefined;
+  const current = parts.find(
+    (part) => part.id === (figure.type === 'Drawing' && binding ? figure.value : focus),
+  );
+  const [available, setAvailable] = useState(0);
+  const displayWidth = available * (zoom ? 2 : 1);
+  const displayHeight = (displayWidth * height) / width;
+  function choose(id?: string) {
+    if (binding) {
+      if (id && current?.id !== id) update({ type: 'change', id: binding, value: id });
+    } else setFocus(id === current?.id ? undefined : id);
+  }
+  const tap = Gesture.Tap()
+    .enabled(parts.length > 0)
+    .maxDistance(10)
+    .runOnJS(true)
+    .onEnd(({ x, y }, ok) => {
+      if (ok) choose(partAt(geometry, x, y, displayWidth, displayHeight));
+    });
+  const picture = (
+    <GestureDetector gesture={tap}>
+      <View
+        accessible
         accessibilityRole="image"
-        accessibilityLabel={caption}
+        accessibilityLabel={description}
+        style={{ width: displayWidth, height: displayHeight }}
       >
-        {lines.map(({ key, points, closed, prominent, opacity }) => {
-          const color = prominent ? colors.live : colors.secondary;
-          return (
-            <Polyline
-              key={key}
-              points={points}
-              stroke={color}
-              strokeWidth={prominent ? 1.3 : 1}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              fill={closed ? color : 'none'}
-              fillOpacity={0.12}
-              opacity={opacity}
-            />
-          );
-        })}
-      </Svg>
-      {lines.length === 1 ? (
-        <Text variant="caption" tone="secondary" style={{ textAlign: 'center' }}>
-          {caption}
-        </Text>
-      ) : (
-        <ScrollView
-          horizontal
-          contentContainerStyle={{ gap: space.snug, flexGrow: 1, justifyContent: 'center' }}
+        <Svg
+          width={displayWidth}
+          height={displayHeight}
+          accessible={false}
+          pointerEvents="none"
+          viewBox={`0 0 ${width} ${height}`}
         >
-          {lines.map(({ key, label, selected }) => (
-            <Action
-              key={key}
-              label={label}
-              tone={selected ? 'primary' : 'surface'}
-              style={{ paddingHorizontal: space.medium, maxWidth: 200 }}
-              accessibilityState={{ selected }}
-              onPress={() => setFocus(selected ? undefined : key)}
-            />
+          {marks.map((mark, index) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: the ordered paint operations have no component state
+            <Mark key={index} mark={mark} palette={palette} selected={current?.id} />
           ))}
-        </ScrollView>
+        </Svg>
+      </View>
+    </GestureDetector>
+  );
+  return (
+    <View onLayout={({ nativeEvent }) => setAvailable(nativeEvent.layout.width)}>
+      {available > 0 &&
+        (zoom ? (
+          <ScrollView horizontal nestedScrollEnabled>
+            {picture}
+          </ScrollView>
+        ) : (
+          picture
+        ))}
+      {!binding &&
+        parts.length > 0 &&
+        (parts.length === 1 && !parts[0].note ? (
+          <Text variant="caption" tone="secondary" style={{ textAlign: 'center' }}>
+            {parts[0].label}
+          </Text>
+        ) : (
+          <Picker
+            label={t('answerParts')}
+            value={current?.id ?? ''}
+            choose={(id) => choose(id || undefined)}
+            options={[
+              { value: '', label: t('answerOverview') },
+              ...parts.map((part) => ({ value: part.id, label: part.label })),
+            ]}
+          />
+        ))}
+      {current?.note && (
+        <Text variant="detail" tone="secondary" style={{ textAlign: 'center' }}>
+          {current.note}
+        </Text>
       )}
     </View>
   );
@@ -90,24 +201,19 @@ function columnWidths(table: AnswerTable, fontScale: number) {
   });
 }
 
-export function Table({ table }: { table: AnswerTable }) {
+export function Table({ table, preview }: { table: AnswerTable; preview: boolean }) {
   const [expanded, setExpanded] = useState(false);
   const { fontScale } = useWindowDimensions();
   const widths = columnWidths(table, fontScale);
   const minimum = widths.reduce((sum, value) => sum + value, 0);
   const [viewport, setViewport] = useState(0);
   const extra = Math.max(0, viewport - minimum) / Math.max(1, widths.length);
-  const rows = expanded ? table.rows : table.rows.slice(0, previewRows);
+  const rows = !preview || expanded ? table.rows : table.rows.slice(0, previewRows);
   const { t } = useLanguage();
   const { colors } = useTheme();
   if (!table.rows.length) return <Text tone="secondary">{t('answerEmpty')}</Text>;
   return (
     <View style={{ gap: space.tiny }}>
-      {viewport > 0 && minimum > viewport && (
-        <Text variant="caption" tone="secondary">
-          {t('answerScrollTable')}
-        </Text>
-      )}
       <ScrollView horizontal onLayout={(event) => setViewport(event.nativeEvent.layout.width)}>
         <View style={{ width: Math.max(minimum, viewport) }}>
           {[table.columns, ...rows].map((cells, index) => (
@@ -117,9 +223,9 @@ export function Table({ table }: { table: AnswerTable }) {
               key={index}
               style={{
                 flexDirection: 'row',
-                borderRadius: radius.small,
                 paddingVertical: space.small,
-                backgroundColor: index % 2 === 0 ? colors.canvas : undefined,
+                borderBottomWidth: 1,
+                borderBottomColor: colors.divider,
               }}
             >
               {cells.map((cell, column) => (
@@ -139,11 +245,13 @@ export function Table({ table }: { table: AnswerTable }) {
           ))}
         </View>
       </ScrollView>
-      {table.rows.length > previewRows && (
-        <Action
-          label={expanded ? t('answerCollapse') : t('answerExpand', { count: table.rows.length })}
-          accessibilityState={{ expanded }}
-          onPress={() => setExpanded(!expanded)}
+      {preview && table.rows.length > previewRows && (
+        <Disclosure
+          title={
+            expanded ? t('answerCollapse') : t('answerExpand', { count: String(table.rows.length) })
+          }
+          expanded={expanded}
+          toggle={() => setExpanded(!expanded)}
         />
       )}
       {table.total > table.rows.length && rows.length === table.rows.length && (

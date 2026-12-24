@@ -5,35 +5,33 @@
 use proto::capability::{AgentExposure, CapabilityEffect, CapabilityGroup, CapabilitySpec};
 use serde_json::json;
 
-pub(super) const INTERFACE: &str = "ui@1.1";
+pub(super) const INTERFACE: &str = "ui@1.2";
 pub(super) const GROUP: &str = "ui";
 pub(super) const CATALOG: &str = "catalog";
 pub(super) const COMPOSE: &str = "compose";
 
 const CLAIM: &str = concat!(
-    "When an answer compares several amounts, traces a trend, explains a changing mechanism or varies an assumption, ",
-    "delegate it to one subject Bot with this group and the visualization skill BEFORE answering. Easy comparisons count. ",
-    "Ask for a visual and a short conclusion. Wait silently. Pass corrections to that Bot once, keeping other requirements. ",
-    "Deliver ONCE with the matching presentation and 1-2 sentences together. No separate text copy. ",
-    "Skip isolated facts, one-off sums or text-only requests.",
+    "For comparisons, trends, choices, shapes, motion or mechanisms, ",
+    "delegate to ONE subject Bot with this group and the visualization skill. Simple cases count. ",
+    "Ask for ONE figure. Wait silently. Forward corrections once to that Bot. Keep other constraints. ",
+    "Deliver ONCE with the matching presentation and 1–2 plain sentences. Never invent currency, units or periods. For trends use only observed points. Use plain math, no LaTeX. ",
+    "Skip isolated facts, one-off sums and text-only requests.",
 );
 
 const INSTRUCTIONS: &str = concat!(
-    "Read the visualization skill entry if available. ",
-    "Use {{tool:catalog}} for syntax and {{tool:compose}} for one compact visual. ",
-    "For a simple comparison use ONE chart with short labels and fixed data. ",
-    "Skip extra tables, headings that repeat the conclusion and redundant metrics. ",
-    "For changing inputs let the reader vary them locally. ",
-    "A correction replaces the affected facts only. ",
-    "Finish the revised answer. ",
-    "Return its exact presentation ID and one standalone conclusion together. ",
+    "Read the visualization skill if available. Check {{tool:catalog}} for syntax and use {{tool:compose}} once ready. ",
+    "Choose ONE focal figure. For mechanisms and spatial questions draw the actual parts with Drawing, labels and arrows. ",
+    "Link positions to the cause. No second plot in the drawing. For trends or prices use Chart style=line, for categories use Chart style=bar. Never draw axes by hand. ",
+    "Show one result, the margin and only controls that matter. Use plain math symbols. No LaTeX, repeated numbers, extra charts, tables or gesture instructions. ",
+    "Name each series. Never invent currency, units or time periods. For measured trends, plot only recorded observations and report the first observed lead. Skip interpolated crossings. ",
+    "Apply corrections to the same task. Give the exact presentation ID with a brief conclusion. Qualify changing values by their input. ",
     "Never narrate tools or copy private data into code.",
 );
 
 pub(super) fn tools() -> Result<CapabilityGroup, String> {
     let catalog = CapabilitySpec::new(
         CATALOG,
-        "Look up precise layout, chart and calculation syntax before composing an answer. Immediate, read-only. Skip when familiar.",
+        "Look up drawing shapes, layout, chart and calculation syntax before composing an answer. Immediate, read-only. Check before drawing.",
         json!({"type": "object", "properties": {}, "additionalProperties": false}),
     )
     .with_effect(CapabilityEffect::read_only(Vec::new()));
@@ -66,7 +64,7 @@ pub(super) fn tools() -> Result<CapabilityGroup, String> {
             "properties": {
                 "layout": {
                     "type": "string",
-                    "description": "One or more XML-style components with quoted attributes (49152 UTF-8 bytes total), or a sha256: file ID for that layout. Bind named values with {name}. Example: <Slider id=\"n\" label=\"Count\" min=\"1\" max=\"10\" value=\"2\"/><Metric label=\"Total\" value=\"{total}\"/><Continue message=\"Order {n} for {total}\"/>."
+                    "description": "One or more XML-style components with quoted attributes (49152 UTF-8 bytes total), or a sha256: file ID for that layout. Bind named values with {name}. Example: <Metric label=\"Total\" value=\"{total}\"/><Slider id=\"n\" label=\"Count\" min=\"1\" max=\"10\" value=\"2\"/>. Use Drawing for diagrams."
                 },
                 "program": {
                     "type": "string",

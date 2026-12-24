@@ -6,8 +6,8 @@ Check eligibility before comparing prices. For savings, subtract the winning pri
 
 ```json
 {
-  "layout": "<Metric label=\"Better rate\" value=\"{best}\"/><Slider id=\"days\" label=\"Rental days\" min=\"1\" max=\"12\" value=\"5\"/><Section label=\"Cost in dollars\"><Chart source=\"rates\"/></Section><Text>{reason}</Text>",
-  "program": "const a=12*state.days, b=30+6*state.days; const tie=a===b; return {best:tie?'Same price':a<b?'Daily':'Membership', rates:[{label:'Daily',value:a},{label:'Membership',value:b}], reason:tie?'Both cost $'+a+'.':'Save $'+Math.abs(a-b)+' over the other plan.'};"
+  "layout": "<Metric label=\"Better rate\" value=\"{best}\"/><Text>{reason}</Text><Slider id=\"days\" label=\"Rental days\" min=\"1\" max=\"12\" value=\"5\"/><Chart source=\"rates\" style=\"line\"/>",
+  "program": "const rates=Array.from({length:12},(_,i)=>{const n=i+1;return {label:n+'d',series:'Daily',value:n*12,compare:{Membership:30+6*n},selected:n===state.days}}); const row=rates[state.days-1],a=row.value,b=row.compare.Membership; return {best:a===b?'Same price':a<b?'Daily':'Membership',rates,reason:a===b?'Both cost $'+a+'.':'$'+Math.min(a,b)+' total, saving $'+Math.abs(a-b)+'.'};"
 }
 ```
 

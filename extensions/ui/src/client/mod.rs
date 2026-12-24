@@ -65,6 +65,8 @@ impl PreparedAnswer {
             memory: json!({}),
             revision: 0,
         };
+        let initializing =
+            saved.is_none() && action.is_none() || matches!(action, Some(Interaction::Reset));
         let mut next = saved.cloned().unwrap_or_else(initial);
         let mut event = json!({"type":"init","id":""});
         match action {
@@ -135,23 +137,10 @@ impl PreparedAnswer {
             &output,
             &self.data,
         )?;
-        // Keep the same amount of space for the reset affordance throughout a drag.
-        let reset = if state.is_empty()
-            && !self
-                .answer
-                .widgets()
-                .any(|widget| matches!(widget, Widget::LocalButton { .. }))
-        {
-            ResetState::Hidden
-        } else if state == &self.answer.initial_state() && next.memory == json!({}) {
-            ResetState::Initial
-        } else {
-            ResetState::Modified
-        };
         Ok((
             AnswerView {
                 revision: next.revision.to_string(),
-                reset,
+                reset: self.reset_state(&next, initializing)?,
                 elements,
                 // The native bridge already has these immutable previews on updates.
                 images: if action.is_none() {
@@ -162,6 +151,43 @@ impl PreparedAnswer {
             },
             next,
         ))
+    }
+
+    fn reset_state(&self, choices: &Choices, initializing: bool) -> AnswerResult<ResetState> {
+        let defaults = self.answer.initial_state();
+        if defaults.is_empty()
+            && !self
+                .answer
+                .widgets()
+                .any(|widget| matches!(widget, Widget::LocalButton { .. }))
+        {
+            return Ok(ResetState::Hidden);
+        }
+        // Initialization may populate memory without any edit. Cache the
+        // baseline per immutable document, never in the persisted choices.
+        if initializing {
+            let _ = self.initial_memory.set(choices.memory.clone());
+            return Ok(ResetState::Initial);
+        }
+        if choices.state != Value::Object(defaults) {
+            return Ok(ResetState::Modified);
+        }
+        if self.initial_memory.get().is_none() {
+            // Cold open with a saved occurrence. Only pay for the baseline
+            // calculation if all control values have already matched.
+            let memory = if let Some(source) = &self.program {
+                let event = json!({"type":"init","id":""});
+                calculate(source, &choices.state, &event, &self.data, &json!({}))?.1
+            } else {
+                json!({})
+            };
+            let _ = self.initial_memory.set(memory);
+        }
+        Ok(if self.initial_memory.get() == Some(&choices.memory) {
+            ResetState::Initial
+        } else {
+            ResetState::Modified
+        })
     }
 }
 

@@ -2,6 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import type { Drawing } from './drawing';
+
 // These are the projected, trusted native fields. Authored code, application
 // callbacks, local memory and raw data resources are not part of the bridge.
 export type AnswerIdentity = {
@@ -60,9 +62,17 @@ export type AnswerChart = {
 export type AnswerTable = { type: 'Table'; columns: string[]; rows: string[][]; total: number };
 export type AnswerPath = { type: 'Path'; label: string; points: [number, number][] };
 
+export type Choice = {
+  type: 'Select' | 'Tabs';
+  id: string;
+  label: string;
+  options: string[];
+  value: string;
+};
+
 export type AnswerElement =
   | { type: 'Row' | 'Stack' | 'Grid'; children: AnswerElement[] }
-  | { type: 'Section'; label: string; children: AnswerElement[] }
+  | { type: 'Section' | 'Details'; label: string; children: AnswerElement[] }
   | { type: 'Text' | 'Heading'; text: string }
   | { type: 'Metric'; label: string; value: string }
   | { type: 'Image'; source: string; label: string }
@@ -71,7 +81,8 @@ export type AnswerElement =
   | AnswerPath
   | AnswerField
   | Slider
-  | { type: 'Select' | 'Tabs'; id: string; label: string; options: string[]; value: string }
+  | Choice
+  | Drawing
   | { type: 'Toggle'; id: string; label: string; value: boolean }
   | { type: 'LocalButton'; id: string; label: string }
   | { type: 'Continue'; message: string }

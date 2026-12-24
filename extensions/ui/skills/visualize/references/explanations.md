@@ -1,6 +1,6 @@
 # Explain a mechanism
 
-Identify what stays fixed, what changes and what the reader will see as a consequence. Keep one frame of reference while varying the cause. Show the main result at the starting position. Use a labeled geometric path only if position or shape carries meaning.
+Identify what stays fixed, what changes and what the reader will see as a consequence. Keep one frame of reference while varying the cause. Show the main result at the starting position. For physical or spatial relationships start with [drawing](drawing.md).
 
 For a sequence, use a few stage names and put the changing explanation in one place. This works without a program.
 
@@ -10,7 +10,7 @@ For a sequence, use a few stage names and put the changing explanation in one pl
 }
 ```
 
-For geometry, use adjacent paths to place related strokes in one shared frame. Use short labels. Draw the main shape first, followed by reference marks. Coordinates run from 0 to 100, downward along the vertical axis. Leave a margin and keep the coordinate frame stable. Separate unrelated figures with headings or sections. Older readers can show the paths separately, so give the relationship in words too. Here the slider changes the peak and the altitude together while keeping the base fixed.
+For a bare outline without annotations, use adjacent paths to place related strokes in one shared frame. Use short labels. Draw the main shape first, followed by reference marks. Coordinates run from 0 to 100, downward along the vertical axis. Leave a margin and keep the coordinate frame stable. Separate unrelated figures with headings or sections. Older readers can show the paths separately, so give the relationship in words too. Here the slider changes the peak and the altitude together while keeping the base fixed.
 
 ```json
 {

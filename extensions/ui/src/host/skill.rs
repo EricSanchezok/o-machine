@@ -20,6 +20,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../skills/visualize/references/comparisons.md"),
     ),
     (
+        "references/drawing.md",
+        include_str!("../../skills/visualize/references/drawing.md"),
+    ),
+    (
         "references/explanations.md",
         include_str!("../../skills/visualize/references/explanations.md"),
     ),

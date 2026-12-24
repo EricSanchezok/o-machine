@@ -13,9 +13,11 @@ import { useLanguage } from '../../../i18n/Language';
 export function JumpToLatest({
   onPress,
   returnToReply = false,
+  inHeader = false,
 }: {
   onPress: () => void;
   returnToReply?: boolean;
+  inHeader?: boolean;
 }) {
   const { t } = useLanguage();
   const { reduceMotion } = useTheme();
@@ -23,7 +25,7 @@ export function JumpToLatest({
     <Animated.View
       entering={reduceMotion ? undefined : FadeInDown.duration(motion.reveal)}
       exiting={reduceMotion ? undefined : FadeOutDown.duration(motion.fade)}
-      style={{ position: 'absolute', bottom: space.small, right: space.regular }}
+      style={!inHeader && { position: 'absolute', bottom: space.small, right: space.regular }}
     >
       <Action
         label={t(returnToReply ? 'returnToReply' : 'latest')}

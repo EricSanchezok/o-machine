@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  type AnswerChart,
   AnswerController,
   type AnswerElement,
   type AnswerRequest,
@@ -12,15 +13,22 @@ import {
   answerLayout,
   barSegment,
   chartGeometry,
-  diagramGeometry,
   elementKey,
   fieldValue,
-  groupPaths,
+  figureGeometry,
+  fitsThreeColumns,
+  groupElements,
+  isShortValue,
   nearestPoint,
   needsFullRow,
+  partAt,
+  partOpacity,
   pointDescription,
   previewBars,
   sliderValue,
+  usesBarColumns,
+  usesSegments,
+  usesStackedReadings,
 } from '@o-machine/interactive-answers';
 
 const occurrence = { document_id: 'file', thread: 'main', event_id: 'event' };
@@ -268,7 +276,7 @@ test('three prices share one scale, a sample location and distinct non-color cue
   const { low, high, marks, series } = chartGeometry(chart);
   assert.deepEqual([low, high], [225, 900]);
   assert.equal(new Set(series.map((s) => s.dash)).size, 3);
-  assert.equal(new Set(marks[1].readings.map((r) => r.marker)).size, 3);
+  assert.equal(new Set(marks[1].readings.map((r) => r.color)).size, 3);
   assert.deepEqual(
     marks[1].readings.map((r) => r.value),
     [420, 450, 556],
@@ -312,13 +320,53 @@ test('only a trailing draft becomes a footer and task identity includes the revi
   const summary: AnswerElement = { type: 'Text', text: 'A plan' };
   assert.deepEqual(answerLayout([summary, section, task, reply], false), {
     body: [summary],
+    expandedBody: [summary],
     reply: undefined,
+    lead: undefined,
+    inset: false,
+    expandable: false,
+    zoomable: false,
   });
   assert.deepEqual(answerLayout([{ type: 'Stack', children: [section, reply] }], true), {
     body: [section],
+    expandedBody: [section],
     reply,
+    lead: undefined,
+    inset: false,
+    expandable: false,
+    zoomable: false,
   });
   assert.notEqual(elementKey(task, 0), elementKey({ ...task, revision: '2' }, 0));
+});
+
+test('short metrics stay together without moving controls or changing explicit rows', () => {
+  const winner: AnswerElement = { type: 'Metric', label: '更划算', value: 'A' };
+  const total: AnswerElement = { type: 'Metric', label: '合计', value: '96 元' };
+  const gap: AnswerElement = { type: 'Metric', label: '差额', value: '36 元' };
+  const summary = [winner, total, gap];
+  assert.equal(isShortValue('¥2,341'), true);
+  assert.equal(isShortValue('B: 1/8 turn = 45° counterclockwise'), false);
+  assert.equal(isShortValue('多个结果需要放在一起说明'), false);
+  assert.equal(fitsThreeColumns(summary), true);
+  assert.equal(fitsThreeColumns([winner, total, { ...gap, value: 'Already included' }]), false);
+  const chart: AnswerElement = { type: 'Chart', style: 'line', points: [] };
+  const { body, lead } = answerLayout([...summary, chart], true);
+  assert.equal(lead, undefined);
+  assert.deepEqual(groupElements(body, false), [{ type: 'Grid', children: summary }, chart]);
+  assert.deepEqual(groupElements(summary, true), summary);
+  assert.equal(answerLayout([winner, chart], true).lead, winner);
+  assert.deepEqual(groupElements([winner, chart, gap], false), [winner, chart, gap]);
+});
+
+test('expanded drawings retain exploration but never duplicate business actions', () => {
+  const toggle: AnswerElement = { type: 'Toggle', id: 'show', label: 'Compare', value: false };
+  const action: AnswerElement = { type: 'CompleteTodo', bot: 'a', item: 1, revision: '1' };
+  const draft: AnswerElement = { type: 'Continue', message: 'Please check' };
+  const image: AnswerElement = { type: 'Image', label: 'Track', source: 'track' };
+  const section: AnswerElement = { type: 'Details', label: 'Review', children: [action, draft] };
+  const { body, expandedBody } = answerLayout([section, toggle, image], true);
+  assert.deepEqual(body, [section, toggle, image]);
+  assert.deepEqual(expandedBody, [toggle, image]);
 });
 
 test('paths in one figure keep a common plane, captions and local highlighting', () => {
@@ -341,14 +389,14 @@ test('paths in one figure keep a common plane, captions and local highlighting',
     ],
   };
   const label: AnswerElement = { type: 'Text', text: 'A second view' };
-  const layout = groupPaths([beam, pivot, label, beam], false);
+  const layout = groupElements([beam, pivot, label, beam], false);
   assert.equal(layout.length, 3);
   const figure = layout[0];
   assert.ok(figure.type === 'Diagram');
   assert.equal(needsFullRow(figure), true);
-  const joined = diagramGeometry(figure.paths);
-  assert.equal(joined.caption, 'Beam · Pivot');
-  assert.equal(joined.compact, false);
+  const joined = figureGeometry(figure);
+  assert.equal(joined.description, 'Beam · Pivot');
+  assert.equal(joined.height, 104);
   const ground: AnswerElement = {
     type: 'Path',
     label: 'Ground',
@@ -357,22 +405,69 @@ test('paths in one figure keep a common plane, captions and local highlighting',
       [95, 90],
     ],
   };
-  const compact = diagramGeometry([ground, pivot]);
-  assert.equal(compact.viewBox, '-2 48 104 54');
-  assert.equal(diagramGeometry([ground, beam]).compact, false);
+  const compact = figureGeometry({ type: 'Diagram', paths: [ground, pivot] });
+  assert.equal(compact.height, 54);
+  assert.equal(figureGeometry({ type: 'Diagram', paths: [ground, beam] }).height, 104);
   assert.deepEqual(
-    joined.lines.map((line) => line.closed),
+    joined.regions.map((region) => region.filled),
     [false, true],
   );
-  const focused = diagramGeometry(figure.paths, joined.lines[1].key);
-  assert.equal(focused.viewBox, joined.viewBox);
-  assert.equal(focused.lines[1].points, joined.lines[1].points);
-  assert.equal(focused.lines[1].selected, true);
-  assert.equal(focused.lines[1].prominent, true);
-  assert.ok(focused.lines[0].opacity < 1 && focused.lines[0].opacity > 0);
-  assert.deepEqual(diagramGeometry(figure.paths, 'unavailable'), joined);
-  assert.equal(groupPaths([beam, pivot], true).length, 2);
-  assert.deepEqual(groupPaths([beam, pivot], false), [figure]);
+  const selected = partAt(joined, 52, 82, 104, 104, 2);
+  assert.equal(selected, joined.parts[1].id);
+  assert.equal(partOpacity(joined.marks[1], selected), 1);
+  assert.ok(
+    partOpacity(joined.marks[0], selected) < 1 && partOpacity(joined.marks[0], selected) > 0,
+  );
+  assert.equal(groupElements([beam, pivot], true).length, 2);
+  assert.deepEqual(groupElements([beam, pivot], false), [figure]);
+});
+
+test('aligned comparisons share a legend only when labels and numbers fit', () => {
+  const comparison = { primary: 'East', others: [{ name: 'West', values: [91, 95] }] };
+  const points = [
+    { label: '第 1 周', value: 92 },
+    { label: '第 2 周', value: 93 },
+  ];
+  const chart: AnswerElement = { type: 'Chart', style: 'bar', comparison, points };
+  assert.equal(usesBarColumns(chartGeometry(chart).marks), true);
+  assert.equal(usesBarColumns(chartGeometry({ ...chart, comparison: undefined }).marks), false);
+  assert.equal(
+    usesBarColumns(
+      chartGeometry({ ...chart, points: [points[0], { label: '首次参与调查的比例', value: 96 }] })
+        .marks,
+    ),
+    false,
+  );
+  assert.equal(
+    usesBarColumns(
+      chartGeometry({ ...chart, points: [points[0], { label: 'Q2', value: 3_000_000 }] }).marks,
+    ),
+    false,
+  );
+});
+
+test('long legends keep a steady height as the inspected point gains a digit', () => {
+  const points = [
+    { label: '7', value: 84 },
+    { label: '10', value: 120 },
+  ];
+  const chart: AnswerChart = {
+    type: 'Chart',
+    style: 'line',
+    points,
+    comparison: {
+      primary: 'Option A: 12 per trip',
+      others: [{ name: 'Option B: 48 + 4 per trip', values: [76, 88] }],
+    },
+  };
+  for (const selected_index of [0, 1])
+    assert.ok(usesStackedReadings(chartGeometry({ ...chart, selected_index })));
+  const short = { primary: '按次', others: [{ name: '通票', values: [76, 88] }] };
+  assert.equal(usesStackedReadings(chartGeometry({ ...chart, comparison: short })), false);
+  const medium = { primary: 'Ordinary', others: [{ name: 'Pass', values: [76, 88] }] };
+  const readings = chartGeometry({ ...chart, comparison: medium });
+  assert.equal(usesStackedReadings(readings), false);
+  assert.equal(usesStackedReadings(readings, true), true);
 });
 
 test('a compact bar chart keeps the selected observation visible and ordered', () => {
@@ -381,4 +476,191 @@ test('a compact bar chart keeps the selected observation visible and ordered', (
   assert.deepEqual(previewBars(indices, 8, false), [5, 6, 7, 8, 9, 10]);
   assert.deepEqual(previewBars(indices, 14, false), [9, 10, 11, 12, 13, 14]);
   assert.deepEqual(previewBars(indices, 14, true), indices);
+});
+
+test('the native illustration and tap target share nested rotations, scale and letterboxing', () => {
+  const geometry = figureGeometry({
+    type: 'Drawing',
+    label: 'Inspection',
+    scene: {
+      width: 320,
+      height: 180,
+      shapes: [
+        {
+          type: 'group',
+          translate: [120, 80],
+          rotate: 90,
+          shapes: [
+            {
+              type: 'group',
+              label: 'Valve',
+              note: 'Quarter turn',
+              translate: [5, 10],
+              scale: 2,
+              shapes: [
+                { type: 'arrow', from: [0, 0], to: [20, 0] },
+                { type: 'text', x: 12, y: 4, text: 'valve' },
+              ],
+            },
+          ],
+        },
+        {
+          type: 'rect',
+          x: 220,
+          y: 30,
+          width: 60,
+          height: 56,
+          radius: 4,
+          fill: 'blue',
+          label: 'Tank',
+        },
+        { type: 'dimension', from: [160, 160], to: [270, 160], text: '1 m' },
+      ],
+    },
+  });
+  assert.deepEqual(
+    geometry.parts.map(({ label }) => label),
+    ['Valve', 'Tank'],
+  );
+  assert.deepEqual(geometry.regions[0].points, [
+    [110, 85],
+    [110, 125],
+  ]);
+  assert.equal(partAt(geometry, 110, 100, 320, 180), 'Valve');
+  assert.equal(partAt(geometry, 220, 340, 640, 640), 'Valve');
+  assert.equal(partAt(geometry, 500, 254, 640, 640), 'Tank');
+  assert.equal(partAt(geometry, 110, 20, 320, 180), undefined);
+  assert.equal(partAt(geometry, 0, 0, 0, 0), undefined);
+  assert.equal(geometry.marks.filter((mark) => mark.kind === 'text').length, 2);
+});
+
+test('dimension labels and their hit targets stay inside a narrow drawing', () => {
+  const figure = figureGeometry({
+    type: 'Drawing',
+    label: 'Ramp and platform',
+    scene: {
+      width: 340,
+      height: 238,
+      shapes: [
+        { type: 'dimension', from: [318, 137], to: [318, 192], text: '1.2 m', label: 'Height' },
+        { type: 'dimension', from: [204, 153], to: [29, 208], text: '4 m', label: 'Length' },
+        { type: 'dimension', from: [10, 30], to: [10, 90], text: '60 cm' },
+        { type: 'text', x: 337, y: 8, text: '出口', label: 'Exit' },
+        { type: 'text', x: -80, y: 10, text: 'Offstage' },
+      ],
+    },
+  });
+  const [height, length, left, exit, hidden] = figure.marks.filter((mark) => mark.kind === 'text');
+  assert.equal(height.anchor, 'end');
+  assert.ok(height.x < 318);
+  assert.equal(partAt(figure, 287, 165, 340, 238, 3), 'Height');
+  assert.ok(length.y > 181 && length.rotation < 0 && length.rotation > -45);
+  assert.equal(left.anchor, 'start');
+  assert.ok(left.x > 10);
+  assert.ok(exit.x < 327 && exit.y > 10);
+  assert.equal(partAt(figure, 320, 9, 340, 238, 3), 'Exit');
+  assert.equal(hidden.x, -80);
+});
+
+test('curves, arcs and fills keep their hit areas when a drawing is enlarged', () => {
+  const geometry = figureGeometry({
+    type: 'Drawing',
+    label: 'Flow',
+    scene: {
+      width: 320,
+      height: 160,
+      shapes: [
+        { type: 'ellipse', cx: 42, cy: 80, rx: 35, ry: 16, fill: 'green', label: 'A' },
+        {
+          type: 'curve',
+          points: [
+            [100, 100],
+            [150, 0],
+            [200, 100],
+          ],
+          label: 'B',
+          arrow: true,
+        },
+        { type: 'arc', cx: 256, cy: 100, r: 40, start: -90, end: 0, arrow: true, label: 'C' },
+        {
+          type: 'polygon',
+          points: [
+            [0, 0],
+            [80, 0],
+            [80, 40],
+          ],
+          fill: 'blue',
+          label: 'D',
+        },
+      ],
+    },
+  });
+  for (const scale of [1, 2, 4]) {
+    const at = (x: number, y: number) =>
+      partAt(geometry, x * scale, y * scale, 320 * scale, 160 * scale, 3);
+    assert.equal(at(40, 80), 'A');
+    assert.equal(at(150, 50), 'B');
+    assert.equal(at(296, 100), 'C');
+    assert.equal(at(50, 8), 'D');
+    assert.equal(at(200, 25), undefined);
+  }
+  for (const mark of geometry.marks)
+    if (mark.kind === 'path') assert.doesNotMatch(mark.path, /NaN|Infinity|undefined/);
+});
+
+test('captions remain selectable across their baseline and hidden strokes cannot steal taps', () => {
+  const figure = figureGeometry({
+    type: 'Drawing',
+    label: 'Motion',
+    scene: {
+      width: 320,
+      height: 210,
+      shapes: [
+        { type: 'text', x: 190, y: 22, anchor: 'end', text: '轮轴位置', size: 14, label: 'Axle' },
+        {
+          type: 'group',
+          rotate: 90,
+          translate: [55, 40],
+          shapes: [
+            { type: 'text', x: 0, y: 0, text: 'Direction', anchor: 'start', label: 'Arrow' },
+          ],
+        },
+        { type: 'line', from: [0, 17], to: [200, 17], label: 'Invisible', color: 'none' },
+        { type: 'line', from: [0, 17], to: [200, 17], label: 'Transparent', opacity: 0 },
+      ],
+    },
+  });
+  assert.equal(partAt(figure, 140, 17, 320, 210, 2), 'Axle');
+  assert.equal(partAt(figure, 59, 95, 320, 210, 2), 'Arrow');
+  assert.equal(partAt(figure, 20, 17, 320, 210, 2), undefined);
+});
+
+test('short alternatives share a segment, long choices and larger text use a picker', () => {
+  const short = {
+    type: 'Tabs',
+    id: 'period',
+    label: 'Time',
+    options: ['清晨', '白天', '夜晚'],
+    value: '白天',
+  } as const;
+  const choice = { ...short, options: [...short.options] };
+  assert.equal(usesSegments(choice), true);
+  assert.equal(usesSegments(choice, true), false);
+  assert.equal(usesSegments({ ...choice, type: 'Select', options: ['A', 'B'] }), true);
+  assert.equal(usesSegments({ ...choice, options: ['Early morning', 'Late evening'] }), false);
+  assert.equal(usesSegments({ ...choice, options: ['天', '周', '月', '年'] }), false);
+  assert.equal(answerLayout([choice], true).inset, true);
+  const heading: AnswerElement = { type: 'Heading', text: 'Seasons' };
+  const view = answerLayout(
+    [
+      heading,
+      choice,
+      { type: 'Drawing', label: 'Tilt', scene: { width: 320, height: 160, shapes: [] } },
+    ],
+    true,
+  );
+  assert.equal(view.inset, false);
+  assert.equal(view.zoomable, true);
+  assert.equal(view.expandable, true);
+  assert.equal(view.lead, heading);
 });

@@ -9,13 +9,18 @@ const labels = {
   unavailable: ['Couldn’t open this view', '暂时无法打开'],
   changed: ['Reload to see the latest values', '重新加载以查看最新内容'],
   retry: ['Try again', '重试'],
-  reset: ['Reset', '重置'],
+  reset: ['Restore initial values', '恢复初始值'],
+  expand: ['Expand view', '放大查看'],
+  expanded: ['Details', '详情'],
+  close: ['Close', '关闭'],
+  parts: ['Explore parts', '查看部件'],
+  overview: ['Overview', '全图'],
+  zoomIn: ['Zoom in', '放大'],
+  zoomOut: ['Zoom out', '缩小'],
   continue: ['Continue in chat', '继续聊'],
   empty: ['No matching data', '没有匹配的数据'],
   value: ['Value', '数值'],
   inspect: ['Explore data points', '查看各点数值'],
-  preview: ['Preview', '预览'],
-  current: ['Selected', '当前'],
   collapse: ['Show less', '收起'],
   range: ['Enter a value within the range', '请输入范围内的数值'],
   review: ['Review task', '查看待办'],
@@ -33,10 +38,10 @@ export function label(key: keyof typeof labels) {
   return labels[key][english() ? 0 : 1];
 }
 
-export function rowCount(shown: number, total: number) {
-  return english() ? `Showing ${shown} of ${total}` : `已显示 ${shown} 条，共 ${total} 条`;
+export function showCount(count: number) {
+  return english() ? `Show ${count} rows` : `查看 ${count} 条`;
 }
 
-export function showAll(count: number) {
-  return english() ? `Show all ${count}` : `查看全部 ${count} 项`;
+export function rowCount(shown: number, total: number) {
+  return english() ? `Showing ${shown} of ${total}` : `已显示 ${shown} 条，共 ${total} 条`;
 }
