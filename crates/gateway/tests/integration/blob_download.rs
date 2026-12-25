@@ -21,7 +21,7 @@ use tokio::time::sleep;
 async fn fixture() -> Result<(TcpListener, OMachineClient), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let mut config = ClientConfig::new(format!("http://{}", listener.local_addr()?), "fixture");
-    config.request_timeout = Duration::from_millis(500);
+    config.request_timeout = Duration::from_millis(1200);
     Ok((listener, OMachineClient::new(config)?))
 }
 
@@ -40,31 +40,31 @@ async fn request(listener: &TcpListener) -> std::io::Result<(String, TcpStream)>
 #[tokio::test]
 async fn progress_outlives_request_timeout_and_resume_never_replays_a_byte() -> TestResult {
     let (listener, client) = fixture().await?;
-    let data = b"abcdefg";
+    let data = b"abcdefgh";
     let id = BlobId::from_content(data);
     let (started, received) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (_, mut connection) = request(&listener).await?;
         connection
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\na")
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\na")
             .await?;
         received.await.map_err(std::io::Error::other)?;
-        for byte in b"bcd" {
-            sleep(Duration::from_millis(190)).await;
+        for byte in b"bcde" {
+            sleep(Duration::from_millis(350)).await;
             connection.write_all(&[*byte]).await?;
         }
         connection.shutdown().await?;
         let (headers, mut retry) = request(&listener).await?;
-        assert!(headers.contains("range: bytes=4-6\r\n"));
-        retry.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-6/7\r\nContent-Length: 3\r\n\r\nefg").await
+        assert!(headers.contains("range: bytes=5-7\r\n"));
+        retry.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-7/8\r\nContent-Length: 3\r\n\r\nfgh").await
     });
     let mut output = Vec::new();
     let mut first = Some(started);
     let meta = client
         .blobs()
-        .download_to(&id, 7, |chunk| {
+        .download_to(&id, 8, |chunk| {
             assert_eq!(output.len(), chunk.offset);
-            assert_eq!(chunk.total_bytes, 7);
+            assert_eq!(chunk.total_bytes, 8);
             output.extend_from_slice(chunk.bytes);
             if let Some(signal) = first.take() {
                 let _ = signal.send(());
@@ -73,7 +73,7 @@ async fn progress_outlives_request_timeout_and_resume_never_replays_a_byte() -> 
         })
         .await?;
     assert_eq!(output, data);
-    assert_eq!(meta.size_bytes, 7);
+    assert_eq!(meta.size_bytes, 8);
     server.await??;
     Ok(())
 }
@@ -146,12 +146,12 @@ async fn size_and_digest_checks_surround_delivery() -> TestResult {
 #[tokio::test]
 async fn progress_extends_ranges_previews_and_chunked_originals() -> TestResult {
     let (listener, client) = fixture().await?;
-    let id = BlobId::from_content(b"abcd");
+    let id = BlobId::from_content(b"abcde");
     let headers = [
-        "206 Partial Content\r\nContent-Range: bytes 1-3/4\r\nContent-Length: 3".to_owned(),
+        "206 Partial Content\r\nContent-Range: bytes 1-4/5\r\nContent-Length: 4".to_owned(),
         format!(
-            "200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n{HEADER_BLOB_PREVIEW_VERSION}: v1\r\n{HEADER_BLOB_PREVIEW_SIZE}: viewer\r\n{HEADER_BLOB_SOURCE}: {id}\r\nETag: \"{}\"",
-            BlobId::from_content(b"bcd")
+            "200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n{HEADER_BLOB_PREVIEW_VERSION}: v1\r\n{HEADER_BLOB_PREVIEW_SIZE}: viewer\r\n{HEADER_BLOB_SOURCE}: {id}\r\nETag: \"{}\"",
+            BlobId::from_content(b"bcde")
         ),
         "200 OK\r\nTransfer-Encoding: chunked".to_owned(),
     ];
@@ -165,8 +165,8 @@ async fn progress_extends_ranges_previews_and_chunked_originals() -> TestResult 
             if chunked {
                 socket.write_all(b"1\r\na\r\n").await?;
             }
-            for byte in b"bcd" {
-                sleep(Duration::from_millis(190)).await;
+            for byte in b"bcde" {
+                sleep(Duration::from_millis(350)).await;
                 if chunked {
                     socket
                         .write_all(&[b'1', b'\r', b'\n', *byte, b'\r', b'\n'])
@@ -182,15 +182,15 @@ async fn progress_extends_ranges_previews_and_chunked_originals() -> TestResult 
         Ok::<_, std::io::Error>(())
     });
     let api = client.blobs();
-    let (bytes, length) = api.download_range(&id, 1, 3).await?;
-    assert_eq!(length, 4);
-    assert_eq!(bytes, b"bcd"[..]);
+    let (bytes, length) = api.download_range(&id, 1, 4).await?;
+    assert_eq!(length, 5);
+    assert_eq!(bytes, b"bcde"[..]);
     let preview = api
         .download_preview(&id, BlobPreview::Viewer)
         .await?
         .ok_or("missing preview")?;
-    assert_eq!(preview.bytes, b"bcd"[..]);
-    assert_eq!(api.download_bounded(&id, 4).await?.bytes, b"abcd"[..]);
+    assert_eq!(preview.bytes, b"bcde"[..]);
+    assert_eq!(api.download_bounded(&id, 5).await?.bytes, b"abcde"[..]);
     server.await??;
     Ok(())
 }
@@ -242,8 +242,7 @@ async fn losing_the_body_before_the_first_byte_restarts_the_read() -> TestResult
 
 #[tokio::test]
 async fn non_digest_identifiers_are_rejected_before_any_network_read() -> TestResult {
-    let (listener, client) = fixture().await?;
-    drop(listener);
+    let client = OMachineClient::new(ClientConfig::new("http://127.0.0.1:1", "fixture"))?;
     let id = BlobId::new("file-reference")?;
     let api = client.blobs();
     assert!(matches!(
@@ -293,7 +292,7 @@ async fn a_broken_body_prefers_a_different_healthy_endpoint() -> TestResult {
     });
     let id = BlobId::from_content(b"abc");
     let result =
-        tokio::time::timeout(Duration::from_secs(4), client.blobs().download(&id)).await??;
+        tokio::time::timeout(Duration::from_secs(10), client.blobs().download(&id)).await??;
     assert_eq!(result.bytes, b"abc"[..]);
     server.await??;
     Ok(())

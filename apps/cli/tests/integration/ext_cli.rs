@@ -136,12 +136,12 @@ syscalls = ["storage"]
     let ext_script = concat!(
         "#!/bin/sh\n",
         "set -eu\n",
+        "trap 'exit 0' TERM INT\n",
         "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\"\n",
         "mv \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
         "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\"\n",
         "mv \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
-        "trap 'exit 0' TERM INT\n",
-        "while true; do sleep 1; done\n",
+        "while true; do sleep 60 >/dev/null 2>&1 & wait $! || true; done\n",
     );
     let cli_script = format!(
         concat!(
@@ -209,7 +209,7 @@ impl AutoDemoConnector {
                         active_conn = Some(conn);
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
             }
         });
         Ok(Self { task })
@@ -224,7 +224,7 @@ impl Drop for AutoDemoConnector {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
     let tmp = TempDir::new("e2e")?;
     let server_dir = tmp.0.join("server");
@@ -243,7 +243,7 @@ async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
         startup_pairing: StartupPairingPolicy::Always,
     })
     .await?;
-    let _demo_conn = AutoDemoConnector::spawn(daemon.layout().extensions_dir().join("demo/data"))?;
+    let demo_conn = AutoDemoConnector::spawn(daemon.layout().extensions_dir().join("demo/data"))?;
 
     let uri = daemon
         .startup_pairing()
@@ -333,6 +333,7 @@ async fn om_ext_install_dispatch_and_remove_end_to_end() -> TestResult {
     dispatch(cli_remove).await?;
     assert!(!companion_path.exists());
 
+    drop(demo_conn);
     daemon.shutdown().await?;
     Ok(())
 }
@@ -413,7 +414,7 @@ async fn verify_external_dispatch(
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_machine_cli_cache_isolation_gc_integrity_and_multi_endpoint_injection() -> TestResult
 {
     let tmp = TempDir::new("multi-machine")?;
@@ -435,7 +436,7 @@ async fn multi_machine_cli_cache_isolation_gc_integrity_and_multi_endpoint_injec
         startup_pairing: StartupPairingPolicy::Always,
     })
     .await?;
-    let _conn_a = AutoDemoConnector::spawn(daemon_a.layout().extensions_dir().join("demo/data"))?;
+    let conn_a = AutoDemoConnector::spawn(daemon_a.layout().extensions_dir().join("demo/data"))?;
 
     let mut cfg_b = DaemonConfig::default();
     "127.0.0.1:0".clone_into(&mut cfg_b.server.bind);
@@ -447,7 +448,7 @@ async fn multi_machine_cli_cache_isolation_gc_integrity_and_multi_endpoint_injec
         startup_pairing: StartupPairingPolicy::Always,
     })
     .await?;
-    let _conn_b = AutoDemoConnector::spawn(daemon_b.layout().extensions_dir().join("demo/data"))?;
+    let conn_b = AutoDemoConnector::spawn(daemon_b.layout().extensions_dir().join("demo/data"))?;
 
     let target_opts = TargetOptions {
         cli_dir: cli_dir.clone(),
@@ -503,6 +504,7 @@ async fn multi_machine_cli_cache_isolation_gc_integrity_and_multi_endpoint_injec
     )
     .await?;
 
+    drop((conn_a, conn_b));
     daemon_a.shutdown().await?;
     daemon_b.shutdown().await?;
     Ok(())
@@ -605,7 +607,7 @@ async fn verify_multi_machine_install_dispatch_and_gc(
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companion_cli() -> TestResult
 {
     use host::extension::{
@@ -651,7 +653,7 @@ async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companio
         startup_pairing: StartupPairingPolicy::Always,
     })
     .await?;
-    let _demo_conn = AutoDemoConnector::spawn(daemon.layout().extensions_dir().join("demo/data"))?;
+    let demo_conn = AutoDemoConnector::spawn(daemon.layout().extensions_dir().join("demo/data"))?;
 
     let uri = daemon
         .startup_pairing()
@@ -676,6 +678,7 @@ async fn om_ext_search_and_registry_install_downloads_server_bundle_and_companio
     let cli_dir_str = cli_dir.to_string_lossy().into_owned();
     run_om_trust_and_registry_install(&cli_dir, &cli_dir_str, &public_key, &registry_url, &daemon)
         .await?;
+    drop(demo_conn);
     daemon.shutdown().await?;
     reg_task.abort();
     Ok(())
@@ -964,12 +967,12 @@ suggestion_source = "oracle_models"
     let ext_script = concat!(
         "#!/bin/sh\n",
         "set -eu\n",
+        "trap 'exit 0' TERM INT\n",
         "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\"\n",
         "mv \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
         "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\"\n",
         "mv \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
-        "trap 'exit 0' TERM INT\n",
-        "while true; do sleep 1; done\n",
+        "while true; do sleep 60 >/dev/null 2>&1 & wait $! || true; done\n",
     );
     let ext_bin = plat_bin.join("oms-ext-cfgdemo");
     fs::write(&ext_bin, ext_script)?;
@@ -1044,7 +1047,7 @@ impl ConfigDemoConnector {
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
             }
         });
         Ok(Self { task, active_task })
@@ -1064,7 +1067,7 @@ impl Drop for ConfigDemoConnector {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn om_ext_config_show_set_secret_file_test_and_unset_end_to_end() -> TestResult {
     let tmp = TempDir::new("ext-cfg")?;
     let server_dir = tmp.0.join("server");
@@ -1094,7 +1097,7 @@ async fn om_ext_config_show_set_secret_file_test_and_unset_end_to_end() -> TestR
         startup_pairing: StartupPairingPolicy::Always,
     })
     .await?;
-    let _conn = ConfigDemoConnector::spawn(daemon.layout().extensions_dir().join("cfgdemo/data"))?;
+    let conn = ConfigDemoConnector::spawn(daemon.layout().extensions_dir().join("cfgdemo/data"))?;
 
     let uri = daemon
         .startup_pairing()
@@ -1119,6 +1122,7 @@ async fn om_ext_config_show_set_secret_file_test_and_unset_end_to_end() -> TestR
 
     verify_ext_config_cli_flow(&target, &cli_dir_str, &bundle_str, &secret_file_spec).await?;
 
+    drop(conn);
     daemon.shutdown().await?;
     Ok(())
 }

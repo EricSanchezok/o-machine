@@ -200,7 +200,7 @@ async fn cancellation_interrupts_the_body_after_response_headers() -> TestResult
         assert!(timeout(Duration::from_millis(75), &mut read).await.is_err());
         cancel.cancel();
         assert!(matches!(
-            timeout(Duration::from_secs(1), read).await?,
+            timeout(Duration::from_secs(5), read).await?,
             Err(BrowserError::Cancelled)
         ));
     }

@@ -137,7 +137,7 @@ async fn start_backend(
         &config.pinchtab_bin,
         r#"#!/bin/sh
 trap 'echo stopped > "$0.stopped"; exit 0' TERM
-echo $$ > "$0.pid"
+echo $$ > "$0.pid.tmp" && mv "$0.pid.tmp" "$0.pid"
 sleep 60
 "#,
     )?;

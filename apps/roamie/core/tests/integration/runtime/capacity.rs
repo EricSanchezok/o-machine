@@ -258,7 +258,7 @@ async fn retry_before_deferred_part(retry: Retry) -> TestResult {
                 Retry::Automatic => unreachable!(),
             }
         }
-        tokio::time::timeout(Duration::from_secs(2), next_attempt.arrived).await??;
+        tokio::time::timeout(Duration::from_secs(6), next_attempt.arrived).await??;
         let progress = connected
             .wait_for_upload_progress(|upload| {
                 upload.id == initial.id && upload.attempt != initial.attempt

@@ -737,7 +737,7 @@ impl BotThreadState {
 /// Pops a trailing committed process-only orphan message (from earlier steps in the same active
 /// tool loop) and prepends it cleanly onto the active `live_process` block so the UI renders
 /// strictly one continuous live work block with an unbroken elapsed clock and zero duplicate calls.
-pub fn merge_orphan_process_into_live(
+fn merge_orphan_process_into_live(
     messages: &mut Vec<BotThreadMessage>,
     live_process: Option<BotProcessBlock>,
 ) -> Option<BotProcessBlock> {

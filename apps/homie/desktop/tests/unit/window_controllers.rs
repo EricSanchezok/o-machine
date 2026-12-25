@@ -5,15 +5,18 @@
 use std::time::{Duration, Instant};
 
 use o_machine_homie_core::contract::{
-    DesktopWorkArea, PetBodyRect, PetDockSide, PetDockState, PetTrayMode,
+    DesktopWorkArea, PetBodyRect, PetDockSide, PetDockState, PetSatelliteKind, PetTrayMode,
 };
 use o_machine_homie_desktop::gaze::{
     GAZE_ACTIVE_INTERVAL, GAZE_IDLE_INTERVAL, GAZE_SLEEP_INTERVAL,
 };
 use o_machine_homie_desktop::{
     ClientErrorRateLimiter, DesktopDragState, DesktopGeometryCache, PanelWindowController,
-    PetOverlayController, WindowBounds, next_gaze_poll_interval, validate_external_url,
+    PetBubbleSyncAction, PetBubbleSyncInput, PetOverlayController, WindowBounds,
+    next_gaze_poll_interval, validate_external_url,
 };
+
+use crate::TestResult;
 
 #[test]
 fn panel_controller_guards_unminimize_grace_and_rejects_stale_timers() {
@@ -136,29 +139,89 @@ fn desktop_drag_state_enforces_atomic_window_ownership_and_generations() {
 }
 
 #[test]
-fn pet_overlay_controller_tracks_generations_and_hides_satellites_synchronously() {
+fn pet_overlay_controller_tracks_generations_and_hides_satellites_synchronously() -> TestResult {
     let mut overlay = PetOverlayController::default();
     assert_eq!(overlay.open_tray_generation(), None);
     assert!(!overlay.should_close_tray_for_blur(0));
+    assert!(overlay.can_hide_satellite(PetSatelliteKind::Tray));
+    assert!(overlay.can_hide_satellite(PetSatelliteKind::Bubble));
 
-    overlay.state.tray = PetTrayMode::Actions;
-    overlay.tray_gen = 3;
-    overlay.state.bubble_visible = true;
-    overlay.bubble_visible = true;
-    assert_eq!(overlay.open_tray_generation(), Some(3));
-    assert!(overlay.should_close_tray_for_blur(3));
-    assert!(!overlay.should_close_tray_for_blur(2));
+    // Opening the tray mints a live blur generation; stale generations cannot close it.
+    let (opened_tray, open_hide_gen) = overlay.set_tray(PetTrayMode::Actions, None);
+    assert_eq!(opened_tray.tray, PetTrayMode::Actions);
+    assert_eq!(open_hide_gen, None);
+    let tray_gen = overlay
+        .open_tray_generation()
+        .ok_or("expected open tray generation")?;
+    assert!(overlay.should_close_tray_for_blur(tray_gen));
+    assert!(!overlay.should_close_tray_for_blur(tray_gen.wrapping_sub(1)));
+    assert!(!overlay.can_hide_satellite(PetSatelliteKind::Tray));
 
-    let prev_bubble_gen = overlay.bubble_gen;
+    // Closing then reopening invalidates the earlier delayed hide-fallback generation.
+    let (closed_tray, first_hide_gen) = overlay.set_tray(PetTrayMode::Closed, None);
+    assert_eq!(closed_tray.tray, PetTrayMode::Closed);
+    let first_hide_gen = first_hide_gen.ok_or("closing open tray must return hide fallback gen")?;
+    assert!(overlay.should_complete_hide_fallback(PetSatelliteKind::Tray, first_hide_gen));
+    let (reopened_tray, _) = overlay.set_tray(PetTrayMode::Composer, None);
+    assert_eq!(reopened_tray.tray, PetTrayMode::Composer);
+    assert!(!overlay.should_complete_hide_fallback(PetSatelliteKind::Tray, first_hide_gen));
+    let reopened_gen = overlay
+        .open_tray_generation()
+        .ok_or("expected reopened tray generation")?;
+    assert_ne!(reopened_gen, tray_gen);
+
+    // Syncing an incoming reply displays the bubble; folding hides it until a newer reply arrives.
+    let visible_reply = PetBubbleSyncInput {
+        allow_display: true,
+        has_bubbles: true,
+        top_bubble_id: Some("bubble_1"),
+        ..PetBubbleSyncInput::default()
+    };
+    assert!(matches!(
+        overlay.sync_bubble(visible_reply),
+        PetBubbleSyncAction::Show { ref state, force_show: true } if state.bubble_visible
+    ));
+    assert!(!overlay.can_hide_satellite(PetSatelliteKind::Bubble));
+
+    overlay.set_bubble_folded(true);
+    let fold_hide_gen = match overlay.sync_bubble(visible_reply) {
+        PetBubbleSyncAction::Hide { state, hide_gen } => {
+            assert!(!state.bubble_visible);
+            hide_gen.ok_or("hiding visible bubble must return fallback generation")?
+        }
+        other => return Err(format!("expected Hide after folding, got {other:?}").into()),
+    };
+    assert!(overlay.should_complete_hide_fallback(PetSatelliteKind::Bubble, fold_hide_gen));
+
+    // A new reply auto-unfolds the bubble and invalidates the previous hide-fallback timer.
+    let newer_reply = PetBubbleSyncInput {
+        top_bubble_id: Some("bubble_2"),
+        ..visible_reply
+    };
+    assert!(matches!(
+        overlay.sync_bubble(newer_reply),
+        PetBubbleSyncAction::Show { ref state, force_show: true }
+            if state.bubble_visible && !state.bubble_folded
+    ));
+    assert!(!overlay.should_complete_hide_fallback(PetSatelliteKind::Bubble, fold_hide_gen));
+
+    // Drag start hides both satellites immediately, suppresses bubble re-show until drag ends,
+    // and invalidates prior blur generations.
     let hidden = overlay.hide_satellites_immediately(true);
     assert_eq!(hidden.tray, PetTrayMode::Closed);
     assert!(!hidden.bubble_visible);
-    assert!(!overlay.bubble_visible);
-    assert!(overlay.dragging_hidden);
     assert_eq!(overlay.open_tray_generation(), None);
-    assert!(!overlay.should_close_tray_for_blur(3));
-    assert_ne!(overlay.tray_gen, 3);
-    assert_ne!(overlay.bubble_gen, prev_bubble_gen);
+    assert!(!overlay.should_close_tray_for_blur(reopened_gen));
+    assert!(overlay.can_hide_satellite(PetSatelliteKind::Tray));
+    assert!(overlay.can_hide_satellite(PetSatelliteKind::Bubble));
+    assert_eq!(overlay.sync_bubble(newer_reply), PetBubbleSyncAction::None);
+
+    overlay.resume_after_drag();
+    assert!(matches!(
+        overlay.sync_bubble(newer_reply),
+        PetBubbleSyncAction::Show { ref state, force_show: true } if state.bubble_visible
+    ));
+    Ok(())
 }
 
 #[test]

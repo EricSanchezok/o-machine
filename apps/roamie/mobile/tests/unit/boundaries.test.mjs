@@ -166,7 +166,7 @@ test('the setter convention only applies to paired React state bindings', () => 
     'const [selection, dispatch] = useReducer(reducer, initial);',
     'const [pending, start] = useTransition();',
   ];
-  assert.deepEqual(verifySources(new Map([['features/chat/r.tsx', bindings.join('\\n')]])), []);
+  assert.deepEqual(verifySources(new Map([['features/chat/r.tsx', bindings.join('\n')]])), []);
 });
 
 test('allows a single icon and shared icon types', () => {

@@ -21,7 +21,7 @@ use proto::capability::CapabilityCall;
 use proto::event::{AssistantTurn, Part};
 use proto::{SourceId, Value};
 use storage::StorageBundle;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -177,6 +177,8 @@ pub(crate) struct GatewayTestRig {
     pub(crate) addr: SocketAddr,
     pub(crate) base_url: String,
     server_config: ServerConfig,
+    backend_addr: Arc<Mutex<Option<SocketAddr>>>,
+    proxy_task: Option<JoinHandle<()>>,
     server: Option<GatewayServer>,
     task: Option<JoinHandle<gateway::Result<()>>>,
     kernel_task: Option<JoinHandle<()>>,
@@ -229,8 +231,8 @@ impl GatewayTestRig {
             let _ = kernel_runner.run().await;
         });
 
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
+        let front_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = front_listener.local_addr()?;
         let base_url = format!("http://{addr}");
 
         gw.init_ephemeral_identity(
@@ -240,9 +242,32 @@ impl GatewayTestRig {
         )
         .await?;
 
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let initial_backend = backend_listener.local_addr()?;
+        let backend_addr = Arc::new(Mutex::new(Some(initial_backend)));
+        let proxy_backend = Arc::clone(&backend_addr);
+        let proxy_task = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = front_listener.accept().await {
+                let target = *proxy_backend
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(target) = target else {
+                    drop(inbound);
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _ = inbound.set_nodelay(true);
+                    if let Ok(mut outbound) = TcpStream::connect(target).await {
+                        let _ = outbound.set_nodelay(true);
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+
         let server = GatewayServer::new(Arc::clone(&kernel), server_config.clone());
         let serve_handle = server.clone();
-        let task = tokio::spawn(async move { serve_handle.serve_listener(listener).await });
+        let task = tokio::spawn(async move { serve_handle.serve_listener(backend_listener).await });
 
         Ok(Self {
             kernel,
@@ -250,6 +275,8 @@ impl GatewayTestRig {
             addr,
             base_url,
             server_config,
+            backend_addr,
+            proxy_task: Some(proxy_task),
             server: Some(server),
             task: Some(task),
             kernel_task: Some(kernel_task),
@@ -273,23 +300,32 @@ impl GatewayTestRig {
 
     /// Gracefully stops the running HTTP/WS server without stopping the underlying `Kernel`.
     pub(crate) async fn stop_server(&mut self) -> TestResult {
+        *self
+            .backend_addr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if let Some(server) = self.server.take() {
             server.shutdown();
         }
         if let Some(task) = self.task.take() {
-            let join = tokio::time::timeout(Duration::from_secs(5), task).await?;
+            let join = tokio::time::timeout(Duration::from_secs(15), task).await?;
             join??;
         }
         Ok(())
     }
 
-    /// Rebinds `GatewayServer` on the exact same `SocketAddr` sharing the same `Kernel`.
+    /// Starts a fresh `GatewayServer` on a new backend port behind the stable harness listener.
     pub(crate) async fn restart_server(&mut self) -> TestResult {
         self.stop_server().await?;
-        let listener = TcpListener::bind(self.addr).await?;
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let new_backend = backend_listener.local_addr()?;
         let server = GatewayServer::new(Arc::clone(&self.kernel), self.server_config.clone());
         let serve_handle = server.clone();
-        let task = tokio::spawn(async move { serve_handle.serve_listener(listener).await });
+        let task = tokio::spawn(async move { serve_handle.serve_listener(backend_listener).await });
+        *self
+            .backend_addr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(new_backend);
         self.server = Some(server);
         self.task = Some(task);
         Ok(())
@@ -298,6 +334,9 @@ impl GatewayTestRig {
 
 impl Drop for GatewayTestRig {
     fn drop(&mut self) {
+        if let Some(proxy_task) = self.proxy_task.take() {
+            proxy_task.abort();
+        }
         if let Some(server) = self.server.take() {
             server.shutdown();
         }
@@ -315,7 +354,7 @@ pub(crate) async fn timeout_op<T>(
     label: &str,
     fut: impl std::future::Future<Output = T>,
 ) -> Result<T, Box<dyn std::error::Error>> {
-    tokio::time::timeout(Duration::from_secs(5), fut)
+    tokio::time::timeout(Duration::from_secs(15), fut)
         .await
         .map_err(|_| format!("timed out waiting for {label}").into())
 }

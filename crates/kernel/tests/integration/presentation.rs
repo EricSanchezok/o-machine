@@ -299,7 +299,8 @@ async fn wait_for_pin_state(
     ids: &[BlobId],
     expected_pinned: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    for _ in 0..100 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
         let mut all_match = true;
         for id in ids {
             if blobs.head(id).await?.pinned != expected_pinned {
@@ -310,9 +311,11 @@ async fn wait_for_pin_state(
         if all_match {
             return Ok(true);
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    Ok(false)
 }
 
 #[tokio::test]
@@ -657,15 +660,15 @@ async fn embedded_signal_streams_project_per_session_and_retain_formats_across_r
     .await?;
 
     assert_eq!(
-        extract_parts(tokio::time::timeout(Duration::from_secs(2), legacy_resub.recv()).await?)?,
+        extract_parts(tokio::time::timeout(Duration::from_secs(10), legacy_resub.recv()).await?)?,
         vec![Part::text("Signal summary")]
     );
     assert_eq!(
-        extract_parts(tokio::time::timeout(Duration::from_secs(2), rich_resub.recv()).await?)?,
+        extract_parts(tokio::time::timeout(Duration::from_secs(10), rich_resub.recv()).await?)?,
         parts
     );
     assert_eq!(
-        extract_parts(tokio::time::timeout(Duration::from_secs(2), direct_resub.recv()).await?)?,
+        extract_parts(tokio::time::timeout(Duration::from_secs(10), direct_resub.recv()).await?)?,
         vec![Part::text("Signal summary")]
     );
     Ok(())

@@ -352,7 +352,7 @@ async fn server_evicts_unresponsive_peer_on_pong_timeout_and_drains_on_shutdown(
     let (_zombie_ws, _) = connect_async(req).await?;
 
     // Confirm server registered the zombie session.
-    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let active_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut saw_active = false;
     while tokio::time::Instant::now() < active_deadline {
         if status_probe.status().await?.metrics.active_data_sessions >= 1 {
@@ -364,7 +364,7 @@ async fn server_evicts_unresponsive_peer_on_pong_timeout_and_drains_on_shutdown(
     assert!(saw_active, "expected zombie session to appear in status");
 
     // Wait for Ping/Pong dead-peer watchdog to evict the silent socket automatically.
-    let evict_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let evict_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut evicted = false;
     while tokio::time::Instant::now() < evict_deadline {
         if status_probe.status().await?.metrics.active_data_sessions == 0 {

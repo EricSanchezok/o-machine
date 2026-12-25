@@ -18,8 +18,8 @@ use tokio::sync::Notify;
 
 use crate::TestResult;
 use crate::harness::{
-    HomieTestRig, ScriptedStep, call_turn, stage_and_wait_ready, text_turn, timeout_op,
-    wait_for_event,
+    HomieTestRig, ScriptedStep, call_turn, drain_buffered_events, stage_and_wait_ready, text_turn,
+    timeout_op, wait_for_event, wait_for_event_or_live,
 };
 
 /// Minimal valid 1x1 PNG header so `infer` detects `image/png`.
@@ -93,17 +93,19 @@ async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> Test
     );
 
     // Wait until the assistant reply arrives AND the Foreground turn finishes streaming.
-    wait_for_event(&mut rx, "assistant ChatChanged and turn end", |ev| {
-        matches!(
-            ev,
-            HomieEvent::ChatChanged(snap)
-                if snap.activity.active_count == 0
-                    && snap
-                        .messages
-                        .iter()
-                        .any(|m| m.role == ChatMessageRole::Assistant)
-        )
-    })
+    let reply_settled = |snap: &o_machine_homie_core::contract::ChatSnapshot| {
+        snap.activity.active_count == 0
+            && snap
+                .messages
+                .iter()
+                .any(|m| m.role == ChatMessageRole::Assistant)
+    };
+    wait_for_event_or_live(
+        &mut rx,
+        "assistant ChatChanged and turn end",
+        || reply_settled(&runtime.chat_snapshot()).then_some(()),
+        |ev| matches!(ev, HomieEvent::ChatChanged(ref snap) if reply_settled(snap)).then_some(()),
+    )
     .await?;
 
     let chat = runtime.chat_snapshot();
@@ -161,7 +163,7 @@ async fn send_multimodal_dedups_ack_presigns_blob_streams_and_searches() -> Test
 #[tokio::test]
 async fn cancel_turn_aborts_in_flight_foreground_oracle() -> TestResult {
     let rig = HomieTestRig::start().await?;
-    let (_dir, runtime, _rx) = rig.pair_fresh_homie("cancel-mac").await?;
+    let (_dir, runtime, mut rx) = rig.pair_fresh_homie("cancel-mac").await?;
 
     let started = Arc::new(Notify::new());
     rig.oracle.push(ScriptedStep::WaitUntilCancelled {
@@ -178,9 +180,34 @@ async fn cancel_turn_aborts_in_flight_foreground_oracle() -> TestResult {
         .await?;
 
     timeout_op("oracle start", started.notified()).await?;
+    // Ensure Homie has received `TrajectoryBound` before cancelling so the local cancel records
+    // the active turn ID and ignores any late in-flight `StreamFrame::Reasoning` deltas.
+    let is_processing = |snap: &o_machine_homie_core::contract::ChatSnapshot| {
+        snap.messages
+            .iter()
+            .any(|m| matches!(m.delivery, ChatDeliveryState::Processing { .. }))
+    };
+    wait_for_event_or_live(
+        &mut rx,
+        "turn bound before cancel",
+        || is_processing(&runtime.chat_snapshot()).then_some(()),
+        |ev| matches!(ev, HomieEvent::ChatChanged(ref snap) if is_processing(snap)).then_some(()),
+    )
+    .await?;
+
     runtime.cancel_turn(None).await?;
     timeout_op("oracle cancel", rig.oracle.cancelled.notified()).await?;
 
+    wait_for_event_or_live(
+        &mut rx,
+        "ChatChanged(active_count == 0) after cancel",
+        || (runtime.chat_snapshot().activity.active_count == 0).then_some(()),
+        |ev| {
+            matches!(ev, HomieEvent::ChatChanged(snap) if snap.activity.active_count == 0)
+                .then_some(())
+        },
+    )
+    .await?;
     assert_eq!(runtime.chat_snapshot().activity.active_count, 0);
     runtime.shutdown().await;
     Ok(())
@@ -212,8 +239,8 @@ async fn new_send_clears_stale_bubble_and_text_deltas_dedup_chat_and_avatar_even
         })
         .await?;
 
-    wait_for_turn_one_settled(&mut rx).await?;
-    while rx.try_recv().is_ok() {}
+    wait_for_turn_one_settled(&runtime, &mut rx).await?;
+    drain_buffered_events(&mut rx);
 
     let prev_cue_id = runtime.avatar_snapshot().cue.map_or(0, |c| c.id);
     let first_user_id = runtime
@@ -326,15 +353,7 @@ async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -
             reply_to: None,
         })
         .await?;
-    wait_for_event(&mut rx, "initial reply", |ev| {
-        matches!(
-            ev,
-            HomieEvent::ChatChanged(snap)
-                if snap.activity.active_count == 0
-                    && snap.messages.iter().any(|m| m.role == ChatMessageRole::Assistant)
-        )
-    })
-    .await?;
+    wait_for_turn_one_settled(&runtime, &mut rx).await?;
     assert!(!runtime.avatar_snapshot().bubbles.is_empty());
 
     // Activating Panel chat clears existing bubbles immediately and suppresses new ones while
@@ -343,7 +362,7 @@ async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -
     assert!(runtime.avatar_snapshot().bubbles.is_empty());
     assert_eq!(runtime.avatar_snapshot().unread_count, 0);
     // Drain any pre-suppression Turn 1 events still buffered in `rx` before asserting Turn 2.
-    while rx.try_recv().is_ok() {}
+    drain_buffered_events(&mut rx);
 
     let utf8_file = dir.path().join("中文报告.docx");
     std::fs::write(&utf8_file, b"PK\x03\x04\x14\x00\x00\x00\x00\x00test-docx")?;
@@ -366,34 +385,7 @@ async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -
         })
         .await?;
 
-    let mut saw_thinking_animation = false;
-    loop {
-        let ev = timeout_op("suppressed turn event", rx.recv()).await??;
-        match ev {
-            HomieEvent::AvatarChanged(intent) => {
-                if intent.phase == AvatarPhase::Thinking {
-                    saw_thinking_animation = true;
-                }
-                assert!(
-                    intent.bubbles.is_empty(),
-                    "pet bubbles must stay suppressed while Panel chat is active"
-                );
-                assert_eq!(intent.unread_count, 0);
-            }
-            HomieEvent::ChatChanged(snap)
-                if snap.activity.active_count == 0
-                    && snap
-                        .messages
-                        .iter()
-                        .filter(|m| m.role == ChatMessageRole::Assistant)
-                        .count()
-                        >= 2 =>
-            {
-                break;
-            }
-            _ => {}
-        }
-    }
+    let saw_thinking_animation = drain_suppressed_turn_two(&runtime, &mut rx).await?;
     assert!(saw_thinking_animation);
     let final_snap = runtime.chat_snapshot();
     assert!(final_snap.messages.iter().any(|m| {
@@ -517,15 +509,20 @@ async fn retry_keeps_the_failed_upload_id_and_reads_the_current_file_size() -> T
     assert_eq!(retried.upload_id, failed[0].upload_id);
     assert_eq!(retried.stage, BlobUploadStage::Preparing);
     assert!(runtime.retry_blob_upload(&retried.upload_id).is_err());
-    wait_for_event(&mut rx, "retried upload ready", |ev| {
-        matches!(
-            ev,
-            HomieEvent::BlobUploadsChanged(items)
-                if items
-                    .iter()
-                    .any(|it| it.upload_id == retried.upload_id && it.stage == BlobUploadStage::Ready)
-        )
-    })
+    let is_retried_ready = |items: &[o_machine_homie_core::contract::BlobUploadItem]| {
+        items
+            .iter()
+            .any(|it| it.upload_id == retried.upload_id && it.stage == BlobUploadStage::Ready)
+    };
+    wait_for_event_or_live(
+        &mut rx,
+        "retried upload ready",
+        || is_retried_ready(&runtime.blob_upload_snapshot()).then_some(()),
+        |ev| {
+            matches!(ev, HomieEvent::BlobUploadsChanged(ref items) if is_retried_ready(items))
+                .then_some(())
+        },
+    )
     .await?;
     let ready = runtime.blob_upload_snapshot();
     assert_eq!(ready.len(), 1);
@@ -806,15 +803,91 @@ async fn blob_download_dedup_and_native_cache_work_end_to_end() -> TestResult {
     Ok(())
 }
 
+async fn drain_suppressed_turn_two(
+    runtime: &o_machine_homie_core::HomieRuntime,
+    rx: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
+) -> TestResult<bool> {
+    let mut saw_thinking_animation = false;
+    let is_turn_two_done = |snap: &o_machine_homie_core::contract::ChatSnapshot| {
+        snap.activity.active_count == 0
+            && snap
+                .messages
+                .iter()
+                .filter(|m| m.role == ChatMessageRole::Assistant)
+                .count()
+                >= 2
+    };
+    loop {
+        let ev = match timeout_op("suppressed turn event", rx.recv()).await? {
+            Ok(ev) => ev,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                let avatar = runtime.avatar_snapshot();
+                assert!(
+                    avatar.bubbles.is_empty(),
+                    "pet bubbles must stay suppressed while Panel chat is active"
+                );
+                assert_eq!(avatar.unread_count, 0);
+                if avatar.phase == AvatarPhase::Thinking {
+                    saw_thinking_animation = true;
+                }
+                if is_turn_two_done(&runtime.chat_snapshot()) {
+                    break;
+                }
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        match ev {
+            HomieEvent::AvatarChanged(intent) => {
+                if intent.phase == AvatarPhase::Thinking {
+                    saw_thinking_animation = true;
+                }
+                assert!(
+                    intent.bubbles.is_empty(),
+                    "pet bubbles must stay suppressed while Panel chat is active"
+                );
+                assert_eq!(intent.unread_count, 0);
+            }
+            HomieEvent::ChatChanged(ref snap) if is_turn_two_done(snap) => break,
+            _ => {}
+        }
+    }
+    Ok(saw_thinking_animation)
+}
+
 async fn wait_for_turn_one_settled(
+    runtime: &o_machine_homie_core::HomieRuntime,
     rx: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
 ) -> TestResult {
     let mut chat_done = false;
+    let mut bubble_done = false;
     let mut celebrate_done = false;
-    while !chat_done || !celebrate_done {
+    while !chat_done || !bubble_done || !celebrate_done {
         let ev = match timeout_op("turn 1 settle", rx.recv()).await? {
             Ok(ev) => ev,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                let chat = runtime.chat_snapshot();
+                if chat.activity.active_count == 0
+                    && chat
+                        .messages
+                        .iter()
+                        .any(|m| m.role == ChatMessageRole::Assistant)
+                {
+                    chat_done = true;
+                }
+                let avatar = runtime.avatar_snapshot();
+                if !avatar.bubbles.is_empty() {
+                    bubble_done = true;
+                }
+                if avatar
+                    .cue
+                    .is_some_and(|c| c.kind == AvatarCueKind::Celebrate)
+                    && avatar.phase != AvatarPhase::Thinking
+                {
+                    celebrate_done = true;
+                }
+                continue;
+            }
             Err(err) => return Err(err.into()),
         };
         match ev {
@@ -827,13 +900,17 @@ async fn wait_for_turn_one_settled(
             {
                 chat_done = true;
             }
-            HomieEvent::AvatarChanged(intent)
+            HomieEvent::AvatarChanged(intent) => {
+                if !intent.bubbles.is_empty() {
+                    bubble_done = true;
+                }
                 if intent
                     .cue
                     .is_some_and(|c| c.kind == AvatarCueKind::Celebrate)
-                    && intent.phase != AvatarPhase::Thinking =>
-            {
-                celebrate_done = true;
+                    && intent.phase != AvatarPhase::Thinking
+                {
+                    celebrate_done = true;
+                }
             }
             _ => {}
         }

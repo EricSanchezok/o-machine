@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::{LocalStore, TestResult, database_path, layout};
+use super::{LocalStore, TestResult, assert_database_integrity, database_path, layout};
 use o_machine_roamie_core::storage::StorageError;
 use rusqlite::Connection;
 use std::fs;
@@ -31,8 +31,10 @@ fn upgrade_captures_uncheckpointed_writes_once() -> TestResult {
     let path = database_path(root.path());
     assert!(path.with_extension("sqlite3-wal").metadata()?.len() > 0);
     let directories = layout(root.path())?;
-    LocalStore::open(&directories)?.verify_integrity()?;
-    LocalStore::open(&directories)?.verify_integrity()?;
+    drop(LocalStore::open(&directories)?);
+    assert_database_integrity(root.path())?;
+    drop(LocalStore::open(&directories)?);
+    assert_database_integrity(root.path())?;
     assert_eq!(
         writer.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
         9
@@ -72,7 +74,8 @@ fn failed_ddl_rolls_back_the_whole_upgrade() -> TestResult {
             .exists([])?
     );
     original.execute_batch("DROP TABLE media_cache")?;
-    LocalStore::open(&layout(root.path())?)?.verify_integrity()?;
+    drop(LocalStore::open(&layout(root.path())?)?);
+    assert_database_integrity(root.path())?;
     Ok(())
 }
 
@@ -274,7 +277,7 @@ fn idle_maintenance_reclaims_a_bounded_batch_on_new_databases() -> TestResult {
     assert!(before > 256);
     let remaining = store.reclaim_unused_space()?;
     assert_eq!(before - remaining, 256);
-    store.verify_integrity()?;
+    assert_database_integrity(root.path())?;
     Ok(())
 }
 

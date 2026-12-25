@@ -372,6 +372,79 @@ impl RealtimeProvider for RecordingMockProvider {
     }
 }
 
+struct TrackedRealtimeHandler {
+    inner: Arc<RealtimeManager>,
+    handled_revocations: Arc<Mutex<Vec<(String, TokenRevocationReason)>>>,
+    revocation_notify: Arc<Notify>,
+}
+
+#[async_trait]
+impl sdk::ExtensionHandler for TrackedRealtimeHandler {
+    async fn on_registered(&self, epoch: u64, reconnected: bool) {
+        self.inner.on_registered(epoch, reconnected).await;
+    }
+
+    async fn on_disconnected(&self, will_retry: bool) {
+        self.inner.on_disconnected(will_retry).await;
+    }
+
+    async fn on_config_changed(&self, config: Arc<proto::ExtensionConfigSnapshot>) {
+        self.inner.on_config_changed(config).await;
+    }
+
+    async fn invoke_capability(
+        &self,
+        group: &str,
+        name: &str,
+        args: serde_json::Value,
+        ctx: sdk::ExtensionCallContext,
+    ) -> Result<proto::CapabilityOutput, sdk::ExtensionHandlerError> {
+        self.inner.invoke_capability(group, name, args, ctx).await
+    }
+
+    async fn invoke_hook(
+        &self,
+        hook_id: &str,
+        input: proto::hook::HookInput,
+        ctx: sdk::ExtensionCallContext,
+    ) -> Result<proto::hook::HookOutput, sdk::ExtensionHandlerError> {
+        self.inner.invoke_hook(hook_id, input, ctx).await
+    }
+
+    async fn on_signal(&self, signal: Signal, ctx: sdk::ExtensionSignalContext) {
+        let tracked = match &signal {
+            Signal::TokenRevoked {
+                token_id, reason, ..
+            } => Some((token_id.clone(), *reason)),
+            _ => None,
+        };
+        self.inner.on_signal(signal, ctx).await;
+        if let Some(entry) = tracked {
+            self.handled_revocations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(entry);
+            self.revocation_notify.notify_waiters();
+        }
+    }
+
+    async fn on_signal_lagged(&self, channel: proto::signal::SignalChannel, skipped: u64) {
+        self.inner.on_signal_lagged(channel, skipped).await;
+    }
+
+    async fn invoke_control(
+        &self,
+        namespace: &str,
+        action: &str,
+        payload: serde_json::Value,
+        ctx: sdk::ExtensionCallContext,
+    ) -> Result<serde_json::Value, sdk::ExtensionHandlerError> {
+        self.inner
+            .invoke_control(namespace, action, payload, ctx)
+            .await
+    }
+}
+
 pub(crate) struct RealtimeGatewayHarness {
     pub(crate) kernel: Arc<Kernel>,
     kernel_task: tokio::task::JoinHandle<()>,
@@ -381,6 +454,8 @@ pub(crate) struct RealtimeGatewayHarness {
     pub(crate) browser_ext: OMachineClient,
     pub(crate) manager: Arc<RealtimeManager>,
     pub(crate) mock_provider: Option<Arc<RecordingMockProvider>>,
+    handled_revocations: Arc<Mutex<Vec<(String, TokenRevocationReason)>>>,
+    revocation_notify: Arc<Notify>,
     ext_shutdown: CancelToken,
     ext_task: tokio::task::JoinHandle<()>,
     server: GatewayServer,
@@ -522,9 +597,15 @@ impl RealtimeGatewayHarness {
         let ext_client = ExtensionClient::connect(ext_omachine.clone(), registration);
         let ext_shutdown = CancelToken::new();
         let shutdown_bg = ext_shutdown.clone();
-        let mgr_bg = Arc::clone(&manager);
+        let handled_revocations = Arc::new(Mutex::new(Vec::new()));
+        let revocation_notify = Arc::new(Notify::new());
+        let tracked = Arc::new(TrackedRealtimeHandler {
+            inner: Arc::clone(&manager),
+            handled_revocations: Arc::clone(&handled_revocations),
+            revocation_notify: Arc::clone(&revocation_notify),
+        });
         let ext_task = tokio::spawn(async move {
-            ext_client.run(mgr_bg, shutdown_bg).await;
+            ext_client.run(tracked, shutdown_bg).await;
         });
 
         let reg_deadline = Instant::now() + Duration::from_secs(5);
@@ -555,11 +636,42 @@ impl RealtimeGatewayHarness {
             browser_ext,
             manager,
             mock_provider,
+            handled_revocations,
+            revocation_notify,
             ext_shutdown,
             ext_task,
             server,
             server_task,
         })
+    }
+
+    async fn wait_revocation_handled(
+        &self,
+        token_id: &str,
+        reason: TokenRevocationReason,
+    ) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let notified = self.revocation_notify.notified();
+                if self
+                    .handled_revocations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .any(|(id, r)| id == token_id && *r == reason)
+                {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "timed out waiting for oms-ext-realtime to process TokenRevoked({reason:?}) for '{token_id}'"
+            )
+        })?;
+        Ok(())
     }
 
     pub(crate) async fn shutdown(self) {
@@ -990,6 +1102,10 @@ async fn real_token_rotate_preserves_session_while_token_revoke_evicts_automatic
         saw_rotated_signal,
         "expected Signal::TokenRevoked(Rotated, has_other_active_tokens=true) on SignalTopic::Auth"
     );
+    // Fence on oms-ext-realtime finishing on_signal(TokenRevoked(Rotated)) before checking
+    // that no live participant eviction occurred.
+    h.wait_revocation_handled(&created.summary.id, TokenRevocationReason::Rotated)
+        .await?;
     let after_rotate = h
         .admin
         .realtime_session_get(&RealtimeSessionGetRequest {

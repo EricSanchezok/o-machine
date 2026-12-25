@@ -315,23 +315,29 @@ async fn speak_hands_free_utterance(
 }
 
 async fn wait_for_user_event_id(
+    runtime: &o_machine_roamie_ffi::RoamieRuntimeHandle,
     session: &o_machine_roamie_ffi::SessionHandle,
     local_id: &str,
 ) -> TestResult<u64> {
-    for _ in 0..100 {
-        let snap = session.snapshot().await?;
-        if let Some(msg) = snap
-            .chat
-            .messages
-            .iter()
-            .find(|m| m.local_message_id.as_deref() == Some(local_id))
-            && let Ok(event_id) = msg.event_id.parse::<u64>()
-        {
-            return Ok(event_id);
+    let subscription = runtime.subscribe();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            subscription.latest().await?;
+            let snap = session.snapshot().await?;
+            if let Some(msg) = snap
+                .chat
+                .messages
+                .iter()
+                .find(|m| m.local_message_id.as_deref() == Some(local_id))
+                && let Ok(event_id) = msg.event_id.parse::<u64>()
+            {
+                return Ok::<_, Box<dyn std::error::Error>>(event_id);
+            }
+            subscription.changed().await?;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    Err("user message did not sync".into())
+    })
+    .await
+    .map_err(|_| "user message did not sync")?
 }
 
 async fn append_reply_and_verify_playback_recovery(
@@ -453,7 +459,7 @@ async fn hands_free_ffi_binds_capture_classifies_playback_recovery_and_reports_o
             UtteranceOutcome::Enqueued
         );
 
-        let user_event_id = wait_for_user_event_id(&session, "2").await?;
+        let user_event_id = wait_for_user_event_id(&runtime, &session, "2").await?;
         append_reply_and_verify_playback_recovery(
             &admin,
             &session,

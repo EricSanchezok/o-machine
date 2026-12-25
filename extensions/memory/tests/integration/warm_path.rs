@@ -38,7 +38,7 @@ pub(crate) async fn next_ingested_signal(
     sub: &mut SignalSubscription,
     expected_stream: &str,
 ) -> Result<CustomSignal, Box<dyn Error>> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -628,7 +628,7 @@ async fn verify_bot_idle_burst_coalescing() -> TestResult {
     let h1 = MemoryE2eHarness::start_with_warm_observer(
         dir1.path(),
         auto_runtime_config(),
-        Some(Duration::from_millis(1_500)),
+        Some(Duration::from_secs(3)),
     )
     .await?;
     let mut sig_sub1 = h1
@@ -668,7 +668,7 @@ async fn verify_bot_idle_burst_coalescing() -> TestResult {
         .await?;
     let _ = h1.wait_bot_idle(&bot1.id, 1).await?;
 
-    // Second turn arrives immediately before the 1500ms debounce elapses -> slides deadline!
+    // Second turn arrives immediately before the 3s debounce elapses -> slides deadline!
     h1.oracle.push_turn(Vec::new());
     h1.kernel
         .bots()

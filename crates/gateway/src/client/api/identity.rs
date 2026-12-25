@@ -181,6 +181,7 @@ impl IdentityApi<'_> {
                 payload,
                 crate::client::ControlCallMeta::default(),
                 false,
+                self.0.config.request_timeout,
             )
             .await?;
         let payload = super::unwrap_control_response("identity.update_profile", resp)?;

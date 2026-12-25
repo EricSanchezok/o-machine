@@ -109,13 +109,26 @@ async fn retry_rechecks_the_wall_deadline_after_an_early_timer_wakeup() -> TestR
         .await?
         .ok_or("first submission")?;
 
-    // Let the explicit refusal travel back over loopback. Jump only Tokio's
-    // timers ahead of the UTC deadline, as when wall time goes backwards.
-    sleep(Duration::from_millis(150)).await;
+    // Wait until the explicit refusal has persisted its retry deadline before
+    // jumping only Tokio's timers ahead of the UTC deadline, as when wall time goes backwards.
+    let key = format!("devices.v1.{}", device.installation.fingerprint().encoded());
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(row) = app.driver.state().get(&key).await?
+                && serde_json::from_value::<Device>(row)?
+                    .due_at(first.delivery)
+                    .is_some()
+            {
+                return TestResult::Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
     tokio::time::pause();
     tokio::time::advance(Duration::from_millis(2100)).await;
     tokio::time::resume();
-    let retry = timeout(Duration::from_secs(5), app.received.recv())
+    let retry = timeout(Duration::from_secs(10), app.received.recv())
         .await?
         .ok_or("missing retry")?;
     assert_eq!(first.delivery, retry.delivery);

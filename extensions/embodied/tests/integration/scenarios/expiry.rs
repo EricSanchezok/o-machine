@@ -30,6 +30,24 @@ use crate::harness::coordination::simple_perception;
 
 use super::count_bot_text_events;
 
+fn directive_receipt_from_events(
+    events: &[proto::event::Event],
+    call_id: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    let text = events
+        .iter()
+        .find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id: cid,
+                parts,
+                is_error: false,
+            } if cid == call_id => parts.iter().find_map(Part::as_text),
+            _ => None,
+        })
+        .ok_or_else(|| format!("missing non-error CapabilityResult for '{call_id}'"))?;
+    Ok(serde_json::from_str(text)?)
+}
+
 /// Scenario 34: Explicit Brain stage directive (`ttl_secs`) expiring on a Body with
 /// `default_activity` MUST smoothly resume `default_activity` (never freezing the body) AND
 /// dispatch a non-halting `directive_expired` wakeup to the bound Brain Bot, while surfacing
@@ -117,8 +135,8 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
             cap_directive,
             json!({
                 "body_id": "ttl_bot",
-                "intent": "Stay inside shelter and sort chests for 1s stage.",
-                "ttl_secs": 1
+                "intent": "Stay inside shelter and sort chests for 3s stage.",
+                "ttl_secs": 3
             }),
         ),
     ]);
@@ -128,17 +146,23 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
         .spawn(
             &BotSender::Agent(Caller::Foreground),
             BotSpawnRequest::new("ttl-brain", "Test stage directive TTL wakeup")
-                .with_parts(vec![Part::text("Attach and run a 1s stage directive.")]),
+                .with_parts(vec![Part::text("Attach and run a 3s stage directive.")]),
         )
         .await?;
-    let _ = harness.wait_bot_idle(&bot.id).await?;
-    let _ = harness.oracle.take_seen();
+    let initial_events = harness.wait_bot_call_idle(&bot.id, "ttl_dir").await?;
 
-    let before_snap = harness.admin.embodied_session_inspect("ttl_bot").await?;
-    assert_eq!(before_snap.state, SessionState::CerebellumActive);
-    let stage_rev = before_snap.directive_revision;
+    // Capture installed state & revision directly from `ttl_dir`'s receipt so CI pauses
+    // can never shift `stage_rev` past expiry.
+    let receipt = directive_receipt_from_events(&initial_events, "ttl_dir")?;
+    assert_eq!(
+        serde_json::from_value::<SessionState>(receipt["state"].clone())?,
+        SessionState::CerebellumActive
+    );
+    let stage_rev = receipt["directive_revision"]
+        .as_u64()
+        .ok_or("missing directive_revision in ttl_dir receipt")?;
 
-    // Emit an active non-empty-options perception frame and wait for the 1s stage TTL timer to fire.
+    // Emit an active non-empty-options perception frame and wait for the 3s stage TTL timer to fire.
     body.send_perception(BodyPerceptionFrame {
         projection: Some(om_ext_embodied::BodyProjection {
             directive_revision: stage_rev,
@@ -183,7 +207,7 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
     // 1. Session must advance revision, stay CerebellumActive (smooth fallback to default_activity),
     //    and record the non-halting `directive_expired` escalation.
     assert!(
-        wait_until(Duration::from_secs(5), || async {
+        wait_until(Duration::from_secs(10), || async {
             harness
                 .admin
                 .embodied_session_inspect("ttl_bot")
@@ -200,7 +224,7 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
 
     // 2. Bound Brain Bot must wake up with a non-halting `directive_expired` [Body update].
     assert!(
-        wait_until(Duration::from_secs(5), || async {
+        wait_until(Duration::from_secs(10), || async {
             harness.bot_events(&bot.id).await.is_ok_and(|events| {
                 events.iter().any(|e| {
                     if let EventKind::User { parts } = &e.kind {
@@ -222,7 +246,19 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
         .await,
         "Brain Bot must receive non-halting directive_expired wakeup even when default_activity resumes"
     );
-    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            harness
+                .admin
+                .bots()
+                .get(&bot.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status == kernel::store::BotStatus::Idle)
+        })
+        .await
+    );
 
     // 3. BeforeInfer on the wakeup turn must expose `directive_mode=default`.
     let seen = harness.oracle.take_seen();
@@ -265,6 +301,11 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
         "empty-options Lobby frame must arrive before arming 1s lobby directive"
     );
 
+    let esc_before_lobby_expiry = harness
+        .admin
+        .embodied_session_inspect("ttl_bot")
+        .await?
+        .total_escalations;
     let cap_directive_again = encode_remote_capability_name(
         &harness.ext_source,
         DEFAULT_EMBODIED_GROUP,
@@ -276,7 +317,7 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
         json!({
             "body_id": "ttl_bot",
             "intent": "Stay offline in lobby until summoned.",
-            "ttl_secs": 1
+            "ttl_secs": 2
         }),
     )]);
     harness
@@ -285,21 +326,22 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
         .talk(
             &BotSender::Agent(Caller::Foreground),
             &bot.id,
-            vec![Part::text("Set a 1s lobby directive.")],
+            vec![Part::text("Set a 2s lobby directive.")],
             proto::event::Priority::Normal,
             None,
         )
         .await?;
-    let _ = harness.wait_bot_call_idle(&bot.id, "ttl_lobby_dir").await?;
+    let lobby_events = harness.wait_bot_call_idle(&bot.id, "ttl_lobby_dir").await?;
     let _ = harness.oracle.take_seen();
 
-    let lobby_snap = harness.admin.embodied_session_inspect("ttl_bot").await?;
-    let lobby_stage_rev = lobby_snap.directive_revision;
-    let esc_before_lobby_expiry = lobby_snap.total_escalations;
+    let lobby_receipt = directive_receipt_from_events(&lobby_events, "ttl_lobby_dir")?;
+    let lobby_stage_rev = lobby_receipt["directive_revision"]
+        .as_u64()
+        .ok_or("missing directive_revision in ttl_lobby_dir receipt")?;
 
-    // Wait directly for the 1s per-directive TTL timer to retire silently and publish default projection.
+    // Wait directly for the 2s per-directive TTL timer to retire silently and publish default projection.
     assert!(
-        wait_until(Duration::from_secs(5), || async {
+        wait_until(Duration::from_secs(10), || async {
             harness
                 .admin
                 .embodied_session_inspect("ttl_bot")
@@ -310,7 +352,7 @@ async fn scenario_34_stage_ttl_expiry_resumes_default_and_wakes_brain() -> TestR
         "expired directive on empty-options inactive body must still retire to default standby"
     );
     assert!(
-        wait_until(Duration::from_secs(5), || async {
+        wait_until(Duration::from_secs(10), || async {
             body.projection_contexts
                 .lock()
                 .await
@@ -440,7 +482,7 @@ async fn scenario_38_ttl_silence_brain_only_dialogue_watermark_ws_hardening_and_
 
     let body1 = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, make_body_hs()).await?;
     assert!(
-        wait_until(Duration::from_secs(3), || async {
+        wait_until(Duration::from_secs(10), || async {
             harness
                 .admin
                 .embodied_body_get("brain_only_body")
@@ -511,7 +553,7 @@ async fn scenario_38_ttl_silence_brain_only_dialogue_watermark_ws_hardening_and_
     let dyn_group = body_dynamic_group_name("brain_only_body");
     let cap_arm = encode_remote_capability_name(&harness.ext_source, &dyn_group, "arm_step");
 
-    // 1. Brain-only mode + complete perception silence: `ttl_secs: 1` MUST fire via the per-directive
+    // 1. Brain-only mode + complete perception silence: `ttl_secs: 2` MUST fire via the per-directive
     //    timer without receiving any perception frames!
     harness.oracle.push_turn(vec![
         CapabilityCall::new("b1", cap_attach, json!({ "body_id": "brain_only_body" })),
@@ -521,7 +563,7 @@ async fn scenario_38_ttl_silence_brain_only_dialogue_watermark_ws_hardening_and_
             json!({
                 "body_id": "brain_only_body",
                 "intent": "Timed brain-only phase",
-                "ttl_secs": 1
+                "ttl_secs": 2
             }),
         ),
     ]);
@@ -534,19 +576,24 @@ async fn scenario_38_ttl_silence_brain_only_dialogue_watermark_ws_hardening_and_
                 .with_parts(vec![Part::text("Attach and set timed directive.")]),
         )
         .await?;
-    let _ = harness.wait_bot_idle(&bot.id).await?;
+    let b2_events = harness.wait_bot_call_idle(&bot.id, "b2").await?;
 
-    let before_ttl = harness
-        .admin
-        .embodied_session_inspect("brain_only_body")
-        .await?;
-    assert_eq!(before_ttl.state, SessionState::ReadyIdle);
-    assert!(before_ttl.directive.is_some());
-    let ttl_rev = before_ttl.directive_revision;
+    let b2_receipt = directive_receipt_from_events(&b2_events, "b2")?;
+    assert_eq!(
+        serde_json::from_value::<SessionState>(b2_receipt["state"].clone())?,
+        SessionState::ReadyIdle
+    );
+    assert_eq!(
+        b2_receipt["directive_intent"].as_str(),
+        Some("Timed brain-only phase")
+    );
+    let ttl_rev = b2_receipt["directive_revision"]
+        .as_u64()
+        .ok_or("missing directive_revision in b2 receipt")?;
 
     // Wait with ZERO perceptions sent; timer must expire directive and wake Brain with `directive_expired`.
     assert!(
-        wait_until(Duration::from_secs(4), || async {
+        wait_until(Duration::from_secs(10), || async {
             harness
                 .admin
                 .embodied_session_inspect("brain_only_body")
@@ -560,7 +607,29 @@ async fn scenario_38_ttl_silence_brain_only_dialogue_watermark_ws_hardening_and_
         .await,
         "per-directive ttl_secs timer must fire during perception silence and Brain-only mode"
     );
-    let _ = harness.wait_bot_idle(&bot.id).await?;
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            count_bot_text_events(&harness, &bot.id, "code: directive_expired")
+                .await
+                .unwrap_or(0)
+                >= 1
+        })
+        .await,
+        "Brain Bot must receive directive_expired wakeup after Brain-only TTL expiry"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            harness
+                .admin
+                .bots()
+                .get(&bot.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status == kernel::store::BotStatus::Idle)
+        })
+        .await
+    );
 
     // 2. Dialogue watermark: two lock-serialized direct calls in ONE LLM step (zero BeforeInfer
     //    between them). Dialogue #55 arrives while call 1 is held on a deterministic tool barrier
@@ -694,7 +763,7 @@ async fn scenario_38_ttl_silence_brain_only_dialogue_watermark_ws_hardening_and_
     assert!(removed.removed);
 
     body.disconnect().await;
-    tokio::time::timeout(Duration::from_secs(4), harness.shutdown())
+    tokio::time::timeout(Duration::from_secs(10), harness.shutdown())
         .await
         .map_err(|_| "harness.shutdown hung on stalled reverse-WS handshake")?;
     Ok(())

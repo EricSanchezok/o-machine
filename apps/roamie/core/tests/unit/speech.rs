@@ -4,7 +4,7 @@
 
 use o_machine_roamie_core::{
     RoamieError,
-    runtime::{RuntimeError, split_for_reading},
+    runtime::{RuntimeError, append_part_text, split_for_reading},
 };
 use om_ext_speech::{ReadingMode, SpeechReader};
 
@@ -128,4 +128,23 @@ fn control_characters_are_stripped_so_every_part_stays_valid() -> Result<(), Run
         Err(RoamieError::EmptyMessage.into())
     );
     Ok(())
+}
+
+#[test]
+fn join_spacing_preserves_western_punctuation_and_unicode_letters() {
+    let join = |parts: &[&str]| {
+        let mut text = String::new();
+        for part in parts {
+            append_part_text(&mut text, part);
+        }
+        text
+    };
+    assert_eq!(join(&["Hello,", "café", "latte."]), "Hello, café latte.");
+    assert_eq!(join(&["Hello", ",", "world", "!"]), "Hello, world!");
+    assert_eq!(join(&["(", "quoted", ")"]), "(quoted)");
+    assert_eq!(
+        join(&["明天上午", "改到下午三点", "三点，meeting 42"]),
+        "明天上午改到下午三点三点，meeting 42"
+    );
+    assert_eq!(join(&["  ", "first", "\t", "second "]), "first second");
 }

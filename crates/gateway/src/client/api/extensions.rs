@@ -6,6 +6,8 @@
 //! host extension lifecycle, dependency graph, lockfile, trust ring, and declarative configuration
 //! sub-client.
 
+use std::time::Duration;
+
 use proto::{
     ExtensionConfigPatchRequest, ExtensionConfigPatchResult, ExtensionConfigSnapshot,
     ExtensionConfigTestResult, ExtensionConfigView, ExtensionDependencyGraphView, ExtensionDetail,
@@ -18,6 +20,10 @@ use serde_json::json;
 use super::{decode_field, decode_value};
 use crate::client::OMachineClient;
 use crate::error::{GatewayError, Result};
+
+/// Minimum HTTP deadline for `"ext.install"`, matching the server's 300s remote download
+/// budget plus archive extraction, verification, and supervisor startup headroom.
+const EXT_INSTALL_MIN_TIMEOUT: Duration = Duration::from_secs(360);
 
 /// Zero-cost borrowed sub-client for host-supervised extension RPCs (`ext.*`).
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +67,11 @@ impl ExtensionsApi<'_> {
         let body = serde_json::to_value(req).map_err(|err| {
             GatewayError::Codec(format!("serialize ExtensionInstallRequest failed: {err}"))
         })?;
-        let payload = self.0.control_ok("ext.install", body).await?;
+        let timeout = self.0.config.request_timeout.max(EXT_INSTALL_MIN_TIMEOUT);
+        let payload = self
+            .0
+            .control_ok_with_timeout("ext.install", body, timeout)
+            .await?;
         decode_value("ext.install", payload)
     }
 

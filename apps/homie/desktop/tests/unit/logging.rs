@@ -100,9 +100,17 @@ fn rolling_file_writer_creates_secure_dir_and_writes_redacted_daily_log() -> Tes
             log_files.push(path);
         }
     }
-    assert_eq!(log_files.len(), 1, "expected one daily rolling log file");
+    log_files.sort();
+    assert!(
+        (1..=2).contains(&log_files.len()),
+        "expected 1 (or 2 across UTC midnight rollover) daily rolling log file, got {}",
+        log_files.len()
+    );
 
-    let contents = std::fs::read_to_string(&log_files[0])?;
+    let mut contents = String::new();
+    for path in &log_files {
+        contents.push_str(&std::fs::read_to_string(path)?);
+    }
     assert!(contents.contains("boot ok"));
     assert!(!contents.contains("never_on_disk"));
     assert!(!contents.contains("raw_secret_xyz"));

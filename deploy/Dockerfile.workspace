@@ -14,9 +14,9 @@
 
 ARG RUST_VERSION=1.98
 ARG RUST_IMAGE=rust:${RUST_VERSION}-bookworm
-ARG DEBIAN_IMAGE=debian:bookworm-slim
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.13
-ARG NODE_IMAGE=node:22-bookworm-slim
+ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af
+ARG NODE_IMAGE=node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
 FROM ${RUST_IMAGE} AS builder
 
@@ -37,8 +37,8 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
 FROM ${UV_IMAGE} AS uv-bin
 FROM ${NODE_IMAGE} AS node-bin
 
-# ── Target `slim`: minimal shell & search sidecar ──────────────────────────
-FROM ${DEBIAN_IMAGE} AS slim
+# ── Shared immutable OS foundation for `slim` and `runtime` ────────────────
+FROM ${DEBIAN_IMAGE} AS slim-base
 
 ARG APT_MIRROR=
 
@@ -62,8 +62,6 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
     && install -d -m 0750 -o 10001 -g 10001 /workspace \
     && install -d -m 0700 -o 10001 -g 10001 /var/tmp/om-spool /var/tmp/om-spool/.bin /var/lib/om-workspace /var/lib/om-workspace/skills
 
-COPY --from=builder /usr/local/bin/oms-ext-workspace /usr/local/bin/oms-ext-workspace
-
 ENV OMACHINE_WORKSPACE_DIR=/workspace \
     OMACHINE_WORKSPACE_SPOOL_DIR=/var/tmp/om-spool \
     OMACHINE_WORKSPACE_SKILLS_DIR=/var/lib/om-workspace/skills \
@@ -75,15 +73,19 @@ USER 10001:10001
 WORKDIR /workspace
 VOLUME ["/workspace"]
 STOPSIGNAL SIGTERM
-
-# Build-time ABI & non-root smoke check across amd64/arm64 (inherited by `runtime`).
-RUN /usr/local/bin/oms-ext-workspace --version
-
 ENTRYPOINT ["/usr/local/bin/oms-ext-workspace"]
 CMD ["serve"]
 
-# ── Target `runtime` (default): standard developer & personal-agent image ──
-FROM slim AS runtime
+# ── Target `slim`: minimal shell & search sidecar ──────────────────────────
+FROM slim-base AS slim
+
+COPY --from=builder /usr/local/bin/oms-ext-workspace /usr/local/bin/oms-ext-workspace
+
+# Build-time ABI & non-root smoke check across amd64/arm64.
+RUN /usr/local/bin/oms-ext-workspace --version
+
+# ── Shared immutable dev toolchain foundation for `runtime` ────────────────
+FROM slim-base AS runtime-base
 
 USER root
 
@@ -104,8 +106,16 @@ ENV UV_PYTHON_PREFERENCE=system
 
 USER 10001:10001
 
-# Build-time ABI & non-root smoke check across amd64/arm64.
+# Build-time ABI & non-root smoke check across amd64/arm64 for immutable toolchain layers.
 RUN node --version && npm --version && npx --version \
     && uv --version && uvx --version && python3 --version \
     && rg --version && fd --version && jq --version \
     && sqlite3 --version && tmux -V
+
+# ── Target `runtime` (default): standard developer & personal-agent image ──
+FROM runtime-base AS runtime
+
+COPY --from=builder /usr/local/bin/oms-ext-workspace /usr/local/bin/oms-ext-workspace
+
+# Build-time ABI & non-root smoke check across amd64/arm64.
+RUN /usr/local/bin/oms-ext-workspace --version

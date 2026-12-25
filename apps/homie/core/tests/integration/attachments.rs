@@ -13,7 +13,10 @@ use proto::event::{BlobData, Part};
 
 use crate::{
     TestResult,
-    harness::{HomieTestRig, ScriptedStep, text_turn, wait_for_connected, wait_for_event},
+    harness::{
+        HomieTestRig, ScriptedStep, advance_past_epoch_ms, now_epoch_ms, text_turn,
+        wait_for_connected, wait_for_event,
+    },
 };
 
 async fn append(rig: &HomieTestRig, channel: &str, parts: Vec<Part>) -> TestResult<u64> {
@@ -185,7 +188,8 @@ async fn reconnect_revokes_cached_native_files_and_pending_draft_actions() -> Te
             limit: Some(1),
         })
         .await?;
-    let old_url = runtime.presign_blob(&sign).await?.presigned_url;
+    let old_presign = runtime.presign_blob(&sign).await?;
+    let old_presign_ms = now_epoch_ms();
     let mut events = rx.resubscribe();
     let reconnect = runtime.reconnect_machine()?;
     assert_ne!(sign.session, reconnect.session);
@@ -201,7 +205,10 @@ async fn reconnect_revokes_cached_native_files_and_pending_draft_actions() -> Te
     }).await?;
     wait_for_connected(&runtime, &mut rx).await?;
     sign.session = reconnect.session;
-    assert_ne!(runtime.presign_blob(&sign).await?.presigned_url, old_url);
+    advance_past_epoch_ms(old_presign_ms).await;
+    let refreshed = runtime.presign_blob(&sign).await?;
+    assert!(refreshed.expires_at_ms > old_presign.expires_at_ms);
+    assert_ne!(refreshed.presigned_url, old_presign.presigned_url);
     assert!(runtime.chat_attachments(&query).await.is_err());
     assert!(runtime.stage_history_attachment(reference).await.is_err());
     assert!(runtime.chat_attachment_source(reference).await.is_err());

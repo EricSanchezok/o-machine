@@ -30,6 +30,9 @@ jobs:
   workflow-lint:
     name: Workflow & Release Lint
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       docker_changed: ${{ steps.changes.outputs.docker_changed }}
     steps:
@@ -80,8 +83,8 @@ jobs:
             echo "docker_changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if gh pr view "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --json files --jq '.files[].path' \
-            | grep -Eq '^deploy/Dockerfile\.'; then
+          CHANGED_FILES="$(gh api --paginate "/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[].filename')"
+          if grep -Eq '^deploy/Dockerfile\.' <<< "${CHANGED_FILES}"; then
             echo "docker_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "docker_changed=false" >> "$GITHUB_OUTPUT"
@@ -102,6 +105,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Check formatting
@@ -147,6 +151,7 @@ jobs:
         with:
           workspaces: apps/homie
           prefix-key: v1-homie-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Prepare placeholder web dist directory for Tauri build context
@@ -195,6 +200,7 @@ jobs:
         with:
           workspaces: apps/roamie
           prefix-key: v1-roamie-ci
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Check Roamie Rust formatting
@@ -247,6 +253,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+      - name: Compute lowercase GHCR repository
+        id: meta
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
+        run: |
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${OWNER_LOWER}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Validate Dockerfile build (no push)
@@ -258,5 +272,4 @@ jobs:
           platforms: linux/amd64
           push: false
           provenance: false
-          cache-from: type=gha,scope=ci-docker-${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=ci-docker-${{ matrix.name }}
+          cache-from: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache-amd64

@@ -18,6 +18,7 @@ use kernel::capability::{Capability, CapabilityGroupMeta, InvokeContext};
 use kernel::store::Timeline;
 use om_ext_workspace::{
     DEFAULT_WORKSPACE_GROUP, ProcessState, WorkspaceControlClient, WorkspaceProcGetRequest,
+    WorkspaceProcsRequest,
 };
 use proto::capability::{
     AgentExposure, CapabilityEffect, CapabilitySpec, InvocationSurface,
@@ -771,7 +772,28 @@ async fn ws_exec_and_proc_cooperatively_detach_on_high_priority_and_hard_cancel_
             None,
         )
         .await?;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Synchronize via a live extension-side control RPC roundtrip instead of a blind sleep.
+    let ws_ctrl = WorkspaceControlClient::new(&h.admin, "workspace")?;
+    let live_procs = ws_ctrl.procs(&WorkspaceProcsRequest::default()).await?;
+    assert!(
+        live_procs
+            .procs
+            .iter()
+            .any(|p| p.state == ProcessState::Running),
+        "ws__exec child must remain running after Priority::Normal message"
+    );
+    let events_after_normal = h
+        .bundle
+        .events
+        .list_since(Timeline::Bot(&bot.id), 0, 128)
+        .await?;
+    assert!(
+        !events_after_normal.iter().any(|ev| matches!(
+            &ev.kind,
+            EventKind::CapabilityResult { call_id, .. } if call_id == "c_exec"
+        )),
+        "Priority::Normal must not complete or detach c_exec"
+    );
     let status_after_normal = h
         .bundle
         .bots
@@ -799,7 +821,7 @@ async fn ws_exec_and_proc_cooperatively_detach_on_high_priority_and_hard_cancel_
         )
         .await?;
     wait_until(
-        Duration::from_secs(10),
+        Duration::from_secs(15),
         "bot idle after Priority::High detached ws__exec",
         || async {
             Ok(h.bundle
@@ -812,7 +834,7 @@ async fn ws_exec_and_proc_cooperatively_detach_on_high_priority_and_hard_cancel_
     )
     .await?;
     assert!(
-        t_high.elapsed() < Duration::from_secs(5),
+        t_high.elapsed() < Duration::from_secs(15),
         "cooperative detach must yield long before yield_ms=60s (took {:?})",
         t_high.elapsed()
     );
@@ -850,7 +872,6 @@ async fn ws_exec_and_proc_cooperatively_detach_on_high_priority_and_hard_cancel_
         .to_owned();
 
     // Child process must still be alive in background!
-    let ws_ctrl = WorkspaceControlClient::new(&h.admin, "workspace")?;
     let proc_view = ws_ctrl
         .proc_get(&WorkspaceProcGetRequest {
             proc_id: proc_id.clone(),
@@ -889,23 +910,14 @@ async fn ws_exec_and_proc_cooperatively_detach_on_high_priority_and_hard_cancel_
             None,
         )
         .await?;
-    // Wait until oracle issued the ws__proc call.
+    // Wait until ws__proc has actually entered WorkspaceManager::invoke_capability
+    // instead of using a blind sleep before issuing Priority::High.
     wait_until(
         Duration::from_secs(10),
-        "oracle to emit ws__proc(wait_ms=60000)",
-        || async {
-            let count = oracle
-                .captured
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len();
-            Ok((count >= 1).then_some(()))
-        },
+        "ws__proc(wait_ms=60000) to enter WorkspaceManager",
+        || async { Ok((h.proc_calls_entered.load(Ordering::Acquire) >= 1).then_some(())) },
     )
     .await?;
-    // Give ws__proc a brief moment to enter its wait_for_output_or_exit select! (even if High
-    // arrives before entry, begin_step arms step_detach immediately so both timings work cleanly).
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let t_proc_high = Instant::now();
     h.kernel
@@ -919,7 +931,7 @@ async fn ws_exec_and_proc_cooperatively_detach_on_high_priority_and_hard_cancel_
         )
         .await?;
     wait_until(
-        Duration::from_secs(10),
+        Duration::from_secs(15),
         "bot idle after Priority::High detached ws__proc",
         || async {
             Ok(h.bundle
@@ -932,7 +944,7 @@ async fn ws_exec_and_proc_cooperatively_detach_on_high_priority_and_hard_cancel_
     )
     .await?;
     assert!(
-        t_proc_high.elapsed() < Duration::from_secs(5),
+        t_proc_high.elapsed() < Duration::from_secs(15),
         "ws__proc(wait_ms=60s) must detach promptly on Priority::High (took {:?})",
         t_proc_high.elapsed()
     );

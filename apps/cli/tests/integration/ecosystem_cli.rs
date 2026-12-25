@@ -16,7 +16,6 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -90,7 +89,7 @@ impl AutoExtConnector {
                         active_conn = Some(conn);
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
             }
         });
         Ok(Self { task })
@@ -107,9 +106,13 @@ fn bundler_script_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/build-extension-bundle.mjs")
 }
 
-fn run_node_bundler(args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+async fn run_node_bundler(args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
     let script = bundler_script_path();
-    let out = Command::new("node").arg(&script).args(args).output()?;
+    let out = tokio::process::Command::new("node")
+        .arg(&script)
+        .args(args)
+        .output()
+        .await?;
     if !out.status.success() {
         return Err(format!(
             "build-extension-bundle.mjs {:?} failed (code {:?}):\nstdout: {}\nstderr: {}",
@@ -178,13 +181,13 @@ cli_command = "bin/om-{name}"
     let daemon_script = format!(
         "#!/bin/sh\n\
          set -eu\n\
+         trap 'exit 0' TERM INT\n\
          mkdir -p '{hdir}'\n\
          printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > '{hdir}/endpoint.txt.tmp'\n\
          mv '{hdir}/endpoint.txt.tmp' '{hdir}/endpoint.txt'\n\
          printf '%s' \"$OMACHINE_EXT_TOKEN\" > '{hdir}/token.txt.tmp'\n\
          mv '{hdir}/token.txt.tmp' '{hdir}/token.txt'\n\
-         trap 'exit 0' TERM INT\n\
-         while true; do sleep 1; done\n"
+         while true; do sleep 60 >/dev/null 2>&1 & wait $! || true; done\n"
     );
     fs::write(&daemon_bin, daemon_script)?;
     fs::set_permissions(&daemon_bin, fs::Permissions::from_mode(0o755))?;
@@ -247,7 +250,7 @@ async fn spawn_static_dir_server(
                     return;
                 }
                 let file_path = root.join(req_path);
-                let Ok(body) = fs::read(&file_path) else {
+                let Ok(body) = tokio::fs::read(&file_path).await else {
                     let _ = sock
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await;
@@ -329,14 +332,38 @@ async fn run_om(cli_dir: &Path, args: &[&str]) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+async fn wait_for_running(admin: &OMachineClient, id: &str) -> TestResult {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let detail = admin.extensions().get(id).await?;
+        if matches!(
+            detail.summary.management,
+            proto::ExtensionManagement::Supervised {
+                state: ExtensionRuntimeState::Running,
+                ..
+            }
+        ) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for '{id}' to reach Running, last management={:?}",
+                detail.summary.management
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_bundler_ed25519_keygen_pack_index_verifies_end_to_end_in_rust_cli_and_server()
 -> TestResult {
     let tmp = TempDir::new("node-interop")?;
     let h_base = tmp.0.join("h-base");
     let h_app = tmp.0.join("h-app");
-    let _c_base = AutoExtConnector::spawn(h_base.clone(), "base")?;
-    let _c_app = AutoExtConnector::spawn(h_app.clone(), "app")?;
+    let c_base = AutoExtConnector::spawn(h_base.clone(), "base")?;
+    let c_app = AutoExtConnector::spawn(h_app.clone(), "app")?;
     let (public_key, reg_addr, reg_task) =
         build_node_interop_registry(&tmp.0, &h_base, &h_app, &tmp.0.join("cli-dump.txt")).await?;
     let registry_url = format!("http://{reg_addr}/registry.json");
@@ -362,14 +389,7 @@ async fn node_bundler_ed25519_keygen_pack_index_verifies_end_to_end_in_rust_cli_
     let list = admin.extensions().list().await?;
     assert!(list.iter().any(|e| e.id.as_str() == "base"));
     assert!(list.iter().any(|e| e.id.as_str() == "app"));
-    let app_detail = admin.extensions().get("app").await?;
-    assert!(matches!(
-        app_detail.summary.management,
-        proto::ExtensionManagement::Supervised {
-            state: ExtensionRuntimeState::Running,
-            ..
-        }
-    ));
+    wait_for_running(&admin, "app").await?;
 
     let cache = ExtensionCliCache::from_layout(&ClientLayout::new(&cli_dir));
     let scope = binding_scope_key(Some(daemon.machine_id()));
@@ -405,7 +425,8 @@ async fn node_bundler_ed25519_keygen_pack_index_verifies_end_to_end_in_rust_cli_
         "node-rel-v1",
         "--signing-key",
         &tmp.0.join("release.seed").to_string_lossy(),
-    ])?;
+    ])
+    .await?;
     assert!(
         run_om(
             &cli_dir,
@@ -416,6 +437,7 @@ async fn node_bundler_ed25519_keygen_pack_index_verifies_end_to_end_in_rust_cli_
         "replaying validly signed older registry sequence 6 < 7 must be rejected"
     );
 
+    drop((c_base, c_app));
     daemon.shutdown().await?;
     reg_task.abort();
     Ok(())
@@ -436,7 +458,8 @@ async fn build_node_interop_registry(
         "--out-seed",
         &seed_file.to_string_lossy(),
         "--json",
-    ])?;
+    ])
+    .await?;
     let public_key = serde_json::from_str::<serde_json::Value>(&keygen_out)?["public_key"]
         .as_str()
         .ok_or("missing public_key from node keygen")?
@@ -464,7 +487,8 @@ async fn build_node_interop_registry(
             &bin.to_string_lossy(),
             "--out-dir",
             &dist_dir.to_string_lossy(),
-        ])?;
+        ])
+        .await?;
     }
     let reg_out = dist_dir.join("registry.json");
     let _ = run_node_bundler(&[
@@ -479,19 +503,20 @@ async fn build_node_interop_registry(
         "node-rel-v1",
         "--signing-key",
         &seed_file.to_string_lossy(),
-    ])?;
+    ])
+    .await?;
     let (addr, task) = spawn_static_dir_server(dist_dir).await?;
     Ok((public_key, addr, task))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn om_ext_as_instance_env_dispatch_tree_rollback_and_lock_sync_prune() -> TestResult {
     let tmp = TempDir::new("cli-lock")?;
     let dump = tmp.0.join("cli-dump.txt");
     let h_gpu = tmp.0.join("h-gpu");
     let h_stray = tmp.0.join("h-stray");
-    let _c_gpu = AutoExtConnector::spawn(h_gpu.clone(), "base-gpu")?;
-    let _c_stray = AutoExtConnector::spawn(h_stray.clone(), "stray")?;
+    let c_gpu = AutoExtConnector::spawn(h_gpu.clone(), "base-gpu")?;
+    let c_stray = AutoExtConnector::spawn(h_stray.clone(), "stray")?;
 
     let (public_key, reg_addr, reg_task) =
         build_lock_sync_registry(&tmp.0, &h_gpu, &h_stray, &dump).await?;
@@ -503,8 +528,16 @@ async fn om_ext_as_instance_env_dispatch_tree_rollback_and_lock_sync_prune() -> 
     let lock_path = tmp.0.join("exported.lock");
     verify_primary_as_rollback_and_export(&cli_dir, &admin1, &registry_url, &dump, &lock_path)
         .await?;
-    verify_replica_lock_sync_prune(&tmp.0, &cli_dir, &public_key, &registry_url, &lock_path)
-        .await?;
+    verify_replica_lock_sync_prune(
+        &tmp.0,
+        &cli_dir,
+        &public_key,
+        &registry_url,
+        &lock_path,
+        c_gpu,
+        c_stray,
+    )
+    .await?;
 
     daemon1.shutdown().await?;
     reg_task.abort();
@@ -638,6 +671,8 @@ async fn verify_replica_lock_sync_prune(
     public_key: &str,
     registry_url: &str,
     lock_path: &Path,
+    c_gpu: AutoExtConnector,
+    c_stray: AutoExtConnector,
 ) -> TestResult {
     let (daemon2, admin2) = start_server_and_pair(root.join("s2"), cli_dir, "replica").await?;
     trust_key_on(cli_dir, "replica", "lock-rel-v1", public_key).await?;
@@ -680,6 +715,7 @@ async fn verify_replica_lock_sync_prune(
     );
     assert_eq!(replica_exts[0].id.as_str(), "base-gpu");
     assert_eq!(replica_exts[0].version.as_deref(), Some("0.1.0"));
+    drop((c_gpu, c_stray));
     daemon2.shutdown().await?;
     Ok(())
 }
@@ -699,7 +735,8 @@ async fn build_lock_sync_registry(
         "--out-seed",
         &seed_file.to_string_lossy(),
         "--json",
-    ])?;
+    ])
+    .await?;
     let public_key = serde_json::from_str::<serde_json::Value>(&keygen_out)?["public_key"]
         .as_str()
         .ok_or("missing public_key")?
@@ -723,7 +760,8 @@ async fn build_lock_sync_registry(
             &bin.to_string_lossy(),
             "--out-dir",
             &dist_dir.to_string_lossy(),
-        ])?;
+        ])
+        .await?;
     }
     let reg_out = dist_dir.join("registry.json");
     let _ = run_node_bundler(&[
@@ -738,7 +776,8 @@ async fn build_lock_sync_registry(
         "lock-rel-v1",
         "--signing-key",
         &seed_file.to_string_lossy(),
-    ])?;
+    ])
+    .await?;
     let (addr, task) = spawn_static_dir_server(dist_dir).await?;
     Ok((public_key, addr, task))
 }

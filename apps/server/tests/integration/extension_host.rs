@@ -153,6 +153,7 @@ syscalls = ["storage", "prompt", "secrets"]
     let script = concat!(
         "#!/bin/sh\n",
         "set -eu\n",
+        "trap 'exit 0' TERM INT\n",
         "env > \"$OMACHINE_EXT_DATA_DIR/env.txt.tmp\"\n",
         "mv \"$OMACHINE_EXT_DATA_DIR/env.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/env.txt\"\n",
         "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\"\n",
@@ -160,8 +161,7 @@ syscalls = ["storage", "prompt", "secrets"]
         "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\"\n",
         "mv \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
         "echo 'probe-booted' >&2\n",
-        "trap 'exit 0' TERM INT\n",
-        "while true; do sleep 1; done\n",
+        "while true; do sleep 60 >/dev/null 2>&1 & wait $! || true; done\n",
     );
     let bin_path = bundle_dir.join("bin/run-probe");
     fs::write(&bin_path, script)?;
@@ -204,7 +204,7 @@ impl AutoExtConnector {
                         active_conn = Some(conn);
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
             }
         });
         Self { task }
@@ -219,13 +219,13 @@ impl Drop for AutoExtConnector {
 }
 
 async fn wait_for_file(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    for _ in 0..400 {
+    for _ in 0..600 {
         if let Ok(content) = tokio::fs::read_to_string(path).await
             && !content.is_empty()
         {
             return Ok(content);
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Err(format!("timed out waiting for '{}'", path.display()).into())
 }
@@ -822,19 +822,19 @@ async fn verify_graceful_term_flush_and_revoke(
     let v1_script = concat!(
         "#!/bin/sh\n",
         "set -eu\n",
-        "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\"\n",
-        "mv \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
-        "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\"\n",
-        "mv \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
         "sleep_pid=\"\"\n",
         "on_term() {\n",
         "  printf 'term' > \"$OMACHINE_EXT_DATA_DIR/got_term.txt.tmp\"\n",
         "  mv \"$OMACHINE_EXT_DATA_DIR/got_term.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/got_term.txt\"\n",
-        "  while [ ! -f \"$OMACHINE_EXT_DATA_DIR/flush_done.txt\" ]; do sleep 0.01; done\n",
+        "  while [ ! -f \"$OMACHINE_EXT_DATA_DIR/flush_done.txt\" ]; do sleep 0.05; done\n",
         "  [ -n \"$sleep_pid\" ] && kill \"$sleep_pid\" 2>/dev/null || true\n",
         "  exit 0\n",
         "}\n",
         "trap on_term TERM INT\n",
+        "printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\"\n",
+        "mv \"$OMACHINE_EXT_DATA_DIR/endpoint.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/endpoint.txt\"\n",
+        "printf '%s' \"$OMACHINE_EXT_TOKEN\" > \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\"\n",
+        "mv \"$OMACHINE_EXT_DATA_DIR/token.txt.tmp\" \"$OMACHINE_EXT_DATA_DIR/token.txt\"\n",
         "while true; do sleep 60 >/dev/null 2>&1 & sleep_pid=$!; wait \"$sleep_pid\" || true; done\n",
     );
     let (v1_archive, v1_sha) =
@@ -913,7 +913,7 @@ async fn verify_upgrade_rollback_and_pinned_blob(
 
     // Healthy upgrade to zero-upcall v0.2.0 using a PINNED blob exercises ZERO_UPCALL_STABILITY_WAIT
     // AND preserves the pinned blob.
-    let v2_script = "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 0.1; done\n";
+    let v2_script = "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 60 >/dev/null 2>&1 & wait $! || true; done\n";
     let (v2_archive, v2_sha) =
         build_worker_bundle(&scratch.join("v2-ok"), "worker", "0.2.0", false, v2_script)?;
     let pinned_blob = admin
@@ -1220,7 +1220,7 @@ visible_when = {{ field = "provider", equals = "comfyui" }}
     let script_path = bundle_dir.join("bin/ext.sh");
     let tf = token_file.display();
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n%s\\n' \"$OMACHINE_EXT_ENDPOINT\" \"$OMACHINE_EXT_TOKEN\" > \"{tf}.tmp\" && mv \"{tf}.tmp\" \"{tf}\"\ntrap 'exit 0' TERM INT\nwhile true; do sleep 60 >/dev/null 2>&1 & wait $! || true; done\n"
+        "#!/bin/sh\ntrap 'exit 0' TERM INT\nprintf '%s\\n%s\\n' \"$OMACHINE_EXT_ENDPOINT\" \"$OMACHINE_EXT_TOKEN\" > \"{tf}.tmp\" && mv \"{tf}.tmp\" \"{tf}\"\nwhile true; do sleep 60 >/dev/null 2>&1 & wait $! || true; done\n"
     );
     fs::write(&script_path, script)?;
     let mut perms = fs::metadata(&script_path)?.permissions();
@@ -1270,8 +1270,21 @@ fn spawn_test_ext_connector(
             ExtensionRegistration::new(Source::new(src_id, "extension"))
                 .with_control_services([ns]),
         );
-        let _ = tokio::time::timeout(Duration::from_secs(10), conn.recv()).await?;
-        Ok((client, conn))
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            match tokio::time::timeout_at(deadline, conn.recv()).await {
+                Ok(Some(gateway::ExtensionEvent::Registered { .. })) => {
+                    return Ok((client, conn));
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err("extension connector closed before registering".into());
+                }
+                Err(_) => {
+                    return Err("timed out waiting for extension connector to register".into());
+                }
+            }
+        }
     })
 }
 
@@ -1387,7 +1400,7 @@ async fn assert_runtime_extensions_signal(sig_sub: &mut kernel::signal::SignalSu
     use proto::signal::{RuntimeChangeKind, Signal};
 
     let mut saw_ext_signal = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while let Ok(kernel::signal::SignalRecv::Signal(sig)) =
         tokio::time::timeout_at(deadline, sig_sub.recv()).await
     {

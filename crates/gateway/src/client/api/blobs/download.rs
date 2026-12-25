@@ -30,7 +30,7 @@ const MAX_BODY_RETRIES: usize = 2;
 pub(super) const MAX_TRANSFER: Duration = Duration::from_secs(3600);
 const MIN_BYTES_PER_SECOND: u64 = 16 * 1024;
 
-fn transfer_budget(idle: Duration, bytes: u64) -> Duration {
+pub(super) fn transfer_budget(idle: Duration, bytes: u64) -> Duration {
     idle.saturating_add(Duration::from_secs(bytes.div_ceil(MIN_BYTES_PER_SECOND)))
         .min(MAX_TRANSFER)
 }
@@ -277,7 +277,12 @@ impl BlobsApi<'_> {
                     }
                     let response = self
                         .0
-                        .open_authenticated_http(&base, request, MAX_TRANSFER)
+                        .open_authenticated_http(
+                            &base,
+                            request,
+                            self.0.config.request_timeout,
+                            MAX_TRANSFER,
+                        )
                         .await?;
                     if !response.status.is_success() {
                         let data = timeout(

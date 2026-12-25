@@ -3,9 +3,10 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { resolveAndroidArchitectures } from "../mobile/plugins/android-architectures.cjs";
 import android from "../mobile/plugins/android-build.json" with { type: "json" };
 import {
   buildLibrary, capture, generateBindings, libraryName, readIosDeploymentTarget, run,
@@ -21,6 +22,8 @@ if (positionals.length > 1 || !["host", "ios", "android"].includes(platform)) {
   throw new Error("Expected host, ios or android");
 }
 const destination = resolve(values["out-dir"] ?? join(workspace, "target", "native", platform));
+const androidArchitectures =
+  platform === "android" ? resolveAndroidArchitectures(process.env) : [];
 
 function buildApple(bindings, scratch) {
   const headers = join(scratch, "headers");
@@ -47,7 +50,8 @@ function buildApple(bindings, scratch) {
 
 function buildAndroid() {
   const jni = join(destination, "jniLibs");
-  const targets = android.architectures.flatMap((abi) => ["-t", abi]);
+  rmSync(jni, { recursive: true, force: true });
+  const targets = androidArchitectures.flatMap((abi) => ["-t", abi]);
   run("cargo", ["ndk", ...targets, "--platform", String(android.minSdkVersion), "-o", jni,
     "build", "--locked", "--release", "--lib", "-p", "o-machine-roamie-ffi"]);
   const metadata = JSON.parse(capture("cargo", ["metadata", "--locked", "--format-version", "1",

@@ -48,8 +48,8 @@ pub use blob::{
 };
 pub use bot::{
     BotThreadState, LABEL_WORKSPACE_ID, LABEL_WORKSPACE_NODE, compute_bot_policy_patch,
-    extract_project_ref, format_tool_args_json, format_tool_output, merge_orphan_process_into_live,
-    parse_profile_json, project_bot_timeline, strip_bot_attribution, summarize_tool_args,
+    extract_project_ref, format_tool_args_json, format_tool_output, parse_profile_json,
+    project_bot_timeline, strip_bot_attribution, summarize_tool_args,
 };
 pub use chat::{
     ChatState, classify_message_origin, detect_attachment_mime, extract_bubble_preview,

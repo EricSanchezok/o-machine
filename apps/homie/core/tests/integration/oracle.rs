@@ -103,6 +103,7 @@ async fn oracle_snapshot_patches_defaults_resets_route_and_syncs_on_runtime_sign
     let rig = HomieTestRig::start().await?;
     let route_reset_called = attach_mock_oracle_control(&rig)?;
     let (_dir, runtime, mut rx) = rig.pair_fresh_homie("oracle-mac").await?;
+    rig.wait_for_signal_subscribed().await?;
     let admin = rig.admin_client()?;
 
     // 1. Initial snapshot returns live kernel defaults, providers, routes, and exposed models.

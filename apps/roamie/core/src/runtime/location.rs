@@ -298,6 +298,7 @@ impl SessionHandle {
             if interactive_foreground(&self.runtime.status()) != Some(&self.id) {
                 return;
             }
+            let seen_runtime = signals.runtime_seq();
             match self
                 .control_for(RequestClass::Location, |client| async {
                     Ok(phone.poll(client).await)
@@ -322,7 +323,6 @@ impl SessionHandle {
                     last_not_interactive = None;
                     let delay = error_backoff(error, error_attempts);
                     error_attempts = error_attempts.saturating_add(1);
-                    let seen_runtime = signals.runtime_seq();
                     tokio::select! {
                         biased;
                         () = signals.wait_runtime_after(seen_runtime) => {

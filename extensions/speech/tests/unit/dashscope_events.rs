@@ -2,11 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#[allow(dead_code)]
 #[path = "../../src/providers/dashscope/events.rs"]
 mod events;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use events::{AudioEvents, MAX_EVENT_BYTES, MAX_STREAM_BYTES};
+use events::{AudioEvents, MAX_EVENT_BYTES};
 use om_ext_speech::wave::InvalidWave;
 
 const RECORD: &[u8] = b"data: {\"output\":{\"audio\":{\"data\":\"AQIDBA==\"}}}\r\n\r\n";
@@ -65,7 +66,6 @@ fn missing_stop_invalid_payloads_and_post_stop_data_are_rejected() {
     let mut full = vec![0; super::wave::MAX_PLAYBACK_BYTES - 1];
     let mut decoder = AudioEvents::default();
     assert!(decoder.push(RECORD, &mut full).is_err());
-    assert!(MAX_STREAM_BYTES > RECORD.len());
 
     // Cumulative decoded size remains bounded even when the caller drains emitted PCM.
     let chunk = format!(

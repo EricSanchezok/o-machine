@@ -14,7 +14,7 @@ use proto::permissions::{SyscallScope, UpcallKind};
 use tempfile::TempDir;
 
 use crate::TestResult;
-use crate::harness::{HomieTestRig, wait_for_connected, wait_for_event};
+use crate::harness::{HomieTestRig, wait_for_connected, wait_for_event_or_live};
 
 #[tokio::test]
 async fn configure_workspace_reports_missing_binary_without_minting_orphan_token() -> TestResult {
@@ -142,25 +142,21 @@ async fn sidecar_mints_least_privilege_token_and_reports_early_exit_diagnostic()
     // Even though the failing sidecar exits with status 0, Homie's exit watcher must catch the
     // unexpected termination, prefer the panic stderr line over the trailing 'stopped cleanly'
     // line, update workspace_snapshot() to Error, and emit WorkspaceChanged.
-    let err_state = {
-        let current = runtime.workspace_snapshot();
-        if current.status == LocalWorkspaceStatus::Error {
-            current
-        } else {
-            let ev = wait_for_event(&mut rx, "WorkspaceChanged(Error)", |ev| {
-                matches!(
-                    ev,
-                    HomieEvent::WorkspaceChanged(state)
-                        if state.status == LocalWorkspaceStatus::Error
-                )
-            })
-            .await?;
-            match ev {
-                HomieEvent::WorkspaceChanged(state) => state,
-                _ => return Err("unexpected event variant".into()),
+    let err_state = wait_for_event_or_live(
+        &mut rx,
+        "WorkspaceChanged(Error)",
+        || {
+            let current = runtime.workspace_snapshot();
+            (current.status == LocalWorkspaceStatus::Error).then_some(current)
+        },
+        |ev| match ev {
+            HomieEvent::WorkspaceChanged(state) if state.status == LocalWorkspaceStatus::Error => {
+                Some(state)
             }
-        }
-    };
+            _ => None,
+        },
+    )
+    .await?;
 
     let msg = err_state.last_error.as_deref().unwrap_or_default();
     assert!(
@@ -189,7 +185,7 @@ async fn user_selected_workspace_dir_preserves_existing_permissions() -> TestRes
     fs::set_permissions(&user_dir, fs::Permissions::from_mode(0o755))?;
 
     let fake_bin = dir.path().join("fake-oms-ext-workspace");
-    fs::write(&fake_bin, "#!/bin/sh\nsleep 10\n")?;
+    fs::write(&fake_bin, "#!/bin/sh\nexec sleep 10\n")?;
     fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755))?;
 
     let runtime = HomieRuntime::with_options(HomieLayout::new(&homie_dir), Some(fake_bin), None);

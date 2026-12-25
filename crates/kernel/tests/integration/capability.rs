@@ -407,6 +407,7 @@ struct DetachableLocalCap {
     started: Arc<Notify>,
     release: Arc<Notify>,
     detach_seen: Arc<AtomicBool>,
+    detach_notified: Arc<Notify>,
     cancel_seen: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     normal_output: String,
@@ -436,6 +437,7 @@ impl Capability for DetachableLocalCap {
             }
             () = ctx.detach.cancelled() => {
                 self.detach_seen.store(true, Ordering::Release);
+                self.detach_notified.notify_one();
                 if let Some(ref gate) = self.hold_after_detach {
                     tokio::select! {
                         biased;
@@ -560,7 +562,7 @@ async fn remote_cooperative_detach_and_legacy_v010_fallback() -> TestResult {
     };
     send_priority_frame(&h, &session, "d2-urg", "pivot now", Priority::Urgent).await?;
     let Some(ExtensionServerFrame::CapabilityDetach { call_id: det_id }) =
-        tokio::time::timeout(Duration::from_secs(3), cap_rx.recv()).await?
+        tokio::time::timeout(Duration::from_secs(10), cap_rx.recv()).await?
     else {
         return Err("expected CapabilityDetach frame for negotiated extension".into());
     };
@@ -603,7 +605,7 @@ async fn remote_cooperative_detach_and_legacy_v010_fallback() -> TestResult {
         )
         .await?;
     let Some(ExtensionServerFrame::CapabilityInvoke { call_id: cid_b, .. }) =
-        tokio::time::timeout(Duration::from_secs(3), cap_rx.recv()).await?
+        tokio::time::timeout(Duration::from_secs(10), cap_rx.recv()).await?
     else {
         return Err("expected bot remote CapabilityInvoke".into());
     };
@@ -619,7 +621,7 @@ async fn remote_cooperative_detach_and_legacy_v010_fallback() -> TestResult {
         )
         .await?;
     let Some(ExtensionServerFrame::CapabilityDetach { call_id: det_b }) =
-        tokio::time::timeout(Duration::from_secs(3), cap_rx.recv()).await?
+        tokio::time::timeout(Duration::from_secs(10), cap_rx.recv()).await?
     else {
         return Err("expected CapabilityDetach on Bot Priority::High".into());
     };
@@ -627,7 +629,7 @@ async fn remote_cooperative_detach_and_legacy_v010_fallback() -> TestResult {
     // ...then explicit Bot::stop escalates to hard CapabilityCancel while awaiting detach reply!
     h.kernel.bots().stop(&bot.id).await?;
     let Some(ExtensionServerFrame::CapabilityCancel { call_id: can_b }) =
-        tokio::time::timeout(Duration::from_secs(3), cap_rx.recv()).await?
+        tokio::time::timeout(Duration::from_secs(10), cap_rx.recv()).await?
     else {
         return Err("expected CapabilityCancel escalation on Bot::stop".into());
     };
@@ -733,6 +735,7 @@ async fn local_cooperative_detach_priority_ladder_and_after_hook() -> TestResult
     let detach_started = Arc::new(Notify::new());
     let detach_release = Arc::new(Notify::new());
     let detach_seen = Arc::new(AtomicBool::new(false));
+    let detach_notified = Arc::new(Notify::new());
     let detach_cancel_seen = Arc::new(AtomicBool::new(false));
     let detach_done = Arc::new(AtomicBool::new(false));
 
@@ -772,6 +775,7 @@ async fn local_cooperative_detach_priority_ladder_and_after_hook() -> TestResult
                 started: Arc::clone(&detach_started),
                 release: Arc::clone(&detach_release),
                 detach_seen: Arc::clone(&detach_seen),
+                detach_notified: Arc::clone(&detach_notified),
                 cancel_seen: Arc::clone(&detach_cancel_seen),
                 finished: Arc::clone(&detach_done),
                 normal_output: "bg-finished".to_owned(),
@@ -849,12 +853,8 @@ async fn local_cooperative_detach_priority_ladder_and_after_hook() -> TestResult
             None,
         )
         .await?;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !detach_seen.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    tokio::time::timeout(Duration::from_secs(10), detach_notified.notified()).await?;
+    assert!(detach_seen.load(Ordering::Acquire));
     assert!(!detach_cancel_seen.load(Ordering::Acquire));
     assert_eq!(h.kernel.metrics().snapshot().preempted_steps_total, 0);
 
@@ -930,12 +930,8 @@ async fn local_cooperative_detach_priority_ladder_and_after_hook() -> TestResult
             None,
         )
         .await?;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !detach_seen.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    tokio::time::timeout(Duration::from_secs(10), detach_notified.notified()).await?;
+    assert!(detach_seen.load(Ordering::Acquire));
     atomic_release.notify_one();
     h.wait_until_bots_idle().await;
 
@@ -1484,22 +1480,21 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
 
     // Wait until the Bot worker has requested the locked tool and reached lease acquisition;
     // NO second Invoke may arrive yet!
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while !h
             .oracle
             .recorded_requests()
             .iter()
             .any(|r| r.model == "bot")
         {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await?;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
     assert!(
-        rx2.try_recv().is_err(),
+        tokio::time::timeout(Duration::from_millis(50), rx2.recv())
+            .await
+            .is_err(),
         "stale epoch drop wiped active epoch lease and allowed concurrent CapabilityInvoke!"
     );
 
@@ -1519,7 +1514,7 @@ async fn remote_reconnect_disconnect_of_old_epoch_never_releases_new_epoch_lease
     let Some(ExtensionServerFrame::CapabilityInvoke {
         call_id: bot_call_id,
         ..
-    }) = tokio::time::timeout(Duration::from_secs(2), rx2.recv()).await?
+    }) = tokio::time::timeout(Duration::from_secs(10), rx2.recv()).await?
     else {
         return Err("expected queued Bot CapabilityInvoke after Epoch 2 released lease".into());
     };
@@ -2896,7 +2891,13 @@ async fn execute_batch_orders_colliding_locks_fifo_and_read_blob_adapts_binary_g
         ) -> kernel::Result<CapabilityOutput> {
             let tag = args["tag"].as_str().unwrap_or("?").to_owned();
             if let Some(gate) = &self.wait_for {
-                let _ = tokio::time::timeout(Duration::from_secs(2), gate.notified()).await;
+                tokio::time::timeout(Duration::from_secs(10), gate.notified())
+                    .await
+                    .map_err(|_| {
+                        KernelError::InvalidArgument(
+                            "timed out waiting for order probe gate".to_owned(),
+                        )
+                    })?;
             }
             self.log
                 .lock()

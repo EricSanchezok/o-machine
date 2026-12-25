@@ -18,7 +18,7 @@ mod windows;
 
 pub use app::{
     ClientErrorRateLimiter, DesktopDragState, DesktopGeometryCache, PanelWindowController,
-    PetOverlayController, WindowBounds,
+    PetBubbleSyncAction, PetBubbleSyncInput, PetOverlayController, WindowBounds,
 };
 pub use gaze::next_gaze_poll_interval;
 pub use windows::validate_external_url;

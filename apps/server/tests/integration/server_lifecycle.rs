@@ -7,11 +7,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read as _, Write as _};
-use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use gateway::{CreatePairingRequest, GatewayError, OMachineClient, PairOptions};
@@ -379,11 +378,13 @@ async fn durable_sqlite_fs_persists_tokens_slots_blobs_and_blocks_duplicate_daem
     Ok(())
 }
 
-fn read_http_head(stream: &mut std::net::TcpStream) -> std::io::Result<Vec<u8>> {
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0_u8; 1024];
     while buf.len() < 8 * 1024 {
-        let n = stream.read(&mut chunk)?;
+        let n = stream.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
@@ -395,15 +396,41 @@ fn read_http_head(stream: &mut std::net::TcpStream) -> std::io::Result<Vec<u8>> 
     Ok(buf)
 }
 
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.0.take()
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_probe_resolves_0600_secrets_env_and_verifies_mock_upstream() -> TestResult {
-    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
 
-    let mock_handle = std::thread::spawn(move || -> Result<String, std::io::Error> {
-        let (mut stream, _) = listener.accept()?;
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-        let buf = read_http_head(&mut stream)?;
+    let mut mock_handle = AbortOnDrop::new(tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let buf = tokio::time::timeout(Duration::from_secs(15), read_http_head(&mut stream))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "mock read timeout")
+            })??;
         let req_text = String::from_utf8_lossy(&buf).into_owned();
         let body = concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -414,10 +441,10 @@ async fn config_probe_resolves_0600_secrets_env_and_verifies_mock_upstream() -> 
             body.len(),
             body
         );
-        stream.write_all(resp.as_bytes())?;
-        stream.flush()?;
-        Ok(req_text)
-    });
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await?;
+        Ok::<String, std::io::Error>(req_text)
+    }));
 
     let tmp = TempDir::new("probe")?;
     let layout = ServerLayout::new(&tmp.0);
@@ -456,14 +483,15 @@ async fn config_probe_resolves_0600_secrets_env_and_verifies_mock_upstream() -> 
             data_dir: tmp.0.clone(),
             config: None,
             model: None,
-            timeout_secs: 5,
+            timeout_secs: 15,
         }),
     })
     .await?;
 
-    let captured_req = mock_handle
-        .join()
-        .map_err(|_| "mock HTTP server thread panicked")??;
+    let handle = mock_handle.take().ok_or("missing mock HTTP server task")?;
+    let captured_req = tokio::time::timeout(Duration::from_secs(15), handle)
+        .await
+        .map_err(|_| "mock HTTP server task timed out")???;
     assert!(
         captured_req
             .to_ascii_lowercase()

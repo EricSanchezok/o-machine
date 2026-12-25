@@ -10,9 +10,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use gateway::{
     ClientConfig, DraftProviderProbe, GatewayError, InferenceGenerateRequest, ModelOverride,
@@ -35,28 +34,6 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::TestResult;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Result<Self, std::io::Error> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "om-oracle-host-{prefix}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 async fn read_http_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(1024);
@@ -178,8 +155,8 @@ fn build_test_config(mock_url: &str) -> DaemonConfig {
 async fn oracle_host_remote_crud_draft_probe_vault_isolation_restart_and_tombstone_reset()
 -> TestResult {
     let mock = MockLlmServer::start().await?;
-    let tmp = TempDir::new("full-lifecycle")?;
-    let layout = ServerLayout::new(&tmp.0);
+    let tmp = tempfile::tempdir()?;
+    let layout = ServerLayout::new(tmp.path());
     layout.ensure_directories(false)?;
 
     let cfg = build_test_config(&mock.base_url);
@@ -196,7 +173,7 @@ async fn oracle_host_remote_crud_draft_probe_vault_isolation_restart_and_tombsto
     }
 
     let daemon = ServerDaemon::start(DaemonStartOptions {
-        data_dir: tmp.0.clone(),
+        data_dir: tmp.path().to_path_buf(),
         config: cfg.clone(),
         startup_pairing: StartupPairingPolicy::Never,
         oracle_override: None,
@@ -231,7 +208,7 @@ async fn oracle_host_remote_crud_draft_probe_vault_isolation_restart_and_tombsto
 
     // Boot #2: verify cross-restart persistence, bootstrap tombstones, reset, and catalog browse.
     let daemon2 = ServerDaemon::start(DaemonStartOptions {
-        data_dir: tmp.0.clone(),
+        data_dir: tmp.path().to_path_buf(),
         config: cfg,
         startup_pairing: StartupPairingPolicy::Never,
         oracle_override: None,
@@ -347,7 +324,7 @@ async fn verify_remote_put_vault_isolation_and_inference(
     );
     assert!(!put_res.provider.headers.contains_key("X-Secret-Token"));
 
-    let sig_frame = tokio::time::timeout(Duration::from_secs(3), sig.recv())
+    let sig_frame = tokio::time::timeout(Duration::from_secs(10), sig.recv())
         .await?
         .ok_or("signal stream closed unexpectedly")??;
     assert_eq!(

@@ -4,6 +4,7 @@
 
 import type { ExpoConfig } from 'expo/config';
 import { version } from './package.json';
+import { resolveAndroidArchitectures } from './plugins/android-architectures.cjs';
 import androidBuild from './plugins/android-build.json';
 import usage from './plugins/ios/usage.json';
 import identity from './src/design/identity.json';
@@ -68,7 +69,7 @@ const config: ExpoConfig = {
       {
         android: {
           minSdkVersion: androidBuild.minSdkVersion,
-          buildArchs: androidBuild.architectures,
+          buildArchs: resolveAndroidArchitectures(),
           buildToolsVersion: androidBuild.buildToolsVersion,
           extraMavenRepos: [
             'https://raw.githubusercontent.com/rustls/rustls-platform-verifier/maven-archive/android-release-support/maven',

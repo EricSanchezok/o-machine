@@ -344,17 +344,19 @@ async fn single_target_retries_transient_429_and_503_and_fails_fast_on_oversized
         "p_quota",
         ProviderConfig::new(WireProtocol::OpenAiChat, quota_out.url(), None),
     );
-    let started = std::time::Instant::now();
-    let err = router
-        .infer(
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        router.infer(
             simple_infer_req("p_quota/m1", &ctx),
             &blobs,
             &cancel,
             &|_| {},
-        )
-        .await
-        .err()
-        .ok_or("expected RateLimited")?;
+        ),
+    )
+    .await
+    .map_err(|_| "oversized retry-after slept instead of failing fast")?
+    .err()
+    .ok_or("expected RateLimited")?;
     assert!(matches!(
         err,
         KernelError::Oracle {
@@ -364,10 +366,6 @@ async fn single_target_retries_transient_429_and_503_and_fails_fast_on_oversized
             ..
         }
     ));
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
-        "oversized retry-after should fail fast without sleeping"
-    );
     assert_eq!(quota_out.recorded().len(), 1);
     Ok(())
 }
@@ -379,7 +377,7 @@ async fn backoff_sleep_aborts_immediately_when_cancel_token_fires() -> TestResul
         MockResponse::json(
             429,
             r#"{"error":{"message":"wait"}}"#,
-            vec![("retry-after".to_owned(), "5".to_owned())],
+            vec![("retry-after".to_owned(), "60".to_owned())],
         )
         .with_after_write(Arc::clone(&sent_429)),
     ])
@@ -389,7 +387,7 @@ async fn backoff_sleep_aborts_immediately_when_cancel_token_fires() -> TestResul
             max_retries_per_target: 2,
             initial_delay_ms: 100,
             max_delay_ms: 5_000,
-            max_retry_after_ms: 10_000,
+            max_retry_after_ms: 120_000,
         },
         ..OracleConfig::default()
     };
@@ -406,17 +404,18 @@ async fn backoff_sleep_aborts_immediately_when_cancel_token_fires() -> TestResul
         sent_429.notified().await;
         cancel_bg.cancel();
     });
-    let started = std::time::Instant::now();
-    let cancelled = router
-        .infer(
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        router.infer(
             simple_infer_req("p_cancel/m1", &ctx),
             &blobs,
             &cancel_sleep,
             &|_| {},
-        )
-        .await;
+        ),
+    )
+    .await
+    .map_err(|_| "backoff sleep failed to abort on cancellation")?;
     assert!(matches!(cancelled, Err(KernelError::Cancelled)));
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(slow_retry.recorded().len(), 1);
     Ok(())
 }

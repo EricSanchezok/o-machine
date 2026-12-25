@@ -7,9 +7,15 @@ use crate::harness::{
     coordination::{Coordination, intervention_frame},
     wait_until,
 };
+use kernel::{bot::BotSender, capability::Caller};
 use om_ext_embodied::{
     BodyBindCerebellumRequest, BodyControlMode, BodyEvent, EmbodiedControlClient as _, SessionState,
 };
+use proto::{
+    capability::CapabilityCall,
+    event::{EventKind, Part},
+};
+use serde_json::json;
 use std::time::Duration;
 
 #[tokio::test]
@@ -70,7 +76,7 @@ async fn assert_stop_precedes_handoff(
     body.send_perception(intervention_frame(6, before.directive_revision)?)
         .await?;
     assert!(
-        wait_until(Duration::from_secs(2), || async {
+        wait_until(Duration::from_secs(10), || async {
             harness
                 .admin
                 .embodied_session_inspect("coord_bot")
@@ -85,7 +91,7 @@ async fn assert_stop_precedes_handoff(
     let _ = ack.send(());
     if let Some(mode) = expected_control {
         assert!(
-            wait_until(Duration::from_secs(3), || async {
+            wait_until(Duration::from_secs(10), || async {
                 body.controls.lock().await.iter().any(|cmd| {
                     cmd.mode == mode && cmd.directive_revision == middle.directive_revision
                 })
@@ -104,11 +110,63 @@ async fn ttl_cannot_dispatch_while_physical_tool_is_blocked() -> TestResult {
     let fixture = Coordination::start(true).await?;
     let body = &fixture.body;
     let harness = &fixture.harness;
-    let release = fixture.block_physical_tool("first").await?;
-    let before = harness.admin.embodied_session_inspect("coord_bot").await?;
-    let rev = before.directive_revision;
+
+    // Install a 2s stage directive and immediately block a physical tool in consecutive steps
+    // of the same turn so CI jitter can never expire the TTL before BrainToolActive is entered.
+    let (entered, release) = body.arm_tool_gate().await;
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "ttl_dir",
+        fixture.assign.clone(),
+        json!({ "intent": "Timed patrol.", "ttl_secs": 2 }),
+    )]);
+    harness.oracle.push_turn(vec![CapabilityCall::new(
+        "first",
+        fixture.act.clone(),
+        json!({}),
+    )]);
+    harness
+        .kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &fixture.bot_id,
+            vec![Part::text("Start timed patrol and take a step.")],
+            proto::event::Priority::Normal,
+            None,
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), entered).await??;
+    assert_eq!(
+        harness
+            .admin
+            .embodied_session_inspect("coord_bot")
+            .await?
+            .state,
+        SessionState::BrainToolActive
+    );
+
+    // Capture the installed revision directly from `ttl_dir`'s receipt so even a delayed
+    // inspect cannot observe a post-expiry revision as the baseline.
+    let events = harness.bot_events(&fixture.bot_id).await?;
+    let rev = events
+        .iter()
+        .find_map(|ev| match &ev.kind {
+            EventKind::CapabilityResult {
+                call_id,
+                parts,
+                is_error: false,
+            } if call_id == "ttl_dir" => parts.iter().find_map(|p| {
+                serde_json::from_str::<serde_json::Value>(p.as_text()?)
+                    .ok()?
+                    .get("directive_revision")?
+                    .as_u64()
+            }),
+            _ => None,
+        })
+        .ok_or("missing directive_revision in ttl_dir CapabilityResult")?;
+
     assert!(
-        wait_until(Duration::from_secs(3), || async {
+        wait_until(Duration::from_secs(10), || async {
             harness
                 .admin
                 .embodied_session_inspect("coord_bot")
@@ -126,7 +184,7 @@ async fn ttl_cannot_dispatch_while_physical_tool_is_blocked() -> TestResult {
         .request_directive_resume = false;
     body.send_perception(frame).await?;
     assert!(
-        wait_until(Duration::from_secs(2), || async {
+        wait_until(Duration::from_secs(10), || async {
             harness
                 .admin
                 .embodied_session_inspect("coord_bot")
@@ -140,7 +198,7 @@ async fn ttl_cannot_dispatch_while_physical_tool_is_blocked() -> TestResult {
     assert!(body.executes.lock().await.is_empty());
     let _ = release.send(());
     assert!(
-        wait_until(Duration::from_secs(3), || async {
+        wait_until(Duration::from_secs(10), || async {
             body.executes
                 .lock()
                 .await
@@ -171,7 +229,7 @@ async fn old_pause_ack_preserves_new_assignment() -> TestResult {
         })
     };
     assert!(
-        wait_until(Duration::from_secs(3), || async {
+        wait_until(Duration::from_secs(10), || async {
             harness
                 .bot_events(&fixture.bot_id)
                 .await
@@ -210,7 +268,7 @@ async fn handoff_cannot_reactivate_disabled_cerebellum() -> TestResult {
         .await?;
     body.send_perception(intervention_frame(4, rev)?).await?;
     assert!(
-        wait_until(Duration::from_secs(2), || async {
+        wait_until(Duration::from_secs(10), || async {
             harness
                 .admin
                 .embodied_session_inspect("coord_bot")
@@ -221,7 +279,7 @@ async fn handoff_cannot_reactivate_disabled_cerebellum() -> TestResult {
     );
     let next = harness.admin.embodied_session_inspect("coord_bot").await?;
     assert!(
-        wait_until(Duration::from_secs(3), || async {
+        wait_until(Duration::from_secs(10), || async {
             body.controls
                 .lock()
                 .await

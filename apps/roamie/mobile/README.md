@@ -213,7 +213,7 @@ adb -s "$serial" shell am instrument -w -e class dev.omachine.roamie.bridge.Repl
 
 ### Standalone Android verification
 
-Run `npm run build:apk` here from a POSIX shell with Java 17, Node 22 and `ANDROID_HOME` set. This command finishes both Rust libraries and the matching UniFFI bindings before generating the Android project, assembling the release variant and verifying the APK. The [Android build settings](plugins/android-build.json) keep Expo and cargo-ndk on the same supported architectures. The same file defines the minimum Android version, required permissions and [permission exclusions](https://docs.expo.dev/guides/permissions/). Override the NDK location with `ANDROID_NDK_HOME` if necessary.
+Run `npm run build:apk` here from a POSIX shell with Java 17, Node 22 and `ANDROID_HOME` set. This command finishes both Rust libraries and the matching UniFFI bindings before generating the Android project, assembling the release variant and verifying the APK. The [Android build settings](plugins/android-build.json) keep Expo and cargo-ndk on the same supported architectures. Set `OMACHINE_ROAMIE_ANDROID_ABI` to one supported ABI (for example `arm64-v8a`) to scope `ffi:build`, Expo `buildArchs` and `verify:apk` to a single-ABI release APK. The same file defines the minimum Android version, required permissions and [permission exclusions](https://docs.expo.dev/guides/permissions/). Override the NDK location with `ANDROID_NDK_HOME` if necessary.
 
 If Gradle reports Java heap exhaustion in `packageRelease` after the native build, retry the packaging step with a larger per-build heap on a machine with sufficient memory.
 

@@ -5,7 +5,7 @@
 use std::io::Cursor;
 
 use bytes::Bytes;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ImageEncoder as _, ImageReader, Rgba, RgbaImage};
 use o_machine_homie_core::runtime::{
     MAX_CLIENT_IMAGE_EDGE_PX, TARGET_CLIENT_IMAGE_BYTES, is_compressible_raster_mime,
@@ -16,11 +16,21 @@ use crate::TestResult;
 
 fn encode_synthetic_rgba_png(width: u32, height: u32, transparent_corner: bool) -> Vec<u8> {
     let mut img = RgbaImage::new(width, height);
+    let mut state: u32 = 0x9E37_79B9;
     for (x, y, px) in img.enumerate_pixels_mut() {
-        let r = u8::try_from((x.wrapping_mul(37) ^ y.wrapping_mul(17)) % 256).unwrap_or(0);
-        let g =
-            u8::try_from((x.wrapping_mul(13).wrapping_add(y.wrapping_mul(29))) % 256).unwrap_or(0);
-        let b = u8::try_from((x.wrapping_add(y.wrapping_mul(53))) % 256).unwrap_or(0);
+        // Low-frequency smooth color blocks with mild per-pixel jitter stay above 1 MiB as fast
+        // PNG while compressing well below half size as JPEG.
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let jitter = u8::try_from((state >> 24) & 0x3F).unwrap_or(0);
+        let r = u8::try_from((x / 4 + y / 4) % 192)
+            .unwrap_or(0)
+            .saturating_add(jitter);
+        let g = u8::try_from((x / 3 + y / 5) % 192)
+            .unwrap_or(0)
+            .saturating_add(jitter >> 1);
+        let b = u8::try_from((x / 5 + y / 3) % 192)
+            .unwrap_or(0)
+            .saturating_add(jitter >> 2);
         let a = if transparent_corner && x < 24 && y < 24 {
             0
         } else {
@@ -29,15 +39,16 @@ fn encode_synthetic_rgba_png(width: u32, height: u32, transparent_corner: bool) 
         *px = Rgba([r, g, b, a]);
     }
     let mut buf = Vec::new();
-    let encoder = PngEncoder::new(&mut buf);
+    let encoder =
+        PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::NoFilter);
     let _ = encoder.write_image(img.as_raw(), width, height, image::ExtendedColorType::Rgba8);
     buf
 }
 
 #[test]
 fn large_opaque_retina_png_downscales_to_jpeg_and_syncs_extension() -> TestResult {
-    // Noisy 2400x1600 opaque PNG exceeds 2048px long-edge and 1 MiB target.
-    let raw = encode_synthetic_rgba_png(2_400, 1_600, false);
+    // Minimal noisy opaque PNG exceeding 2048px long-edge and 1 MiB target.
+    let raw = encode_synthetic_rgba_png(2_100, 280, false);
     assert!(raw.len() > TARGET_CLIENT_IMAGE_BYTES);
 
     let prepared = optimize_image_for_upload(
@@ -75,17 +86,22 @@ fn small_upright_png_passes_through_losslessly_without_reencoding() {
 #[test]
 fn transparent_png_preserves_alpha_under_budget_and_falls_back_when_oversized() -> TestResult {
     // Modest transparent image exceeding 2048px compresses cleanly as resized PNG under 1 MiB.
-    let mut clean_alpha = RgbaImage::from_pixel(2_200, 400, Rgba([40, 120, 200, 255]));
-    for y in 0..40 {
-        for x in 0..40 {
+    let mut clean_alpha = RgbaImage::from_pixel(2_100, 64, Rgba([40, 120, 200, 255]));
+    for y in 0..24 {
+        for x in 0..24 {
             clean_alpha.put_pixel(x, y, Rgba([0, 0, 0, 0]));
         }
     }
     let mut small_alpha_png = Vec::new();
-    PngEncoder::new(&mut small_alpha_png).write_image(
+    PngEncoder::new_with_quality(
+        &mut small_alpha_png,
+        CompressionType::Fast,
+        FilterType::NoFilter,
+    )
+    .write_image(
         clean_alpha.as_raw(),
-        2_200,
-        400,
+        2_100,
+        64,
         image::ExtendedColorType::Rgba8,
     )?;
     let kept_png = optimize_image_for_upload(
@@ -98,9 +114,10 @@ fn transparent_png_preserves_alpha_under_budget_and_falls_back_when_oversized() 
     assert_eq!(kept_png.name.as_deref(), Some("badge.png"));
     assert!(kept_png.bytes.len() <= TARGET_CLIENT_IMAGE_BYTES);
 
-    // Noisy 2400x1600 window capture with transparent corners exceeds 1 MiB even as resized PNG,
-    // so it composites onto white and compresses to JPEG.
-    let huge_alpha = encode_synthetic_rgba_png(2_400, 1_600, true);
+    // Noisy transparent capture exceeding 1 MiB even as resized PNG composites onto white and
+    // compresses to JPEG.
+    let huge_alpha = encode_synthetic_rgba_png(2_100, 280, true);
+    assert!(huge_alpha.len() > TARGET_CLIENT_IMAGE_BYTES);
     let fallback_jpg = optimize_image_for_upload(
         Bytes::from(huge_alpha.clone()),
         "image/png",

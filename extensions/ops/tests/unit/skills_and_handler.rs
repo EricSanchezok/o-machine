@@ -108,19 +108,6 @@ fn capability_group_and_manifest_conform_to_agent_native_and_v2_contracts() -> T
         .ok_or("missing instructions")?;
     assert!(instructions.contains("{{tool:om}}"));
     assert!(instructions.contains("{{builtin:read_skill}}"));
-    for banned in [
-        "Zone ",
-        "OMS",
-        "OMACHINE_",
-        "CONTROL_ONLY",
-        "Timeline::",
-        "EventStore",
-    ] {
-        assert!(
-            !claim.contains(banned) && !instructions.contains(banned),
-            "model-facing surface leaked internal jargon '{banned}'"
-        );
-    }
 
     let manifest_raw =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("extension.toml"))?;

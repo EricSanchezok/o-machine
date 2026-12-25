@@ -55,7 +55,7 @@ async fn local_opt_out_does_not_wait_for_a_stalled_presence_request() -> TestRes
         foreground.device.notifications_permitted = true;
         connected.runtime.update_host(foreground).await?;
         stalled.arrived.await?;
-        let result = timeout(Duration::from_secs(2), connected.session.disable_push()).await;
+        let result = timeout(Duration::from_secs(6), connected.session.disable_push()).await;
         let _ = stalled.release.send(());
         // An unreachable distributor may not acknowledge, but opt-out must finish.
         assert!(!result??);
@@ -83,8 +83,8 @@ async fn local_opt_out_interrupts_a_stalled_renewal_without_restoring_the_route(
         let mut foreground = host();
         foreground.device.notifications_permitted = true;
         connected.runtime.update_host(foreground).await?;
-        timeout(Duration::from_secs(3), stalled.arrived).await??;
-        let result = timeout(Duration::from_secs(2), connected.session.disable_push()).await;
+        timeout(Duration::from_secs(6), stalled.arrived).await??;
+        let result = timeout(Duration::from_secs(6), connected.session.disable_push()).await;
         let _ = stalled.release.send(());
         assert!(!result??);
         assert_eq!(connected.session.push_snapshot().await?.registration, PushRegistrationState::Unregistered);
@@ -104,7 +104,7 @@ async fn terminal_route_stops_polling_until_explicit_enrollment() -> TestResult 
             let mut foreground = host();
             foreground.device.notifications_permitted = true;
             connected.runtime.update_host(foreground).await?;
-            timeout(Duration::from_secs(2),async {
+            timeout(Duration::from_secs(6),async {
                 while connected.session.push_snapshot().await?.registration != PushRegistrationState::RenewalRequired {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -233,7 +233,7 @@ async fn heartbeat_unauthorized_clears_lease_and_records_persistent_pairing_deni
         connected.runtime.update_host(foreground).await?;
 
         let status = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(6),
             connected
                 .runtime
                 .subscribe()

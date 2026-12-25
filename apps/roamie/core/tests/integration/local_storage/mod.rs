@@ -37,6 +37,14 @@ pub(super) fn database_path(root: &Path) -> PathBuf {
     root.join("data/roamie/roamie.sqlite3")
 }
 
+pub(super) fn assert_database_integrity(root: &Path) -> TestResult {
+    let db = rusqlite::Connection::open(database_path(root))?;
+    let check: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    assert_eq!(check, "ok");
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    Ok(())
+}
+
 fn identity(machine: u8) -> TestResult<SessionId> {
     Ok(SessionId {
         channel: ChannelIdentity {

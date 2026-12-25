@@ -466,7 +466,7 @@ async fn malformed_or_repeated_format_headers_select_text_without_changing_histo
         .timeline()
         .append(&append_request(parts.clone()))
         .await?;
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().no_proxy().build()?;
     for (advertisements, expected) in [
         (vec!["json-render,*"], &parts[..1]),
         (vec!["json-render", "chart"], &parts[..1]),

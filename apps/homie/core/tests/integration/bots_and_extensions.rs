@@ -22,12 +22,16 @@ use proto::wire::{ExtensionClientFrame, ExtensionRegistration, ExtensionServerFr
 use serde_json::json;
 
 use crate::TestResult;
-use crate::harness::{HomieTestRig, ScriptedStep, stage_and_wait_ready, text_turn, wait_for_event};
+use crate::harness::{
+    HomieTestRig, ScriptedStep, stage_and_wait_ready, text_turn, wait_for_event,
+    wait_for_event_or_live,
+};
 
 #[tokio::test]
 async fn bot_roster_receives_live_signals_and_supports_talk_stop_close() -> TestResult {
     let rig = HomieTestRig::start().await?;
     let (_dir, runtime, mut rx) = rig.pair_fresh_homie("bot-mac").await?;
+    rig.wait_for_signal_subscribed().await?;
     let admin = rig.admin_client()?;
 
     // Spawn an idle specialist Bot on oms -> Homie must receive live BotUpdated via WS /v1/signal.
@@ -36,13 +40,26 @@ async fn bot_roster_receives_live_signals_and_supports_talk_stop_close() -> Test
         .spawn(&BotSpawnRequest::new("researcher", "Deep web researcher"))
         .await?;
 
-    wait_for_event(&mut rx, "BotChanged after spawn", |ev| {
-        matches!(
-            ev,
-            HomieEvent::BotChanged(snap)
-                if snap.bots.iter().any(|b| b.id == spawned.id.as_str())
-        )
-    })
+    wait_for_event_or_live(
+        &mut rx,
+        "BotChanged after spawn",
+        || {
+            runtime
+                .bot_snapshot()
+                .bots
+                .iter()
+                .any(|b| b.id == spawned.id.as_str())
+                .then_some(())
+        },
+        |ev| {
+            matches!(
+                ev,
+                HomieEvent::BotChanged(snap)
+                    if snap.bots.iter().any(|b| b.id == spawned.id.as_str())
+            )
+            .then_some(())
+        },
+    )
     .await?;
 
     // Send an async task to the Bot through HomieRuntime::talk_bot.
@@ -169,8 +186,12 @@ async fn bot_spawn_streams_thread_auto_titles_patches_summarizes_and_archives_re
     assert_eq!(reopened.detail.status, BotRunState::Closed);
     assert!(reopened.messages.len() >= 2);
     assert_retained_bot_history(&runtime, &bot_id).await?;
+    let mut close_events = runtime.subscribe();
     assert!(runtime.open_bot(None).await?.is_none());
-    assert!(runtime.bot_thread_snapshot().is_none());
+    wait_for_event(&mut close_events, "BotThreadChanged(None)", |ev| {
+        matches!(ev, HomieEvent::BotThreadChanged(None))
+    })
+    .await?;
 
     let server_rec = admin
         .bots()
@@ -312,20 +333,25 @@ async fn spawn_mock_memory_extension(
 async fn universal_memory_extension_discovery_control_rpc_and_custom_signal() -> TestResult {
     let rig = HomieTestRig::start().await?;
     let (_dir, runtime, mut rx) = rig.pair_fresh_homie("ext-mac").await?;
+    rig.wait_for_signal_subscribed().await?;
     let (ext_client, ext_task) = spawn_mock_memory_extension(&rig).await?;
 
     // Wait for Homie to auto-discover `memory@1.0` & `signal:memory@1.0` via RuntimeChanged.
-    wait_for_event(&mut rx, "ExtensionChanged with memory@1.0", |ev| {
-        matches!(
-            ev,
-            HomieEvent::ExtensionChanged(snap)
-                if snap.control_services.iter().any(|s| s.namespace == "memory")
-                    && snap
-                        .declared_signals
-                        .iter()
-                        .any(|s| s.name == "memory.entry.created")
-        )
-    })
+    let has_memory = |snap: &o_machine_homie_core::contract::ExtensionsSnapshot| {
+        snap.control_services
+            .iter()
+            .any(|s| s.namespace == "memory")
+            && snap
+                .declared_signals
+                .iter()
+                .any(|s| s.name == "memory.entry.created")
+    };
+    wait_for_event_or_live(
+        &mut rx,
+        "ExtensionChanged with memory@1.0",
+        || has_memory(&runtime.extension_snapshot()).then_some(()),
+        |ev| matches!(ev, HomieEvent::ExtensionChanged(ref snap) if has_memory(snap)).then_some(()),
+    )
     .await?;
 
     let ext_snap = runtime.extension_snapshot();
@@ -366,20 +392,25 @@ async fn universal_memory_extension_discovery_control_rpc_and_custom_signal() ->
         .emit_simple("memory.entry.created", json!({ "entry_id": "mem-42" }))
         .await?;
 
-    let sig_ev = wait_for_event(&mut rx, "ExtensionSignal memory.entry.created", |ev| {
-        matches!(
-            ev,
-            HomieEvent::ExtensionSignal(sig) if sig.name == "memory.entry.created"
-        )
-    })
+    let sig = wait_for_event_or_live(
+        &mut rx,
+        "ExtensionSignal memory.entry.created",
+        || {
+            runtime
+                .extension_snapshot()
+                .recent_signals
+                .into_iter()
+                .find(|s| s.name == "memory.entry.created")
+        },
+        |ev| match ev {
+            HomieEvent::ExtensionSignal(sig) if sig.name == "memory.entry.created" => Some(sig),
+            _ => None,
+        },
+    )
     .await?;
 
-    if let HomieEvent::ExtensionSignal(sig) = sig_ev {
-        assert_eq!(sig.contract.as_deref(), Some("signal:memory@1.0"));
-        assert!(sig.payload_json.contains("mem-42"));
-    } else {
-        return Err("expected ExtensionSignal variant".into());
-    }
+    assert_eq!(sig.contract.as_deref(), Some("signal:memory@1.0"));
+    assert!(sig.payload_json.contains("mem-42"));
 
     assert!(
         runtime
@@ -429,7 +460,7 @@ async fn extension_control_call_rejects_kernel_namespaces() -> TestResult {
 #[tokio::test]
 async fn open_bot_rapid_switches_preserve_latest_selection() -> TestResult {
     let rig = HomieTestRig::start().await?;
-    let (_dir, runtime, _rx) = rig.pair_fresh_homie("bot-switch-mac").await?;
+    let (_dir, runtime, mut rx) = rig.pair_fresh_homie("bot-switch-mac").await?;
     let admin = rig.admin_client()?;
 
     let bot_a = admin
@@ -452,10 +483,15 @@ async fn open_bot_rapid_switches_preserve_latest_selection() -> TestResult {
     );
     let snap = res_b?.ok_or("expected bot_b snapshot")?;
     assert_eq!(snap.detail.id, bot_b.id.as_str());
-    assert_eq!(
-        runtime.bot_thread_snapshot().map(|s| s.detail.id),
-        Some(bot_b.id.as_str().to_owned())
-    );
+    wait_for_event(&mut rx, "BotThreadChanged(bot_b)", |ev| {
+        matches!(ev, HomieEvent::BotThreadChanged(Some(t)) if t.detail.id == bot_b.id.as_str())
+    })
+    .await?;
+    let reopened = runtime
+        .open_bot(Some(bot_b.id.as_str()))
+        .await?
+        .ok_or("expected bot_b to remain open")?;
+    assert_eq!(reopened.detail.id, bot_b.id.as_str());
 
     runtime.shutdown().await;
     Ok(())

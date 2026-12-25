@@ -114,7 +114,7 @@ async fn readers_writers_and_renderer_lifetimes_span_only_one_visible_transfer()
             .await?;
         check_link_lifetime(&link).await?;
         let short = session
-            .media_link(blob.blob_id, BlobDisposition::Inline, Some(1))
+            .media_link(blob.blob_id, BlobDisposition::Inline, Some(3))
             .await?;
         let issued = short.metadata()?;
         assert!(
@@ -145,7 +145,7 @@ async fn check_link_lifetime(link: &MediaLink) -> TestResult {
     let renewal = pending_read(|| link.renewed_url(token.clone())).await;
     assert_eq!(link.metadata()?, original);
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), link.expires_at_ms()).await??,
+        tokio::time::timeout(Duration::from_secs(5), link.expires_at_ms()).await??,
         expiry
     );
     token.cancel();

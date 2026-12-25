@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use om_ext_scheduler::env::{
-    ENV_SPECS, OMACHINE_SCHEDULER_CIRCUIT_BREAKER_THRESHOLD, OMACHINE_SCHEDULER_DEFAULT_TIMEZONE,
+    OMACHINE_SCHEDULER_CIRCUIT_BREAKER_THRESHOLD, OMACHINE_SCHEDULER_DEFAULT_TIMEZONE,
     OMACHINE_SCHEDULER_HEARTBEAT_ENABLED, OMACHINE_SCHEDULER_QUIET_HOURS_ENABLED,
     load_fallback_config_from,
 };
@@ -120,7 +120,6 @@ fn runtime_config_resolves_snapshots_and_rejects_invalid_values() -> TestResult 
 
 #[test]
 fn env_fallback_loader_parses_all_override_vars() -> TestResult {
-    assert_ne!(ENV_SPECS, []);
     let cfg = load_fallback_config_from(|k| match k {
         OMACHINE_SCHEDULER_DEFAULT_TIMEZONE => Some("UTC".to_owned()),
         OMACHINE_SCHEDULER_QUIET_HOURS_ENABLED | OMACHINE_SCHEDULER_HEARTBEAT_ENABLED => {

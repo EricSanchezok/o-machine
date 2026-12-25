@@ -8,7 +8,7 @@
 mod dictation;
 mod phrases;
 mod settings;
-pub use dictation::UtteranceOutcome;
+pub use dictation::{UtteranceOutcome, append_part_text};
 pub use phrases::split_for_reading;
 pub use settings::{SpeechDirectory, SpeechProfile};
 

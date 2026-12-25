@@ -43,7 +43,7 @@ async fn registry_prevents_abba_deadlock_under_concurrent_load() -> TestResult {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn registry_cancels_waiting_lease_without_leaking_held_lock() -> TestResult {
     let registry = Arc::new(CapabilityRegistry::new());
     let scope = SourceId::new("node:mac")?;
@@ -72,14 +72,19 @@ async fn registry_cancels_waiting_lease_without_leaking_held_lock() -> TestResul
 
     let waiter_cancel = CancelToken::new();
     let waiter_trigger = waiter_cancel.clone();
+    let waiter_entered = Arc::new(Notify::new());
+    let waiter_entered_inner = Arc::clone(&waiter_entered);
     let reg_waiter = Arc::clone(&registry);
     let waiter_task = tokio::spawn(async move {
+        waiter_entered_inner.notify_one();
         reg_waiter
             .acquire_leases(Some(&scope), &["exclusive".to_owned()], &waiter_cancel)
             .await
     });
 
+    waiter_entered.notified().await;
     tokio::task::yield_now().await;
+    assert!(!waiter_task.is_finished());
     waiter_trigger.cancel();
     assert!(matches!(waiter_task.await?, Err(KernelError::Cancelled)));
 
@@ -89,7 +94,7 @@ async fn registry_cancels_waiting_lease_without_leaking_held_lock() -> TestResul
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn concurrent_invocations_do_not_bypass_or_premature_unlock() -> TestResult {
     let registry = Arc::new(CapabilityRegistry::new());
     let release_first = Arc::new(Notify::new());
@@ -108,14 +113,18 @@ async fn concurrent_invocations_do_not_bypass_or_premature_unlock() -> TestResul
     });
     first_acquired.notified().await;
 
+    let t2_entered = Arc::new(Notify::new());
+    let t2_entered_inner = Arc::clone(&t2_entered);
     let reg_2 = Arc::clone(&registry);
     let t2 = tokio::spawn(async move {
+        t2_entered_inner.notify_one();
         let _lease = reg_2
             .acquire_leases(None, &["repo:/srv/app".to_owned()], &CancelToken::new())
             .await?;
         Ok::<(), KernelError>(())
     });
 
+    t2_entered.notified().await;
     tokio::task::yield_now().await;
     assert!(!t2.is_finished());
 
@@ -126,7 +135,7 @@ async fn concurrent_invocations_do_not_bypass_or_premature_unlock() -> TestResul
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn lease_manager_trims_whitespace_in_lock_keys_before_dedup_and_contention() -> TestResult {
     let registry = Arc::new(CapabilityRegistry::new());
     let first = registry
@@ -136,13 +145,17 @@ async fn lease_manager_trims_whitespace_in_lock_keys_before_dedup_and_contention
 
     let cancel = CancelToken::new();
     let trigger = cancel.clone();
+    let waiter_entered = Arc::new(Notify::new());
+    let waiter_entered_inner = Arc::clone(&waiter_entered);
     let reg_waiter = Arc::clone(&registry);
     let waiter = tokio::spawn(async move {
+        waiter_entered_inner.notify_one();
         reg_waiter
             .acquire_leases(None, &["desktop".to_owned()], &cancel)
             .await
     });
 
+    waiter_entered.notified().await;
     tokio::task::yield_now().await;
     assert!(!waiter.is_finished());
     trigger.cancel();

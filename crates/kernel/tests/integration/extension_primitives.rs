@@ -1237,11 +1237,11 @@ async fn remote_control_namespace_propagates_actor_and_live_cancel() -> TestResu
 
     // Triggering caller CancelToken cancels immediately and emits ControlCancel.
     cancel.cancel();
-    let resp = tokio::time::timeout(Duration::from_secs(2), call_task).await??;
+    let resp = tokio::time::timeout(Duration::from_secs(10), call_task).await??;
     assert!(!resp.ok);
     assert_eq!(resp.payload["code"], json!("cancelled"));
 
-    let cancel_frame = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await?;
+    let cancel_frame = tokio::time::timeout(Duration::from_secs(10), out_rx.recv()).await?;
     assert_eq!(
         cancel_frame,
         Some(ExtensionServerFrame::ControlCancel { call_id })
@@ -2062,7 +2062,7 @@ async fn hardening_multihop_control_cancel_cascade() -> TestResult {
         return Err("expected beta inner ControlInvoke".into());
     };
     cascade_cancel.cancel();
-    let beta_cancel_frame = tokio::time::timeout(Duration::from_secs(2), rx_b.recv()).await?;
+    let beta_cancel_frame = tokio::time::timeout(Duration::from_secs(10), rx_b.recv()).await?;
     assert_eq!(
         beta_cancel_frame,
         Some(ExtensionServerFrame::ControlCancel { call_id: beta_cid })

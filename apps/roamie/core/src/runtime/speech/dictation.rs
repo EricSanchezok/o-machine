@@ -73,7 +73,7 @@ fn is_closing_or_trailing_punctuation(c: char) -> bool {
     )
 }
 
-fn append_part_text(target: &mut String, part: &str) {
+pub fn append_part_text(target: &mut String, part: &str) {
     let next = part.trim();
     if next.is_empty() {
         return;

@@ -26,7 +26,7 @@ use om_ext_push::{
 };
 use sdk::CreatePairingRequest;
 use std::{sync::Arc, time::Duration};
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 
 fn permitted() -> HostState {
     let mut state = host();
@@ -302,7 +302,9 @@ async fn only_a_fresh_receipt_selects_the_original_pairing_and_only_once() -> Te
     );
     runtime.activate(&other).await?;
     wait_until(&runtime, |_| true).await?;
-    sleep(Duration::from_millis(120)).await;
+    machine
+        .wait_backgrounded(&original.channel().source_id)
+        .await?;
     let expected = machine.reply(&original.channel().source_id).await?;
     let received = machine.relay.receive().await?;
     let registration = Hint::parse(&received)?.registration();
@@ -405,7 +407,9 @@ async fn rotation_preserves_previous_address_until_proof_and_background_releases
     let mut hidden = permitted();
     hidden.application = ApplicationState::Background;
     runtime.update_host(hidden).await?;
-    sleep(Duration::from_millis(150)).await;
+    machine
+        .wait_backgrounded(&pairing.channel().source_id)
+        .await?;
     machine.reply(&pairing.channel().source_id).await?;
     let notice = machine.relay.receive().await?;
     assert!(recognized(&notice));

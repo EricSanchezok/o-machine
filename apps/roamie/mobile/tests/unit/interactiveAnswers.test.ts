@@ -205,7 +205,8 @@ test('a failed card retries on a new connection only when visible', async () => 
   unsubscribe();
 });
 
-test('leaving the viewport cancels deferred reads and a visible retry uses the current link', async () => {
+test('leaving the viewport cancels deferred reads and a visible retry uses the current link', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const reads: AnswerRequest[] = [];
   const send = async (input: AnswerRequest) => {
     reads.push(input);
@@ -216,14 +217,16 @@ test('leaving the viewport cancels deferred reads and a visible retry uses the c
   const unsubscribe = controller.subscribe(() => {});
   for (let i = 0; i < 20; i++) controller.observe(send, true, true)?.();
   controller.observe(send, false, true);
-  await new Promise((resolve) => setTimeout(resolve, 180));
+  t.mock.timers.tick(200);
+  await settled();
   assert.equal(reads.length, 0);
   controller.open();
   await settled();
   assert.equal(controller.getSnapshot().failed, true);
   assert.equal(controller.observe(send, true, false), undefined);
   controller.observe(send, true, true);
-  await new Promise((resolve) => setTimeout(resolve, 180));
+  t.mock.timers.tick(200);
+  await settled();
   assert.deepEqual(reads, [occurrence, occurrence]);
   assert.equal(controller.getSnapshot().failed, false);
   unsubscribe();

@@ -11,10 +11,10 @@ use std::time::Duration;
 use om_ext_memory::model::onnx::{AbandonOnDropGuard, HotYieldGate};
 use om_ext_memory::{
     CachedModelPaths, E5_SMALL_INT8_BUNDLE, Embedder as _, EmbedderMode, HF_CHINA_MIRROR_ENDPOINT,
-    HF_GLOBAL_ENDPOINT, LocalOnnxEmbedder, LocalOnnxReranker, MMARCO_MINILM_INT8_BUNDLE,
-    MemoryError, MemoryRuntimeConfig, ModelArtifactSpec, ModelBundleSpec, ProviderStatus,
-    Reranker as _, RerankerMode, build_artifact_url, dot_product, ensure_model_bundle,
-    extract_reranker_logits, mean_pool_and_normalize, select_hf_endpoint, sigmoid_score,
+    HF_GLOBAL_ENDPOINT, LocalOnnxEmbedder, LocalOnnxReranker, MemoryError, MemoryRuntimeConfig,
+    ModelArtifactSpec, ModelBundleSpec, ProviderStatus, Reranker as _, RerankerMode,
+    build_artifact_url, dot_product, ensure_model_bundle, extract_reranker_logits,
+    mean_pool_and_normalize, select_hf_endpoint, sigmoid_score,
 };
 use sdk::CancelToken;
 use sha2::{Digest as _, Sha256};
@@ -82,10 +82,6 @@ fn hf_endpoint_selector_handles_explicit_fast_blocked_degraded_and_offline() {
         url,
         "https://hf-mirror.com/Xenova/multilingual-e5-small/resolve/main/onnx/model_int8.onnx"
     );
-    assert_eq!(E5_SMALL_INT8_BUNDLE.model_file.sha256.len(), 64);
-    assert_eq!(E5_SMALL_INT8_BUNDLE.tokenizer_file.sha256.len(), 64);
-    assert_eq!(MMARCO_MINILM_INT8_BUNDLE.model_file.sha256.len(), 64);
-    assert_eq!(MMARCO_MINILM_INT8_BUNDLE.tokenizer_file.sha256.len(), 64);
 }
 
 #[test]

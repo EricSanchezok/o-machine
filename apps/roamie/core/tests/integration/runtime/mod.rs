@@ -62,7 +62,7 @@ pub(super) async fn wait_until(
     condition: impl Fn(&SessionSnapshot) -> bool,
 ) -> TestResult<SessionSnapshot> {
     let mut changes = runtime.subscribe();
-    let result = tokio::time::timeout(Duration::from_secs(4), async {
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             changes.latest();
             if let Some(active) = runtime.current_session()

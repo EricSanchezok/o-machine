@@ -283,7 +283,12 @@ impl ClientTransport {
         const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
         let deadline = tokio::time::Instant::now() + self.request_timeout;
         let response = self
-            .open_http(base_endpoint, spec, self.request_timeout)
+            .open_http(
+                base_endpoint,
+                spec,
+                self.request_timeout,
+                self.request_timeout,
+            )
             .await?;
         tokio::time::timeout_at(
             deadline,
@@ -293,14 +298,27 @@ impl ClientTransport {
         .map_err(|_| GatewayError::Timeout("HTTP response body timed out".to_owned()))?
     }
 
-    /// Keep the ordinary deadline for headers even when the consumer allows a
-    /// longer body transfer. Iroh and direct HTTP expose the same byte stream.
+    /// Opens an HTTP response stream across direct TCP/TLS or Iroh QUIC.
+    ///
+    /// `header_timeout` bounds sending the request and receiving response headers.
+    /// `body_budget` bounds the total HTTP request/response transfer; requests with a
+    /// non-empty upload body extend the send/header deadline to at least `body_budget` so
+    /// large uploads are not cut off by a shorter default header timeout.
     pub(super) async fn open_http(
         &self,
         base_endpoint: &str,
         spec: HttpRequestSpec,
+        header_timeout: Duration,
         body_budget: Duration,
     ) -> Result<HttpResponseStream> {
+        let has_request_body = !matches!(spec.body, HttpRequestBody::Empty);
+        let send_timeout = if has_request_body {
+            header_timeout.max(body_budget)
+        } else {
+            header_timeout
+        };
+        let total_budget = body_budget.max(send_timeout);
+
         if is_iroh_endpoint(base_endpoint) {
             #[cfg(not(feature = "iroh-client"))]
             return Err(iroh_client_disabled(base_endpoint));
@@ -312,7 +330,7 @@ impl ClientTransport {
                     &uri,
                     spec,
                     self.connect_timeout,
-                    self.request_timeout,
+                    send_timeout,
                 ))
                 .await;
             }
@@ -320,8 +338,8 @@ impl ClientTransport {
         let url = format!("{base_endpoint}{}", spec.path_and_query);
         let http = self.http_client_for(base_endpoint);
         let mut req = http.request(spec.method, url).headers(spec.headers);
-        if body_budget > self.request_timeout {
-            req = req.timeout(body_budget);
+        if total_budget != self.request_timeout {
+            req = req.timeout(total_budget);
         }
         req = match spec.body {
             HttpRequestBody::Empty => req,
@@ -334,7 +352,7 @@ impl ClientTransport {
                 ))),
         };
 
-        let response = tokio::time::timeout(self.request_timeout, req.send())
+        let response = tokio::time::timeout(send_timeout, req.send())
             .await
             .map_err(|_| GatewayError::Timeout("HTTP response headers timed out".to_owned()))?
             .map_err(|err| map_reqwest_err(&err))?;

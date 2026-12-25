@@ -64,7 +64,7 @@ fn anti_ssrf_ip_classifier_blocks_all_private_link_local_metadata_and_nat64_rang
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_url_install_enforces_anti_ssrf_redirects_sha256_and_succeeds_end_to_end()
 -> TestResult {
     let tmp = tempfile::tempdir()?;
@@ -265,7 +265,10 @@ fn build_sleep_bundle(
     );
     fs::write(dir.join("extension.toml"), manifest)?;
     let script = dir.join("bin/run.sh");
-    fs::write(&script, "#!/bin/sh\nwhile true; do sleep 0.2; done\n")?;
+    fs::write(
+        &script,
+        "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 60 >/dev/null 2>&1 & wait $! || true; done\n",
+    )?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
 
     let (_, archive) = pack_extension_bundle_tar_gz(dir)?;

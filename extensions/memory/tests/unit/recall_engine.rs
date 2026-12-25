@@ -502,7 +502,7 @@ impl om_ext_memory::Reranker for CountingReranker {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recall_soft_timeout_negative_caches_sibling_hooks_and_skips_reranker() -> TestResult {
     let dir = tempdir()?;
     let backend = Arc::new(SqliteBackend::open(dir.path().join("neg_cache.db")).await?);
@@ -649,7 +649,7 @@ fn make_espresso_query(now_ms: i64, embed_timeout: Option<std::time::Duration>) 
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn recall_reranker_timeout_degrades_with_cooldown_and_triggers_abandon_guard() -> TestResult {
     let dir = tempdir()?;
     let backend = Arc::new(SqliteBackend::open(dir.path().join("rerank_timeout.db")).await?);

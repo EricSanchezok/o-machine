@@ -7,6 +7,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { resolveAndroidArchitectures } from '../../plugins/android-architectures.cjs';
+import androidBuild from '../../plugins/android-build.json' with { type: 'json' };
 import { configureAndroidSigning } from '../../plugins/android-signing.cjs';
 import {
   parseDistribution,
@@ -188,4 +190,34 @@ test('android release signing plugin injects env-backed signingConfig idempotent
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+test('OMACHINE_ROAMIE_ANDROID_ABI narrows builds to one supported ABI and fails closed on invalid values', () => {
+  assert.deepEqual(resolveAndroidArchitectures({}), androidBuild.architectures);
+  assert.deepEqual(
+    resolveAndroidArchitectures({ OMACHINE_ROAMIE_ANDROID_ABI: '' }),
+    androidBuild.architectures,
+  );
+  assert.deepEqual(
+    resolveAndroidArchitectures({ OMACHINE_ROAMIE_ANDROID_ABI: '   ' }),
+    androidBuild.architectures,
+  );
+  assert.deepEqual(resolveAndroidArchitectures({ OMACHINE_ROAMIE_ANDROID_ABI: 'arm64-v8a' }), [
+    'arm64-v8a',
+  ]);
+  assert.deepEqual(resolveAndroidArchitectures({ OMACHINE_ROAMIE_ANDROID_ABI: ' x86_64 ' }), [
+    'x86_64',
+  ]);
+  assert.deepEqual(
+    resolveAndroidArchitectures({ OMACHINE_ROAMIE_ANDROID_ABI: 'arm64-v8a' }, 'x86_64'),
+    ['x86_64'],
+  );
+  for (const invalid of ['armeabi-v7a', 'arm64-v8a,x86_64', 'ARM64-V8A', 'riscv64']) {
+    assert.throws(
+      () => resolveAndroidArchitectures({ OMACHINE_ROAMIE_ANDROID_ABI: invalid }),
+      /OMACHINE_ROAMIE_ANDROID_ABI/,
+    );
+    assert.throws(() => resolveAndroidArchitectures({}, invalid), /--abi/);
+  }
+  assert.throws(() => resolveAndroidArchitectures({}, ''), /--abi/);
 });

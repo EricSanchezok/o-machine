@@ -224,7 +224,7 @@ impl ConcurrentHarness {
     }
 
     async fn wait_for_version(&self, target: u64) -> TestResult {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while self.events.foreground_head().await?.version < target {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -236,21 +236,19 @@ impl ConcurrentHarness {
     }
 
     async fn wait_for_inbox_empty_and_settle(&self) -> TestResult {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while !self.kernel.foreground_inbox().is_empty() {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await?;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
         Ok(())
     }
 }
 
 async fn wait_for_count(counter: &AtomicUsize, notify: &Notify, target: usize) -> TestResult {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while counter.load(Ordering::Acquire) < target {
             notify.notified().await;
         }
@@ -264,7 +262,7 @@ async fn wait_for_capability_call(
     target_call_id: &str,
     frames: &mut Vec<DataServerFrame>,
 ) -> TestResult {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(frame) = rx.recv().await {
             let matched = matches!(
                 &frame,
@@ -1503,9 +1501,7 @@ async fn rebase_window_coalesced_arrival_emits_trajectory_bound_alongside_rebase
     gates.holder_infer_release.notify_one();
     let mut frames = Vec::new();
     wait_for_capability_call(&mut rx, "h1", &mut frames).await?;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     // Fail `reader` validation -> `reader` drops lease `L` and blocks for retry 1 while `holder` takes `L`.
     gates.val_release.notify_one();

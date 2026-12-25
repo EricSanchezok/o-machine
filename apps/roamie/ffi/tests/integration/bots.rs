@@ -178,7 +178,7 @@ async fn leaving_releases_the_signal_stream_even_when_native_handles_survive() -
         thread.leave();
         retained.leave();
         while signals.stream_subscriber_count() != baseline {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_failure(pending.await, FailureCode::OperationCancelled);
         for closed in [idle, retained.subscribe()] {
@@ -247,7 +247,7 @@ async fn dropping_bot_thread_without_leave_releases_the_signal_stream_and_cancel
         drop(thread);
 
         while signals.stream_subscriber_count() != baseline {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_failure(pending.await, FailureCode::OperationCancelled);
         assert_failure(idle.latest().await, FailureCode::OperationCancelled);

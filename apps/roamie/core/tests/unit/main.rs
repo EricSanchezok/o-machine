@@ -17,6 +17,7 @@ mod conversation_rows;
 mod delivery_errors;
 mod fixtures;
 mod machine_identity;
+mod media_links;
 mod message_delivery;
 mod push_crypto;
 mod recovery;

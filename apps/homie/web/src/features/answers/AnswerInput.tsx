@@ -4,7 +4,7 @@
 
 import { type AnswerField, fieldValue, type Interaction } from '@o-machine/interactive-answers';
 import { useId, useState } from 'react';
-import { Input } from '@/design/primitives';
+import { Input } from '@/design/primitives/Input';
 import { label } from './labels';
 
 export function AnswerInput({

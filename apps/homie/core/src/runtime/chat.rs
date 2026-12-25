@@ -161,9 +161,11 @@ impl ChatState {
         self.aggregate_activity().2
     }
 
-    /// Returns `true` when `turn_id` is not yet tracked among active Foreground trajectories.
+    /// Returns `true` when `turn_id` is not yet tracked among active or finished Foreground trajectories.
     pub fn is_new_turn(&self, turn_id: u64) -> bool {
-        turn_id > 0 && !self.active_turns.contains_key(&turn_id)
+        turn_id > 0
+            && !self.active_turns.contains_key(&turn_id)
+            && !self.ended_turns.contains(&turn_id)
     }
 
     /// Returns `true` when `turn_id` is an active, non-errored, non-coalesced Foreground
@@ -380,6 +382,9 @@ impl ChatState {
     /// changed, allowing the session bridge to skip emitting redundant `ChatChanged` events on
     /// high-frequency token deltas.
     pub fn apply_stream_frame(&mut self, turn_id: u64, frame: &StreamFrame) -> bool {
+        if turn_id > 0 && self.ended_turns.contains(&turn_id) {
+            return false;
+        }
         let before_activity = self.aggregate_activity().0;
         let mut delivery_changed = false;
 
@@ -586,7 +591,11 @@ impl ChatState {
     /// Cancels one specific tracked trajectory (`Some(turn_id)`) or clears all active trajectories
     /// (`None`) locally after invoking `timeline.cancel` or on disconnect.
     pub fn cancel_local_turn(&mut self, turn_id: Option<u64>) {
+        self.trim_history_if_needed();
         if let Some(tid) = turn_id {
+            if tid > 0 {
+                self.ended_turns.insert(tid);
+            }
             let triggers = self
                 .active_turns
                 .remove(&tid)
@@ -608,6 +617,7 @@ impl ChatState {
                 self.unbound_error = None;
             }
         } else {
+            self.ended_turns.extend(self.active_turns.keys().copied());
             self.clear_stream();
         }
     }
