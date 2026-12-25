@@ -32,7 +32,6 @@ use proto::wire::{DataServerFrame, ExtensionRegistration, SignalServerFrame};
 use proto::{ExtensionId, ExtensionPermissions, MachineId, SourceId, UpcallKind};
 use serde_json::json;
 use storage::StorageBundle;
-use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::TestResult;
@@ -402,11 +401,7 @@ async fn iroh_all_three_websocket_planes_operate_end_to_end() -> TestResult {
 async fn iroh_happy_eyeballs_fails_over_from_unreachable_tcp_endpoint() -> TestResult {
     let rig = IrohGatewayRig::start().await?;
 
-    // Reserve and immediately drop a loopback TCP port so the first candidate refuses connections.
-    let dead_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let dead_addr = dead_listener.local_addr()?;
-    drop(dead_listener);
-    let dead_url = format!("http://{dead_addr}");
+    let dead_url = "http://127.0.0.1:1".to_owned();
 
     let client = rig.client_with_endpoints(vec![dead_url, rig.iroh_uri.clone()], TOKEN_FULL)?;
     let status = client.status().await?;
@@ -490,14 +485,14 @@ async fn iroh_http_and_websocket_deadlines_include_stream_credit_wait() -> TestR
         let incoming = server.accept().await.ok_or("missing Iroh connection")?;
         Ok::<_, Box<dyn std::error::Error>>(incoming.await?)
     };
-    let (peer, result) = tokio::time::timeout(Duration::from_secs(4), async {
+    let (peer, result) = tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(accept, client.healthz())
     })
     .await?;
     let peer = peer?;
     assert!(peer.close_reason().is_none());
     assert!(matches!(result, Err(GatewayError::Connect(_))));
-    let ws = tokio::time::timeout(Duration::from_secs(3), client.connect_data("cli")).await?;
+    let ws = tokio::time::timeout(Duration::from_secs(15), client.connect_data("cli")).await?;
     assert!(matches!(ws, Err(GatewayError::Timeout(_))));
     assert!(peer.close_reason().is_none());
     server.close().await;

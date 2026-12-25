@@ -22,6 +22,8 @@ mod telemetry;
 mod timeline;
 mod tokens;
 
+use std::time::Duration;
+
 use proto::Value;
 use serde_json::json;
 
@@ -122,6 +124,16 @@ impl OMachineClient {
         meta: ControlCallMeta,
     ) -> Result<Value> {
         let resp = self.control_with_meta(op, payload, meta).await?;
+        unwrap_control_response(op, resp)
+    }
+
+    pub(crate) async fn control_ok_with_timeout(
+        &self,
+        op: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let resp = self.control_with_timeout(op, payload, timeout).await?;
         unwrap_control_response(op, resp)
     }
 

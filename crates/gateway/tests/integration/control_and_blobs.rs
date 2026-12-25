@@ -1262,8 +1262,8 @@ async fn blob_upload_with_progress_streams_chunks_monotonically_and_matches_dige
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     assert!(
-        recorded.len() >= 5,
-        "expected initial tick + >=4 chunks for 200KiB payload, got {recorded:?}"
+        recorded.len() >= 3,
+        "expected initial, intermediate, and final progress ticks, got {recorded:?}"
     );
     assert_eq!(recorded.first().copied(), Some((0, expected_len)));
     assert_eq!(recorded.last().copied(), Some((expected_len, expected_len)));

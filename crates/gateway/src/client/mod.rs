@@ -524,8 +524,14 @@ impl OMachineClient {
 
     /// Invokes a Control Plane structured RPC (`POST /v1/control`) with failover only before submission.
     pub async fn control(&self, op: impl Into<String>, payload: Value) -> Result<ControlResponse> {
-        self.control_inner(op, payload, ControlCallMeta::default(), true)
-            .await
+        self.control_inner(
+            op,
+            payload,
+            ControlCallMeta::default(),
+            true,
+            self.config.request_timeout,
+        )
+        .await
     }
 
     /// Invokes a Control Plane structured RPC while propagating an active `parent_call_id` for
@@ -555,7 +561,18 @@ impl OMachineClient {
         payload: Value,
         meta: ControlCallMeta,
     ) -> Result<ControlResponse> {
-        self.control_inner(op, payload, meta, true).await
+        self.control_inner(op, payload, meta, true, self.config.request_timeout)
+            .await
+    }
+
+    pub(crate) async fn control_with_timeout(
+        &self,
+        op: impl Into<String>,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<ControlResponse> {
+        self.control_inner(op, payload, ControlCallMeta::default(), true, timeout)
+            .await
     }
 
     pub(super) async fn control_inner(
@@ -564,6 +581,7 @@ impl OMachineClient {
         payload: Value,
         meta: ControlCallMeta,
         auto_sync_identity: bool,
+        timeout: Duration,
     ) -> Result<ControlResponse> {
         let body = Bytes::from(
             serde_json::to_vec(&ControlRequest {
@@ -590,16 +608,17 @@ impl OMachineClient {
                         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
                     // Keep concurrent Control queries from embedding a full
                     // transport state machine per branch in their parent future.
-                    let resp = Box::pin(self.send_authenticated_http(&base, req))
-                        .await
-                        .map_err(|err| match err {
-                            // Exceeding our reply budget after submission leaves the
-                            // outcome unknown. An authenticated HTTP 413 is conclusive.
-                            GatewayError::PayloadTooLarge { .. } => {
-                                GatewayError::OutcomeUnknown(err.to_string())
-                            }
-                            _ => control_failure(err),
-                        })?;
+                    let resp =
+                        Box::pin(self.send_authenticated_http_with_timeout(&base, req, timeout))
+                            .await
+                            .map_err(|err| match err {
+                                // Exceeding our reply budget after submission leaves the
+                                // outcome unknown. An authenticated HTTP 413 is conclusive.
+                                GatewayError::PayloadTooLarge { .. } => {
+                                    GatewayError::OutcomeUnknown(err.to_string())
+                                }
+                                _ => control_failure(err),
+                            })?;
                     let ver = parse_profile_version_header(&resp.headers);
                     let resp = check_http_response(resp).map_err(control_failure)?;
                     Ok((resp.body, ver))
@@ -706,12 +725,13 @@ impl OMachineClient {
         &self,
         base: &str,
         request: HttpRequestSpec,
+        header_timeout: Duration,
         body_budget: Duration,
     ) -> Result<HttpResponseStream> {
         let response = self
             .endpoints
             .transport()
-            .open_http(base, request, body_budget)
+            .open_http(base, request, header_timeout, body_budget)
             .await?;
         if let Err(error) = self.verify_response_machine_id(response.status, &response.headers) {
             self.endpoints.invalidate_verified();
@@ -727,11 +747,24 @@ impl OMachineClient {
         base: &str,
         request: HttpRequestSpec,
     ) -> Result<HttpResponseData> {
+        self.send_authenticated_http_with_timeout(base, request, self.config.request_timeout)
+            .await
+    }
+
+    /// Executes an authenticated HTTP request with an explicit header/body timeout budget
+    /// (used for long-running Control RPCs like `ext.install` and large blob uploads).
+    async fn send_authenticated_http_with_timeout(
+        &self,
+        base: &str,
+        request: HttpRequestSpec,
+        budget: Duration,
+    ) -> Result<HttpResponseData> {
         const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
-        let budget = self.config.request_timeout;
         let head = request.method == http::Method::HEAD;
         let deadline = tokio::time::Instant::now() + budget;
-        let response = self.open_authenticated_http(base, request, budget).await?;
+        let response = self
+            .open_authenticated_http(base, request, budget, budget)
+            .await?;
         if head {
             // HEAD advertises the size of a different response.
             return Ok(HttpResponseData {

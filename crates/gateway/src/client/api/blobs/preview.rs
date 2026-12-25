@@ -52,7 +52,12 @@ impl BlobsApi<'_> {
                     req.headers.insert(AUTHORIZATION, authorization);
                     let response = self
                         .0
-                        .open_authenticated_http(&base, req, MAX_TRANSFER)
+                        .open_authenticated_http(
+                            &base,
+                            req,
+                            self.0.config.request_timeout,
+                            MAX_TRANSFER,
+                        )
                         .await?;
                     let version = parse_profile_version_header(&response.headers);
                     let response =

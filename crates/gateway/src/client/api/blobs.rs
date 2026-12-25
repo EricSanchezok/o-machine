@@ -121,6 +121,9 @@ impl BlobsApi<'_> {
         let name = data.name.as_deref().and_then(sanitize_header_filename);
         let raw_bytes = data.bytes;
 
+        let upload_budget =
+            download::transfer_budget(self.0.config.request_timeout, raw_bytes.len() as u64);
+
         let (bytes, advertised_ver) = self
             .0
             .run_http(HttpPolicy::AuthenticatedIdempotent, move |base| {
@@ -146,7 +149,10 @@ impl BlobsApi<'_> {
                     let mut req = HttpRequestSpec::post(path, body);
                     req.headers.insert(AUTHORIZATION, auth_header);
                     req.headers.insert(CONTENT_TYPE, mime_header);
-                    let resp = self.0.send_authenticated_http(&base, req).await?;
+                    let resp = self
+                        .0
+                        .send_authenticated_http_with_timeout(&base, req, upload_budget)
+                        .await?;
                     let ver = parse_profile_version_header(&resp.headers);
                     let resp = check_http_response(resp)?;
                     Ok((resp.body, ver))

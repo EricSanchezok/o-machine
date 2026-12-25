@@ -256,7 +256,7 @@ impl AutoExtConnector {
                         active_conn = Some(conn);
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(35)).await;
             }
         });
         Ok(Self { task })
@@ -272,13 +272,13 @@ impl Drop for AutoExtConnector {
 fn handshake_script(handoff_dir: &Path, extra_before_sleep: &str) -> String {
     let dir = handoff_dir.display();
     format!(
-        "mkdir -p '{dir}'\n\
+        "trap 'exit 0' TERM INT\n\
+         mkdir -p '{dir}'\n\
          {extra_before_sleep}\n\
          printf '%s' \"$OMACHINE_EXT_ENDPOINT\" > '{dir}/endpoint.txt.tmp'\n\
          mv '{dir}/endpoint.txt.tmp' '{dir}/endpoint.txt'\n\
          printf '%s' \"$OMACHINE_EXT_TOKEN\" > '{dir}/token.txt.tmp'\n\
          mv '{dir}/token.txt.tmp' '{dir}/token.txt'\n\
-         trap 'exit 0' TERM INT\n\
          while true; do sleep 60 >/dev/null 2>&1 & wait $! || true; done"
     )
 }
@@ -300,8 +300,8 @@ async fn dag_needs_dependencies_event_wakeup_fault_isolation_and_reverse_dep_gua
 
     let cons_handoff = tmp.0.join("h-cons");
     let prov_handoff = tmp.0.join("h-prov");
-    let _c_cons = AutoExtConnector::spawn(cons_handoff.clone(), "consumer")?;
-    let _c_prov = AutoExtConnector::spawn(prov_handoff.clone(), "provider")?;
+    let c_cons = AutoExtConnector::spawn(cons_handoff.clone(), "consumer")?;
+    let c_prov = AutoExtConnector::spawn(prov_handoff.clone(), "provider")?;
     let cons_script = handshake_script(&cons_handoff, "");
     let prov_script = handshake_script(&prov_handoff, "");
 
@@ -389,6 +389,7 @@ async fn dag_needs_dependencies_event_wakeup_fault_isolation_and_reverse_dep_gua
     verify_provider_reload_fault_isolation(&admin, consumer_pid_before).await?;
 
     verify_reverse_dep_guards_and_cycles(&tmp.0, &admin).await?;
+    drop((c_cons, c_prov));
     daemon.shutdown().await?;
     Ok(())
 }
@@ -485,9 +486,9 @@ async fn multi_instance_as_and_diamond_major_version_coexistence() -> TestResult
     let h1 = tmp.0.join("h-w1");
     let h2 = tmp.0.join("h-w2");
     let h3 = tmp.0.join("h-acme");
-    let _c1 = AutoExtConnector::spawn(h1.clone(), "widget-v1")?;
-    let _c2 = AutoExtConnector::spawn(h2.clone(), "widget-v2")?;
-    let _c3 = AutoExtConnector::spawn(h3.clone(), "acme-tool")?;
+    let c1 = AutoExtConnector::spawn(h1.clone(), "widget-v1")?;
+    let c2 = AutoExtConnector::spawn(h2.clone(), "widget-v2")?;
+    let c3 = AutoExtConnector::spawn(h3.clone(), "acme-tool")?;
     let s1 = handshake_script(&h1, "");
     let s2 = handshake_script(&h2, "");
     let s3 = handshake_script(&h3, "");
@@ -572,6 +573,7 @@ async fn multi_instance_as_and_diamond_major_version_coexistence() -> TestResult
         BTreeSet::from(["widget-v2".to_owned()])
     );
 
+    drop((c1, c2, c3));
     daemon.shutdown().await?;
     Ok(())
 }
@@ -587,7 +589,7 @@ async fn trust_ring_enforced_policy_permission_diff_hijack_and_downgrade_gates()
     .await?;
 
     let demo_handoff = tmp.0.join("h-demo");
-    let _c_demo = AutoExtConnector::spawn(demo_handoff.clone(), "demo")?;
+    let c_demo = AutoExtConnector::spawn(demo_handoff.clone(), "demo")?;
     let demo_script = handshake_script(&demo_handoff, "");
 
     let seed = [0x77_u8; 32];
@@ -677,6 +679,7 @@ async fn trust_ring_enforced_policy_permission_diff_hijack_and_downgrade_gates()
     )
     .await?;
     assert!(admin.extensions().trust_remove("pub-test").await?);
+    drop(c_demo);
     assert_official_release_key_removal_persists(daemon, &admin, &tmp.0.join("daemon")).await?;
     Ok(())
 }
@@ -884,7 +887,7 @@ async fn four_in_one_cold_state_auto_rollback_manual_rollback_and_crash_recovery
     .await?;
 
     let vd_handoff = tmp.0.join("h-vault");
-    let _c_vd = AutoExtConnector::spawn(vd_handoff.clone(), "vault-demo")?;
+    let c_vd = AutoExtConnector::spawn(vd_handoff.clone(), "vault-demo")?;
     let v1_script = handshake_script(&vd_handoff, "");
 
     // 1. Install v0.1.0 + seed private `data/marker.txt`, `StateStore["ext:vault-demo:schema"]`, and host `[config]`.
@@ -958,6 +961,7 @@ async fn four_in_one_cold_state_auto_rollback_manual_rollback_and_crash_recovery
     verify_manual_rollback_and_crash_recovery(
         &tmp.0,
         &vd_handoff,
+        c_vd,
         daemon,
         &admin,
         daemon_dir,
@@ -967,9 +971,11 @@ async fn four_in_one_cold_state_auto_rollback_manual_rollback_and_crash_recovery
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn verify_manual_rollback_and_crash_recovery(
     tmp: &Path,
     vd_handoff: &Path,
+    c_vd: AutoExtConnector,
     daemon: ServerDaemon,
     admin: &OMachineClient,
     daemon_dir: PathBuf,
@@ -1035,6 +1041,7 @@ async fn verify_manual_rollback_and_crash_recovery(
         .state()
         .set("ext:vault-demo:schema", json!({ "ver": 99 }))
         .await?;
+    drop(c_vd);
     daemon.shutdown().await?;
     plant_pending_crash_snapshot(ext_dir)?;
 

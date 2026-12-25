@@ -44,7 +44,7 @@ impl Hook for MemoryRecallHook {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn static_slots_sort_deterministically_hooks_target_zone_3a_and_kernel_shuts_down()
 -> TestResult {
     let mut cfg = TestHarness::default_config();

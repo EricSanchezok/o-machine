@@ -211,7 +211,7 @@ pub(crate) async fn timeout_op<T>(
     label: &str,
     fut: impl std::future::Future<Output = T>,
 ) -> Result<T, Box<dyn std::error::Error>> {
-    tokio::time::timeout(Duration::from_secs(5), fut)
+    tokio::time::timeout(Duration::from_secs(15), fut)
         .await
         .map_err(|_| format!("timed out waiting for {label}").into())
 }

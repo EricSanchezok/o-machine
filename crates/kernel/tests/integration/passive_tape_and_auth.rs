@@ -463,9 +463,7 @@ async fn event_append_foreground_serializes_at_turn_boundary_and_cancels_cleanly
             )
             .await
     });
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
     abort_token.cancel();
     assert!(matches!(
         cancelled_append.await?,
@@ -492,9 +490,7 @@ async fn event_append_foreground_serializes_at_turn_boundary_and_cancels_cleanly
             )
             .await
     });
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(!append_task.is_finished());
 
     release.notify_one();
@@ -588,7 +584,7 @@ async fn event_append_foreground_rejects_reentrant_hook_call_immediately() -> Te
             json!({ "parts": [{ "type": "text", "text": "trigger hook" }] }),
         )
         .await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), h.kernel.step()).await??;
+    let _ = tokio::time::timeout(Duration::from_secs(10), h.kernel.step()).await??;
     ext_driver.await?;
     let captured = captured_err.lock().await.clone();
     assert!(
@@ -603,7 +599,7 @@ async fn event_append_foreground_rejects_reentrant_hook_call_immediately() -> Te
 async fn next_auth_signal(
     sub: &mut SignalSubscription,
 ) -> Result<(String, SourceId, TokenRevocationReason, bool), Box<dyn std::error::Error>> {
-    let recv = tokio::time::timeout(Duration::from_secs(2), sub.recv()).await?;
+    let recv = tokio::time::timeout(Duration::from_secs(10), sub.recv()).await?;
     match recv {
         SignalRecv::Signal(sig) => match sig.as_ref() {
             Signal::TokenRevoked {

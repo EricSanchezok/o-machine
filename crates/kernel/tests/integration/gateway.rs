@@ -2091,7 +2091,7 @@ async fn token_and_pair_enforce_privilege_attenuation() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn token_put_eviction_and_dedicated_auth_maintenance_work() -> TestResult {
     let cfg = kernel::KernelConfig {
         blob_sweep_interval: std::time::Duration::ZERO,

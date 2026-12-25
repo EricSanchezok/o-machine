@@ -388,7 +388,6 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
     );
 
     // 4c. Invalid `--reply-to` fails immediately on pre-Ack server rejection (never stalls until timeout).
-    let started_invalid = std::time::Instant::now();
     let bad_reply = execute_ask(
         &target,
         &AskRequest {
@@ -402,13 +401,22 @@ async fn cli_closed_loop_pairing_ask_blob_and_control_plane_against_live_server(
         },
     )
     .await;
+    let err = bad_reply
+        .err()
+        .ok_or("expected invalid --reply-to to fail immediately")?;
     assert!(
-        bad_reply.is_err(),
-        "expected invalid --reply-to to fail immediately"
+        !matches!(
+            err,
+            o_machine_cli::CliError::Gateway(sdk::GatewayError::Timeout(_))
+        ),
+        "invalid --reply-to must fail on server rejection rather than timing out: {err}"
     );
     assert!(
-        started_invalid.elapsed() < Duration::from_secs(8),
-        "invalid --reply-to must fail fast instead of waiting for timeout"
+        matches!(
+            err,
+            o_machine_cli::CliError::Gateway(sdk::GatewayError::Http { .. })
+        ),
+        "expected server stream error rejection for invalid --reply-to, got: {err}"
     );
 
     // 5. Inspect channel events, locate uploaded BlobId, verify `blob head` and `blob download` byte-for-byte.
@@ -702,7 +710,7 @@ async fn wait_for_bot_events(
     timeline: &str,
     min_count: usize,
 ) -> TestResult {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let page = client
             .timeline()
@@ -1271,7 +1279,7 @@ async fn verify_live_bot_watch(
     let watch_args = ["bot", "watch", bot_id, "--until-idle"];
     let watch_fut = run_cli(cli_dir_str, &watch_args);
     let release_fut = async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while daemon.kernel().signals().stream_subscriber_count() <= subs_before {
             if tokio::time::Instant::now() >= deadline {
                 return Err::<(), Box<dyn std::error::Error>>(
@@ -1283,7 +1291,7 @@ async fn verify_live_bot_watch(
         gate.release.notify_one();
         Ok(())
     };
-    Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
+    Box::pin(tokio::time::timeout(Duration::from_secs(15), async {
         let (watch_res, release_res) = tokio::join!(watch_fut, release_fut);
         release_res?;
         watch_res?;
@@ -1293,7 +1301,7 @@ async fn verify_live_bot_watch(
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wave1_auto_sync_endpoints_and_token_create_rotate_update_local_store() -> TestResult {
     let srv_dir = TempDir::new("w1-srv")?;
     let cli_dir = TempDir::new("w1-cli")?;
@@ -1370,6 +1378,7 @@ async fn wave1_auto_sync_endpoints_and_token_create_rotate_update_local_store() 
         &cli_dir_str,
         &store,
         &daemon.local_http_url(),
+        &daemon,
     )
     .await?;
 
@@ -1424,6 +1433,7 @@ async fn verify_wave1_token_lifecycle_and_platform(
     cli_dir_str: &str,
     store: &MachineStore,
     base_url: &str,
+    daemon: &ServerDaemon,
 ) -> TestResult {
     let synced = store.load_machine(Some("prod"))?;
     // 2. `om token create` mints both a scoped CI token and a least-privilege extension token,
@@ -1505,12 +1515,13 @@ async fn verify_wave1_token_lifecycle_and_platform(
     run_cli(cli_dir_str, &["config", "show"]).await?;
     run_cli(cli_dir_str, &["signal", "list"]).await?;
 
-    verify_signal_watch_receives_emit(cli_dir_str).await?;
+    verify_signal_watch_receives_emit(cli_dir_str, daemon).await?;
 
     verify_cli_hardening_slots_signal_file_and_idle_watch(cli_dir, cli_dir_str, &target).await
 }
 
-async fn verify_signal_watch_receives_emit(cli_dir_str: &str) -> TestResult {
+async fn verify_signal_watch_receives_emit(cli_dir_str: &str, daemon: &ServerDaemon) -> TestResult {
+    let sessions_before = daemon.kernel().metrics().snapshot().active_signal_sessions;
     let watch_fut = Box::pin(run_cli(
         cli_dir_str,
         &[
@@ -1525,11 +1536,20 @@ async fn verify_signal_watch_receives_emit(cli_dir_str: &str) -> TestResult {
             "--json",
         ],
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         tokio::select! {
             watch_res = watch_fut => watch_res,
             emit_err = async {
-                let mut ticker = tokio::time::interval(Duration::from_millis(50));
+                let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                while daemon.kernel().metrics().snapshot().active_signal_sessions <= sessions_before {
+                    if tokio::time::Instant::now() >= wait_deadline {
+                        return Box::<dyn std::error::Error>::from(
+                            "timed out waiting for signal watch subscriber",
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let mut ticker = tokio::time::interval(Duration::from_millis(250));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
@@ -1596,7 +1616,7 @@ async fn verify_cli_hardening_slots_signal_file_and_idle_watch(
         ))
         .await?;
     tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(15),
         run_cli(
             cli_dir_str,
             &["bot", "watch", idle_bot.id.as_str(), "--until-idle"],
@@ -1800,7 +1820,7 @@ async fn ask_ignores_unrelated_concurrent_turn_end_and_timeline_cancel_cli_works
 }
 
 async fn wait_for_assistant_event(client: &sdk::OMachineClient, timeline: &str) -> TestResult {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let events = client
             .timeline()

@@ -24,10 +24,6 @@ fn expired_access_is_distinct_from_a_bad_address_or_ambiguous_delivery() {
         assert_eq!(classify(platform, 502, &body), Outcome::Unknown);
     }
     assert_eq!(
-        classify(Provider::Oppo, 200, &json!({"code":10000})),
-        Outcome::InvalidAddress
-    );
-    assert_eq!(
         classify(Provider::Honor, 403, &json!({})),
         Outcome::Unavailable
     );

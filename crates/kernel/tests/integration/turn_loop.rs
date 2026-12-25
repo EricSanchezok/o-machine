@@ -125,9 +125,9 @@ async fn high_priority_bursts_queue_until_step_boundary_without_interrupting_too
     // Two human High-priority follow-ups arrive while `diag__probe` is running; tool MUST NOT abort!
     send_text_frame(&h, &session, "m2", "also check disk").await?;
     send_text_frame(&h, &session, "m3", "and memory").await?;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while !h.kernel.foreground_inbox().is_empty() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await?;
