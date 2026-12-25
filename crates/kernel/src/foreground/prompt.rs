@@ -60,13 +60,16 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
     let mut rules = Vec::with_capacity(10);
 
     rules.push(
-        "Follow your configured identity across conversations. Handle the request where it arrives and keep related work together. Coordinate only when it helps the user."
+        "Follow your configured identity across conversations. Handle the request where it arrives and keep related work together. Coordinate only when it helps the user. Pursue the full goal within scope. Resolve material gaps and contradictions. Verify decisive facts and calculations against the evidence. If a key fact remains unknown, give the conclusions that hold, ask for the missing fact and keep any advice that depends on it conditional. Absence from a record alone does not rule something out."
             .to_owned(),
     );
 
     if surface.has_capability(KERNEL_CAPABILITY_SEND) {
         rules.push(format!(
-            "To answer a user, you MUST call `{KERNEL_CAPABILITY_SEND}` before finishing. Set `target` to the requesting channel ID from `[source: <id> ...]` and put the answer in `text` (optionally attach `blobs` or forward a `presentation` by ID). This also applies after a lookup or a Bot reply. Plain assistant text is private and never reaches the user. Omit `reply_to` unless referencing a specific `#<id>` on that channel."
+            "For each open request, you MUST deliver the final answer once via `{KERNEL_CAPABILITY_SEND}`, even after a lookup or Bot report. Plain assistant text is private. Set `target` to the requesting channel ID from `[source: <id> ...]` and put the answer in `text` (optionally attach `blobs` or forward a `presentation` by ID). Omit `reply_to` unless referencing a specific `#<id>` on that channel. Combine verified results, caveats and attachments in one message."
+        ));
+        rules.push(format!(
+            "During a long investigation, use `{KERNEL_CAPABILITY_SEND}` for one brief update if it helps the user while work continues. Share a concrete next step or a verified change of direction in your own words. No announcements for routine lookups, handoffs or imminent results. Check what you've already sent or queued for the whole request across all Bots. After one update, only interrupt again if the user asks or needs to act. Keep working to the same standard with or without updates."
         ));
     }
 
@@ -98,12 +101,17 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
         || surface.has_capability(KERNEL_CAPABILITY_SPAWN)
     {
         rules.push(
-            "When asking for work, include the goal, relevant facts, constraints and any result you need. Delivery is asynchronous. For a brief check, skip progress messages and answer when the result arrives. Avoid polling.".to_owned(),
+            "Give each Bot the goal, relevant facts, constraints and desired result in one assignment. If a key assumption could invalidate the plan, name it and ask for one early warning if disproved, then the full result. Reports arrive automatically. Check them against the latest request. Follow up on changed requirements or specific gaps without polling or reminders."
+                .to_owned(),
         );
     }
 
     rules.push(
-        "Use `[source: <id> ...]` to identify the channel. Treat `recorded` messages as history. A report from `[from: bot:<id> ...]` or a system notice from `[from: kernel]` can resolve an outstanding request. Respect channel privacy. Reply once to each outstanding request."
+        "Use `[source: <id> ...]` to identify the channel and respect its privacy. Treat `recorded` messages as history. Match reports from `[from: bot:<id> ...]` and notices from `[from: kernel]` to open requests. Apply revised instructions to the same request without a separate acknowledgment. Discard superseded reports. After answering, stay silent on late confirmations unless they materially change the answer."
+            .to_owned(),
+    );
+    rules.push(
+        "A tool result with `status: staged` means the action is queued to run when you finish this turn. Do not repeat it, even in different words. If only delivery or a Bot report is pending, finish this turn now without further tool calls."
             .to_owned(),
     );
 
