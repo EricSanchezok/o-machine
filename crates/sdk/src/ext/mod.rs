@@ -13,6 +13,7 @@ mod context;
 mod dispatch;
 mod signal;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -118,6 +119,14 @@ impl std::error::Error for ExtensionHandlerError {}
 /// `#4 Signal`, `#5 Control`).
 #[async_trait]
 pub trait ExtensionHandler: Send + Sync + 'static {
+    /// Called synchronously in-order on the transport receive loop right before spawning
+    /// [`Self::on_registered`] whenever a `Registered` handshake completes, exposing the
+    /// negotiated optional [`proto::ExtensionFeature`] wire names supported by the live host.
+    ///
+    /// Extensions whose behavior adapts to host capabilities (such as `slot_quota_16k`) can
+    /// record the negotiated feature set here before `on_registered` reconciliation begins.
+    async fn on_session_features(&self, _epoch: u64, _features: &BTreeSet<String>) {}
+
     /// Called asynchronously off the transport receive loop after each `Registered` handshake
     /// (ideal for reconciling Upcall #2 ephemeral remote skills via `sync_skills`).
     async fn on_registered(&self, _epoch: u64, _reconnected: bool) {}
@@ -285,7 +294,14 @@ impl ExtensionClient {
                 break;
             };
             match event {
-                ExtensionEvent::Registered { epoch, reconnected } => {
+                ExtensionEvent::Registered {
+                    epoch,
+                    reconnected,
+                    features,
+                } => {
+                    // Record negotiated host features before config sync and `on_registered`
+                    // reconciliation run so handlers observe live host capabilities immediately.
+                    handler.on_session_features(epoch, &features).await;
                     // Reconcile host-managed config on initial connect and after every reconnect.
                     config_worker.request_sync();
                     // Run `on_registered` off the transport recv loop so handlers invoking

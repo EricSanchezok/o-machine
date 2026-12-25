@@ -114,6 +114,8 @@ jobs:
           cargo check --locked -p om-ext-ui --no-default-features --features client
           cargo check --locked -p om-ext-ui --no-default-features --features sandbox
           cargo check --locked -p om-ext-todo --no-default-features --features control
+          cargo clippy --locked -p om-ext-location --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p om-ext-location --no-default-features --features host --all-targets -- -D warnings
           cargo test --locked -p raster
       - name: Run workspace tests
         run: cargo nextest run --workspace --all-features --no-fail-fast

@@ -294,3 +294,53 @@ impl From<connection::SessionEnvironment> for SessionEnvironment {
         }
     }
 }
+
+mirror_enum!(
+    LocationPurpose,
+    runtime::LocationPurpose,
+    Permission,
+    Coarse,
+    Current
+);
+mirror_enum!(
+    LocationPermission,
+    runtime::LocationPermission,
+    Undetermined,
+    Denied,
+    Approximate,
+    Precise
+);
+
+#[derive(Clone, Copy, uniffi::Record)]
+pub struct LocationFix {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub accuracy_m: f64,
+    pub observed_age_ms: u64,
+}
+
+impl From<LocationFix> for runtime::LocationFix {
+    fn from(fix: LocationFix) -> Self {
+        Self {
+            latitude: fix.latitude,
+            longitude: fix.longitude,
+            accuracy_m: fix.accuracy_m,
+            observed_age_ms: fix.observed_age_ms,
+        }
+    }
+}
+
+#[derive(Clone, Copy, uniffi::Record)]
+pub struct LocationReading {
+    pub permission: LocationPermission,
+    pub fix: Option<LocationFix>,
+}
+
+impl From<LocationReading> for runtime::LocationReading {
+    fn from(reading: LocationReading) -> Self {
+        Self {
+            permission: reading.permission.into(),
+            fix: reading.fix.map(Into::into),
+        }
+    }
+}

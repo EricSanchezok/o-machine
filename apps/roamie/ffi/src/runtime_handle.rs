@@ -9,6 +9,7 @@ mod audio;
 mod bot;
 mod chat;
 mod control;
+mod location;
 mod media;
 mod notifications;
 mod presentation;

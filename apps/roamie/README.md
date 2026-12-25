@@ -126,6 +126,10 @@ For a native player, request a [`media_link`](core/src/runtime/media_link.rs) an
 
 The [verified server clock](../../docs/decisions/0061-roamie-server-time.md) drives renewal. `expires_at_ms()` reports server Unix milliseconds. Avoid comparing it with the device clock. Stop on an error and resolve it before retrying. Never log the URL, persist it, send it to JavaScript or attach a bearer to it. Clear the renderer on session loss.
 
+### Device location
+
+Run one [location task](core/src/runtime/location.rs) per native runtime. It follows the active pairing, checks the supervised [Location service](../../extensions/location/README.md) and samples on foreground use or after a send, at most once per two minutes within that connection. A send only marks a refresh for the next watch. One dedicated request slot keeps a waiting phone from occupying an interactive query slot. The native callback and coordinates stay outside the presentation bridge.
+
 ### Lifecycle
 
 Call `update_host` whenever application, network or device facts change. Inactive can preserve a transient interruption. Background or offline stops network tasks. The next foreground connection rereads the vault and durable queue under a fresh generation. Use `on_network_path_changed` when a route changes without an offline interval. Use `on_unlocked` to retry deferred credential cleanup and reopen a selected pairing blocked on a locked vault. A successful unlock can restore local access while offline.

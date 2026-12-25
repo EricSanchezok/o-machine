@@ -88,6 +88,7 @@ mod capacity;
 mod channels;
 mod delivery;
 mod faults;
+mod location;
 mod media;
 mod media_links;
 mod photo_previews;

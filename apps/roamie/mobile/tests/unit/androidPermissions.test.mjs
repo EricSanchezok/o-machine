@@ -7,6 +7,8 @@ import test from 'node:test';
 import { verifyAndroidPermissions } from '../../../scripts/android-permissions.mjs';
 
 const base = `package: dev.omachine.roamie
+uses-permission: name='android.permission.ACCESS_COARSE_LOCATION'
+uses-permission: name='android.permission.ACCESS_FINE_LOCATION'
 uses-permission: name='android.permission.ACCESS_NETWORK_STATE'
 uses-permission: name='android.permission.CAMERA'
 uses-permission: name='android.permission.INTERNET'
@@ -30,7 +32,7 @@ test('verify merged declarations, including transitive and SDK-scoped requests',
   assert.throws(() => verifyAndroidPermissions(base + overlay, [], false), /SYSTEM_ALERT_WINDOW/);
   for (const extra of [
     "uses-permission-sdk-23: name='android.permission.READ_CONTACTS'",
-    "uses-permission: name='android.permission.ACCESS_FINE_LOCATION' maxSdkVersion='30'",
+    "uses-permission: name='android.permission.ACCESS_BACKGROUND_LOCATION' maxSdkVersion='30'",
     "uses-permission-sdk-m: name='unrecognized'",
     'permission: dev.omachine.roamie.UNREVIEWED',
   ]) {

@@ -20,6 +20,7 @@ final class DeviceLifecycle: NSObject {
     private var snapshotCovers: [UIView] = []
     private var backgroundCount = 0
     private var microphonePromptOpen = false
+    private var locationPromptOpen = false
     private var transition = 0
     private var permissionResume: CheckedContinuation<Void, Never>?
 
@@ -128,6 +129,18 @@ final class DeviceLifecycle: NSObject {
         snapshotCovers.removeAll()
     }
 
+    func setLocationPromptOpen(_ open: Bool) {
+        guard locationPromptOpen != open else { return }
+        locationPromptOpen = open
+        guard !open, running else { return }
+        // If the scene remained inactive or moved to background when the location
+        // permission sheet closed or timed out, reconcile audio and host state now.
+        let current = Self.application
+        if current != .foreground {
+            reconcileState(current)
+        }
+    }
+
     @objc private func change(_ notice: Notification) {
         let application: ApplicationState
         switch notice.name {
@@ -136,6 +149,12 @@ final class DeviceLifecycle: NSObject {
             Task { [media] in await media.sweepTemporary() }
             application = .foreground
         case UIApplication.willResignActiveNotification:
+            if locationPromptOpen {
+                // Keep active voice/hands-free audio alive during the transient
+                // system location permission alert; backgrounding or locking still
+                // triggers didEnterBackground / protectedDataWillBecomeUnavailable.
+                return
+            }
             coverTaskPreview()
             application = .inactive
         case UIApplication.didEnterBackgroundNotification:
@@ -148,10 +167,15 @@ final class DeviceLifecycle: NSObject {
             return
         default: application = .inactive
         }
+        reconcileState(application)
+    }
+
+    private func reconcileState(_ application: ApplicationState) {
         if application != .inactive { finishPermissionTransition() }
         transition += 1
         let version = transition
         if application != .foreground {
+            if application == .inactive { coverTaskPreview() }
             voice.suspendAudio(preservePermissionRequest: application == .inactive && microphonePromptOpen)
         }
         Task {

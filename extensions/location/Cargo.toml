@@ -1,0 +1,63 @@
+[package]
+name = "om-ext-location"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Device-scoped foreground location for paired phones"
+
+[lib]
+test = false
+
+[[bin]]
+name = "oms-ext-location"
+path = "src/bin/oms_ext_location.rs"
+required-features = ["host"]
+test = false
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+required-features = ["host"]
+
+[features]
+default = ["host"]
+host = [
+    "dep:async-trait",
+    "dep:getrandom",
+    "dep:host",
+    "dep:proto",
+    "dep:sdk",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:tokio",
+    "sdk/ext-daemon",
+]
+
+[dependencies]
+serde.workspace = true
+async-trait = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+host = { workspace = true, optional = true }
+proto = { workspace = true, optional = true }
+sdk = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+gateway = { workspace = true, features = ["server"] }
+kernel.workspace = true
+serde_json.workspace = true
+storage = { workspace = true, features = ["in-memory"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
+toml.workspace = true
+
+[lints]
+workspace = true

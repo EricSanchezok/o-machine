@@ -6,30 +6,34 @@
 //! 1. Reasoning-first conflict supersession (hypothetical rejected, explicit protected, real
 //!    update superseded & queryable via `include_historical = true`), reversible entity alias
 //!    consolidation, observation clustering, diff-gated `StaticSlot` projection (`Foreground` vs
-//!    `Bot` exposure isolation, `<= 8 KiB`), `memory.dream.completed` `SignalBus` broadcast,
-//!    `memory.models`, and `memory.export`.
+//!    `Bot` exposure isolation, `<= 16 KiB`), `memory.dream.completed` `SignalBus` broadcast,
+//!    `memory.models`, `memory.model.{set,delete}`, and `memory.export`.
 //! 2. `mode = sleep_only` deferred tape extraction executed cleanly on `memory.dream`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kernel::bot::BotSender;
 use kernel::capability::Caller;
+use kernel::gateway::TokenPolicy;
 use kernel::signal::{SignalRecv, SignalSubscription};
 use om_ext_memory::{
-    EmbeddingCalibration, MemoryBackend as _, MemoryControlClient as _, MemoryDreamRequest,
-    MemoryExportRequest, MemoryKind, MemoryListRequest, MemoryMode, MemoryOrigin,
+    EmbeddingCalibration, MAX_PEER_PROFILES_SLOT_BYTES, MAX_SELF_PREFS_SLOT_BYTES,
+    MAX_SELF_PRIVATE_SLOT_BYTES, MEMORY_INTERFACE_CONTRACT, MemoryBackend as _,
+    MemoryControlClient as _, MemoryDreamRequest, MemoryExportRequest, MemoryKind,
+    MemoryListRequest, MemoryMode, MemoryModelDeleteRequest, MemoryModelSetRequest, MemoryOrigin,
     MemoryRuntimeConfig, RerankerMode, SIGNAL_DREAM_COMPLETED, WriteMemoryInput,
 };
 use proto::AgentExposure;
 use proto::ExtensionConfigSnapshot;
 use proto::control::TimelineSubmitRequest;
 use proto::event::{Part, Priority};
-use proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION;
+use proto::runtime::{LEGACY_MAX_SLOT_BYTES_PER_EXTENSION, MAX_SLOT_BYTES_PER_EXTENSION};
 use proto::signal::{CustomSignal, Signal, SignalFilter};
-use sdk::ExtensionHandler as _;
+use proto::{ExtensionId, ExtensionPermissions, PlaneAccess, SourceId};
+use sdk::{ClientConfig, ExtensionHandler as _, OMachineClient};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -77,6 +81,13 @@ fn cold_router() -> ColdPromptRouter {
         } else if system.contains("compiling a standing mental model") {
             if user.contains("MODEL_SLUG: self_private") {
                 Ok("## Private Profile\n- Lives in Shanghai and leads O-Machine architecture.\n- Emergency contact is Mom.".to_owned())
+            } else if user.contains("MODEL_SLUG: peer_profiles") {
+                Ok("## Key People\n- **Eric (`peer/eric`)**: Collaborator planning a Yunnan trip in late December.".to_owned())
+            } else if user.contains("MODEL_SLUG: work_omachine") {
+                Ok(
+                    "## O-Machine Engineering\n- Zero unsafe Rust and strict clippy -D warnings."
+                        .to_owned(),
+                )
             } else {
                 Ok("## Standing Preferences\n- Drinks pour-over coffee every morning.\n- Prefers concise Rust engineering explanations.".to_owned())
             }
@@ -123,6 +134,16 @@ async fn seed_cold_path_memories(h: &MemoryE2eHarness, t0: i64) -> TestResult {
             t0,
             &["Shanghai"],
             &["bio"],
+        ))
+        .await?;
+    h.backend
+        .remember(seed_write(
+            "peer/eric",
+            "Eric plans a Yunnan trip in late December and values concise festival reminders.",
+            MemoryOrigin::Explicit,
+            t0 + 1_000,
+            &["Eric"],
+            &["travel"],
         ))
         .await?;
     h.backend
@@ -196,11 +217,11 @@ async fn extension_plane_e2e_cold_dreamer_conflicts_slots_exposure_diff_gate_and
     assert_eq!(report.memories_superseded, 1);
     assert_eq!(report.entities_consolidated, 1);
     assert_eq!(report.observations_created, 1);
-    assert_eq!(report.slots_updated, 2);
+    assert_eq!(report.slots_updated, 3);
 
     let sig = next_dream_signal(&mut sig_sub).await?;
     assert_eq!(sig.payload["memories_superseded"].as_u64(), Some(1));
-    assert_eq!(sig.payload["slots_updated"].as_u64(), Some(2));
+    assert_eq!(sig.payload["slots_updated"].as_u64(), Some(3));
 
     verify_live_static_slots_and_exposure(&h).await?;
 
@@ -210,7 +231,7 @@ async fn extension_plane_e2e_cold_dreamer_conflicts_slots_exposure_diff_gate_and
         h.backend.save_mental_model(&m).await?;
     }
     let unchanged = h.admin.memory_dream(&MemoryDreamRequest::default()).await?;
-    assert_eq!(unchanged.models_recompiled, 2);
+    assert_eq!(unchanged.models_recompiled, 3);
     assert_eq!(unchanged.slots_updated, 0);
 
     // Forced dream (`force_compile = true`) republishes StaticSlots even when SHA-256 is unchanged.
@@ -221,10 +242,10 @@ async fn extension_plane_e2e_cold_dreamer_conflicts_slots_exposure_diff_gate_and
             force_compile: true,
         })
         .await?;
-    assert_eq!(forced.models_recompiled, 2);
-    assert_eq!(forced.slots_updated, 2);
+    assert_eq!(forced.models_recompiled, 3);
+    assert_eq!(forced.slots_updated, 3);
 
-    // Export with historical shows superseded memory and both compiled mental models.
+    // Export with historical shows superseded memory and all three compiled mental models.
     let exported = h
         .admin
         .memory_export(&MemoryExportRequest {
@@ -234,10 +255,11 @@ async fn extension_plane_e2e_cold_dreamer_conflicts_slots_exposure_diff_gate_and
         })
         .await?;
     assert_eq!(exported.historical_count, 1);
-    assert_eq!(exported.models_count, 2);
+    assert_eq!(exported.models_count, 3);
     assert!(exported.markdown.contains("## Historical Memories"));
     assert!(exported.markdown.contains("superseded_by="));
     assert!(exported.markdown.contains("### `ext:memory:self_private`"));
+    assert!(exported.markdown.contains("### `ext:memory:peer_profiles`"));
 
     h.shutdown().await;
     Ok(())
@@ -249,19 +271,28 @@ async fn verify_live_static_slots_and_exposure(h: &MemoryE2eHarness) -> TestResu
         .iter()
         .find(|s| s.slot_id == "ext:memory:self_private")
         .ok_or("missing kernel slot ext:memory:self_private")?;
+    let peer_slot = kernel_slots
+        .iter()
+        .find(|s| s.slot_id == "ext:memory:peer_profiles")
+        .ok_or("missing kernel slot ext:memory:peer_profiles")?;
     let prefs_slot = kernel_slots
         .iter()
         .find(|s| s.slot_id == "ext:memory:self_prefs")
         .ok_or("missing kernel slot ext:memory:self_prefs")?;
     assert_eq!(priv_slot.exposure, AgentExposure::Foreground);
+    assert_eq!(peer_slot.exposure, AgentExposure::Foreground);
     assert_eq!(prefs_slot.exposure, AgentExposure::Both);
 
     let models = h.admin.memory_models().await?;
-    assert_eq!(models.models.len(), 2);
+    assert_eq!(models.models.len(), 3);
+    assert_eq!(
+        models.reserved_slot_bytes,
+        MAX_SELF_PRIVATE_SLOT_BYTES + MAX_PEER_PROFILES_SLOT_BYTES + MAX_SELF_PREFS_SLOT_BYTES
+    );
     assert!(models.total_slot_bytes > 0);
     assert!(models.total_slot_bytes <= MAX_SLOT_BYTES_PER_EXTENSION);
 
-    // Foreground turn sees BOTH `self_private` and `self_prefs` in static `Zone 0`.
+    // Foreground turn sees `self_private`, `peer_profiles`, and `self_prefs` in static `Zone 0`.
     h.oracle.push_turn(Vec::new());
     h.admin
         .timeline()
@@ -278,13 +309,15 @@ async fn verify_live_static_slots_and_exposure(h: &MemoryE2eHarness) -> TestResu
     let _ = h.wait_foreground_turns(1).await?;
     let fg_contexts = h.oracle.take_seen_contexts();
     assert!(
-        fg_contexts
-            .iter()
-            .any(|c| c.contains("Lives in Shanghai") && c.contains("Drinks pour-over coffee")),
-        "Foreground must mount both self_private and self_prefs StaticSlots"
+        fg_contexts.iter().any(|c| {
+            c.contains("Lives in Shanghai")
+                && c.contains("Yunnan trip")
+                && c.contains("Drinks pour-over coffee")
+        }),
+        "Foreground must mount self_private, peer_profiles, and self_prefs StaticSlots"
     );
 
-    // Specialist Bot turn sees `self_prefs` ONLY and NEVER `self_private`!
+    // Specialist Bot turn sees `self_prefs` ONLY and NEVER `self_private` or `peer_profiles`!
     let bot = h
         .kernel
         .bots()
@@ -318,8 +351,8 @@ async fn verify_live_static_slots_and_exposure(h: &MemoryE2eHarness) -> TestResu
     assert!(
         bot_contexts
             .iter()
-            .all(|c| !c.contains("Lives in Shanghai")),
-        "Bot must NEVER receive ext:memory:self_private (AgentExposure::Foreground)"
+            .all(|c| !c.contains("Lives in Shanghai") && !c.contains("Yunnan trip")),
+        "Bot must NEVER receive Foreground-only ext:memory:self_private or ext:memory:peer_profiles"
     );
     Ok(())
 }
@@ -398,7 +431,7 @@ async fn extension_plane_e2e_sleep_only_defers_ingestion_until_memory_dream() ->
 
     let status = h.admin.memory_status().await?;
     assert!(status.last_dream_ms.is_some());
-    assert_eq!(status.mental_models, 2);
+    assert_eq!(status.mental_models, 3);
     assert_eq!(status.mental_models_dirty, 0);
 
     h.shutdown().await;
@@ -570,5 +603,361 @@ async fn extension_plane_e2e_bot_signals_do_not_starve_dreamer_foreground_idle_t
     assert_eq!(h.backend.stats().await?.mental_models_dirty, 0);
 
     h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_plane_e2e_mental_model_set_delete_slot_sync_and_quota() -> TestResult {
+    let dir = tempdir()?;
+    let cfg = MemoryRuntimeConfig {
+        mode: MemoryMode::ExplicitOnly,
+        reranker: RerankerMode::Disabled,
+        ..MemoryRuntimeConfig::default()
+    };
+    let h = MemoryE2eHarness::start_with_full_pipeline(
+        dir.path(),
+        cfg,
+        Some(Duration::from_millis(40)),
+    )
+    .await?;
+    h.oracle.set_cold_router(cold_router());
+
+    // 1. Default 3 standing models reserve 14 KiB -> creating a 2 KiB custom model fits (`16 KiB`),
+    //    and exceeding `16 KiB` rejects cleanly before mutating DB or slots.
+    let created = h
+        .admin
+        .memory_model_set(&MemoryModelSetRequest {
+            slug: "work_omachine".to_owned(),
+            bank_pattern: Some("work/o-machine".to_owned()),
+            exposure: Some(AgentExposure::Both),
+            query_prompt: Some("Summarize O-Machine architectural invariants.".to_owned()),
+            max_bytes: Some(2_048),
+        })
+        .await?;
+    assert!(created.created);
+    assert_eq!(created.reserved_slot_bytes, MAX_SLOT_BYTES_PER_EXTENSION);
+
+    let over_quota = h
+        .admin
+        .memory_model_set(&MemoryModelSetRequest {
+            slug: "overflow_model".to_owned(),
+            bank_pattern: Some("work/other".to_owned()),
+            exposure: None,
+            query_prompt: Some("Should fail quota check.".to_owned()),
+            max_bytes: Some(512),
+        })
+        .await;
+    assert!(over_quota.is_err());
+
+    verify_model_set_transitions_and_delete(&h).await?;
+    verify_model_auth(&h).await?;
+    verify_model_shrink_clamping(&h).await?;
+    verify_orphan_reconcile_and_legacy_8k_host(&h).await?;
+
+    h.shutdown().await;
+    Ok(())
+}
+
+async fn verify_model_set_transitions_and_delete(h: &MemoryE2eHarness) -> TestResult {
+    // Seed `work/o-machine` memory and compile -> live kernel slot appears with `Both` exposure.
+    h.backend
+        .remember(seed_write(
+            "work/o-machine",
+            "O-Machine enforces zero unsafe Rust and strict clippy -D warnings.",
+            MemoryOrigin::Explicit,
+            1_796_600_000_000,
+            &["O-Machine"],
+            &["rust"],
+        ))
+        .await?;
+    let report = h.admin.memory_dream(&MemoryDreamRequest::default()).await?;
+    assert_eq!(report.slots_updated, 1);
+    let slot_before = h
+        .admin
+        .slots()
+        .list()
+        .await?
+        .into_iter()
+        .find(|s| s.slot_id == "ext:memory:work_omachine")
+        .ok_or("missing compiled work_omachine kernel slot")?;
+    assert_eq!(slot_before.exposure, AgentExposure::Both);
+
+    // Exposure-only update tightens kernel slot synchronously without marking dirty.
+    let tightened = h
+        .admin
+        .memory_model_set(&MemoryModelSetRequest {
+            slug: "work_omachine".to_owned(),
+            bank_pattern: None,
+            exposure: Some(AgentExposure::Foreground),
+            query_prompt: None,
+            max_bytes: None,
+        })
+        .await?;
+    assert!(!tightened.created && !tightened.model.dirty);
+    let slot_after_tighten = h
+        .admin
+        .slots()
+        .list()
+        .await?
+        .into_iter()
+        .find(|s| s.slot_id == "ext:memory:work_omachine")
+        .ok_or("missing tightened work_omachine slot")?;
+    assert_eq!(slot_after_tighten.exposure, AgentExposure::Foreground);
+
+    // Changing `bank_pattern` deletes the stale kernel slot immediately and marks dirty.
+    let retargeted = h
+        .admin
+        .memory_model_set(&MemoryModelSetRequest {
+            slug: "work_omachine".to_owned(),
+            bank_pattern: Some("work/next".to_owned()),
+            exposure: None,
+            query_prompt: None,
+            max_bytes: None,
+        })
+        .await?;
+    assert!(retargeted.model.dirty && retargeted.model.compiled_md.is_empty());
+    assert!(
+        h.admin
+            .slots()
+            .list()
+            .await?
+            .iter()
+            .all(|s| s.slot_id != "ext:memory:work_omachine")
+    );
+
+    // Recompile under `work/o-machine`, then delete -> removes both DB row and live kernel slot.
+    let _ = h
+        .admin
+        .memory_model_set(&MemoryModelSetRequest {
+            slug: "work_omachine".to_owned(),
+            bank_pattern: Some("work/o-machine".to_owned()),
+            exposure: None,
+            query_prompt: None,
+            max_bytes: None,
+        })
+        .await?;
+    let _ = h.admin.memory_dream(&MemoryDreamRequest::default()).await?;
+    assert!(
+        h.admin
+            .slots()
+            .list()
+            .await?
+            .iter()
+            .any(|s| s.slot_id == "ext:memory:work_omachine")
+    );
+
+    let deleted = h
+        .admin
+        .memory_model_delete(&MemoryModelDeleteRequest {
+            slug: "work_omachine".to_owned(),
+        })
+        .await?;
+    assert!(deleted.deleted && deleted.slot_deleted);
+    assert_eq!(deleted.reserved_slot_bytes, 14_336);
+    assert!(
+        h.admin
+            .slots()
+            .list()
+            .await?
+            .iter()
+            .all(|s| s.slot_id != "ext:memory:work_omachine")
+    );
+    Ok(())
+}
+
+async fn verify_model_auth(h: &MemoryE2eHarness) -> TestResult {
+    // 2. Verify live `memory@1.1` contract advertisement and negotiated 16 KiB host quota.
+    assert_eq!(h.manager.host_slot_quota(), MAX_SLOT_BYTES_PER_EXTENSION);
+    let services = h.admin.runtime().controls().await?;
+    let mem_svc = services
+        .iter()
+        .find(|s| s.namespace == "memory")
+        .ok_or("missing memory control service")?;
+    assert_eq!(
+        mem_svc
+            .interface
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some(MEMORY_INTERFACE_CONTRACT)
+    );
+
+    // 3. Peer extension (`Actor::Extension`) with `memory@1` control_call_interfaces can call
+    //    read-only `memory.models` but is REJECTED on operator-only `memory.model.{set,delete}`.
+    let mut peer_perms = ExtensionPermissions::minimal(ExtensionId::new("peer-ext")?);
+    peer_perms
+        .control_call_interfaces
+        .insert("memory@1".to_owned());
+    let peer_token = "tok_peer_ext_model_guard";
+    h.kernel.gateway().set_memory_token(
+        peer_token,
+        TokenPolicy {
+            source_id: SourceId::new("ext:peer-ext")?,
+            label: Some("peer-ext".to_owned()),
+            planes: PlaneAccess {
+                data: false,
+                control: true,
+                extension: true,
+            },
+            extension: Some(peer_perms),
+        },
+    )?;
+    let peer_client =
+        OMachineClient::new(ClientConfig::new(h.admin.active_endpoint(), peer_token))?;
+    assert_eq!(peer_client.memory_models().await?.models.len(), 3);
+    let peer_set = peer_client
+        .memory_model_set(&MemoryModelSetRequest {
+            slug: "self_private".to_owned(),
+            bank_pattern: None,
+            exposure: Some(AgentExposure::Both),
+            query_prompt: None,
+            max_bytes: None,
+        })
+        .await;
+    assert!(
+        matches!(peer_set, Err(sdk::GatewayError::Unauthorized(_))),
+        "peer extension must not mutate mental model exposure: {peer_set:?}"
+    );
+    let peer_del = peer_client
+        .memory_model_delete(&MemoryModelDeleteRequest {
+            slug: "self_private".to_owned(),
+        })
+        .await;
+    assert!(
+        matches!(peer_del, Err(sdk::GatewayError::Unauthorized(_))),
+        "peer extension must not delete mental models: {peer_del:?}"
+    );
+    Ok(())
+}
+
+async fn verify_model_shrink_clamping(h: &MemoryE2eHarness) -> TestResult {
+    // 4. Shrinking `max_bytes` below compiled length clamps the live kernel `StaticSlot` immediately.
+    h.oracle
+        .set_cold_router(Arc::new(|system: &str, user: &str| {
+            if system.contains("compiling a standing mental model")
+                && user.contains("MODEL_SLUG: self_private")
+            {
+                Ok(format!("## Private\n{}", "a".repeat(600)))
+            } else {
+                Ok("{}".to_owned())
+            }
+        }));
+    h.backend
+        .remember(seed_write(
+            "self/private",
+            "Long private narrative for shrink clamping test.",
+            MemoryOrigin::Explicit,
+            1_796_600_100_000,
+            &[],
+            &[],
+        ))
+        .await?;
+    let _ = h.admin.memory_dream(&MemoryDreamRequest::default()).await?;
+    let shrunk = h
+        .admin
+        .memory_model_set(&MemoryModelSetRequest {
+            slug: "self_private".to_owned(),
+            bank_pattern: None,
+            exposure: None,
+            query_prompt: None,
+            max_bytes: Some(300),
+        })
+        .await?;
+    assert!(shrunk.model.compiled_md.len() <= 300);
+    assert!(shrunk.model.dirty);
+    let live_shrunk = h
+        .admin
+        .slots()
+        .list()
+        .await?
+        .into_iter()
+        .find(|s| s.slot_id == "ext:memory:self_private")
+        .ok_or("missing clamped self_private slot")?;
+    assert!(live_shrunk.content.len() <= 300);
+    Ok(())
+}
+
+async fn verify_orphan_reconcile_and_legacy_8k_host(h: &MemoryE2eHarness) -> TestResult {
+    // 5. Orphan kernel slot deletion (when DB row absent) and `on_registered` reconciliation.
+    let ext_client = OMachineClient::new(ClientConfig::new(
+        h.admin.active_endpoint(),
+        "tok_ext_memory_e2e",
+    ))?;
+    let _ = ext_client
+        .slots()
+        .put("orphan_slot", "stale orphan content")
+        .await?;
+    let orphan_del = h
+        .admin
+        .memory_model_delete(&MemoryModelDeleteRequest {
+            slug: "orphan_slot".to_owned(),
+        })
+        .await?;
+    assert!(!orphan_del.deleted && orphan_del.slot_deleted);
+
+    let _ = ext_client
+        .slots()
+        .put("rollback_orphan", "left behind by rollback")
+        .await?;
+    let _ = ext_client.slots().delete("self_private").await?;
+    h.manager.on_registered(2, true).await;
+    let reconciled_slots = h.admin.slots().list().await?;
+    assert!(
+        reconciled_slots
+            .iter()
+            .all(|s| s.slot_id != "ext:memory:rollback_orphan"),
+        "on_registered must sweep orphan ext:memory:* slots absent from SQLite"
+    );
+    assert!(
+        reconciled_slots
+            .iter()
+            .any(|s| s.slot_id == "ext:memory:self_private"),
+        "on_registered must restore missing compiled StaticSlots from SQLite"
+    );
+
+    // 6. Legacy 8 KiB host negotiation (`SlotQuota16k` absent): `memory.models` reports 8192 B,
+    //    creating past 8192 B fails with upgrade hint, while shrinking an existing model succeeds.
+    h.manager.on_session_features(3, &BTreeSet::new()).await;
+    assert_eq!(
+        h.manager.host_slot_quota(),
+        LEGACY_MAX_SLOT_BYTES_PER_EXTENSION
+    );
+    assert_eq!(
+        h.admin.memory_models().await?.max_slot_bytes,
+        LEGACY_MAX_SLOT_BYTES_PER_EXTENSION
+    );
+    let legacy_over = h
+        .admin
+        .memory_model_set(&MemoryModelSetRequest {
+            slug: "too_large_for_legacy".to_owned(),
+            bank_pattern: Some("work/legacy".to_owned()),
+            exposure: None,
+            query_prompt: Some("Should fail on 8 KiB host.".to_owned()),
+            max_bytes: Some(2_048),
+        })
+        .await;
+    let Err(legacy_err) = legacy_over else {
+        return Err("legacy 8 KiB host must reject exceeding 8192 B".into());
+    };
+    assert!(
+        legacy_err.to_string().contains("8192"),
+        "legacy 8 KiB host error must include live 8192 B diagnostic: {legacy_err}"
+    );
+    let legacy_shrink = h
+        .admin
+        .memory_model_set(&MemoryModelSetRequest {
+            slug: "peer_profiles".to_owned(),
+            bank_pattern: None,
+            exposure: None,
+            query_prompt: None,
+            max_bytes: Some(2_048),
+        })
+        .await?;
+    assert_eq!(
+        legacy_shrink.max_slot_bytes,
+        LEGACY_MAX_SLOT_BYTES_PER_EXTENSION
+    );
+    assert_eq!(legacy_shrink.model.max_bytes, 2_048);
+
     Ok(())
 }

@@ -28,8 +28,26 @@ pub const DEFAULT_MEDIA_KEEP_RECENT_TURNS: usize = 2;
 /// Maximum number of `ext:<id>:*` static prompt slots a single extension may maintain.
 pub const MAX_SLOTS_PER_EXTENSION: usize = 16;
 
-/// Maximum aggregate UTF-8 byte length across all `ext:<id>:*` static prompt slots of one extension (`8 KiB`).
-pub const MAX_SLOT_BYTES_PER_EXTENSION: usize = 8_192;
+/// Legacy per-extension `StaticSlot` aggregate UTF-8 byte quota enforced by `oms <= v0.1.6`
+/// hosts that do not advertise [`crate::contract::ExtensionFeature::SlotQuota16k`] (`8 KiB`).
+pub const LEGACY_MAX_SLOT_BYTES_PER_EXTENSION: usize = 8_192;
+
+/// Maximum aggregate UTF-8 byte length across all `ext:<id>:*` static prompt slots of one extension (`16 KiB`).
+pub const MAX_SLOT_BYTES_PER_EXTENSION: usize = 16_384;
+
+/// Resolves the live host per-extension `StaticSlot` byte quota from the negotiated
+/// Extension Plane feature set: `16 KiB` when [`crate::contract::ExtensionFeature::SlotQuota16k`]
+/// is present, falling back to `8 KiB` for legacy `oms <= v0.1.6` hosts.
+#[must_use]
+pub fn effective_slot_bytes_quota(
+    negotiated_features: &std::collections::BTreeSet<String>,
+) -> usize {
+    if negotiated_features.contains(crate::contract::ExtensionFeature::SlotQuota16k.as_str()) {
+        MAX_SLOT_BYTES_PER_EXTENSION
+    } else {
+        LEGACY_MAX_SLOT_BYTES_PER_EXTENSION
+    }
+}
 
 /// Default maximum number of concurrent speculative Foreground trajectories (`4`).
 pub const DEFAULT_FOREGROUND_MAX_CONCURRENT_TRAJECTORIES: usize = 4;

@@ -25,6 +25,7 @@ use crate::{
     capture::MicrophoneInput,
     contract::{
         connection::{AuthenticationState, ConnectionState, SessionEnvironment},
+        delivery::MessageEnqueueReceipt,
         identifiers::{LocalMessageId, SessionGeneration, VoiceOperationId},
         machine::SessionId,
         voice::{VoiceConversationState, VoiceEffect, VoiceSnapshot},
@@ -50,6 +51,7 @@ pub(super) struct Session {
     pub stored: StoredSession,
     pub transport: Option<Transport>,
     pub pending: Option<PendingRequest>,
+    pub location_signals: std::sync::Arc<super::location::LocationSignals>,
     pub uploads: Uploads,
     pub downloads: super::downloads::SessionDownloads,
     pub answers: std::sync::Arc<om_ext_ui::client::AnswerSession>,
@@ -94,6 +96,7 @@ impl Session {
             stored,
             transport,
             pending: None,
+            location_signals: std::sync::Arc::default(),
             uploads: Uploads::default(),
             downloads: super::downloads::SessionDownloads::default(),
             answers: std::sync::Arc::default(),
@@ -104,6 +107,25 @@ impl Session {
             capture: None,
             reply_wait: None,
         })
+    }
+
+    pub(super) fn admit_outbox_if<T>(
+        &mut self,
+        commit: impl FnOnce(&mut StoredSession, &SessionId) -> RuntimeResult<T>,
+        admitted: impl FnOnce(&T) -> bool,
+    ) -> RuntimeResult<T> {
+        let outcome = commit(&mut self.stored, &self.id)?;
+        if admitted(&outcome) {
+            self.location_signals.request_refresh();
+        }
+        Ok(outcome)
+    }
+
+    pub(super) fn admit_outbox(
+        &mut self,
+        commit: impl FnOnce(&mut StoredSession, &SessionId) -> RuntimeResult<MessageEnqueueReceipt>,
+    ) -> RuntimeResult<MessageEnqueueReceipt> {
+        self.admit_outbox_if(commit, |_| true)
     }
 
     pub(super) fn status(&self) -> RuntimeResult<RuntimeStatus> {
@@ -236,6 +258,10 @@ impl Session {
                 let mut environment = self.stored.chat()?.environment();
                 environment.signal = state;
                 self.update_environment(resources, environment)
+            }
+            Observation::RuntimeChanged => {
+                self.location_signals.notify_runtime_changed();
+                Ok(())
             }
             Observation::BotThreadEnded => {
                 self.bot_threads.release_cancelled();

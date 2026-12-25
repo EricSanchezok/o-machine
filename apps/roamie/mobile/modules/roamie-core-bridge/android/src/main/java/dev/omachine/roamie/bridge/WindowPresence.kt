@@ -212,6 +212,21 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
         transition(next)
     }
 
+    fun interactiveEpoch(): Long? {
+        refresh.run()
+        return hiddenCount.takeIf { access.value == WindowAccess.INTERACTIVE }
+    }
+
+    suspend fun awaitInteractive(): Long? {
+        refresh.run()
+        val state = access.first { it != WindowAccess.VISIBLE }
+        return hiddenCount.takeIf { state == WindowAccess.INTERACTIVE }
+    }
+
+    suspend fun awaitInterruption() {
+        access.first { it != WindowAccess.INTERACTIVE }
+    }
+
     private fun hide() {
         transition(WindowAccess.HIDDEN)
         val owner = activity ?: return

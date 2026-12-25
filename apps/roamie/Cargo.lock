@@ -2829,6 +2829,7 @@ dependencies = [
  "kernel",
  "mime",
  "om-ext-embodied",
+ "om-ext-location",
  "om-ext-mcp",
  "om-ext-memory",
  "om-ext-push",
@@ -2941,6 +2942,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "om-ext-location"
+version = "0.1.6"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

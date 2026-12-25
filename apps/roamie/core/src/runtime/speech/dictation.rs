@@ -23,7 +23,6 @@ use crate::{
             SpeechRecognitionState, UtteranceAcceptance, VoiceCaptureState, VoiceInteractionMode,
         },
     },
-    storage::StorageError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,15 +149,20 @@ impl SessionHandle {
             let outcome = self
                 .call(move |session, resources| {
                     let busy = microphone.has_speech()?;
-                    match resources.store.transition(&mut session.stored, |chat| {
-                        chat.accept_utterance(operation, message, &text, busy, &session.id)
-                    }) {
+                    match session.admit_outbox_if(
+                        |stored, id| {
+                            Ok(resources.store.transition(stored, |chat| {
+                                chat.accept_utterance(operation, message, &text, busy, id)
+                            })?)
+                        },
+                        |accepted| *accepted == UtteranceAcceptance::Enqueued,
+                    ) {
                         Ok(UtteranceAcceptance::MoreQueued) => Ok(None),
                         Ok(UtteranceAcceptance::AwaitingContinuation) => {
                             Ok(Some(UtteranceOutcome::AwaitingContinuation))
                         }
                         Ok(UtteranceAcceptance::Enqueued) => Ok(Some(UtteranceOutcome::Enqueued)),
-                        Err(StorageError::Domain(RoamieError::InvalidAttachment)) => {
+                        Err(RuntimeError::Domain(RoamieError::InvalidAttachment)) => {
                             let chat = session.stored.chat()?;
                             chat.can_clear_failed_operation(operation, &session.id)?;
                             let count = chat.queued_utterances();
@@ -168,7 +172,7 @@ impl SessionHandle {
                             })?;
                             Ok(Some(UtteranceOutcome::Skipped))
                         }
-                        Err(error) => Err(error.into()),
+                        Err(error) => Err(error),
                     }
                 })
                 .await?;

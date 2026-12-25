@@ -24,7 +24,7 @@ Equip O-Machine's `om-ext/0-alpha` microkernel with three orthogonal, domain-neu
    - `BotTalkRequest.idempotency_key` deduplicates concurrent in-flight requests via singleflight `IdempotencyState::{InFlight, Accepted}` (preventing false `delivered: true` when a leader fails), RAII `UnpersistedEnvelopesGuard`, atomic `BotSlot::{Activating, Active}` activation, and durable `EventStore::contains_idempotency_key` (zero DB migrations), returning `BotTalkReceipt { bot_id, delivered, created }`.
 3. **Unified `AgentExposure` & Operator-First `StaticSlot` Quotas**:
    - Single `proto::AgentExposure { Foreground, Bot, Both }` enum governs both `CapabilityGroup` (default `Bot`) and `StaticSlot` (default `Both`).
-   - `slot.put` and `om slot set [--exposure <foreground|bot|both>]` preserve existing exposure when `--exposure` is omitted on update, render operator slots strictly before `ext:*` slots within `max_static_slot_bytes`, enforce per-extension `MAX_SLOTS_PER_EXTENSION (16)` and `MAX_SLOT_BYTES_PER_EXTENSION (8 KiB)` quotas, and return extension-scoped `slots_count`.
+   - `slot.put` and `om slot set [--exposure <foreground|bot|both>]` preserve existing exposure when `--exposure` is omitted on update, render operator slots strictly before `ext:*` slots within `max_static_slot_bytes` (`96 KiB` default), enforce per-extension `MAX_SLOTS_PER_EXTENSION (16)` and `MAX_SLOT_BYTES_PER_EXTENSION (16 KiB)` quotas (advertised to extensions via `ExtensionFeature::SlotQuota16k`; legacy `oms <= v0.1.6` hosts enforce `LEGACY_MAX_SLOT_BYTES_PER_EXTENSION` `8 KiB`), and return extension-scoped `slots_count`.
 
 ## Plan
 

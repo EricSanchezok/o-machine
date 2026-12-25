@@ -185,11 +185,13 @@ impl SessionHandle {
             {
                 return Err(RoamieError::InvalidAttachment.into());
             }
-            Ok(resources
-                .store
-                .transition_with_media(&mut session.stored, &media, |chat| {
-                    chat.enqueue_message(input, &session.id)
-                })?)
+            session.admit_outbox(|stored, id| {
+                Ok(resources
+                    .store
+                    .transition_with_media(stored, &media, |chat| {
+                        chat.enqueue_message(input, id)
+                    })?)
+            })
         })
         .await
     }
