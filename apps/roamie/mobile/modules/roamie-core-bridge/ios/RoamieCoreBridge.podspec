@@ -5,7 +5,7 @@
 Pod::Spec.new do |spec|
   spec.name = 'RoamieCoreBridge'
   spec.module_name = 'RoamieCoreBridge'
-  spec.version = '0.1.6'
+  spec.version = '0.1.7'
   spec.summary = 'Roamie device host and Expo module.'
   spec.author = 'O-Machine contributors'
   spec.homepage = 'https://github.com/EricSanchezok/o-machine'

@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "gateway"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1512,7 +1512,7 @@ checksum = "1375363a85dc34bb6da467d07d532f05f5396ed4d56ee0ff1871966ddbe99e91"
 
 [[package]]
 name = "host"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "rand 0.10.5",
  "serde",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2815,7 +2815,7 @@ dependencies = [
 
 [[package]]
 name = "o-machine-roamie-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "axum",
@@ -2856,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "o-machine-roamie-ffi"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "gateway",
@@ -2934,7 +2934,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-embodied"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "host",
  "proto",
@@ -2946,14 +2946,14 @@ dependencies = [
 
 [[package]]
 name = "om-ext-location"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "om-ext-mcp"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "host",
  "proto",
@@ -2968,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-memory"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "host",
  "proto",
@@ -2980,7 +2980,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-push"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3004,7 +3004,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-scheduler"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "host",
  "proto",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-speech"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3033,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-todo"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "proto",
  "sdk",
@@ -3044,7 +3044,7 @@ dependencies = [
 
 [[package]]
 name = "om-ext-ui"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -3360,7 +3360,7 @@ dependencies = [
 
 [[package]]
 name = "proto"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3528,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "raster"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "gif",
  "heifer",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "roamie-bindgen"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "host",
  "uniffi",
@@ -3865,7 +3865,7 @@ dependencies = [
 
 [[package]]
 name = "sdk"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "gateway",
@@ -4214,7 +4214,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storage"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "async-trait",
  "bytes",
