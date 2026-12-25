@@ -340,6 +340,28 @@ impl HomieTestRig {
         Ok(created.uri)
     }
 
+    /// Waits until the server's `SignalBus` has registered at least one active fact subscriber
+    /// (Homie's `WS /v1/signal` connection), using a filtered-out `SkillsChanged` probe so zero
+    /// frames or state changes reach Homie.
+    pub(crate) async fn wait_for_signal_subscribed(&self) -> TestResult {
+        timeout_op("WS /v1/signal subscribed", async {
+            loop {
+                let mut subscribed = false;
+                self.kernel.signals().publish_fact_with(|| {
+                    subscribed = true;
+                    proto::signal::Signal::SkillsChanged {
+                        root_sha256: String::new(),
+                    }
+                });
+                if subscribed {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+    }
+
     /// Pairs a fresh [`HomieRuntime`] rooted in a new [`TempDir`] and waits until connected.
     pub(crate) async fn pair_fresh_homie(
         &self,
@@ -384,33 +406,72 @@ pub(crate) async fn timeout_op<T>(label: &str, fut: impl Future<Output = T>) -> 
         .map_err(|_| format!("timed out waiting for {label}").into())
 }
 
+pub(crate) fn drain_buffered_events(rx: &mut broadcast::Receiver<HomieEvent>) {
+    while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = rx.try_recv() {}
+}
+
+pub(crate) fn now_epoch_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+/// Sleeps briefly until wall-clock milliseconds strictly exceed `prev_ms` so deterministic
+/// Ed25519 presign tickets (`expires_at_ms`) cannot collide on fast hosts.
+pub(crate) async fn advance_past_epoch_ms(prev_ms: u128) {
+    while now_epoch_ms() <= prev_ms {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 pub(crate) async fn wait_for_connected(
     runtime: &HomieRuntime,
     rx: &mut broadcast::Receiver<HomieEvent>,
 ) -> TestResult {
-    if runtime.machine_snapshot().connection == ConnectionState::Connected {
-        return Ok(());
-    }
-    wait_for_event(rx, "MachineChanged(Connected)", |ev| {
-        matches!(
-            ev,
-            HomieEvent::MachineChanged(snap) if snap.connection == ConnectionState::Connected
-        )
-    })
-    .await?;
-    Ok(())
+    wait_for_event_or_live(
+        rx,
+        "MachineChanged(Connected)",
+        || {
+            let snap = runtime.machine_snapshot();
+            (snap.connection == ConnectionState::Connected && snap.session.is_some()).then_some(())
+        },
+        |ev| {
+            let expected_session = runtime.machine_snapshot().session;
+            matches!(
+                ev,
+                HomieEvent::MachineChanged(snap)
+                    if snap.connection == ConnectionState::Connected
+                        && expected_session.is_some()
+                        && snap.session == expected_session
+            )
+            .then_some(())
+        },
+    )
+    .await
 }
 
-pub(crate) async fn wait_for_event(
+pub(crate) async fn wait_for_event_or_live<T>(
     rx: &mut broadcast::Receiver<HomieEvent>,
     label: &str,
-    mut predicate: impl FnMut(&HomieEvent) -> bool,
-) -> TestResult<HomieEvent> {
+    mut check_live: impl FnMut() -> Option<T>,
+    mut match_event: impl FnMut(HomieEvent) -> Option<T>,
+) -> TestResult<T> {
+    if let Some(val) = check_live() {
+        return Ok(val);
+    }
     timeout_op(label, async {
         loop {
             match rx.recv().await {
-                Ok(ev) if predicate(&ev) => return Ok(ev),
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Ok(ev) => {
+                    if let Some(val) = match_event(ev) {
+                        return Ok(val);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(val) = check_live() {
+                        return Ok(val);
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => {
                     return Err(
                         format!("broadcast channel closed while waiting for {label}").into(),
@@ -422,12 +483,20 @@ pub(crate) async fn wait_for_event(
     .await?
 }
 
+pub(crate) async fn wait_for_event(
+    rx: &mut broadcast::Receiver<HomieEvent>,
+    label: &str,
+    mut predicate: impl FnMut(&HomieEvent) -> bool,
+) -> TestResult<HomieEvent> {
+    wait_for_event_or_live(rx, label, || None, |ev| predicate(&ev).then_some(ev)).await
+}
+
 pub(crate) async fn stage_and_wait_ready(
     runtime: &HomieRuntime,
     rx: &mut broadcast::Receiver<HomieEvent>,
     paths: Vec<String>,
 ) -> TestResult<Vec<String>> {
-    use o_machine_homie_core::contract::{BlobStageUploadsInput, BlobUploadStage};
+    use o_machine_homie_core::contract::{BlobStageUploadsInput, BlobUploadItem, BlobUploadStage};
 
     let staged = runtime
         .stage_blob_uploads(&BlobStageUploadsInput {
@@ -436,23 +505,19 @@ pub(crate) async fn stage_and_wait_ready(
         })
         .await?;
     let ids: Vec<String> = staged.iter().map(|item| item.upload_id.clone()).collect();
-    if !runtime
-        .blob_upload_snapshot()
-        .iter()
-        .all(|item| !ids.contains(&item.upload_id) || item.stage == BlobUploadStage::Ready)
-    {
-        wait_for_event(rx, "staged uploads ready", |ev| {
-            matches!(
-                ev,
-                HomieEvent::BlobUploadsChanged(items)
-                    if ids.iter().all(|id| {
-                        items
-                            .iter()
-                            .any(|it| it.upload_id == *id && it.stage == BlobUploadStage::Ready)
-                    })
-            )
+    let all_ready = |items: &[BlobUploadItem]| {
+        ids.iter().all(|id| {
+            items
+                .iter()
+                .any(|it| it.upload_id == *id && it.stage == BlobUploadStage::Ready)
         })
-        .await?;
-    }
+    };
+    wait_for_event_or_live(
+        rx,
+        "staged uploads ready",
+        || all_ready(&runtime.blob_upload_snapshot()).then_some(()),
+        |ev| matches!(ev, HomieEvent::BlobUploadsChanged(items) if all_ready(&items)).then_some(()),
+    )
+    .await?;
     Ok(ids)
 }

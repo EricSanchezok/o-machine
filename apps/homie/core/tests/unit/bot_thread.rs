@@ -3,13 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use o_machine_homie_core::contract::{
-    BotDetail, BotMountedScope, BotProcessBlock, BotProcessItem, BotRunState, BotThreadMessage,
-    BotToolCall, BotToolStatus, BotUsageSummary, ChatMessageRole, ChatPart, MessageOrigin,
-    MessageOriginKind,
+    BotDetail, BotMountedScope, BotProcessItem, BotRunState, BotToolStatus, BotUsageSummary,
+    ChatMessageRole, ChatPart, MessageOrigin, MessageOriginKind,
 };
 use o_machine_homie_core::runtime::{
-    BotThreadState, classify_message_origin, merge_orphan_process_into_live, parse_profile_json,
-    project_bot_timeline, strip_bot_attribution,
+    BotThreadState, classify_message_origin, parse_profile_json, project_bot_timeline,
+    strip_bot_attribution,
 };
 use proto::capability::CapabilityCall;
 use proto::event::{
@@ -312,91 +311,69 @@ fn project_bot_timeline_flushes_foreground_delegated_tool_only_turns() -> TestRe
 
 #[test]
 fn merge_orphan_process_into_live_keeps_single_continuous_block_without_duplicates() -> TestResult {
-    let mut messages = vec![
-        BotThreadMessage {
-            id: "ev-1".to_owned(),
-            event_id: Some(1),
-            role: ChatMessageRole::User,
-            origin: None,
-            parts: vec![ChatPart::Text {
-                text: "检查项目".to_owned(),
-            }],
-            process: None,
-            timestamp_ms: 1_000,
-        },
-        BotThreadMessage {
-            id: "ev-process-2".to_owned(),
-            event_id: Some(2),
-            role: ChatMessageRole::Assistant,
-            origin: None,
-            parts: vec![],
-            process: Some(BotProcessBlock {
-                turn_id: None,
-                items: vec![BotProcessItem::ToolCall {
-                    call: BotToolCall {
-                        call_id: "c1".to_owned(),
-                        name: "ext_ws__read_file".to_owned(),
-                        args_summary: "Cargo.toml".to_owned(),
-                        args_json: "{}".to_owned(),
-                        status: BotToolStatus::Ok,
-                        output_summary: Some("ok".to_owned()),
-                        output_text: Some("ok".to_owned()),
-                        duration_ms: Some(35),
-                    },
-                }],
-                started_at_ms: Some(1_100),
-                duration_ms: Some(35),
-                active_capability: None,
-                last_error: None,
+    let mut detail = sample_bot_detail(BotRunState::Running);
+    detail.updated_at_ms = 2_000;
+    let mut thread = BotThreadState::new(detail, "control:homie-mac".to_owned());
+
+    let committed = vec![
+        bot_event(
+            1,
+            None,
+            EventKind::User {
+                parts: vec![Part::text("检查项目")],
+            },
+            1_000,
+        )?,
+        bot_event(
+            2,
+            None,
+            EventKind::Assistant(AssistantTurn {
+                reasoning: vec![],
+                parts: vec![],
+                calls: vec![call("c1", "ext_ws__read_file", "Cargo.toml")],
             }),
-            timestamp_ms: 1_135,
-        },
+            1_100,
+        )?,
+        cap_ok(3, "c1", "ok", 1_135)?,
     ];
+    let _ = thread.ingest_events(&committed, Some(false));
 
-    let live = Some(BotProcessBlock {
-        turn_id: Some(9),
-        items: vec![
-            // Duplicate call_id that already committed in orphan must be deduplicated cleanly.
-            BotProcessItem::ToolCall {
-                call: BotToolCall {
-                    call_id: "c1".to_owned(),
-                    name: "ext_ws__read_file".to_owned(),
-                    args_summary: "Cargo.toml".to_owned(),
-                    args_json: "{}".to_owned(),
-                    status: BotToolStatus::Running,
-                    output_summary: None,
-                    output_text: None,
-                    duration_ms: None,
-                },
-            },
-            BotProcessItem::Reasoning {
-                id: "live-r-1".to_owned(),
-                text: "继续跑单测".to_owned(),
-                duration_ms: None,
-            },
-            BotProcessItem::ToolCall {
-                call: BotToolCall {
-                    call_id: "c2".to_owned(),
-                    name: "ext_ws__exec".to_owned(),
-                    args_summary: "cargo test".to_owned(),
-                    args_json: "{}".to_owned(),
-                    status: BotToolStatus::Running,
-                    output_summary: None,
-                    output_text: None,
-                    duration_ms: None,
-                },
-            },
-        ],
-        started_at_ms: Some(2_000),
-        duration_ms: None,
-        active_capability: Some("ext_ws__exec".to_owned()),
-        last_error: None,
-    });
+    // Duplicate call_id that already committed in the trailing orphan must be deduplicated cleanly.
+    assert!(thread.apply_stream_frame(
+        9,
+        &StreamFrame::CapabilityCall {
+            call_id: "c1".to_owned(),
+            name: "ext_ws__read_file".to_owned(),
+            args: json!({ "path": "Cargo.toml" }),
+        },
+    ));
+    assert!(thread.apply_stream_frame(
+        9,
+        &StreamFrame::Reasoning {
+            text: "继续跑单测".to_owned(),
+        },
+    ));
+    assert!(thread.apply_stream_frame(
+        9,
+        &StreamFrame::CapabilityCall {
+            call_id: "c2".to_owned(),
+            name: "ext_ws__exec".to_owned(),
+            args: json!({ "command": "cargo test" }),
+        },
+    ));
 
-    let merged =
-        merge_orphan_process_into_live(&mut messages, live).ok_or("expected merged block")?;
-    assert_eq!(messages.len(), 1, "trailing orphan must be popped cleanly");
-    assert_eq!(merged.started_at_ms, Some(1_100));
+    let snap = thread.snapshot();
+    assert_eq!(
+        snap.messages.len(),
+        1,
+        "trailing orphan must be popped cleanly"
+    );
+    let merged = snap
+        .live_process
+        .as_ref()
+        .ok_or("expected merged live process block")?;
+    assert_eq!(merged.turn_id, Some(9));
+    assert_eq!(merged.started_at_ms, Some(1_000));
     assert_eq!(merged.duration_ms, None);
     assert_eq!(merged.active_capability.as_deref(), Some("ext_ws__exec"));
     assert_eq!(merged.items.len(), 3);
@@ -406,7 +383,7 @@ fn merge_orphan_process_into_live_keeps_single_continuous_block_without_duplicat
     ));
     assert!(matches!(
         &merged.items[1],
-        BotProcessItem::Reasoning { id, .. } if id == "live-r-1"
+        BotProcessItem::Reasoning { text, .. } if text == "继续跑单测"
     ));
     assert!(matches!(
         &merged.items[2],
@@ -874,6 +851,30 @@ fn compute_bot_policy_patch_strips_offline_previous_workspace_node_group() -> Te
     Ok(())
 }
 
+fn user_bot_event(id: u64, text: &str, created_at: i64) -> TestResult<Event> {
+    bot_event(
+        id,
+        None,
+        EventKind::User {
+            parts: vec![Part::text(text)],
+        },
+        created_at,
+    )
+}
+
+fn assistant_text_bot_event(id: u64, text: &str, created_at: i64) -> TestResult<Event> {
+    bot_event(
+        id,
+        None,
+        EventKind::Assistant(AssistantTurn {
+            reasoning: vec![],
+            parts: vec![Part::text(text)],
+            calls: vec![],
+        }),
+        created_at,
+    )
+}
+
 #[test]
 fn open_running_bot_anchors_live_clock_on_current_turn_not_yesterday_reply() -> TestResult {
     const DAY_MS: i64 = 86_400_000;
@@ -884,7 +885,13 @@ fn open_running_bot_anchors_live_clock_on_current_turn_not_yesterday_reply() -> 
     detail.updated_at_ms = t_today + 3_000;
     let mut thread = BotThreadState::new(detail, "control:homie-mac".to_owned());
 
-    // Live frame arrives during `events_before` await before historical page returns.
+    // Live frames arrive during `events_before` await before historical page returns.
+    assert!(thread.apply_stream_frame(
+        42,
+        &StreamFrame::Reasoning {
+            text: "today live reasoning during open_bot".to_owned(),
+        },
+    ));
     assert!(thread.apply_stream_frame(
         42,
         &StreamFrame::CapabilityCall {
@@ -895,32 +902,9 @@ fn open_running_bot_anchors_live_clock_on_current_turn_not_yesterday_reply() -> 
     ));
 
     let page = vec![
-        bot_event(
-            10,
-            None,
-            EventKind::User {
-                parts: vec![Part::text("昨日巡检")],
-            },
-            t_yesterday,
-        )?,
-        bot_event(
-            11,
-            None,
-            EventKind::Assistant(AssistantTurn {
-                reasoning: vec![],
-                parts: vec![Part::text("昨日总结完毕")],
-                calls: vec![],
-            }),
-            t_yesterday + 10_000,
-        )?,
-        bot_event(
-            12,
-            None,
-            EventKind::User {
-                parts: vec![Part::text("今日巡检")],
-            },
-            t_today,
-        )?,
+        user_bot_event(10, "昨日巡检", t_yesterday)?,
+        assistant_text_bot_event(11, "昨日总结完毕", t_yesterday + 10_000)?,
+        user_bot_event(12, "今日巡检", t_today)?,
         bot_event(
             13,
             None,
@@ -945,7 +929,14 @@ fn open_running_bot_anchors_live_clock_on_current_turn_not_yesterday_reply() -> 
         Some(t_today),
         "live clock must anchor on today's User event, never yesterday's visible reply"
     );
-    assert_eq!(live.items.len(), 3);
+    assert_eq!(live.items.len(), 4);
+    assert!(
+        live.items.iter().any(|item| matches!(
+            item,
+            BotProcessItem::Reasoning { text, .. } if text == "today live reasoning during open_bot"
+        )),
+        "initial open_bot history page must not wipe live StreamFrame::Reasoning arriving during await"
+    );
 
     // Scrolling up to load an even older history page while streaming must never touch
     // `live_text` or rewind `live_process.started_at_ms`.
@@ -956,24 +947,8 @@ fn open_running_bot_anchors_live_clock_on_current_turn_not_yesterday_reply() -> 
         },
     ));
     let older_page = vec![
-        bot_event(
-            1,
-            None,
-            EventKind::User {
-                parts: vec![Part::text("上周巡检")],
-            },
-            t_yesterday - 7 * DAY_MS,
-        )?,
-        bot_event(
-            2,
-            None,
-            EventKind::Assistant(AssistantTurn {
-                reasoning: vec![],
-                parts: vec![Part::text("上周总结完毕")],
-                calls: vec![],
-            }),
-            t_yesterday - 7 * DAY_MS + 5_000,
-        )?,
+        user_bot_event(1, "上周巡检", t_yesterday - 7 * DAY_MS)?,
+        assistant_text_bot_event(2, "上周总结完毕", t_yesterday - 7 * DAY_MS + 5_000)?,
     ];
     let _ = thread.ingest_events(&older_page, Some(false));
 
@@ -1620,78 +1595,6 @@ fn silent_terminal_assistant_bounds_active_turn_clock_anchor() -> TestResult {
     assert!(
         bounded_start >= t_today,
         "silent terminal AssistantTurn must prevent clock anchor from leaking back to yesterday ({bounded_start})"
-    );
-    Ok(())
-}
-
-#[test]
-fn initial_open_preserves_live_reasoning_during_history_fetch() -> TestResult {
-    const DAY_MS: i64 = 86_400_000;
-    let t_yesterday: i64 = 1_700_000_000_000;
-    let t_today: i64 = t_yesterday + DAY_MS;
-
-    let mut detail = sample_bot_detail(BotRunState::Running);
-    detail.updated_at_ms = t_today + 3_000;
-    let mut thread = BotThreadState::new(detail, "control:homie-mac".to_owned());
-    assert!(thread.apply_stream_frame(
-        42,
-        &StreamFrame::Reasoning {
-            text: "today live reasoning during open_bot".to_owned(),
-        },
-    ));
-    let _ = thread.ingest_events(
-        &[
-            bot_event(
-                10,
-                None,
-                EventKind::User {
-                    parts: vec![Part::text("昨日巡检")],
-                },
-                t_yesterday,
-            )?,
-            bot_event(
-                11,
-                None,
-                EventKind::Assistant(AssistantTurn {
-                    reasoning: vec![],
-                    parts: vec![Part::text("昨日完成")],
-                    calls: vec![],
-                }),
-                t_yesterday + 10_000,
-            )?,
-            bot_event(
-                12,
-                None,
-                EventKind::User {
-                    parts: vec![Part::text("今日巡检")],
-                },
-                t_today,
-            )?,
-            bot_event(
-                13,
-                None,
-                EventKind::Assistant(AssistantTurn {
-                    reasoning: vec![],
-                    parts: vec![],
-                    calls: vec![call("c-1", "ext_ws__exec", "status")],
-                }),
-                t_today + 1_000,
-            )?,
-            cap_ok(14, "c-1", "ok", t_today + 1_500)?,
-        ],
-        Some(true),
-    );
-    let live = thread
-        .snapshot()
-        .live_process
-        .ok_or("expected active merged live process block")?;
-    assert_eq!(live.started_at_ms, Some(t_today));
-    assert!(
-        live.items.iter().any(|item| matches!(
-            item,
-            BotProcessItem::Reasoning { text, .. } if text == "today live reasoning during open_bot"
-        )),
-        "initial open_bot history page must not wipe live StreamFrame::Reasoning arriving during await"
     );
     Ok(())
 }

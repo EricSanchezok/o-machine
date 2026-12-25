@@ -40,8 +40,8 @@ use crate::runtime::session::refresh_bots_roster;
 pub use naming::parse_profile_json;
 pub(crate) use stream::{ActiveBotStream, spawn_bot_stream};
 pub use thread::{
-    BotThreadState, format_tool_args_json, format_tool_output, merge_orphan_process_into_live,
-    project_bot_timeline, strip_bot_attribution, summarize_tool_args,
+    BotThreadState, format_tool_args_json, format_tool_output, project_bot_timeline,
+    strip_bot_attribution, summarize_tool_args,
 };
 
 use naming::{
@@ -168,10 +168,6 @@ impl BotState {
 
     pub(crate) fn active_open_thread_mut(&mut self) -> Option<&mut BotThreadState> {
         self.open_thread.as_mut()
-    }
-
-    pub(crate) fn active_open_thread_snapshot(&self) -> Option<BotThreadSnapshot> {
-        self.open_thread.as_ref().map(BotThreadState::snapshot)
     }
 
     /// Builds an ordered [`BotsSnapshot`] (running Bots first, then most recently updated).
@@ -401,11 +397,6 @@ impl HomieRuntime {
     /// Returns the current [`BotsSnapshot`].
     pub fn bot_snapshot(&self) -> BotsSnapshot {
         self.shared.read_state().bots.snapshot()
-    }
-
-    /// Returns the currently opened [`BotThreadSnapshot`], if any.
-    pub fn bot_thread_snapshot(&self) -> Option<BotThreadSnapshot> {
-        self.shared.read_state().bots.active_open_thread_snapshot()
     }
 
     /// Lists online Bot-delegatable capability groups from `capability.list`.

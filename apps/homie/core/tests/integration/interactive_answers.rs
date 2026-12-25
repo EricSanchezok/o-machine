@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::{
     TestResult,
-    harness::{HomieTestRig, ScriptedStep, call_turn, text_turn, wait_for_event},
+    harness::{HomieTestRig, ScriptedStep, call_turn, text_turn, wait_for_event_or_live},
 };
 
 #[tokio::test]
@@ -42,12 +42,7 @@ async fn a_presentation_survives_delivery_without_sharing_edits_or_credentials()
             reply_to: None,
         })
         .await?;
-    wait_for_event(&mut events, "presentation delivered", |event| {
-        matches!(event, HomieEvent::ChatChanged(chat) if chat.messages.iter().any(|m|
-            matches!(&m.parts[..], [ChatPart::Text { .. }, ChatPart::Presentation { document_id }]
-                if document_id == reference.blob_id.as_str())))
-    })
-    .await?;
+    wait_for_presentation(&runtime, &mut events, reference.blob_id.as_str()).await?;
 
     let generation = runtime
         .machine_snapshot()
@@ -115,6 +110,32 @@ async fn a_presentation_survives_delivery_without_sharing_edits_or_credentials()
     );
     runtime.shutdown().await;
     Ok(())
+}
+
+async fn wait_for_presentation(
+    runtime: &HomieRuntime,
+    events: &mut tokio::sync::broadcast::Receiver<HomieEvent>,
+    expected_doc_id: &str,
+) -> TestResult {
+    let has_presentation = |chat: &o_machine_homie_core::contract::ChatSnapshot| {
+        chat.messages.iter().any(|m| {
+            matches!(
+                &m.parts[..],
+                [ChatPart::Text { .. }, ChatPart::Presentation { document_id }]
+                    if document_id == expected_doc_id
+            )
+        })
+    };
+    wait_for_event_or_live(
+        events,
+        "presentation delivered",
+        || has_presentation(&runtime.chat_snapshot()).then_some(()),
+        |event| {
+            matches!(event, HomieEvent::ChatChanged(ref chat) if has_presentation(chat))
+                .then_some(())
+        },
+    )
+    .await
 }
 
 async fn verify_reconnect(

@@ -46,7 +46,7 @@ const MAX_EXTENSION_ID_LEN: usize = 30;
 const EXTENSION_ID_PREFIX: &str = "ws-homie-";
 const MAX_STDERR_TAIL_LINES: usize = 16;
 const MAX_STDERR_LINE_CHARS: usize = 256;
-const STDERR_FLUSH_TIMEOUT: Duration = Duration::from_millis(150);
+const STDERR_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Derives a valid, deterministic [`ExtensionId`] (`ws-homie-<slug>`, `1..=30` `[a-z0-9-]`) from
 /// a host or machine hint.
@@ -258,26 +258,14 @@ impl WorkspaceSupervisor {
             return Err(HomieError::NotConnected);
         }
 
-        let endpoint_csv = endpoints.join(",");
-        let mut cmd = Command::new(&binary);
-        cmd.arg("serve")
-            .arg("--endpoint")
-            .arg(endpoint_csv)
-            .arg("--token-file")
-            .arg(&token_path)
-            .arg("--source")
-            .arg(extension_id.source_id().as_str())
-            .arg("--workdir")
-            .arg(root_dir)
-            .arg("--sandbox")
-            .arg("auto")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if allow_insecure_http {
-            cmd.arg("--allow-insecure-http");
-        }
+        let mut cmd = build_sidecar_command(
+            &binary,
+            endpoints,
+            &token_path,
+            extension_id,
+            root_dir,
+            allow_insecure_http,
+        );
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -298,6 +286,13 @@ impl WorkspaceSupervisor {
             .take()
             .map(|pipe| spawn_stderr_collector(pipe, ext_id_str.clone(), Arc::clone(&stderr_tail)));
 
+        self.state.status = LocalWorkspaceStatus::Running;
+        self.state.last_error = None;
+        // Publish `Running` BEFORE spawning the exit watcher so an immediate child exit's
+        // `Error` state and `WorkspaceChanged(Error)` event can never be clobbered or reordered.
+        shared.write_state().workspace_state = self.state.clone();
+        shared.emit(HomieEvent::WorkspaceChanged(self.state.clone()));
+
         let watcher = spawn_exit_watcher(
             child,
             stderr_task,
@@ -312,8 +307,6 @@ impl WorkspaceSupervisor {
 
         self.stop_cancel = Some(stop_cancel);
         self.watcher = Some(watcher);
-        self.state.status = LocalWorkspaceStatus::Running;
-        self.state.last_error = None;
         Ok(self.state.clone())
     }
 
@@ -338,6 +331,36 @@ impl WorkspaceSupervisor {
         self.state.last_error = Some(message.clone());
         HomieError::Workspace(message)
     }
+}
+
+fn build_sidecar_command(
+    binary: &Path,
+    endpoints: &[String],
+    token_path: &Path,
+    extension_id: &ExtensionId,
+    root_dir: &Path,
+    allow_insecure_http: bool,
+) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.arg("serve")
+        .arg("--endpoint")
+        .arg(endpoints.join(","))
+        .arg("--token-file")
+        .arg(token_path)
+        .arg("--source")
+        .arg(extension_id.source_id().as_str())
+        .arg("--workdir")
+        .arg(root_dir)
+        .arg("--sandbox")
+        .arg("auto")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if allow_insecure_http {
+        cmd.arg("--allow-insecure-http");
+    }
+    cmd
 }
 
 fn spawn_stderr_collector(
@@ -548,7 +571,7 @@ impl HomieRuntime {
             );
         let endpoints = session.client.endpoints();
 
-        let (result, latest_state) = {
+        let (result, err_state) = {
             let mut ws = self.shared.workspace.lock().await;
             let res = ws
                 .start(
@@ -564,11 +587,18 @@ impl HomieRuntime {
                     self.shared.current_exe_dir.as_deref(),
                 )
                 .await;
-            let latest = ws.state();
-            self.shared.write_state().workspace_state = latest.clone();
-            (res, latest)
+            let err_state = if res.is_err() && self.shared.is_current_session(session.generation) {
+                let latest = ws.state();
+                self.shared.write_state().workspace_state = latest.clone();
+                Some(latest)
+            } else {
+                None
+            };
+            (res, err_state)
         };
-        self.shared.emit(HomieEvent::WorkspaceChanged(latest_state));
+        if let Some(state) = err_state {
+            self.shared.emit(HomieEvent::WorkspaceChanged(state));
+        }
         result
     }
 }

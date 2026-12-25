@@ -176,10 +176,22 @@ fn handle_bot_signal_event(
     event: SignalStreamEvent,
 ) -> BotSignalOutcome {
     match event {
-        SignalStreamEvent::Subscribed {
-            reconnected: true, ..
+        SignalStreamEvent::Subscribed { filter, .. }
+        | SignalStreamEvent::Frame(SignalServerFrame::Subscribed { filter })
+            if filter.bot_ids.contains(bot_id) =>
+        {
+            // Rehydrate on initial subscribe, reconnect, and hot-swap so any Bot event
+            // committed between HTTP `events_before` and WS subscribe is never silently missed.
+            spawn_bot_rehydrate(
+                Arc::clone(shared),
+                client.clone(),
+                session_gen,
+                bot_id.clone(),
+                cancel.clone(),
+            );
+            BotSignalOutcome::FlushedImmediately
         }
-        | SignalStreamEvent::Frame(SignalServerFrame::Lagged { .. }) => {
+        SignalStreamEvent::Frame(SignalServerFrame::Lagged { .. }) => {
             spawn_bot_rehydrate(
                 Arc::clone(shared),
                 client.clone(),
@@ -259,9 +271,7 @@ fn handle_bot_signal_event(
             }
             BotSignalOutcome::Idle
         }
-        SignalStreamEvent::Subscribed {
-            reconnected: false, ..
-        }
+        SignalStreamEvent::Subscribed { .. }
         | SignalStreamEvent::Frame(SignalServerFrame::Subscribed { .. }) => BotSignalOutcome::Idle,
     }
 }

@@ -3,9 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use o_machine_homie_core::contract::{
-    DEFAULT_AVATAR_SIZE, DesktopWorkArea, MAX_AVATAR_SIZE, MIN_AVATAR_SIZE, PET_BUBBLE_HEIGHT_PT,
-    PET_BUBBLE_WIDTH_PT, PET_TRAY_HEIGHT_PT, PET_TRAY_WIDTH_PT, PetBodyRect, PetBubblePlacement,
-    PetDockSide, PetOverlayAlign, PetSatellitePlacement, PetTrayPlacement, pet_tight_size_pt,
+    DEFAULT_AVATAR_SIZE, DesktopWorkArea, PET_BUBBLE_HEIGHT_PT, PET_BUBBLE_WIDTH_PT,
+    PET_TRAY_HEIGHT_PT, PET_TRAY_WIDTH_PT, PetBodyRect, PetBubblePlacement, PetDockSide,
+    PetOverlayAlign, PetSatellitePlacement, PetTrayPlacement, pet_tight_size_pt,
 };
 
 fn assert_pt_eq(actual: f64, expected: f64) {
@@ -28,14 +28,8 @@ fn bubble_overlaps_pet(
 #[test]
 fn pet_satellite_geometry_locks_anchor_and_flips_tray() {
     assert_eq!(pet_tight_size_pt(DEFAULT_AVATAR_SIZE), (140, 136));
-    assert_eq!(
-        pet_tight_size_pt(0),
-        (MIN_AVATAR_SIZE + 32, MIN_AVATAR_SIZE + 28)
-    );
-    assert_eq!(
-        pet_tight_size_pt(400),
-        (MAX_AVATAR_SIZE + 32, MAX_AVATAR_SIZE + 28)
-    );
+    assert_eq!(pet_tight_size_pt(0), (104, 100));
+    assert_eq!(pet_tight_size_pt(400), (192, 188));
 
     let area = DesktopWorkArea {
         left: 0.0,
@@ -43,66 +37,68 @@ fn pet_satellite_geometry_locks_anchor_and_flips_tray() {
         right: 1440.0,
         bottom: 900.0,
     };
-    let (tight_w, tight_h) = pet_tight_size_pt(DEFAULT_AVATAR_SIZE);
 
     let center_pet = PetBodyRect {
         x: 650.0,
         y: 500.0,
-        width: f64::from(tight_w),
-        height: f64::from(tight_h),
+        width: 140.0,
+        height: 136.0,
     };
     let center_tray = PetSatellitePlacement::compute_tray(center_pet, area, PetDockSide::None);
     assert_eq!(center_tray.placement, PetTrayPlacement::Below);
     assert_eq!(center_tray.align, PetOverlayAlign::Center);
     assert_pt_eq(center_tray.x, 564.0);
     assert_pt_eq(center_tray.y, 636.0);
-    assert_eq!(center_tray.anchor_x_pt, PET_TRAY_WIDTH_PT / 2);
+    assert_eq!(center_tray.anchor_x_pt, 156);
 
     let center_bubble = PetSatellitePlacement::compute_bubble(center_pet, area, PetDockSide::None);
     assert_eq!(center_bubble.placement, PetBubblePlacement::Above);
     assert_eq!(center_bubble.align, PetOverlayAlign::Center);
     assert_pt_eq(center_bubble.x, 546.0);
-    assert_pt_eq(center_bubble.y, 500.0 - f64::from(PET_BUBBLE_HEIGHT_PT));
-    assert_eq!(center_bubble.anchor_x_pt, PET_BUBBLE_WIDTH_PT / 2);
+    assert_pt_eq(center_bubble.y, 192.0);
+    assert_eq!(center_bubble.anchor_x_pt, 174);
 
     let right_pet = PetBodyRect {
-        x: area.right - f64::from(tight_w),
+        x: 1300.0,
         y: 420.0,
-        width: f64::from(tight_w),
-        height: f64::from(tight_h),
+        width: 140.0,
+        height: 136.0,
     };
     let right_tray = PetSatellitePlacement::compute_tray(right_pet, area, PetDockSide::Right);
-    assert_pt_eq(right_tray.x, area.right - f64::from(PET_TRAY_WIDTH_PT));
+    assert_pt_eq(right_tray.x, 1128.0);
+    assert_pt_eq(right_tray.y, 556.0);
     assert_eq!(right_tray.align, PetOverlayAlign::Right);
-    assert_eq!(right_tray.anchor_x_pt, PET_TRAY_WIDTH_PT - tight_w / 2);
+    assert_eq!(right_tray.anchor_x_pt, 242);
     assert_eq!(right_tray.placement, PetTrayPlacement::Below);
 
     let right_bubble = PetSatellitePlacement::compute_bubble(right_pet, area, PetDockSide::Right);
     assert_eq!(right_bubble.placement, PetBubblePlacement::Above);
-    assert_pt_eq(right_bubble.x, area.right - f64::from(PET_BUBBLE_WIDTH_PT));
+    assert_pt_eq(right_bubble.x, 1092.0);
+    assert_pt_eq(right_bubble.y, 112.0);
     assert_eq!(right_bubble.align, PetOverlayAlign::Right);
-    assert_eq!(right_bubble.anchor_x_pt, PET_BUBBLE_WIDTH_PT - tight_w / 2);
+    assert_eq!(right_bubble.anchor_x_pt, 278);
 
     let left_pet = PetBodyRect {
-        x: area.left,
+        x: 0.0,
         y: 420.0,
-        width: f64::from(tight_w),
-        height: f64::from(tight_h),
+        width: 140.0,
+        height: 136.0,
     };
     let left_tray = PetSatellitePlacement::compute_tray(left_pet, area, PetDockSide::Left);
-    assert_pt_eq(left_tray.x, area.left);
+    assert_pt_eq(left_tray.x, 0.0);
+    assert_pt_eq(left_tray.y, 556.0);
     assert_eq!(left_tray.align, PetOverlayAlign::Left);
-    assert_eq!(left_tray.anchor_x_pt, tight_w / 2);
+    assert_eq!(left_tray.anchor_x_pt, 70);
 
     let bottom_pet = PetBodyRect {
         x: 650.0,
-        y: area.bottom - f64::from(tight_h) - 20.0,
-        width: f64::from(tight_w),
-        height: f64::from(tight_h),
+        y: 744.0,
+        width: 140.0,
+        height: 136.0,
     };
     let flipped_tray = PetSatellitePlacement::compute_tray(bottom_pet, area, PetDockSide::None);
     assert_eq!(flipped_tray.placement, PetTrayPlacement::Above);
-    assert_pt_eq(flipped_tray.y, bottom_pet.y - f64::from(PET_TRAY_HEIGHT_PT));
+    assert_pt_eq(flipped_tray.y, 620.0);
 }
 
 #[test]
@@ -113,22 +109,18 @@ fn pet_bubble_switches_to_wing_near_top_and_below_on_narrow_screens() {
         right: 1440.0,
         bottom: 900.0,
     };
-    let (tight_w, tight_h) = pet_tight_size_pt(DEFAULT_AVATAR_SIZE);
 
     // Top-right corner: bubble flips cleanly to Pet's left wing (0px overlap with Pet & tray below).
     let top_right_pet = PetBodyRect {
-        x: area.right - f64::from(tight_w) - 16.0,
+        x: 1284.0,
         y: 40.0,
-        width: f64::from(tight_w),
-        height: f64::from(tight_h),
+        width: 140.0,
+        height: 136.0,
     };
     let left_wing = PetSatellitePlacement::compute_bubble(top_right_pet, area, PetDockSide::None);
     assert_eq!(left_wing.placement, PetBubblePlacement::Left);
     assert_eq!(left_wing.align, PetOverlayAlign::Right);
-    assert_pt_eq(
-        left_wing.x,
-        top_right_pet.x - f64::from(PET_BUBBLE_WIDTH_PT),
-    );
+    assert_pt_eq(left_wing.x, 936.0);
     assert_pt_eq(left_wing.y, 32.0);
     assert_eq!(left_wing.anchor_y_pt, 76);
     assert!(!bubble_overlaps_pet(left_wing, top_right_pet));
@@ -137,15 +129,15 @@ fn pet_bubble_switches_to_wing_near_top_and_below_on_narrow_screens() {
     let top_left_pet = PetBodyRect {
         x: 12.0,
         y: 25.0,
-        width: f64::from(tight_w),
-        height: f64::from(tight_h),
+        width: 140.0,
+        height: 136.0,
     };
     let right_wing = PetSatellitePlacement::compute_bubble(top_left_pet, area, PetDockSide::Left);
     assert_eq!(right_wing.placement, PetBubblePlacement::Right);
     assert_eq!(right_wing.align, PetOverlayAlign::Left);
-    assert_pt_eq(right_wing.x, top_left_pet.x + top_left_pet.width);
-    assert_pt_eq(right_wing.y, area.top);
-    assert_eq!(right_wing.anchor_y_pt, tight_h / 2);
+    assert_pt_eq(right_wing.x, 152.0);
+    assert_pt_eq(right_wing.y, 25.0);
+    assert_eq!(right_wing.anchor_y_pt, 68);
 
     // Ultra-narrow display where neither left nor right wing fits: falls back cleanly below Pet.
     let narrow_area = DesktopWorkArea {
@@ -157,13 +149,13 @@ fn pet_bubble_switches_to_wing_near_top_and_below_on_narrow_screens() {
     let narrow_top_pet = PetBodyRect {
         x: 140.0,
         y: 35.0,
-        width: f64::from(tight_w),
-        height: f64::from(tight_h),
+        width: 140.0,
+        height: 136.0,
     };
     let below_fallback =
         PetSatellitePlacement::compute_bubble(narrow_top_pet, narrow_area, PetDockSide::None);
     assert_eq!(below_fallback.placement, PetBubblePlacement::Below);
-    assert_pt_eq(below_fallback.y, narrow_top_pet.y + narrow_top_pet.height);
+    assert_pt_eq(below_fallback.y, 171.0);
 }
 
 #[test]

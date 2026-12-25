@@ -15,7 +15,7 @@ use o_machine_homie_core::error::HomieError;
 use tauri::{AppHandle, Emitter as _, LogicalPosition, LogicalSize, Manager as _};
 use tauri_plugin_dialog::DialogExt as _;
 
-use crate::app::{HomieAppState, PetOverlayController};
+use crate::app::{HomieAppState, PetBubbleSyncAction, PetBubbleSyncInput, PetOverlayController};
 use crate::windows::{
     WINDOW_PET, WINDOW_PET_BUBBLE, WINDOW_PET_TRAY, focus_webview_window, is_panel_viewing_chat,
     pet_body_and_area,
@@ -23,38 +23,6 @@ use crate::windows::{
 
 const SATELLITE_EXIT_FALLBACK_MS: u64 = 320;
 const TRAY_BLUR_CLOSE_DELAY_MS: u64 = 80;
-
-enum BubbleSyncAction {
-    None,
-    Show {
-        state: PetOverlayState,
-        place: Option<PetSatellitePlacement<PetBubblePlacement>>,
-        force_show: bool,
-    },
-    Hide {
-        state: PetOverlayState,
-        hide_gen: Option<u64>,
-    },
-}
-
-fn apply_tray_placement(
-    state: &mut PetOverlayState,
-    place: PetSatellitePlacement<PetTrayPlacement>,
-) {
-    state.tray_placement = place.placement;
-    state.tray_anchor_x_pt = place.anchor_x_pt;
-    state.tray_align = place.align;
-}
-
-fn apply_bubble_placement(
-    state: &mut PetOverlayState,
-    place: PetSatellitePlacement<PetBubblePlacement>,
-) {
-    state.bubble_placement = place.placement;
-    state.bubble_anchor_x_pt = place.anchor_x_pt;
-    state.bubble_anchor_y_pt = place.anchor_y_pt;
-    state.bubble_align = place.align;
-}
 
 fn compute_satellite_placements(
     app: &AppHandle,
@@ -111,12 +79,7 @@ fn schedule_satellite_hide_fallback(app: &AppHandle, kind: PetSatelliteKind, exp
         tokio::time::sleep(Duration::from_millis(SATELLITE_EXIT_FALLBACK_MS)).await;
         let should_hide = app_handle
             .state::<HomieAppState>()
-            .with_pet_overlay(|ctrl| match kind {
-                PetSatelliteKind::Tray => {
-                    ctrl.tray_gen == expected_gen && ctrl.state.tray == PetTrayMode::Closed
-                }
-                PetSatelliteKind::Bubble => ctrl.bubble_gen == expected_gen && !ctrl.bubble_visible,
-            });
+            .with_pet_overlay(|ctrl| ctrl.should_complete_hide_fallback(kind, expected_gen));
         if should_hide {
             let label = match kind {
                 PetSatelliteKind::Tray => WINDOW_PET_TRAY,
@@ -168,8 +131,8 @@ pub(crate) fn refresh_overlay_anchors(app: &AppHandle) {
         return;
     };
     app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
-        apply_tray_placement(&mut ctrl.state, tray_place);
-        apply_bubble_placement(&mut ctrl.state, bubble_place);
+        ctrl.apply_tray_placement(tray_place);
+        ctrl.apply_bubble_placement(bubble_place);
     });
 }
 
@@ -182,14 +145,8 @@ pub(crate) fn pet_overlay_state(app: &AppHandle) -> PetOverlayState {
 pub(crate) fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayState {
     let app_state = app.state::<HomieAppState>();
     if mode == PetTrayMode::Closed {
-        let (state, hide_gen) = app_state.with_pet_overlay(|ctrl| {
-            if ctrl.state.tray == PetTrayMode::Closed {
-                return (ctrl.state.clone(), None);
-            }
-            ctrl.state.tray = PetTrayMode::Closed;
-            ctrl.tray_gen = ctrl.tray_gen.wrapping_add(1);
-            (ctrl.state.clone(), Some(ctrl.tray_gen))
-        });
+        let (state, hide_gen) =
+            app_state.with_pet_overlay(|ctrl| ctrl.set_tray(PetTrayMode::Closed, None));
         if let Some(generation) = hide_gen {
             emit_pet_overlay(app, &state);
             schedule_satellite_hide_fallback(app, PetSatelliteKind::Tray, generation);
@@ -204,14 +161,7 @@ pub(crate) fn set_pet_tray(app: &AppHandle, mode: PetTrayMode) -> PetOverlayStat
     }
 
     let tray_place = compute_satellite_placements(app, false).map(|(tray, _)| tray);
-    let state = app_state.with_pet_overlay(|ctrl| {
-        ctrl.state.tray = mode;
-        if let Some(place) = tray_place {
-            apply_tray_placement(&mut ctrl.state, place);
-        }
-        ctrl.tray_gen = ctrl.tray_gen.wrapping_add(1);
-        ctrl.state.clone()
-    });
+    let (state, _) = app_state.with_pet_overlay(|ctrl| ctrl.set_tray(mode, tray_place));
 
     if let Some(pet_tray) = app.get_webview_window(WINDOW_PET_TRAY) {
         if let Some(place) = tray_place {
@@ -409,9 +359,8 @@ pub(crate) fn reconcile_pet_staged_uploads(app: &AppHandle, live_uploads: &[Blob
 
 /// Folds (`true`) or unfolds (`false`) active replies between `pet-bubble` and Homie's unread badge.
 pub(crate) fn set_pet_bubble_folded(app: &AppHandle, folded: bool) -> PetOverlayState {
-    app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
-        ctrl.state.bubble_folded = folded;
-    });
+    app.state::<HomieAppState>()
+        .with_pet_overlay(|ctrl| ctrl.set_bubble_folded(folded));
     sync_pet_bubble_from_runtime(app);
     pet_overlay_state(app)
 }
@@ -421,10 +370,7 @@ pub(crate) fn set_pet_bubble_folded(app: &AppHandle, folded: bool) -> PetOverlay
 pub(crate) fn hide_pet_satellite(app: &AppHandle, kind: PetSatelliteKind) {
     let can_hide = app
         .state::<HomieAppState>()
-        .with_pet_overlay(|ctrl| match kind {
-            PetSatelliteKind::Tray => ctrl.state.tray == PetTrayMode::Closed,
-            PetSatelliteKind::Bubble => !ctrl.bubble_visible,
-        });
+        .with_pet_overlay(|ctrl| ctrl.can_hide_satellite(kind));
     if !can_hide {
         return;
     }
@@ -454,7 +400,8 @@ pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
                 .is_some_and(|w| w.is_visible().unwrap_or(false))
         });
 
-    let wants_visible = !dnd && !panel_viewing_chat && pet_visible && (streaming || has_bubbles);
+    let allow_display = !dnd && !panel_viewing_chat && pet_visible;
+    let wants_visible = allow_display && (streaming || has_bubbles);
     let bubble_place = if wants_visible {
         compute_satellite_placements(app, true).map(|(_, bubble)| bubble)
     } else {
@@ -462,79 +409,26 @@ pub(crate) fn sync_pet_bubble_from_runtime(app: &AppHandle) {
     };
 
     let action = app_state.with_pet_overlay(|ctrl| {
-        let prev_state = ctrl.state.clone();
-        let was_visible = ctrl.bubble_visible;
-
-        match (&top_bubble_id, &ctrl.last_top_bubble_id) {
-            (None, _) => {
-                ctrl.last_top_bubble_id = None;
-                ctrl.state.bubble_folded = false;
-            }
-            (Some(new_id), prev) if prev.as_deref() != Some(new_id.as_str()) => {
-                ctrl.last_top_bubble_id = Some(new_id.clone());
-                ctrl.state.bubble_folded = false;
-            }
-            _ => {}
-        }
-        if streaming {
-            ctrl.state.bubble_folded = false;
-        }
-
-        let should_show = !ctrl.dragging_hidden
-            && pet_visible
-            && !dnd
-            && !panel_viewing_chat
-            && (streaming || (has_bubbles && !ctrl.state.bubble_folded));
-
-        if let Some(place) = bubble_place {
-            apply_bubble_placement(&mut ctrl.state, place);
-        }
-
-        if should_show {
-            ctrl.bubble_visible = true;
-            ctrl.state.bubble_visible = true;
-            if !was_visible {
-                ctrl.bubble_gen = ctrl.bubble_gen.wrapping_add(1);
-            }
-            if !was_visible || ctrl.state != prev_state {
-                return BubbleSyncAction::Show {
-                    state: ctrl.state.clone(),
-                    place: bubble_place,
-                    force_show: !was_visible,
-                };
-            }
-            return BubbleSyncAction::None;
-        }
-
-        ctrl.bubble_visible = false;
-        ctrl.state.bubble_visible = false;
-        if was_visible {
-            ctrl.bubble_gen = ctrl.bubble_gen.wrapping_add(1);
-            BubbleSyncAction::Hide {
-                state: ctrl.state.clone(),
-                hide_gen: Some(ctrl.bubble_gen),
-            }
-        } else if ctrl.state != prev_state {
-            BubbleSyncAction::Hide {
-                state: ctrl.state.clone(),
-                hide_gen: None,
-            }
-        } else {
-            BubbleSyncAction::None
-        }
+        ctrl.sync_bubble(PetBubbleSyncInput {
+            allow_display,
+            streaming,
+            has_bubbles,
+            top_bubble_id: top_bubble_id.as_deref(),
+            placement: bubble_place,
+        })
     });
 
-    apply_bubble_sync_action(app, action);
+    apply_bubble_sync_action(app, action, bubble_place);
 }
 
-fn apply_bubble_sync_action(app: &AppHandle, action: BubbleSyncAction) {
+fn apply_bubble_sync_action(
+    app: &AppHandle,
+    action: PetBubbleSyncAction,
+    place: Option<PetSatellitePlacement<PetBubblePlacement>>,
+) {
     match action {
-        BubbleSyncAction::None => {}
-        BubbleSyncAction::Show {
-            state,
-            place,
-            force_show,
-        } => {
+        PetBubbleSyncAction::None => {}
+        PetBubbleSyncAction::Show { state, force_show } => {
             if let Some(pet_bubble) = app.get_webview_window(WINDOW_PET_BUBBLE) {
                 if let Some(p) = place {
                     let _ = pet_bubble.set_position(LogicalPosition::new(p.x, p.y));
@@ -548,7 +442,7 @@ fn apply_bubble_sync_action(app: &AppHandle, action: BubbleSyncAction) {
                 emit_pet_overlay(app, &state);
             }
         }
-        BubbleSyncAction::Hide { state, hide_gen } => {
+        PetBubbleSyncAction::Hide { state, hide_gen } => {
             emit_pet_overlay(app, &state);
             if let Some(generation) = hide_gen {
                 schedule_satellite_hide_fallback(app, PetSatelliteKind::Bubble, generation);
@@ -574,9 +468,8 @@ pub(crate) fn hide_pet_satellites_immediately(app: &AppHandle, mark_dragging: bo
 
 /// Recomputes satellite anchors and restores any active unfolded bubble after `pet` finishes moving.
 pub(crate) fn restore_pet_bubble_after_move(app: &AppHandle) {
-    app.state::<HomieAppState>().with_pet_overlay(|ctrl| {
-        ctrl.dragging_hidden = false;
-    });
+    app.state::<HomieAppState>()
+        .with_pet_overlay(PetOverlayController::resume_after_drag);
     refresh_overlay_anchors(app);
     sync_pet_bubble_from_runtime(app);
 }
@@ -613,12 +506,12 @@ pub(crate) fn sync_pet_size(app: &AppHandle) {
         return;
     };
     let (state, tray_open, bubble_open) = app_state.with_pet_overlay(|ctrl| {
-        apply_tray_placement(&mut ctrl.state, tray_place);
-        apply_bubble_placement(&mut ctrl.state, bubble_place);
+        ctrl.apply_tray_placement(tray_place);
+        ctrl.apply_bubble_placement(bubble_place);
         (
             ctrl.state.clone(),
-            ctrl.state.tray != PetTrayMode::Closed,
-            ctrl.bubble_visible,
+            !ctrl.can_hide_satellite(PetSatelliteKind::Tray),
+            !ctrl.can_hide_satellite(PetSatelliteKind::Bubble),
         )
     });
     if tray_open && let Some(pet_tray) = app.get_webview_window(WINDOW_PET_TRAY) {

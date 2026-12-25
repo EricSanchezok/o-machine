@@ -208,13 +208,7 @@ fn coalesced_rebased_cancelled_and_failed_turns_preserve_im_honesty() {
     let mut chat = ChatState::default();
 
     // Message 201 -> turn 21, Message 202 -> turn 22 coalesced into 21.
-    chat.record_pending(
-        "k1".to_owned(),
-        vec![ChatPart::Text {
-            text: "A".to_owned(),
-        }],
-        None,
-    );
+    submit_user_message(&mut chat, "k1", "A");
     chat.apply_ack("k1", 201);
     let _ = chat.ingest_live_event(&sample_user_event(201, "A", Some("k1"), None));
     let _ = chat.apply_stream_frame(
@@ -225,13 +219,7 @@ fn coalesced_rebased_cancelled_and_failed_turns_preserve_im_honesty() {
         },
     );
 
-    chat.record_pending(
-        "k2".to_owned(),
-        vec![ChatPart::Text {
-            text: "B".to_owned(),
-        }],
-        None,
-    );
+    submit_user_message(&mut chat, "k2", "B");
     chat.apply_ack("k2", 202);
     let _ = chat.ingest_live_event(&sample_user_event(202, "B", Some("k2"), None));
     let _ = chat.apply_stream_frame(
@@ -309,6 +297,24 @@ fn coalesced_rebased_cancelled_and_failed_turns_preserve_im_honesty() {
     assert_eq!(chat.snapshot().activity.active_count, 2);
     chat.cancel_local_turn(Some(31));
     assert_eq!(chat.snapshot().activity.active_count, 1);
+
+    // Late in-flight frames for a locally cancelled turn must be ignored instead of resurrecting it.
+    assert!(!chat.apply_stream_frame(
+        31,
+        &StreamFrame::Reasoning {
+            text: "late reasoning after cancel".to_owned(),
+        },
+    ));
+    assert_eq!(chat.snapshot().activity.active_count, 1);
+    chat.cancel_local_turn(None);
+    assert_eq!(chat.snapshot().activity.active_count, 0);
+    assert!(!chat.apply_stream_frame(
+        32,
+        &StreamFrame::Reasoning {
+            text: "late reasoning after cancel all".to_owned(),
+        },
+    ));
+    assert_eq!(chat.snapshot().activity.active_count, 0);
 }
 
 #[test]

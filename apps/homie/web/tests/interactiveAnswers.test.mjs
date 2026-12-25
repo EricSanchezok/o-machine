@@ -3,15 +3,34 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { after, test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 
-// Load the production TSX and the shared answer package through Homie's aliases.
+// Load only the tested TSX/TS modules with minimal alias + JSX config (skipping @tailwindcss/vite).
+const webRoot = path.resolve(import.meta.dirname, '..');
 const server = await createServer({
+  configFile: false,
+  root: webRoot,
+  resolve: {
+    alias: {
+      '@': path.resolve(webRoot, 'src'),
+    },
+  },
+  oxc: {
+    jsx: { runtime: 'automatic' },
+  },
   envDir: false,
-  server: { middlewareMode: true, hmr: false, watch: null },
+  server: {
+    middlewareMode: true,
+    hmr: false,
+    watch: null,
+    fs: {
+      allow: [webRoot, path.resolve(webRoot, '../../../extensions/ui/client')],
+    },
+  },
   optimizeDeps: { noDiscovery: true },
   appType: 'custom',
   ssr: { noExternal: ['@o-machine/interactive-answers'] },
@@ -43,12 +62,49 @@ test('figure accents have a concrete fallback even on older WebKit', async () =>
   assert.equal(figureColor('none'), 'none');
 });
 
-test('an unavailable input is read-only and renders the current author value literally', async () => {
+test('AnswerInput validates numeric bounds, exposes input constraints, and renders range errors', async (t) => {
   const { AnswerInput } = await loadAnswer('AnswerInput.tsx');
-  const field = { type: 'TextInput', id: 'title', label: 'Note', value: 'A & B' };
-  const html = renderToStaticMarkup(
-    createElement(AnswerInput, { field, disabled: true, update: assert.fail }),
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'navigator', original);
+    else Reflect.deleteProperty(globalThis, 'navigator');
+  });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { languages: ['en-US'] },
+  });
+
+  const validNum = renderToStaticMarkup(
+    createElement(AnswerInput, {
+      field: { type: 'NumberInput', id: 'rate', label: 'Rate', value: 5, min: 0, max: 10 },
+      disabled: false,
+      update: assert.fail,
+    }),
   );
-  assert.match(html, /<input [^>]*disabled/);
-  assert.match(html, /value="A &amp; B"/);
+  assert.match(validNum, /aria-invalid="false"/);
+  assert.match(validNum, /inputMode="decimal"/);
+  assert.match(validNum, /maxLength="28"/);
+  assert.doesNotMatch(validNum, /Enter a value within the range/);
+
+  const outOfRange = renderToStaticMarkup(
+    createElement(AnswerInput, {
+      field: { type: 'NumberInput', id: 'rate', label: 'Rate', value: 15, min: 0, max: 10 },
+      disabled: false,
+      update: assert.fail,
+    }),
+  );
+  assert.match(outOfRange, /aria-invalid="true"/);
+  assert.match(outOfRange, /Enter a value within the range/);
+
+  const textField = renderToStaticMarkup(
+    createElement(AnswerInput, {
+      field: { type: 'TextInput', id: 'title', label: 'Note', value: 'hello' },
+      disabled: true,
+      update: assert.fail,
+    }),
+  );
+  assert.match(textField, /inputMode="text"/);
+  assert.match(textField, /maxLength="512"/);
+  assert.match(textField, /aria-invalid="false"/);
+  assert.match(textField, /<input [^>]*disabled/);
 });

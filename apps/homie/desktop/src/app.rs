@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use o_machine_homie_core::contract::{
-    ClientErrorReportInput, DesktopWorkArea, HomieEvent, PetBodyRect, PetOverlayState, PetTrayMode,
+    ClientErrorReportInput, DesktopWorkArea, HomieEvent, PetBodyRect, PetBubblePlacement,
+    PetOverlayState, PetSatelliteKind, PetSatellitePlacement, PetTrayMode, PetTrayPlacement,
 };
 use o_machine_homie_core::{HomieLayout, HomieRuntime};
 use tauri::{AppHandle, Emitter as _};
@@ -271,24 +272,100 @@ impl PanelWindowController {
     }
 }
 
+/// Snapshot of live desktop/runtime inputs driving [`PetOverlayController::sync_bubble`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PetBubbleSyncInput<'a> {
+    /// Whether desktop conditions permit showing `pet-bubble` (`pet` visible, not DND, Panel not viewing chat).
+    pub allow_display: bool,
+    /// Whether Foreground is actively streaming/thinking.
+    pub streaming: bool,
+    /// Whether at least one Pet bubble entry is queued.
+    pub has_bubbles: bool,
+    /// Identifier of the current top Pet bubble, if any.
+    pub top_bubble_id: Option<&'a str>,
+    /// Optional freshly computed desktop placement for `pet-bubble`.
+    pub placement: Option<PetSatellitePlacement<PetBubblePlacement>>,
+}
+
+/// Outcome of synchronizing `pet-bubble` visibility and auto-unfold state from live runtime signals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PetBubbleSyncAction {
+    /// No visibility or overlay state change required.
+    None,
+    /// Show (or update) `pet-bubble` with the new overlay state.
+    Show {
+        /// Authoritative overlay state to broadcast.
+        state: PetOverlayState,
+        /// `true` when transitioning from hidden to visible.
+        force_show: bool,
+    },
+    /// Hide (or update while hidden) `pet-bubble`.
+    Hide {
+        /// Authoritative overlay state to broadcast.
+        state: PetOverlayState,
+        /// Generation token guarding the delayed post-exit-animation hide fallback.
+        hide_gen: Option<u64>,
+    },
+}
+
 /// Single-source transient overlay state and satellite hide-generation guards for `pet-tray` & `pet-bubble`.
 #[derive(Debug, Default)]
 pub struct PetOverlayController {
     /// Authoritative overlay state broadcast identically to `pet`, `pet-tray`, and `pet-bubble`.
-    pub state: PetOverlayState,
+    pub(crate) state: PetOverlayState,
     /// Last seen top bubble ID so incoming replies automatically unfold `pet-bubble`.
-    pub last_top_bubble_id: Option<String>,
+    last_top_bubble_id: Option<String>,
     /// Monotonic generation bumped on every `pet-tray` open/close transition.
-    pub tray_gen: u64,
+    tray_gen: u64,
     /// Monotonic generation bumped on every `pet-bubble` show/hide transition.
-    pub bubble_gen: u64,
+    bubble_gen: u64,
     /// `true` while `pet-bubble` is logically active and should remain visible.
-    pub bubble_visible: bool,
+    bubble_visible: bool,
     /// `true` while Box 1 (`pet`) is being dragged so satellites stay cleanly hidden.
-    pub dragging_hidden: bool,
+    dragging_hidden: bool,
 }
 
 impl PetOverlayController {
+    /// Transitions `pet-tray` (`closed` | `actions` | `composer`), returning the updated overlay
+    /// state and (when transitioning from open to closed) the hide-fallback generation token.
+    pub fn set_tray(
+        &mut self,
+        mode: PetTrayMode,
+        placement: Option<PetSatellitePlacement<PetTrayPlacement>>,
+    ) -> (PetOverlayState, Option<u64>) {
+        if mode == PetTrayMode::Closed {
+            if self.state.tray == PetTrayMode::Closed {
+                return (self.state.clone(), None);
+            }
+            self.state.tray = PetTrayMode::Closed;
+            self.tray_gen = self.tray_gen.wrapping_add(1);
+            return (self.state.clone(), Some(self.tray_gen));
+        }
+
+        self.state.tray = mode;
+        if let Some(place) = placement {
+            self.apply_tray_placement(place);
+        }
+        self.tray_gen = self.tray_gen.wrapping_add(1);
+        (self.state.clone(), None)
+    }
+
+    pub(crate) fn apply_tray_placement(&mut self, place: PetSatellitePlacement<PetTrayPlacement>) {
+        self.state.tray_placement = place.placement;
+        self.state.tray_anchor_x_pt = place.anchor_x_pt;
+        self.state.tray_align = place.align;
+    }
+
+    pub(crate) fn apply_bubble_placement(
+        &mut self,
+        place: PetSatellitePlacement<PetBubblePlacement>,
+    ) {
+        self.state.bubble_placement = place.placement;
+        self.state.bubble_anchor_x_pt = place.anchor_x_pt;
+        self.state.bubble_anchor_y_pt = place.anchor_y_pt;
+        self.state.bubble_align = place.align;
+    }
+
     /// Returns the active `tray_gen` if the tray is currently open, or `None` when closed.
     #[must_use]
     pub fn open_tray_generation(&self) -> Option<u64> {
@@ -299,6 +376,93 @@ impl PetOverlayController {
     #[must_use]
     pub fn should_close_tray_for_blur(&self, expected_gen: u64) -> bool {
         self.tray_gen == expected_gen && self.state.tray != PetTrayMode::Closed
+    }
+
+    /// Returns `true` when the named satellite is currently closed/hidden and safe to hide after
+    /// its frontend exit animation completes.
+    #[must_use]
+    pub fn can_hide_satellite(&self, kind: PetSatelliteKind) -> bool {
+        match kind {
+            PetSatelliteKind::Tray => self.state.tray == PetTrayMode::Closed,
+            PetSatelliteKind::Bubble => !self.bubble_visible,
+        }
+    }
+
+    /// Returns `true` when a delayed hide-fallback timer for `expected_gen` is still current.
+    #[must_use]
+    pub fn should_complete_hide_fallback(&self, kind: PetSatelliteKind, expected_gen: u64) -> bool {
+        match kind {
+            PetSatelliteKind::Tray => {
+                self.tray_gen == expected_gen && self.state.tray == PetTrayMode::Closed
+            }
+            PetSatelliteKind::Bubble => self.bubble_gen == expected_gen && !self.bubble_visible,
+        }
+    }
+
+    /// Folds (`true`) or unfolds (`false`) active replies between `pet-bubble` and Homie's badge.
+    pub fn set_bubble_folded(&mut self, folded: bool) {
+        self.state.bubble_folded = folded;
+    }
+
+    /// Synchronizes `pet-bubble` visibility, auto-unfold on new replies, and placement anchors.
+    pub fn sync_bubble(&mut self, input: PetBubbleSyncInput<'_>) -> PetBubbleSyncAction {
+        let prev_state = self.state.clone();
+        let was_visible = self.bubble_visible;
+
+        match (input.top_bubble_id, &self.last_top_bubble_id) {
+            (None, _) => {
+                self.last_top_bubble_id = None;
+                self.state.bubble_folded = false;
+            }
+            (Some(new_id), prev) if prev.as_deref() != Some(new_id) => {
+                self.last_top_bubble_id = Some(new_id.to_owned());
+                self.state.bubble_folded = false;
+            }
+            _ => {}
+        }
+        if input.streaming {
+            self.state.bubble_folded = false;
+        }
+
+        let should_show = !self.dragging_hidden
+            && input.allow_display
+            && (input.streaming || (input.has_bubbles && !self.state.bubble_folded));
+
+        if let Some(place) = input.placement {
+            self.apply_bubble_placement(place);
+        }
+
+        if should_show {
+            self.bubble_visible = true;
+            self.state.bubble_visible = true;
+            if !was_visible {
+                self.bubble_gen = self.bubble_gen.wrapping_add(1);
+            }
+            if !was_visible || self.state != prev_state {
+                return PetBubbleSyncAction::Show {
+                    state: self.state.clone(),
+                    force_show: !was_visible,
+                };
+            }
+            return PetBubbleSyncAction::None;
+        }
+
+        self.bubble_visible = false;
+        self.state.bubble_visible = false;
+        if was_visible {
+            self.bubble_gen = self.bubble_gen.wrapping_add(1);
+            PetBubbleSyncAction::Hide {
+                state: self.state.clone(),
+                hide_gen: Some(self.bubble_gen),
+            }
+        } else if self.state != prev_state {
+            PetBubbleSyncAction::Hide {
+                state: self.state.clone(),
+                hide_gen: None,
+            }
+        } else {
+            PetBubbleSyncAction::None
+        }
     }
 
     /// Immediately resets both satellites to hidden, optionally setting `dragging_hidden`.
@@ -312,6 +476,11 @@ impl PetOverlayController {
         self.tray_gen = self.tray_gen.wrapping_add(1);
         self.bubble_gen = self.bubble_gen.wrapping_add(1);
         self.state.clone()
+    }
+
+    /// Clears drag-suppression after Box 1 (`pet`) finishes moving so bubbles can re-show.
+    pub fn resume_after_drag(&mut self) {
+        self.dragging_hidden = false;
     }
 }
 
