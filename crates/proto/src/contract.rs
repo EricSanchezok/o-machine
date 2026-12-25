@@ -798,6 +798,10 @@ pub enum ExtensionFeature {
     /// `InterruptPolicy::Detach` capabilities so extensions hand off background work and return
     /// their normal `CapabilityResult` handle on `Priority::High` / `Priority::Urgent` arrivals.
     CapabilityDetach,
+    /// Per-extension `StaticSlot` aggregate byte quota raised from the legacy `8 KiB` (`8_192 B`)
+    /// limit to `16 KiB` (`16_384 B`). Hosts that do not advertise this feature (`oms <= v0.1.6`)
+    /// enforce [`crate::runtime::LEGACY_MAX_SLOT_BYTES_PER_EXTENSION`].
+    SlotQuota16k,
 }
 
 impl ExtensionFeature {
@@ -808,6 +812,7 @@ impl ExtensionFeature {
         Self::ConfigHotReload,
         Self::BlobTickets,
         Self::CapabilityDetach,
+        Self::SlotQuota16k,
     ];
 
     /// Canonical lowercase `snake_case` wire label.
@@ -820,6 +825,7 @@ impl ExtensionFeature {
             Self::ConfigHotReload => "config_hot_reload",
             Self::BlobTickets => "blob_tickets",
             Self::CapabilityDetach => "capability_detach",
+            Self::SlotQuota16k => "slot_quota_16k",
         }
     }
 
@@ -832,6 +838,7 @@ impl ExtensionFeature {
             "config_hot_reload" => Some(Self::ConfigHotReload),
             "blob_tickets" => Some(Self::BlobTickets),
             "capability_detach" => Some(Self::CapabilityDetach),
+            "slot_quota_16k" => Some(Self::SlotQuota16k),
             _ => None,
         }
     }

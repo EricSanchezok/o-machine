@@ -14,15 +14,17 @@ use serde_json::json;
 use crate::contract::{
     CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_DREAM, CONTROL_ENTITY_LIST,
     CONTROL_EPISODE_LIST, CONTROL_EXPORT, CONTROL_FORGET, CONTROL_GRAPH, CONTROL_INSPECT,
-    CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS,
-    CONTROL_TEST_CONFIG, MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest, MemoryAclGetResponse,
-    MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport,
-    MemoryDreamReport, MemoryDreamRequest, MemoryEntityListRequest, MemoryEntityListResponse,
-    MemoryEpisodeListRequest, MemoryEpisodeListResponse, MemoryExportRequest, MemoryExportResponse,
-    MemoryForgetRequest, MemoryForgetResponse, MemoryGraphRequest, MemoryGraphResponse,
-    MemoryInspectRequest, MemoryInspectResponse, MemoryListRequest, MemoryListResponse,
-    MemoryModelsResponse, MemoryRememberRequest, MemoryRememberResponse, MemorySearchRequest,
-    MemorySearchResponse, MemoryStatusReport,
+    CONTROL_LIST, CONTROL_MODEL_DELETE, CONTROL_MODEL_SET, CONTROL_MODELS, CONTROL_REMEMBER,
+    CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG, MEMORY_CONTROL_NAMESPACE,
+    MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest, MemoryAclSetResponse,
+    MemoryBankListResponse, MemoryConfigTestReport, MemoryDreamReport, MemoryDreamRequest,
+    MemoryEntityListRequest, MemoryEntityListResponse, MemoryEpisodeListRequest,
+    MemoryEpisodeListResponse, MemoryExportRequest, MemoryExportResponse, MemoryForgetRequest,
+    MemoryForgetResponse, MemoryGraphRequest, MemoryGraphResponse, MemoryInspectRequest,
+    MemoryInspectResponse, MemoryListRequest, MemoryListResponse, MemoryModelDeleteRequest,
+    MemoryModelDeleteResponse, MemoryModelSetRequest, MemoryModelSetResponse, MemoryModelsResponse,
+    MemoryRememberRequest, MemoryRememberResponse, MemorySearchRequest, MemorySearchResponse,
+    MemoryStatusReport,
 };
 
 /// Typed `memory.*` Control Plane operations mounted on [`OMachineClient`].
@@ -69,6 +71,18 @@ pub trait MemoryControlClient {
 
     /// Lists standing compiled mental models and `StaticSlot` byte usage (`"memory.models"`).
     async fn memory_models(&self) -> sdk::Result<MemoryModelsResponse>;
+
+    /// Creates or updates a standing mental model definition and budget (`"memory.model.set"`).
+    async fn memory_model_set(
+        &self,
+        req: &MemoryModelSetRequest,
+    ) -> sdk::Result<MemoryModelSetResponse>;
+
+    /// Deletes a standing mental model and its projected kernel `StaticSlot` (`"memory.model.delete"`).
+    async fn memory_model_delete(
+        &self,
+        req: &MemoryModelDeleteRequest,
+    ) -> sdk::Result<MemoryModelDeleteResponse>;
 
     /// Exports mental models and matching memories as Markdown (`"memory.export"`).
     async fn memory_export(&self, req: &MemoryExportRequest) -> sdk::Result<MemoryExportResponse>;
@@ -142,6 +156,20 @@ impl MemoryControlClient for OMachineClient {
 
     async fn memory_models(&self) -> sdk::Result<MemoryModelsResponse> {
         call_empty(self, CONTROL_MODELS).await
+    }
+
+    async fn memory_model_set(
+        &self,
+        req: &MemoryModelSetRequest,
+    ) -> sdk::Result<MemoryModelSetResponse> {
+        call_typed(self, CONTROL_MODEL_SET, req).await
+    }
+
+    async fn memory_model_delete(
+        &self,
+        req: &MemoryModelDeleteRequest,
+    ) -> sdk::Result<MemoryModelDeleteResponse> {
+        call_typed(self, CONTROL_MODEL_DELETE, req).await
     }
 
     async fn memory_export(&self, req: &MemoryExportRequest) -> sdk::Result<MemoryExportResponse> {

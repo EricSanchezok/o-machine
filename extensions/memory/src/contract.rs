@@ -18,6 +18,8 @@ pub const MEMORY_EXTENSION_ID: &str = "memory";
 pub const MEMORY_CAPABILITY_GROUP: &str = "memory";
 /// Control Plane namespace registered by this extension (`memory.*`).
 pub const MEMORY_CONTROL_NAMESPACE: &str = "memory";
+/// Versioned Control Plane & Capability interface contract provided by `om-ext-memory`.
+pub const MEMORY_INTERFACE_CONTRACT: &str = "memory@1.1";
 
 /// Capability name for deep ACL-scoped hybrid recall (`memory__recall`).
 pub const TOOL_RECALL: &str = "recall";
@@ -59,6 +61,10 @@ pub const CONTROL_BANK_LIST: &str = "bank.list";
 pub const CONTROL_DREAM: &str = "dream";
 /// Control Plane action listing standing compiled mental models (`memory.models`).
 pub const CONTROL_MODELS: &str = "models";
+/// Control Plane action creating or updating a standing mental model (`memory.model.set`).
+pub const CONTROL_MODEL_SET: &str = "model.set";
+/// Control Plane action deleting a standing mental model and its `StaticSlot` (`memory.model.delete`).
+pub const CONTROL_MODEL_DELETE: &str = "model.delete";
 /// Control Plane action exporting memories and mental models to Markdown (`memory.export`).
 pub const CONTROL_EXPORT: &str = "export";
 /// Control Plane action returning an associative memory graph snapshot (`memory.graph`).
@@ -81,10 +87,22 @@ pub const SIGNAL_DREAM_COMPLETED: &str = "memory.dream.completed";
 pub const SLOT_SELF_PRIVATE: &str = "self_private";
 /// Relative `StaticSlot` slug for shared preference mental model (`ext:memory:self_prefs`, Both).
 pub const SLOT_SELF_PREFS: &str = "self_prefs";
-/// UTF-8 byte ceiling for `ext:memory:self_private` (`6 KiB`; combined with `self_prefs` <= `8 KiB`).
+/// Relative `StaticSlot` slug for key-people mental model (`ext:memory:peer_profiles`, Foreground).
+pub const SLOT_PEER_PROFILES: &str = "peer_profiles";
+/// Minimum per-model UTF-8 byte ceiling (`256 B`).
+pub const MIN_MENTAL_MODEL_SLOT_BYTES: usize = 256;
+/// Default per-model UTF-8 byte ceiling for custom standing mental models (`2 KiB`).
+pub const DEFAULT_MENTAL_MODEL_SLOT_BYTES: usize = 2_048;
+/// Default UTF-8 byte ceiling for `ext:memory:self_private` (`6 KiB`).
 pub const MAX_SELF_PRIVATE_SLOT_BYTES: usize = 6_144;
-/// UTF-8 byte ceiling for `ext:memory:self_prefs` (`2 KiB`; combined with `self_private` <= `8 KiB`).
+/// Default UTF-8 byte ceiling for `ext:memory:peer_profiles` (`6 KiB`).
+pub const MAX_PEER_PROFILES_SLOT_BYTES: usize = 6_144;
+/// Default UTF-8 byte ceiling for `ext:memory:self_prefs` (`2 KiB`).
 pub const MAX_SELF_PREFS_SLOT_BYTES: usize = 2_048;
+/// Maximum UTF-8 byte length of a mental model `slug` (`64` bytes).
+pub const MAX_MENTAL_MODEL_SLUG_LEN: usize = 64;
+/// Maximum UTF-8 byte length of a mental model `query_prompt` (`2 KiB`).
+pub const MAX_MENTAL_MODEL_PROMPT_BYTES: usize = 2_048;
 
 /// Declarative config field key for ingestion mode.
 pub const CONFIG_KEY_MODE: &str = "mode";
@@ -1084,10 +1102,39 @@ pub struct MemoryBankListResponse {
     pub banks: Vec<BankSummary>,
 }
 
+const fn default_mental_model_slot_bytes() -> usize {
+    DEFAULT_MENTAL_MODEL_SLOT_BYTES
+}
+
+/// Validates a standing mental model relative `StaticSlot` slug (`1..=64` lowercase ASCII
+/// `[a-z0-9_-]`, starting with `[a-z0-9]`).
+pub fn validate_mental_model_slug(slug: &str) -> Result<()> {
+    if slug.is_empty() || slug.len() > MAX_MENTAL_MODEL_SLUG_LEN {
+        return Err(MemoryError::InvalidArgument(format!(
+            "mental model slug '{slug}' must be 1..={MAX_MENTAL_MODEL_SLUG_LEN} ASCII bytes"
+        )));
+    }
+    let bytes = slug.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err(MemoryError::InvalidArgument(format!(
+            "mental model slug '{slug}' must start with lowercase ASCII [a-z0-9]"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err(MemoryError::InvalidArgument(format!(
+            "mental model slug '{slug}' may only contain lowercase ASCII [a-z0-9_-]"
+        )));
+    }
+    Ok(())
+}
+
 /// Persistent L0 standing mental model compiled by `Dreamer` and projected into a `StaticSlot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MentalModelRecord {
-    /// Relative `StaticSlot` slug (`"self_private"`, `"self_prefs"`, mapped by kernel to `"ext:memory:<slug>"`).
+    /// Relative `StaticSlot` slug (`"self_private"`, `"peer_profiles"`, `"self_prefs"`, mapped by kernel to `"ext:memory:<slug>"`).
     pub slug: String,
     /// Bank path or `<prefix>/*` pattern feeding this mental model.
     pub bank_pattern: String,
@@ -1095,6 +1142,9 @@ pub struct MentalModelRecord {
     pub exposure: AgentExposure,
     /// Standing compilation instructions guiding the model summary.
     pub query_prompt: String,
+    /// Persisted per-model UTF-8 byte ceiling (`256..=16_384`).
+    #[serde(default = "default_mental_model_slot_bytes")]
+    pub max_bytes: usize,
     /// Latest compiled Markdown body (`""` when no active memories match).
     #[serde(default)]
     pub compiled_md: String,
@@ -1106,7 +1156,7 @@ pub struct MentalModelRecord {
     pub source_ids: Vec<String>,
     /// `true` when underlying bank memories changed since last compilation.
     pub dirty: bool,
-    /// Last compilation or update timestamp in Unix epoch ms.
+    /// Last compilation or update timestamp in Unix epoch ms (`0` when never compiled).
     pub updated_at_ms: i64,
 }
 
@@ -1152,7 +1202,66 @@ pub struct MemoryModelsResponse {
     pub models: Vec<MentalModelRecord>,
     /// Aggregate UTF-8 bytes currently occupied across all non-empty compiled models.
     pub total_slot_bytes: usize,
-    /// Kernel-enforced aggregate per-extension `StaticSlot` byte quota (`8_192`).
+    /// Aggregate reserved `max_bytes` across all configured standing mental models.
+    #[serde(default)]
+    pub reserved_slot_bytes: usize,
+    /// Kernel-enforced aggregate per-extension `StaticSlot` byte quota (`16_384`).
+    pub max_slot_bytes: usize,
+}
+
+/// Request payload for Control Plane `"memory.model.set"` and `om memory models set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryModelSetRequest {
+    /// Relative `StaticSlot` slug (`1..=64` lowercase ASCII `[a-z0-9_-]`, starting with `[a-z0-9]`).
+    pub slug: String,
+    /// Bank path or `<prefix>/*` pattern feeding this model (required on create; preserved when omitted on update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank_pattern: Option<String>,
+    /// Stage-1 `StaticSlot` exposure (`Foreground`, `Bot`, or `Both`; defaults to `Foreground` on create, preserved on update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<AgentExposure>,
+    /// Standing compilation instructions guiding the model summary (required on create; preserved when omitted on update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_prompt: Option<String>,
+    /// Per-model UTF-8 byte ceiling (`256..=16_384`; defaults to `2_048` on create, preserved on update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+}
+
+/// Response payload for Control Plane `"memory.model.set"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryModelSetResponse {
+    /// Resulting persisted standing mental model record.
+    pub model: MentalModelRecord,
+    /// `true` when newly created, `false` when an existing slug was updated.
+    pub created: bool,
+    /// Aggregate reserved `max_bytes` across all configured standing mental models.
+    pub reserved_slot_bytes: usize,
+    /// Kernel-enforced aggregate per-extension `StaticSlot` byte quota (`16_384`).
+    pub max_slot_bytes: usize,
+}
+
+/// Request payload for Control Plane `"memory.model.delete"` and `om memory models delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryModelDeleteRequest {
+    /// Relative `StaticSlot` slug of the standing mental model to delete.
+    pub slug: String,
+}
+
+/// Response payload for Control Plane `"memory.model.delete"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryModelDeleteResponse {
+    /// Target relative `StaticSlot` slug.
+    pub slug: String,
+    /// `true` when a persisted mental model row existed and was deleted.
+    pub deleted: bool,
+    /// `true` when a corresponding kernel `StaticSlot` (`ext:memory:<slug>`) was deleted.
+    pub slot_deleted: bool,
+    /// Aggregate reserved `max_bytes` across remaining standing mental models.
+    pub reserved_slot_bytes: usize,
+    /// Kernel-enforced aggregate per-extension `StaticSlot` byte quota (`16_384`).
     pub max_slot_bytes: usize,
 }
 

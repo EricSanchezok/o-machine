@@ -19,8 +19,9 @@ use crate::contract::{
     EdgeKind, EntitySummary, EpisodeRecord, MemoryAclGetResponse, MemoryAclSetResponse,
     MemoryBankListResponse, MemoryDetail, MemoryDreamReport, MemoryEdgeRecord,
     MemoryEntityListResponse, MemoryEpisodeListResponse, MemoryExportResponse,
-    MemoryForgetResponse, MemoryGraphResponse, MemoryListResponse, MemoryModelsResponse,
-    MemoryRecord, MemoryRememberResponse, MemorySearchResponse, MemoryStatusReport, ProviderStatus,
+    MemoryForgetResponse, MemoryGraphResponse, MemoryListResponse, MemoryModelDeleteResponse,
+    MemoryModelSetResponse, MemoryModelsResponse, MemoryRecord, MemoryRememberResponse,
+    MemorySearchResponse, MemoryStatusReport, ProviderStatus,
 };
 
 /// Formats a byte count into concise human-readable IEC units matching core `om` CLI
@@ -620,7 +621,7 @@ pub fn render_dream_report(
     )
 }
 
-/// Renders `om memory models` with an 8 KiB `StaticSlot` quota meter, overview table, and framed
+/// Renders `om memory models` with a `StaticSlot` quota meter, overview table, and framed
 /// compiled Markdown previews.
 #[must_use]
 pub fn render_models(
@@ -630,12 +631,23 @@ pub fn render_models(
 ) -> String {
     let used_u64 = u64::try_from(resp.total_slot_bytes).unwrap_or(u64::MAX);
     let max_u64 = u64::try_from(resp.max_slot_bytes).unwrap_or(u64::MAX);
+    let reserved = if resp.reserved_slot_bytes > 0 {
+        resp.reserved_slot_bytes
+    } else {
+        resp.models.iter().map(|m| m.max_bytes).sum()
+    };
+    let reserved_u64 = u64::try_from(reserved).unwrap_or(u64::MAX);
     let quota_line = format!(
         "{}  {}  {}",
         muted("StaticSlot Quota", mode),
         render_progress_bar(used_u64, max_u64, 14, mode),
         muted(
-            &format!("({} / {})", format_bytes(used_u64), format_bytes(max_u64)),
+            &format!(
+                "({} / {} · {} reserved)",
+                format_bytes(used_u64),
+                format_bytes(max_u64),
+                format_bytes(reserved_u64),
+            ),
             mode
         )
     );
@@ -657,7 +669,7 @@ pub fn render_models(
         "Bank Pattern",
         "Exposure",
         "State",
-        "Size",
+        "Size / Budget",
         "Sources",
         "SHA-256",
     ];
@@ -672,14 +684,12 @@ pub fn render_models(
             } else {
                 m.content_sha256.clone()
             };
-            let state = if m.dirty {
-                "dirty"
-            } else if m.compiled_md.is_empty() {
-                "empty"
-            } else {
-                "fresh"
-            };
-            let size = format_bytes(u64::try_from(m.compiled_md.len()).unwrap_or(0));
+            let state = format_model_state(m, false);
+            let size = format!(
+                "{} / {}",
+                format_bytes(u64::try_from(m.compiled_md.len()).unwrap_or(0)),
+                format_bytes(u64::try_from(m.max_bytes).unwrap_or(0)),
+            );
             vec![
                 format!("ext:memory:{}", m.slug),
                 m.bank_pattern.clone(),
@@ -701,6 +711,102 @@ pub fn render_models(
         render_model_preview(&mut out, model, mode);
     }
     out
+}
+
+/// Renders `om memory models set` confirmation card.
+#[must_use]
+pub fn render_model_set(
+    resp: &MemoryModelSetResponse,
+    mode: ColorMode,
+    max_width: Option<u16>,
+) -> String {
+    let badge = if resp.created {
+        success_badge(
+            &format!("Created standing mental model '{}'.", resp.model.slug),
+            mode,
+        )
+    } else {
+        success_badge(
+            &format!("Updated standing mental model '{}'.", resp.model.slug),
+            mode,
+        )
+    };
+    let rows = vec![
+        ("Slot", format!("ext:memory:{}", resp.model.slug)),
+        ("Bank Pattern", resp.model.bank_pattern.clone()),
+        ("Exposure", format_exposure(resp.model.exposure).to_owned()),
+        (
+            "Budget",
+            format_bytes(u64::try_from(resp.model.max_bytes).unwrap_or(0)),
+        ),
+        (
+            "Reserved Quota",
+            format!(
+                "{} / {}",
+                format_bytes(u64::try_from(resp.reserved_slot_bytes).unwrap_or(0)),
+                format_bytes(u64::try_from(resp.max_slot_bytes).unwrap_or(0)),
+            ),
+        ),
+        ("State", format_model_state(&resp.model, true).to_owned()),
+        ("Prompt", truncate_single_line(&resp.model.query_prompt, 84)),
+    ];
+    format!(
+        "{badge}\n{}",
+        render_kv_table_for_width(&rows, mode, max_width)
+    )
+}
+
+fn format_model_state(model: &crate::contract::MentalModelRecord, verbose: bool) -> &'static str {
+    if model.dirty {
+        if verbose {
+            "dirty (will compile on next dream)"
+        } else {
+            "dirty"
+        }
+    } else if model.compiled_md.is_empty() {
+        "empty"
+    } else {
+        "fresh"
+    }
+}
+
+/// Renders `om memory models delete` confirmation card.
+#[must_use]
+pub fn render_model_delete(
+    resp: &MemoryModelDeleteResponse,
+    mode: ColorMode,
+    max_width: Option<u16>,
+) -> String {
+    let badge = if resp.deleted {
+        success_badge(
+            &format!("Deleted standing mental model '{}'.", resp.slug),
+            mode,
+        )
+    } else {
+        warning_badge(
+            &format!("Standing mental model '{}' was not found.", resp.slug),
+            mode,
+        )
+    };
+    let rows = vec![
+        ("Slot", format!("ext:memory:{}", resp.slug)),
+        (
+            "Slot Removed",
+            if resp.slot_deleted { "yes" } else { "no" }.to_owned(),
+        ),
+        (
+            "Reserved Quota",
+            format!(
+                "{} / {}",
+                format_bytes(u64::try_from(resp.reserved_slot_bytes).unwrap_or(0)),
+                format_bytes(u64::try_from(resp.max_slot_bytes).unwrap_or(0)),
+            ),
+        ),
+    ];
+    format!(
+        "{badge}\n{}",
+        render_kv_table_for_width(&rows, mode, max_width)
+    )
 }
 
 fn render_model_preview(

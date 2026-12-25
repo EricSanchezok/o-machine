@@ -321,5 +321,22 @@ fn capability_detach_feature_and_server_frame_round_trip() -> TestResult {
         serde_json::from_value::<ExtensionServerFrame>(encoded)?,
         frame
     );
+
+    assert_eq!(ExtensionFeature::SlotQuota16k.as_str(), "slot_quota_16k");
+    assert_eq!(
+        ExtensionFeature::from_wire_name("slot_quota_16k"),
+        Some(ExtensionFeature::SlotQuota16k)
+    );
+    assert!(ExtensionFeature::supported_wire_names().contains("slot_quota_16k"));
+    assert!(reg.features.contains("slot_quota_16k"));
+    assert_eq!(
+        proto::runtime::effective_slot_bytes_quota(&reg.features),
+        proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION
+    );
+    let legacy_features = std::collections::BTreeSet::from(["capability_detach".to_owned()]);
+    assert_eq!(
+        proto::runtime::effective_slot_bytes_quota(&legacy_features),
+        proto::runtime::LEGACY_MAX_SLOT_BYTES_PER_EXTENSION
+    );
     Ok(())
 }
