@@ -24,6 +24,6 @@ A single-utterance test rewards a quick endpoint even when the next phrase belon
 
 ## Guardrails
 
-- [The call-lifetime decision](../decisions/0100-hands-free-call-lifetime.md) separates device, utterance and provider lifetimes. [Capture tests](../../apps/roamie/core/tests/unit/capture.rs) cover pauses, echo tails, backlog and safety stops.
+- [The call-lifetime decision](../decisions/0101-hands-free-call-lifetime.md) separates device, utterance and provider lifetimes. [Capture tests](../../apps/roamie/core/tests/unit/capture.rs) cover pauses, echo tails, backlog and safety stops.
 - [Runtime tests](../../apps/roamie/core/tests/integration/runtime/speech/dictation.rs) inspect actual WAV requests, message contents and count through a loopback gateway. [The replay benchmark](../../apps/roamie/scripts/voice/README.md) measures full-turn outcomes and response delay together.
 - [The Swift host](../../apps/roamie/mobile/tests/apple/VoiceProbe.swift) checks device reuse. [Call status tests](../../apps/roamie/mobile/tests/unit/recording.test.ts) exercise receipt, frame and snapshot permutations. [Mobile acceptance](../../apps/roamie/mobile/README.md#android-reference) keeps physical route and echo checks separate.

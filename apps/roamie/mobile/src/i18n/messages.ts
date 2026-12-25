@@ -327,7 +327,6 @@ export const messages = {
     'Call ended. Too much audio was waiting to be sent. Try speaking in shorter turns.',
     '通话已结束。未发送的语音超过了上限，请分几次说。',
   ],
-  audioLimit: ['Try a shorter message.', '请缩短这条语音。'],
   recordOnly: ['Send original recording', '发送原声消息'],
   useDictation: ['Transcribe and send text', '转成文字后发送'],
   cancelRecording: ['Cancel recording', '取消录音'],
@@ -437,7 +436,6 @@ export const messages = {
     'Voice chat ended because your audio device disconnected.',
     '音频设备已断开，语音对话已结束。',
   ],
-  audioTimeout: ['I didn’t hear you. Tap to try again.', '没有听到说话声，轻点可重新开始。'],
   speechProvider: ['Speech service', '语音服务'],
   dictationNotice: [
     'The voice service transcribes your speech. Only the text is sent to the chat.',

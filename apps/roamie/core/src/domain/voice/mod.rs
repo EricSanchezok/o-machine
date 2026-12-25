@@ -34,6 +34,7 @@ pub(super) struct VoiceInteraction {
     // Confirmed endpoints that arrived while the first request was in flight.
     queued_utterances: usize,
     prefix: zeroize::Zeroizing<String>,
+    pinned_revision: Option<u64>,
     live_replies: Vec<ChannelEventId>,
     confirmed_answers: Vec<(ChannelEventId, ChannelEventId)>,
 }
@@ -49,6 +50,7 @@ impl VoiceInteraction {
         self.snapshot.recognition = SpeechRecognitionState::Idle;
         self.queued_utterances = 0;
         self.prefix = zeroize::Zeroizing::default();
+        self.pinned_revision = None;
     }
 
     fn clear_wait(&mut self) {
@@ -152,9 +154,29 @@ impl ChatSession {
         self.voice.queued_utterances
     }
 
-    /// Skip only the failed operation. A live recorder never needs reopening.
-    pub fn resume_listening(
+    pub(crate) fn pinned_revision(&self) -> Option<u64> {
+        self.voice.pinned_revision
+    }
+
+    pub(crate) fn set_pinned_revision(
         &mut self,
+        operation_id: VoiceOperationId,
+        revision: u64,
+        session_id: &SessionId,
+    ) -> Result<()> {
+        self.require_active(session_id)?;
+        if self.voice.snapshot.mode != Some(VoiceInteractionMode::HandsFree)
+            || self.voice.snapshot.recognition
+                != (SpeechRecognitionState::Finalizing { operation_id })
+        {
+            return Err(RoamieError::StaleOperation);
+        }
+        self.voice.pinned_revision = Some(revision);
+        Ok(())
+    }
+
+    pub(crate) fn can_clear_failed_operation(
+        &self,
         operation_id: VoiceOperationId,
         session_id: &SessionId,
     ) -> Result<()> {
@@ -163,18 +185,61 @@ impl ChatSession {
         if voice.mode != Some(VoiceInteractionMode::HandsFree) {
             return Err(RoamieError::StaleOperation);
         }
+        let matches_recognition =
+            voice.recognition == (SpeechRecognitionState::Finalizing { operation_id });
+        let matches_playback = matches!(
+            voice.playback,
+            SpeechPlaybackState::Playing {
+                operation_id: current,
+                ..
+            } if current == operation_id
+        );
+        if matches_recognition || matches_playback {
+            Ok(())
+        } else {
+            Err(RoamieError::StaleOperation)
+        }
+    }
+
+    /// Clear only a failed recognition or playback operation on an open hands-free call.
+    /// A live recorder stays open and never needs reopening.
+    pub fn clear_failed_operation(
+        &mut self,
+        operation_id: VoiceOperationId,
+        session_id: &SessionId,
+    ) -> Result<()> {
+        self.can_clear_failed_operation(operation_id, session_id)?;
+        let voice = self.voice.snapshot;
         if voice.recognition == (SpeechRecognitionState::Finalizing { operation_id }) {
             self.voice.clear_recognition();
-        } else if matches!(voice.playback, SpeechPlaybackState::Playing {
-            operation_id: current, ..
-        } if current == operation_id)
-        {
-            self.voice.snapshot.playback = SpeechPlaybackState::Idle;
         } else {
-            return Err(RoamieError::StaleOperation);
+            self.voice.snapshot.playback = SpeechPlaybackState::Idle;
         }
         self.advance_revision(Projection::Voice);
         Ok(())
+    }
+
+    /// Consume one already-discarded continuation slot without rejecting newer utterances.
+    /// Returns true while another acknowledged utterance remains queued for this worker.
+    pub(crate) fn advance_discarded_utterance(
+        &mut self,
+        operation_id: VoiceOperationId,
+        session_id: &SessionId,
+    ) -> Result<bool> {
+        self.require_active(session_id)?;
+        let voice = self.voice.snapshot;
+        if voice.mode != Some(VoiceInteractionMode::HandsFree)
+            || voice.recognition != (SpeechRecognitionState::Finalizing { operation_id })
+        {
+            return Err(RoamieError::StaleOperation);
+        }
+        if self.voice.queued_utterances > 0 {
+            self.voice.queued_utterances -= 1;
+            return Ok(true);
+        }
+        self.voice.snapshot.recognition = SpeechRecognitionState::Idle;
+        self.advance_revision(Projection::Voice);
+        Ok(false)
     }
 
     /// Ignore delayed platform errors from capture, transcription or playback that already stopped.
@@ -241,11 +306,19 @@ impl ChatSession {
                     .require_available(environment.network)
                     .is_ok()
             {
-                // Detach from hands-free capture permanently, even if foregrounded before completion.
+                // Detach from hands-free capture permanently and tell the host to
+                // release the open microphone while playback continues.
+                let stopped_capture = match voice.capture {
+                    VoiceCaptureState::Listening { operation_id, .. }
+                    | VoiceCaptureState::StagingAudio { operation_id } => Some(operation_id),
+                    VoiceCaptureState::Idle => None,
+                };
                 self.voice.snapshot.capture = VoiceCaptureState::Idle;
                 self.voice.snapshot.mode = None;
                 self.voice.snapshot.input_format = None;
-                return None;
+                self.voice.clear_recognition();
+                return stopped_capture
+                    .map(|operation_id| VoiceEffect::StopCapture { operation_id });
             }
             if voice.mode.is_none() {
                 return if environment.require_playback().is_ok() {

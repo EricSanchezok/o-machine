@@ -5,25 +5,45 @@
 import Foundation
 import o_machine_roamie_ffi
 
-/// Called exclusively on the serial microphone queue. Signals are immediate,
-/// as is microphone readiness. Sample the UI meter every three frames after that.
+/// Called exclusively on the serial microphone queue. Barge-in and pause edges
+/// fast-path directly to speaker control while ordered observations and signals
+/// flow into the coordinator inbox.
 final class InputFrames: @unchecked Sendable {
     typealias Publish = @Sendable (CaptureObservation) -> Void
+    typealias BargeIn = @Sendable () -> Void
+    typealias PauseChange = @Sendable (Bool) -> Void
+
     private let capture: SpeechCapture
+    private let onBargeIn: BargeIn
+    private let onPauseChange: PauseChange
     private let publish: Publish
     private var frames = 0
     private var paused = false
 
-    init(capture: SpeechCapture, publish: @escaping Publish) {
+    init(
+        capture: SpeechCapture,
+        onBargeIn: @escaping BargeIn = {},
+        onPauseChange: @escaping PauseChange = { _ in },
+        publish: @escaping Publish
+    ) {
         self.capture = capture
+        self.onBargeIn = onBargeIn
+        self.onPauseChange = onPauseChange
         self.publish = publish
     }
 
     func accept(_ frame: Data, echoControlled: Bool) throws -> Bool {
         let observation = try capture.acceptFrame(pcm: frame, echoControlled: echoControlled)
         frames += 1
-        if frames == 1 || observation.signal != .none || frames.isMultiple(of: 3) || observation.pausePlayback != paused {
+        let pauseChanged = observation.pausePlayback != paused
+        if observation.signal == .start {
+            paused = false
+            onBargeIn()
+        } else if pauseChanged {
             paused = observation.pausePlayback
+            onPauseChange(observation.pausePlayback)
+        }
+        if frames == 1 || observation.signal != .none || frames.isMultiple(of: 3) || pauseChanged {
             publish(observation)
         }
         return observation.signal != .limitReached

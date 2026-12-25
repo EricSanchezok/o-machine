@@ -2,7 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! One synchronous capture buffer per native recorder. Samples never enter a UI event.
+//! Shared session-bound microphone stream feeding completed utterances off the audio thread.
+//! Samples never enter a UI event.
 
 use crate::BridgeError;
 use o_machine_roamie_core::capture::MicrophoneInput;
@@ -40,6 +41,12 @@ pub struct CaptureObservation {
 #[derive(uniffi::Object)]
 pub struct SpeechCapture {
     pub(crate) input: Arc<MicrophoneInput>,
+}
+
+impl SpeechCapture {
+    pub(crate) fn from_input(input: Arc<MicrophoneInput>) -> Self {
+        Self { input }
+    }
 }
 
 #[uniffi::export]

@@ -34,13 +34,13 @@ struct ScriptedResponse {
 }
 
 #[derive(Default)]
-pub(super) struct ScriptedSpeech {
+pub(in super::super) struct ScriptedSpeech {
     requests: Mutex<Vec<(String, Value)>>,
     replies: Mutex<VecDeque<ScriptedResponse>>,
 }
 
 impl ScriptedSpeech {
-    pub(super) fn take_requests(&self) -> Vec<(String, Value)> {
+    pub(in super::super) fn take_requests(&self) -> Vec<(String, Value)> {
         std::mem::take(
             &mut *self
                 .requests
@@ -49,7 +49,7 @@ impl ScriptedSpeech {
         )
     }
 
-    pub(super) fn push(&self, result: kernel::Result<Value>) {
+    pub(in super::super) fn push(&self, result: kernel::Result<Value>) {
         self.replies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -59,7 +59,7 @@ impl ScriptedSpeech {
             });
     }
 
-    pub(super) fn hold(
+    pub(in super::super) fn hold(
         &self,
         result: kernel::Result<Value>,
     ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -102,7 +102,7 @@ impl ControlNamespace for ScriptedSpeech {
     }
 }
 
-pub(super) fn speech_spec(namespace: &str, progressive: bool) -> ControlServiceSpec {
+pub(in super::super) fn speech_spec(namespace: &str, progressive: bool) -> ControlServiceSpec {
     let mut actions = vec![
         ControlActionSpec::new("status", "status"),
         ControlActionSpec::new("recognize", "recognize"),
@@ -117,7 +117,7 @@ pub(super) fn speech_spec(namespace: &str, progressive: bool) -> ControlServiceS
     spec
 }
 
-pub(super) fn status_payload() -> Value {
+pub(in super::super) fn status_payload() -> Value {
     json!({
         "configured": true,
         "revision": 3,
@@ -135,7 +135,7 @@ pub(super) fn status_payload() -> Value {
     })
 }
 
-pub(super) fn voice_host(allow_background_playback: bool) -> HostState {
+pub(in super::super) fn voice_host(allow_background_playback: bool) -> HostState {
     let mut state = host();
     state.device.voice.microphone_permitted = true;
     state.device.voice.allow_background_playback = allow_background_playback;
@@ -144,7 +144,7 @@ pub(super) fn voice_host(allow_background_playback: bool) -> HostState {
     state
 }
 
-pub(super) async fn open_loopback_full(
+pub(in super::super) async fn open_loopback_full(
     root: &std::path::Path,
     id: &SessionId,
     endpoints: Vec<String>,

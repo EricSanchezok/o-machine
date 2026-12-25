@@ -61,7 +61,7 @@ def main():
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     program = build()
-    rows = MANIFEST.read_text().splitlines()
+    rows = MANIFEST.read_text(encoding="utf-8").splitlines()
     reports = {}
     with ThreadPoolExecutor(max_workers=4) as pool:
         for group, results in pool.map(lambda row: evaluate(program, args, row), rows):

@@ -14,8 +14,9 @@ use crate::{
         identifiers::{LocalAttachmentId, LocalMessageId, VoiceOperationId},
         machine::SessionId,
         voice::{
-            SpeechPlaybackState, SpeechRecognitionState, VoiceCaptureState, VoiceConversationState,
-            VoiceEffect, VoiceInputFormat, VoiceInteractionMode, VoiceSnapshot,
+            SpeechPlaybackState, SpeechRecognitionState, UtteranceAcceptance, VoiceCaptureState,
+            VoiceConversationState, VoiceEffect, VoiceInputFormat, VoiceInteractionMode,
+            VoiceSnapshot,
         },
     },
 };
@@ -98,7 +99,7 @@ impl ChatSession {
         Ok(())
     }
 
-    /// The native detector decides when silence has lasted long enough.
+    /// The local Rust detector decides when silence has lasted long enough.
     pub fn on_speech_ended(
         &mut self,
         operation_id: VoiceOperationId,
@@ -165,16 +166,17 @@ impl ChatSession {
         })
     }
 
-    /// Return true while this worker owns another closed utterance. A live
-    /// continuation has its own endpoint and will wake a fresh worker.
-    pub(crate) fn accept_utterance(
+    /// Accept one completed hands-free utterance transcript. Buffers the prefix
+    /// while more utterances are queued or being spoken, and enqueues the complete
+    /// group into the outbox once no continuation is active.
+    pub fn accept_utterance(
         &mut self,
         operation_id: VoiceOperationId,
         message: LocalMessageId,
         text: &str,
-        microphone_busy: bool,
+        has_pending_speech: bool,
         session_id: &SessionId,
-    ) -> Result<bool> {
+    ) -> Result<UtteranceAcceptance> {
         self.require_active(session_id)?;
         let state = self.voice.snapshot;
         if state.mode != Some(VoiceInteractionMode::HandsFree)
@@ -182,17 +184,21 @@ impl ChatSession {
         {
             return Err(RoamieError::StaleOperation);
         }
+        let piece = text.trim();
+        if piece.is_empty() {
+            return Err(RoamieError::EmptyMessage);
+        }
         let mut transcript = self.voice.prefix.to_string();
         if !transcript.is_empty() {
             transcript.push('\n');
         }
-        transcript.push_str(text.trim());
+        transcript.push_str(piece);
         if transcript.len() > om_ext_speech::MAX_TRANSCRIPT_BYTES * 8 {
             return Err(RoamieError::InvalidAttachment);
         }
         let more = self.voice.queued_utterances > 0;
         if more
-            || microphone_busy
+            || has_pending_speech
             || matches!(
                 state.capture,
                 VoiceCaptureState::Listening {
@@ -204,16 +210,21 @@ impl ChatSession {
             self.voice.prefix = zeroize::Zeroizing::new(transcript);
             if more {
                 self.voice.queued_utterances -= 1;
+                self.advance_revision(Projection::Voice);
+                Ok(UtteranceAcceptance::MoreQueued)
             } else {
                 self.voice.snapshot.recognition = SpeechRecognitionState::Idle;
+                self.advance_revision(Projection::Voice);
+                Ok(UtteranceAcceptance::AwaitingContinuation)
             }
-            self.advance_revision(Projection::Voice);
         } else {
             self.enqueue_transcript(message, transcript, session_id)?;
+            Ok(UtteranceAcceptance::Enqueued)
         }
-        Ok(more)
     }
 
+    /// Submit a push-to-talk dictation transcript. Hands-free turns enter exclusively
+    /// through `accept_utterance`.
     pub fn submit_transcript(
         &mut self,
         operation_id: VoiceOperationId,
@@ -226,16 +237,7 @@ impl ChatSession {
         {
             return Err(RoamieError::StaleOperation);
         }
-        if self.voice.queued_utterances != 0
-            || !self.voice.prefix.is_empty()
-            || matches!(
-                self.voice.snapshot.capture,
-                VoiceCaptureState::Listening {
-                    speech_detected: true,
-                    ..
-                }
-            )
-        {
+        if self.voice.snapshot.mode != Some(VoiceInteractionMode::PushToTalk) {
             return Err(RoamieError::InvalidTransition);
         }
         self.enqueue_transcript(local_message_id, text, session_id)

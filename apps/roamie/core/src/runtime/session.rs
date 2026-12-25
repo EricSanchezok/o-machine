@@ -4,7 +4,10 @@
 
 //! A session owns the working copy and all connection-specific scheduling state.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::time::Instant;
 
 use super::{
@@ -19,9 +22,10 @@ use super::{
 };
 use crate::{
     RoamieError,
+    capture::MicrophoneInput,
     contract::{
         connection::{AuthenticationState, ConnectionState, SessionEnvironment},
-        identifiers::{LocalMessageId, SessionGeneration},
+        identifiers::{LocalMessageId, SessionGeneration, VoiceOperationId},
         machine::SessionId,
         voice::{VoiceConversationState, VoiceEffect, VoiceSnapshot},
     },
@@ -53,6 +57,7 @@ pub(super) struct Session {
     pub bot_threads: super::bot::BotThreads,
     pub signal_error: Option<RuntimeError>,
     pub recovery: RecoveryState,
+    pub capture: Option<(VoiceOperationId, Arc<MicrophoneInput>)>,
     reply_wait: Option<(LocalMessageId, Instant)>,
 }
 
@@ -96,6 +101,7 @@ impl Session {
             bot_threads: super::bot::BotThreads::default(),
             signal_error: None,
             recovery: RecoveryState::default(),
+            capture: None,
             reply_wait: None,
         })
     }
@@ -118,8 +124,25 @@ impl Session {
         })
     }
 
+    pub(super) fn discard_capture(&mut self) {
+        if let Some((_, input)) = self.capture.take() {
+            input.discard();
+        }
+    }
+
+    pub(super) fn emit_voice_effect(&mut self, resources: &Resources, effect: Option<VoiceEffect>) {
+        if matches!(
+            effect,
+            Some(VoiceEffect::StopAudio | VoiceEffect::StopCapture { .. })
+        ) {
+            self.discard_capture();
+        }
+        resources.emit(&self.id, effect);
+    }
+
     pub(super) fn stop(&mut self, resources: &Resources) {
         self.transport = None;
+        self.discard_capture();
         if !self
             .stored
             .chat()
@@ -137,7 +160,7 @@ impl Session {
         let effect = resources.store.transition(&mut self.stored, |chat| {
             chat.update_environment(next, &self.id)
         })?;
-        resources.emit(&self.id, effect);
+        self.emit_voice_effect(resources, effect);
         Ok(())
     }
 
@@ -269,7 +292,7 @@ impl Session {
             let effect = resources.store.transition(&mut self.stored, |chat| {
                 chat.expire_reply_wait(id, &self.id)
             })?;
-            resources.emit(&self.id, Some(effect));
+            self.emit_voice_effect(resources, Some(effect));
             self.reply_wait = None;
         }
         if self

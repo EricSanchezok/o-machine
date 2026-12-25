@@ -24,6 +24,7 @@ struct AudioProbe {
         }
         try playback()
         try await pausedWatchdog()
+        try await interChunkPause()
         try routeChanges()
         print("Speech endpointing, interrupted input and playback buffers passed")
     }
@@ -138,6 +139,31 @@ struct AudioProbe {
         active = false
         let cancelledExpired = try await cancelled.value
         precondition(!cancelledExpired)
+    }
+
+    @MainActor
+    private static func interChunkPause() async throws {
+        // Verify setPaused(true) while idle between chunks keeps AVAudioPlayerNode paused
+        // when the next chunk is scheduled (no unpaused chunk N+1 leak).
+        let engine = AVAudioEngine()
+        let output = try SpeechOutput(engine: engine)
+        var wave = Data(repeating: 0, count: 44 + 24_000 * 2 / 10)
+        wave[24] = 0xc0
+        wave[25] = 0x5d
+        let dataLen = UInt32(wave.count - 44).littleEndian
+        withUnsafeBytes(of: dataLen) { bytes in
+            wave.replaceSubrange(40..<44, with: bytes)
+        }
+        // Pause while current == nil (between chunks).
+        output.setPaused(true)
+        var metered = false
+        let task = Task { @MainActor in
+            try await output.play(wave) { _ in metered = true }
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        precondition(!metered, "Paused SpeechOutput emitted meter / played chunk while paused")
+        output.stop()
+        _ = try? await task.value
     }
 
     private static func playback() throws {

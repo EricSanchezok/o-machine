@@ -43,9 +43,9 @@ internal class PrivateMedia(private val context: Context) {
         val photo: Boolean,
     ) {
         fun read(): ByteArray {
-            if (file.length() != bytes) throw HostFailure("invalid_attachment")
+            if (file.length() != bytes) throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
             return file.readBytes().also {
-                if (it.size.toLong() != bytes) throw HostFailure("invalid_attachment")
+                if (it.size.toLong() != bytes) throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
             }
         }
     }
@@ -94,8 +94,8 @@ internal class PrivateMedia(private val context: Context) {
             val inspect = declaredMime == null || declaredMime.startsWith("image/", ignoreCase = true) ||
                 declaredMime.equals("application/octet-stream", ignoreCase = true)
             val detected = if (inspect) file.imageTypeHint() else null
-            val mime = detected?.mime ?: declaredMime ?: throw HostFailure("invalid_attachment")
-            val name = displayName ?: detected?.let { "photo.${it.suffix}" } ?: throw HostFailure("invalid_attachment")
+            val mime = detected?.mime ?: declaredMime ?: throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
+            val name = displayName ?: detected?.let { "photo.${it.suffix}" } ?: throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
             val entry = Entry(file, length, mime, name, allowPhotoOptimization && detected?.canOptimizeUpload == true)
             return register(entry) to length
         } catch (failure: Exception) {
@@ -119,7 +119,7 @@ internal class PrivateMedia(private val context: Context) {
         }
 
     fun importDocuments(sources: List<Uri>, allowPhotoOptimization: Boolean): List<Map<String, Any>> {
-        if (sources.size > MAX_PARTS) throw HostFailure("media_too_large")
+        if (sources.size > MAX_PARTS) throw HostFailure(HostFailureCode.MEDIA_TOO_LARGE)
         val resolver = context.contentResolver
         val imported = mutableListOf<Map<String, Any>>()
         var remaining = MAX_IMPORT_BYTES
@@ -130,7 +130,7 @@ internal class PrivateMedia(private val context: Context) {
                 val name = resolver.query(source, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                     if (it.moveToFirst()) it.getString(0) else null
                 }
-                val input = resolver.openInputStream(source) ?: throw HostFailure("invalid_attachment")
+                val input = resolver.openInputStream(source) ?: throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
                 val (display, bytes) = input.use {
                     importAndRegister(
                         it,
@@ -168,9 +168,9 @@ internal class PrivateMedia(private val context: Context) {
     }
 
     suspend fun stage(ids: List<String>, revision: String, original: Boolean = false): List<StagedAttachment> {
-        if (ids.size > MAX_PARTS || ids.distinct().size != ids.size) throw HostFailure("invalid_attachment")
-        val sources = ids.map { entries[it] ?: throw HostFailure("invalid_attachment") }
-        if (sources.sumOf { it.bytes } > MAX_IMPORT_BYTES) throw HostFailure("media_too_large")
+        if (ids.size > MAX_PARTS || ids.distinct().size != ids.size) throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
+        val sources = ids.map { entries[it] ?: throw HostFailure(HostFailureCode.INVALID_ATTACHMENT) }
+        if (sources.sumOf { it.bytes } > MAX_IMPORT_BYTES) throw HostFailure(HostFailureCode.MEDIA_TOO_LARGE)
         return ids.zip(sources).map { (id, entry) ->
             val staged = StagedAttachment(revision, id, entry.mime, entry.name, entry.read())
             if (entry.photo && !original) preparePhoto(staged) else staged
@@ -206,11 +206,11 @@ internal class PrivateMedia(private val context: Context) {
         session: SessionHandle, kind: String, id: String, mime: String, name: String,
         requireImage: Boolean = false,
     ): OriginalFile {
-        val local = if (kind == "local") entries[id] ?: throw HostFailure("invalid_attachment") else null
+        val local = if (kind == "local") entries[id] ?: throw HostFailure(HostFailureCode.INVALID_ATTACHMENT) else null
         val type = local?.mime ?: mime
         val export = fileExport(type, mediaDisplayName(local?.name ?: name))
-            ?: throw HostFailure("invalid_attachment")
-        if (requireImage && export !is FileExport.InspectImage) throw HostFailure("invalid_attachment")
+            ?: throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
+        if (requireImage && export !is FileExport.InspectImage) throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
         // Decoders inspect bytes before an image gets a usable extension or content URI.
         val suffix = (export as? FileExport.UseType)?.suffix ?: "tmp"
         val target = File(temporary, UUID.randomUUID().toString() + "." + suffix)
@@ -218,7 +218,7 @@ internal class PrivateMedia(private val context: Context) {
         try {
             when {
                 local != null -> {
-                    if (local.file.length() != local.bytes) throw HostFailure("invalid_attachment")
+                    if (local.file.length() != local.bytes) throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
                     local.file.copyTo(target)
                 }
                 kind == "blob" -> withMediaCancellation { token ->
@@ -227,7 +227,7 @@ internal class PrivateMedia(private val context: Context) {
                         writer.finish()
                     }
                 }
-                else -> throw HostFailure("invalid_attachment")
+                else -> throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
             }
             return when (export) {
                 is FileExport.UseType -> OriginalFile(target, export.mime)

@@ -5,9 +5,10 @@
 //! Native-only audio transfers. The JavaScript boundary receives settings and meter levels.
 
 use crate::{
-    BridgeError, SessionHandle,
+    BridgeError, FailureCode, SessionHandle,
+    capture::{CaptureMode, SpeechCapture},
     executor::{Cursor, execute},
-    types::ResolvedSpeech,
+    types::{ResolvedSpeech, UtteranceOutcome},
 };
 use o_machine_roamie_core::{RoamieError, runtime};
 use std::sync::Arc;
@@ -120,24 +121,56 @@ impl SessionHandle {
         .await
     }
 
-    /// Recognize closed microphone input and enqueue only a complete transcript.
+    /// Open and bind a microphone stream to the active `Listening` capture operation.
+    pub async fn open_capture(
+        &self,
+        operation_id: String,
+        mode: CaptureMode,
+    ) -> Result<Arc<SpeechCapture>, BridgeError> {
+        let session = self.session.clone();
+        execute(async move {
+            let input = session.open_capture(operation_id.try_into()?, mode).await?;
+            Ok(Arc::new(SpeechCapture::from_input(input)))
+        })
+        .await
+    }
+
+    /// Recognize closed microphone input from the session-bound capture and enqueue
+    /// only a complete transcript.
     pub async fn transcribe_utterance(
         &self,
         namespace: String,
         operation_id: String,
         local_message_id: String,
-        capture: Arc<crate::capture::SpeechCapture>,
-    ) -> Result<bool, BridgeError> {
+    ) -> Result<UtteranceOutcome, BridgeError> {
         let session = self.session.clone();
-        let input = Arc::clone(&capture.input);
         execute(async move {
-            session
+            let outcome = session
                 .transcribe_utterance(
                     namespace,
                     operation_id.try_into()?,
                     local_message_id.try_into()?,
-                    input,
                 )
+                .await?;
+            Ok(outcome.into())
+        })
+        .await
+    }
+
+    /// Clear a recoverable hands-free playback error without ending the call.
+    /// Returns false when the error is non-recoverable and must fail the call.
+    pub async fn recover_failed_playback(
+        &self,
+        operation_id: String,
+        failure: FailureCode,
+    ) -> Result<bool, BridgeError> {
+        let Some(error) = failure.to_runtime_error() else {
+            return Ok(false);
+        };
+        let session = self.session.clone();
+        execute(async move {
+            session
+                .recover_failed_playback(operation_id.try_into()?, error)
                 .await
         })
         .await

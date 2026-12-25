@@ -27,7 +27,6 @@ export function callInputLevel(generation: string, audio: CallAudio) {
 export function voiceCallStatus(
   { voice, avatar, generation }: Pick<Session, 'voice' | 'avatar' | 'generation'>,
   audio: CallAudio,
-  starting = false,
 ): CallStatus | null {
   const current = audio.callGeneration === generation;
   // The microphone and snapshot arrive independently. Neither a command receipt
@@ -36,7 +35,7 @@ export function voiceCallStatus(
   const ready = current && audio.elapsedMs !== undefined;
   if (voice.mode !== 'hands_free') {
     if (ready) return 'listening';
-    return starting || current ? 'preparingMic' : null;
+    return current ? 'preparingMic' : null;
   }
   if (voice.capture.state === 'listening' && !ready) return 'preparingMic';
   if (avatar === 'speaking' && !(current && audio.playing)) return 'preparingVoice';

@@ -6,8 +6,7 @@ package dev.omachine.roamie.audio
 
 class CallOutputLost : IllegalStateException()
 
-/** Focus is released while waiting for a reply. The user's output choice and
- * the expectation of private listening last for the entire call. */
+/** The user's output choice and expectation of private listening last for the entire call. */
 internal class CallOutput {
     private var preferred: String? = null
     private var accessoryExpected = false

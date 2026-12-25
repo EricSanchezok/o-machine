@@ -92,6 +92,7 @@ final class SpeechOutput {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 current = continuation
+                if paused, node.isPlaying { node.pause() }
                 node.scheduleBuffer(buffer.samples, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                     Task { @MainActor in self?.finish(part) }
                 }
@@ -129,8 +130,11 @@ final class SpeechOutput {
     func setPaused(_ value: Bool) {
         guard paused != value else { return }
         paused = value
-        guard current != nil else { return }
-        if paused { node.pause() } else { node.play() }
+        if paused {
+            if node.isPlaying { node.pause() }
+        } else if current != nil {
+            node.play()
+        }
     }
 
     func stop() {

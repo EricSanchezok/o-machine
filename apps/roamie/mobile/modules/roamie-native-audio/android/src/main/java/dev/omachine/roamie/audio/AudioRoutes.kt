@@ -28,7 +28,8 @@ enum class AudioRouteMode {
     val isCall: Boolean get() = this == CALL
 }
 
-/** Own focus for exactly one listening or playout interval. A focus gain never restarts input. */
+/** Own audio focus for the active capture, playback, or hands-free call lifetime.
+ * A focus gain never restarts input. */
 class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
     private val mainExecutor = ContextCompat.getMainExecutor(context)
     private val updates = Channel<Unit>(Channel.CONFLATED)

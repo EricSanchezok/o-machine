@@ -34,7 +34,7 @@ class RoamieCoreBridgeModule : Module() {
     }
 
     private val application get() = appContext.reactContext?.applicationContext as? Application
-        ?: throw HostFailure("unavailable")
+        ?: throw HostFailure(HostFailureCode.UNAVAILABLE)
     private val preferences get() = application.devicePreferences
     private val media get() = Incoming.files(application)
     private lateinit var input: DeviceInput
@@ -61,7 +61,7 @@ class RoamieCoreBridgeModule : Module() {
         window.guardPermissionRequest(waitForLaunch) {
             if (application.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED)
                 return@guardPermissionRequest
-            val manager = appContext.permissions ?: throw HostFailure("permission_required")
+            val manager = appContext.permissions ?: throw HostFailure(HostFailureCode.PERMISSION_REQUIRED)
             suspendCancellableCoroutine { continuation ->
                 manager.askForPermissions({ if (continuation.isActive) continuation.resume(Unit) }, name)
             }
@@ -69,7 +69,7 @@ class RoamieCoreBridgeModule : Module() {
         // A dismissed dialog can return a denial after Home. Classify the window
         // transition first, so only a real denial offers system settings.
         if (application.checkSelfPermission(name) != PackageManager.PERMISSION_GRANTED) {
-            throw HostFailure("permission_required")
+            throw HostFailure(HostFailureCode.PERMISSION_REQUIRED)
         }
     }
 
@@ -129,7 +129,7 @@ class RoamieCoreBridgeModule : Module() {
         }
 
         OnCreate {
-            input = DeviceInput(media) { appContext.currentActivity ?: throw HostFailure("unavailable") }
+            input = DeviceInput(media) { appContext.currentActivity ?: throw HostFailure(HostFailureCode.UNAVAILABLE) }
             speech = VoiceCoordinator(application, { host }) { emit("audio", it) }
             host = RuntimeHost(application, speech) { emit("changed", emptyMap<String, Any>()) }
             notifications = NotificationCoordinator(application, host) { emit("notifications", emptyMap<String, Any>()) }
@@ -195,7 +195,7 @@ class RoamieCoreBridgeModule : Module() {
                 "voiceInput" -> value in listOf("audio_message", "dictation")
                 else -> false
             }
-            if (!valid) throw HostFailure("unavailable")
+            if (!valid) throw HostFailure(HostFailureCode.UNAVAILABLE)
             preferences.edit().putString(key, value).apply()
             if (key == "appearance") application.syncLaunchAppearance()
             if (key == "language") notifications.refresh()
@@ -235,7 +235,7 @@ class RoamieCoreBridgeModule : Module() {
         }
         AsyncFunction("abandonBlockedOutbox") Coroutine { instance: String, expectedCount: Int ->
             deviceOperation {
-                if (expectedCount <= 0) throw HostFailure("stale_operation")
+                if (expectedCount <= 0) throw HostFailure(HostFailureCode.STALE_OPERATION)
                 host.withPairing(instance) { runtime, pairing ->
                     runtime.abandonBlockedOutbox(pairing, expectedCount.toULong())
                 }
@@ -294,7 +294,7 @@ class RoamieCoreBridgeModule : Module() {
             deviceOperation {
                 val entry = Incoming.claimConversation(id)
                 if (!open) return@deviceOperation null
-                if (!host.isForeground()) throw HostFailure("operation_cancelled")
+                if (!host.isForeground()) throw HostFailure(HostFailureCode.CANCELLED)
                 when (entry) {
                     is ConversationEntry.Notification -> notifications.resolve(entry.hint)
                     is ConversationEntry.Progress -> host.withRuntime { it.openProgress(entry.reference) }
@@ -367,7 +367,7 @@ class RoamieCoreBridgeModule : Module() {
                                 attachment.save(application, destination)
                             }
                         }
-                        else -> throw HostFailure("invalid_attachment")
+                        else -> throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
                     }
                 } finally { temporary?.let { media.releaseOriginal(it.file, delete = true) } }
             }
@@ -379,7 +379,7 @@ class RoamieCoreBridgeModule : Module() {
                     if (bot == null) {
                         session.enqueueComposition(revision, staged, references)
                     } else {
-                        if (references != "[]") throw HostFailure("invalid_attachment")
+                        if (references != "[]") throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
                         session.sendBotComposition(bot, revision, media.upload(session, staged))
                     }
                     Unit

@@ -4,13 +4,19 @@
 
 //! One-shot commands carry their original scope. Audio bytes take the durable media path.
 
+use std::sync::Arc;
+
 use super::{RuntimeResult, SessionHandle};
 use crate::{
+    RoamieError,
+    capture::{CaptureMode, MicrophoneInput},
     contract::{
         delivery::MessageEnqueueReceipt,
         identifiers::{ChannelEventId, LocalMessageId, VoiceOperationId},
         machine::SessionId,
-        voice::{VoiceEffect, VoiceInputFormat, VoiceInteractionMode, VoiceSnapshot},
+        voice::{
+            VoiceCaptureState, VoiceEffect, VoiceInputFormat, VoiceInteractionMode, VoiceSnapshot,
+        },
     },
     storage::StagedAttachment,
 };
@@ -32,7 +38,7 @@ pub enum VoiceAction {
     Finish(VoiceOperationId),
     Play(ChannelEventId),
     PlaybackFinished(VoiceOperationId),
-    ResumeListening(VoiceOperationId),
+    ClearFailedOperation(VoiceOperationId),
     Failed(VoiceOperationId),
     Interrupt,
 }
@@ -42,6 +48,36 @@ impl SessionHandle {
     pub async fn voice_snapshot(&self) -> RuntimeResult<VoiceSnapshot> {
         self.call(|session, _| Ok(session.stored.chat()?.voice_snapshot()))
             .await
+    }
+
+    /// Create and bind one `MicrophoneInput` to the active `Listening` capture operation.
+    /// Hands-free transcription consumes this session-owned input without round-tripping
+    /// raw capture handles across FFI.
+    pub async fn open_capture(
+        &self,
+        operation: VoiceOperationId,
+        mode: CaptureMode,
+    ) -> RuntimeResult<Arc<MicrophoneInput>> {
+        self.call(move |session, _| {
+            let voice = session.stored.chat()?.voice_snapshot();
+            let expected_mode = match mode {
+                CaptureMode::Hold => VoiceInteractionMode::PushToTalk,
+                CaptureMode::HandsFree => VoiceInteractionMode::HandsFree,
+            };
+            if voice.mode != Some(expected_mode)
+                || !matches!(
+                    voice.capture,
+                    VoiceCaptureState::Listening { operation_id, .. } if operation_id == operation
+                )
+            {
+                return Err(RoamieError::StaleOperation.into());
+            }
+            session.discard_capture();
+            let input = Arc::new(MicrophoneInput::new(mode));
+            session.capture = Some((operation, Arc::clone(&input)));
+            Ok(input)
+        })
+        .await
     }
 
     pub async fn voice(&self, action: VoiceAction) -> RuntimeResult<()> {
@@ -64,15 +100,18 @@ impl SessionHandle {
                     VoiceAction::PlaybackFinished(operation) => {
                         chat.on_playback_finished(operation, id).map(|()| None)
                     }
-                    VoiceAction::ResumeListening(operation) => {
-                        chat.resume_listening(operation, id).map(|()| None)
+                    VoiceAction::ClearFailedOperation(operation) => {
+                        chat.clear_failed_operation(operation, id).map(|()| None)
                     }
                     VoiceAction::Failed(operation) => {
                         chat.on_voice_operation_failed(operation, id).map(|()| None)
                     }
                     VoiceAction::Interrupt => chat.interrupt_voice(id),
                 })?;
-            resources.emit(id, effect);
+            if matches!(action, VoiceAction::Failed(_)) {
+                session.discard_capture();
+            }
+            session.emit_voice_effect(resources, effect);
             Ok(())
         })
         .await
@@ -85,9 +124,11 @@ impl SessionHandle {
         text: String,
     ) -> RuntimeResult<MessageEnqueueReceipt> {
         self.call(move |session, resources| {
-            Ok(resources.store.transition(&mut session.stored, |chat| {
+            let receipt = resources.store.transition(&mut session.stored, |chat| {
                 chat.submit_transcript(operation, message, text, &session.id)
-            })?)
+            })?;
+            session.discard_capture();
+            Ok(receipt)
         })
         .await
     }
@@ -100,11 +141,13 @@ impl SessionHandle {
         self.call(move |session, resources| {
             let message = recording.local_message_id;
             let attachment = recording.attachment_id;
-            Ok(resources.store.transition_with_media(
+            let receipt = resources.store.transition_with_media(
                 &mut session.stored,
                 &[recording],
                 |chat| chat.submit_recording(operation, message, attachment, &session.id),
-            )?)
+            )?;
+            session.discard_capture();
+            Ok(receipt)
         })
         .await
     }

@@ -31,7 +31,7 @@ internal class OriginalWriter(target: File) : MediaWriter, Closeable {
 
     @Synchronized
     fun finish() {
-        if (closed || written == 0uL || written != total) throw HostFailure("invalid_attachment")
+        if (closed || written == 0uL || written != total) throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
         close()
     }
 

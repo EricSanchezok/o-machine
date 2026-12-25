@@ -139,6 +139,13 @@ fn transient_inactivity_allows_released_push_to_talk_but_never_new_capture() -> 
 fn authorized_background_playback_never_reopens_the_microphone() -> TestResult {
     for resume in [false, true] {
         let (mut chat, id) = awaiting_reply()?;
+        let o_machine_roamie_core::contract::voice::VoiceCaptureState::Listening {
+            operation_id: capture_id,
+            ..
+        } = chat.voice_snapshot().capture
+        else {
+            return Err("no listening capture".into());
+        };
         let Some(VoiceEffect::PlayReply { operation_id, .. }) =
             chat.apply_data_frame(live(reply(&id, 9, Some(8))), &id)?
         else {
@@ -147,12 +154,23 @@ fn authorized_background_playback_never_reopens_the_microphone() -> TestResult {
         let mut background = online();
         background.device.voice.allow_background_playback = true;
         background.application = ApplicationState::Background;
-        assert_eq!(chat.update_environment(background, &id)?, None);
+        assert_eq!(
+            chat.update_environment(background, &id)?,
+            Some(VoiceEffect::StopCapture {
+                operation_id: capture_id
+            })
+        );
         assert_eq!(chat.avatar_intent(), AvatarIntent::Speaking);
         assert_eq!(
             chat.voice_snapshot().capture,
             o_machine_roamie_core::contract::voice::VoiceCaptureState::Idle
         );
+        assert_eq!(
+            chat.on_speech_detected(capture_id, &id),
+            Err(RoamieError::StaleOperation)
+        );
+        // Repeated background updates must not re-emit StopCapture once detached.
+        assert_eq!(chat.update_environment(background, &id)?, None);
         if resume {
             chat.update_environment(online(), &id)?;
         }

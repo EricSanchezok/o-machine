@@ -9,13 +9,17 @@ use std::{sync::Arc, time::Duration};
 use gateway::{GatewayServer, ServerConfig};
 use o_machine_roamie_core::{
     RoamieError,
+    capture::{CaptureMode, FRAME_BYTES, SpeechSignal},
     contract::{
         identifiers::{ChannelEventId, LocalMessageId, VoiceOperationId},
         lifecycle::ApplicationState,
         voice::{VoiceEffect, VoiceInputFormat, VoiceInteractionMode},
     },
-    runtime::{AudioRequest, RoamieRuntime, RuntimeConfig, RuntimeError, VoiceAction},
+    runtime::{
+        AudioRequest, RoamieRuntime, RuntimeConfig, RuntimeError, UtteranceOutcome, VoiceAction,
+    },
 };
+use om_ext_speech::wave;
 use proto::{
     TokenPolicy, Value,
     control::{EventAppendRequest, EventAppendRole},
@@ -59,10 +63,14 @@ async fn start_manual_playback(
     Ok(operation_id)
 }
 
+const SAMPLE: &[u8] = include_bytes!("../../../fixtures/nihao.wav");
+const SILENCE: [u8; FRAME_BYTES] = [0; FRAME_BYTES];
+
 async fn start_hands_free_reply(
     session: &o_machine_roamie_core::runtime::SessionHandle,
     effects: &mut mpsc::UnboundedReceiver<AudioRequest>,
-) -> TestResult<VoiceOperationId> {
+    speech: &ScriptedSpeech,
+) -> TestResult<(VoiceOperationId, VoiceOperationId)> {
     session
         .voice(VoiceAction::Start {
             mode: VoiceInteractionMode::HandsFree,
@@ -76,10 +84,29 @@ async fn start_hands_free_reply(
     else {
         return Err("expected StartCapture".into());
     };
-    session
-        .voice(VoiceAction::SpeechDetected(capture_op))
+    let microphone = session
+        .open_capture(capture_op, CaptureMode::HandsFree)
         .await?;
-    session.voice(VoiceAction::SpeechEnded(capture_op)).await?;
+    for frame in SAMPLE[wave::HEADER_BYTES..]
+        .as_chunks::<FRAME_BYTES>()
+        .0
+        .iter()
+        .chain(std::iter::repeat_n(&SILENCE, 120))
+    {
+        match microphone.accept_frame(frame, true)?.signal {
+            SpeechSignal::Start => {
+                session
+                    .voice(VoiceAction::SpeechDetected(capture_op))
+                    .await?;
+            }
+            SpeechSignal::End => {
+                session.voice(VoiceAction::SpeechEnded(capture_op)).await?;
+                break;
+            }
+            SpeechSignal::None => {}
+            SpeechSignal::LimitReached => return Err("unexpected limit".into()),
+        }
+    }
     let VoiceEffect::TranscribeUtterance {
         operation_id: recognition,
         ..
@@ -87,15 +114,19 @@ async fn start_hands_free_reply(
     else {
         return Err("expected transcription".into());
     };
-    session
-        .submit_transcript(recognition, LocalMessageId::new(77)?, "hello".into())
-        .await?;
+    speech.push(Ok(json!({"text": "hello"})));
+    assert_eq!(
+        session
+            .transcribe_utterance("speech".into(), recognition, LocalMessageId::new(77)?)
+            .await?,
+        UtteranceOutcome::Enqueued
+    );
     let VoiceEffect::PlayReply { operation_id, .. } =
         effects.recv().await.ok_or("missing reply playback")?.effect
     else {
         return Err("expected PlayReply".into());
     };
-    Ok(operation_id)
+    Ok((capture_op, operation_id))
 }
 
 #[tokio::test]
@@ -155,8 +186,10 @@ async fn prepare_reading_rechecks_playback_and_refreshes_hands_free_after_networ
             Some(RoamieError::StaleOperation.into())
         );
 
-        // 2. Inactive transition with allow_background_playback detaches hands-free mid-prepare_reading.
-        let reply_op = start_hands_free_reply(&session, &mut effects).await?;
+        // 2. Inactive transition with allow_background_playback detaches hands-free mid-prepare_reading
+        //    and emits StopCapture so the host closes the open microphone.
+        let (capture_op, reply_op) =
+            start_hands_free_reply(&session, &mut effects, &speech).await?;
         let (arrived, release) = speech.hold(Ok(status_payload()));
         let prepare_session = session.clone();
         let prepare_task = tokio::spawn(async move {
@@ -168,6 +201,12 @@ async fn prepare_reading_rechecks_playback_and_refreshes_hands_free_after_networ
         let mut inactive = voice_host(true);
         inactive.application = ApplicationState::Inactive;
         runtime.update_host(inactive).await?;
+        assert_eq!(
+            effects.recv().await.ok_or("missing StopCapture")?.effect,
+            VoiceEffect::StopCapture {
+                operation_id: capture_op
+            }
+        );
         let _ = release.send(());
         let reading = prepare_task.await??;
         assert!(!reading.hands_free);

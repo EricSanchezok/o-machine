@@ -76,7 +76,7 @@ def corpus(cache, download):
 
 def recognize(cli, model, audio):
     result = subprocess.run(
-        [cli, "-m", model, "-t", "4", "-l", "zh", "-nt", "-np", "-otxt", "-f", "-"],
+        [cli, "-m", model, "-t", "4", "-l", "zh", "-nt", "-np", "-f", "-"],
         input=audio, capture_output=True, check=True, timeout=180,
     )
     text = normalize(result.stdout.decode())
@@ -109,7 +109,11 @@ def check(case, items, program, cli, model):
         raise ValueError("Missing onset, clipped speech or premature endpoint")
     parts, joined, boundaries = [], bytearray(), []
     while data:
+        if len(data) < 8 or data[:4] != b"RIFF":
+            raise ValueError("Truncated or invalid RIFF header")
         size = struct.unpack_from("<I", data, 4)[0] + 8
+        if not 44 <= size <= len(data):
+            raise ValueError("Invalid RIFF chunk size")
         part, data = data[:size], data[size:]
         with wave.open(io.BytesIO(part)) as source:
             if source.getparams()[:3] != (1, 2, 16000) or not 0 < source.getnframes() <= 480000:

@@ -38,6 +38,7 @@ private final class VirtualDevice: VoiceHardware {
     }
     private(set) var pauses: [Bool] = []
     func setPlaybackPaused(_ paused: Bool) { pauses.append(paused) }
+    func stopCapture() { input = nil }
     func stopPlayback() {
         let previous = suspended
         suspended = nil
@@ -72,6 +73,10 @@ private final class VirtualDevice: VoiceHardware {
     }
 }
 
+private enum ProbeFailure: Error {
+    case timeout
+}
+
 @main
 @MainActor
 struct VoiceProbe {
@@ -81,7 +86,10 @@ struct VoiceProbe {
             exit(2)
         }
         do { try await run(ticket) }
-        catch {
+        catch is ProbeFailure {
+            print("Swift voice failure", "probe_timeout")
+            exit(1)
+        } catch {
             print("Swift voice failure", HostFailure.code(for: error))
             exit(1)
         }
@@ -173,7 +181,7 @@ struct VoiceProbe {
                 if ready() { return }
                 try await Task.sleep(for: .milliseconds(50))
             }
-            throw HostFailure.audioTimeout
+            throw ProbeFailure.timeout
         }
 
         do {
@@ -237,7 +245,7 @@ struct VoiceProbe {
         }
         let after = try await session.voiceSnapshot()
         guard case .idle = after.playback, case .listening(microphone, false) = after.capture else {
-            throw HostFailure.audioTimeout
+            throw ProbeFailure.timeout
         }
         try await voice.inbox.submit {}
         precondition(device.starts == 1 && device.input != nil)
@@ -269,7 +277,7 @@ struct VoiceProbe {
             device.stopPlayback()
             try await Task.sleep(for: .milliseconds(50))
         }
-        guard case .idle = try await session.voiceSnapshot().playback else { throw HostFailure.audioTimeout }
+        guard case .idle = try await session.voiceSnapshot().playback else { throw ProbeFailure.timeout }
         let outputCount = device.outputs
         precondition(device.input == nil && failure == nil && device.starts == microphones)
         print("Manual playback left input closed after a system interruption")

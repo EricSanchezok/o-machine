@@ -132,13 +132,15 @@ internal class NotificationConsent(context: Context) {
             .put("simplifiedChinese", choice.simplifiedChinese)
             .put("previouslyReady", choice.previouslyReady)
             .put("requestId", choice.requestId)
-        if (!index.edit().putString(choice.instance, entry.toString()).commit()) throw HostFailure("storage")
+        if (!index.edit().putString(choice.instance, entry.toString()).commit()) {
+            throw HostFailure(HostFailureCode.STORAGE)
+        }
     }
 
     fun forget(context: Context, instance: String) {
         val previous = get(instance)
         preferences.edit().remove("notifications.$instance").apply()
-        if (!index.edit().remove(instance).commit()) throw HostFailure("storage")
+        if (!index.edit().remove(instance).commit()) throw HostFailure(HostFailureCode.STORAGE)
         DeviceAlerts(context).cancel(instance)
         if (previous != null && (previous.provider == NotificationTransports.UNIFIED ||
             all().none { it.provider == previous.provider })) {

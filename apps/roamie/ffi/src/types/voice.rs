@@ -26,6 +26,14 @@ mirror_enum!(
     AudioMessage,
     Dictation
 );
+mirror_enum!(
+    UtteranceOutcome,
+    runtime::UtteranceOutcome,
+    Enqueued,
+    AwaitingContinuation,
+    Skipped,
+    AlreadyDiscarded
+);
 
 #[derive(Clone, uniffi::Record)]
 pub struct ResolvedSpeech {
@@ -86,7 +94,7 @@ pub enum VoiceAction {
     PlaybackFinished {
         operation_id: String,
     },
-    ResumeListening {
+    ClearFailedOperation {
         operation_id: String,
     },
     Failed {
@@ -114,8 +122,8 @@ impl TryFrom<VoiceAction> for runtime::VoiceAction {
             VoiceAction::PlaybackFinished { operation_id } => {
                 Self::PlaybackFinished(operation_id.try_into()?)
             }
-            VoiceAction::ResumeListening { operation_id } => {
-                Self::ResumeListening(operation_id.try_into()?)
+            VoiceAction::ClearFailedOperation { operation_id } => {
+                Self::ClearFailedOperation(operation_id.try_into()?)
             }
             VoiceAction::Failed { operation_id } => Self::Failed(operation_id.try_into()?),
             VoiceAction::Interrupt => Self::Interrupt,
@@ -152,6 +160,9 @@ pub enum VoiceEffect {
         operation_id: String,
         input_format: VoiceInputFormat,
     },
+    StopCapture {
+        operation_id: String,
+    },
     StopAudio,
     PlayReply {
         operation_id: String,
@@ -182,6 +193,9 @@ impl From<voice::VoiceEffect> for VoiceEffect {
             } => Self::FinishCapture {
                 operation_id: operation_id.into(),
                 input_format: input_format.into(),
+            },
+            voice::VoiceEffect::StopCapture { operation_id } => Self::StopCapture {
+                operation_id: operation_id.into(),
             },
             voice::VoiceEffect::StopAudio => Self::StopAudio,
             voice::VoiceEffect::PlayReply {

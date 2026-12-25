@@ -2,7 +2,7 @@
 
 ## Status
 
-Superseded by [0100](0100-hands-free-call-lifetime.md)
+Superseded by [0101](0101-hands-free-call-lifetime.md)
 Class: architecture
 
 ## Context and Problem Statement

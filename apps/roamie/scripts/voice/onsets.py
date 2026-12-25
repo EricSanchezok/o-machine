@@ -38,8 +38,9 @@ def clips(path):
             if name.name == "testing_list.txt":
                 test = set(archive.extractfile(member).read().decode().splitlines())
             elif name.suffix == ".wav" and name.parent.name in WORDS:
-                if test is None or str(name) in test:
-                    words[str(name)] = archive.extractfile(member).read()
+                posix = name.as_posix()
+                if test is None or posix in test:
+                    words[posix] = archive.extractfile(member).read()
             elif name.parent.name == "_background_noise_" and name.stem in NOISE:
                 samples = decode(archive.extractfile(member).read())
                 size = 5 * 16_000
@@ -108,7 +109,11 @@ def main():
             row["interrupted"] += interruption
         if args.with_echo:
             rooms = {label: [pcm for key, pcm in samples if key == label] for label in NOISE}
-            rows = [row for row in MANIFEST.read_text().splitlines() if row.startswith("farend-singletalk\t")]
+            rows = [
+                row
+                for row in MANIFEST.read_text(encoding="utf-8").splitlines()
+                if row.startswith("farend-singletalk\t")
+            ]
             if len(rows) != 24 or any(len(rooms[k]) != NOISE[k] for k in rooms):
                 raise ValueError("Incomplete echo or noise cohort")
             failures = {}

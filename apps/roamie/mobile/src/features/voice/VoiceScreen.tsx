@@ -12,11 +12,9 @@ import Shield from 'lucide-react-native/icons/shield';
 import { useEffect, useMemo, useState } from 'react';
 import { ScrollView, useWindowDimensions, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
-import { useAudio } from '../../bridge/audio';
-import { native } from '../../bridge/client';
-import { useCommand } from '../../bridge/operations';
+import { useAudio, useCallControls } from '../../bridge/audio';
 import { recordingTime } from '../../bridge/recording';
-import type { ActiveHome, VoiceCommand } from '../../bridge/types';
+import type { ActiveHome } from '../../bridge/types';
 import { callInputLevel, recentCallCaptions, voiceCallStatus } from '../../bridge/voiceCall';
 import { Action, Row } from '../../design/primitives/Action';
 import { Page } from '../../design/primitives/Page';
@@ -33,25 +31,24 @@ export function VoiceScreen({
   onCallStart,
   visible,
   minimize,
-  end,
+  onEnded,
 }: {
   home: ActiveHome;
   callBoundary: { eventId?: string; startedAtMs?: number };
   onCallStart: () => void;
   visible: boolean;
   minimize: () => void;
-  end: () => void;
+  onEnded: () => void;
 }) {
   const { t } = useLanguage();
   const { width, height, fontScale } = useWindowDimensions();
   const [stageHeight, setStageHeight] = useState(() => height - size.bar * 3);
   const layout = callLayout(width, stageHeight, fontScale);
   const { session } = home;
-  const { run, busy } = useCommand();
+  const callControls = useCallControls(session.generation);
   const audio = useAudio();
-  const [startingCall, setStartingCall] = useState<string>();
   const [openPanel, setOpenPanel] = useState<'privacy' | 'route'>();
-  const status = voiceCallStatus(session, audio, startingCall === session.generation);
+  const status = voiceCallStatus(session, audio);
   const input = callInputLevel(session.generation, audio);
   const receiving =
     session.voice.capture.state === 'listening' && session.voice.capture.speech_detected;
@@ -75,35 +72,6 @@ export function VoiceScreen({
   useEffect(() => {
     if (!status && openPanel === 'route') setOpenPanel(undefined);
   }, [status, openPanel]);
-
-  // A command receipt says nothing about the order of the next session
-  // snapshot and device event. Keep hangup available until one takes over.
-  useEffect(() => {
-    if (
-      session.voice.mode === 'hands_free' ||
-      audio.callGeneration === session.generation ||
-      audio.error ||
-      !visible
-    )
-      setStartingCall(undefined);
-  }, [session.generation, session.voice.mode, audio.callGeneration, audio.error, visible]);
-
-  function command(action: VoiceCommand, argument = '') {
-    void run(() => native.voice(session.generation, action, argument));
-  }
-
-  function startCall() {
-    void run(async () => {
-      onCallStart();
-      setStartingCall(session.generation);
-      try {
-        await native.voice(session.generation, 'hands_free', '');
-      } catch (error) {
-        setStartingCall(undefined);
-        throw error;
-      }
-    });
-  }
 
   const routeName = (name: string) =>
     t(
@@ -133,8 +101,8 @@ export function VoiceScreen({
           label={t(status === 'muted' ? 'unmute' : 'mute')}
           iconOnly
           icon={status === 'muted' ? MicOff : Mic}
-          disabled={busy || starting}
-          onPress={() => command(status === 'muted' ? 'unmute' : 'mute')}
+          disabled={callControls.busy || starting}
+          onPress={() => void callControls.toggleMute(status === 'muted')}
         />
       )}
       <Action
@@ -143,7 +111,11 @@ export function VoiceScreen({
         tone="primary"
         icon={status ? PhoneOff : Phone}
         iconOnly={compactEndCall}
-        onPress={status ? end : startCall}
+        onPress={
+          status
+            ? () => void callControls.stop(onEnded)
+            : () => void callControls.start(onCallStart)
+        }
         style={{
           minHeight: size.bar,
           minWidth: compactEndCall ? size.bar : undefined,
@@ -158,7 +130,7 @@ export function VoiceScreen({
           icon={Headphones}
           tone="surface"
           onPress={() => setOpenPanel('route')}
-          disabled={busy || starting || !audio.routes.length}
+          disabled={callControls.busy || starting || !audio.routes.length}
         />
       )}
     </View>
@@ -256,7 +228,7 @@ export function VoiceScreen({
               detail={item.id === audio.route ? t('selected') : undefined}
               onPress={() => {
                 setOpenPanel(undefined);
-                command('route', item.id);
+                void callControls.selectRoute(item.id);
               }}
             />
           ))}

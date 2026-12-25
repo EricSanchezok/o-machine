@@ -34,7 +34,7 @@ def asset(path, url, digest, download):
             with urlopen(url, timeout=120) as source, part.open("xb") as target:
                 shutil.copyfileobj(source, target)
             verify(part, digest)
-            path.hardlink_to(part)
+            part.replace(path)
     verify(path, digest)
     return path
 

@@ -7,7 +7,7 @@
 
 mod dictation;
 mod reading;
-mod scripted;
+pub(super) mod scripted;
 mod supervisor;
 
 use std::{

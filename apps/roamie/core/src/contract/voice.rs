@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Half-duplex conversation, recognition and manual playback are separate concerns.
+//! Hands-free calls, push-to-talk capture, recognition and manual playback are separate concerns.
 //! Native callbacks carry the operation that requested them.
 
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,16 @@ pub struct VoiceSnapshot {
     pub playback: SpeechPlaybackState,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UtteranceAcceptance {
+    /// Another completed utterance is already acknowledged and owned by this worker.
+    MoreQueued,
+    /// Prefix retained; wait for an in-progress continuation utterance to close.
+    AwaitingContinuation,
+    /// Full utterance group was enqueued into the channel outbox.
+    Enqueued,
+}
+
 /// One-shot native work. Snapshot restoration must never repeat an audio command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -112,6 +122,9 @@ pub enum VoiceEffect {
     FinishCapture {
         operation_id: VoiceOperationId,
         input_format: VoiceInputFormat,
+    },
+    StopCapture {
+        operation_id: VoiceOperationId,
     },
     StopAudio,
     PlayReply {

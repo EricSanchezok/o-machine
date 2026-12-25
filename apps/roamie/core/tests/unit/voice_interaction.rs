@@ -94,12 +94,12 @@ fn skipping_a_failed_reading_cannot_replay_it_or_reopen_a_muted_call() -> TestRe
         return Err("missing playback".into());
     };
     let recorder = chat.voice_snapshot().capture;
-    chat.resume_listening(operation_id, &id)?;
+    chat.clear_failed_operation(operation_id, &id)?;
     assert_eq!(chat.voice_snapshot().capture, recorder);
     assert_eq!(chat.apply_data_frame(message, &id)?, None);
     chat.interrupt_voice(&id)?;
     assert_eq!(
-        chat.resume_listening(operation_id, &id),
+        chat.clear_failed_operation(operation_id, &id),
         Err(RoamieError::StaleOperation)
     );
     assert_eq!(chat.snapshot().voice, VoiceSnapshot::default());
@@ -154,7 +154,11 @@ fn a_follow_up_while_waiting_retires_the_previous_reply_and_timer() -> TestResul
         return Err("missing follow-up".into());
     };
     let next = LocalMessageId::new(701)?;
-    chat.submit_transcript(recognition, next, "只看今天的".into(), &id)?;
+    assert_eq!(
+        chat.submit_transcript(recognition, next, "只看今天的".into(), &id),
+        Err(RoamieError::InvalidTransition)
+    );
+    chat.accept_utterance(recognition, next, "只看今天的", false, &id)?;
     chat.prepare_delivery(next, &id)?;
     chat.apply_data_frame(ack(next, 10), &id)?;
     assert_eq!(

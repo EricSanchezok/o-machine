@@ -83,7 +83,7 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
         }
 
         suspend fun earlier(): String = paging.withLock {
-            val page = history ?: live ?: throw HostFailure("unavailable")
+            val page = history ?: live ?: throw HostFailure(HostFailureCode.UNAVAILABLE)
             val next = thread.loadEarlier(page, 50u)
             val view = try { next.processView() }
             catch (error: Exception) { next.close(); throw error }
@@ -124,7 +124,7 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
         val generation = session.id().generation
         if (action == "open" || action == "leave") {
             selection.withLock {
-                if (!scope.isActive) throw HostFailure("closed")
+                if (!scope.isActive) throw HostFailure(HostFailureCode.CLOSED)
                 val previous = opening
                 if (action == "leave" && (previous?.id != id || previous.generation != generation ||
                     previous.token != argument)) return null
@@ -135,10 +135,10 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
             return null
         }
         val current = selection.withLock {
-            val selected = opening ?: throw HostFailure("stale_operation")
+            val selected = opening ?: throw HostFailure(HostFailureCode.STALE_OPERATION)
             if (selected.generation != generation || selected.id != id ||
                 ((action == "earlier" || action == "latest") && selected.token != argument)) {
-                throw HostFailure("stale_operation")
+                throw HostFailure(HostFailureCode.STALE_OPERATION)
             }
             selected.retain()
             selected
@@ -151,7 +151,7 @@ internal class BotFocus(private val publish: (Map<String, Any>) -> Unit) {
                 "close" -> current.thread.closePermanently()
                 "rename" -> current.thread.rename(argument)
                 "release" -> current.thread.releaseComposition(argument)
-                else -> throw HostFailure("unavailable")
+                else -> throw HostFailure(HostFailureCode.UNAVAILABLE)
             }
             return null
         } finally {

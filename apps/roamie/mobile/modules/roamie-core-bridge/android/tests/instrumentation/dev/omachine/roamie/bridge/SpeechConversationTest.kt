@@ -87,7 +87,7 @@ class SpeechConversationTest {
         val chinese = session.previewVoice(speech, voice, true, target.revision, null)
         session.voice(VoiceAction.Start(VoiceInteractionMode.HANDS_FREE, VoiceInputFormat.DICTATION))
         val first = effects.receive() as VoiceEffect.StartCapture
-        SpeechCapture(CaptureMode.HANDS_FREE).use { microphone ->
+        session.openCapture(first.operationId, CaptureMode.HANDS_FREE).use { microphone ->
             checkConversation(session, speech, first.operationId, microphone, english, chinese)
         }
     }
@@ -106,13 +106,13 @@ class SpeechConversationTest {
         }
         session.voice(VoiceAction.Start(VoiceInteractionMode.HANDS_FREE, VoiceInputFormat.DICTATION))
         val operation = (effects.receive() as VoiceEffect.StartCapture).operationId
-        SpeechCapture(CaptureMode.HANDS_FREE).use { input ->
+        session.openCapture(operation, CaptureMode.HANDS_FREE).use { input ->
             detect(input, speech, "HANDS_FREE") {
                 session.voice(VoiceAction.SpeechDetected(operation))
             }
             assertTrue("No partial recognition or message", effects.tryReceive().isFailure)
             val before = elapsedRealtimeNanos()
-            val text = recognize(session, namespace, operation, input)
+            val text = recognize(session, namespace, operation)
             report("long_recognition_ms", (elapsedRealtimeNanos() - before) / 1_000_000)
             report("long_input_ms", speech.size * 20L)
             assertTrue("Missing English preview", "hello" in text.lowercase() || "today" in text.lowercase())
@@ -127,7 +127,7 @@ class SpeechConversationTest {
             session.voice(VoiceAction.SpeechDetected(operation))
         }
         val endOfSpeech = elapsedRealtimeNanos()
-        val transcript = recognize(session, speech, operation, microphone)
+        val transcript = recognize(session, speech, operation)
         val recognized = elapsedRealtimeNanos()
         report("recognition_ms", (recognized - endOfSpeech) / 1_000_000)
         // A greeting may be omitted or punctuated differently. Require a phrase
@@ -171,7 +171,7 @@ class SpeechConversationTest {
         } catch (expected: BridgeException.Failed) {
             assertEquals(FailureCode.STALE_OPERATION, expected.failure.code)
         }
-        val second = recognize(session, speech, operation, microphone)
+        val second = recognize(session, speech, operation)
         val chineseMatches = listOf("你好", "我的", "声音", "今天", "一起", "什么").count { it in second }
         report("mandarin_greeting", if (second.contains("你好")) 1L else 0L)
         report("mandarin_keywords", chineseMatches.toLong())
@@ -180,14 +180,16 @@ class SpeechConversationTest {
         assertEquals(null, session.snapshot().voice.mode)
     }
 
-    private suspend fun recognize(session: SessionHandle, namespace: String,
-                                  operation: String, microphone: SpeechCapture): String {
+    private suspend fun recognize(session: SessionHandle, namespace: String, operation: String): String {
         session.voice(VoiceAction.SpeechEnded(operation))
         val finish = effects.receive() as VoiceEffect.TranscribeUtterance
         assertEquals(operation, finish.captureId)
         assertNotEquals(operation, finish.operationId)
         val message = localId()
-        assertTrue(session.transcribeUtterance(namespace, finish.operationId, message, microphone))
+        assertEquals(
+            UtteranceOutcome.ENQUEUED,
+            session.transcribeUtterance(namespace, finish.operationId, message),
+        )
         val chat = session.snapshot().chat
         return chat.outbox.singleOrNull { it.localMessageId == message }?.content?.text
             ?: chat.messages.single { it.localMessageId == message }.parts.filterIsInstance<ChatPart.Text>()

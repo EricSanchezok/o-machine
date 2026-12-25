@@ -124,7 +124,7 @@ internal class RuntimeHost(
 
     suspend fun initialize() = lifecycle.withLock {
         if (lease != null) return@withLock
-        if (destroyed) throw HostFailure("closed")
+        if (destroyed) throw HostFailure(HostFailureCode.CLOSED)
         RoamieAndroid.initialize(context)
         val root = context.noBackupFilesDir.canonicalFile
         val directories = StorageDirectories(File(root, "data").path,
@@ -192,8 +192,8 @@ internal class RuntimeHost(
     }
 
     suspend fun <T> withRuntime(action: suspend (RoamieRuntimeHandle) -> T): T {
-        val current = lease ?: throw HostFailure(if (destroyed) "closed" else "unavailable")
-        val worker = current.tryBorrow() ?: throw HostFailure("closed")
+        val current = lease ?: throw HostFailure(if (destroyed) HostFailureCode.CLOSED else HostFailureCode.UNAVAILABLE)
+        val worker = current.tryBorrow() ?: throw HostFailure(HostFailureCode.CLOSED)
         try {
             return action(worker)
         } finally {
@@ -215,11 +215,11 @@ internal class RuntimeHost(
 
     suspend fun <T> withSession(generation: String, action: suspend (SessionHandle) -> T): T =
         withRuntime { worker ->
-            val session = worker.currentSession() ?: throw HostFailure("stale_session")
+            val session = worker.currentSession() ?: throw HostFailure(HostFailureCode.STALE_SESSION)
             session.use {
-                if (it.id().generation != generation) throw HostFailure("stale_session")
+                if (it.id().generation != generation) throw HostFailure(HostFailureCode.STALE_SESSION)
                 val value = action(it)
-                if (worker.status().version?.sessionId?.generation != generation) throw HostFailure("stale_session")
+                if (worker.status().version?.sessionId?.generation != generation) throw HostFailure(HostFailureCode.STALE_SESSION)
                 value
             }
         }
@@ -228,14 +228,14 @@ internal class RuntimeHost(
     // the system file picker is open. Check the owner before writing to the URI.
     suspend fun requireExportOwner(instance: String) = lifecycle.withLock {
         withRuntime { worker ->
-            val session = worker.currentSession() ?: throw HostFailure("stale_session")
+            val session = worker.currentSession() ?: throw HostFailure(HostFailureCode.STALE_SESSION)
             session.use {
-                if (it.pairingInstanceId() != instance) throw HostFailure("stale_session")
+                if (it.pairingInstanceId() != instance) throw HostFailure(HostFailureCode.STALE_SESSION)
                 val status = worker.status()
                 if (status.version?.sessionId != it.id() ||
                     status.environment?.authentication != AuthenticationState.AUTHENTICATED ||
                     status.environment?.planes?.control != true
-                ) throw HostFailure("stale_session")
+                ) throw HostFailure(HostFailureCode.STALE_SESSION)
             }
         }
     }
@@ -248,7 +248,7 @@ internal class RuntimeHost(
         withRuntime { worker ->
             val pairings = worker.pairings()
             try {
-                val pairing = pairings.firstOrNull { it.instanceId() == instance } ?: throw HostFailure("pairing_removed")
+                val pairing = pairings.firstOrNull { it.instanceId() == instance } ?: throw HostFailure(HostFailureCode.PAIRING_REMOVED)
                 action(worker, pairing)
                 changed()
             } finally { pairings.forEach { it.close() } }

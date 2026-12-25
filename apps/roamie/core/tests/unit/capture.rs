@@ -3,10 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use o_machine_roamie_core::{
-    Result,
+    Result, RoamieError,
     capture::{
-        CAPTURE_LIMIT_MS, CaptureMode, FRAME_BYTES, HANDS_FREE_LIMIT_MS, MicrophoneInput,
-        SpeechSignal,
+        CAPTURE_LIMIT_MS, CaptureMode, ClosedReason, FRAME_BYTES, HANDS_FREE_LIMIT_MS,
+        MicrophoneInput, SpeechSignal,
     },
 };
 use om_ext_speech::wave::{HEADER_BYTES, MAX_CAPTURE_BYTES, check_capture};
@@ -369,9 +369,129 @@ fn hands_free_never_releases_partial_speech_or_outlives_its_memory_limit() -> Re
             ));
         }
     }
-    assert!(input.take_utterance().is_err());
-    assert!(input.accept_frame(&SILENCE, true).is_err());
+    assert_eq!(input.closed_reason(), Some(ClosedReason::LimitReached));
+    assert_eq!(input.take_utterance(), Err(RoamieError::AudioTooLong));
+    assert_eq!(
+        input.accept_frame(&SILENCE, true).err(),
+        Some(RoamieError::AudioTooLong)
+    );
     assert!(!input.prepare_playback());
+    let discarded = MicrophoneInput::new(CaptureMode::HandsFree);
+    discarded.discard();
+    assert_eq!(discarded.closed_reason(), Some(ClosedReason::Discarded));
+    assert_eq!(
+        discarded.accept_frame(&SILENCE, true).err(),
+        Some(RoamieError::StaleOperation)
+    );
+    Ok(())
+}
+
+#[test]
+fn short_hands_free_utterance_reserves_modestly_and_reuses_detector_in_place() -> Result<()> {
+    let input = MicrophoneInput::new(CaptureMode::HandsFree);
+    let speech = utterance(1);
+    for _ in 0..3 {
+        let mut ended = false;
+        for frame in speech.as_chunks::<FRAME_BYTES>().0 {
+            if input.accept_frame(frame, true)?.signal == SpeechSignal::End {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended);
+        let waves = input.take_utterance()?;
+        assert_eq!(waves.len(), 1);
+        assert!(
+            waves[0].capacity() < 512 * 1024,
+            "short utterance over-reserved {} bytes",
+            waves[0].capacity()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn barge_in_after_echo_check_keeps_full_endpoint_silence_budget() -> Result<()> {
+    let word = &NI_HAO[HEADER_BYTES..];
+    let frames = word.as_chunks::<FRAME_BYTES>().0;
+    let input = MicrophoneInput::new(CaptureMode::HandsFree);
+    assert!(input.prepare_playback());
+    input.playback_started();
+    // Pre-fill silence so prior quiet_windows climbs far above MIN_END_WINDOWS.
+    for _ in 0..100 {
+        assert_eq!(
+            input.accept_frame(&SILENCE, false)?.signal,
+            SpeechSignal::None
+        );
+    }
+    // Trigger pause and pass through EchoDecay + EchoCheck with continuous speech.
+    let mut started = false;
+    for frame in frames.iter().cycle().take(40) {
+        let obs = input.accept_frame(frame, false)?;
+        if obs.signal == SpeechSignal::Start {
+            started = true;
+            break;
+        }
+    }
+    assert!(started, "expected barge-in onset after echo check");
+    input.playback_finished();
+    // Pause for 800 ms (40 frames = 50 Earshot windows > 44 UNCERTAIN_END_WINDOWS,
+    // < 75 MIN_END_WINDOWS). If quiet_windows leaked across start_turn(), this would
+    // prematurely emit SpeechSignal::End at ~704 ms.
+    for frame_index in 0..40 {
+        let obs = input.accept_frame(&SILENCE, false)?;
+        assert_eq!(
+            obs.signal,
+            SpeechSignal::None,
+            "premature cutoff at {} ms after barge-in",
+            (frame_index + 1) * 20
+        );
+    }
+    // Continue speaking and then wait for natural endpoint.
+    let mut ended = false;
+    for frame in frames.iter().chain(std::iter::repeat_n(&SILENCE, 120)) {
+        if input.accept_frame(frame, false)?.signal == SpeechSignal::End {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended);
+    assert_eq!(input.take_utterance()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn ending_echo_risk_mid_decay_resets_tentative_state_instead_of_false_onset() -> Result<()> {
+    let speech = utterance(1);
+    let frames = speech.as_chunks::<FRAME_BYTES>().0;
+    let input = MicrophoneInput::new(CaptureMode::HandsFree);
+    assert!(input.prepare_playback());
+    input.playback_started();
+    // Enter EchoDecay via speaker sound.
+    let mut paused = false;
+    for frame in frames {
+        if input.accept_frame(frame, false)?.pause_playback {
+            paused = true;
+            break;
+        }
+    }
+    assert!(paused);
+    // Advance into EchoCheck (14 frames total after pause trigger).
+    for _ in 0..13 {
+        let obs = input.accept_frame(&SILENCE, false)?;
+        assert_eq!(obs.signal, SpeechSignal::None);
+    }
+    // Playback ends right before echo check completes -> echo_risk flips true -> false.
+    input.playback_finished();
+    // A single quiet/trailing frame must NOT trigger an instant false onset from leaked
+    // tentative_frames >= SUSTAINED_PAUSE_FRAMES.
+    let mut impulse = SILENCE;
+    impulse[..12].copy_from_slice(&4000_i16.to_le_bytes().repeat(6));
+    for frame in [&impulse, &SILENCE, &SILENCE] {
+        let obs = input.accept_frame(frame, false)?;
+        assert_eq!(obs.signal, SpeechSignal::None);
+        assert!(!obs.pause_playback);
+    }
     Ok(())
 }
 

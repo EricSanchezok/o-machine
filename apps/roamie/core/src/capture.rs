@@ -4,14 +4,15 @@
 
 //! The microphone owns successive local recordings. Time comes from signed 16 kHz mono
 //! PCM frames. Unconfirmed speech stays inside a rolling, bounded pre-roll.
-//! See `docs/decisions/0100-hands-free-call-lifetime.md`.
+//! See `docs/decisions/0101-hands-free-call-lifetime.md`.
 
 mod detector;
-mod recording;
 mod stream;
+mod utterance;
 
-use recording::Utterance;
-pub use stream::MicrophoneInput;
+pub(crate) use stream::NextUtterance;
+pub use stream::{ClosedReason, MicrophoneInput};
+use utterance::Utterance;
 
 use crate::{Result, RoamieError};
 use detector::SpeechDetector;
@@ -23,6 +24,9 @@ const FRAME_SAMPLES: u32 = CAPTURE_RATE * FRAME_MS / 1000;
 pub const FRAME_BYTES: usize = FRAME_SAMPLES as usize * 2;
 // A quiet first syllable can precede a confident detection by half a second.
 const PRE_ROLL_FRAMES: usize = 36;
+// Reserve 5 seconds initially per hands-free utterance (~160 KiB) instead of
+// eagerly reserving the full 3-minute 5.76 MiB cap on the audio thread.
+const INITIAL_HANDS_FREE_BYTES: usize = HEADER_BYTES + 250 * FRAME_BYTES;
 const _: () = assert!((MAX_CAPTURE_BYTES - HEADER_BYTES).is_multiple_of(FRAME_BYTES));
 pub const CAPTURE_LIMIT_MS: u32 = wave::MAX_CAPTURE_MS;
 /// A safety stop, never a request to submit an unfinished sentence.
@@ -89,8 +93,9 @@ impl CaptureBuffer {
         }
     }
 
-    /// Emit a single terminal signal on the last accepted frame. A recorder
-    /// can stop the microphone immediately and still wait for explicit send.
+    /// Process one 20 ms frame. In `Hold` mode, `LimitReached` is terminal while
+    /// awaiting explicit send. In `HandsFree` mode, `Start` and `End` delimit
+    /// successive utterances on one live recorder until a safety stop or discard.
     fn accept_frame(&mut self, pcm: &[u8], echo_controlled: bool) -> Result<CaptureObservation> {
         let limit_ms = if self.mode == CaptureMode::Hold {
             CAPTURE_LIMIT_MS
@@ -113,14 +118,19 @@ impl CaptureBuffer {
         let mut signal = match &mut self.detector {
             None => self.record_explicit(pcm),
             Some(detector) => {
-                let echo_risk =
-                    !self.started && self.speaker == Speaker::Playing && !echo_controlled;
-                let confirmed = detector.listen(pcm, echo_risk);
-                if confirmed && !self.started {
-                    detector.start_turn();
+                if self.started {
+                    let ended = detector.observe_turn(pcm);
+                    self.save(pcm);
+                    if ended {
+                        SpeechSignal::End
+                    } else {
+                        SpeechSignal::None
+                    }
+                } else {
+                    let echo_risk = self.speaker == Speaker::Playing && !echo_controlled;
+                    let confirmed = detector.detect_onset(pcm, echo_risk);
+                    self.record_onset(pcm, confirmed)
                 }
-                let ended = detector.ended();
-                self.record_automatic(pcm, confirmed, ended)
             }
         };
         if self.elapsed_ms == limit_ms && signal != SpeechSignal::End {
@@ -152,16 +162,7 @@ impl CaptureBuffer {
         SpeechSignal::None
     }
 
-    fn record_automatic(&mut self, pcm: &[u8], confirmed: bool, ended: bool) -> SpeechSignal {
-        if self.started {
-            self.save(pcm);
-            return if ended {
-                SpeechSignal::End
-            } else {
-                SpeechSignal::None
-            };
-        }
-
+    fn record_onset(&mut self, pcm: &[u8], confirmed: bool) -> SpeechSignal {
         // No elapsed-time counter or new allocation while waiting in silence.
         let capacity = PRE_ROLL_FRAMES * FRAME_BYTES;
         if self.lead.len() < capacity {
@@ -174,16 +175,19 @@ impl CaptureBuffer {
             return SpeechSignal::None;
         }
         self.started = true;
-        let lead = std::mem::take(&mut self.lead);
-        let (tail, head) = lead.split_at(self.next_frame);
-        for frame in head
-            .as_chunks::<FRAME_BYTES>()
-            .0
-            .iter()
-            .chain(tail.as_chunks::<FRAME_BYTES>().0.iter())
-        {
-            self.save(frame);
+        let lead_len = self.lead.len();
+        if self.recording.is_empty() {
+            self.recording
+                .reserve(INITIAL_HANDS_FREE_BYTES.max(HEADER_BYTES + lead_len));
+            self.recording.resize(HEADER_BYTES, 0);
         }
+        let (tail, head) = self.lead.split_at(self.next_frame);
+        self.recording.extend_from_slice(head);
+        self.recording.extend_from_slice(tail);
+        self.elapsed_ms += u32::try_from(lead_len / FRAME_BYTES).unwrap_or(0) * FRAME_MS;
+        self.lead.fill(0);
+        self.lead.clear();
+        self.next_frame = 0;
         SpeechSignal::Start
     }
 
@@ -192,12 +196,29 @@ impl CaptureBuffer {
             let capacity = if self.mode == CaptureMode::Hold {
                 MAX_CAPTURE_BYTES
             } else {
-                HEADER_BYTES + HANDS_FREE_LIMIT_MS as usize / FRAME_MS as usize * FRAME_BYTES
+                INITIAL_HANDS_FREE_BYTES
             };
-            self.recording.reserve_exact(capacity);
+            self.recording.reserve(capacity);
             self.recording.resize(HEADER_BYTES, 0);
         }
         self.recording.extend_from_slice(pcm);
         self.elapsed_ms += FRAME_MS;
+    }
+
+    /// Take the finished utterance and reset the buffer and detector in place
+    /// so the audio thread never reallocates or drops the Earshot model.
+    fn take_utterance_and_reset(&mut self) -> Utterance {
+        let recording = std::mem::take(&mut self.recording);
+        self.speaker = Speaker::Idle;
+        self.lead.fill(0);
+        self.lead.clear();
+        self.next_frame = 0;
+        self.started = false;
+        self.audible = false;
+        self.elapsed_ms = 0;
+        if let Some(detector) = &mut self.detector {
+            detector.reset_for_next_utterance();
+        }
+        Utterance(recording)
     }
 }

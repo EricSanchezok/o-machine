@@ -31,12 +31,12 @@ internal class NotificationCoordinator(
     suspend fun requestInitialPermission(request: suspend () -> Unit) {
         if (origins.isEmpty() || NotificationTransports.automatic(context).isEmpty()) return
         if (consent.requestedPermission || !alerts.needsRuntimePermission()) return
-        if (!host.isForeground()) throw HostFailure("stale_operation")
+        if (!host.isForeground()) throw HostFailure(HostFailureCode.STALE_OPERATION)
         alerts.ensureChannel()
         try {
             request()
         } catch (failure: HostFailure) {
-            if (failure.code != "permission_required") throw failure
+            if (failure.code != HostFailureCode.PERMISSION_REQUIRED.wire) throw failure
         }
         consent.recordSystemGrant(alerts.permitted())
         host.refreshPermissions()
@@ -84,22 +84,22 @@ internal class NotificationCoordinator(
 
     suspend fun enable(generation: String, namespace: String, distributor: String?) = changes.withLock {
         alerts.ensureChannel()
-        if (!alerts.permitted()) throw HostFailure("permission_required")
+        if (!alerts.permitted()) throw HostFailure(HostFailureCode.PERMISSION_REQUIRED)
         host.refreshPermissions()
         host.withSession(generation) { session ->
             val directory = JSONObject(session.notificationDirectory(origins))
             if (directory.getJSONObject("device").getString("registration") == "service_changed") {
-                throw HostFailure("notification_disable_first")
+                throw HostFailure(HostFailureCode.NOTIFICATION_DISABLE_FIRST)
             }
             val instances = directory.getJSONArray("instances")
             val trusted = (0 until instances.length()).map(instances::getJSONObject).any {
                 it.getString("namespace") == namespace && !it.isNull("trusted_origin")
             }
-            if (!trusted) throw HostFailure("notification_relay")
+            if (!trusted) throw HostFailure(HostFailureCode.NOTIFICATION_RELAY)
             val id = session.pairingInstanceId()
             val existing = consent.get(id)
             if (existing != null && (existing.namespace != namespace || existing.distributor != distributor)) {
-                throw HostFailure("notification_disable_first")
+                throw HostFailure(HostFailureCode.NOTIFICATION_DISABLE_FIRST)
             }
             val candidates = if (distributor != null) listOf(NotificationTransports.UNIFIED)
                 else NotificationTransports.automatic(context)
@@ -110,7 +110,7 @@ internal class NotificationCoordinator(
                     refresh = previouslyReady,
                     previouslyReady = previouslyReady,
                     previousLanguage = existing?.simplifiedChinese,
-                )) throw HostFailure("notification_unsupported")
+                )) throw HostFailure(HostFailureCode.NOTIFICATION_UNSUPPORTED)
         }
     }
 
@@ -238,7 +238,7 @@ internal class NotificationCoordinator(
     }
 
     suspend fun resolve(hint: String): String = changes.withLock {
-        if (!host.isForeground()) throw HostFailure("operation_cancelled")
+        if (!host.isForeground()) throw HostFailure(HostFailureCode.CANCELLED)
         host.refreshPermissions()
         val result = host.withRuntime { it.acceptNotification(hint, origins) }
         changed()

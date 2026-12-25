@@ -138,7 +138,7 @@ impl SpeechService {
                     if part.revision != config.revision {
                         return Err(ExtensionHandlerError::new(
                             "revision_changed",
-                            "Speech settings changed during dictation. Start a new recording.",
+                            "Speech settings changed during recognition. Refresh Speech settings and try again.",
                         ));
                     }
                     part.wave_base64

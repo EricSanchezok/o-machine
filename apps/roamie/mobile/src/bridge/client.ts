@@ -8,7 +8,7 @@ import type { BotUpdate } from './botReading';
 import { labelMachines } from './home';
 import type { ServiceOperations } from './services';
 import type {
-  AudioState,
+  AudioEvent,
   BotCommand,
   DevicePreferences,
   Draft,
@@ -26,7 +26,7 @@ type Events = {
   notifications: () => void;
   entry: () => void;
   process: (event: BotUpdate) => void;
-  audio: (event: AudioState) => void;
+  audio: (event: AudioEvent) => void;
 };
 
 declare class CoreBridge extends NativeModule<Events> {

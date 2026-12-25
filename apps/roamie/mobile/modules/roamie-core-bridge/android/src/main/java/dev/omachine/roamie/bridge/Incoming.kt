@@ -38,7 +38,7 @@ internal object Incoming {
 
     private inline fun <reified T : SystemEntry> claim(id: String?): T = synchronized(this) {
         val item = current
-        if (item !is T || item.id != id) throw HostFailure("stale_operation")
+        if (item !is T || item.id != id) throw HostFailure(HostFailureCode.STALE_OPERATION)
         current = null
         item
     }

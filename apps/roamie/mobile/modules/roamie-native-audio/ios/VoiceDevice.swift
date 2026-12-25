@@ -66,6 +66,11 @@ public final class VoiceDevice: VoiceHardware {
         output?.setPaused(paused)
     }
 
+    public func stopCapture() {
+        input?.stop()
+        input = nil
+    }
+
     public func stopPlayback() {
         output?.stop()
     }

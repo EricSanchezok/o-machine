@@ -164,7 +164,7 @@ pub(super) fn awaiting_ack() -> TestResult<(ChatSession, SessionId)> {
     };
     assert_ne!(operation_id, recognition);
     let local_id = LocalMessageId::new(700)?;
-    chat.submit_transcript(recognition, local_id, "dictated input".into(), &id)?;
+    chat.accept_utterance(recognition, local_id, "dictated input", false, &id)?;
     chat.prepare_delivery(local_id, &id)?;
     Ok((chat, id))
 }

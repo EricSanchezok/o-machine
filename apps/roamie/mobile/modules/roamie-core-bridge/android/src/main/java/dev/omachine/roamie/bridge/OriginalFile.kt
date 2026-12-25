@@ -32,7 +32,7 @@ private const val MAX_SOURCE_PIXELS = 160_000_000L
  * never from the name supplied by another user or a document provider. */
 internal class OriginalFile(val file: File, val mime: String, private val preview: ByteArray? = null) {
     suspend fun prepareImage(requireImage: Boolean, rename: (File, File) -> Boolean = File::renameTo): OriginalFile {
-        if (!mediaType(mime).startsWith("image/")) throw HostFailure("invalid_attachment")
+        if (!mediaType(mime).startsWith("image/")) throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, bounds)
         val platform = mediaType(bounds.outMimeType)
@@ -45,13 +45,13 @@ internal class OriginalFile(val file: File, val mime: String, private val previe
             fallback != null -> hint
             else -> null
         }
-        if (requireImage && type == null) throw HostFailure("invalid_attachment")
+        if (requireImage && type == null) throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
         // Keep unknown data inert, without trusting the incoming suffix.
         val exportMime = type?.mime ?: "application/octet-stream"
         val suffix = type?.suffix ?: "bin"
         val target = if (file.extension.equals(suffix, ignoreCase = true)) file else {
             val corrected = File(file.parentFile, "${UUID.randomUUID()}.$suffix")
-            if (!rename(file, corrected)) throw HostFailure("unavailable")
+            if (!rename(file, corrected)) throw HostFailure(HostFailureCode.UNAVAILABLE)
             corrected
         }
         return OriginalFile(target, exportMime, if (requireImage) fallback else null)
@@ -63,15 +63,15 @@ internal class OriginalFile(val file: File, val mime: String, private val previe
     }
 
     suspend fun decode(): Bitmap {
-        if (!mime.startsWith("image/")) throw HostFailure("invalid_attachment")
+        if (!mime.startsWith("image/")) throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
         // Some platform codecs can read bounds but fail on the first pixel.
         // Only recover codec failures. Do not swallow cancellation or OOM.
         val bytes = preview ?: try {
             return decodeNative()
         } catch (_: IOException) {
-            compatibilityPreview() ?: throw HostFailure("invalid_attachment")
+            compatibilityPreview() ?: throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
         }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: throw HostFailure("invalid_attachment")
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
     }
 
     private fun decodeNative(): Bitmap {
@@ -118,7 +118,7 @@ internal class OriginalFile(val file: File, val mime: String, private val previe
 
     suspend fun copy(context: Context, uri: Uri) = withContext(Dispatchers.Main) {
         val clipboard = context.getSystemService(ClipboardManager::class.java)
-            ?: throw HostFailure("unavailable")
+            ?: throw HostFailure(HostFailureCode.UNAVAILABLE)
         clipboard.setPrimaryClip(ClipData.newUri(context.contentResolver, "Roamie", uri))
     }
 
@@ -135,7 +135,7 @@ internal class OriginalFile(val file: File, val mime: String, private val previe
     fun save(context: Context, destination: Uri) {
         requireDocumentGrant(context, destination, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         val output = context.contentResolver.openOutputStream(destination, "wt")
-            ?: throw HostFailure("unavailable")
+            ?: throw HostFailure(HostFailureCode.UNAVAILABLE)
         output.use { stream -> file.inputStream().use { it.copyTo(stream) } }
     }
 }

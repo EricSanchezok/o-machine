@@ -28,7 +28,7 @@ fn only_the_live_hands_free_transcription_can_return_to_listening() -> TestResul
             return Err("expected capture".into());
         };
         assert_eq!(
-            chat.resume_listening(operation_id, &id),
+            chat.clear_failed_operation(operation_id, &id),
             Err(RoamieError::StaleOperation)
         );
         if mode == VoiceInteractionMode::HandsFree {
@@ -41,10 +41,10 @@ fn only_the_live_hands_free_transcription_can_return_to_listening() -> TestResul
             else {
                 return Err("expected transcription".into());
             };
-            chat.resume_listening(recognition, &id)?;
+            chat.clear_failed_operation(recognition, &id)?;
             assert_eq!(chat.voice_snapshot().capture, listening);
             assert_eq!(
-                chat.submit_transcript(recognition, LocalMessageId::new(55)?, "late".into(), &id),
+                chat.accept_utterance(recognition, LocalMessageId::new(55)?, "late", false, &id),
                 Err(RoamieError::StaleOperation)
             );
             assert!(chat.snapshot().chat.outbox.is_empty());
@@ -52,12 +52,12 @@ fn only_the_live_hands_free_transcription_can_return_to_listening() -> TestResul
             chat.finish_voice_capture(operation_id, &id)?;
         }
         assert_eq!(
-            chat.resume_listening(operation_id, &id),
+            chat.clear_failed_operation(operation_id, &id),
             Err(RoamieError::StaleOperation)
         );
         chat.interrupt_voice(&id)?;
         assert_eq!(
-            chat.resume_listening(operation_id, &id),
+            chat.clear_failed_operation(operation_id, &id),
             Err(RoamieError::StaleOperation)
         );
     }
@@ -184,7 +184,7 @@ fn lost_or_unattributed_voice_reply_can_time_out_without_cancelling_the_send() -
     else {
         return Err("expected transcription".into());
     };
-    chat.submit_transcript(recognition, message_id, "hello".into(), &id)?;
+    chat.accept_utterance(recognition, message_id, "hello", false, &id)?;
     assert_eq!(
         chat.expire_reply_wait(LocalMessageId::new(56)?, &id),
         Err(RoamieError::StaleOperation)
