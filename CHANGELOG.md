@@ -9,6 +9,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 
 
+
+## [v0.1.7] - 2026-12-25
+
+### Features
+
+- **roamie**: support single-ABI Android release override via OMACHINE_ROAMIE_ANDROID_ABI (`d1d8f20`)
+- **location**: add foreground location from paired Roamie phones (`37ffc52`)
+- **memory**: raise extension slot quota to 16 KiB and add peer_profiles & model CRUD (`297b311`)
+
+### Fixes
+
+- **ci**: paginate PR files when detecting Dockerfile changes (`d86e2e3`)
+- **roamie**: close location signal race, prune test-only helpers, and harden tests (`9527d3d`)
+- **homie**: eliminate runtime/test races and prune brittle tests (`13cf8c1`)
+- **gateway**: align ext.install and large upload timeouts and harden core/server/cli tests (`055c428`)
+- **location**: refresh iOS fallback age, preserve rollover visibility, and align FFI docs (`8c55087`)
+- **location**: resolve clock skew, watch lifecycle, native sensors, and surface defects (`25366be`)
+- **memory**: negotiate 16k slot quota, guard compilation with revision CAS, and harden model sync (`a54e982`)
+- **roamie**: keep hands-free calls listening across turns (`52fa71b`)
+- **location**: distinguish precise access from a coarse observation (`c238c6f`)
+
+### Other Changes
+
+- **release**: optimize CI/release DAG, Docker base layers, and caching (`75a9c31`)
+- **extensions**: harden flaky timing/races and prune redundant assertions across all extensions (`38a7783`)
+- **memory**: drop unused upsert_mental_model and set_host_slot_quota (`7a90da7`)
+- **roamie**: harden hands-free voice ownership, state, and native parity (`3dfb2d3`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.6...v0.1.7
 ## [v0.1.6] - 2026-12-24
 
 ### Features
