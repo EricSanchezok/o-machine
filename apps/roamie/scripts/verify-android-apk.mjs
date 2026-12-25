@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { verifyAndroidPermissions } from "./android-permissions.mjs";
 import { capture, libraryName, run, withTemporaryDirectory, workspace } from "./native-tools.mjs";
+import { resolveAndroidArchitectures } from "../mobile/plugins/android-architectures.cjs";
 import build from "../mobile/plugins/android-build.json" with { type: "json" };
 
 const { values, positionals } = parseArgs({
@@ -20,11 +21,12 @@ const { values, positionals } = parseArgs({
     "expected-relay-origin": { type: "string" },
   },
 });
-if (positionals.length > 1 || (values.abi && !build.architectures.includes(values.abi))) {
+if (positionals.length > 1) {
   throw new Error(
     "Usage: node scripts/verify-android-apk.mjs [--debug] [--abi NAME] [--expected-cert-sha256 HEX] [--expected-providers CSV] [--expected-relay-origin URL] [APK]",
   );
 }
+const architectures = resolveAndroidArchitectures(process.env, values.abi);
 const expectedCertSha256 =
   values["expected-cert-sha256"] ?? process.env.OMACHINE_ROAMIE_EXPECTED_CERT_SHA256;
 const expectedProviders =
@@ -34,7 +36,6 @@ const expectedRelayOrigin =
 const variant = values.debug ? "debug" : "release";
 const apk = positionals[0] ? resolve(positionals[0])
   : join(workspace, "mobile/android/app/build/outputs/apk", variant, `app-${variant}.apk`);
-const architectures = values.abi ? [values.abi] : build.architectures;
 const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
 if (!sdk) throw new Error("Set ANDROID_HOME to the Android SDK directory");
 const sdkTools = join(sdk, "build-tools", build.buildToolsVersion);
