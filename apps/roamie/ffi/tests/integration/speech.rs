@@ -15,7 +15,11 @@ use gateway::{GatewayServer, ServerConfig};
 use kernel::gateway::{ControlContext, ControlNamespace};
 use o_machine_roamie_ffi::{
     FailureCode,
-    types::{NetworkState, VoiceAction, VoiceEffect},
+    capture::{CaptureMode, SpeechSignal},
+    types::{
+        NetworkState, UtteranceOutcome, VoiceAction, VoiceCaptureState, VoiceEffect,
+        VoiceInputFormat, VoiceInteractionMode,
+    },
 };
 use proto::{
     ControlActionSpec, ControlServiceSpec, InterfaceContract, Value,
@@ -93,12 +97,31 @@ fn speech_spec() -> ControlServiceSpec {
     let mut spec = ControlServiceSpec::new("speech").with_actions(vec![
         ControlActionSpec::new("status", "status"),
         ControlActionSpec::new("recognize", "recognize"),
+        ControlActionSpec::new("recognize_part", "recognize_part"),
         ControlActionSpec::new("synthesize", "synthesize"),
         ControlActionSpec::new("preview", "preview"),
         ControlActionSpec::new("synthesize_next", "synthesize_next"),
     ]);
     spec.interface = InterfaceContract::parse("speech@1.1").ok();
     spec
+}
+
+fn status_payload() -> Value {
+    json!({
+        "configured": true,
+        "revision": 3,
+        "voice": "Cherry",
+        "voices": ["Cherry"],
+        "provider": "mock",
+        "recognition_model": "asr",
+        "synthesis_model": "tts",
+        "recognition_provider": "mock",
+        "synthesis_provider": "mock",
+        "recognition_state": "configured",
+        "synthesis_state": "configured",
+        "synthesis_speed": 1.0,
+        "voice_labels": {}
+    })
 }
 
 fn block_payload(more: bool) -> Value {
@@ -238,5 +261,216 @@ async fn speech_reading_cancel_error_abort_and_stale_playback_never_return_eof()
     tokio::select! {
         result = gateway.serve_listener(listener) => { result?; Err("gateway stopped".into()) }
         result = tokio::time::timeout(Duration::from_secs(10), scenario) => result?,
+    }
+}
+
+async fn speak_hands_free_utterance(
+    session: &o_machine_roamie_ffi::SessionHandle,
+    capture: &o_machine_roamie_ffi::capture::SpeechCapture,
+    capture_id: &str,
+    audio: &mut mpsc::UnboundedReceiver<o_machine_roamie_ffi::types::AudioRequest>,
+) -> TestResult<String> {
+    const NI_HAO: &[u8] = include_bytes!("../../../core/tests/fixtures/nihao.wav");
+    let word = &NI_HAO[44..];
+    let silence = [0_u8; 640];
+    for frame in word
+        .as_chunks::<640>()
+        .0
+        .iter()
+        .chain(std::iter::repeat_n(&silence, 120))
+    {
+        match capture.accept_frame(frame.to_vec(), true)?.signal {
+            SpeechSignal::Start => {
+                session
+                    .voice(VoiceAction::SpeechDetected {
+                        operation_id: capture_id.to_owned(),
+                    })
+                    .await?;
+            }
+            SpeechSignal::End => {
+                session
+                    .voice(VoiceAction::SpeechEnded {
+                        operation_id: capture_id.to_owned(),
+                    })
+                    .await?;
+                break;
+            }
+            SpeechSignal::None => {}
+            SpeechSignal::LimitReached => return Err("unexpected limit".into()),
+        }
+    }
+    let VoiceEffect::TranscribeUtterance {
+        operation_id,
+        capture_id: seen_capture,
+    } = audio
+        .recv()
+        .await
+        .ok_or("missing TranscribeUtterance")?
+        .effect
+    else {
+        return Err("expected TranscribeUtterance".into());
+    };
+    assert_eq!(seen_capture, capture_id);
+    Ok(operation_id)
+}
+
+async fn wait_for_user_event_id(
+    session: &o_machine_roamie_ffi::SessionHandle,
+    local_id: &str,
+) -> TestResult<u64> {
+    for _ in 0..100 {
+        let snap = session.snapshot().await?;
+        if let Some(msg) = snap
+            .chat
+            .messages
+            .iter()
+            .find(|m| m.local_message_id.as_deref() == Some(local_id))
+            && let Ok(event_id) = msg.event_id.parse::<u64>()
+        {
+            return Ok(event_id);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err("user message did not sync".into())
+}
+
+async fn append_reply_and_verify_playback_recovery(
+    admin: &sdk::OMachineClient,
+    session: &o_machine_roamie_ffi::SessionHandle,
+    audio: &mut mpsc::UnboundedReceiver<o_machine_roamie_ffi::types::AudioRequest>,
+    source_id: &str,
+    user_event_id: u64,
+) -> TestResult {
+    let _ = admin
+        .timeline()
+        .append(&EventAppendRequest {
+            timeline: format!("channel:{source_id}"),
+            role: EventAppendRole::Assistant,
+            parts: vec![Part::text("Reply text.")],
+            source_id: None,
+            source_kind: None,
+            interrupted: false,
+            idempotency_key: None,
+            reply_to: Some(user_event_id),
+            meta: serde_json::Map::new(),
+        })
+        .await?;
+    let VoiceEffect::PlayReply {
+        operation_id: play_op,
+        ..
+    } = audio.recv().await.ok_or("missing PlayReply")?.effect
+    else {
+        return Err("expected PlayReply".into());
+    };
+    assert!(
+        !session
+            .recover_failed_playback(play_op.clone(), FailureCode::AuthenticationExpired)
+            .await?
+    );
+    assert!(
+        !session
+            .recover_failed_playback(play_op.clone(), FailureCode::EmptyMessage)
+            .await?
+    );
+    assert!(
+        session
+            .recover_failed_playback(play_op.clone(), FailureCode::TimedOut)
+            .await?
+    );
+    assert_failure(
+        session
+            .recover_failed_playback(play_op, FailureCode::TimedOut)
+            .await,
+        FailureCode::StaleOperation,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hands_free_ffi_binds_capture_classifies_playback_recovery_and_reports_outcomes()
+-> TestResult {
+    let Loopback {
+        listener,
+        kernel,
+        client,
+        session: id,
+        ..
+    } = Loopback::new(None).await?;
+    let speech = Arc::new(ScriptedSpeech::default());
+    kernel
+        .gateway()
+        .register_control_service(speech_spec(), speech.clone())?;
+    let admin = operator(&client, &id)?;
+    let gateway = GatewayServer::new(kernel.clone(), ServerConfig::default());
+
+    let scenario = async {
+        let device = Device::new()?;
+        let (runtime, mut audio) = device.open(NetworkState::Online).await?;
+        let pairing = enroll(&runtime, &client, &id).await?;
+        let session = connected(&runtime, pairing.clone()).await?;
+
+        session
+            .voice(VoiceAction::Start {
+                mode: VoiceInteractionMode::HandsFree,
+                format: VoiceInputFormat::Dictation,
+            })
+            .await?;
+        let VoiceEffect::StartCapture {
+            operation_id: capture_id,
+            ..
+        } = audio.recv().await.ok_or("missing StartCapture")?.effect
+        else {
+            return Err("expected StartCapture".into());
+        };
+        let capture = session
+            .open_capture(capture_id.clone(), CaptureMode::HandsFree)
+            .await?;
+
+        let op_fail =
+            speak_hands_free_utterance(&session, &capture, &capture_id, &mut audio).await?;
+        speech.push(Ok(status_payload()));
+        speech.push(Err(kernel::KernelError::InvalidArgument(
+            "provider failed".into(),
+        )));
+        assert_eq!(
+            session
+                .transcribe_utterance("speech".into(), op_fail, "1".into())
+                .await?,
+            UtteranceOutcome::Skipped
+        );
+        assert!(matches!(
+            session.voice_snapshot().await?.capture,
+            VoiceCaptureState::Listening { ref operation_id, .. } if operation_id == &capture_id
+        ));
+
+        let op_ok = speak_hands_free_utterance(&session, &capture, &capture_id, &mut audio).await?;
+        speech.push(Ok(status_payload()));
+        speech.push(Ok(json!({"text": "hello from ffi"})));
+        assert_eq!(
+            session
+                .transcribe_utterance("speech".into(), op_ok, "2".into())
+                .await?,
+            UtteranceOutcome::Enqueued
+        );
+
+        let user_event_id = wait_for_user_event_id(&session, "2").await?;
+        append_reply_and_verify_playback_recovery(
+            &admin,
+            &session,
+            &mut audio,
+            &pairing.profile().channel.source_id,
+            user_event_id,
+        )
+        .await?;
+
+        capture.discard();
+        session.voice(VoiceAction::Interrupt).await?;
+        runtime.shutdown().await?;
+        Ok(())
+    };
+
+    tokio::select! {
+        result = gateway.serve_listener(listener) => { result?; Err("gateway stopped".into()) }
+        result = tokio::time::timeout(Duration::from_secs(15), scenario) => result?,
     }
 }

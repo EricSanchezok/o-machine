@@ -41,6 +41,7 @@ Build `om-ext-speech` with default features disabled and the `client` feature. D
 | --- | --- | --- |
 | `status` | Empty object | Loaded revision, provider labels, model IDs, separate recognition and synthesis states, voice IDs, localized labels and optional speed. `configured` requires both directions. |
 | `recognize` | `wave_base64`, canonical mono PCM16 WAVE at 16 kHz, 100 ms to 30 s | Final non-empty `text` |
+| `recognize_part` (optional) | Same recording and the `revision` returned by status before the first part | Same text response. A revision mismatch rejects the request before contacting a provider. The caller owns ordering and assembly. |
 | `synthesize` | `text` up to 120 characters, initial `revision`, optional `reading` | `wave_base64`, 24 kHz mono PCM16 WAVE up to 25 s, voice and revision |
 | `synthesize_next` (optional) | `reading`, zero-based `block`, `text` on block zero only, pinned `revision` after the first response | One canonical WAVE, voice, revision and `more` within this part |
 | `preview` | Advertised `voice`, `language` of `en` or `zh-Hans`, optional `revision` and supported `synthesis_speed` | Same audio format, fixed sample with no setting change |

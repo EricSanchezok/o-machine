@@ -55,7 +55,10 @@ pub use oracle::{ModelChange, ModelSettings, ModelSlot};
 pub use progress::{ProgressDestination, ProgressStatus};
 pub use push::{PushEnrollment, recognizes_notification};
 pub use services::{ServiceOperation, ServiceView};
-pub use speech::{SpeechDirectory, SpeechProfile, SpeechReading, SpeechTarget, split_for_reading};
+pub use speech::{
+    SpeechDirectory, SpeechProfile, SpeechReading, SpeechTarget, UtteranceOutcome,
+    split_for_reading,
+};
 pub use uploads::{UploadFailure, UploadId, UploadProgress};
 pub use voice::{AudioRequest, VoiceAction};
 

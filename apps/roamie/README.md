@@ -50,7 +50,7 @@ A separate [Signal subscription](core/src/runtime/bot/mod.rs) refreshes Bot acti
 
 The [connection limits](../../docs/decisions/0060-roamie-runtime-capacity.md) allow four concurrent interactive requests, four network downloads and two cancellation requests. `cancel_turn` and Bot `stop` share the reserved cancellation slots. Saturating one class returns `AtCapacity` for that class. Cache hits need no network slot.
 
-Dispatch [audio callbacks](core/src/runtime/voice.rs) with the original handle and operation ID. Use `submit_transcript` or `submit_recording` for the result. An audio request is a one-shot effect. Never replay it from a snapshot. An unanswered hands-free reply wait expires without starting another recording. A recoverable failure of the current recognition or playback may return a still-eligible hands-free session to listening. Follow the [native capture contract](ffi/README.md) for sample time, tentative pauses and the recording limit.
+Dispatch one-shot [audio callbacks](core/src/runtime/voice.rs) with the original session and operation. Follow the [native capture contract](ffi/README.md) for recorder ownership and manual submission. In a hands-free call, [dictation](core/src/runtime/speech/dictation.rs) owns ordered recognition and outbox admission. An unanswered reply wait expires by local message ID and releases the device. See [local voice evaluation](scripts/voice/README.md) for replay and release checks.
 
 ### Bot management and execution
 
@@ -198,7 +198,7 @@ Resolve [Speech](../../extensions/speech/README.md) from the session's Control d
 
 For playback, call `prepare_reading` with the selected namespace and active operation. The runtime negotiates [progressive synthesis](../../extensions/speech/README.md#progressive-playback) from the service catalog. The [phrase planner](core/src/runtime/speech/phrases.rs) preserves natural phrases for progressive services and offers an earlier first clause for services that return a complete part. Pull one wave at a time. Only a still-current playback may receive the result.
 
-Execute each [voice effect](core/src/contract/voice.rs) once and return native completions with the original operation ID. Transcripts and recordings return enqueue receipts. A hands-free turn may use [confirmed send evidence](../../docs/decisions/0074-roamie-reply-attribution.md) for an unquoted reply. Expire an unanswered wait using its local message ID. Only an explicit host policy can continue playback outside the foreground, and that playback cannot reopen the microphone.
+A [hands-free turn](core/src/contract/voice.rs) may use [confirmed send evidence](../../docs/decisions/0074-roamie-reply-attribution.md) for an unquoted reply. Only an explicit host policy can continue playback outside the foreground, and that playback cannot reopen the microphone.
 
 ## Notification enrollment and navigation
 

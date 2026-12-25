@@ -66,9 +66,13 @@ public final class VoiceDevice: VoiceHardware {
         output?.setPaused(paused)
     }
 
+    public func stopCapture() {
+        input?.stop()
+        input = nil
+    }
+
     public func stopPlayback() {
         output?.stop()
-        output = nil
     }
 
     public func stop(resetRoute: Bool = false) {
@@ -79,6 +83,7 @@ public final class VoiceDevice: VoiceHardware {
         input?.stop()
         input = nil
         stopPlayback()
+        output = nil
         engine?.stop()
         engine = nil
         routes.release(reset: resetRoute)

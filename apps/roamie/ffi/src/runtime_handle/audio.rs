@@ -20,9 +20,10 @@ pub(super) fn dispatch_audio(
 ) {
     let operation = match request.effect {
         VoiceEffect::StartCapture { operation_id, .. }
+        | VoiceEffect::TranscribeUtterance { operation_id, .. }
         | VoiceEffect::FinishCapture { operation_id, .. }
         | VoiceEffect::PlayReply { operation_id, .. } => Some(operation_id),
-        VoiceEffect::StopAudio => None,
+        VoiceEffect::StopCapture { .. } | VoiceEffect::StopAudio => None,
     };
     let expected = request.session_id.clone();
     if sink.dispatch(request.into()).is_ok() {

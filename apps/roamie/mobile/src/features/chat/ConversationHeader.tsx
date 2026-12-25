@@ -10,9 +10,7 @@ import PhoneOff from 'lucide-react-native/icons/phone-off';
 import type { ReactNode } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
-import { useCallCountdown, usePlaying } from '../../bridge/audio';
-import { native } from '../../bridge/client';
-import { useCommand } from '../../bridge/operations';
+import { useCallControls, useCallCountdown, usePlaying } from '../../bridge/audio';
 import type { ActiveHome, Session } from '../../bridge/types';
 import type { CallStatus } from '../../bridge/voiceCall';
 import { Action } from '../../design/primitives/Action';
@@ -131,7 +129,7 @@ export function CallStrip({
   voice: () => void;
 }) {
   const { t } = useLanguage();
-  const { busy, run } = useCommand();
+  const callControls = useCallControls(generation);
   const muted = status === 'muted';
   const seconds = useCallCountdown(status === 'listening');
   const label = seconds ? t('utteranceRemaining', { count: seconds }) : t(status);
@@ -148,8 +146,8 @@ export function CallStrip({
         label={t(muted ? 'unmute' : 'mute')}
         icon={muted ? MicOff : Mic}
         iconOnly
-        disabled={busy || status === 'preparingMic'}
-        onPress={() => run(() => native.voice(generation, muted ? 'unmute' : 'mute', ''))}
+        disabled={callControls.busy || status === 'preparingMic'}
+        onPress={() => void callControls.toggleMute(muted)}
       />
       <Action tone="surface" style={{ flex: 1 }} label={label} onPress={voice} />
       <Action
@@ -157,8 +155,7 @@ export function CallStrip({
         iconOnly
         icon={PhoneOff}
         tone="danger"
-        disabled={busy}
-        onPress={() => run(() => native.voice(generation, 'stop', ''))}
+        onPress={() => void callControls.stop()}
       />
     </View>
   );

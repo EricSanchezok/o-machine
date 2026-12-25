@@ -155,15 +155,16 @@ pub(super) fn awaiting_ack() -> TestResult<(ChatSession, SessionId)> {
     )?;
     assert_eq!(chat.on_speech_ended(operation_id, &id)?, None);
     chat.on_speech_detected(operation_id, &id)?;
-    assert_eq!(
-        chat.on_speech_ended(operation_id, &id)?,
-        Some(VoiceEffect::FinishCapture {
-            operation_id,
-            input_format: VoiceInputFormat::Dictation
-        })
-    );
+    let Some(VoiceEffect::TranscribeUtterance {
+        operation_id: recognition,
+        ..
+    }) = chat.on_speech_ended(operation_id, &id)?
+    else {
+        return Err("missing transcript request".into());
+    };
+    assert_ne!(operation_id, recognition);
     let local_id = LocalMessageId::new(700)?;
-    chat.submit_transcript(operation_id, local_id, "dictated input".into(), &id)?;
+    chat.accept_utterance(recognition, local_id, "dictated input", false, &id)?;
     chat.prepare_delivery(local_id, &id)?;
     Ok((chat, id))
 }

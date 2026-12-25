@@ -2,12 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import type { AudioState } from './types';
+import type { AudioEvent, AudioState } from './types';
 
 const warningMs = 10_000;
 type CaptureProgress = Pick<AudioState, 'elapsedMs' | 'limitMs'>;
 type RecordingProgress = Pick<AudioState, 'recordingId' | 'elapsedMs' | 'limitMs'>;
-type RecordingEvent = Pick<AudioState, 'recordingId' | 'interruptedRecording' | 'error'>;
+type RecordingEvent = Pick<AudioEvent, 'recordingId' | 'interruptedRecording' | 'error'>;
 
 // Both devices count accepted samples. A permission dialog, cold provider or
 // suspended JS thread cannot spend time from the recording allowance.
@@ -33,4 +33,10 @@ export function activeRecordingTime(audio: RecordingProgress, recordingId: strin
 export function shouldCancelRecording(event: RecordingEvent, recordingId: string) {
   if (event.interruptedRecording) return event.interruptedRecording === recordingId;
   return !!event.error && event.recordingId === recordingId;
+}
+
+// Keep one-shot error and interruption fields out of persisted audio state.
+export function persistedAudioState(event: AudioEvent): AudioState {
+  const { error: _error, interruptedRecording: _interrupted, ...state } = event;
+  return state;
 }

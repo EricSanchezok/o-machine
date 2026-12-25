@@ -31,6 +31,7 @@ public protocol VoiceHardware: AnyObject {
     func start(playing: Bool, mode: AudioRouteMode, onFrame: InputHandler?, onFailure: @escaping @Sendable () -> Void) throws
     func play(_ wave: Data, meter: @escaping @MainActor (Double) -> Void) async throws
     func setPlaybackPaused(_ paused: Bool)
+    func stopCapture()
     func stopPlayback()
     func stop(resetRoute: Bool)
 }

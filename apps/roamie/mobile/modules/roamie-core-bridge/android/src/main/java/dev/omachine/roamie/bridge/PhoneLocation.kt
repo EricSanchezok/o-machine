@@ -98,7 +98,7 @@ internal class PhoneLocation(
     private suspend fun requestPermission() {
         var asked = false
         window.guardPermissionRequest {
-            val service = permissions() ?: throw HostFailure("permission_required")
+            val service = permissions() ?: throw HostFailure(HostFailureCode.PERMISSION_REQUIRED)
             asked = true
             suspendCancellableCoroutine { continuation ->
                 service.askForPermissions({

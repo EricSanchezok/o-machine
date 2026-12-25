@@ -22,9 +22,8 @@ enum HostFailure: String, Error {
     case notificationDisableFirst = "notification_disable_first"
     case speechUnavailable = "speech_unavailable"
     case audioFailure = "audio_failure"
-    case audioTimeout = "audio_timeout"
     case audioEmpty = "audio_empty"
-    case audioLimit = "audio_limit"
+    case audioTooLong = "audio_too_long"
     case audioInterrupted = "audio_interrupted"
     case audioOutputLost = "audio_output_lost"
 

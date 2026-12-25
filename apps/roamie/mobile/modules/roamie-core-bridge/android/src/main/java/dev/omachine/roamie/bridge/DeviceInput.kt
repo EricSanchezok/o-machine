@@ -36,7 +36,7 @@ internal class DeviceInput(private val files: PrivateMedia, private val activity
     @Suppress("DEPRECATION")
     private suspend fun launch(intent: Intent): OnActivityResultPayload? {
         val result = CompletableDeferred<OnActivityResultPayload>()
-        if (!pending.compareAndSet(null, result)) throw HostFailure("at_capacity")
+        if (!pending.compareAndSet(null, result)) throw HostFailure(HostFailureCode.AT_CAPACITY)
         return try {
             withContext(Dispatchers.Main) { activity().startActivityForResult(intent, REQUEST) }
             result.await().takeIf { it.resultCode == Activity.RESULT_OK }
@@ -60,7 +60,7 @@ internal class DeviceInput(private val files: PrivateMedia, private val activity
             }
             "link" -> Incoming.claimTicket(entry)
             else -> null
-        }?.trim()?.takeIf { it.length <= 16_384 } ?: throw HostFailure("invalid_pairing_ticket")
+        }?.trim()?.takeIf { it.length <= 16_384 } ?: throw HostFailure(HostFailureCode.INVALID_PAIRING_TICKET)
         val preview = previewPairing(value, System.currentTimeMillis())
         val invitation = Invitation(localId(), value)
         ticket.set(invitation)
@@ -68,8 +68,8 @@ internal class DeviceInput(private val files: PrivateMedia, private val activity
     }
 
     fun takeInvitation(id: String): String {
-        val current = ticket.get()?.takeIf { it.id == id } ?: throw HostFailure("stale_operation")
-        if (!ticket.compareAndSet(current, null)) throw HostFailure("stale_operation")
+        val current = ticket.get()?.takeIf { it.id == id } ?: throw HostFailure(HostFailureCode.STALE_OPERATION)
+        if (!ticket.compareAndSet(current, null)) throw HostFailure(HostFailureCode.STALE_OPERATION)
         return current.uri
     }
 
@@ -88,7 +88,7 @@ internal class DeviceInput(private val files: PrivateMedia, private val activity
                 if (launch(intent) == null) emptyList() else listOf(files.importCamera(capture))
             }
         }
-        if (source != "photo" && source != "file") throw HostFailure("invalid_attachment")
+        if (source != "photo" && source != "file") throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = if (source == "photo") "image/*" else "*/*"

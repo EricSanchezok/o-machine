@@ -5,8 +5,10 @@
 //! Provider credentials and URLs stay on OMS. Read-aloud can access only the text
 //! the voice state machine has already authorized for that operation.
 
+mod dictation;
 mod phrases;
 mod settings;
+pub use dictation::UtteranceOutcome;
 pub use phrases::split_for_reading;
 pub use settings::{SpeechDirectory, SpeechProfile};
 
@@ -56,7 +58,41 @@ fn select_service<'a>(
     }
 }
 
+/// Single source of truth for transient Speech service/transport errors that can
+/// be skipped during a live hands-free turn without ending the call.
+pub(super) fn is_recoverable_hands_free_speech_error(error: RuntimeError) -> bool {
+    matches!(
+        error,
+        RuntimeError::Refused
+            | RuntimeError::TimedOut
+            | RuntimeError::Interrupted
+            | RuntimeError::AtCapacity
+            | RuntimeError::Protocol
+            | RuntimeError::Domain(RoamieError::SpeechUnavailable)
+    )
+}
+
 impl SessionHandle {
+    /// Recover from a playback error on an open hands-free call when the failure
+    /// is a transient Speech error. Returns true if the failed playback was cleared
+    /// and the call stays listening, or false if the error must terminate the call.
+    pub async fn recover_failed_playback(
+        &self,
+        operation: VoiceOperationId,
+        error: RuntimeError,
+    ) -> RuntimeResult<bool> {
+        if !is_recoverable_hands_free_speech_error(error) {
+            return Ok(false);
+        }
+        self.call(move |session, resources| {
+            resources.store.transition(&mut session.stored, |chat| {
+                chat.clear_failed_operation(operation, &session.id)
+            })?;
+            Ok(true)
+        })
+        .await
+    }
+
     pub async fn resolve_speech(&self, preferred: Option<String>) -> RuntimeResult<SpeechTarget> {
         self.control(|client| async move {
             let services = instances(&client, INTERFACE, &ACTIONS).await?;
@@ -103,9 +139,19 @@ impl SessionHandle {
         operation: VoiceOperationId,
         audio: Vec<u8>,
     ) -> RuntimeResult<String> {
+        self.require_recognition(operation).await?;
+        self.control(|client| async move {
+            require_service(&client, &namespace).await?;
+            Ok(SpeechClient::new(&client, &namespace)?
+                .recognize(&audio)
+                .await?)
+        })
+        .await
+    }
+
+    async fn require_recognition(&self, operation: VoiceOperationId) -> RuntimeResult<()> {
         self.call(move |session, _| {
-            let voice = session.stored.chat()?.voice_snapshot();
-            if voice.recognition
+            if session.stored.chat()?.voice_snapshot().recognition
                 != (SpeechRecognitionState::Finalizing {
                     operation_id: operation,
                 })
@@ -113,13 +159,6 @@ impl SessionHandle {
                 return Err(RoamieError::StaleOperation.into());
             }
             Ok(())
-        })
-        .await?;
-        self.control(|client| async move {
-            require_service(&client, &namespace).await?;
-            Ok(SpeechClient::new(&client, &namespace)?
-                .recognize(&audio)
-                .await?)
         })
         .await
     }

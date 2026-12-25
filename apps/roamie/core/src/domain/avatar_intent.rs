@@ -17,7 +17,13 @@ impl ChatSession {
         let voice = self.voice_snapshot();
         if voice.playback != SpeechPlaybackState::Idle {
             AvatarIntent::Speaking
-        } else if matches!(voice.capture, VoiceCaptureState::Listening { .. }) {
+        } else if matches!(
+            voice.capture,
+            VoiceCaptureState::Listening {
+                speech_detected: true,
+                ..
+            }
+        ) {
             AvatarIntent::Listening
         } else if voice.recognition != SpeechRecognitionState::Idle {
             AvatarIntent::Transcribing
@@ -26,6 +32,8 @@ impl ChatSession {
             || self.active_trajectories().next().is_some()
         {
             AvatarIntent::Waiting
+        } else if matches!(voice.capture, VoiceCaptureState::Listening { .. }) {
+            AvatarIntent::Listening
         } else {
             AvatarIntent::Idle
         }

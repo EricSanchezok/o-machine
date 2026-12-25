@@ -91,6 +91,8 @@ pub enum RoamieError {
     MicrophonePermissionDenied,
     #[error("the speech operation is unavailable")]
     SpeechUnavailable,
+    #[error("the audio recording exceeded its limit")]
+    AudioTooLong,
     #[error("the operation was cancelled")]
     OperationCancelled,
 }
@@ -119,7 +121,7 @@ impl RoamieError {
             Self::MachineIdentityMismatch => Action::VerifyMachineIdentity,
             Self::MicrophonePermissionDenied => Action::RequestPermission,
             Self::StorageCapacityExceeded => Action::FreeStorage,
-            Self::SpeechUnavailable => Action::ChooseAnotherInput,
+            Self::SpeechUnavailable | Self::AudioTooLong => Action::ChooseAnotherInput,
             Self::StaleSession | Self::StaleOperation | Self::OperationCancelled => Action::Ignore,
             Self::InvalidRecoveryState
             | Self::InvalidDirectoryLayout

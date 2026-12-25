@@ -52,7 +52,9 @@ impl ChatSession {
                         code, retryable, ..
                     },
             } => {
-                self.handle_data_error(&code, retryable)?;
+                if let Some(stop) = self.handle_data_error(&code, retryable)? {
+                    return Ok(Some(stop));
+                }
                 if self.delivery_requires_reconnect()
                     && self.voice_snapshot().mode
                         == Some(crate::contract::voice::VoiceInteractionMode::HandsFree)

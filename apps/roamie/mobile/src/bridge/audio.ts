@@ -3,8 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { useSyncExternalStore } from 'react';
-import { recordingTime } from './recording';
-import type { AudioState, Session } from './types';
+import { native } from './client';
+import { useCommand } from './operations';
+import { persistedAudioState, recordingTime } from './recording';
+import type { AudioEvent, AudioState, Session } from './types';
 import { voiceCallStatus } from './voiceCall';
 
 // The navigation host owns the native listener. Screens can mount mid-call.
@@ -18,8 +20,9 @@ function observe(changed: () => void) {
   };
 }
 
-export function publishAudio(next: AudioState) {
-  latest = next;
+// Keep one-shot error and recording-interruption fields out of persisted audio state.
+export function publishAudio(next: AudioEvent) {
+  latest = persistedAudioState(next);
   for (const changed of observers) changed();
 }
 
@@ -56,4 +59,27 @@ export function usePlaying() {
 // Keep per-frame level updates out of the conversation list.
 export function useCallStatus(session: Session) {
   return useSyncExternalStore(observe, () => voiceCallStatus(session, latest));
+}
+
+// Share call commands across VoiceScreen and CallStrip so stop is never blocked
+// by an in-flight start, mute, or audio-route command.
+export function useCallControls(generation: string) {
+  const { run, busy } = useCommand();
+  const { run: runStop } = useCommand();
+  return {
+    busy,
+    start: (onStart?: () => void) =>
+      run(async () => {
+        onStart?.();
+        await native.voice(generation, 'hands_free', '');
+      }),
+    toggleMute: (muted: boolean) =>
+      run(() => native.voice(generation, muted ? 'unmute' : 'mute', '')),
+    selectRoute: (routeId: string) => run(() => native.voice(generation, 'route', routeId)),
+    stop: (onEnded?: () => void) =>
+      runStop(async () => {
+        await native.voice(generation, 'stop', '');
+        onEnded?.();
+      }),
+  };
 }

@@ -12,8 +12,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::{
     contract::{
         MAX_TRANSCRIPT_BYTES, MAX_VOICE_BYTES, PREVIEW, PreviewLanguage, PreviewRequest, RECOGNIZE,
-        ReadingPart, RecognitionRequest, STATUS, SYNTHESIZE, SpeechStatus, SynthesisRequest,
-        SynthesizedAudio, Transcript, valid_id, valid_synthesis_speed, valid_utterance,
+        RECOGNIZE_PART, ReadingPart, RecognitionPart, RecognitionRequest, STATUS, SYNTHESIZE,
+        SpeechStatus, SynthesisRequest, SynthesizedAudio, Transcript, valid_id,
+        valid_synthesis_speed, valid_utterance,
     },
     wave,
 };
@@ -41,19 +42,27 @@ impl<'a> SpeechClient<'a> {
     }
 
     pub async fn recognize(&self, bytes: &[u8]) -> sdk::Result<String> {
-        wave::check_capture(bytes).map_err(invalid_wave)?;
+        let wave_base64 = encode_capture(bytes)?;
+        let reply: Transcript = self
+            .call(RECOGNIZE, RecognitionRequest { wave_base64 })
+            .await?;
+        validate_transcript(reply)
+    }
+
+    /// Transcribe a recording part only while `revision` remains the loaded Speech configuration.
+    /// Call only when the discovered service advertises `RECOGNIZE_PART`.
+    pub async fn recognize_part(&self, bytes: &[u8], revision: u64) -> sdk::Result<String> {
+        let wave_base64 = encode_capture(bytes)?;
         let reply: Transcript = self
             .call(
-                RECOGNIZE,
-                RecognitionRequest {
-                    wave_base64: STANDARD.encode(bytes),
+                RECOGNIZE_PART,
+                RecognitionPart {
+                    wave_base64,
+                    revision,
                 },
             )
             .await?;
-        if reply.text.trim().is_empty() || reply.text.len() > MAX_TRANSCRIPT_BYTES {
-            return Err(GatewayError::Codec("invalid speech transcript".into()));
-        }
-        Ok(reply.text)
+        validate_transcript(reply)
     }
 
     pub async fn synthesize(
@@ -134,6 +143,18 @@ impl<'a> SpeechClient<'a> {
         serde_json::from_value(response.payload)
             .map_err(|_| GatewayError::Codec("invalid speech response".into()))
     }
+}
+
+fn encode_capture(bytes: &[u8]) -> sdk::Result<String> {
+    wave::check_capture(bytes).map_err(invalid_wave)?;
+    Ok(STANDARD.encode(bytes))
+}
+
+fn validate_transcript(reply: Transcript) -> sdk::Result<String> {
+    if reply.text.trim().is_empty() || reply.text.len() > MAX_TRANSCRIPT_BYTES {
+        return Err(GatewayError::Codec("invalid speech transcript".into()));
+    }
+    Ok(reply.text)
 }
 
 fn playback(encoded: &str) -> sdk::Result<Vec<u8>> {

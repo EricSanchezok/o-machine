@@ -87,11 +87,47 @@ class SpeechConversationTest {
         val chinese = session.previewVoice(speech, voice, true, target.revision, null)
         session.voice(VoiceAction.Start(VoiceInteractionMode.HANDS_FREE, VoiceInputFormat.DICTATION))
         val first = effects.receive() as VoiceEffect.StartCapture
-        val utterance = detect(english, CaptureMode.HANDS_FREE) {
-            session.voice(VoiceAction.SpeechDetected(first.operationId))
+        session.openCapture(first.operationId, CaptureMode.HANDS_FREE).use { microphone ->
+            checkConversation(session, speech, first.operationId, microphone, english, chinese)
+        }
+    }
+
+    @Test fun recognizesOneLongTurn() = withSpeechSession { session, target, voice ->
+        val namespace = target.namespace
+        val english = previewFrames(session.previewVoice(namespace, voice, false, target.revision, null))
+        val chinese = previewFrames(session.previewVoice(namespace, voice, true, target.revision, null))
+        // Use the same two public previews as the short probe. Keep their natural
+        // internal pauses but not long leading/trailing padding between copies.
+        val speech = buildList {
+            while (size < 3_100) {
+                addAll(english)
+                addAll(chinese)
+            }
+        }
+        session.voice(VoiceAction.Start(VoiceInteractionMode.HANDS_FREE, VoiceInputFormat.DICTATION))
+        val operation = (effects.receive() as VoiceEffect.StartCapture).operationId
+        session.openCapture(operation, CaptureMode.HANDS_FREE).use { input ->
+            detect(input, speech, "HANDS_FREE") {
+                session.voice(VoiceAction.SpeechDetected(operation))
+            }
+            assertTrue("No partial recognition or message", effects.tryReceive().isFailure)
+            val before = elapsedRealtimeNanos()
+            val text = recognize(session, namespace, operation)
+            report("long_recognition_ms", (elapsedRealtimeNanos() - before) / 1_000_000)
+            report("long_input_ms", speech.size * 20L)
+            assertTrue("Missing English preview", "hello" in text.lowercase() || "today" in text.lowercase())
+            assertTrue("Missing Chinese preview", "你好" in text || "声音" in text)
+            session.voice(VoiceAction.Interrupt)
+        }
+    }
+
+    private suspend fun checkConversation(session: SessionHandle, speech: String, operation: String,
+                                          microphone: SpeechCapture, english: ByteArray, chinese: ByteArray) {
+        detect(microphone, previewFrames(english), "HANDS_FREE") {
+            session.voice(VoiceAction.SpeechDetected(operation))
         }
         val endOfSpeech = elapsedRealtimeNanos()
-        val transcript = recognize(session, speech, first.operationId, utterance)
+        val transcript = recognize(session, speech, operation)
         val recognized = elapsedRealtimeNanos()
         report("recognition_ms", (recognized - endOfSpeech) / 1_000_000)
         // A greeting may be omitted or punctuated differently. Require a phrase
@@ -101,39 +137,41 @@ class SpeechConversationTest {
         report("english_greeting", if ("hello" in englishWords) 1L else 0L)
         report("english_keywords", englishMatches.toLong())
         assertTrue("English preview not recognized", englishMatches >= 2)
-        session.submitTranscript(first.operationId, localId(), transcript)
         val play = effects.receive() as VoiceEffect.PlayReply
         val committed = elapsedRealtimeNanos()
         report("transcript_to_reply_ms", (committed - recognized) / 1_000_000)
-        val interruption = session.prepareReading(speech, play.operationId).use { reading ->
+        assertTrue(microphone.preparePlayback())
+        session.prepareReading(speech, play.operationId).use { reading ->
             assertTrue(reading.handsFree())
             coroutineScope {
                 val firstOutput = CompletableDeferred<Long>()
                 SpeechOutput(forCall = true) { firstOutput.complete(elapsedRealtimeNanos()) }.use { output ->
                     val playback = launch(Dispatchers.IO) { playReading(reading, output) }
                     val outputAt = firstOutput.await()
+                    microphone.playbackStarted()
                     report("reply_to_output_meter_ms", (outputAt - committed) / 1_000_000)
                     report("end_to_output_meter_ms", (outputAt - endOfSpeech) / 1_000_000)
                     assertTrue("No active playout to interrupt", playback.isActive)
-                    detect(chinese, CaptureMode.BARGE_IN) {
+                    detect(microphone, previewFrames(chinese), "BARGE_IN") {
                         val onset = elapsedRealtimeNanos()
                         output.stop()
                         report("onset_to_stop_us", (elapsedRealtimeNanos() - onset) / 1_000)
                         playback.cancelAndJoin()
-                        session.voice(VoiceAction.SpeechDuringPlayback(play.operationId))
+                        microphone.playbackFinished()
+                        session.voice(VoiceAction.SpeechDetected(operation))
                     }
                 }
             }
         }
-        val next = effects.receive() as VoiceEffect.StartCapture
-        assertNotEquals(first.operationId, next.operationId)
+        val current = session.voiceSnapshot().capture as VoiceCaptureState.Listening
+        assertEquals(operation, current.operationId)
         try {
             session.voice(VoiceAction.PlaybackFinished(play.operationId))
             fail("A late audio completion stole the next turn")
         } catch (expected: BridgeException.Failed) {
             assertEquals(FailureCode.STALE_OPERATION, expected.failure.code)
         }
-        val second = recognize(session, speech, next.operationId, interruption)
+        val second = recognize(session, speech, operation)
         val chineseMatches = listOf("你好", "我的", "声音", "今天", "一起", "什么").count { it in second }
         report("mandarin_greeting", if (second.contains("你好")) 1L else 0L)
         report("mandarin_keywords", chineseMatches.toLong())
@@ -142,38 +180,61 @@ class SpeechConversationTest {
         assertEquals(null, session.snapshot().voice.mode)
     }
 
-    private suspend fun recognize(session: SessionHandle, namespace: String,
-                                  operation: String, wave: ByteArray): String {
+    private suspend fun recognize(session: SessionHandle, namespace: String, operation: String): String {
         session.voice(VoiceAction.SpeechEnded(operation))
-        val finish = effects.receive() as VoiceEffect.FinishCapture
-        assertEquals(operation, finish.operationId)
-        return try { session.recognizeCapture(namespace, operation, wave) }
-        finally { wave.fill(0) }
+        val finish = effects.receive() as VoiceEffect.TranscribeUtterance
+        assertEquals(operation, finish.captureId)
+        assertNotEquals(operation, finish.operationId)
+        val message = localId()
+        assertEquals(
+            UtteranceOutcome.ENQUEUED,
+            session.transcribeUtterance(namespace, finish.operationId, message),
+        )
+        val chat = session.snapshot().chat
+        return chat.outbox.singleOrNull { it.localMessageId == message }?.content?.text
+            ?: chat.messages.single { it.localMessageId == message }.parts.filterIsInstance<ChatPart.Text>()
+                .joinToString("") { it.text }
     }
 
-    // 24 kHz mono PCM -> 16 kHz, 20 ms frames. Pad with silence to exercise endpointing.
-    private suspend fun detect(wave: ByteArray, mode: CaptureMode, start: suspend () -> Unit): ByteArray {
+    // 24 kHz mono PCM -> 16 kHz, 20 ms frames.
+    private fun previewFrames(wave: ByteArray): List<ByteArray> {
         val pcm = ByteBuffer.wrap(wave).order(ByteOrder.LITTLE_ENDIAN)
         assertEquals(24_000, pcm.getInt(24))
-        val detector = SpeechCapture(mode)
+        val frames = List((wave.size - 44 + 959) / 960) { frame ->
+            val samples = ByteBuffer.allocate(640).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(320) { sample ->
+                val offset = 44 + frame * 960 + (sample * 3 / 2) * 2
+                samples.putShort(if (offset + 1 < wave.size) pcm.getShort(offset) else 0)
+            }
+            samples.array()
+        }
+        wave.fill(0)
+        val first = frames.indexOfFirst(::isActiveFrame)
+        val last = frames.indexOfLast(::isActiveFrame)
+        check(first >= 0)
+        return frames.subList((first - 5).coerceAtLeast(0), (last + 6).coerceAtMost(frames.size))
+    }
+
+    private fun isActiveFrame(frame: ByteArray): Boolean {
+        val samples = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN)
+        return frame.indices.step(2).any { kotlin.math.abs(samples.getShort(it).toInt()) > 480 }
+    }
+
+    private suspend fun detect(detector: SpeechCapture, speech: List<ByteArray>, metric: String, start: suspend () -> Unit) {
         val durations = mutableListOf<Long>()
-        val samples = ByteBuffer.allocate(640).order(ByteOrder.LITTLE_ENDIAN)
+        val silence = ByteArray(640)
         var started = false
         var firstActive: Int? = null
         var lastActive = 0
         try {
-            repeat((wave.size - 44) / 960 + 45) { frame ->
-                samples.clear()
-                repeat(320) { sample ->
-                    val offset = 44 + frame * 960 + (sample * 3 / 2) * 2
-                    samples.putShort(if (offset + 1 < wave.size) pcm.getShort(offset) else 0)
-                }
+            repeat(speech.size + 150) { frame ->
+                val samples = speech.getOrElse(frame) { silence }
                 val before = elapsedRealtimeNanos()
-                val signal = detector.acceptFrame(samples.array(), true).signal
+                val signal = detector.acceptFrame(samples, true).signal
                 durations += (elapsedRealtimeNanos() - before) / 1_000
                 // Process synthetic input without sleeping. Derive detector latency
                 // from the input sample clock, separate from API and device timings.
-                if (samples.array().indices.step(2).any { kotlin.math.abs(samples.getShort(it).toInt()) > 480 }) {
+                if (isActiveFrame(samples)) {
                     if (firstActive == null) firstActive = frame
                     lastActive = frame
                 }
@@ -182,12 +243,13 @@ class SpeechConversationTest {
                         assertFalse(started)
                         started = true
                         start()
-                        report("${mode.name}_attack_ms", (frame - checkNotNull(firstActive) + 1) * 20L)
+                        report("${metric}_attack_ms", (frame - checkNotNull(firstActive) + 1) * 20L)
                     }
                     SpeechSignal.END -> {
                         assertTrue(started)
-                        report("${mode.name}_tail_ms", (frame - lastActive) * 20L)
-                        return detector.finishWave()
+                        assertTrue("Cut off before the last preview", frame >= speech.size)
+                        report("${metric}_tail_ms", (frame - lastActive) * 20L)
+                        return
                     }
                     SpeechSignal.NONE -> Unit
                     else -> error("Unexpected end of synthetic input")
@@ -195,15 +257,13 @@ class SpeechConversationTest {
             }
             error("No utterance end")
         } finally {
-            detector.close()
-            samples.array().fill(0)
-            wave.fill(0)
+            speech.forEach { it.fill(0) }
             if (durations.isNotEmpty()) {
                 durations.sort()
-                report("${mode.name}_frames", durations.size.toLong())
-                report("${mode.name}_p50_us", durations[durations.size / 2])
-                report("${mode.name}_p95_us", durations[durations.size * 95 / 100])
-                report("${mode.name}_max_us", durations.last())
+                report("${metric}_frames", durations.size.toLong())
+                report("${metric}_p50_us", durations[durations.size / 2])
+                report("${metric}_p95_us", durations[durations.size * 95 / 100])
+                report("${metric}_max_us", durations.last())
             }
         }
     }

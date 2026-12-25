@@ -28,31 +28,36 @@ fn only_the_live_hands_free_transcription_can_return_to_listening() -> TestResul
             return Err("expected capture".into());
         };
         assert_eq!(
-            chat.resume_listening(operation_id, &id),
+            chat.clear_failed_operation(operation_id, &id),
             Err(RoamieError::StaleOperation)
         );
-        chat.finish_voice_capture(operation_id, &id)?;
         if mode == VoiceInteractionMode::HandsFree {
-            let VoiceEffect::StartCapture {
-                operation_id: next, ..
-            } = chat.resume_listening(operation_id, &id)?
+            let listening = chat.voice_snapshot().capture;
+            chat.on_speech_detected(operation_id, &id)?;
+            let Some(VoiceEffect::TranscribeUtterance {
+                operation_id: recognition,
+                ..
+            }) = chat.on_speech_ended(operation_id, &id)?
             else {
-                return Err("a lost transcript must leave the call open".into());
+                return Err("expected transcription".into());
             };
-            assert_ne!(next, operation_id);
+            chat.clear_failed_operation(recognition, &id)?;
+            assert_eq!(chat.voice_snapshot().capture, listening);
             assert_eq!(
-                chat.submit_transcript(operation_id, LocalMessageId::new(55)?, "late".into(), &id),
+                chat.accept_utterance(recognition, LocalMessageId::new(55)?, "late", false, &id),
                 Err(RoamieError::StaleOperation)
             );
             assert!(chat.snapshot().chat.outbox.is_empty());
+        } else {
+            chat.finish_voice_capture(operation_id, &id)?;
         }
         assert_eq!(
-            chat.resume_listening(operation_id, &id),
+            chat.clear_failed_operation(operation_id, &id),
             Err(RoamieError::StaleOperation)
         );
         chat.interrupt_voice(&id)?;
         assert_eq!(
-            chat.resume_listening(operation_id, &id),
+            chat.clear_failed_operation(operation_id, &id),
             Err(RoamieError::StaleOperation)
         );
     }
@@ -171,13 +176,23 @@ fn lost_or_unattributed_voice_reply_can_time_out_without_cancelling_the_send() -
         return Err("expected new capture".into());
     };
     let message_id = LocalMessageId::new(55)?;
-    chat.finish_voice_capture(operation_id, &id)?;
-    chat.submit_transcript(operation_id, message_id, "hello".into(), &id)?;
+    chat.on_speech_detected(operation_id, &id)?;
+    let Some(VoiceEffect::TranscribeUtterance {
+        operation_id: recognition,
+        ..
+    }) = chat.on_speech_ended(operation_id, &id)?
+    else {
+        return Err("expected transcription".into());
+    };
+    chat.accept_utterance(recognition, message_id, "hello", false, &id)?;
     assert_eq!(
         chat.expire_reply_wait(LocalMessageId::new(56)?, &id),
         Err(RoamieError::StaleOperation)
     );
-    chat.expire_reply_wait(message_id, &id)?;
+    assert_eq!(
+        chat.expire_reply_wait(message_id, &id)?,
+        VoiceEffect::StopAudio
+    );
     assert_eq!(chat.snapshot().voice, VoiceSnapshot::default());
     assert_eq!(chat.snapshot().chat.outbox.len(), 1);
     let VoiceEffect::StartCapture {

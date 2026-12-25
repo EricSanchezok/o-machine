@@ -60,8 +60,6 @@ export function failureTitle(error: unknown) {
       return 'audioInterrupted';
     case 'audio_output_lost':
       return 'audioOutputLost';
-    case 'audio_timeout':
-      return 'audioTimeout';
     case 'recording_not_ready':
       return 'recordingNotReady';
     case 'audio_empty':
@@ -70,8 +68,8 @@ export function failureTitle(error: unknown) {
       return 'invalidMedia';
     case 'media_too_large':
       return 'mediaTooLarge';
-    case 'audio_limit':
-      return 'audioLimit';
+    case 'audio_too_long':
+      return 'utteranceLimit';
     case 'delivery_outcome_unknown':
     case 'outcome_unknown':
       return 'unknownOutcome';

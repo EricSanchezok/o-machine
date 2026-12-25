@@ -43,6 +43,7 @@ pub enum FailureCode {
     DeliveryOutcomeUnknown,
     MicrophonePermissionDenied,
     SpeechUnavailable,
+    AudioTooLong,
     OperationCancelled,
     Closed,
     RuntimeUnavailable,
@@ -235,7 +236,36 @@ impl From<RoamieError> for FailureCode {
             RoamieError::DeliveryOutcomeUnknown => Self::DeliveryOutcomeUnknown,
             RoamieError::MicrophonePermissionDenied => Self::MicrophonePermissionDenied,
             RoamieError::SpeechUnavailable => Self::SpeechUnavailable,
+            RoamieError::AudioTooLong => Self::AudioTooLong,
             RoamieError::OperationCancelled => Self::OperationCancelled,
+        }
+    }
+}
+
+impl FailureCode {
+    pub(crate) const fn to_runtime_error(self) -> Option<RuntimeError> {
+        match self {
+            Self::Refused => Some(RuntimeError::Refused),
+            Self::TimedOut => Some(RuntimeError::TimedOut),
+            Self::Interrupted => Some(RuntimeError::Interrupted),
+            Self::AtCapacity => Some(RuntimeError::AtCapacity),
+            Self::Protocol => Some(RuntimeError::Protocol),
+            Self::SpeechUnavailable => Some(RuntimeError::Domain(RoamieError::SpeechUnavailable)),
+            Self::AudioTooLong => Some(RuntimeError::Domain(RoamieError::AudioTooLong)),
+            Self::StaleOperation => Some(RuntimeError::Domain(RoamieError::StaleOperation)),
+            Self::StaleSession => Some(RuntimeError::Domain(RoamieError::StaleSession)),
+            Self::OperationCancelled => Some(RuntimeError::Domain(RoamieError::OperationCancelled)),
+            Self::AuthenticationExpired => {
+                Some(RuntimeError::Domain(RoamieError::AuthenticationExpired))
+            }
+            Self::TokenRevoked => Some(RuntimeError::Domain(RoamieError::TokenRevoked)),
+            Self::PermissionDenied => Some(RuntimeError::PermissionDenied),
+            Self::NetworkUnavailable => Some(RuntimeError::Domain(RoamieError::NetworkUnavailable)),
+            Self::ConnectionUnavailable => {
+                Some(RuntimeError::Domain(RoamieError::ConnectionUnavailable))
+            }
+            Self::InvalidAttachment => Some(RuntimeError::Domain(RoamieError::InvalidAttachment)),
+            _ => None,
         }
     }
 }

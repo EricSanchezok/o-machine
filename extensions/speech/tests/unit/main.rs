@@ -24,6 +24,7 @@ fn installed_instance_uses_its_own_namespace() -> TestResult {
     let advertised = |name: &str| actions.iter().any(|action| action.name == name);
     assert!(om_ext_speech::ACTIONS.into_iter().all(advertised));
     assert!(advertised(om_ext_speech::SYNTHESIZE_NEXT));
+    assert!(advertised(om_ext_speech::RECOGNIZE_PART));
     Ok(())
 }
 

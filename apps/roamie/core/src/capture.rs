@@ -2,11 +2,17 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! One local recording. Capture time comes exclusively from signed 16 kHz mono
+//! The microphone owns successive local recordings. Time comes from signed 16 kHz mono
 //! PCM frames. Unconfirmed speech stays inside a rolling, bounded pre-roll.
-//! See `docs/decisions/0083-local-speech-detection.md`.
+//! See `docs/decisions/0101-hands-free-call-lifetime.md`.
 
 mod detector;
+mod stream;
+mod utterance;
+
+pub(crate) use stream::NextUtterance;
+pub use stream::{ClosedReason, MicrophoneInput};
+use utterance::Utterance;
 
 use crate::{Result, RoamieError};
 use detector::SpeechDetector;
@@ -18,14 +24,18 @@ const FRAME_SAMPLES: u32 = CAPTURE_RATE * FRAME_MS / 1000;
 pub const FRAME_BYTES: usize = FRAME_SAMPLES as usize * 2;
 // A quiet first syllable can precede a confident detection by half a second.
 const PRE_ROLL_FRAMES: usize = 36;
+// Reserve 5 seconds initially per hands-free utterance (~160 KiB) instead of
+// eagerly reserving the full 3-minute 5.76 MiB cap on the audio thread.
+const INITIAL_HANDS_FREE_BYTES: usize = HEADER_BYTES + 250 * FRAME_BYTES;
 const _: () = assert!((MAX_CAPTURE_BYTES - HEADER_BYTES).is_multiple_of(FRAME_BYTES));
 pub const CAPTURE_LIMIT_MS: u32 = wave::MAX_CAPTURE_MS;
+/// A safety stop, never a request to submit an unfinished sentence.
+pub const HANDS_FREE_LIMIT_MS: u32 = 180_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CaptureMode {
     Hold,
     HandsFree,
-    BargeIn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,22 +55,30 @@ pub struct CaptureObservation {
     pub pause_playback: bool,
 }
 
-pub struct CaptureBuffer {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Speaker {
+    Idle,
+    Preparing,
+    Playing,
+}
+
+struct CaptureBuffer {
     mode: CaptureMode,
+    speaker: Speaker,
     detector: Option<SpeechDetector>,
     lead: Zeroizing<Vec<u8>>,
     next_frame: usize,
     recording: Zeroizing<Vec<u8>>,
     started: bool,
-    finished: bool,
     audible: bool,
     elapsed_ms: u32,
 }
 
 impl CaptureBuffer {
-    pub fn new(mode: CaptureMode) -> Self {
+    fn new(mode: CaptureMode) -> Self {
         Self {
             mode,
+            speaker: Speaker::Idle,
             detector: (mode != CaptureMode::Hold).then(SpeechDetector::new),
             lead: Zeroizing::new(if mode == CaptureMode::Hold {
                 Vec::new()
@@ -70,20 +88,21 @@ impl CaptureBuffer {
             next_frame: 0,
             recording: Zeroizing::default(),
             started: false,
-            finished: false,
             audible: false,
             elapsed_ms: 0,
         }
     }
 
-    /// Emit a single terminal signal on the last accepted frame. A recorder
-    /// can stop the microphone immediately and still wait for explicit send.
-    pub fn accept_frame(
-        &mut self,
-        pcm: &[u8],
-        echo_controlled: bool,
-    ) -> Result<CaptureObservation> {
-        if pcm.len() != FRAME_BYTES || self.finished {
+    /// Process one 20 ms frame. In `Hold` mode, `LimitReached` is terminal while
+    /// awaiting explicit send. In `HandsFree` mode, `Start` and `End` delimit
+    /// successive utterances on one live recorder until a safety stop or discard.
+    fn accept_frame(&mut self, pcm: &[u8], echo_controlled: bool) -> Result<CaptureObservation> {
+        let limit_ms = if self.mode == CaptureMode::Hold {
+            CAPTURE_LIMIT_MS
+        } else {
+            HANDS_FREE_LIMIT_MS
+        };
+        if pcm.len() != FRAME_BYTES || self.elapsed_ms >= limit_ms {
             return Err(RoamieError::InvalidAttachment);
         }
         let energy: f64 = pcm
@@ -99,37 +118,36 @@ impl CaptureBuffer {
         let mut signal = match &mut self.detector {
             None => self.record_explicit(pcm),
             Some(detector) => {
-                detector.listen(pcm);
-                let echo_risk = self.mode == CaptureMode::BargeIn && !echo_controlled;
-                let confirmed = detector.confirmed(echo_risk);
-                let ended = detector.ended();
-                self.record_automatic(pcm, confirmed, ended)
+                if self.started {
+                    let ended = detector.observe_turn(pcm);
+                    self.save(pcm);
+                    if ended {
+                        SpeechSignal::End
+                    } else {
+                        SpeechSignal::None
+                    }
+                } else {
+                    let echo_risk = self.speaker == Speaker::Playing && !echo_controlled;
+                    let confirmed = detector.detect_onset(pcm, echo_risk);
+                    self.record_onset(pcm, confirmed)
+                }
             }
         };
-        if self.elapsed_ms == CAPTURE_LIMIT_MS {
+        if self.elapsed_ms == limit_ms && signal != SpeechSignal::End {
             signal = SpeechSignal::LimitReached;
         }
-        self.finished = matches!(signal, SpeechSignal::End | SpeechSignal::LimitReached);
         Ok(CaptureObservation {
             signal,
             level: (rms / 7200.0).clamp(0.0, 1.0),
             elapsed_ms: self.elapsed_ms,
-            limit_ms: CAPTURE_LIMIT_MS,
-            pause_playback: self.mode == CaptureMode::BargeIn
+            limit_ms,
+            pause_playback: self.speaker != Speaker::Idle
                 && !self.started
                 && self
                     .detector
                     .as_ref()
                     .is_some_and(SpeechDetector::tentative),
         })
-    }
-
-    /// End playback-specific echo checks without clearing voice detection
-    /// history or the first syllable of a word already in progress.
-    pub fn playback_finished(&mut self) {
-        if self.mode == CaptureMode::BargeIn {
-            self.mode = CaptureMode::HandsFree;
-        }
     }
 
     // A deliberate audio message may include music or environmental sound.
@@ -144,16 +162,7 @@ impl CaptureBuffer {
         SpeechSignal::None
     }
 
-    fn record_automatic(&mut self, pcm: &[u8], confirmed: bool, ended: bool) -> SpeechSignal {
-        if self.started {
-            self.save(pcm);
-            return if ended {
-                SpeechSignal::End
-            } else {
-                SpeechSignal::None
-            };
-        }
-
+    fn record_onset(&mut self, pcm: &[u8], confirmed: bool) -> SpeechSignal {
         // No elapsed-time counter or new allocation while waiting in silence.
         let capacity = PRE_ROLL_FRAMES * FRAME_BYTES;
         if self.lead.len() < capacity {
@@ -166,32 +175,50 @@ impl CaptureBuffer {
             return SpeechSignal::None;
         }
         self.started = true;
-        let lead = std::mem::take(&mut self.lead);
-        let (tail, head) = lead.split_at(self.next_frame);
-        for frame in head
-            .as_chunks::<FRAME_BYTES>()
-            .0
-            .iter()
-            .chain(tail.as_chunks::<FRAME_BYTES>().0.iter())
-        {
-            self.save(frame);
+        let lead_len = self.lead.len();
+        if self.recording.is_empty() {
+            self.recording
+                .reserve(INITIAL_HANDS_FREE_BYTES.max(HEADER_BYTES + lead_len));
+            self.recording.resize(HEADER_BYTES, 0);
         }
+        let (tail, head) = self.lead.split_at(self.next_frame);
+        self.recording.extend_from_slice(head);
+        self.recording.extend_from_slice(tail);
+        self.elapsed_ms += u32::try_from(lead_len / FRAME_BYTES).unwrap_or(0) * FRAME_MS;
+        self.lead.fill(0);
+        self.lead.clear();
+        self.next_frame = 0;
         SpeechSignal::Start
     }
 
     fn save(&mut self, pcm: &[u8]) {
         if self.recording.is_empty() {
-            self.recording.reserve_exact(MAX_CAPTURE_BYTES);
+            let capacity = if self.mode == CaptureMode::Hold {
+                MAX_CAPTURE_BYTES
+            } else {
+                INITIAL_HANDS_FREE_BYTES
+            };
+            self.recording.reserve(capacity);
             self.recording.resize(HEADER_BYTES, 0);
         }
         self.recording.extend_from_slice(pcm);
         self.elapsed_ms += FRAME_MS;
     }
 
-    /// Consume once, including on error. The frame at the duration limit
-    /// belongs to the user and is part of the completed recording.
-    pub fn finish_wave(mut self) -> Result<Vec<u8>> {
-        wave::finalize_capture(&mut self.recording).map_err(|_| RoamieError::InvalidAttachment)?;
-        Ok(std::mem::take(&mut *self.recording))
+    /// Take the finished utterance and reset the buffer and detector in place
+    /// so the audio thread never reallocates or drops the Earshot model.
+    fn take_utterance_and_reset(&mut self) -> Utterance {
+        let recording = std::mem::take(&mut self.recording);
+        self.speaker = Speaker::Idle;
+        self.lead.fill(0);
+        self.lead.clear();
+        self.next_frame = 0;
+        self.started = false;
+        self.audible = false;
+        self.elapsed_ms = 0;
+        if let Some(detector) = &mut self.detector {
+            detector.reset_for_next_utterance();
+        }
+        Utterance(recording)
     }
 }

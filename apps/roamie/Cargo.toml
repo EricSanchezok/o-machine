@@ -16,6 +16,7 @@ repository = "https://github.com/EricSanchezok/o-machine"
 [workspace.dependencies]
 async-trait = "0.1.92"
 axum = { version = "0.8", default-features = false }
+base64 = "0.23"
 # Pin exact version so bundled VAD weights and thresholds remain deterministic.
 earshot = "=2.0.0"
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt", "time"] }

@@ -54,7 +54,6 @@ final class SpeechOutput {
     private let format: AVAudioFormat
     private var current: CheckedContinuation<Void, Error>?
     private var sequence: UInt64 = 0
-    private var stopped = false
     private var paused = false
 
     init(engine: AVAudioEngine) throws {
@@ -68,7 +67,7 @@ final class SpeechOutput {
 
     func play(_ wave: Data, onMeter: @escaping @MainActor (Double) -> Void) async throws {
         try Task.checkCancellation()
-        guard current == nil, !stopped else { throw AudioFailure.interrupted }
+        guard current == nil else { throw AudioFailure.interrupted }
         let buffer = try PlaybackBuffer(wave: wave, format: format)
         defer { buffer.samples.clearSamples() }
         sequence &+= 1
@@ -93,6 +92,7 @@ final class SpeechOutput {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 current = continuation
+                if paused, node.isPlaying { node.pause() }
                 node.scheduleBuffer(buffer.samples, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                     Task { @MainActor in self?.finish(part) }
                 }
@@ -121,22 +121,25 @@ final class SpeechOutput {
     }
 
     private func finish(_ part: UInt64) {
-        guard sequence == part, !stopped else { return }
+        guard sequence == part else { return }
         let continuation = current
         current = nil
         continuation?.resume()
     }
 
     func setPaused(_ value: Bool) {
-        guard !stopped, paused != value else { return }
+        guard paused != value else { return }
         paused = value
-        guard current != nil else { return }
-        if paused { node.pause() } else { node.play() }
+        if paused {
+            if node.isPlaying { node.pause() }
+        } else if current != nil {
+            node.play()
+        }
     }
 
     func stop() {
-        guard !stopped else { return }
-        stopped = true
+        sequence &+= 1
+        paused = false
         let continuation = current
         current = nil
         node.stop()

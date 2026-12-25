@@ -13,22 +13,33 @@ export type CallStatus =
   | 'readAloudMissed'
   | Exclude<VoiceStage, 'idle'>;
 
+type CallAudio = Pick<
+  AudioState,
+  'muted' | 'playing' | 'notice' | 'elapsedMs' | 'callGeneration' | 'inputLevel'
+>;
+
+export function callInputLevel(generation: string, audio: CallAudio) {
+  if (audio.muted || audio.callGeneration !== generation || audio.elapsedMs === undefined)
+    return undefined;
+  return audio.inputLevel;
+}
+
 export function voiceCallStatus(
-  { voice, avatar }: Pick<Session, 'voice' | 'avatar'>,
-  {
-    muted,
-    playing,
-    notice,
-    elapsedMs,
-  }: Pick<AudioState, 'muted' | 'playing' | 'notice' | 'elapsedMs'>,
+  { voice, avatar, generation }: Pick<Session, 'voice' | 'avatar' | 'generation'>,
+  audio: CallAudio,
 ): CallStatus | null {
-  // Muting releases the capture session. The call can still be resumed.
-  if (muted) return 'muted';
-  if (voice.mode !== 'hands_free') return null;
-  if (avatar === 'speaking' && !playing) return 'preparingVoice';
-  // A silent first frame has elapsedMs = 0. Before it arrives the microphone
-  // may still be waiting on audio focus or a device switch.
-  if (avatar === 'listening' && elapsedMs === undefined) return 'preparingMic';
+  const current = audio.callGeneration === generation;
+  // The microphone and snapshot arrive independently. Neither a command receipt
+  // nor an old recording's meter proves that this call has received a frame.
+  if (current && audio.muted) return 'muted';
+  const ready = current && audio.elapsedMs !== undefined;
+  if (voice.mode !== 'hands_free') {
+    if (ready) return 'listening';
+    return current ? 'preparingMic' : null;
+  }
+  if (voice.capture.state === 'listening' && !ready) return 'preparingMic';
+  if (avatar === 'speaking' && !(current && audio.playing)) return 'preparingVoice';
+  const notice = current ? audio.notice : undefined;
   if (
     avatar === 'listening' &&
     voice.capture.state === 'listening' &&

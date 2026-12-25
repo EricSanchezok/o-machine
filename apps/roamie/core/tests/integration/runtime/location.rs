@@ -11,14 +11,18 @@ use super::{
 use crate::harness::TestResult;
 use gateway::protocol::PATH_CONTROL;
 use o_machine_roamie_core::{
+    capture::{CaptureMode, FRAME_BYTES, SpeechSignal},
     contract::{
         identifiers::LocalMessageId,
         lifecycle::ApplicationState,
-        voice::{SpeechAvailability, VoiceInputFormat, VoiceInteractionMode},
+        voice::{
+            SpeechAvailability, SpeechRecognitionState, VoiceCaptureState, VoiceInputFormat,
+            VoiceInteractionMode,
+        },
     },
     runtime::{
         LocationFix, LocationPermission as Permission, LocationPurpose as Purpose, LocationReading,
-        LocationSensor, MobilePlatform, VoiceAction,
+        LocationSensor, MobilePlatform, UtteranceOutcome, VoiceAction,
     },
     storage::StagedAttachment,
 };
@@ -611,6 +615,102 @@ async fn sensor_timeout_during_inactive_prompt_delivers_unavailable_resolve() ->
         assert_eq!(reply.payload["outcome"]["kind"], "unavailable");
         // Verify no observe(Permission) call was attempted while Inactive.
         assert!(events.try_recv().is_err());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn hands_free_dictation_enqueued_wakes_idle_location_watch() -> TestResult {
+    const SAMPLE: &[u8] = include_bytes!("../../fixtures/nihao.wav");
+    const SILENCE: [u8; FRAME_BYTES] = [0; FRAME_BYTES];
+
+    with_responses(async |app| {
+        provider(&app)?;
+        let held_watch = app.hold_reply(PATH_CONTROL, Reply::Control(json!({"request":null})))?;
+        let mut events = start(&app);
+        answer(&mut events, Purpose::Coarse, Permission::Precise, false).await?;
+        held_watch.arrived.await?;
+
+        // Queue Speech control responses before waking the idle location watch.
+        app.next_reply(
+            PATH_CONTROL,
+            Reply::Control(json!({"ok":true,"payload":{"services":[{
+                "namespace":"speech","owner":"ext:speech","interface":"speech@1.1",
+                "actions":[{"name":"status"},{"name":"recognize"},{"name":"synthesize"},{"name":"preview"}]
+            }]}})),
+        )?;
+        app.next_reply(
+            PATH_CONTROL,
+            Reply::Control(json!({"ok":true,"payload":{"text":"What is near me?"}})),
+        )?;
+        owner(&app)?;
+        let replacement = capture(&app, &json!({"request":null}))?;
+
+        let mut voice_host = host();
+        voice_host.device.voice.microphone_permitted = true;
+        voice_host.device.voice.recognition = SpeechAvailability::OnlineOnly;
+        voice_host.device.voice.playback = SpeechAvailability::OnlineOnly;
+        app.runtime.update_host(voice_host).await?;
+        app.session
+            .voice(VoiceAction::Start {
+                mode: VoiceInteractionMode::HandsFree,
+                format: VoiceInputFormat::Dictation,
+            })
+            .await?;
+        let VoiceCaptureState::Listening {
+            operation_id: capture_op,
+            ..
+        } = app.session.voice_snapshot().await?.capture
+        else {
+            return Err("expected hands-free listening capture".into());
+        };
+        let microphone = app
+            .session
+            .open_capture(capture_op, CaptureMode::HandsFree)
+            .await?;
+        let speech_frames = &SAMPLE[om_ext_speech::wave::HEADER_BYTES..][..15 * FRAME_BYTES];
+        for frame in speech_frames.as_chunks::<FRAME_BYTES>().0 {
+            if microphone.accept_frame(frame, true)?.signal == SpeechSignal::Start {
+                app.session
+                    .voice(VoiceAction::SpeechDetected(capture_op))
+                    .await?;
+            }
+        }
+        let mut ended = false;
+        for _ in 0..100 {
+            if microphone.accept_frame(&SILENCE, true)?.signal == SpeechSignal::End {
+                app.session
+                    .voice(VoiceAction::SpeechEnded(capture_op))
+                    .await?;
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended);
+        let SpeechRecognitionState::Finalizing {
+            operation_id: finalize_op,
+        } = app.session.voice_snapshot().await?.recognition
+        else {
+            return Err("expected finalizing recognition".into());
+        };
+        assert_eq!(
+            app.session
+                .transcribe_utterance("speech".into(), finalize_op, LocalMessageId::new(1)?)
+                .await?,
+            UtteranceOutcome::Enqueued
+        );
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            answer(&mut events, Purpose::Coarse, Permission::Precise, true),
+        )
+        .await??;
+        answer(&mut events, Purpose::Permission, Permission::Precise, false).await?;
+        let req = replacement.await?;
+        assert_eq!(req.op, "phone.watch");
+        assert_eq!(req.payload["coarse"]["latitude_e2"], 3123);
+        let _ = held_watch.release.send(());
         Ok(())
     })
     .await

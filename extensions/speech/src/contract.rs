@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub const INTERFACE: &str = "speech@1.1";
 pub const STATUS: &str = "status";
 pub const RECOGNIZE: &str = "recognize";
+/// Optional. Reject a part before contacting a provider if the loaded settings changed.
+pub const RECOGNIZE_PART: &str = "recognize_part";
 pub const SYNTHESIZE: &str = "synthesize";
 /// Optional. Discover this action independently of the required 1.1 actions.
 pub const SYNTHESIZE_NEXT: &str = "synthesize_next";
@@ -98,6 +100,13 @@ impl SpeechStatus {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecognitionRequest {
     pub wave_base64: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecognitionPart {
+    pub wave_base64: String,
+    pub revision: u64,
 }
 
 #[derive(Serialize, Deserialize)]

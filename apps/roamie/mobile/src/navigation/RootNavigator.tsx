@@ -141,9 +141,9 @@ export function RootNavigator(props: NavigatorProps) {
   );
 
   useEffect(() => {
-    const listener = native.addListener('audio', (event) => {
-      publishAudio(event);
-      if (event.error) report(event.error);
+    const listener = native.addListener('audio', ({ error, interruptedRecording: _, ...state }) => {
+      publishAudio(state);
+      if (error) report(error);
     });
     return () => listener.remove();
   }, [report]);
@@ -294,7 +294,7 @@ function ConversationNavigator({
   entry,
   consumeEntry,
 }: NavigatorProps & { home: ActiveHome }) {
-  const { report, run } = useCommand();
+  const { report } = useCommand();
   const { generation } = home.session;
   const [stack, setStack] = useState<Route[]>(() =>
     restoreRoutes(lastWindow, home.active, Dimensions.get('window')),
@@ -474,9 +474,7 @@ function ConversationNavigator({
             onCallStart={() => setCallBoundary(currentCallBoundary(home.session))}
             visible={visible && !sharing}
             minimize={back}
-            end={() => {
-              void run(() => native.voice(generation, 'stop', '').then(main));
-            }}
+            onEnded={main}
           />
         );
       default:

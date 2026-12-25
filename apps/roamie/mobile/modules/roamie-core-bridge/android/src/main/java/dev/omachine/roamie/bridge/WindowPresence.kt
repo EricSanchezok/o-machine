@@ -251,7 +251,7 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
     private suspend fun awaitFocus(visibilityEpoch: Long, timeoutMs: Long = 2_000) {
         val state = withTimeoutOrNull(timeoutMs) { access.first { it != WindowAccess.VISIBLE } }
         if (state != WindowAccess.INTERACTIVE || hiddenCount != visibilityEpoch) {
-            throw HostFailure("operation_cancelled")
+            throw HostFailure(HostFailureCode.CANCELLED)
         }
     }
 
@@ -266,7 +266,7 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
             awaitFocus(visibilityEpoch, timeoutMs = 250)
         }
         if (permissionInFlight || access.value != WindowAccess.INTERACTIVE) {
-            throw HostFailure("operation_cancelled")
+            throw HostFailure(HostFailureCode.CANCELLED)
         }
         permissionInFlight = true
         try {

@@ -140,7 +140,7 @@ impl Session {
         let effect = resources.store.transition(&mut self.stored, |chat| {
             chat.apply_data_frame(frame, &self.id)
         })?;
-        resources.emit(&self.id, effect);
+        self.emit_voice_effect(resources, effect);
         if let Some(PendingRequest {
             request: Request::Send(id),
             ..
@@ -198,9 +198,10 @@ impl SessionHandle {
 
     pub async fn discard_unsent(&self, id: LocalMessageId) -> RuntimeResult<()> {
         self.call(move |session, resources| {
-            resources.store.transition(&mut session.stored, |chat| {
+            let effect = resources.store.transition(&mut session.stored, |chat| {
                 chat.discard_unsent_message(id, &session.id)
             })?;
+            session.emit_voice_effect(resources, effect);
             session.uploads.discard(id);
             Ok(())
         })

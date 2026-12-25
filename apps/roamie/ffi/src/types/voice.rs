@@ -26,6 +26,14 @@ mirror_enum!(
     AudioMessage,
     Dictation
 );
+mirror_enum!(
+    UtteranceOutcome,
+    runtime::UtteranceOutcome,
+    Enqueued,
+    AwaitingContinuation,
+    Skipped,
+    AlreadyDiscarded
+);
 
 #[derive(Clone, uniffi::Record)]
 pub struct ResolvedSpeech {
@@ -83,13 +91,10 @@ pub enum VoiceAction {
     Play {
         event_id: String,
     },
-    SpeechDuringPlayback {
-        operation_id: String,
-    },
     PlaybackFinished {
         operation_id: String,
     },
-    ResumeListening {
+    ClearFailedOperation {
         operation_id: String,
     },
     Failed {
@@ -114,14 +119,11 @@ impl TryFrom<VoiceAction> for runtime::VoiceAction {
             }
             VoiceAction::Finish { operation_id } => Self::Finish(operation_id.try_into()?),
             VoiceAction::Play { event_id } => Self::Play(event_id.try_into()?),
-            VoiceAction::SpeechDuringPlayback { operation_id } => {
-                Self::SpeechDuringPlayback(operation_id.try_into()?)
-            }
             VoiceAction::PlaybackFinished { operation_id } => {
                 Self::PlaybackFinished(operation_id.try_into()?)
             }
-            VoiceAction::ResumeListening { operation_id } => {
-                Self::ResumeListening(operation_id.try_into()?)
+            VoiceAction::ClearFailedOperation { operation_id } => {
+                Self::ClearFailedOperation(operation_id.try_into()?)
             }
             VoiceAction::Failed { operation_id } => Self::Failed(operation_id.try_into()?),
             VoiceAction::Interrupt => Self::Interrupt,
@@ -150,9 +152,16 @@ pub enum VoiceEffect {
         operation_id: String,
         input_format: VoiceInputFormat,
     },
+    TranscribeUtterance {
+        operation_id: String,
+        capture_id: String,
+    },
     FinishCapture {
         operation_id: String,
         input_format: VoiceInputFormat,
+    },
+    StopCapture {
+        operation_id: String,
     },
     StopAudio,
     PlayReply {
@@ -171,12 +180,22 @@ impl From<voice::VoiceEffect> for VoiceEffect {
                 operation_id: operation_id.into(),
                 input_format: input_format.into(),
             },
+            voice::VoiceEffect::TranscribeUtterance {
+                operation_id,
+                capture_id,
+            } => Self::TranscribeUtterance {
+                operation_id: operation_id.into(),
+                capture_id: capture_id.into(),
+            },
             voice::VoiceEffect::FinishCapture {
                 operation_id,
                 input_format,
             } => Self::FinishCapture {
                 operation_id: operation_id.into(),
                 input_format: input_format.into(),
+            },
+            voice::VoiceEffect::StopCapture { operation_id } => Self::StopCapture {
+                operation_id: operation_id.into(),
             },
             voice::VoiceEffect::StopAudio => Self::StopAudio,
             voice::VoiceEffect::PlayReply {

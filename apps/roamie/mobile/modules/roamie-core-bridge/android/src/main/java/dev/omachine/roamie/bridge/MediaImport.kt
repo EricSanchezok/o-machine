@@ -78,19 +78,19 @@ internal fun requireDocumentGrant(
     source: Uri,
     access: Int = Intent.FLAG_GRANT_READ_URI_PERMISSION,
 ) {
-    if (source.scheme != "content") throw HostFailure("invalid_attachment")
+    if (source.scheme != "content") throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
     val authority = source.authority?.substringAfterLast('@')?.takeIf { it.isNotBlank() }
-        ?: throw HostFailure("invalid_attachment")
+        ?: throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
     val owner = context.packageManager.resolveContentProvider(authority, 0)
-        ?: throw HostFailure("invalid_attachment")
+        ?: throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
     val uid = Process.myUid()
     if (owner.applicationInfo.uid == uid || owner.packageName == context.packageName) {
-        throw HostFailure("invalid_attachment")
+        throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
     }
     val permission = context.checkUriPermission(
         source, Process.myPid(), uid, access,
     )
-    if (permission != PackageManager.PERMISSION_GRANTED) throw HostFailure("permission_required")
+    if (permission != PackageManager.PERMISSION_GRANTED) throw HostFailure(HostFailureCode.PERMISSION_REQUIRED)
 }
 
 /** Import through a bounded copy. Even a camera holding the original descriptor
@@ -102,12 +102,12 @@ internal fun copyAttachment(input: InputStream, target: File, remaining: Long): 
         while (true) {
             val count = input.read(buffer)
             if (count < 0) break
-            if (count == 0) throw HostFailure("invalid_attachment")
+            if (count == 0) throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
             bytes += count
-            if (bytes > remaining) throw HostFailure("media_too_large")
+            if (bytes > remaining) throw HostFailure(HostFailureCode.MEDIA_TOO_LARGE)
             output.write(buffer, 0, count)
         }
     }
-    if (bytes == 0L) throw HostFailure("invalid_attachment")
+    if (bytes == 0L) throw HostFailure(HostFailureCode.INVALID_ATTACHMENT)
     return bytes
 }

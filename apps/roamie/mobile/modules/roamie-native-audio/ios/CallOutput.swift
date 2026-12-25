@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Keep the output choice across the inactive interval while waiting for a
-// reply. Port identifiers and this expectation are scoped to one call.
+// Keep the output choice and private listening expectation scoped to one call.
+// Port identifiers are valid only for that call lifetime.
 public struct CallOutputLost: Error {}
 
 struct CallOutput {

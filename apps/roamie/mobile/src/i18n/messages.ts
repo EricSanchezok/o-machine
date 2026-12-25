@@ -285,8 +285,8 @@ export const messages = {
   inCall: ['In call', '通话中'],
   voicePrivacy: ['Voice privacy', '语音与隐私'],
   voicePrivacyDetails: [
-    'The voice service for {name} turns your speech into text and reads replies aloud. Only the text appears in your chat history.',
-    '{name} 会把你的语音和需要朗读的回复发给语音服务。聊天记录只保留文字。',
+    'The microphone stays on while waiting and during replies. Mute or hang up to stop it. After you pause, {name} sends the recording to its voice service for transcription. Your chat saves only the text.',
+    '等待和播报时麦克风也会保持开启。静音或挂断即可停止收音。停顿后，{name} 会把这段录音发给语音服务转写。聊天记录只保留文字。',
   ],
   dictate: ['Dictate a message', '语音转文字'],
   voiceNote: ['Voice message', '语音消息'],
@@ -321,7 +321,12 @@ export const messages = {
     '音频已停止，请检查麦克风和 Speech 服务。',
   ],
   interruptHint: ['You can interrupt me', '随时可以打断我'],
-  audioLimit: ['Try a shorter message.', '请缩短这条语音。'],
+  micReady: ['Mic on · You can speak', '麦克风已开启，随时可以说话'],
+  micReceiving: ['Picking up your voice', '正在收音'],
+  utteranceLimit: [
+    'Call ended. Too much audio was waiting to be sent. Try speaking in shorter turns.',
+    '通话已结束。未发送的语音超过了上限，请分几次说。',
+  ],
   recordOnly: ['Send original recording', '发送原声消息'],
   useDictation: ['Transcribe and send text', '转成文字后发送'],
   cancelRecording: ['Cancel recording', '取消录音'],
@@ -329,7 +334,10 @@ export const messages = {
   recordingRemaining: ['{count}s left', '还剩 {count} 秒'],
   utteranceRemaining: ['This turn · {count}s left', '本段还剩 {count} 秒'],
   recordingStopped: ['Recorded · {duration}', '已录完 · {duration}'],
-  trySpeakingAgain: ['I missed that. Please say it again.', '没听清，请再说一次。'],
+  trySpeakingAgain: [
+    'Couldn’t transcribe that. Try a shorter phrase.',
+    '这段没能转成文字，请说短一点再试。',
+  ],
   readAloudMissed: [
     'Couldn’t play the reply. It’s in the chat.',
     '这条回复没能朗读，可以在对话里查看。',
@@ -428,7 +436,6 @@ export const messages = {
     'Voice chat ended because your audio device disconnected.',
     '音频设备已断开，语音对话已结束。',
   ],
-  audioTimeout: ['I didn’t hear you. Tap to try again.', '没有听到说话声，轻点可重新开始。'],
   speechProvider: ['Speech service', '语音服务'],
   dictationNotice: [
     'The voice service transcribes your speech. Only the text is sent to the chat.',

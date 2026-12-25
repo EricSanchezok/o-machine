@@ -270,3 +270,104 @@ async fn cancelled_reading_pull_retires_reader_instead_of_finishing() -> TestRes
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn recognize_part_enforces_revision_against_speech_service_host() -> TestResult {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    };
+
+    let provider_hits = Arc::new(AtomicUsize::new(0));
+    let provider_hits_route = provider_hits.clone();
+    let provider_router = Router::new().route(
+        "/v1/audio/transcriptions",
+        post(move || {
+            provider_hits_route.fetch_add(1, Ordering::SeqCst);
+            async move { Json(json!({"text": "pinned part"})) }
+        }),
+    );
+    let provider_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let provider_base = format!("http://{}/v1", provider_listener.local_addr()?);
+    let provider_server =
+        tokio::spawn(async move { axum::serve(provider_listener, provider_router).await });
+
+    let speech = Arc::new(
+        SpeechService::new(Source::new(SourceId::new("ext:lab")?, "extension"))
+            .map_err(|error| error.message)?,
+    );
+    let actor = Actor::Control {
+        source_id: SourceId::new("cli:client")?,
+    };
+    let loaded_revision = Arc::new(AtomicU64::new(7));
+    let loaded_revision_route = loaded_revision.clone();
+    let mut base_config = ExtensionConfigSnapshot::default();
+    base_config
+        .values
+        .insert("recognition_provider".into(), json!("openai-compatible"));
+    base_config
+        .values
+        .insert("recognition_model".into(), json!("whisper-test"));
+    base_config
+        .values
+        .insert("recognition_base_url".into(), json!(provider_base));
+    let base_config = Arc::new(base_config);
+
+    let gateway_router = Router::new().route(
+        "/v1/control",
+        post(move |Json(request): Json<Value>| {
+            let speech = speech.clone();
+            let actor = actor.clone();
+            let loaded_revision = loaded_revision_route.clone();
+            let base_config = base_config.clone();
+            async move {
+                let op = request["op"].as_str().unwrap_or_default();
+                let Some((namespace, action)) = op.split_once('.') else {
+                    return Json(json!({"ok": false, "payload": {"code": "not_found"}}));
+                };
+                let mut config = (*base_config).clone();
+                config.revision = loaded_revision.load(Ordering::SeqCst);
+                match speech
+                    .handle_control(
+                        namespace,
+                        action,
+                        request["payload"].clone(),
+                        Some(&actor),
+                        &config,
+                    )
+                    .await
+                {
+                    Ok(payload) => Json(json!({"ok": true, "payload": payload})),
+                    Err(error) => Json(json!({
+                        "ok": false,
+                        "payload": {"code": error.code, "message": error.message}
+                    })),
+                }
+            }
+        }),
+    );
+    let gateway_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", gateway_listener.local_addr()?);
+    let gateway_server =
+        tokio::spawn(async move { axum::serve(gateway_listener, gateway_router).await });
+
+    let client = OMachineClient::new(ClientConfig::new(endpoint, "test-fixture"))?;
+    let service = SpeechClient::new(&client, "lab")?;
+    let mut capture = vec![1_u8; om_ext_speech::wave::HEADER_BYTES + 3200];
+    om_ext_speech::wave::finalize_capture(&mut capture)?;
+
+    assert_eq!(service.recognize_part(&capture, 7).await?, "pinned part");
+    assert_eq!(provider_hits.load(Ordering::SeqCst), 1);
+
+    loaded_revision.store(8, Ordering::SeqCst);
+    let stale = service.recognize_part(&capture, 7).await;
+    assert!(
+        matches!(stale, Err(GatewayError::Control { ref code, .. }) if code == "revision_changed"),
+        "expected revision_changed, got {stale:?}"
+    );
+    assert_eq!(provider_hits.load(Ordering::SeqCst), 1);
+
+    gateway_server.abort();
+    provider_server.abort();
+    Ok(())
+}

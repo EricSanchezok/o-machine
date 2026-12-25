@@ -180,6 +180,8 @@ export type DevicePreferences = {
 };
 export type AudioState = {
   level: number;
+  inputLevel?: number;
+  callGeneration?: string;
   muted: boolean;
   previewOwner?: string;
   recordingId?: string;
@@ -188,9 +190,11 @@ export type AudioState = {
   playing?: boolean;
   notice?: 'recognition' | 'playback';
   route: string;
+  routes: { id: string; name: string }[];
+};
+export type AudioEvent = AudioState & {
   interruptedRecording?: string;
   error?: string;
-  routes: { id: string; name: string }[];
 };
 export type SpeechState =
   'configured' | 'disabled' | 'missing_credential' | 'invalid_configuration';
