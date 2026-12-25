@@ -645,6 +645,7 @@ pub(crate) struct MockCerebellumConfig {
     pub(crate) step_requests: Arc<Mutex<Vec<Value>>>,
     pub(crate) step_headers: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
     pub(crate) reset_calls: Arc<Mutex<Vec<String>>>,
+    pub(crate) step_responses_completed: Arc<AtomicU64>,
     step_gate: Arc<Mutex<Option<BarrierGate>>>,
 }
 
@@ -677,6 +678,7 @@ impl Default for MockCerebellumConfig {
             step_requests: Arc::new(Mutex::new(Vec::new())),
             step_headers: Arc::new(Mutex::new(Vec::new())),
             reset_calls: Arc::new(Mutex::new(Vec::new())),
+            step_responses_completed: Arc::new(AtomicU64::new(0)),
             step_gate: Arc::new(Mutex::new(None)),
         }
     }
@@ -758,10 +760,19 @@ async fn handle_health(State(cfg): State<MockCerebellumConfig>) -> (StatusCode, 
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
+struct StepCompletionGuard(Arc<AtomicU64>);
+
+impl Drop for StepCompletionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
 async fn handle_djev(
     State(cfg): State<MockCerebellumConfig>,
     Json(payload): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    let _completed = StepCompletionGuard(Arc::clone(&cfg.step_responses_completed));
     cfg.step_requests.lock().await.push(payload.clone());
     wait_step_gate(&cfg).await;
     if let Some(err) = maybe_fail(&cfg) {

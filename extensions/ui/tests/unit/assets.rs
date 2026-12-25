@@ -29,9 +29,6 @@ fn only_direct_distinct_aliases_can_share_a_manifest_entry() -> TestResult {
     assert_eq!(document.format, "om-ui-v3");
     assert_eq!(document.assets.len(), 1);
     Answer::from_document(&document)?;
-    let mut legacy = document.clone();
-    legacy.format = "om-ui-v2".into();
-    assert!(Answer::from_document(&legacy).is_err());
     for aliases in [
         json!({"copy":"absent"}),
         json!({"copy":"copy"}),

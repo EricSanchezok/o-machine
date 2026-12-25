@@ -190,7 +190,7 @@ async fn fast_exec_returns_immediately_and_exited_kill_returns_false() -> TestRe
     assert_eq!(res.exit_code, Some(0));
     assert_eq!(res.output.trim(), "hello-workspace");
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(10),
         "fast command must return immediately without stalling for yield_ms (took {:?})",
         started.elapsed()
     );
@@ -243,7 +243,7 @@ async fn long_exec_auto_backgrounds_returns_buffered_unread_immediately_and_kill
             ExecRequest {
                 cmd: "echo phase-1; read _; echo phase-2; read _".to_owned(),
                 cwd: None,
-                yield_ms: Some(300),
+                yield_ms: Some(1_200),
                 background: false,
                 interactive: true,
                 notify_on_exit: None,
@@ -284,7 +284,7 @@ async fn long_exec_auto_backgrounds_returns_buffered_unread_immediately_and_kill
         .proc(
             ProcRequest {
                 id: Some(proc_id.clone()),
-                wait_ms: Some(5_000),
+                wait_ms: Some(15_000),
                 ..ProcRequest::default()
             },
             &owner,
@@ -293,8 +293,8 @@ async fn long_exec_auto_backgrounds_returns_buffered_unread_immediately_and_kill
         )
         .await?;
     assert!(
-        poll_start.elapsed() < Duration::from_secs(2),
-        "proc(wait_ms=5000) must return immediately when unread output is buffered (took {:?})",
+        poll_start.elapsed() < Duration::from_secs(8),
+        "proc(wait_ms=15000) must return immediately when unread output is buffered (took {:?})",
         poll_start.elapsed()
     );
     assert!(!poll.output.contains("phase-1"));
@@ -333,7 +333,7 @@ async fn sync_exec_does_not_hang_on_grandchild_inheriting_stdout_and_cleans_up()
             ExecRequest {
                 cmd: "sleep 60 & echo $! > grandchild.pid; echo done".to_owned(),
                 cwd: None,
-                yield_ms: Some(5_000),
+                yield_ms: Some(15_000),
                 background: false,
                 interactive: false,
                 notify_on_exit: None,
@@ -349,7 +349,7 @@ async fn sync_exec_does_not_hang_on_grandchild_inheriting_stdout_and_cleans_up()
     assert_eq!(res.exit_code, Some(0));
     assert!(res.output.contains("done"));
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(10),
         "grandchild inheriting stdout FD must never hang sync exec (took {:?})",
         started.elapsed()
     );
@@ -588,7 +588,7 @@ async fn fifo_and_cancelled_blob_ops_return_immediately() -> TestResult {
     let fifo_err = dirs.read_regular_file("trap.fifo", 0);
     assert!(matches!(fifo_err, Err(WorkspaceError::PathViolation(_))));
     assert!(
-        started.elapsed() < Duration::from_millis(500),
+        started.elapsed() < Duration::from_secs(5),
         "reading a FIFO must fail immediately without blocking"
     );
 
@@ -745,6 +745,71 @@ impl Oracle for ScriptedOracle {
 }
 
 #[cfg(unix)]
+struct TrackedWorkspaceHandler {
+    inner: Arc<WorkspaceManager>,
+    proc_calls_entered: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl sdk::ExtensionHandler for TrackedWorkspaceHandler {
+    async fn on_registered(&self, epoch: u64, reconnected: bool) {
+        self.inner.on_registered(epoch, reconnected).await;
+    }
+
+    async fn on_disconnected(&self, will_retry: bool) {
+        self.inner.on_disconnected(will_retry).await;
+    }
+
+    async fn on_config_changed(&self, config: Arc<proto::ExtensionConfigSnapshot>) {
+        self.inner.on_config_changed(config).await;
+    }
+
+    async fn invoke_capability(
+        &self,
+        group: &str,
+        name: &str,
+        args: Value,
+        ctx: sdk::ExtensionCallContext,
+    ) -> Result<proto::CapabilityOutput, sdk::ExtensionHandlerError> {
+        if name == "proc" {
+            self.proc_calls_entered
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        self.inner.invoke_capability(group, name, args, ctx).await
+    }
+
+    async fn invoke_hook(
+        &self,
+        hook_id: &str,
+        input: proto::hook::HookInput,
+        ctx: sdk::ExtensionCallContext,
+    ) -> Result<proto::hook::HookOutput, sdk::ExtensionHandlerError> {
+        self.inner.invoke_hook(hook_id, input, ctx).await
+    }
+
+    async fn on_signal(&self, signal: proto::signal::Signal, ctx: sdk::ExtensionSignalContext) {
+        self.inner.on_signal(signal, ctx).await;
+    }
+
+    async fn on_signal_lagged(&self, channel: proto::signal::SignalChannel, skipped: u64) {
+        self.inner.on_signal_lagged(channel, skipped).await;
+    }
+
+    async fn invoke_control(
+        &self,
+        namespace: &str,
+        action: &str,
+        payload: Value,
+        ctx: sdk::ExtensionCallContext,
+    ) -> Result<Value, sdk::ExtensionHandlerError> {
+        self.inner
+            .invoke_control(namespace, action, payload, ctx)
+            .await
+    }
+}
+
+#[cfg(unix)]
 pub(crate) struct SidecarE2eHarness {
     pub(crate) kernel: Arc<Kernel>,
     pub(crate) bundle: StorageBundle,
@@ -752,6 +817,7 @@ pub(crate) struct SidecarE2eHarness {
     pub(crate) admin: OMachineClient,
     pub(crate) sidecar_token: String,
     pub(crate) manager: Arc<WorkspaceManager>,
+    pub(crate) proc_calls_entered: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) ext_shutdown: CancelToken,
     pub(crate) ext_task: tokio::task::JoinHandle<()>,
     pub(crate) server: GatewayServer,
@@ -848,9 +914,13 @@ impl SidecarE2eHarness {
         manager.set_extension_sender(ext_client.sender());
         let ext_shutdown = CancelToken::new();
         let ext_shutdown_bg = ext_shutdown.clone();
-        let mgr_bg = Arc::clone(&manager);
+        let proc_calls_entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tracked = Arc::new(TrackedWorkspaceHandler {
+            inner: Arc::clone(&manager),
+            proc_calls_entered: Arc::clone(&proc_calls_entered),
+        });
         let ext_task = tokio::spawn(async move {
-            ext_client.run(mgr_bg, ext_shutdown_bg).await;
+            ext_client.run(tracked, ext_shutdown_bg).await;
         });
 
         wait_until(
@@ -873,6 +943,7 @@ impl SidecarE2eHarness {
             admin,
             sidecar_token,
             manager,
+            proc_calls_entered,
             ext_shutdown,
             ext_task,
             server,

@@ -641,11 +641,13 @@ impl SchedulerEngine {
 
         engine.refresh_awareness_cache().await;
 
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let runner = Arc::clone(&engine);
         let handle = tokio::spawn(async move {
-            runner.run_loop().await;
+            runner.run_loop(started_tx).await;
         });
         *engine.worker_handle.lock().await = Some(handle);
+        let _ = started_rx.await;
         Ok(engine)
     }
 
@@ -1565,8 +1567,9 @@ impl SchedulerEngine {
     }
 
     /// Background event-driven timer loop sleeping strictly until the earliest due job.
-    async fn run_loop(self: Arc<Self>) {
+    async fn run_loop(self: Arc<Self>, started_tx: tokio::sync::oneshot::Sender<()>) {
         let mut connected_rx = self.connected_tx.subscribe();
+        let _ = started_tx.send(());
         loop {
             if self.cancel.is_cancelled() {
                 break;

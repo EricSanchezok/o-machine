@@ -20,7 +20,6 @@ use proto::{BotId, SourceId, signal::Signal, store::BotStatus};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -347,24 +346,27 @@ async fn loopback_relay_transport_bypasses_unreachable_http_proxy() -> TestResul
     });
 
     let exe = std::env::current_exe()?;
-    let output = tokio::task::spawn_blocking(move || {
-        Command::new(exe)
-            .args([
-                "--exact",
-                "resilience::loopback_proxy_bypass_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("HTTP_PROXY", &proxy_origin)
-            .env("http_proxy", &proxy_origin)
-            .env("ALL_PROXY", &proxy_origin)
-            .env("all_proxy", &proxy_origin)
-            .env_remove("NO_PROXY")
-            .env_remove("no_proxy")
-            .env("ROAMIE_TEST_RELAY_ORIGIN", &relay_origin)
-            .output()
-    })
-    .await??;
+    let child = tokio::process::Command::new(exe)
+        .args([
+            "--exact",
+            "resilience::loopback_proxy_bypass_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("HTTP_PROXY", &proxy_origin)
+        .env("http_proxy", &proxy_origin)
+        .env("ALL_PROXY", &proxy_origin)
+        .env("all_proxy", &proxy_origin)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env("ROAMIE_TEST_RELAY_ORIGIN", &relay_origin)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .map_err(|_| "loopback_proxy_bypass_child timed out after 30s")??;
 
     proxy_task.abort();
     relay_task.abort();

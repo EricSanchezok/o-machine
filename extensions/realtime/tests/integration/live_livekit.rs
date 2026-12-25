@@ -61,6 +61,7 @@ fn live_config_from_env() -> Option<(RealtimeRuntimeConfig, String, String)> {
 }
 
 #[tokio::test]
+#[ignore = "requires OMACHINE_REALTIME_LIVE_URL"]
 async fn live_docker_livekit_full_control_plane_and_reconciler_e2e() -> TestResult {
     let Some((cfg, api_key, api_secret)) = live_config_from_env() else {
         eprintln!(

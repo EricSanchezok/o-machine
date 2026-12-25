@@ -95,6 +95,8 @@ fn always_quiet_window_around(now: i64) -> Result<(String, String), Box<dyn Erro
 struct ReconcileTrackingHandler {
     inner: Arc<SchedulerManager>,
     reconciled: Arc<AtomicBool>,
+    fg_turn_finished_count: Arc<AtomicUsize>,
+    handled_custom_signals: Arc<tokio::sync::Mutex<Vec<String>>>,
 }
 
 #[async_trait]
@@ -133,7 +135,24 @@ impl ExtensionHandler for ReconcileTrackingHandler {
     }
 
     async fn on_signal(&self, signal: Signal, ctx: ExtensionSignalContext) {
+        let is_fg_turn_finished = matches!(
+            signal,
+            Signal::TurnFinished {
+                actor: proto::Actor::Foreground,
+                ..
+            }
+        );
+        let custom_name = match &signal {
+            Signal::Custom(custom) => Some(custom.name.clone()),
+            _ => None,
+        };
         self.inner.on_signal(signal, ctx).await;
+        if is_fg_turn_finished {
+            self.fg_turn_finished_count.fetch_add(1, Ordering::Release);
+        }
+        if let Some(name) = custom_name {
+            self.handled_custom_signals.lock().await.push(name);
+        }
     }
 
     async fn on_signal_lagged(&self, channel: SignalChannel, skipped: u64) {
@@ -362,6 +381,8 @@ struct SchedulerHarness {
     ext_source: SourceId,
     store: Arc<SqliteSchedulerStore>,
     manager: Arc<SchedulerManager>,
+    fg_turn_finished_count: Arc<AtomicUsize>,
+    handled_custom_signals: Arc<tokio::sync::Mutex<Vec<String>>>,
     ext_shutdown: CancelToken,
     ext_task: tokio::task::JoinHandle<()>,
     server: GatewayServer,
@@ -464,9 +485,13 @@ impl SchedulerHarness {
         let ext_shutdown = CancelToken::new();
         let shutdown_bg = ext_shutdown.clone();
         let reconciled = Arc::new(AtomicBool::new(false));
+        let fg_turn_finished_count = Arc::new(AtomicUsize::new(0));
+        let handled_custom_signals = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let tracked_handler = Arc::new(ReconcileTrackingHandler {
             inner: Arc::clone(&manager),
             reconciled: Arc::clone(&reconciled),
+            fg_turn_finished_count: Arc::clone(&fg_turn_finished_count),
+            handled_custom_signals: Arc::clone(&handled_custom_signals),
         });
         let ext_task = tokio::spawn(async move {
             ext_client.run(tracked_handler, shutdown_bg).await;
@@ -496,11 +521,34 @@ impl SchedulerHarness {
             ext_source,
             store,
             manager,
+            fg_turn_finished_count,
+            handled_custom_signals,
             ext_shutdown,
             ext_task,
             server,
             server_task,
         })
+    }
+
+    async fn sync_custom_signals(&self, marker: &str) -> TestResult {
+        self.admin
+            .signals()
+            .emit(&proto::signal::SignalEmitRequest::new(marker, json!({})))
+            .await?;
+        wait_until(
+            Duration::from_secs(10),
+            "scheduler custom signal barrier",
+            || async {
+                let seen = self
+                    .handled_custom_signals
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|name| name == marker);
+                Ok(seen.then_some(()))
+            },
+        )
+        .await
     }
 
     fn fg_tool(&self, name: &str) -> String {
@@ -605,7 +653,8 @@ async fn scenario_1_foreground_at_cron_zone3a_title_only_and_idempotency() -> Te
     };
     let h = SchedulerHarness::start(tmp.path(), cfg, vec![], vec![]).await?;
 
-    // Turn 1: Foreground calls `ext_scheduler_jobs__create` for both an `at` (1s) and `cron` job.
+    // Turn 1: Foreground calls `ext_scheduler_jobs__create` for both an `at` (60s so it never
+    // races the awareness check) and `cron` job.
     h.oracle.push_turn(vec![
         CapabilityCall::new(
             "c1",
@@ -613,7 +662,7 @@ async fn scenario_1_foreground_at_cron_zone3a_title_only_and_idempotency() -> Te
             json!({
                 "title": "Hydrate reminder",
                 "key": "hydrate",
-                "after_secs": 1,
+                "after_secs": 60,
                 "prompt": "SECRET_PROMPT_DO_NOT_LEAK_IN_ZONE3A: drink water"
             }),
         ),
@@ -670,7 +719,32 @@ async fn scenario_1_foreground_at_cron_zone3a_title_only_and_idempotency() -> Te
         .await?;
     let _ = h.wait_fg_turns(3).await?;
 
-    // Wait for the 1s `at` reminder to fire onto Foreground.
+    let check_seen = h.oracle.take_seen();
+    let check_turn_all = format!("{}\n{}", check_seen[0].0, check_seen[0].1);
+    assert!(check_turn_all.contains("<scheduler_context>"));
+    assert!(check_turn_all.contains("Hydrate reminder"));
+    assert!(check_turn_all.contains("Weekday morning brief"));
+    assert!(
+        !check_turn_all.contains("SECRET_PROMPT_DO_NOT_LEAK_IN_ZONE3A")
+            && !check_turn_all.contains("ANOTHER_SECRET_CRON_PROMPT"),
+        "Zone 3A must NEVER leak job.target.prompt"
+    );
+
+    // Reschedule `hydrate` to 1s now that the awareness check is complete, and wait for it
+    // to fire automatically onto Foreground.
+    h.oracle.push_turn(Vec::new());
+    let _ = h
+        .admin
+        .scheduler_job_update(&JobUpdateRequest {
+            key: Some("hydrate".to_owned()),
+            trigger: Some(TriggerInput::At {
+                at: None,
+                after_secs: Some(1),
+            }),
+            ..JobUpdateRequest::default()
+        })
+        .await?;
+
     let run = wait_until(
         Duration::from_secs(10),
         "1s `at` job to fire automatically",
@@ -690,14 +764,6 @@ async fn scenario_1_foreground_at_cron_zone3a_title_only_and_idempotency() -> Te
 
     let _ = h.wait_fg_turns(4).await?;
     let seen = h.oracle.take_seen();
-    let check_turn_all = format!("{}\n{}", seen[0].0, seen[0].1);
-    assert!(check_turn_all.contains("<scheduler_context>"));
-    assert!(check_turn_all.contains("Weekday morning brief"));
-    assert!(
-        !check_turn_all.contains("ANOTHER_SECRET_CRON_PROMPT"),
-        "Zone 3A must NEVER leak job.target.prompt"
-    );
-
     let fired_found = seen.iter().any(|(_, user, _)| {
         user.contains("[Scheduler Trigger Fired]")
             && user.contains("<scheduled_task>")
@@ -762,7 +828,8 @@ async fn scenario_2_bot_self_wake_direct_talk_replacement_acl_and_close_reaping(
         )
         .await?;
 
-    // Turn 1 on Bot: tries forbidden `ext_scheduler_jobs__list` (rejected!) + valid `ext_scheduler_wake__set(1s)`.
+    // Queue BOTH Turn 1 (b0/b1 + end) AND the automated 1s wakeup turn (b2/b3/b4 + end)
+    // before talking to the Bot so CI pauses can never fire the 1s wake before b2..b4 are queued.
     h.oracle.push_turn(vec![
         CapabilityCall::new("b0", h.fg_tool(TOOL_JOBS_LIST), json!({})),
         CapabilityCall::new(
@@ -776,34 +843,6 @@ async fn scenario_2_bot_self_wake_direct_talk_replacement_acl_and_close_reaping(
         ),
     ]);
     h.oracle.push_turn(Vec::new()); // End Bot turn 1 -> sleeps Idle
-
-    h.kernel
-        .bots()
-        .talk(
-            &BotSender::Agent(Caller::Foreground),
-            &bot.id,
-            vec![Part::text("Start monitoring training")],
-            Priority::Normal,
-            None,
-        )
-        .await?;
-
-    let evs1 = h.wait_bot_idle(&bot.id, 2).await?;
-    let (err0, out0) = find_cap_result(&evs1, "b0").ok_or("missing b0 result")?;
-    assert!(
-        err0 && out0.starts_with("[unauthorized]"),
-        "Bot must receive [unauthorized] on ext_scheduler_jobs__list: {out0}"
-    );
-    let (err1, out1) = find_cap_result(&evs1, "b1").ok_or("missing b1 result")?;
-    assert!(!err1, "wake__set failed: {out1}");
-
-    // Verify Bot sees `ext_scheduler_wake__*` and NEVER `ext_scheduler_jobs__*`.
-    let seen1 = h.oracle.take_seen();
-    assert!(seen1[0].2.contains(&h.bot_tool(TOOL_WAKE_SET)));
-    assert!(!seen1[0].2.contains(&h.fg_tool(TOOL_JOBS_CREATE)));
-
-    // Wait for direct `bot.talk` wakeup (zero Foreground turns!) and sequentially reschedule
-    // `Wake A` -> replace with `Wake B replacement` -> `wake__list`.
     h.oracle.push_turn(vec![CapabilityCall::new(
         "b2",
         h.bot_tool(TOOL_WAKE_SET),
@@ -821,10 +860,33 @@ async fn scenario_2_bot_self_wake_direct_talk_replacement_acl_and_close_reaping(
     )]);
     h.oracle.push_turn(Vec::new());
 
+    h.kernel
+        .bots()
+        .talk(
+            &BotSender::Agent(Caller::Foreground),
+            &bot.id,
+            vec![Part::text("Start monitoring training")],
+            Priority::Normal,
+            None,
+        )
+        .await?;
+
     let evs2 = h.wait_bot_idle(&bot.id, 6).await?;
-    let seen2 = h.oracle.take_seen();
+    let (err0, out0) = find_cap_result(&evs2, "b0").ok_or("missing b0 result")?;
     assert!(
-        seen2.iter().any(|(_, u, _)| {
+        err0 && out0.starts_with("[unauthorized]"),
+        "Bot must receive [unauthorized] on ext_scheduler_jobs__list: {out0}"
+    );
+    let (err1, out1) = find_cap_result(&evs2, "b1").ok_or("missing b1 result")?;
+    assert!(!err1, "wake__set failed: {out1}");
+
+    // Verify Bot sees `ext_scheduler_wake__*` and NEVER `ext_scheduler_jobs__*`,
+    // and wakes directly via `bot.talk` (zero Foreground turns!).
+    let seen = h.oracle.take_seen();
+    assert!(seen[0].2.contains(&h.bot_tool(TOOL_WAKE_SET)));
+    assert!(!seen[0].2.contains(&h.fg_tool(TOOL_JOBS_CREATE)));
+    assert!(
+        seen.iter().any(|(_, u, _)| {
             u.contains("[Scheduler Wakeup — Automated Timer]")
                 && u.contains("Inspect epoch 3 loss")
                 && u.contains("talk(to: \"foreground\", text:")
@@ -2455,22 +2517,26 @@ async fn scenario_12_hardening_timezone_flag_startup_gate_and_first_boot_idle_cu
         },
     )
     .await?;
-    // Even an explicit config snapshot (which signals `wake_notify`) must not dispatch due jobs
-    // before `on_registered` reconciliation completes.
+    // `SchedulerManager::spawn` awaits run_loop startup; apply two config snapshots (signaling
+    // `wake_notify` and executing serialized SQLite roundtrips) before cleanly joining run_loop.
     let mut gate_vals = BTreeMap::new();
     gate_vals.insert("heartbeat_enabled".to_owned(), json!(false));
-    gate_mgr
-        .on_config_changed(Arc::new(ExtensionConfigSnapshot {
-            extension_id: "scheduler".to_owned(),
-            schema_version: 1,
-            revision: 1,
-            values: gate_vals,
-            secrets: BTreeMap::new(),
-        }))
-        .await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
+    for rev in 1..=2 {
+        gate_mgr
+            .on_config_changed(Arc::new(ExtensionConfigSnapshot {
+                extension_id: "scheduler".to_owned(),
+                schema_version: 1,
+                revision: rev,
+                values: gate_vals.clone(),
+                secrets: BTreeMap::new(),
+            }))
+            .await;
     }
+    let stored_before_shutdown = gate_store
+        .get_job("job_gate_due_01")
+        .await?
+        .ok_or("expected seeded gate job")?;
+    assert_eq!(stored_before_shutdown.run_count, 0);
     gate_mgr.shutdown().await;
     drop(gate_mgr);
     let pre_runs = gate_store.list_runs(&RunListRequest::default()).await?;
@@ -3755,6 +3821,7 @@ async fn scenario_16_human_activity_isolation_concurrent_fg_turns_and_error_reco
         })
         .await?;
     let seen_before_conc = h.oracle.seen_count();
+    let fg_finished_before = h.fg_turn_finished_count.load(Ordering::Acquire);
     h.oracle.push_turn(Vec::new()); // completes the concurrent scheduler turn
     let _ = h
         .admin
@@ -3768,7 +3835,20 @@ async fn scenario_16_human_activity_isolation_concurrent_fg_turns_and_error_reco
         .await?;
     // Turn 1 = Bot report, Turn 2 = concurrent scheduler ping (human turn is still holding).
     let _ = h.wait_fg_turns(2).await?;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Synchronize deterministically on SchedulerManager finishing TurnFinished + a FIFO signal barrier.
+    wait_until(
+        Duration::from_secs(10),
+        "scheduler on_signal to process concurrent TurnFinished",
+        || async {
+            Ok(
+                (h.fg_turn_finished_count.load(Ordering::Acquire) > fg_finished_before)
+                    .then_some(()),
+            )
+        },
+    )
+    .await?;
+    h.sync_custom_signals("scenario16.after_concurrent_turn")
+        .await?;
     let seen_after_conc = h.oracle.seen_snapshot();
     let conc_zone3a = &seen_after_conc
         .get(seen_before_conc)
@@ -3946,7 +4026,39 @@ async fn scenario_17_disconnect_gate_update_edges_calendar_phase_and_paused_bot_
     offline_job.quiet_policy = None;
     offline_job.misfire_policy = MisfirePolicy::RunOnce;
     h.store.upsert_job(offline_job, None).await?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Actively nudge `wake_notify` and complete a live control RPC roundtrip while disconnected
+    // instead of sleeping blindly, proving `run_loop` ignores wakeups until reconnect.
+    let dc_nudge = h
+        .admin
+        .scheduler_job_create(&JobCreateRequest {
+            title: "Offline gate nudge".to_owned(),
+            trigger: TriggerInput::At {
+                at: None,
+                after_secs: Some(3600),
+            },
+            target: TargetSpec::Signal {
+                slug: "offline_gate_nudge".to_owned(),
+                data: json!({}),
+            },
+            key: Some("offline-gate-nudge".to_owned()),
+            priority: None,
+            quiet_policy: None,
+            overlap_policy: None,
+            misfire_policy: None,
+            tags: vec![],
+            metadata: Map::new(),
+            max_runs: None,
+            expires_at: None,
+        })
+        .await?;
+    let _ = h
+        .admin
+        .scheduler_job_cancel(&JobCancelRequest {
+            job_id: Some(dc_nudge.job.id),
+            ..JobCancelRequest::default()
+        })
+        .await?;
+    let _ = h.admin.scheduler_status().await?;
     let during_dc = h
         .store
         .get_job("job_offline_gate")
@@ -4506,7 +4618,7 @@ async fn scenario_18_review_regressions_coalesce_leak_source_matching_and_expire
         })
         .await?;
     let post_barge_got = wait_until(
-        Duration::from_secs(6),
+        Duration::from_secs(10),
         "post-barge Skip job to dispatch cleanly (no 15s pending_submits leak)",
         || async {
             let got = h

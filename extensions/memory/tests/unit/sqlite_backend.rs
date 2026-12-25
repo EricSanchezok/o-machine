@@ -1424,6 +1424,7 @@ async fn list_bank_names_stays_synchronized_across_writes_and_reopen() -> TestRe
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn health_check_opens_read_only_and_never_recreates_unlinked_db_file() -> TestResult {
     let dir = tempdir()?;

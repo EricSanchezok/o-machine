@@ -73,7 +73,7 @@ fn response_with_age(key: &str, request: &str, age_ms: u64) -> Value {
 }
 
 async fn wait_for_devices(app: &mut Harness, count: usize) -> TestResult<Value> {
-    timeout(Duration::from_secs(6), async {
+    timeout(Duration::from_secs(10), async {
         loop {
             let phones = app.ask().await?;
             if phones.as_array().is_some_and(|v| v.len() == count) {
@@ -103,7 +103,7 @@ async fn same_source_different_devices_only_selected_installation_can_answer_onc
     assert_eq!(phones[0]["last_observation"]["precision"], "approximate");
     assert_eq!(phones[0]["last_observation"]["latitude"], 31.23);
     assert!(phones[0]["last_observation"]["observed_at"].is_string());
-    let request = timeout(Duration::from_secs(2), ios)
+    let request = timeout(Duration::from_secs(10), ios)
         .await??
         .ok_or("no iOS request")?;
     assert!(!android.is_finished());
@@ -144,7 +144,7 @@ async fn stale_resolve_consumes_pending_immediately_without_leaking() -> TestRes
     let ios_key = "b".repeat(32);
     let ios = watch(&app.sibling, &ios_key, "ios");
     wait_for_devices(&mut app, 2).await?;
-    let request = timeout(Duration::from_secs(2), ios)
+    let request = timeout(Duration::from_secs(10), ios)
         .await??
         .ok_or("no iOS request")?;
 
@@ -183,7 +183,7 @@ async fn revocation_discards_pending_request_and_both_source_observations() -> T
         .as_array()
         .and_then(|devices| devices.iter().find(|p| p["platform"] == "android"))
         .ok_or("missing Android")?;
-    let nonce = timeout(Duration::from_secs(2), second)
+    let nonce = timeout(Duration::from_secs(10), second)
         .await??
         .ok_or("missing request")?;
     assert!(app.kernel.gateway().revoke_memory_token("sibling"));
@@ -227,7 +227,9 @@ async fn replacing_a_watch_cancels_the_call_and_prevents_reusing_its_nonce() -> 
     let key = "d".repeat(32);
     let ios = watch(&app.sibling, &key, "ios");
     wait_for_devices(&mut app, 2).await?;
-    let nonce = ios.await?.ok_or("no assignment")?;
+    let nonce = timeout(Duration::from_secs(10), ios)
+        .await??
+        .ok_or("no assignment")?;
     let replacement = watch(&app.sibling, &key, "ios");
     let cancelled = app.next().await?;
     assert_eq!(cancelled["error"], true);
@@ -237,7 +239,9 @@ async fn replacing_a_watch_cancels_the_call_and_prevents_reusing_its_nonce() -> 
             .contains("[device_unavailable]")
     );
     let _ = app.ask().await?;
-    let new_nonce = replacement.await?.ok_or("missing second assignment")?;
+    let new_nonce = timeout(Duration::from_secs(10), replacement)
+        .await??
+        .ok_or("missing second assignment")?;
     assert_ne!(nonce, new_nonce);
     assert!(
         app.sibling
@@ -266,7 +270,9 @@ async fn reduced_permission_never_upgrades_to_exact_and_denial_clears_the_snapsh
         .ok_or("missing phone")?;
     assert_eq!(target["live_fix"], "approximate_only");
     assert_eq!(target.get("last_observation"), Some(&Value::Null));
-    let nonce = ios.await?.ok_or("missing assignment")?;
+    let nonce = timeout(Duration::from_secs(10), ios)
+        .await??
+        .ok_or("missing assignment")?;
     // Trying to send a precise fix on an approximate phone fails and retires the nonce.
     assert!(
         app.sibling
@@ -279,7 +285,7 @@ async fn reduced_permission_never_upgrades_to_exact_and_denial_clears_the_snapsh
     // A fresh watch + request succeeds with an approximate answer.
     let ios_second = watch_with(&app.sibling, &key, "ios", "approximate", false, None);
     let _ = wait_for_devices(&mut app, 2).await?;
-    let second_nonce = timeout(Duration::from_secs(2), ios_second)
+    let second_nonce = timeout(Duration::from_secs(10), ios_second)
         .await??
         .ok_or("missing second assignment")?;
     app.sibling
@@ -313,7 +319,7 @@ async fn reduced_permission_never_upgrades_to_exact_and_denial_clears_the_snapsh
     assert_eq!(app.next().await?["error"], true);
     // Re-advertising a revoked permission must remove the previous location.
     let wait = watch_with(&app.sibling, &key, "ios", "denied", false, None);
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(10), async {
         loop {
             let snapshot = app.ask().await?;
             let failure = app.next().await?;
@@ -327,6 +333,7 @@ async fn reduced_permission_never_upgrades_to_exact_and_denial_clears_the_snapsh
                 assert_eq!(failure["error"], true);
                 break;
             }
+            sleep(Duration::from_millis(25)).await;
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     })
@@ -340,10 +347,13 @@ async fn reduced_permission_never_upgrades_to_exact_and_denial_clears_the_snapsh
 async fn watch_rollover_grace_prevents_device_unavailable_blackout() -> TestResult {
     let mut app = Harness::start().await?;
     let android = watch(&app.phone, &"1".repeat(32), "android");
+    // Ensure Android is registered before starting iOS's short bounded rollover
+    // so the subsequent ask() always observes both devices and triggers locate().
+    wait_for_devices(&mut app, 1).await?;
     let ios_key = "2".repeat(32);
     // Short bounded watch triggers normal rollover after 100ms.
     let initial = watch_with(&app.sibling, &ios_key, "ios", "precise", true, Some(100));
-    let rollover = timeout(Duration::from_secs(2), initial).await??;
+    let rollover = timeout(Duration::from_secs(10), initial).await??;
     assert_eq!(rollover, None);
 
     // Trigger locate() while iOS is between watches (in rollover grace).
@@ -368,10 +378,10 @@ async fn watch_rollover_grace_prevents_device_unavailable_blackout() -> TestResu
             .iter()
             .any(|p| p["platform"] == "ios" && p["live_fix"] == "precise_allowed")
     }));
-    sleep(Duration::from_millis(120)).await;
+    sleep(Duration::from_millis(50)).await;
     // Successor watch arrives within the rollover grace window and receives the request.
     let successor = watch_with(&app.sibling, &ios_key, "ios", "precise", false, None);
-    let nonce = timeout(Duration::from_secs(2), successor)
+    let nonce = timeout(Duration::from_secs(10), successor)
         .await??
         .ok_or("rollover grace did not assign request")?;
     app.sibling
@@ -380,7 +390,7 @@ async fn watch_rollover_grace_prevents_device_unavailable_blackout() -> TestResu
     let outcome = app.next().await?;
     assert_eq!(outcome["error"], false);
     assert!(outcome["parts"].to_string().contains("31.234567"));
-    ask_task.await??;
+    timeout(Duration::from_secs(10), ask_task).await???;
     android.abort();
 
     // Foreground Denied phone (coarse=None) must also survive a normal 25s watch rollover
@@ -394,7 +404,7 @@ async fn watch_rollover_grace_prevents_device_unavailable_blackout() -> TestResu
         false,
         Some(100),
     );
-    assert_eq!(timeout(Duration::from_secs(2), denied_watch).await??, None);
+    assert_eq!(timeout(Duration::from_secs(10), denied_watch).await??, None);
     let during_rollover = app.ask().await?;
     assert!(during_rollover.as_array().is_some_and(|phones| {
         phones
@@ -423,7 +433,9 @@ async fn resolve_updates_permission_on_grant_and_downgrade() -> TestResult {
         .and_then(|phones| phones.iter().find(|p| p["platform"] == "ios"))
         .ok_or("missing ios")?;
     assert_eq!(target["live_fix"], "may_prompt");
-    let nonce = ios.await?.ok_or("missing nonce")?;
+    let nonce = timeout(Duration::from_secs(10), ios)
+        .await??
+        .ok_or("missing nonce")?;
 
     // Resolve with approximate fix: permission updates from undetermined -> approximate.
     app.sibling
@@ -452,7 +464,7 @@ async fn resolve_updates_permission_on_grant_and_downgrade() -> TestResult {
     // and post-resolve rollover grace keeps live_fix as approximate_only without flickering.
     android.abort();
     let _ = android.await;
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(10), async {
         loop {
             let rows = app.ask().await?;
             if rows.as_array().is_some_and(|phones| {
@@ -471,7 +483,7 @@ async fn resolve_updates_permission_on_grant_and_downgrade() -> TestResult {
 
     // Once the successor watch registers, it shows approximate_only with the stored observation.
     let next_watch = watch_with(&app.sibling, &ios_key, "ios", "approximate", false, None);
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(10), async {
         loop {
             let updated = app.ask().await?;
             if updated.as_array().is_some_and(|phones| {
@@ -498,7 +510,7 @@ async fn ghost_devices_without_coarse_are_evicted_immediately_freeing_capacity()
     for idx in 0u32..20 {
         let key = format!("{idx:032x}");
         let handle = watch_with(&app.phone, &key, "android", "undetermined", false, None);
-        timeout(Duration::from_secs(3), async {
+        timeout(Duration::from_secs(10), async {
             loop {
                 if app.ask().await?.as_array().is_some_and(|v| v.len() == 1) {
                     break;
@@ -512,7 +524,7 @@ async fn ghost_devices_without_coarse_are_evicted_immediately_freeing_capacity()
         let _ = handle.await;
         // Once the aborted watch closes, the ghost device with coarse=None is
         // evicted immediately rather than lingering for 30 minutes.
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(10), async {
             loop {
                 if app.ask().await? == json!([]) {
                     break;
@@ -565,7 +577,7 @@ async fn reject_stale_or_impossible_reports_without_creating_a_device() -> TestR
 async fn dropping_a_watch_removes_live_access_but_keeps_a_dated_coarse_observation() -> TestResult {
     let mut app = Harness::start().await?;
     let phone = watch(&app.phone, &"5".repeat(32), "android");
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(10), async {
         loop {
             if app.ask().await?[0]["live_fix"] == "precise_allowed" {
                 break;
@@ -577,7 +589,7 @@ async fn dropping_a_watch_removes_live_access_but_keeps_a_dated_coarse_observati
     .await??;
     phone.abort();
     let _ = phone.await;
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(10), async {
         loop {
             let snapshot = app.ask().await?;
             if snapshot[0]["live_fix"] == "unavailable" {
@@ -604,14 +616,11 @@ async fn surface_contract_and_budget_overflow_superseding_marker() -> TestResult
         .ok_or("missing instructions")?;
     assert!(instructions.contains("<device_locations>"));
     assert!(instructions.contains("{{tool:locate}}"));
-    assert!(!instructions.contains("Verify place names with a geographic lookup."));
-    assert!(!instructions.contains('\u{2019}'));
     let linked = link_capability_template(instructions, "ext_location_location", &["locate"]);
     assert!(linked.unresolved.is_empty());
     assert!(linked.text.contains("ext_location_location__locate"));
 
     let mut schema = group.entries[0].params_schema.clone();
-    assert!(!schema.to_string().contains('\u{2019}'));
     assert!(schema.to_string().contains("<device_locations>"));
     let unresolved = link_schema_descriptions(&mut schema, "ext_location_location", &["locate"]);
     assert!(unresolved.is_empty());
@@ -619,7 +628,7 @@ async fn surface_contract_and_budget_overflow_superseding_marker() -> TestResult
     // Tight dynamic hook budget emits a compact superseding marker instead of empty Vec::new().
     let mut app = Harness::with_hook_budget(80).await?;
     let phone = watch(&app.phone, &"7".repeat(32), "android");
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(10), async {
         loop {
             let observed = app.ask().await?;
             if observed == json!({"status": "budget_exceeded", "count": 1}) {

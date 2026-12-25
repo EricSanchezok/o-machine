@@ -652,15 +652,24 @@ async fn pinchtab_trusted_cidrs_parse_host_port_rules_and_startup_timeout_kills_
     let pid_file = hang_bin.with_extension("pid");
     std::fs::write(
         &hang_bin,
-        "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 60\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--warmup\" ]; then exit 0; fi\necho $$ > \"$0.pid.tmp\" && mv \"$0.pid.tmp\" \"$0.pid\"\nexec sleep 60\n",
     )?;
     std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755))?;
+    // Pre-execute once outside the startup timeout budget so macOS EndpointSecurity/syspolicyd
+    // first-exec scanning of freshly written scripts cannot burn the 1s startup_timeout window.
+    let warmup = std::process::Command::new(&hang_bin)
+        .arg("--warmup")
+        .status()?;
+    assert!(
+        warmup.success(),
+        "warmup invocation of fake-pinchtab-hang failed"
+    );
 
     let mut hang_cfg = BrowserConfig::new(tmp_hang.path().join("data"));
     hang_cfg.pinchtab_bin = hang_bin;
-    // Allow the same launch budget as the other shell fixtures. On macOS
-    // concurrent script launches can take seconds before the first command.
-    hang_cfg.startup_timeout = Some(Duration::from_secs(5));
+    // Keep the wedged startup timeout short (1s) while waiting atomically on `.pid` creation
+    // so we prove wedged-child cleanup without adding a 5s unconditional stall per run.
+    hang_cfg.startup_timeout = Some(Duration::from_secs(1));
 
     let Err(err) = BrowserManager::start(hang_cfg, None).await else {
         return Err("expected wedged pinchtab startup to fail with timeout".into());

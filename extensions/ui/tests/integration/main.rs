@@ -197,7 +197,7 @@ async fn a_file_based_answer_survives_disconnect_and_rejects_a_replayed_change()
             assert_eq!(result?.view.revision, "0");
         },
         _ = &mut waiting => return Err("concurrent write to the same occurrence".into()),
-        () = tokio::time::sleep(std::time::Duration::from_secs(2)) => return Err("session-wide write lock".into()),
+        () = tokio::time::sleep(std::time::Duration::from_secs(5)) => return Err("session-wide write lock".into()),
     }
     drop(initial);
     let updated = waiting.await?;

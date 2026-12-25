@@ -169,7 +169,7 @@ impl StalledProvider {
 
     async fn pull(&self, payload: Value) -> TestResult<Value> {
         Ok(timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             self.service.handle_control(
                 "lab",
                 SYNTHESIZE_NEXT,
@@ -272,9 +272,23 @@ async fn abandoned_streams_release_quota_without_another_pull() -> TestResult {
     assert!(fixture.pull(request(3, 0, 5)).await.is_err());
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(5)).await;
-    tokio::task::yield_now().await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     tokio::time::resume();
-    assert_eq!(fixture.pull(request(4, 0, 5)).await?["more"], true);
+    let replacement = timeout(Duration::from_secs(5), async {
+        loop {
+            match fixture.pull(request(4, 0, 5)).await {
+                Ok(value) => return TestResult::Ok(value),
+                Err(err) if err.to_string() == "temporarily_unavailable" => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    })
+    .await??;
+    assert_eq!(replacement["more"], true);
     assert!(fixture.pull(request(1, 1, 5)).await.is_err());
     Ok(())
 }

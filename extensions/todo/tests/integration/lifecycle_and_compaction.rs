@@ -260,7 +260,7 @@ async fn end_to_end_compaction_survival_paused_idle_auto_archive_signals_and_con
     // Verify both todo.list.changed and todo.list.archived decode into typed SignalBus DTOs.
     let mut saw_changed_with_list = false;
     let mut saw_archived = false;
-    let sig_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let sig_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < sig_deadline && !(saw_changed_with_list && saw_archived) {
         if let Ok(Some(Ok(SignalServerFrame::Signal {
             signal: Signal::Custom(custom),

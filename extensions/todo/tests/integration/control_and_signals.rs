@@ -171,7 +171,7 @@ async fn control_plane_writes_cas_batch_list_and_typed_blocked_signal() -> TestR
     // 5. Typed `TodoListChangedSignal` reflects `has_blocked == true`, `changed_item_ids == [1]`,
     //    `updated_by == "control:cli:admin"`, and embedded `list`.
     let mut saw_blocked_signal = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline && !saw_blocked_signal {
         if let Ok(Some(Ok(SignalServerFrame::Signal {
             signal: Signal::Custom(custom),

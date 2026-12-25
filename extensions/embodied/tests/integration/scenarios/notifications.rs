@@ -290,16 +290,16 @@ async fn sideband_brain_activity_telemetry_coalescing_scrubbing_and_isolation() 
 }
 
 /// Scenario 39: Per-alert additive `cooldown_secs` override on `BodyEvent::Alert`:
-/// - Alerts omitting `cooldown_secs` retain `runtime_config.escalation_cooldown_secs` (15s default),
+/// - Alerts omitting `cooldown_secs` retain `runtime_config.escalation_cooldown_secs` (30s global),
 ///   throttling rapid repeating sensor alerts (`low_health_danger`).
-/// - Discrete alerts specifying `cooldown_secs: Some(1)` wake the Bot on consecutive turns `< 15s`
-///   apart while still throttling sub-second duplicates within the 1s floor.
+/// - Discrete alerts specifying `cooldown_secs: Some(2)` wake the Bot on consecutive turns `< 30s`
+///   apart while still throttling immediate duplicates within the 2s floor.
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn scenario_39_alert_per_event_cooldown_override() -> TestResult {
     let tmp = tempdir()?;
     let cfg = EmbodiedRuntimeConfig {
-        escalation_cooldown_secs: 15,
+        escalation_cooldown_secs: 30,
         ..EmbodiedRuntimeConfig::default()
     };
     let harness = EmbodiedHarness::start(tmp.path(), cfg).await?;
@@ -370,7 +370,7 @@ async fn scenario_39_alert_per_event_cooldown_override() -> TestResult {
     })
     .await?;
     assert!(
-        wait_until(Duration::from_secs(3), || async {
+        wait_until(Duration::from_secs(10), || async {
             count_bot_text_events(&harness, &bot.id, "low_hp_first")
                 .await
                 .unwrap_or(0)
@@ -391,20 +391,32 @@ async fn scenario_39_alert_per_event_cooldown_override() -> TestResult {
     })
     .await?;
 
-    // 2. Discrete turn alert (cooldown_secs = Some(1)): 1st delivered, immediate 2nd within 1s
-    //    suppressed, and 3rd after 1.15s (well inside global 15s cooldown!) MUST be delivered.
+    // 2. Discrete turn alert (cooldown_secs = Some(2)): send 1st and immediate duplicate
+    //    back-to-back on the wire-ordered WS before waiting on Bot delivery/idle so CI jitter
+    //    never outruns the 2s suppression window, then send 3rd after >= 2.2s (well inside
+    //    the global 30s cooldown) to verify delivery.
     body.send_event(BodyEvent::Alert {
         code: "interactive_turn".to_owned(),
         urgency: om_ext_embodied::EscalationUrgency::High,
         halt_cerebellum: false,
-        cooldown_secs: Some(1),
+        cooldown_secs: Some(2),
         summary: "turn_one_e4".to_owned(),
         frame_id: None,
         frame: None,
     })
     .await?;
+    body.send_event(BodyEvent::Alert {
+        code: "interactive_turn".to_owned(),
+        urgency: om_ext_embodied::EscalationUrgency::High,
+        halt_cerebellum: false,
+        cooldown_secs: Some(2),
+        summary: "turn_duplicate_within_cooldown".to_owned(),
+        frame_id: None,
+        frame: None,
+    })
+    .await?;
     assert!(
-        wait_until(Duration::from_secs(3), || async {
+        wait_until(Duration::from_secs(10), || async {
             count_bot_text_events(&harness, &bot.id, "turn_one_e4")
                 .await
                 .unwrap_or(0)
@@ -412,52 +424,43 @@ async fn scenario_39_alert_per_event_cooldown_override() -> TestResult {
         })
         .await
     );
+    let admitted_upper_bound = tokio::time::Instant::now();
     let _ = harness.wait_bot_idle(&bot.id).await?;
 
-    body.send_event(BodyEvent::Alert {
-        code: "interactive_turn".to_owned(),
-        urgency: om_ext_embodied::EscalationUrgency::High,
-        halt_cerebellum: false,
-        cooldown_secs: Some(1),
-        summary: "turn_duplicate_within_1s".to_owned(),
-        frame_id: None,
-        frame: None,
-    })
-    .await?;
-
-    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    let cooldown_clear_at = admitted_upper_bound + Duration::from_millis(2_200);
+    tokio::time::sleep_until(cooldown_clear_at).await;
 
     body.send_event(BodyEvent::Alert {
         code: "interactive_turn".to_owned(),
         urgency: om_ext_embodied::EscalationUrgency::High,
         halt_cerebellum: false,
-        cooldown_secs: Some(1),
+        cooldown_secs: Some(2),
         summary: "turn_two_nf3".to_owned(),
         frame_id: None,
         frame: None,
     })
     .await?;
     assert!(
-        wait_until(Duration::from_secs(3), || async {
+        wait_until(Duration::from_secs(10), || async {
             count_bot_text_events(&harness, &bot.id, "turn_two_nf3")
                 .await
                 .unwrap_or(0)
                 >= 1
         })
         .await,
-        "second interactive_turn alert after 1s override must bypass global 15s cooldown"
+        "second interactive_turn alert after 2s override must bypass global 30s cooldown"
     );
     let _ = harness.wait_bot_idle(&bot.id).await?;
 
     assert_eq!(
         count_bot_text_events(&harness, &bot.id, "low_hp_second_suppressed").await?,
         0,
-        "default sensor alert within 15s cooldown must stay suppressed"
+        "default sensor alert within 30s cooldown must stay suppressed"
     );
     assert_eq!(
-        count_bot_text_events(&harness, &bot.id, "turn_duplicate_within_1s").await?,
+        count_bot_text_events(&harness, &bot.id, "turn_duplicate_within_cooldown").await?,
         0,
-        "duplicate discrete alert inside its 1s cooldown override must stay suppressed"
+        "duplicate discrete alert inside its 2s cooldown override must stay suppressed"
     );
 
     body.disconnect().await;

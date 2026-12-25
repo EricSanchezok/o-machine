@@ -223,7 +223,7 @@ impl Coordination {
         }
         let body = MockWsBody::connect(harness.ws_addr, &tok.bearer_token, hs).await?;
         assert!(
-            wait_until(Duration::from_secs(3), || async {
+            wait_until(Duration::from_secs(10), || async {
                 harness
                     .admin
                     .embodied_body_get("coord_bot")
@@ -255,6 +255,9 @@ impl Coordination {
         let cap_act = encode_remote_capability_name(&harness.ext_source, &raw_group, "act_phys");
 
         // 1. Attach must emit `BodyControlMode::Release` when unlocked.
+        //    When `with_expiry` is true, `default_activity` is declared on the handshake so
+        //    the caller can install a bounded `ttl_secs` directive right before blocking its
+        //    physical tool without racing a short TTL across harness setup.
         harness.oracle.push_turn(vec![
             CapabilityCall::new(
                 "s21_attach",
@@ -264,11 +267,7 @@ impl Coordination {
             CapabilityCall::new(
                 "s21_dir",
                 cap_dir.clone(),
-                if with_expiry {
-                    json!({"intent":"Patrol smoothly.", "ttl_secs":1})
-                } else {
-                    json!({"intent":"Patrol smoothly."})
-                },
+                json!({"intent":"Patrol smoothly."}),
             ),
         ]);
         let bot = harness
@@ -282,7 +281,7 @@ impl Coordination {
             .await?;
         let _ = harness.wait_bot_idle(&bot.id).await?;
         assert!(
-            wait_until(Duration::from_secs(3), || async {
+            wait_until(Duration::from_secs(10), || async {
                 body.controls
                     .lock()
                     .await
@@ -383,7 +382,7 @@ impl Coordination {
             frame: None,
         })
         .await?;
-        tokio::time::timeout(Duration::from_secs(2), started).await??;
+        tokio::time::timeout(Duration::from_secs(10), started).await??;
         harness.oracle.push_turn(vec![CapabilityCall::new(
             "s21_fresh",
             self.assign.clone(),
@@ -391,7 +390,7 @@ impl Coordination {
         )]);
         let _ = finish.send(());
         let key = self.saved_key();
-        let stored = wait_until(Duration::from_millis(1_200), || async {
+        let stored = wait_until(Duration::from_secs(10), || async {
             harness
                 .bundle
                 .state

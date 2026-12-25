@@ -232,7 +232,7 @@ impl Harness {
             stop,
             tasks: vec![extension_task, kernel_task, server_task],
         };
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(10), async {
             while !app
                 .kernel
                 .capabilities()
@@ -271,7 +271,7 @@ impl Harness {
     }
 
     pub(super) async fn next(&mut self) -> TestResult<Value> {
-        timeout(Duration::from_secs(4), self.observations.recv())
+        timeout(Duration::from_secs(10), self.observations.recv())
             .await?
             .ok_or_else(|| "missing inference".into())
     }

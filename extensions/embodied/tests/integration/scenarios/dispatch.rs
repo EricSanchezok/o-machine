@@ -3,6 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kernel::bot::BotSender;
@@ -272,6 +273,7 @@ async fn scenario_1_and_2_stale_revision_backpressure_and_hysteresis() -> TestRe
         .await?;
     // Deterministically wait until tick 10 enters the remote Cerebellum HTTP call, then issue Bot `stop`!
     tokio::time::timeout(Duration::from_secs(5), step10_entered).await??;
+    let completed_before_stop = cereb_cfg.step_responses_completed.load(Ordering::Acquire);
     let exec_count_before_stop = body.executes.lock().await.len();
 
     harness.oracle.push_turn(vec![CapabilityCall::new(
@@ -291,9 +293,36 @@ async fn scenario_1_and_2_stale_revision_backpressure_and_hysteresis() -> TestRe
         .await?;
     let _ = harness.wait_bot_call_idle(&bot.id, "c3").await?;
 
-    // Release the held Cerebellum handler and verify cancelled/stale response NEVER triggers body.execute!
+    // Release the held Cerebellum handler and synchronize across handler exit, perception
+    // ingestion, and a reverse-WS sense roundtrip so any errant body.execute would be observed.
     let _ = step10_release.send(());
-    tokio::task::yield_now().await;
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            cereb_cfg.step_responses_completed.load(Ordering::Acquire) > completed_before_stop
+        })
+        .await,
+        "held cerebellum handler must finish after release"
+    );
+    body.send_perception(simple_perception(11, "post-stop fence frame", None))
+        .await?;
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            harness
+                .admin
+                .embodied_session_inspect("body_hyst")
+                .await
+                .is_ok_and(|s| s.last_perception_sequence >= 11)
+        })
+        .await
+    );
+    let _ = harness
+        .admin
+        .embodied_body_sense(&om_ext_embodied::BodySenseRpcRequest {
+            body_id: "body_hyst".to_owned(),
+            include_media: false,
+            stream_ids: Vec::new(),
+        })
+        .await?;
     assert_eq!(
         body.executes.lock().await.len(),
         exec_count_before_stop,
