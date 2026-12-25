@@ -30,6 +30,9 @@ jobs:
   workflow-lint:
     name: Workflow & Release Lint
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       docker_changed: ${{ steps.changes.outputs.docker_changed }}
     steps:
@@ -80,8 +83,8 @@ jobs:
             echo "docker_changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if gh pr view "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --json files --jq '.files[].path' \
-            | grep -Eq '^deploy/Dockerfile\.'; then
+          CHANGED_FILES="$(gh api --paginate "/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[].filename')"
+          if grep -Eq '^deploy/Dockerfile\.' <<< "${CHANGED_FILES}"; then
             echo "docker_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "docker_changed=false" >> "$GITHUB_OUTPUT"
