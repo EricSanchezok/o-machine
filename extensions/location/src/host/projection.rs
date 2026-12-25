@@ -6,6 +6,7 @@ use super::devices::{Devices, PendingOutcome, StoredCoarseFix, denied};
 use crate::contract::LocationPermission;
 use proto::{CapabilityOutput, Value, time::format_utc_rfc3339};
 use serde_json::json;
+use tokio::time::Instant;
 
 fn approximate(fix: StoredCoarseFix) -> Value {
     json!({
@@ -17,10 +18,10 @@ fn approximate(fix: StoredCoarseFix) -> Value {
     })
 }
 
-pub(super) fn snapshot(devices: &Devices, budget: usize) -> Vec<String> {
+pub(super) fn snapshot(devices: &Devices, now: Instant, budget: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for (id, device) in devices.iter() {
-        let state = match (device.available(), device.permission) {
+        let state = match (device.live(now), device.permission) {
             (_, LocationPermission::Denied) => "denied",
             (false, _) => "unavailable",
             (true, LocationPermission::Undetermined) => "may_prompt",

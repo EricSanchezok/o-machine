@@ -173,9 +173,10 @@ impl ExtensionHandler for LocationService {
             return Err(ExtensionHandlerError::not_found("Unknown location hook"));
         };
         let mut devices = self.devices();
-        devices.expire(Instant::now());
+        let now = Instant::now();
+        devices.expire(now);
         let inject_texts = if matches!(payload.actor, Actor::Foreground) {
-            projection::snapshot(&devices, payload.remaining_bytes)
+            projection::snapshot(&devices, now, payload.remaining_bytes)
         } else {
             Vec::new()
         };

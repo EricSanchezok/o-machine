@@ -127,6 +127,10 @@ impl Device {
         self.waiting.as_ref().is_some_and(|tx| !tx.is_closed())
     }
 
+    pub(super) fn live(&self, now: Instant) -> bool {
+        self.available() || self.in_rollover_grace(now)
+    }
+
     fn in_rollover_grace(&self, now: Instant) -> bool {
         self.rollover_until.is_some_and(|until| now < until)
     }
@@ -298,7 +302,6 @@ impl Devices {
     pub(super) fn begin_rollover(&mut self, id: &str, now: Instant) {
         if let Some(device) = self.entries.get_mut(id)
             && !device.available()
-            && device.permission != LocationPermission::Denied
         {
             device.rollover_until = Some(now + ROLLOVER_GRACE);
         }

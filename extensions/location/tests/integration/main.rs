@@ -362,7 +362,12 @@ async fn watch_rollover_grace_prevents_device_unavailable_blackout() -> TestResu
             })
             .await
     });
-    let _ = app.next().await?;
+    let snapshot = app.next().await?;
+    assert!(snapshot.as_array().is_some_and(|phones| {
+        phones
+            .iter()
+            .any(|p| p["platform"] == "ios" && p["live_fix"] == "precise_allowed")
+    }));
     sleep(Duration::from_millis(120)).await;
     // Successor watch arrives within the rollover grace window and receives the request.
     let successor = watch_with(&app.sibling, &ios_key, "ios", "precise", false, None);
@@ -377,6 +382,25 @@ async fn watch_rollover_grace_prevents_device_unavailable_blackout() -> TestResu
     assert!(outcome["parts"].to_string().contains("31.234567"));
     ask_task.await??;
     android.abort();
+
+    // Foreground Denied phone (coarse=None) must also survive a normal 25s watch rollover
+    // without getting evicted during its 1-RTT rollover gap.
+    let denied_key = "9".repeat(32);
+    let denied_watch = watch_with(
+        &app.phone,
+        &denied_key,
+        "android",
+        "denied",
+        false,
+        Some(100),
+    );
+    assert_eq!(timeout(Duration::from_secs(2), denied_watch).await??, None);
+    let during_rollover = app.ask().await?;
+    assert!(during_rollover.as_array().is_some_and(|phones| {
+        phones
+            .iter()
+            .any(|p| p["platform"] == "android" && p["live_fix"] == "denied")
+    }));
     Ok(())
 }
 
@@ -424,6 +448,8 @@ async fn resolve_updates_permission_on_grant_and_downgrade() -> TestResult {
 
     // Abort the coarse-less android watch so it evicts immediately, leaving only ios
     // (1 device, so SelectPhone reports BeforeInfer snapshots without calling locate()).
+    // Even BEFORE a successor watch arrives, resolve() updated permission to approximate
+    // and post-resolve rollover grace keeps live_fix as approximate_only without flickering.
     android.abort();
     let _ = android.await;
     timeout(Duration::from_secs(3), async {
@@ -432,6 +458,7 @@ async fn resolve_updates_permission_on_grant_and_downgrade() -> TestResult {
             if rows.as_array().is_some_and(|phones| {
                 phones.len() == 1
                     && phones[0]["platform"] == "ios"
+                    && phones[0]["live_fix"] == "approximate_only"
                     && phones[0]["last_observation"]["accuracy_m"] == 3000
             }) {
                 break;

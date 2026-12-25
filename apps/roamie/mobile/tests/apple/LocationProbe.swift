@@ -204,9 +204,14 @@ struct LocationProbe {
             LocationSample(latitude: 10.1, longitude: 20.1, accuracyM: 250.0,
                            timestamp: started.addingTimeInterval(0.008), isValidCoordinate: true),
         ])
+        // Advance clock while waiting for the primary budget to expire so fallback
+        // computes observedAgeMs at delivery time rather than freezing reception time.
+        env.currentDate = started.addingTimeInterval(8.0)
+        env.currentUptime += 7.99
         let reading = await task.value
         precondition(reading?.permission == .precise)
         precondition(reading?.fix?.accuracyM == 250.0)
+        precondition(reading?.fix?.observedAgeMs == 7_992)
         precondition(backend.stoppedCount == 1)
         precondition(env.activeObserverCount == 0)
     }

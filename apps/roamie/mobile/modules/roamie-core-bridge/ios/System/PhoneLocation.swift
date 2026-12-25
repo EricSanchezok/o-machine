@@ -124,7 +124,7 @@ final class PhoneObservation {
     private var startedUptime: TimeInterval = 0
     private var preferHighAccuracy = false
     private var fallbackAllowed = false
-    private var bestFallback: LocationFix?
+    private var bestFallback: LocationSample?
 
     init(
         _ purpose: LocationPurpose,
@@ -251,12 +251,13 @@ final class PhoneObservation {
     }
 
     private func allowFallback() {
-        guard pending != nil else { return }
+        guard pending != nil, let started else { return }
         fallbackAllowed = true
         if let best = bestFallback {
             let access = backend.permission
             guard access == .precise || access == .approximate else { return cancel() }
-            finish(LocationReading(permission: access, fix: best))
+            guard let fix = makeCurrentFix(best, started: started, now: environment.now()) else { return }
+            finish(LocationReading(permission: access, fix: fix))
         }
     }
 
@@ -267,7 +268,14 @@ final class PhoneObservation {
             return cancel()
         }
         let access = backend.permission
-        let fix = (access == .precise || access == .approximate) ? bestFallback : nil
+        let fix: LocationFix?
+        if access == .precise || access == .approximate,
+           let best = bestFallback,
+           let started {
+            fix = makeCurrentFix(best, started: started, now: environment.now())
+        } else {
+            fix = nil
+        }
         finish(LocationReading(permission: access, fix: fix))
     }
 
@@ -317,8 +325,8 @@ final class PhoneObservation {
                 finish(LocationReading(permission: access, fix: fix))
                 return
             }
-            if bestFallback == nil || fix.accuracyM < bestFallback!.accuracyM {
-                bestFallback = fix
+            if bestFallback == nil || sample.accuracyM < bestFallback!.accuracyM {
+                bestFallback = sample
             }
         }
     }
