@@ -1800,29 +1800,28 @@ async fn sqlite_mental_model_upsert_quota_and_wildcard_per_bank_fairness() -> Te
     let backend = SqliteBackend::open(dir.path().join("quota_fair.db")).await?;
 
     // Defaults reserve 14_336 B -> adding 2_048 B reaches exact 16_384 B cap; adding more fails.
-    let ok_custom = MentalModelRecord {
+    let ok_custom = om_ext_memory::MemoryModelSetRequest {
         slug: "work_core".to_owned(),
-        bank_pattern: "work/*".to_owned(),
-        exposure: AgentExposure::Both,
-        query_prompt: "Summarize work projects.".to_owned(),
-        max_bytes: 2_048,
-        compiled_md: String::new(),
-        content_sha256: String::new(),
-        source_ids: Vec::new(),
-        dirty: true,
-        updated_at_ms: 0,
+        bank_pattern: Some("work/*".to_owned()),
+        exposure: Some(AgentExposure::Both),
+        query_prompt: Some("Summarize work projects.".to_owned()),
+        max_bytes: Some(2_048),
     };
-    let out = backend.upsert_mental_model(&ok_custom).await?;
+    let out = backend
+        .set_mental_model(&ok_custom, proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION)
+        .await?;
     assert!(out.created);
     assert_eq!(out.reserved_slot_bytes, 16_384);
 
-    let overflow = MentalModelRecord {
+    let overflow = om_ext_memory::MemoryModelSetRequest {
         slug: "work_extra".to_owned(),
-        max_bytes: 512,
+        max_bytes: Some(512),
         ..ok_custom.clone()
     };
     assert!(matches!(
-        backend.upsert_mental_model(&overflow).await,
+        backend
+            .set_mental_model(&overflow, proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION)
+            .await,
         Err(MemoryError::InvalidArgument(_))
     ));
 

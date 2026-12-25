@@ -52,8 +52,8 @@ pub use backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, CommitMentalModelOutcome,
     EmbeddingBackfillItem, EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome,
     GraphHit, MAX_ITEMS_PER_CLUSTER, MemoryBackend, MentalModelSlotAction, ObservationCluster,
-    SetMentalModelOutcome, SqliteBackend, StreamCursor, UnembeddedMemory, UpsertMentalModelOutcome,
-    VersionedMentalModel, WriteMemoryInput, WriteMemoryOutcome,
+    SetMentalModelOutcome, SqliteBackend, StreamCursor, UnembeddedMemory, VersionedMentalModel,
+    WriteMemoryInput, WriteMemoryOutcome,
 };
 pub use bank::{
     bank_pattern_matches, bot_private_bank, is_bot_bank, is_self_bank, is_shared_bank,

@@ -22,7 +22,7 @@ use crate::backend::tokenize::{
 };
 use crate::backend::{
     CommitMentalModelOutcome, MAX_ITEMS_PER_CLUSTER, MentalModelSlotAction, ObservationCluster,
-    SetMentalModelOutcome, UpsertMentalModelOutcome, VersionedMentalModel, is_hub_entity,
+    SetMentalModelOutcome, VersionedMentalModel, is_hub_entity,
 };
 use crate::bank::validate_bank_pattern;
 use crate::contract::{
@@ -355,37 +355,6 @@ fn persist_upserted_mental_model_tx(
         save_mental_model_tx(tx, model)?;
         Ok(prev_revision.saturating_add(1))
     }
-}
-
-pub(super) fn upsert_mental_model_tx(
-    tx: &Transaction<'_>,
-    model: &MentalModelRecord,
-) -> Result<UpsertMentalModelOutcome> {
-    let trimmed_prompt = validate_mental_model_inputs(
-        &model.slug,
-        &model.bank_pattern,
-        &model.query_prompt,
-        model.max_bytes,
-        MAX_SLOT_BYTES_PER_EXTENSION,
-    )?;
-    let quota = validate_mental_model_quota_tx(
-        tx,
-        &model.slug,
-        model.max_bytes,
-        MAX_SLOT_BYTES_PER_EXTENSION,
-    )?;
-    let prev_revision =
-        get_mental_model_with_revision_sync(tx, &model.slug)?.map_or(0, |entry| entry.revision);
-    let normalized = MentalModelRecord {
-        query_prompt: trimmed_prompt,
-        ..model.clone()
-    };
-    let _ = persist_upserted_mental_model_tx(tx, &normalized, quota.created, prev_revision)?;
-    Ok(UpsertMentalModelOutcome {
-        model: normalized,
-        created: quota.created,
-        reserved_slot_bytes: quota.reserved_slot_bytes,
-    })
 }
 
 pub(super) fn set_mental_model_tx(

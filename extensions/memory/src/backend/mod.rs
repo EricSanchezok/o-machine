@@ -293,17 +293,6 @@ pub struct ObservationCluster {
     pub memories: Vec<MemoryRecord>,
 }
 
-/// Outcome of [`MemoryBackend::upsert_mental_model`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpsertMentalModelOutcome {
-    /// Resulting persisted standing mental model.
-    pub model: MentalModelRecord,
-    /// `true` when newly inserted, `false` when an existing slug was updated.
-    pub created: bool,
-    /// Aggregate reserved `max_bytes` across all standing mental models after commit.
-    pub reserved_slot_bytes: usize,
-}
-
 /// Standing mental model snapshot paired with its monotonic SQLite concurrency `revision`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionedMentalModel {
@@ -545,13 +534,6 @@ pub trait MemoryBackend: Send + Sync {
         req: &MemoryModelSetRequest,
         max_slot_bytes: usize,
     ) -> Result<SetMentalModelOutcome>;
-
-    /// Atomically validates and creates or updates a standing mental model, enforcing per-model
-    /// byte bounds, `MAX_SLOTS_PER_EXTENSION`, and aggregate `sum(max_bytes) <= MAX_SLOT_BYTES_PER_EXTENSION`.
-    async fn upsert_mental_model(
-        &self,
-        model: &MentalModelRecord,
-    ) -> Result<UpsertMentalModelOutcome>;
 
     /// Deletes a standing mental model by exact relative `slug`, returning `true` if one existed.
     async fn delete_mental_model(&self, slug: &str) -> Result<bool>;

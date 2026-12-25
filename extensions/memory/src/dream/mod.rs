@@ -93,7 +93,6 @@ pub struct Dreamer {
     tx: mpsc::UnboundedSender<DreamCommand>,
     last_activity_ms: Arc<AtomicI64>,
     has_pending_bot_tape: Arc<AtomicBool>,
-    host_slot_quota: Arc<AtomicUsize>,
     cancel: CancelToken,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -135,7 +134,7 @@ impl Dreamer {
             slots: init.slots,
             observer: init.observer,
             coordinator: init.coordinator,
-            host_slot_quota: Arc::clone(&host_slot_quota),
+            host_slot_quota,
             config: init.initial_config,
             last_activity_ms: Arc::clone(&last_activity_ms),
             has_pending_bot_tape: Arc::clone(&has_pending_bot_tape),
@@ -148,18 +147,9 @@ impl Dreamer {
             tx,
             last_activity_ms,
             has_pending_bot_tape,
-            host_slot_quota,
             cancel,
             join_handle: Mutex::new(Some(handle)),
         }
-    }
-
-    /// Updates the live negotiated host per-extension `StaticSlot` byte quota.
-    pub fn set_host_slot_quota(&self, quota_bytes: usize) {
-        self.host_slot_quota.store(
-            quota_bytes.min(MAX_SLOT_BYTES_PER_EXTENSION),
-            Ordering::Release,
-        );
     }
 
     /// Records live Foreground conversation or explicit-write activity so idle triggers wait for quiet periods.

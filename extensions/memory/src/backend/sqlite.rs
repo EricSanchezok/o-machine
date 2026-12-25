@@ -32,7 +32,7 @@ use crate::backend::sqlite_cold::{
     list_mental_models_with_revision_sync, list_recent_memories_since_sync,
     mark_mental_model_dirty_if_revision_tx, merge_entity_into_tx,
     propagate_observation_provenance_tx, record_rejected_entity_pairs_tx, save_mental_model_tx,
-    set_mental_model_tx, upsert_mental_model_tx,
+    set_mental_model_tx,
 };
 use crate::backend::sqlite_viz::{list_entities_sync, list_episodes_sync, query_graph_sync};
 use crate::backend::tokenize::{normalize_alias, normalize_content, tokenize_for_fts};
@@ -40,8 +40,7 @@ use crate::backend::{
     BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, CommitMentalModelOutcome,
     EmbeddingBackfillItem, EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome,
     GraphHit, MemoryBackend, ObservationCluster, SetMentalModelOutcome, StreamCursor,
-    UnembeddedMemory, UpsertMentalModelOutcome, VersionedMentalModel, WriteMemoryInput,
-    WriteMemoryOutcome, is_hub_entity,
+    UnembeddedMemory, VersionedMentalModel, WriteMemoryInput, WriteMemoryOutcome, is_hub_entity,
 };
 use crate::bank::{bank_pattern_matches, validate_bank_path, validate_bank_pattern};
 use crate::contract::{
@@ -1171,28 +1170,6 @@ impl MemoryBackend for SqliteBackend {
                 let outcome = set_mental_model_tx(&tx, &req, max_slot_bytes)?;
                 tx.commit().map_err(|err| {
                     MemoryError::Storage(format!("commit set_mental_model: {err}"))
-                })?;
-                Ok(outcome)
-            })
-            .await
-            .map_err(map_writer_err)
-    }
-
-    async fn upsert_mental_model(
-        &self,
-        model: &MentalModelRecord,
-    ) -> Result<UpsertMentalModelOutcome> {
-        let model = model.clone();
-        self.writer
-            .call(move |conn| -> Result<UpsertMentalModelOutcome> {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|err| {
-                        MemoryError::Storage(format!("begin upsert_mental_model tx: {err}"))
-                    })?;
-                let outcome = upsert_mental_model_tx(&tx, &model)?;
-                tx.commit().map_err(|err| {
-                    MemoryError::Storage(format!("commit upsert_mental_model: {err}"))
                 })?;
                 Ok(outcome)
             })
