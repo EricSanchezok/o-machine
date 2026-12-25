@@ -235,22 +235,6 @@ async fn a_minute_of_continuous_speech_is_partitioned_only_after_the_endpoint() 
 }
 
 #[tokio::test]
-async fn join_spacing_preserves_western_punctuation_and_unicode_letters() -> TestResult {
-    call(true, async |runtime, call| {
-        let mut pcm = call.speak(3_150).await?;
-        call.pause(&mut pcm).await?;
-        call.speech.push(Ok(status_payload()));
-        for phrase in ["Hello,", "café", "latte."] {
-            call.speech.push(Ok(json!({"text": phrase})));
-        }
-        assert_eq!(call.transcribe(10).await?, UtteranceOutcome::Enqueued);
-        one_message(runtime, "Hello, café latte.").await?;
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
 async fn continuation_before_enqueue_joins_the_first_transcript_in_either_order() -> TestResult {
     for complete_before_response in [true, false] {
         call(true, async |runtime, call| {

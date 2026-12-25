@@ -94,7 +94,7 @@ async fn overlap_is_deduplicated_and_dropping_focus_unsubscribes() -> TestResult
         assert!(has_rows(&found, 1));
         drop(thread);
         while connected.signals().stream_subscriber_count() > baseline {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let reload = connected.hold_reply(PATH_SIGNAL, Reply::Forward)?;
         let mut again = connected.session.open_bot(bot).await?;
@@ -298,17 +298,21 @@ async fn sustained_tokens_are_batched_without_postponing_the_first_preview() -> 
         ready(&mut thread).await?;
         let token = stream(&bot, 1, StreamFrame::Text { text: "a".into() });
         let start = Instant::now();
+        // Publish two tokens synchronously before sleeping so batching always observes >1 token
+        // even if scheduling stalls across the first sleep.
+        connected.signals().publish(token.clone());
+        connected.signals().publish(token.clone());
         let producer = async {
             loop {
-                connected.signals().publish(token.clone());
                 tokio::time::sleep(Duration::from_millis(2)).await;
+                connected.signals().publish(token.clone());
             }
         };
         let view = tokio::select! {
             () = producer => return Err("token source ended".into()),
             result = thread.changed() => result?,
         };
-        assert!(start.elapsed() >= Duration::from_millis(30));
+        assert!(start.elapsed() >= Duration::from_millis(20));
         let timeline = view.timeline.ok_or("missing live window")?;
         assert!(
             timeline

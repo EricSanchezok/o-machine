@@ -9,6 +9,7 @@ use crate::{
     harness::{Loopback, TestResult},
     runtime::operator,
 };
+use async_trait::async_trait;
 use axum::{Json, Router, routing::post};
 use gateway::{GatewayServer, ServerConfig};
 use kernel::{
@@ -18,25 +19,85 @@ use kernel::{
 use om_ext_push::{
     PushService,
     client::PushClient,
+    contract,
     crypto::{Hint, Secret},
     relay::{self, ChallengeRequest, Outcome, Response, SendRequest},
 };
 use proto::{
-    ExtensionConfigSnapshot, ExtensionManifest, PlaneAccess, SourceId, TokenPolicy,
+    ExtensionConfigSnapshot, ExtensionManifest, PlaneAccess, SourceId, TokenPolicy, Value,
+    actor::Actor,
     event::{AssistantTurn, EventKind, Part, Source},
-    signal::Signal,
+    signal::{Signal, SignalChannel},
 };
-use sdk::{ClientConfig, ExtensionClient, OMachineClient};
+use sdk::{
+    ClientConfig, ExtensionCallContext, ExtensionClient, ExtensionHandler, ExtensionHandlerError,
+    ExtensionSignalContext, OMachineClient,
+};
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     net::TcpListener,
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::JoinHandle,
     time::{sleep, timeout},
 };
+
+struct ObservedPush {
+    inner: Arc<PushService>,
+    presence: watch::Sender<HashMap<SourceId, bool>>,
+}
+
+#[async_trait]
+impl ExtensionHandler for ObservedPush {
+    async fn on_registered(&self, epoch: u64, reconnected: bool) {
+        self.inner.on_registered(epoch, reconnected).await;
+    }
+
+    async fn on_config_changed(&self, config: Arc<ExtensionConfigSnapshot>) {
+        self.inner.on_config_changed(config).await;
+    }
+
+    async fn on_signal_lagged(&self, channel: SignalChannel, skipped: u64) {
+        self.inner.on_signal_lagged(channel, skipped).await;
+    }
+
+    async fn on_signal(&self, signal: Signal, ctx: ExtensionSignalContext) {
+        self.inner.on_signal(signal, ctx).await;
+    }
+
+    async fn invoke_control(
+        &self,
+        namespace: &str,
+        action: &str,
+        payload: Value,
+        ctx: ExtensionCallContext,
+    ) -> std::result::Result<Value, ExtensionHandlerError> {
+        let observed = matches!(action, contract::PRESENCE | contract::REGISTER)
+            .then(|| {
+                let foreground = payload.get("foreground").and_then(Value::as_bool)?;
+                let Actor::Control { source_id } = ctx.actor()? else {
+                    return None;
+                };
+                Some((source_id.clone(), foreground))
+            })
+            .flatten();
+        let result = self
+            .inner
+            .invoke_control(namespace, action, payload, ctx)
+            .await;
+        if result.is_ok()
+            && let Some((source_id, foreground)) = observed
+        {
+            self.presence.send_modify(|states| {
+                states.insert(source_id, foreground);
+            });
+        }
+        result
+    }
+}
 
 pub(super) struct Machine {
     pub admin: OMachineClient,
@@ -45,7 +106,8 @@ pub(super) struct Machine {
     kernel: Arc<Kernel>,
     gateway: GatewayServer,
     driver: OMachineClient,
-    service: Arc<PushService>,
+    service: Arc<ObservedPush>,
+    presence: watch::Receiver<HashMap<SourceId, bool>>,
     stop: CancelToken,
     server: JoinHandle<()>,
     extension: JoinHandle<()>,
@@ -122,7 +184,7 @@ impl Relay {
     }
 
     pub(super) async fn receive(&mut self) -> TestResult<String> {
-        Ok(timeout(Duration::from_secs(4), self.inbound.recv())
+        Ok(timeout(Duration::from_secs(8), self.inbound.recv())
             .await?
             .ok_or("distributor stopped")?)
     }
@@ -135,7 +197,7 @@ impl Drop for Relay {
 
 fn run_broker(
     driver: OMachineClient,
-    service: Arc<PushService>,
+    service: Arc<ObservedPush>,
     origin: &str,
     stop: CancelToken,
 ) -> JoinHandle<()> {
@@ -144,7 +206,7 @@ fn run_broker(
     config.revision = 1;
     config.values.insert("relay_origin".into(), origin.into());
     let extension =
-        ExtensionClient::connect(driver, service.registration()).with_initial_config(config);
+        ExtensionClient::connect(driver, service.inner.registration()).with_initial_config(config);
     tokio::spawn(async move {
         extension.run(service, stop).await;
     })
@@ -185,11 +247,16 @@ impl Machine {
             let _ = runner.serve_listener(listener).await;
         });
         let driver = OMachineClient::new(ClientConfig::new(admin.active_endpoint(), credential))?;
-        let service = Arc::new(
+        let inner = Arc::new(
             PushService::open(Source::new(id.source_id(), "extension"), driver.clone())
                 .await
                 .map_err(|error| error.message)?,
         );
+        let (presence_tx, presence) = watch::channel(HashMap::new());
+        let service = Arc::new(ObservedPush {
+            inner,
+            presence: presence_tx,
+        });
         let stop = CancelToken::new();
         let extension = run_broker(driver.clone(), service.clone(), &relay.origin, stop.clone());
         let machine = Self {
@@ -200,6 +267,7 @@ impl Machine {
             gateway,
             driver,
             service,
+            presence,
             stop,
             server,
             extension,
@@ -233,6 +301,16 @@ impl Machine {
             }
         })
         .await?;
+        Ok(())
+    }
+
+    pub(super) async fn wait_backgrounded(&self, source: &SourceId) -> TestResult<()> {
+        let mut rx = self.presence.clone();
+        timeout(
+            Duration::from_secs(6),
+            rx.wait_for(|states| states.get(source) == Some(&false)),
+        )
+        .await??;
         Ok(())
     }
 

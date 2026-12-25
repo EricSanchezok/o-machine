@@ -83,11 +83,6 @@ impl LocalStore {
             .connection
             .query_row("PRAGMA freelist_count", [], |row| row.get(0))?)
     }
-
-    /// Full-file maintenance check. Normal session recovery reads just the requested window.
-    pub fn verify_integrity(&self) -> StorageResult<()> {
-        migrations::verify_integrity(&self.connection)
-    }
 }
 
 pub(super) fn private_directory(directory: &Path) -> StorageResult<()> {

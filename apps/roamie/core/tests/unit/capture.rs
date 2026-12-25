@@ -5,8 +5,8 @@
 use o_machine_roamie_core::{
     Result, RoamieError,
     capture::{
-        CAPTURE_LIMIT_MS, CaptureMode, ClosedReason, FRAME_BYTES, HANDS_FREE_LIMIT_MS,
-        MicrophoneInput, SpeechSignal,
+        CAPTURE_LIMIT_MS, CaptureMode, FRAME_BYTES, HANDS_FREE_LIMIT_MS, MicrophoneInput,
+        SpeechSignal,
     },
 };
 use om_ext_speech::wave::{HEADER_BYTES, MAX_CAPTURE_BYTES, check_capture};
@@ -369,7 +369,6 @@ fn hands_free_never_releases_partial_speech_or_outlives_its_memory_limit() -> Re
             ));
         }
     }
-    assert_eq!(input.closed_reason(), Some(ClosedReason::LimitReached));
     assert_eq!(input.take_utterance(), Err(RoamieError::AudioTooLong));
     assert_eq!(
         input.accept_frame(&SILENCE, true).err(),
@@ -378,7 +377,6 @@ fn hands_free_never_releases_partial_speech_or_outlives_its_memory_limit() -> Re
     assert!(!input.prepare_playback());
     let discarded = MicrophoneInput::new(CaptureMode::HandsFree);
     discarded.discard();
-    assert_eq!(discarded.closed_reason(), Some(ClosedReason::Discarded));
     assert_eq!(
         discarded.accept_frame(&SILENCE, true).err(),
         Some(RoamieError::StaleOperation)

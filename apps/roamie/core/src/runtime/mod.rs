@@ -57,7 +57,7 @@ pub use push::{PushEnrollment, recognizes_notification};
 pub use services::{ServiceOperation, ServiceView};
 pub use speech::{
     SpeechDirectory, SpeechProfile, SpeechReading, SpeechTarget, UtteranceOutcome,
-    split_for_reading,
+    append_part_text, split_for_reading,
 };
 pub use uploads::{UploadFailure, UploadId, UploadProgress};
 pub use voice::{AudioRequest, VoiceAction};

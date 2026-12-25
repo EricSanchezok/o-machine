@@ -15,6 +15,8 @@ private final class MockBackend: LocationBackend {
     private var onUpdate: (@MainActor ([LocationSample]) -> Void)?
     private var onAuthChange: (@MainActor () -> Void)?
     private var onFailure: (@MainActor (Bool) -> Void)?
+    private var authWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var startWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
 
     init(permission: LocationPermission, cachedLocation: LocationSample? = nil) {
         self.permission = permission
@@ -33,10 +35,28 @@ private final class MockBackend: LocationBackend {
 
     func requestWhenInUseAuthorization() {
         requestedAuth += 1
+        var remaining: [(Int, CheckedContinuation<Void, Never>)] = []
+        for (target, continuation) in authWaiters {
+            if requestedAuth >= target {
+                continuation.resume()
+            } else {
+                remaining.append((target, continuation))
+            }
+        }
+        authWaiters = remaining
     }
 
     func startUpdating(precise: Bool) {
         startedPrecise.append(precise)
+        var remaining: [(Int, CheckedContinuation<Void, Never>)] = []
+        for (target, continuation) in startWaiters {
+            if startedPrecise.count >= target {
+                continuation.resume()
+            } else {
+                remaining.append((target, continuation))
+            }
+        }
+        startWaiters = remaining
     }
 
     func stop() {
@@ -44,6 +64,20 @@ private final class MockBackend: LocationBackend {
         onUpdate = nil
         onAuthChange = nil
         onFailure = nil
+    }
+
+    func waitForRequestAuth(_ count: Int = 1) async {
+        if requestedAuth >= count { return }
+        await withCheckedContinuation { continuation in
+            authWaiters.append((count, continuation))
+        }
+    }
+
+    func waitForStartUpdating(_ count: Int = 1) async {
+        if startedPrecise.count >= count { return }
+        await withCheckedContinuation { continuation in
+            startWaiters.append((count, continuation))
+        }
     }
 
     func emitAuth(_ next: LocationPermission) {
@@ -67,6 +101,12 @@ private final class MockEnvironment: LocationEnvironment {
         init(_ handler: @escaping @MainActor (LocationAppEvent) -> Void) { self.handler = handler }
     }
 
+    private struct PendingSleep {
+        let id: UInt64
+        let nanoseconds: UInt64
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
     var applicationState: ApplicationState = .foreground
     var isProtectedDataAvailable = true
     var globalServicesEnabled = true
@@ -74,15 +114,84 @@ private final class MockEnvironment: LocationEnvironment {
     var currentUptime: TimeInterval = 500.0
     var promptTransitions: [Bool] = []
     private var observers: [Box] = []
+    private var observerWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var nextSleepId: UInt64 = 0
+    private var pendingSleeps: [PendingSleep] = []
+    private var sleepWaiters: [(UInt64, CheckedContinuation<Void, Never>)] = []
 
     func servicesEnabled() async -> Bool { globalServicesEnabled }
     func now() -> Date { currentDate }
     func uptime() -> TimeInterval { currentUptime }
 
+    func sleep(nanoseconds: UInt64) async throws {
+        try Task.checkCancellation()
+        nextSleepId += 1
+        let id = nextSleepId
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                pendingSleeps.append(PendingSleep(id: id, nanoseconds: nanoseconds, continuation: continuation))
+                var remaining: [(UInt64, CheckedContinuation<Void, Never>)] = []
+                for (targetNs, waiter) in sleepWaiters {
+                    if targetNs == nanoseconds {
+                        waiter.resume()
+                    } else {
+                        remaining.append((targetNs, waiter))
+                    }
+                }
+                sleepWaiters = remaining
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancelSleep(id: id)
+            }
+        }
+    }
+
+    private func cancelSleep(id: UInt64) {
+        guard let index = pendingSleeps.firstIndex(where: { $0.id == id }) else { return }
+        let entry = pendingSleeps.remove(at: index)
+        entry.continuation.resume(throwing: CancellationError())
+    }
+
+    func waitForSleep(nanoseconds: UInt64) async {
+        if pendingSleeps.contains(where: { $0.nanoseconds == nanoseconds }) { return }
+        await withCheckedContinuation { continuation in
+            sleepWaiters.append((nanoseconds, continuation))
+        }
+    }
+
+    func fireSleep(nanoseconds: UInt64) {
+        guard let index = pendingSleeps.firstIndex(where: { $0.nanoseconds == nanoseconds }) else {
+            fatalError("No pending sleep for \(nanoseconds) ns")
+        }
+        let entry = pendingSleeps.remove(at: index)
+        entry.continuation.resume()
+    }
+
     func observeEvents(_ handler: @escaping @MainActor (LocationAppEvent) -> Void) -> AnyObject {
         let box = Box(handler)
         observers.append(box)
+        var remaining: [(Int, CheckedContinuation<Void, Never>)] = []
+        for (target, waiter) in observerWaiters {
+            if observers.count >= target {
+                waiter.resume()
+            } else {
+                remaining.append((target, waiter))
+            }
+        }
+        observerWaiters = remaining
         return box
+    }
+
+    func waitForObservers(_ count: Int) async {
+        if observers.count >= count { return }
+        await withCheckedContinuation { continuation in
+            observerWaiters.append((count, continuation))
+        }
     }
 
     func removeObserver(_ token: AnyObject) {
@@ -139,19 +248,17 @@ struct LocationProbe {
         let env = MockEnvironment()
         let observation = PhoneObservation(.current, backend: backend, environment: env)
         let task = Task { await observation.read() }
-        await Task.yield()
+        await backend.waitForRequestAuth()
 
         // Permission sheet opens and triggers .willResignActive (.inactive).
         precondition(backend.requestedAuth == 1)
         precondition(env.promptTransitions == [true])
         env.post(.willResignActive)
-        await Task.yield()
         precondition(backend.stoppedCount == 0)
 
         // User grants precise location and app returns to active foreground.
         backend.emitAuth(.precise)
         env.post(.didBecomeActive)
-        await Task.yield()
         precondition(env.promptTransitions == [true, false])
         precondition(backend.startedPrecise == [true])
 
@@ -165,7 +272,6 @@ struct LocationProbe {
             LocationSample(latitude: 1.0, longitude: 2.0, accuracyM: 1200.0,
                            timestamp: started.addingTimeInterval(0.2), isValidCoordinate: true),
         ])
-        await Task.yield()
         precondition(backend.stoppedCount == 0)
 
         // Accurate GPS fix arrives; wall clock jumped forward 5s but monotonic age stays bounded!
@@ -187,14 +293,12 @@ struct LocationProbe {
     private static func testPreciseFallbackAfterPrimaryBudget() async {
         let backend = MockBackend(permission: .precise)
         let env = MockEnvironment()
-        let fast = LocationTiming(
-            preciseAcceptAccuracyM: 100.0,
-            precisePrimaryBudgetNs: 30_000_000,
-            currentTimeoutNs: 500_000_000
-        )
-        let observation = PhoneObservation(.current, backend: backend, environment: env, timing: fast)
+        let timing = LocationTiming()
+        let observation = PhoneObservation(.current, backend: backend, environment: env, timing: timing)
         let task = Task { await observation.read() }
-        await Task.yield()
+        await backend.waitForStartUpdating()
+        await env.waitForSleep(nanoseconds: timing.precisePrimaryBudgetNs)
+
         let started = env.currentDate
         env.currentDate = started.addingTimeInterval(0.01)
         env.currentUptime += 0.01
@@ -204,10 +308,13 @@ struct LocationProbe {
             LocationSample(latitude: 10.1, longitude: 20.1, accuracyM: 250.0,
                            timestamp: started.addingTimeInterval(0.008), isValidCoordinate: true),
         ])
+        precondition(backend.stoppedCount == 0)
+
         // Advance clock while waiting for the primary budget to expire so fallback
         // computes observedAgeMs at delivery time rather than freezing reception time.
         env.currentDate = started.addingTimeInterval(8.0)
         env.currentUptime += 7.99
+        env.fireSleep(nanoseconds: timing.precisePrimaryBudgetNs)
         let reading = await task.value
         precondition(reading?.permission == .precise)
         precondition(reading?.fix?.accuracyM == 250.0)
@@ -221,7 +328,7 @@ struct LocationProbe {
         let backend1 = MockBackend(permission: .precise)
         let env1 = MockEnvironment()
         let task1 = Task { await PhoneObservation(.current, backend: backend1, environment: env1).read() }
-        await Task.yield()
+        await backend1.waitForStartUpdating()
         env1.post(.willResignActive)
         let reading1 = await task1.value
         precondition(reading1 == nil)
@@ -232,7 +339,7 @@ struct LocationProbe {
         let backend2 = MockBackend(permission: .undetermined)
         let env2 = MockEnvironment()
         let task2 = Task { await PhoneObservation(.current, backend: backend2, environment: env2).read() }
-        await Task.yield()
+        await backend2.waitForRequestAuth()
         precondition(env2.promptTransitions == [true])
         env2.post(.didEnterBackground)
         let reading2 = await task2.value
@@ -246,7 +353,7 @@ struct LocationProbe {
         let backend = MockBackend(permission: .undetermined)
         let env = MockEnvironment()
         let task = Task { await PhoneObservation(.current, backend: backend, environment: env).read() }
-        await Task.yield()
+        await backend.waitForRequestAuth()
         precondition(env.promptTransitions == [true])
         task.cancel()
         let cancelled = await task.value
@@ -276,7 +383,7 @@ struct LocationProbe {
         )
         let liveBackend = MockBackend(permission: .approximate, cachedLocation: stale)
         let task = Task { await PhoneObservation(.coarse, backend: liveBackend, environment: env).read() }
-        await Task.yield()
+        await liveBackend.waitForStartUpdating()
         precondition(liveBackend.startedPrecise == [false])
         liveBackend.emitLocations([
             LocationSample(latitude: 37.78, longitude: -122.41, accuracyM: 1000.0,
@@ -292,7 +399,7 @@ struct LocationProbe {
         let env = MockEnvironment()
         env.applicationState = .inactive
         let wakeTask = Task { await waitInteractiveLocation(environment: env) }
-        await Task.yield()
+        await env.waitForObservers(1)
         precondition(env.activeObserverCount == 1)
         env.post(.didBecomeActive)
         let woke = await wakeTask.value
@@ -301,7 +408,7 @@ struct LocationProbe {
 
         env.applicationState = .inactive
         let bgTask = Task { await waitInteractiveLocation(environment: env) }
-        await Task.yield()
+        await env.waitForObservers(1)
         env.post(.didEnterBackground)
         let backgrounded = await bgTask.value
         precondition(backgrounded == false)

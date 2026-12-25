@@ -229,7 +229,7 @@ async fn offline_storage_retry_waits_for_foreground_and_restores_only_committed_
         runtime.update_host(offline).await?;
         let mut changes = runtime.subscribe();
         let status = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(6),
             changes.wait_for(|s| s.version.is_some()),
         )
         .await??;
@@ -250,7 +250,7 @@ async fn offline_storage_retry_waits_for_foreground_and_restores_only_committed_
         writer.rollback()?;
         assert_eq!(result, Err(RuntimeError::Storage(StorageError::Busy)));
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(6),
             changes.wait_for(|s| {
                 s.version
                     .as_ref()

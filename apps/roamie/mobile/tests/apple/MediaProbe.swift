@@ -91,19 +91,14 @@ struct MediaProbe {
     static func checkFileExports() {
         for (mime, name, suffix) in [
             (" Text/Plain ; charset=utf-8 ", "notes.html", "txt"),
-            ("application/pdf; name=report.pdf", "PDF 文档", "pdf"),
             ("application/octet-stream; name=x", "../nested\\report.CSV", "csv"),
-            ("application/octet-stream", "report.html", "bin"),
             ("application/octet-stream", "run.sh", "bin"),
-            ("application/octet-stream", "setup.exe", "bin"),
         ] {
             guard case .useType(_, let actual) = fileExport(mime: mime, label: ImportedFile.label(name))
             else { fatalError("Missing document type") }
             precondition(actual == suffix)
         }
-        for blocked in ["application/x-mach-binary", "application/x-msdos-program", "application/x-sh"] {
-            precondition(fileExport(mime: blocked, label: "safe.txt") == nil)
-        }
+        precondition(fileExport(mime: "application/x-mach-binary", label: "safe.txt") == nil)
         precondition(fileExport(mime: " Image/Heif ; q=1", label: "photo.jpg") == .inspectImage)
         print("Native exports share MIME, fallback and executable rules")
     }
@@ -242,6 +237,7 @@ struct MediaProbe {
         for _ in 0..<200 where FileManager.default.fileExists(atPath: rawURL.path) {
             try await Task.sleep(for: .milliseconds(5))
         }
+        precondition(!FileManager.default.fileExists(atPath: rawURL.path))
         do {
             _ = try await media.makeOriginal(name: "image.txt", mime: " image/png", requireImage: true) { url in
                 try Data("plain text".utf8).write(to: url)

@@ -10,7 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{LocalStore, TestResult, database_path, identity, input, layout, online, register};
+use super::{
+    LocalStore, TestResult, assert_database_integrity, database_path, identity, input, layout,
+    online, register,
+};
 
 fn cache_path(root: &Path) -> PathBuf {
     root.join("cache/roamie/media.sqlite3")
@@ -80,7 +83,7 @@ fn system_eviction_and_corruption_are_local_cache_misses() -> TestResult {
             .len(),
         1
     );
-    store.verify_integrity()?;
+    assert_database_integrity(root.path())?;
     Ok(())
 }
 

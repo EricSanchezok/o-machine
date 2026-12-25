@@ -103,40 +103,93 @@ struct AudioProbe {
     }
 
     @MainActor
+    private final class StepClock {
+        private var sleeper: CheckedContinuation<Void, Error>?
+        private var waiter: CheckedContinuation<Void, Never>?
+
+        func sleep(_: Int) async throws {
+            try Task.checkCancellation()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    sleeper = continuation
+                    let pending = waiter
+                    waiter = nil
+                    pending?.resume()
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    guard let continuation = self?.sleeper else { return }
+                    self?.sleeper = nil
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        }
+
+        func tick() async {
+            if sleeper == nil {
+                await withCheckedContinuation { waiter = $0 }
+            }
+            guard let continuation = sleeper else { fatalError("Expected pending drain step") }
+            sleeper = nil
+            continuation.resume()
+        }
+
+        func waitNextStep() async {
+            if sleeper != nil { return }
+            await withCheckedContinuation { waiter = $0 }
+        }
+    }
+
+    @MainActor
     private static func pausedWatchdog() async throws {
         var paused = true
         var active = true
+        var completed = false
+        let clock = StepClock()
         let task = Task { @MainActor in
-            try await SpeechOutput.waitUnpausedDrain(
+            let expired = try await SpeechOutput.waitUnpausedDrain(
                 timeoutMs: 60, stepMs: 10,
-                isPaused: { paused }, isActive: { active }
+                isPaused: { paused }, isActive: { active },
+                sleep: { try await clock.sleep($0) }
             )
+            completed = true
+            return expired
         }
-        // Stay paused well beyond the 60ms unpaused drain timeout.
-        try await Task.sleep(for: .milliseconds(140))
-        precondition(!task.isCancelled)
-        var finishedWhilePaused = false
-        let race = Task { @MainActor in
-            _ = try? await task.value
-            finishedWhilePaused = paused
+        // Stay paused well beyond the 60ms unpaused drain timeout (12 * 10ms = 120ms).
+        for _ in 0..<12 {
+            await clock.tick()
+            await clock.waitNextStep()
+            precondition(!completed, "Drain watchdog expired while playback was paused")
         }
-        try await Task.sleep(for: .milliseconds(40))
-        precondition(!finishedWhilePaused, "Drain watchdog expired while playback was paused")
+        // Resume unpaused: first 5 steps (50ms) remain active; the 6th (60ms) expires.
         paused = false
+        for _ in 0..<5 {
+            await clock.tick()
+            await clock.waitNextStep()
+            precondition(!completed, "Drain watchdog expired before unpaused budget elapsed")
+        }
+        await clock.tick()
         let expired = try await task.value
-        _ = await race.value
-        precondition(expired, "Drain watchdog did not expire after resuming unpaused")
+        precondition(completed && expired, "Drain watchdog did not expire after resuming unpaused")
 
         // Deactivating while paused exits cleanly without expiring.
         paused = true
+        let cancelClock = StepClock()
         let cancelled = Task { @MainActor in
             try await SpeechOutput.waitUnpausedDrain(
                 timeoutMs: 60, stepMs: 10,
-                isPaused: { paused }, isActive: { active }
+                isPaused: { paused }, isActive: { active },
+                sleep: { try await cancelClock.sleep($0) }
             )
         }
-        try await Task.sleep(for: .milliseconds(30))
+        await cancelClock.tick()
+        await cancelClock.waitNextStep()
         active = false
+        await cancelClock.tick()
         let cancelledExpired = try await cancelled.value
         precondition(!cancelledExpired)
     }
@@ -157,13 +210,32 @@ struct AudioProbe {
         // Pause while current == nil (between chunks).
         output.setPaused(true)
         var metered = false
+        var started = false
+        var startedWaiter: CheckedContinuation<Void, Never>?
         let task = Task { @MainActor in
+            started = true
+            startedWaiter?.resume()
+            startedWaiter = nil
             try await output.play(wave) { _ in metered = true }
         }
+        if !started {
+            await withCheckedContinuation { startedWaiter = $0 }
+        }
+        // `play` runs synchronously on MainActor until its continuation suspends,
+        // so the buffer is scheduled and the meter loop is running before we sleep.
+        precondition(output.hasActivePlayback && !output.isNodePlaying)
         try await Task.sleep(for: .milliseconds(80))
-        precondition(!metered, "Paused SpeechOutput emitted meter / played chunk while paused")
+        precondition(!metered && output.hasActivePlayback && !output.isNodePlaying,
+                     "Paused SpeechOutput emitted meter / played chunk while paused")
         output.stop()
-        _ = try? await task.value
+        do {
+            try await task.value
+            fatalError("Expected stop() to interrupt paused playback")
+        } catch let error as RoamieNativeAudio.AudioFailure {
+            guard case .interrupted = error else {
+                fatalError("Unexpected audio failure: \(error)")
+            }
+        }
     }
 
     private static func playback() throws {

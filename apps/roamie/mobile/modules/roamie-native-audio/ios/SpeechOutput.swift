@@ -56,6 +56,9 @@ final class SpeechOutput {
     private var sequence: UInt64 = 0
     private var paused = false
 
+    var hasActivePlayback: Bool { current != nil }
+    var isNodePlaying: Bool { node.isPlaying }
+
     init(engine: AVAudioEngine) throws {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1) else {
             throw AudioFailure.invalidFormat
@@ -109,11 +112,12 @@ final class SpeechOutput {
         timeoutMs: Int = 2_000,
         stepMs: Int = 20,
         isPaused: @MainActor () -> Bool,
-        isActive: @MainActor () -> Bool
+        isActive: @MainActor () -> Bool,
+        sleep: @MainActor (Int) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) }
     ) async throws -> Bool {
         var remainingMs = timeoutMs
         while remainingMs > 0 {
-            try await Task.sleep(for: .milliseconds(stepMs))
+            try await sleep(stepMs)
             guard !Task.isCancelled, isActive() else { return false }
             if !isPaused() { remainingMs -= stepMs }
         }

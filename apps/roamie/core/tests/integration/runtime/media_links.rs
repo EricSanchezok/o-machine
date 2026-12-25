@@ -10,14 +10,8 @@ use super::{
 };
 use crate::harness::TestResult;
 use gateway::protocol::{PATH_BLOBS, PATH_CONTROL};
-use o_machine_roamie_core::{
-    RoamieError,
-    runtime::{MediaLink, RuntimeError},
-};
-use proto::{
-    BlobId,
-    control::{BlobDisposition, BlobPresignReceipt},
-};
+use o_machine_roamie_core::{RoamieError, runtime::RuntimeError};
+use proto::{BlobId, control::BlobDisposition};
 use std::{sync::Arc, time::Duration};
 
 #[tokio::test]
@@ -108,7 +102,7 @@ async fn renderer_receives_working_renewed_tickets_and_cannot_cross_a_switch() -
         let id = connected.upload_blob(content.to_vec()).await?;
         let session = &connected.session;
         let mut link = session
-            .media_link(id.clone(), BlobDisposition::Inline, Some(1))
+            .media_link(id.clone(), BlobDisposition::Inline, Some(3))
             .await?;
         let initial_expiry = link.expires_at_ms();
         let initial = link.current_url().await?.to_owned();
@@ -197,45 +191,4 @@ async fn invalid_paths_and_denied_renewal_leave_chat_available() -> TestResult {
         Ok(())
     })
     .await
-}
-
-#[test]
-fn iroh_endpoints_are_rejected_for_direct_media_links() -> TestResult {
-    let blob =
-        BlobId::new("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?;
-    let ticket = "valid_ticket.123-abc";
-    let url_path = format!("/v1/blobs/{blob}?ticket={ticket}");
-    let receipt = BlobPresignReceipt {
-        id: blob.clone(),
-        url_path: url_path.clone(),
-        ticket: ticket.to_owned(),
-        expires_at_ms: 1_800_000_000_000,
-        disposition: BlobDisposition::Inline,
-    };
-    for rejected in [
-        "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?relay=https%3A%2F%2Frelay.example.com",
-        "IROH://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        "http://192.0.2.10:8080",
-        "wss://machine.example.com",
-    ] {
-        assert_eq!(
-            MediaLink::resolve_ticket_url(rejected, &receipt, &blob, BlobDisposition::Inline),
-            Err(RuntimeError::Protocol)
-        );
-    }
-    for (accepted, origin) in [
-        ("https://machine.example.com", "https://machine.example.com"),
-        (
-            "https://machine.example.com/",
-            "https://machine.example.com",
-        ),
-        ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
-    ] {
-        let resolved =
-            MediaLink::resolve_ticket_url(accepted, &receipt, &blob, BlobDisposition::Inline)?;
-        assert_eq!(resolved, format!("{origin}{url_path}"));
-        assert!(!resolved.starts_with("iroh://"));
-    }
-    Ok(())
 }

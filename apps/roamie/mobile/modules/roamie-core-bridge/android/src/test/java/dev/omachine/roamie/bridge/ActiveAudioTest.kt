@@ -82,6 +82,7 @@ class ActiveAudioTest {
             while (true) {
                 val count = guarded.useIfOpen { it.accept() } ?: break
                 if (count == 1) firstFrame.countDown()
+                Thread.yield()
             }
         }
         assertTrue(firstFrame.await(3, TimeUnit.SECONDS))

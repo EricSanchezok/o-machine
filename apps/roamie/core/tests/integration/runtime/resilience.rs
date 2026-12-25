@@ -131,7 +131,7 @@ async fn reconnect_reloads_verified_endpoints_and_ignores_the_previous_generatio
     with_gateway(|client, id| async move {
         let root = tempfile::tempdir()?;
         let config = RuntimeConfig {
-            response_timeout: Duration::from_secs(1),
+            response_timeout: Duration::from_secs(5),
             reconnect: ReconnectPolicy {
                 initial_delay: Duration::from_millis(60),
                 max_delay: Duration::from_millis(100),

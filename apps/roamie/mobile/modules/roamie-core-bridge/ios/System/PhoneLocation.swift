@@ -50,6 +50,7 @@ protocol LocationEnvironment: AnyObject {
     func servicesEnabled() async -> Bool
     func now() -> Date
     func uptime() -> TimeInterval
+    func sleep(nanoseconds: UInt64) async throws
     func observeEvents(_ handler: @escaping @MainActor (LocationAppEvent) -> Void) -> AnyObject
     func removeObserver(_ token: AnyObject)
     func setPromptOpen(_ open: Bool)
@@ -233,17 +234,18 @@ final class PhoneObservation {
         let precise = purpose == .current && access == .precise
         preferHighAccuracy = precise
         fallbackAllowed = !precise
+        let env = environment
         if precise {
             let budgetNs = timing.precisePrimaryBudgetNs
             convergenceTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: budgetNs)
+                try? await env.sleep(nanoseconds: budgetNs)
                 guard !Task.isCancelled else { return }
                 self?.allowFallback()
             }
         }
         let timeoutNs = purpose == .current ? timing.currentTimeoutNs : timing.coarseTimeoutNs
         timeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: timeoutNs)
+            try? await env.sleep(nanoseconds: timeoutNs)
             guard !Task.isCancelled else { return }
             self?.finishOnTimeout()
         }
@@ -433,6 +435,9 @@ private final class UIKitLocationEnvironment: LocationEnvironment {
 
     func now() -> Date { Date() }
     func uptime() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+    func sleep(nanoseconds: UInt64) async throws {
+        try await Task.sleep(nanoseconds: nanoseconds)
+    }
 
     func observeEvents(_ handler: @escaping @MainActor (LocationAppEvent) -> Void) -> AnyObject {
         let center = NotificationCenter.default

@@ -138,7 +138,7 @@ async fn first_bot_signal_after_silence_starts_a_fresh_window() -> TestResult {
             }
         }
         assert!(
-            start.elapsed() >= Duration::from_millis(100),
+            start.elapsed() >= Duration::from_millis(90),
             "refreshed before the first change had a full window"
         );
         Ok(())

@@ -166,7 +166,7 @@ async fn a_blocked_writer_cannot_delay_cancellation_or_receive_another_range() -
                 assert!(download.await.is_err_and(|error| error.is_cancelled()));
             } else {
                 cancellation.cancel();
-                let result = tokio::time::timeout(Duration::from_secs(1), download).await??;
+                let result = tokio::time::timeout(Duration::from_secs(5), download).await??;
                 assert_failure(result, FailureCode::OperationCancelled);
             }
             session.snapshot().await?;

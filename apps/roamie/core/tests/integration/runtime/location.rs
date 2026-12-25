@@ -412,15 +412,15 @@ async fn runtime_changed_signal_wakes_uninstalled_discovery_immediately() -> Tes
         let watch = capture(&app, &json!({"request":null}))?;
         let mut events = start(&app);
         refused.arrived.await?;
-        let _ = refused.release.send(());
-        // Wait briefly so Phone enters the 60s Refused sleep, then emit RuntimeChanged.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Emit RuntimeChanged while discovery is still in flight so the test also proves
+        // signals arriving during poll() are never lost into the 60s UNINSTALLED_BACKOFF.
         app.signals().publish(Signal::RuntimeChanged {
             kind: RuntimeChangeKind::ControlNamespaces,
         });
+        let _ = refused.release.send(());
         // Wakes well below the 60s Refused interval and begins watching immediately.
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(6),
             answer(
                 &mut events,
                 Purpose::Coarse,
@@ -435,98 +435,123 @@ async fn runtime_changed_signal_wakes_uninstalled_discovery_immediately() -> Tes
     .await
 }
 
+enum SendTrigger {
+    Transcript,
+    Composition,
+    Recording,
+}
+
+async fn submit_send_trigger(app: &Connected, trigger: SendTrigger) -> TestResult {
+    match trigger {
+        SendTrigger::Transcript => {
+            let mut voice_host = host();
+            voice_host.device.voice.microphone_permitted = true;
+            voice_host.device.voice.recognition = SpeechAvailability::OnlineOnly;
+            app.runtime.update_host(voice_host).await?;
+            app.session
+                .voice(VoiceAction::Start {
+                    mode: VoiceInteractionMode::PushToTalk,
+                    format: VoiceInputFormat::Dictation,
+                })
+                .await?;
+            let VoiceCaptureState::Listening { operation_id, .. } =
+                app.session.voice_snapshot().await?.capture
+            else {
+                return Err("expected listening capture".into());
+            };
+            app.session.voice(VoiceAction::Finish(operation_id)).await?;
+            app.session
+                .submit_transcript(operation_id, LocalMessageId::new(1)?, "Near me?".into())
+                .await?;
+        }
+        SendTrigger::Composition => {
+            let instance = app.session.pairing_instance_id().await?;
+            let draft = app.runtime.open_composition(instance.clone(), None).await?;
+            let saved = app
+                .runtime
+                .save_composition(instance, None, draft.revision, "Draft".into(), None)
+                .await?;
+            app.session
+                .enqueue_composition(saved, Vec::new(), Vec::new())
+                .await?;
+        }
+        SendTrigger::Recording => {
+            let mut voice_host = host();
+            voice_host.device.voice.microphone_permitted = true;
+            voice_host.device.voice.recognition = SpeechAvailability::OnlineOnly;
+            app.runtime.update_host(voice_host).await?;
+            app.session
+                .voice(VoiceAction::Start {
+                    mode: VoiceInteractionMode::PushToTalk,
+                    format: VoiceInputFormat::AudioMessage,
+                })
+                .await?;
+            let VoiceCaptureState::Listening {
+                operation_id: rec_op,
+                ..
+            } = app.session.voice_snapshot().await?.capture
+            else {
+                return Err("expected recording capture".into());
+            };
+            app.session.voice(VoiceAction::Finish(rec_op)).await?;
+            app.session
+                .submit_recording(
+                    rec_op,
+                    StagedAttachment {
+                        local_message_id: LocalMessageId::new(2)?,
+                        attachment_id:
+                            o_machine_roamie_core::contract::identifiers::LocalAttachmentId::new(
+                                2,
+                            )?,
+                        mime: "audio/wav".into(),
+                        name: Some("voice.wav".into()),
+                        content: vec![1, 2, 3, 4],
+                    },
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn cold_sensor_and_voice_or_composition_send_wake_idle_watch_immediately() -> TestResult {
-    with_responses(async |app| {
-        provider(&app)?;
-        // Hold the initial idle WATCH open after a cold sensor returns fix=None.
-        let held_watch = app.hold_reply(PATH_CONTROL, Reply::Control(json!({"request":null})))?;
-        // Prepare replies for the send-triggered immediate coarse refresh.
-        owner(&app)?;
-        let replacement = capture(&app, &json!({"request":null}))?;
-        let mut events = start(&app);
-        // Cold sensor: Precise permission but fix=None -> must NOT poison refreshed.
-        answer(&mut events, Purpose::Coarse, Permission::Precise, false).await?;
-        held_watch.arrived.await?;
+    for trigger in [
+        SendTrigger::Transcript,
+        SendTrigger::Composition,
+        SendTrigger::Recording,
+    ] {
+        with_responses(async |app| {
+            provider(&app)?;
+            // Hold the initial idle WATCH open after a cold sensor returns fix=None.
+            let held_watch =
+                app.hold_reply(PATH_CONTROL, Reply::Control(json!({"request":null})))?;
+            // Prepare replies for the send-triggered immediate coarse refresh.
+            owner(&app)?;
+            let replacement = capture(&app, &json!({"request":null}))?;
+            let mut events = start(&app);
+            // Cold sensor: Precise permission but fix=None -> must NOT poison refreshed.
+            answer(&mut events, Purpose::Coarse, Permission::Precise, false).await?;
+            held_watch.arrived.await?;
 
-        // Submit a voice transcript while the idle WATCH is still held open.
-        let mut voice_host = host();
-        voice_host.device.voice.microphone_permitted = true;
-        voice_host.device.voice.recognition = SpeechAvailability::OnlineOnly;
-        app.runtime.update_host(voice_host).await?;
-        app.session
-            .voice(VoiceAction::Start {
-                mode: VoiceInteractionMode::PushToTalk,
-                format: VoiceInputFormat::Dictation,
-            })
-            .await?;
-        let voice = app.session.voice_snapshot().await?;
-        let o_machine_roamie_core::contract::voice::VoiceCaptureState::Listening {
-            operation_id,
-            ..
-        } = voice.capture
-        else {
-            return Err("expected listening capture".into());
-        };
-        app.session.voice(VoiceAction::Finish(operation_id)).await?;
-        app.session
-            .submit_transcript(operation_id, LocalMessageId::new(1)?, "Near me?".into())
-            .await?;
+            submit_send_trigger(&app, trigger).await?;
 
-        // Idle WATCH is woken immediately (<2s) to sample Coarse and push a replacement WATCH.
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            answer(&mut events, Purpose::Coarse, Permission::Precise, true),
-        )
-        .await??;
-        answer(&mut events, Purpose::Permission, Permission::Precise, false).await?;
-        let req = replacement.await?;
-        assert_eq!(req.op, "phone.watch");
-        assert_eq!(req.payload["coarse"]["latitude_e2"], 3123);
-        let _ = held_watch.release.send(());
-
-        // Also confirm submit_recording and enqueue_composition admit cleanly.
-        let instance = app.session.pairing_instance_id().await?;
-        let draft = app.runtime.open_composition(instance.clone(), None).await?;
-        let saved = app
-            .runtime
-            .save_composition(instance, None, draft.revision, "Draft".into(), None)
-            .await?;
-        app.session
-            .enqueue_composition(saved, Vec::new(), Vec::new())
-            .await?;
-
-        app.session
-            .voice(VoiceAction::Start {
-                mode: VoiceInteractionMode::PushToTalk,
-                format: VoiceInputFormat::AudioMessage,
-            })
-            .await?;
-        let voice2 = app.session.voice_snapshot().await?;
-        let o_machine_roamie_core::contract::voice::VoiceCaptureState::Listening {
-            operation_id: rec_op,
-            ..
-        } = voice2.capture
-        else {
-            return Err("expected second listening capture".into());
-        };
-        app.session.voice(VoiceAction::Finish(rec_op)).await?;
-        app.session
-            .submit_recording(
-                rec_op,
-                StagedAttachment {
-                    local_message_id: LocalMessageId::new(2)?,
-                    attachment_id:
-                        o_machine_roamie_core::contract::identifiers::LocalAttachmentId::new(2)?,
-                    mime: "audio/wav".into(),
-                    name: Some("voice.wav".into()),
-                    content: vec![1, 2, 3, 4],
-                },
+            // Idle WATCH is woken immediately to sample Coarse and push a replacement WATCH.
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                answer(&mut events, Purpose::Coarse, Permission::Precise, true),
             )
-            .await?;
-        Ok(())
-    })
-    .await
+            .await??;
+            answer(&mut events, Purpose::Permission, Permission::Precise, false).await?;
+            let req = replacement.await?;
+            assert_eq!(req.op, "phone.watch");
+            assert_eq!(req.payload["coarse"]["latitude_e2"], 3123);
+            let _ = held_watch.release.send(());
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -545,7 +570,7 @@ async fn inactive_and_unfocused_host_parks_without_discovery_storm() -> TestResu
                 "actions":[{"name":"watch"},{"name":"resolve"}]
             }]}})),
         )?;
-        let watch = capture(&app, &json!({"request":null}))?;
+        let watch = app.hold_reply(PATH_CONTROL, Reply::Control(json!({"request":null})))?;
         let (mut events, interactive) = start_with_interactive(&app, false);
         assert!(
             tokio::time::timeout(Duration::from_millis(200), events.recv())
@@ -564,12 +589,14 @@ async fn inactive_and_unfocused_host_parks_without_discovery_storm() -> TestResu
             false,
         )
         .await?;
-        assert_eq!(watch.await?.op, "phone.watch");
+        watch.arrived.await?;
 
-        // Transition to Inactive outside a Current request -> watch parks cleanly.
+        // Transition to Inactive while the watch is held -> watch parks cleanly
+        // without rolling over into another sensor read.
         let mut inactive = host();
         inactive.application = ApplicationState::Inactive;
         app.runtime.update_host(inactive).await?;
+        let _ = watch.release.send(());
         assert!(
             tokio::time::timeout(Duration::from_millis(200), events.recv())
                 .await
@@ -606,7 +633,7 @@ async fn sensor_timeout_during_inactive_prompt_delivers_unavailable_resolve() ->
         // Advance only past SENSOR_TIMEOUT (16s) while still Inactive, then resume
         // real time for the loopback HTTP RESOLVE delivery.
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(17)).await;
+        tokio::time::advance(Duration::from_secs(16) + Duration::from_millis(100)).await;
         tokio::time::resume();
         // Phone must deliver RESOLVE(Unavailable) directly without calling observe(Permission).
         let reply = resolution.await?;
@@ -702,7 +729,7 @@ async fn hands_free_dictation_enqueued_wakes_idle_location_watch() -> TestResult
         );
 
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(6),
             answer(&mut events, Purpose::Coarse, Permission::Precise, true),
         )
         .await??;

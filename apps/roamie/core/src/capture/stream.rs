@@ -20,8 +20,7 @@ const MAX_PENDING_BYTES: usize = HANDS_FREE_LIMIT_MS as usize / FRAME_MS as usiz
 // Upper bound on queued entries including zero-byte tombstones for discarded continuations.
 const MAX_QUEUED_SLOTS: usize = 32;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ClosedReason {
+enum ClosedReason {
     Discarded,
     LimitReached,
 }
@@ -88,13 +87,6 @@ impl MicrophoneInput {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    pub fn closed_reason(&self) -> Option<ClosedReason> {
-        match &*self.lock() {
-            StreamState::Open(_) => None,
-            StreamState::Closed(reason) => Some(*reason),
-        }
     }
 
     pub fn accept_frame(&self, pcm: &[u8], echo_controlled: bool) -> Result<CaptureObservation> {

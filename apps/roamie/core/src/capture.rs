@@ -10,8 +10,8 @@ mod detector;
 mod stream;
 mod utterance;
 
+pub use stream::MicrophoneInput;
 pub(crate) use stream::NextUtterance;
-pub use stream::{ClosedReason, MicrophoneInput};
 use utterance::Utterance;
 
 use crate::{Result, RoamieError};

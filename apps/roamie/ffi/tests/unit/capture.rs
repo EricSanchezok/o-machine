@@ -36,33 +36,55 @@ fn hands_free_capture_coordinates_playback_and_reports_audio_too_long() -> Resul
     assert!(capture.prepare_playback());
     assert!(!capture.prepare_playback());
     capture.playback_started();
+    capture.playback_finished();
+
     let word = &NI_HAO[44..][..15 * 640];
     let silence = vec![0_u8; 640];
-    let mut paused = false;
-    let mut started = false;
-    for frame in word.as_chunks::<640>().0.iter().cycle().take(40) {
-        let obs = capture.accept_frame(frame.to_vec(), true)?;
-        paused |= obs.pause_playback;
-        if obs.signal == SpeechSignal::Start {
-            started = true;
-            break;
+    // Complete five short utterances without draining to hit the hands-free backlog cap
+    // and verify the FFI surface maps the closed stream to FailureCode::AudioTooLong.
+    for index in 0..5 {
+        let mut terminal = SpeechSignal::None;
+        for frame in word
+            .as_chunks::<640>()
+            .0
+            .iter()
+            .map(<[u8; 640]>::as_slice)
+            .chain(std::iter::repeat_n(silence.as_slice(), 120))
+        {
+            terminal = capture.accept_frame(frame.to_vec(), true)?.signal;
+            if matches!(terminal, SpeechSignal::End | SpeechSignal::LimitReached) {
+                break;
+            }
         }
+        assert_eq!(
+            terminal,
+            if index == 4 {
+                SpeechSignal::LimitReached
+            } else {
+                SpeechSignal::End
+            }
+        );
+        assert!(!capture.prepare_playback());
     }
-    assert!(paused && started);
-    capture.playback_finished();
-    let mut ended = false;
-    for _ in 0..120 {
-        if capture.accept_frame(silence.clone(), true)?.signal == SpeechSignal::End {
-            ended = true;
-            break;
-        }
-    }
-    assert!(ended);
-    // An unconsumed completed utterance blocks a new playback until transcribed.
-    assert!(!capture.prepare_playback());
-    capture.discard();
     assert_eq!(
         capture
+            .accept_frame(silence.clone(), true)
+            .err()
+            .map(|error| error.failure().code),
+        Some(FailureCode::AudioTooLong)
+    );
+    assert_eq!(
+        capture
+            .finish_wave()
+            .err()
+            .map(|error| error.failure().code),
+        Some(FailureCode::AudioTooLong)
+    );
+
+    let discarded = SpeechCapture::new(CaptureMode::HandsFree);
+    discarded.discard();
+    assert_eq!(
+        discarded
             .accept_frame(silence, true)
             .err()
             .map(|error| error.failure().code),
