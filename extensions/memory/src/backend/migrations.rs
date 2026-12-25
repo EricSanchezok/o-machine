@@ -9,22 +9,29 @@
 //! - **v1**: Declares all 11 durable tables (`memory_meta`, `stream_cursors`, `episodes`, `entities`,
 //!   `entity_aliases`, `memories`, `memories_fts`, `memory_evidence`, `memory_edges`,
 //!   `bot_bank_acl`, `mental_models`).
-//! - **v2**: Adds per-model `mental_models.max_bytes` (`INTEGER NOT NULL DEFAULT 2048`), backfills
-//!   default standing budgets (`self_private` `6 KiB`, `self_prefs` `2 KiB`), and performs one-time
-//!   budget-guarded seeding of default standing models (`self_private`, `self_prefs`, `peer_profiles`).
+//! - **v2**: Adds per-model `mental_models.max_bytes` (`INTEGER NOT NULL DEFAULT 2048`) and
+//!   monotonic `mental_models.revision` (`INTEGER NOT NULL DEFAULT 0`), backfills default standing
+//!   budgets (`self_private` `6 KiB`, `self_prefs` `2 KiB`), and performs one-time budget-guarded
+//!   seeding of default standing models (`self_private`, `self_prefs`, `peer_profiles`).
 
+use std::collections::hash_map::RandomState;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use rusqlite::backup::Backup;
 use rusqlite_migration::{M, Migrations};
+use tracing::info;
 
 use crate::contract::{MemoryError, Result};
 
 const BACKUP_PAGES_PER_STEP: i32 = 64;
 const BACKUP_STEP_PAUSE: Duration = Duration::from_millis(2);
+static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MIGRATION_0001_INITIAL: &str = r"
 CREATE TABLE memory_meta (
@@ -172,6 +179,7 @@ CREATE TABLE mental_models (
 
 const MIGRATION_0002_MENTAL_MODEL_BUDGETS_AND_PEERS: &str = r"
 ALTER TABLE mental_models ADD COLUMN max_bytes INTEGER NOT NULL DEFAULT 2048;
+ALTER TABLE mental_models ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
 
 UPDATE mental_models SET max_bytes = 6144 WHERE slug = 'self_private';
 UPDATE mental_models SET max_bytes = 2048 WHERE slug = 'self_prefs';
@@ -212,7 +220,7 @@ SELECT
     'peer_profiles',
     'peer/*',
     'foreground',
-    'Synthesize concise, factual profiles of key people (such as the primary user/owner, family, friends, and collaborators) grouped by person/bank from peer/* memories. Highlight each person''s role/relationship, preferences, active plans, upcoming dates/deadlines, and standing context; keep dates concrete and omit speculative chatter.',
+    'Synthesize concise, factual profiles of key people (such as family, friends, colleagues, and collaborators) grouped by person/bank from peer/* memories. Highlight each person''s role/relationship, preferences, active plans, upcoming dates/deadlines, and standing context; keep dates concrete and omit speculative chatter.',
     '',
     '',
     '[]',
@@ -250,13 +258,22 @@ pub fn apply_migrations(conn: &mut Connection, db_path: &Path) -> Result<u32> {
         )));
     }
 
-    if current > 0 && current < TARGET_SCHEMA_VERSION {
-        create_pre_migration_backup(conn, db_path, current, TARGET_SCHEMA_VERSION)?;
-    }
+    let backup_path = if current > 0 && current < TARGET_SCHEMA_VERSION {
+        create_pre_migration_backup(conn, db_path, current, TARGET_SCHEMA_VERSION)?
+    } else {
+        None
+    };
 
-    migrations()
-        .to_latest(conn)
-        .map_err(|err| MemoryError::Storage(format!("apply sqlite migrations: {err}")))?;
+    migrations().to_latest(conn).map_err(|err| {
+        if let Some(ref backup) = backup_path {
+            MemoryError::Storage(format!(
+                "apply sqlite migrations (pre-migration backup preserved at '{}'): {err}",
+                backup.display()
+            ))
+        } else {
+            MemoryError::Storage(format!("apply sqlite migrations: {err}"))
+        }
+    })?;
 
     let applied: u32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -269,13 +286,20 @@ fn create_pre_migration_backup(
     db_path: &Path,
     from_version: u32,
     to_version: u32,
-) -> Result<()> {
-    let Some(file_name) = db_path.file_name().and_then(|n| n.to_str()) else {
-        return Ok(());
-    };
-    if file_name.is_empty() || file_name == ":memory:" {
-        return Ok(());
+) -> Result<Option<PathBuf>> {
+    if db_path.as_os_str().is_empty() || db_path == Path::new(":memory:") {
+        return Ok(None);
     }
+    let Some(file_name) = db_path.file_name() else {
+        return Err(MemoryError::Storage(format!(
+            "cannot determine filename for pre-migration backup of '{}'",
+            db_path.display()
+        )));
+    };
+    if file_name.is_empty() || file_name == OsStr::new(":memory:") {
+        return Ok(None);
+    }
+
     let parent = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -283,29 +307,41 @@ fn create_pre_migration_backup(
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let dest = parent.join(format!(
-        "{file_name}.pre-migrate-v{from_version}-to-v{to_version}-{ts_ms}.db"
+    let pid = std::process::id();
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u32(pid);
+    let nonce = hasher.finish();
+
+    let mut dest_name = OsString::from(file_name);
+    dest_name.push(format!(
+        ".pre-migrate-v{from_version}-to-v{to_version}-{ts_ms}-{pid}-{seq}.db"
     ));
-    let staging: PathBuf = parent.join(format!(
-        ".{file_name}.pre-migrate-v{from_version}-to-v{to_version}-{ts_ms}.tmp"
+    let dest = parent.join(dest_name);
+
+    let mut staging_name = OsString::from(".");
+    staging_name.push(file_name);
+    staging_name.push(format!(
+        ".pre-migrate-v{from_version}-to-v{to_version}-{ts_ms}.tmp.{pid}.{seq}.{nonce:016x}"
     ));
+    let staging: PathBuf = parent.join(staging_name);
 
     let result = (|| -> Result<()> {
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&staging)
-                .map_err(|err| {
-                    MemoryError::Storage(format!(
-                        "create pre-migration backup '{}': {err}",
-                        staging.display()
-                    ))
-                })?;
+            open_opts.mode(0o600);
         }
+        open_opts.open(&staging).map_err(|err| {
+            MemoryError::Storage(format!(
+                "pre-create 0600 pre-migration backup staging '{}': {err}",
+                staging.display()
+            ))
+        })?;
+
         let mut backup_conn = Connection::open(&staging).map_err(|err| {
             MemoryError::Storage(format!(
                 "open pre-migration backup '{}': {err}",
@@ -320,6 +356,7 @@ fn create_pre_migration_backup(
             .map_err(|err| MemoryError::Storage(format!("execute pre-migration backup: {err}")))?;
         drop(backup);
         drop(backup_conn);
+        enforce_db_files_0600(&staging);
         fs::rename(&staging, &dest).map_err(|err| {
             MemoryError::Storage(format!(
                 "commit pre-migration backup '{}' -> '{}': {err}",
@@ -327,11 +364,45 @@ fn create_pre_migration_backup(
                 dest.display()
             ))
         })?;
+        enforce_db_files_0600(&dest);
         Ok(())
     })();
 
     if result.is_err() {
-        let _ = fs::remove_file(&staging);
+        remove_sqlite_files(&staging);
     }
-    result
+    result?;
+    info!(
+        from_version,
+        to_version,
+        backup_path = %dest.display(),
+        "created pre-migration memory.db backup"
+    );
+    Ok(Some(dest))
 }
+
+fn remove_sqlite_files(base: &Path) {
+    let _ = fs::remove_file(base);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = OsString::from(base.as_os_str());
+        sidecar.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
+#[cfg(unix)]
+fn enforce_db_files_0600(base: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path_os = OsString::from(base.as_os_str());
+        path_os.push(suffix);
+        let path = PathBuf::from(path_os);
+        if path.exists() {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn enforce_db_files_0600(_base: &Path) {}

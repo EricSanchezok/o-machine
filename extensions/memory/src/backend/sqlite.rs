@@ -25,18 +25,22 @@ use crate::backend::cache::VectorCache;
 use crate::backend::graph::{DEFAULT_SPREAD_HOPS, GraphCache};
 use crate::backend::migrations::apply_migrations;
 use crate::backend::sqlite_cold::{
+    clear_mental_model_dirty_if_revision_tx, commit_mental_model_compilation_tx,
     delete_mental_model_tx, find_conflict_candidates_sync, find_observation_clusters_sync,
-    get_mental_model_sync, list_entity_alias_candidates_sync, list_memories_for_bank_pattern_sync,
-    list_mental_models_sync, list_recent_memories_since_sync, merge_entity_into_tx,
+    get_mental_model_sync, get_mental_model_with_revision_sync, list_entity_alias_candidates_sync,
+    list_memories_for_bank_pattern_sync, list_mental_models_sync,
+    list_mental_models_with_revision_sync, list_recent_memories_since_sync,
+    mark_mental_model_dirty_if_revision_tx, merge_entity_into_tx,
     propagate_observation_provenance_tx, record_rejected_entity_pairs_tx, save_mental_model_tx,
-    upsert_mental_model_tx,
+    set_mental_model_tx, upsert_mental_model_tx,
 };
 use crate::backend::sqlite_viz::{list_entities_sync, list_episodes_sync, query_graph_sync};
 use crate::backend::tokenize::{normalize_alias, normalize_content, tokenize_for_fts};
 use crate::backend::{
-    BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
-    EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit, MemoryBackend,
-    ObservationCluster, StreamCursor, UnembeddedMemory, UpsertMentalModelOutcome, WriteMemoryInput,
+    BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, CommitMentalModelOutcome,
+    EmbeddingBackfillItem, EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome,
+    GraphHit, MemoryBackend, ObservationCluster, SetMentalModelOutcome, StreamCursor,
+    UnembeddedMemory, UpsertMentalModelOutcome, VersionedMentalModel, WriteMemoryInput,
     WriteMemoryOutcome, is_hub_entity,
 };
 use crate::bank::{bank_pattern_matches, validate_bank_path, validate_bank_pattern};
@@ -45,7 +49,8 @@ use crate::contract::{
     MAX_MEMORY_CONTENT_BYTES, MemoryAclSetRequest, MemoryDetail, MemoryEdgeRecord,
     MemoryEntityListRequest, MemoryEntityListResponse, MemoryEpisodeListRequest,
     MemoryEpisodeListResponse, MemoryError, MemoryGraphRequest, MemoryGraphResponse, MemoryKind,
-    MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord, MentalModelRecord, Result,
+    MemoryListRequest, MemoryListResponse, MemoryModelSetRequest, MemoryOrigin, MemoryRecord,
+    MentalModelRecord, Result,
 };
 use crate::embed::{EmbeddingCalibration, decode_f32_le, dot_product, encode_f32_le, l2_normalize};
 use crate::util::{enforce_file_0600, ensure_dir_0700};
@@ -1040,9 +1045,23 @@ impl MemoryBackend for SqliteBackend {
         self.read_with(|conn| list_mental_models_sync(conn)).await
     }
 
+    async fn list_mental_models_with_revision(&self) -> Result<Vec<VersionedMentalModel>> {
+        self.read_with(|conn| list_mental_models_with_revision_sync(conn))
+            .await
+    }
+
     async fn get_mental_model(&self, slug: &str) -> Result<Option<MentalModelRecord>> {
         let slug = slug.to_owned();
         self.read_with(move |conn| get_mental_model_sync(conn, &slug))
+            .await
+    }
+
+    async fn get_mental_model_with_revision(
+        &self,
+        slug: &str,
+    ) -> Result<Option<VersionedMentalModel>> {
+        let slug = slug.to_owned();
+        self.read_with(move |conn| get_mental_model_with_revision_sync(conn, &slug))
             .await
     }
 
@@ -1058,6 +1077,102 @@ impl MemoryBackend for SqliteBackend {
                 save_mental_model_tx(&tx, &model)?;
                 tx.commit()
                     .map_err(|err| MemoryError::Storage(format!("commit save_mental_model: {err}")))
+            })
+            .await
+            .map_err(map_writer_err)
+    }
+
+    async fn commit_mental_model_compilation(
+        &self,
+        model: &MentalModelRecord,
+        expected_revision: u64,
+    ) -> Result<CommitMentalModelOutcome> {
+        let model = model.clone();
+        self.writer
+            .call(move |conn| -> Result<CommitMentalModelOutcome> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        MemoryError::Storage(format!(
+                            "begin commit_mental_model_compilation tx: {err}"
+                        ))
+                    })?;
+                let outcome = commit_mental_model_compilation_tx(&tx, &model, expected_revision)?;
+                tx.commit().map_err(|err| {
+                    MemoryError::Storage(format!("commit mental_model compilation: {err}"))
+                })?;
+                Ok(outcome)
+            })
+            .await
+            .map_err(map_writer_err)
+    }
+
+    async fn clear_mental_model_dirty_if_revision(
+        &self,
+        slug: &str,
+        expected_revision: u64,
+    ) -> Result<bool> {
+        let slug = slug.to_owned();
+        self.writer
+            .call(move |conn| -> Result<bool> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        MemoryError::Storage(format!("begin clear_mental_model_dirty tx: {err}"))
+                    })?;
+                let updated =
+                    clear_mental_model_dirty_if_revision_tx(&tx, &slug, expected_revision)?;
+                tx.commit().map_err(|err| {
+                    MemoryError::Storage(format!("commit clear_mental_model_dirty: {err}"))
+                })?;
+                Ok(updated)
+            })
+            .await
+            .map_err(map_writer_err)
+    }
+
+    async fn mark_mental_model_dirty_if_revision(
+        &self,
+        slug: &str,
+        expected_revision: u64,
+    ) -> Result<bool> {
+        let slug = slug.to_owned();
+        self.writer
+            .call(move |conn| -> Result<bool> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        MemoryError::Storage(format!("begin mark_mental_model_dirty tx: {err}"))
+                    })?;
+                let updated =
+                    mark_mental_model_dirty_if_revision_tx(&tx, &slug, expected_revision)?;
+                tx.commit().map_err(|err| {
+                    MemoryError::Storage(format!("commit mark_mental_model_dirty: {err}"))
+                })?;
+                Ok(updated)
+            })
+            .await
+            .map_err(map_writer_err)
+    }
+
+    async fn set_mental_model(
+        &self,
+        req: &MemoryModelSetRequest,
+        max_slot_bytes: usize,
+    ) -> Result<SetMentalModelOutcome> {
+        let req = req.clone();
+        self.writer
+            .call(move |conn| -> Result<SetMentalModelOutcome> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|err| {
+                        MemoryError::Storage(format!("begin set_mental_model tx: {err}"))
+                    })?;
+                let outcome = set_mental_model_tx(&tx, &req, max_slot_bytes)?;
+                tx.commit().map_err(|err| {
+                    MemoryError::Storage(format!("commit set_mental_model: {err}"))
+                })?;
+                Ok(outcome)
             })
             .await
             .map_err(map_writer_err)
@@ -1233,11 +1348,18 @@ impl MemoryBackend for SqliteBackend {
         &self,
         bank_pattern: &str,
         include_historical: bool,
+        fair_per_bank: bool,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>> {
         let pattern = bank_pattern.to_owned();
         self.read_with(move |conn| {
-            list_memories_for_bank_pattern_sync(conn, &pattern, include_historical, limit)
+            list_memories_for_bank_pattern_sync(
+                conn,
+                &pattern,
+                include_historical,
+                fair_per_bank,
+                limit,
+            )
         })
         .await
     }
@@ -2783,7 +2905,7 @@ fn map_writer_err(err: tokio_rusqlite::Error<MemoryError>) -> MemoryError {
 
 fn mark_matching_mental_models_dirty_tx(tx: &rusqlite::Transaction<'_>, bank: &str) -> Result<()> {
     let mut stmt = tx
-        .prepare("SELECT slug, bank_pattern FROM mental_models WHERE dirty = 0")
+        .prepare("SELECT slug, bank_pattern FROM mental_models")
         .map_err(|err| MemoryError::Storage(format!("prepare dirty mental models scan: {err}")))?;
     let candidates: Vec<(String, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -2795,7 +2917,7 @@ fn mark_matching_mental_models_dirty_tx(tx: &rusqlite::Transaction<'_>, bank: &s
     for (slug, pattern) in candidates {
         if bank_pattern_matches(&pattern, bank) {
             tx.execute(
-                "UPDATE mental_models SET dirty = 1 WHERE slug = ?1",
+                "UPDATE mental_models SET dirty = 1, revision = revision + 1 WHERE slug = ?1",
                 params![slug],
             )
             .map_err(|err| {

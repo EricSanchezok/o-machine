@@ -406,7 +406,10 @@ fn build_test_manager(
         }))
     });
     let slots: Arc<dyn SlotPublisher> = Arc::new(GatewaySlotPublisher::new(ext_omachine.clone()));
-    let model_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
+    // Start at legacy 8 KiB so live E2E tests prove `on_session_features` negotiates 16 KiB.
+    let host_slot_quota = Arc::new(AtomicUsize::new(
+        proto::runtime::LEGACY_MAX_SLOT_BYTES_PER_EXTENSION,
+    ));
     let dreamer = enable_dreamer.then(|| {
         Arc::new(Dreamer::spawn(DreamerInit {
             omachine: Some(ext_omachine.clone()),
@@ -416,7 +419,7 @@ fn build_test_manager(
             slots: Arc::clone(&slots),
             observer: observer.clone(),
             coordinator: None,
-            model_sync_lock: Some(Arc::clone(&model_sync_lock)),
+            host_slot_quota: Some(Arc::clone(&host_slot_quota)),
             initial_config: fallback_config.clone(),
         }))
     });
@@ -431,7 +434,7 @@ fn build_test_manager(
         observer,
         dreamer,
         slots: Some(slots),
-        model_sync_lock: Some(model_sync_lock),
+        host_slot_quota: Some(host_slot_quota),
         fallback_config,
     }))
 }

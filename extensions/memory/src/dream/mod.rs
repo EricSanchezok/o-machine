@@ -12,9 +12,10 @@ pub mod consolidate;
 pub mod mental_model;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant as StdInstant};
 
+use proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION;
 use sdk::{CancelToken, OMachineClient};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -40,8 +41,8 @@ pub use consolidate::{
     parse_observation_response, run_entity_and_observation_consolidation,
 };
 pub use mental_model::{
-    GatewaySlotPublisher, MentalModelStageStats, SlotPublisher, build_mental_model_request,
-    clamp_markdown_bytes, run_mental_model_compilation,
+    GatewaySlotPublisher, MentalModelCompileOptions, MentalModelStageStats, SlotPublisher,
+    build_mental_model_request, clamp_markdown_bytes, run_mental_model_compilation,
 };
 
 pub(crate) async fn race_cancel<T>(
@@ -79,9 +80,10 @@ pub struct DreamerInit {
     pub observer: Option<Arc<WarmObserver>>,
     /// Optional ONNX backfill coordinator notified when synthesized observations lack embeddings.
     pub coordinator: Option<Arc<ModelRuntimeCoordinator>>,
-    /// Optional shared lock serializing Stage 3 mental model commit/slot sync against concurrent
-    /// `memory.model.{set,delete}` Control Plane mutations.
-    pub model_sync_lock: Option<Arc<Mutex<()>>>,
+    /// Optional shared live host per-extension `StaticSlot` byte quota updated on registration
+    /// (`8_192` on legacy `oms <= v0.1.6` hosts, `16_384` when `SlotQuota16k` is negotiated;
+    /// defaults to `16_384` when `None`).
+    pub host_slot_quota: Option<Arc<AtomicUsize>>,
     /// Initial validated runtime configuration (`mode`, `dream_idle_mins`, `cluster_min_items`, `model`).
     pub initial_config: MemoryRuntimeConfig,
 }
@@ -91,6 +93,7 @@ pub struct Dreamer {
     tx: mpsc::UnboundedSender<DreamCommand>,
     last_activity_ms: Arc<AtomicI64>,
     has_pending_bot_tape: Arc<AtomicBool>,
+    host_slot_quota: Arc<AtomicUsize>,
     cancel: CancelToken,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -121,6 +124,9 @@ impl Dreamer {
         let cancel = CancelToken::new();
         let last_activity_ms = Arc::new(AtomicI64::new(current_unix_ms()));
         let has_pending_bot_tape = Arc::new(AtomicBool::new(false));
+        let host_slot_quota = init
+            .host_slot_quota
+            .unwrap_or_else(|| Arc::new(AtomicUsize::new(MAX_SLOT_BYTES_PER_EXTENSION)));
         let worker = DreamerWorker {
             omachine: init.omachine,
             backend: init.backend,
@@ -129,9 +135,7 @@ impl Dreamer {
             slots: init.slots,
             observer: init.observer,
             coordinator: init.coordinator,
-            model_sync_lock: init
-                .model_sync_lock
-                .unwrap_or_else(|| Arc::new(Mutex::new(()))),
+            host_slot_quota: Arc::clone(&host_slot_quota),
             config: init.initial_config,
             last_activity_ms: Arc::clone(&last_activity_ms),
             has_pending_bot_tape: Arc::clone(&has_pending_bot_tape),
@@ -144,9 +148,18 @@ impl Dreamer {
             tx,
             last_activity_ms,
             has_pending_bot_tape,
+            host_slot_quota,
             cancel,
             join_handle: Mutex::new(Some(handle)),
         }
+    }
+
+    /// Updates the live negotiated host per-extension `StaticSlot` byte quota.
+    pub fn set_host_slot_quota(&self, quota_bytes: usize) {
+        self.host_slot_quota.store(
+            quota_bytes.min(MAX_SLOT_BYTES_PER_EXTENSION),
+            Ordering::Release,
+        );
     }
 
     /// Records live Foreground conversation or explicit-write activity so idle triggers wait for quiet periods.
@@ -223,7 +236,7 @@ struct DreamerWorker {
     slots: Arc<dyn SlotPublisher>,
     observer: Option<Arc<WarmObserver>>,
     coordinator: Option<Arc<ModelRuntimeCoordinator>>,
-    model_sync_lock: Arc<Mutex<()>>,
+    host_slot_quota: Arc<AtomicUsize>,
     config: MemoryRuntimeConfig,
     last_activity_ms: Arc<AtomicI64>,
     has_pending_bot_tape: Arc<AtomicBool>,
@@ -467,16 +480,18 @@ impl DreamerWorker {
             coordinator.notify_backfill();
         }
 
-        // Stage 3: Diff-gated Mental Model compilation & StaticSlot projection (<= 16 KiB).
+        // Stage 3: Diff-gated Mental Model compilation & StaticSlot projection bounded to the live
+        // negotiated host quota (`8 KiB` on legacy hosts, `16 KiB` with `SlotQuota16k`).
+        let host_slot_quota = self.host_slot_quota.load(Ordering::Acquire);
         let model_stats = run_mental_model_compilation(
             self.backend.as_ref(),
             self.generator.as_ref(),
             self.slots.as_ref(),
             target,
-            req.force_compile,
-            now_ms,
+            MentalModelCompileOptions::new(now_ms)
+                .with_host_slot_quota(host_slot_quota)
+                .with_force_compile(req.force_compile),
             &self.cancel,
-            Some(self.model_sync_lock.as_ref()),
         )
         .await?;
 

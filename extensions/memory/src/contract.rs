@@ -18,6 +18,8 @@ pub const MEMORY_EXTENSION_ID: &str = "memory";
 pub const MEMORY_CAPABILITY_GROUP: &str = "memory";
 /// Control Plane namespace registered by this extension (`memory.*`).
 pub const MEMORY_CONTROL_NAMESPACE: &str = "memory";
+/// Versioned Control Plane & Capability interface contract provided by `om-ext-memory`.
+pub const MEMORY_INTERFACE_CONTRACT: &str = "memory@1.1";
 
 /// Capability name for deep ACL-scoped hybrid recall (`memory__recall`).
 pub const TOOL_RECALL: &str = "recall";
@@ -133,8 +135,6 @@ pub const BANK_SELF_PRIVATE: &str = "self/private";
 pub const BANK_SELF_PREFS: &str = "self/prefs";
 /// Namespace prefix for personal banks (`self/*`).
 pub(crate) const BANK_SELF_PREFIX: &str = "self/";
-/// Namespace prefix for external person / peer banks (`peer/*`).
-pub const BANK_PEER_PREFIX: &str = "peer/";
 /// Namespace prefix for project/domain work banks (`work/*`).
 pub const BANK_WORK_PREFIX: &str = "work/";
 /// Namespace prefix for per-Bot private banks (`bot/*`).

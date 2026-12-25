@@ -145,6 +145,29 @@ fn cli_ui_status_and_models_render_cards_and_quota_meter() {
     assert_plain_has_no_ansi("model_set", &set_plain);
     assert!(set_plain.contains("Created standing mental model 'self_prefs'"));
     assert!(set_plain.contains("14.0 KiB / 16.0 KiB"));
+    assert!(set_plain.contains("fresh"));
+
+    // Clean empty model renders consistently as "empty" across both `render_models` and `render_model_set`.
+    let empty_clean = MentalModelRecord {
+        compiled_md: String::new(),
+        content_sha256: String::new(),
+        source_ids: Vec::new(),
+        dirty: false,
+        updated_at_ms: 0,
+        ..models_resp.models[0].clone()
+    };
+    let set_empty = ui::render_model_set(
+        &MemoryModelSetResponse {
+            model: empty_clean,
+            created: false,
+            reserved_slot_bytes: 2_048,
+            max_slot_bytes: 16_384,
+        },
+        ColorMode::Plain,
+        Some(120),
+    );
+    assert!(set_empty.contains("empty"));
+    assert!(!set_empty.contains("fresh"));
 
     let del_resp = MemoryModelDeleteResponse {
         slug: "self_prefs".to_owned(),
@@ -517,4 +540,71 @@ fn cli_ui_graph_renders_tree_mermaid_and_dot_formats() {
     assert!(dot.contains("subgraph cluster_0 {"));
     assert!(dot.contains("SQLite \\\"WAL\\\" enables concurrent reads"));
     assert!(dot.contains("\"mem_2\" -> \"mem_1\" [label=\"causal (0.85)\"];"));
+}
+
+#[test]
+fn cli_models_args_parses_subcommands_and_value_enum_exposure() -> TestResult {
+    use clap::Parser as _;
+    use om_ext_memory::cli::{MemoryCli, MemoryCommand, ModelExposureArg, ModelsCommand};
+
+    let list_default = MemoryCli::try_parse_from(["om-memory", "models"])?;
+    assert!(matches!(
+        list_default.command,
+        MemoryCommand::Models(args) if args.action.is_none()
+    ));
+
+    let list_explicit = MemoryCli::try_parse_from(["om-memory", "models", "list"])?;
+    assert!(matches!(
+        list_explicit.command,
+        MemoryCommand::Models(args) if matches!(args.action, Some(ModelsCommand::List))
+    ));
+
+    let set_cmd = MemoryCli::try_parse_from([
+        "om-memory",
+        "models",
+        "set",
+        "work_core",
+        "--bank",
+        "work/*",
+        "--exposure",
+        "both",
+        "--max-bytes",
+        "1024",
+        "--prompt",
+        "Summarize work",
+    ])?;
+    match set_cmd.command {
+        MemoryCommand::Models(args) => match args.action {
+            Some(ModelsCommand::Set(set)) => {
+                assert_eq!(set.slug, "work_core");
+                assert_eq!(set.bank.as_deref(), Some("work/*"));
+                assert_eq!(set.exposure, Some(ModelExposureArg::Both));
+                assert_eq!(set.max_bytes, Some(1024));
+                assert_eq!(set.prompt.as_deref(), Some("Summarize work"));
+            }
+            other => return Err(format!("expected ModelsCommand::Set, got {other:?}").into()),
+        },
+        other => return Err(format!("expected MemoryCommand::Models, got {other:?}").into()),
+    }
+
+    let delete_cmd = MemoryCli::try_parse_from(["om-memory", "models", "delete", "work_core"])?;
+    assert!(matches!(
+        delete_cmd.command,
+        MemoryCommand::Models(args)
+            if matches!(args.action, Some(ModelsCommand::Delete { ref slug }) if slug == "work_core")
+    ));
+
+    assert!(
+        MemoryCli::try_parse_from([
+            "om-memory",
+            "models",
+            "set",
+            "work_core",
+            "--exposure",
+            "invalid",
+        ])
+        .is_err(),
+        "ValueEnum --exposure must reject invalid values at parse time"
+    );
+    Ok(())
 }

@@ -1816,6 +1816,11 @@ async fn hardening_transcript_gating_and_static_slot_quotas() -> TestResult {
     .await;
     assert!(op_update.ok && op_update.payload["exposure"] == "foreground");
 
+    assert_eq!(
+        kernel::KernelConfig::default().max_static_slot_bytes,
+        96 * 1024
+    );
+
     let mut prompt_perms = ExtensionPermissions::minimal(ExtensionId::new("prompter")?);
     prompt_perms.syscalls.insert(SyscallScope::Prompt);
     gw.set_memory_token("tok-prompt", TokenPolicy::extension(prompt_perms))?;
@@ -1828,15 +1833,29 @@ async fn hardening_transcript_gating_and_static_slot_quotas() -> TestResult {
     .await;
     assert!(ext_put.ok);
     assert_eq!(ext_put.payload["slots_count"], 1);
-    let within_16k = control_on(
+    let exact_16k = control_on(
         gw,
         "tok-prompt",
         "slot.put",
-        json!({ "slot_id": "profile", "content": "x".repeat(12_000) }),
+        json!({
+            "slot_id": "profile",
+            "content": "x".repeat(proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION - 2),
+        }),
     )
     .await;
-    assert!(within_16k.ok);
-    assert_eq!(within_16k.payload["slots_count"], 2);
+    assert!(exact_16k.ok);
+    assert_eq!(exact_16k.payload["slots_count"], 2);
+    let over_by_one_byte = control_on(
+        gw,
+        "tok-prompt",
+        "slot.put",
+        json!({
+            "slot_id": "profile",
+            "content": "x".repeat(proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION - 1),
+        }),
+    )
+    .await;
+    assert!(!over_by_one_byte.ok && over_by_one_byte.payload["code"] == "invalid_argument");
     let too_big = control_on(
         gw,
         "tok-prompt",

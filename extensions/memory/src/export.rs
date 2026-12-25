@@ -43,7 +43,12 @@ pub async fn export_memory_markdown(
     };
 
     let memories = backend
-        .list_memories_for_bank_pattern(bank_pattern, req.include_historical, MAX_EXPORT_MEMORIES)
+        .list_memories_for_bank_pattern(
+            bank_pattern,
+            req.include_historical,
+            false,
+            MAX_EXPORT_MEMORIES,
+        )
         .await?;
 
     let (active, historical): (Vec<MemoryRecord>, Vec<MemoryRecord>) =

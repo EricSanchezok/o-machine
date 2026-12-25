@@ -684,13 +684,7 @@ pub fn render_models(
             } else {
                 m.content_sha256.clone()
             };
-            let state = if m.dirty {
-                "dirty"
-            } else if m.compiled_md.is_empty() {
-                "empty"
-            } else {
-                "fresh"
-            };
+            let state = format_model_state(m, false);
             let size = format!(
                 "{} / {}",
                 format_bytes(u64::try_from(m.compiled_md.len()).unwrap_or(0)),
@@ -753,21 +747,27 @@ pub fn render_model_set(
                 format_bytes(u64::try_from(resp.max_slot_bytes).unwrap_or(0)),
             ),
         ),
-        (
-            "State",
-            if resp.model.dirty {
-                "dirty (will compile on next dream)"
-            } else {
-                "fresh"
-            }
-            .to_owned(),
-        ),
+        ("State", format_model_state(&resp.model, true).to_owned()),
         ("Prompt", truncate_single_line(&resp.model.query_prompt, 84)),
     ];
     format!(
         "{badge}\n{}",
         render_kv_table_for_width(&rows, mode, max_width)
     )
+}
+
+fn format_model_state(model: &crate::contract::MentalModelRecord, verbose: bool) -> &'static str {
+    if model.dirty {
+        if verbose {
+            "dirty (will compile on next dream)"
+        } else {
+            "dirty"
+        }
+    } else if model.compiled_md.is_empty() {
+        "empty"
+    } else {
+        "fresh"
+    }
 }
 
 /// Renders `om memory models delete` confirmation card.

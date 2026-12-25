@@ -9,7 +9,7 @@ protocol = "om-ext/1"
 api_level = 1
 
 [contracts]
-provides = ["memory@1.0", "signal:memory@1.0"]
+provides = ["memory@1.1", "signal:memory@1.0"]
 
 [runtime]
 command = "bin/oms-ext-memory"

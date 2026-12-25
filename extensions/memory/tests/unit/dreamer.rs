@@ -16,16 +16,18 @@ use om_ext_memory::{
     ConflictRelation, Dreamer, DreamerInit, EdgeKind, EmbeddingCalibration, EpisodeRecord,
     MAX_OBSERVATION_PROMPT_BYTES, MemoryBackend as _, MemoryDreamRequest, MemoryError,
     MemoryExportRequest, MemoryKind, MemoryMode, MemoryOrigin, MemoryRecord, MemoryRuntimeConfig,
-    MentalModelRecord, ObservationCluster, Result as MemoryResult, SLOT_PEER_PROFILES,
-    SLOT_SELF_PREFS, SLOT_SELF_PRIVATE, SlotPublisher, SqliteBackend, TextGenerator,
-    WriteMemoryInput, build_mental_model_request, build_observation_request, clamp_markdown_bytes,
-    export_memory_markdown, parse_conflict_response, parse_entity_merge_response,
-    parse_observation_response, run_conflict_resolution, run_entity_and_observation_consolidation,
-    run_mental_model_compilation,
+    MentalModelCompileOptions, MentalModelRecord, ObservationCluster, Result as MemoryResult,
+    SLOT_PEER_PROFILES, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE, SlotPublisher, SqliteBackend,
+    TextGenerator, WriteMemoryInput, build_mental_model_request, build_observation_request,
+    clamp_markdown_bytes, export_memory_markdown, parse_conflict_response,
+    parse_entity_merge_response, parse_observation_response, run_conflict_resolution,
+    run_entity_and_observation_consolidation, run_mental_model_compilation,
 };
 use proto::AgentExposure;
 use proto::oracle::InferenceGenerateRequest;
-use proto::runtime::{MAX_SLOT_BYTES_PER_EXTENSION, StaticSlot};
+use proto::runtime::{
+    LEGACY_MAX_SLOT_BYTES_PER_EXTENSION, MAX_SLOT_BYTES_PER_EXTENSION, StaticSlot,
+};
 use sdk::CancelToken;
 use tempfile::tempdir;
 
@@ -419,10 +421,8 @@ async fn mental_model_compiler_enforces_diff_gate_16kib_quota_deletion_and_expor
         generator.as_ref(),
         slots.as_ref(),
         &target,
-        false,
-        t0 + 2_000,
+        MentalModelCompileOptions::new(t0 + 2_000),
         &cancel,
-        None,
     )
     .await?;
     assert_eq!(
@@ -483,10 +483,8 @@ async fn verify_diff_gate_and_force_republish(
         generator,
         slots,
         target,
-        false,
-        t0 + 3_000,
+        MentalModelCompileOptions::new(t0 + 3_000),
         cancel,
-        None,
     )
     .await?;
     assert_eq!((s2.models_recompiled, s2.slots_updated), (2, 0));
@@ -504,10 +502,8 @@ async fn verify_diff_gate_and_force_republish(
         generator,
         slots,
         target,
-        true,
-        t0 + 3_500,
+        MentalModelCompileOptions::new(t0 + 3_500).with_force_compile(true),
         cancel,
-        None,
     )
     .await?;
     assert_eq!((s3.models_recompiled, s3.slots_updated), (2, 2));
@@ -579,7 +575,7 @@ async fn verify_export_and_slot_deletion(
         slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
         observer: None,
         coordinator: None,
-        model_sync_lock: None,
+        host_slot_quota: None,
         initial_config: MemoryRuntimeConfig::default(),
     });
     assert_eq!(
@@ -609,7 +605,7 @@ async fn sleep_only_dreamer_does_not_retrigger_repeatedly_while_idle() -> TestRe
         slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
         observer: None,
         coordinator: None,
-        model_sync_lock: None,
+        host_slot_quota: None,
         initial_config: MemoryRuntimeConfig {
             mode: MemoryMode::SleepOnly,
             dream_idle_mins: 0,
@@ -762,7 +758,7 @@ async fn dreamer_enforces_last_dream_ms_cooldown_and_honors_auto_daily_due() -> 
         slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
         observer: None,
         coordinator: None,
-        model_sync_lock: None,
+        host_slot_quota: None,
         initial_config: MemoryRuntimeConfig {
             mode: MemoryMode::Auto,
             dream_idle_mins: 1,
@@ -863,7 +859,7 @@ async fn dreamer_failure_backoff_suppresses_retries_and_resets_on_config_change(
         slots: Arc::clone(&slots) as Arc<dyn SlotPublisher>,
         observer: None,
         coordinator: None,
-        model_sync_lock: None,
+        host_slot_quota: None,
         initial_config: cfg.clone(),
     });
 
@@ -940,10 +936,8 @@ async fn mental_model_budget_zero_clears_dirty_flag_for_convergence() -> TestRes
         &generator,
         &slots,
         &target,
-        false,
-        t0 + 3_000,
+        MentalModelCompileOptions::new(t0 + 3_000),
         &cancel,
-        None,
     )
     .await?;
 
@@ -1243,7 +1237,6 @@ async fn mental_model_compilation_discards_stale_output_when_deleted_mid_generat
         slug: SLOT_PEER_PROFILES.to_owned(),
     };
     let slots = RecordingSlotPublisher::default();
-    let sync_lock = tokio::sync::Mutex::new(());
     let cancel = CancelToken::new();
     let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
 
@@ -1252,10 +1245,8 @@ async fn mental_model_compilation_discards_stale_output_when_deleted_mid_generat
         &generator,
         &slots,
         &target,
-        false,
-        t0 + 1_000,
+        MentalModelCompileOptions::new(t0 + 1_000),
         &cancel,
-        Some(&sync_lock),
     )
     .await?;
 
@@ -1267,6 +1258,330 @@ async fn mental_model_compilation_discards_stale_output_when_deleted_mid_generat
             .get_mental_model(SLOT_PEER_PROFILES)
             .await?
             .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mental_model_concurrent_forget_during_compile_never_publishes_forgotten_memory()
+-> TestResult {
+    struct ForgetMidGenerationGenerator {
+        backend: Arc<SqliteBackend>,
+        forget_id: String,
+        now_ms: i64,
+    }
+
+    #[async_trait]
+    impl TextGenerator for ForgetMidGenerationGenerator {
+        async fn generate(&self, _req: InferenceGenerateRequest) -> MemoryResult<String> {
+            // Simulate concurrent `memory__forget` landing while LLM generation is awaiting.
+            self.backend
+                .forget(om_ext_memory::ForgetMemoryInput {
+                    memory_id: self.forget_id.clone(),
+                    now_ms: self.now_ms,
+                    superseded_by: None,
+                })
+                .await?;
+            Ok("## Stale Private Profile\n- Contains SECRET_FORGOTTEN_FACT".to_owned())
+        }
+    }
+
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("race_forget.db")).await?);
+    let t0 = 1_796_600_000_000_i64;
+    let secret = backend
+        .remember(write_input(
+            "self/private",
+            "User has SECRET_FORGOTTEN_FACT.",
+            MemoryOrigin::Explicit,
+            t0,
+            &[],
+            &[],
+        ))
+        .await?
+        .memory;
+    backend
+        .remember(write_input(
+            "self/private",
+            "User works on O-Machine.",
+            MemoryOrigin::Explicit,
+            t0 + 1_000,
+            &[],
+            &[],
+        ))
+        .await?;
+
+    let generator = ForgetMidGenerationGenerator {
+        backend: Arc::clone(&backend),
+        forget_id: secret.id,
+        now_ms: t0 + 2_000,
+    };
+    let slots = RecordingSlotPublisher::default();
+    let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+
+    let stats = run_mental_model_compilation(
+        backend.as_ref(),
+        &generator,
+        &slots,
+        &target,
+        MentalModelCompileOptions::new(t0 + 3_000),
+        &cancel,
+    )
+    .await?;
+
+    // Stale Markdown containing the forgotten secret MUST NOT be saved or published to Zone 0.
+    assert_eq!(stats.models_recompiled, 0);
+    assert_eq!(stats.slots_updated, 0);
+    assert!(slots.puts().is_empty());
+    let model = backend
+        .get_mental_model(SLOT_SELF_PRIVATE)
+        .await?
+        .ok_or("missing self_private")?;
+    assert!(
+        model.dirty,
+        "dirty flag must remain true so next Dreamer pass recompiles fresh state"
+    );
+    assert!(model.compiled_md.is_empty());
+
+    // Subsequent Dreamer pass compiles fresh state cleanly without the forgotten memory.
+    let fresh_gen = QueueGenerator::new(vec![Ok(
+        "## Private Profile\n- Works on O-Machine".to_owned()
+    )]);
+    let s2 = run_mental_model_compilation(
+        backend.as_ref(),
+        &fresh_gen,
+        &slots,
+        &target,
+        MentalModelCompileOptions::new(t0 + 4_000),
+        &cancel,
+    )
+    .await?;
+    assert_eq!((s2.models_recompiled, s2.slots_updated), (1, 1));
+    assert!(!slots.puts()[0].content.contains("SECRET_FORGOTTEN_FACT"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mental_model_concurrent_remember_and_reconfigure_preserve_dirty_and_discard_stale()
+-> TestResult {
+    struct RememberAndReconfigGenerator {
+        backend: Arc<SqliteBackend>,
+        now_ms: i64,
+    }
+
+    #[async_trait]
+    impl TextGenerator for RememberAndReconfigGenerator {
+        async fn generate(&self, req: InferenceGenerateRequest) -> MemoryResult<String> {
+            let user = req.parts[0].as_text().unwrap_or_default();
+            if user.contains("MODEL_SLUG: self_private") {
+                self.backend
+                    .remember(write_input(
+                        "self/private",
+                        "Concurrent new private memory added mid-compile.",
+                        MemoryOrigin::Explicit,
+                        self.now_ms,
+                        &[],
+                        &[],
+                    ))
+                    .await?;
+                Ok("## Stale Private".to_owned())
+            } else {
+                self.backend
+                    .set_mental_model(
+                        &om_ext_memory::MemoryModelSetRequest {
+                            slug: SLOT_SELF_PREFS.to_owned(),
+                            bank_pattern: None,
+                            exposure: None,
+                            query_prompt: Some("Updated prompt mid-compile.".to_owned()),
+                            max_bytes: None,
+                        },
+                        MAX_SLOT_BYTES_PER_EXTENSION,
+                    )
+                    .await?;
+                Ok("## Stale Prefs".to_owned())
+            }
+        }
+    }
+
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("race_remember.db")).await?);
+    let t0 = 1_796_600_000_000_i64;
+    backend
+        .remember(write_input(
+            "self/private",
+            "Initial private fact.",
+            MemoryOrigin::Explicit,
+            t0,
+            &[],
+            &[],
+        ))
+        .await?;
+    backend
+        .remember(write_input(
+            "self/prefs",
+            "Initial prefs fact.",
+            MemoryOrigin::Explicit,
+            t0,
+            &[],
+            &[],
+        ))
+        .await?;
+
+    let generator = RememberAndReconfigGenerator {
+        backend: Arc::clone(&backend),
+        now_ms: t0 + 1_000,
+    };
+    let slots = RecordingSlotPublisher::default();
+    let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+
+    let stats = run_mental_model_compilation(
+        backend.as_ref(),
+        &generator,
+        &slots,
+        &target,
+        MentalModelCompileOptions::new(t0 + 2_000),
+        &cancel,
+    )
+    .await?;
+
+    assert_eq!((stats.models_recompiled, stats.slots_updated), (0, 0));
+    assert!(slots.puts().is_empty());
+    let priv_m = backend
+        .get_mental_model(SLOT_SELF_PRIVATE)
+        .await?
+        .ok_or("missing self_private")?;
+    assert!(priv_m.dirty && priv_m.compiled_md.is_empty());
+    let prefs_m = backend
+        .get_mental_model(SLOT_SELF_PREFS)
+        .await?
+        .ok_or("missing self_prefs")?;
+    assert!(prefs_m.dirty && prefs_m.query_prompt == "Updated prompt mid-compile.");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mental_model_legacy_8k_host_quota_clamps_all_seeded_models_fairly_without_overflow()
+-> TestResult {
+    let dir = tempdir()?;
+    let backend = Arc::new(SqliteBackend::open(dir.path().join("legacy_8k.db")).await?);
+    let t0 = 1_796_600_000_000_i64;
+
+    for (bank, content) in [
+        ("peer/alice", "Alice collaborates on O-Machine specs."),
+        ("self/prefs", "User prefers concise Rust output."),
+        ("self/private", "User lives in Shanghai."),
+    ] {
+        backend
+            .remember(write_input(
+                bank,
+                content,
+                MemoryOrigin::Explicit,
+                t0,
+                &[],
+                &[],
+            ))
+            .await?;
+    }
+
+    // Every model returns a 6 KiB response (18 KiB raw) against a legacy 8 KiB host.
+    let generator = QueueGenerator::new(vec![
+        Ok("p".repeat(6_000)),
+        Ok("f".repeat(2_000)),
+        Ok("s".repeat(6_000)),
+    ]);
+    let slots = RecordingSlotPublisher::default();
+    let cancel = CancelToken::new();
+    let target = proto::InferenceTarget::Slot(proto::ModelSlot::Utility);
+
+    let stats = run_mental_model_compilation(
+        backend.as_ref(),
+        &generator,
+        &slots,
+        &target,
+        MentalModelCompileOptions::new(t0 + 1_000)
+            .with_host_slot_quota(LEGACY_MAX_SLOT_BYTES_PER_EXTENSION),
+        &cancel,
+    )
+    .await?;
+
+    assert_eq!((stats.models_recompiled, stats.slots_updated), (3, 3));
+    let puts = slots.puts();
+    assert_eq!(puts.len(), 3);
+    let total_bytes: usize = puts.iter().map(|s| s.content.len()).sum();
+    assert!(
+        total_bytes <= LEGACY_MAX_SLOT_BYTES_PER_EXTENSION,
+        "legacy 8 KiB host aggregate slot bytes ({total_bytes}) must never exceed 8192 B"
+    );
+    // All 3 models including `self_private` receive proportional non-zero representation.
+    assert!(puts.iter().all(|s| !s.content.is_empty()));
+    assert_eq!(backend.stats().await?.mental_models_dirty, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mental_model_empty_bank_clear_toctou_preserves_concurrent_remember_dirty_flag()
+-> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("empty_toctou.db")).await?;
+    let t0 = 1_796_600_000_000_i64;
+
+    // Seed an existing compiled `self_private` whose bank is now empty, snapshot revision before
+    // a concurrent `remember()` arrives.
+    let before = backend
+        .get_mental_model_with_revision(SLOT_SELF_PRIVATE)
+        .await?
+        .ok_or("missing self_private")?;
+    backend
+        .save_mental_model(&MentalModelRecord {
+            compiled_md: "## Old Private".to_owned(),
+            content_sha256: "old_sha".to_owned(),
+            dirty: true,
+            updated_at_ms: t0,
+            ..before.model
+        })
+        .await?;
+    let snap = backend
+        .get_mental_model_with_revision(SLOT_SELF_PRIVATE)
+        .await?
+        .ok_or("missing self_private after save")?;
+
+    // Concurrent `remember()` lands right after empty-bank check and bumps `revision`.
+    backend
+        .remember(write_input(
+            "self/private",
+            "Brand new private fact written concurrently.",
+            MemoryOrigin::Explicit,
+            t0 + 1_000,
+            &[],
+            &[],
+        ))
+        .await?;
+
+    // Stale empty-bank clear with old `snap.revision` MUST return `Stale` and leave `dirty == true`.
+    let cleared = MentalModelRecord {
+        compiled_md: String::new(),
+        content_sha256: String::new(),
+        source_ids: Vec::new(),
+        dirty: false,
+        updated_at_ms: t0 + 2_000,
+        ..snap.model
+    };
+    let outcome = backend
+        .commit_mental_model_compilation(&cleared, snap.revision)
+        .await?;
+    assert_eq!(outcome, om_ext_memory::CommitMentalModelOutcome::Stale);
+    let after = backend
+        .get_mental_model(SLOT_SELF_PRIVATE)
+        .await?
+        .ok_or("missing self_private after stale clear")?;
+    assert!(after.dirty);
+    assert_eq!(after.compiled_md, "## Old Private");
+    assert!(
+        !backend
+            .clear_mental_model_dirty_if_revision(SLOT_SELF_PRIVATE, snap.revision)
+            .await?
     );
     Ok(())
 }

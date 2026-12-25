@@ -300,8 +300,13 @@ impl ExtensionConnection {
 /// Lifecycle and dispatch events emitted by [`ResilientExtensionConnection`] (symmetric with [`super::DataEvent`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExtensionEvent {
-    /// Connected and received server `Registered` confirmation with monotonic `epoch`.
-    Registered { epoch: u64, reconnected: bool },
+    /// Connected and received server `Registered` confirmation with monotonic `epoch` and the
+    /// negotiated optional [`proto::ExtensionFeature`] wire names supported by the host.
+    Registered {
+        epoch: u64,
+        reconnected: bool,
+        features: BTreeSet<String>,
+    },
     /// Host-managed declarative config advanced to `revision`; extension should pull `"ext.config.self"`.
     ConfigChanged { revision: u64 },
     /// Server dispatched a `Capability*`, `Hook*`, `Signal*`, or `Control*` frame.
@@ -435,16 +440,14 @@ async fn run_extension_reconnect_loop(
         let reconnected = ever_connected;
         ever_connected = true;
         let connected_at = tokio::time::Instant::now();
-        if send_event_cancellable(
-            &events_tx,
-            ExtensionEvent::Registered {
-                epoch: conn.epoch(),
-                reconnected,
-            },
-            &shutdown,
-        )
-        .await
-        .is_err()
+        let registered_ev = ExtensionEvent::Registered {
+            epoch: conn.epoch(),
+            reconnected,
+            features: conn.features().clone(),
+        };
+        if send_event_cancellable(&events_tx, registered_ev, &shutdown)
+            .await
+            .is_err()
         {
             conn.close().await;
             break;

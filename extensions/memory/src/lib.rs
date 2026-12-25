@@ -49,10 +49,11 @@ pub use acl::{
 };
 #[cfg(feature = "host")]
 pub use backend::{
-    BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, EmbeddingBackfillItem,
-    EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome, GraphHit,
-    MAX_ITEMS_PER_CLUSTER, MemoryBackend, ObservationCluster, SqliteBackend, StreamCursor,
-    UnembeddedMemory, UpsertMentalModelOutcome, WriteMemoryInput, WriteMemoryOutcome,
+    BackendHealth, BackendStats, Bm25Hit, CandidateQueryOpts, CommitMentalModelOutcome,
+    EmbeddingBackfillItem, EmbeddingBackfillReport, ForgetMemoryInput, ForgetMemoryOutcome,
+    GraphHit, MAX_ITEMS_PER_CLUSTER, MemoryBackend, MentalModelSlotAction, ObservationCluster,
+    SetMentalModelOutcome, SqliteBackend, StreamCursor, UnembeddedMemory, UpsertMentalModelOutcome,
+    VersionedMentalModel, WriteMemoryInput, WriteMemoryOutcome,
 };
 pub use bank::{
     bank_pattern_matches, bot_private_bank, is_bot_bank, is_self_bank, is_shared_bank,
@@ -68,8 +69,8 @@ pub use config::{
     MemoryRuntimeConfig,
 };
 pub use contract::{
-    BANK_BOT_PREFIX, BANK_PEER_PREFIX, BANK_SELF_PREFS, BANK_SELF_PRIVATE, BANK_WORK_PREFIX,
-    BankAclGrantInput, BankAclRule, BankPermission, BankSummary, CONFIG_KEY_CLUSTER_MIN_ITEMS,
+    BANK_BOT_PREFIX, BANK_SELF_PREFS, BANK_SELF_PRIVATE, BANK_WORK_PREFIX, BankAclGrantInput,
+    BankAclRule, BankPermission, BankSummary, CONFIG_KEY_CLUSTER_MIN_ITEMS,
     CONFIG_KEY_DREAM_IDLE_MINS, CONFIG_KEY_EMBEDDER, CONFIG_KEY_HF_ENDPOINT,
     CONFIG_KEY_MAX_INJECT_BYTES, CONFIG_KEY_MODE, CONFIG_KEY_MODEL, CONFIG_KEY_MODEL_SLOT,
     CONFIG_KEY_REASONING_EFFORT, CONFIG_KEY_RECENCY_ALPHA, CONFIG_KEY_RERANKER,
@@ -82,10 +83,10 @@ pub use contract::{
     MAX_MEMORY_CONTENT_BYTES, MAX_MENTAL_MODEL_PROMPT_BYTES, MAX_MENTAL_MODEL_SLUG_LEN,
     MAX_PEER_PROFILES_SLOT_BYTES, MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES,
     MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE, MEMORY_EXTENSION_ID,
-    MIN_MENTAL_MODEL_SLOT_BYTES, MemoryAclGetRequest, MemoryAclGetResponse, MemoryAclSetRequest,
-    MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport, MemoryDetail,
-    MemoryDreamReport, MemoryDreamRequest, MemoryEdgeRecord, MemoryEntityLink,
-    MemoryEntityListRequest, MemoryEntityListResponse, MemoryEpisodeListRequest,
+    MEMORY_INTERFACE_CONTRACT, MIN_MENTAL_MODEL_SLOT_BYTES, MemoryAclGetRequest,
+    MemoryAclGetResponse, MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse,
+    MemoryConfigTestReport, MemoryDetail, MemoryDreamReport, MemoryDreamRequest, MemoryEdgeRecord,
+    MemoryEntityLink, MemoryEntityListRequest, MemoryEntityListResponse, MemoryEpisodeListRequest,
     MemoryEpisodeListResponse, MemoryError, MemoryExportRequest, MemoryExportResponse,
     MemoryForgetRequest, MemoryForgetResponse, MemoryGraphRequest, MemoryGraphResponse, MemoryHit,
     MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest, MemoryListResponse,
@@ -101,11 +102,11 @@ pub use contract::{
 pub use dream::{
     ConflictRelation, ConflictStageStats, ConflictVerdict, ConsolidateStageStats, Dreamer,
     DreamerInit, EntityMergeVerdict, GatewaySlotPublisher, MAX_OBSERVATION_PROMPT_BYTES,
-    MentalModelStageStats, ObservationSynthesis, SlotPublisher, build_conflict_request,
-    build_entity_merge_request, build_mental_model_request, build_observation_request,
-    clamp_markdown_bytes, parse_conflict_response, parse_entity_merge_response,
-    parse_observation_response, run_conflict_resolution, run_entity_and_observation_consolidation,
-    run_mental_model_compilation,
+    MentalModelCompileOptions, MentalModelStageStats, ObservationSynthesis, SlotPublisher,
+    build_conflict_request, build_entity_merge_request, build_mental_model_request,
+    build_observation_request, clamp_markdown_bytes, parse_conflict_response,
+    parse_entity_merge_response, parse_observation_response, run_conflict_resolution,
+    run_entity_and_observation_consolidation, run_mental_model_compilation,
 };
 #[cfg(feature = "host")]
 pub use embed::{

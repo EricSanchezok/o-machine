@@ -112,6 +112,27 @@ pub enum ModelsCommand {
     },
 }
 
+/// CLI exposure selector mapping 1:1 to [`AgentExposure`] for `om memory models set --exposure`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ModelExposureArg {
+    /// Mounted exclusively on Foreground (`Zone 0C`).
+    Foreground,
+    /// Mounted exclusively on specialist Bots (`Zone B0D`).
+    Bot,
+    /// Mounted on both Foreground and Bots.
+    Both,
+}
+
+impl From<ModelExposureArg> for AgentExposure {
+    fn from(value: ModelExposureArg) -> Self {
+        match value {
+            ModelExposureArg::Foreground => Self::Foreground,
+            ModelExposureArg::Bot => Self::Bot,
+            ModelExposureArg::Both => Self::Both,
+        }
+    }
+}
+
 /// Arguments for `om memory models set`.
 #[derive(Debug, Args)]
 pub struct ModelSetArgs {
@@ -121,8 +142,8 @@ pub struct ModelSetArgs {
     #[arg(long)]
     pub bank: Option<String>,
     /// Stage-1 `StaticSlot` exposure (`foreground`, `bot`, `both`; defaults to `foreground` on create).
-    #[arg(long)]
-    pub exposure: Option<String>,
+    #[arg(long, value_enum)]
+    pub exposure: Option<ModelExposureArg>,
     /// Per-model UTF-8 byte ceiling (`256..=16384`; defaults to `2048` on create).
     #[arg(long = "max-bytes")]
     pub max_bytes: Option<usize>,
@@ -673,11 +694,7 @@ async fn run_models(
             Ok(())
         }
         Some(ModelsCommand::Set(set_args)) => {
-            let exposure = set_args
-                .exposure
-                .as_deref()
-                .map(parse_exposure_arg)
-                .transpose()?;
+            let exposure = set_args.exposure.map(AgentExposure::from);
             let resp = client
                 .memory_model_set(&MemoryModelSetRequest {
                     slug: set_args.slug,
@@ -708,17 +725,6 @@ async fn run_models(
             );
             Ok(())
         }
-    }
-}
-
-fn parse_exposure_arg(raw: &str) -> Result<AgentExposure> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "foreground" => Ok(AgentExposure::Foreground),
-        "bot" => Ok(AgentExposure::Bot),
-        "both" => Ok(AgentExposure::Both),
-        other => Err(MemoryError::InvalidArgument(format!(
-            "invalid --exposure '{other}' (expected 'foreground', 'bot', or 'both')"
-        ))),
     }
 }
 
