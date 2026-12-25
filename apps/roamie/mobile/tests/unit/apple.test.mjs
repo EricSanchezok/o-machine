@@ -120,6 +120,22 @@ test('Apple extension targets have isolated sources, private entitlements and on
       }
     }
     assert.equal(read('PrivacyInfo.xcprivacy').NSPrivacyTracking, false);
+    assert.deepEqual(read('PrivacyInfo.xcprivacy').NSPrivacyCollectedDataTypes, []);
+  }
+  const appPrivacy = plist.parse(
+    readFileSync(join(root, 'Roamie', 'PrivacyInfo.xcprivacy'), 'utf8'),
+  );
+  assert.equal(appPrivacy.NSPrivacyTracking, false);
+  assert.deepEqual(
+    appPrivacy.NSPrivacyCollectedDataTypes.map((entry) => entry.NSPrivacyCollectedDataType),
+    ['NSPrivacyCollectedDataTypePreciseLocation', 'NSPrivacyCollectedDataTypeCoarseLocation'],
+  );
+  for (const entry of appPrivacy.NSPrivacyCollectedDataTypes) {
+    assert.equal(entry.NSPrivacyCollectedDataTypeLinked, false);
+    assert.equal(entry.NSPrivacyCollectedDataTypeTracking, false);
+    assert.deepEqual(entry.NSPrivacyCollectedDataTypePurposes, [
+      'NSPrivacyCollectedDataTypePurposeAppFunctionality',
+    ]);
   }
   for (const locale of ['en', 'zh-Hans']) {
     const usage = readFileSync(

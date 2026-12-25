@@ -7,9 +7,9 @@ mod catalog;
 mod devices;
 mod projection;
 
-use crate::contract::{Assignment, FIX_TIMEOUT, RESOLVE, WATCH};
+use crate::contract::{FIX_TIMEOUT, LocationWatchAssignment, RESOLVE, WATCH};
 use async_trait::async_trait;
-use devices::Devices;
+use devices::{Devices, RequestAttempt};
 use proto::{
     CapabilityOutput, Value,
     actor::Actor,
@@ -25,7 +25,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::time::timeout;
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout, timeout_at};
 
 type Result<T> = std::result::Result<T, ExtensionHandlerError>;
 
@@ -62,12 +62,15 @@ pub struct LocationService {
 pub async fn run(client: sdk::OMachineClient, source: Source) -> std::result::Result<(), String> {
     let service = Arc::new(LocationService::new(source)?);
     let connection = sdk::ExtensionClient::connect(client, service.registration()?);
+    let mut sweep = interval(Duration::from_secs(30));
+    sweep.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tokio::select! {
         () = sdk::daemon::run_extension_daemon(connection, service.clone()) => Ok(()),
-        () = async {
+        () = async move {
+            sweep.tick().await;
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                service.devices().expire(now_ms());
+                sweep.tick().await;
+                service.devices().expire(Instant::now());
             }
         } => Ok(()),
     }
@@ -97,7 +100,7 @@ impl LocationService {
 #[async_trait]
 impl ExtensionHandler for LocationService {
     async fn on_disconnected(&self, _: bool) {
-        *self.devices() = Devices::default();
+        self.devices().reset();
     }
 
     async fn on_signal(&self, signal: Signal, _: ExtensionSignalContext) {
@@ -108,7 +111,7 @@ impl ExtensionHandler for LocationService {
 
     async fn on_signal_lagged(&self, channel: SignalChannel, _: u64) {
         if channel == SignalChannel::Fact {
-            *self.devices() = Devices::default();
+            self.devices().reset();
         }
     }
 
@@ -122,27 +125,38 @@ impl ExtensionHandler for LocationService {
         let Some(Actor::Control { source_id }) = ctx.actor() else {
             return Err(unauthorized());
         };
-        if namespace != self.namespace || ctx.cancel().is_cancelled() {
+        if namespace != self.namespace {
             return Err(unauthorized());
+        }
+        if ctx.cancel().is_cancelled() {
+            return Err(ExtensionHandlerError::cancelled(
+                "Location control request stopped",
+            ));
         }
         match action {
             WATCH => {
                 let watch = serde_json::from_value(payload).map_err(|_| invalid())?;
-                let receiver = self.devices().watch(source_id, watch, now_ms())?;
+                let (id, receiver, wait) =
+                    self.devices()
+                        .watch(source_id, watch, now_ms(), Instant::now())?;
                 let request = tokio::select! {
                     biased;
                     () = ctx.cancel().cancelled() => return Err(ExtensionHandlerError::cancelled("Location watch stopped")),
-                    response = timeout(Duration::from_secs(25), receiver) => match response {
+                    response = timeout(wait, receiver) => match response {
                         Ok(Ok(request)) => Some(request),
-                        Err(_) => None,
+                        Err(_) => {
+                            self.devices().begin_rollover(&id, Instant::now());
+                            None
+                        }
                         Ok(Err(_)) => return Err(ExtensionHandlerError::cancelled("Location watch replaced")),
                     }
                 };
-                serde_json::to_value(Assignment { request }).map_err(|_| invalid())
+                serde_json::to_value(LocationWatchAssignment { request }).map_err(|_| invalid())
             }
             RESOLVE => {
                 let result = serde_json::from_value(payload).map_err(|_| invalid())?;
-                self.devices().resolve(source_id, &result, now_ms())?;
+                self.devices()
+                    .resolve(source_id, &result, now_ms(), Instant::now())?;
                 Ok(serde_json::json!({}))
             }
             _ => Err(ExtensionHandlerError::not_found("Unknown location action")),
@@ -159,7 +173,7 @@ impl ExtensionHandler for LocationService {
             return Err(ExtensionHandlerError::not_found("Unknown location hook"));
         };
         let mut devices = self.devices();
-        devices.expire(now_ms());
+        devices.expire(Instant::now());
         let inject_texts = if matches!(payload.actor, Actor::Foreground) {
             projection::snapshot(&devices, payload.remaining_bytes)
         } else {
@@ -183,22 +197,53 @@ impl ExtensionHandler for LocationService {
         let Ok(Target { device }) = serde_json::from_value(args) else {
             return Ok(CapabilityOutput::error_text(
                 "invalid_device",
-                "Supply exactly one listed device ID.",
+                "Supply exactly one listed device ID from <device_locations>.",
             ));
         };
         if ctx.cancel().is_cancelled() {
             return Err(ExtensionHandlerError::cancelled("Location request stopped"));
         }
-        let receiver = match self.devices().request(&device) {
-            Ok(receiver) => receiver,
-            Err(error) => return Ok(error),
+        let deadline = Instant::now() + FIX_TIMEOUT;
+        let mut allow_grace = true;
+        let receiver = loop {
+            let attempt = self
+                .devices()
+                .try_request(&device, Instant::now(), allow_grace)?;
+            match attempt {
+                RequestAttempt::Assigned(receiver) => break receiver,
+                RequestAttempt::Failed(error) => return Ok(error),
+                RequestAttempt::WaitForWatch { mut changes, until } => {
+                    let wait_until = until.min(deadline);
+                    tokio::select! {
+                        biased;
+                        () = ctx.cancel().cancelled() => {
+                            return Err(ExtensionHandlerError::cancelled("Location request stopped"));
+                        }
+                        () = sleep_until(wait_until) => {
+                            allow_grace = false;
+                        }
+                        changed = changes.changed() => {
+                            if changed.is_err() {
+                                allow_grace = false;
+                            }
+                        }
+                    }
+                }
+            }
         };
         tokio::select! {
             biased;
             () = ctx.cancel().cancelled() => Err(ExtensionHandlerError::cancelled("Location request stopped")),
-            response = timeout(FIX_TIMEOUT, receiver) => Ok(match response {
+            response = timeout_at(deadline, receiver) => Ok(match response {
                 Ok(Ok(outcome)) => projection::tool_result(&device, outcome),
-                _ => CapabilityOutput::error_text("location_expired", "No current fix arrived. Ask the user for a place or use a dated observation if suitable."),
+                Ok(Err(_)) => CapabilityOutput::error_text(
+                    "device_unavailable",
+                    "The phone disconnected before completing the location request. Ask the user to reopen Roamie or provide a place.",
+                ),
+                Err(_) => CapabilityOutput::error_text(
+                    "location_expired",
+                    "No current fix arrived within 20 seconds. Ask the user for a place or use a dated observation if suitable.",
+                ),
             })
         }
     }

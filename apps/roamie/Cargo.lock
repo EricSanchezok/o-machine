@@ -2947,9 +2947,7 @@ dependencies = [
 name = "om-ext-location"
 version = "0.1.6"
 dependencies = [
- "proto",
  "serde",
- "serde_json",
 ]
 
 [[package]]

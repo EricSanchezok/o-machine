@@ -89,9 +89,11 @@ impl SessionHandle {
         text: String,
     ) -> RuntimeResult<MessageEnqueueReceipt> {
         self.call(move |session, resources| {
-            Ok(resources.store.transition(&mut session.stored, |chat| {
-                chat.submit_transcript(operation, message, text, &session.id)
-            })?)
+            session.admit_outbox(|stored, id| {
+                Ok(resources.store.transition(stored, |chat| {
+                    chat.submit_transcript(operation, message, text, id)
+                })?)
+            })
         })
         .await
     }
@@ -104,11 +106,13 @@ impl SessionHandle {
         self.call(move |session, resources| {
             let message = recording.local_message_id;
             let attachment = recording.attachment_id;
-            Ok(resources.store.transition_with_media(
-                &mut session.stored,
-                &[recording],
-                |chat| chat.submit_recording(operation, message, attachment, &session.id),
-            )?)
+            session.admit_outbox(|stored, id| {
+                Ok(resources
+                    .store
+                    .transition_with_media(stored, &[recording], |chat| {
+                        chat.submit_recording(operation, message, attachment, id)
+                    })?)
+            })
         })
         .await
     }

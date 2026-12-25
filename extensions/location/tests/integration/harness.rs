@@ -74,11 +74,20 @@ impl Oracle for SelectPhone {
                         let Part::Text { text } = part else {
                             return None;
                         };
+                        if let Some(marker) =
+                            text.split_once("<device_locations status=\"budget_exceeded\" count=\"")
+                            && let Some((count, _)) = marker.1.split_once("\" />")
+                        {
+                            return Some(json!({
+                                "status": "budget_exceeded",
+                                "count": count.parse::<usize>().ok()?
+                            }));
+                        }
                         let list = text.split_once("<device_locations count=\"")?.1;
                         let (count, body) = list.split_once("\">")?;
                         let raw = body.split_once("</device_locations>")?.0;
                         let rows = serde_json::from_str::<Vec<Value>>(raw).ok()?;
-                        (count.parse::<usize>().ok()? == rows.len()).then_some(rows)
+                        (count.parse::<usize>().ok()? == rows.len()).then_some(json!(rows))
                     })
                 })
                 .ok_or_else(|| {
@@ -86,8 +95,9 @@ impl Oracle for SelectPhone {
                         "Missing or inconsistent current phone list".into(),
                     )
                 })?;
-            if phones.len() == 2
-                && let Some(target) = phones.iter().find(|phone| phone["platform"] == "ios")
+            if let Some(rows) = phones.as_array()
+                && rows.len() == 2
+                && let Some(target) = rows.iter().find(|phone| phone["platform"] == "ios")
             {
                 calls.push(CapabilityCall::new(
                     "target",
@@ -95,7 +105,7 @@ impl Oracle for SelectPhone {
                     json!({"device":target["device"]}),
                 ));
             }
-            let _ = self.observations.send(json!(phones));
+            let _ = self.observations.send(phones);
         }
         let finish_reason = if calls.is_empty() {
             FinishReason::Stop
@@ -142,6 +152,18 @@ impl Harness {
     }
 
     pub(super) async fn with_source(phone: &str) -> TestResult<Self> {
+        Self::with_options(phone, KernelConfig::default()).await
+    }
+
+    pub(super) async fn with_hook_budget(max_dynamic_hook_bytes: usize) -> TestResult<Self> {
+        let config = KernelConfig {
+            max_dynamic_hook_bytes,
+            ..KernelConfig::default()
+        };
+        Self::with_options("mobile:one", config).await
+    }
+
+    async fn with_options(phone: &str, config: KernelConfig) -> TestResult<Self> {
         let manifest: ExtensionManifest = toml::from_str(include_str!("../../extension.toml"))?;
         manifest.validate()?;
         let id = manifest.default_extension_id()?;
@@ -152,7 +174,7 @@ impl Harness {
             observations: tx,
         };
         let kernel = Arc::new(Kernel::with_clock(
-            KernelConfig::default(),
+            config,
             SystemClock::shared(),
             StorageBundle::in_memory().into_kernel_deps(Arc::new(oracle)),
         ));

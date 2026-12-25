@@ -278,11 +278,31 @@ impl Connected {
 pub(super) async fn with_responses(
     scenario: impl AsyncFnOnce(Connected) -> TestResult,
 ) -> TestResult {
-    with_clock(kernel::SystemClock::shared(), scenario).await
+    with_clock_timeout(
+        kernel::SystemClock::shared(),
+        Duration::from_secs(10),
+        scenario,
+    )
+    .await
+}
+
+pub(super) async fn with_responses_timeout(
+    limit: Duration,
+    scenario: impl AsyncFnOnce(Connected) -> TestResult,
+) -> TestResult {
+    with_clock_timeout(kernel::SystemClock::shared(), limit, scenario).await
 }
 
 pub(super) async fn with_clock(
     clock: Arc<dyn kernel::Clock>,
+    scenario: impl AsyncFnOnce(Connected) -> TestResult,
+) -> TestResult {
+    with_clock_timeout(clock, Duration::from_secs(10), scenario).await
+}
+
+async fn with_clock_timeout(
+    clock: Arc<dyn kernel::Clock>,
+    limit: Duration,
     scenario: impl AsyncFnOnce(Connected) -> TestResult,
 ) -> TestResult {
     let Loopback {
@@ -341,6 +361,6 @@ pub(super) async fn with_clock(
             result?;
             Err("gateway stopped early".into())
         }
-        result = tokio::time::timeout(Duration::from_secs(10), run) => result?,
+        result = tokio::time::timeout(limit, run) => result?,
     }
 }

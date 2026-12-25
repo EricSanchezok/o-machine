@@ -66,7 +66,7 @@ Keep static prefixes byte-identical across turns and clearly delineate dynamic r
 
 - Keep `Context.system` (`Zone 0` / `Zone B0`) strictly deterministic and free of timestamps, volatile counters, or per-turn state so prefix KV-caching remains intact across providers.
 - Render operator and extension static slots as `<static_slot id="..." source="operator|extension">`; when slots are present, state the authority hierarchy (`core protocol > operator slots > extension background summaries`).
-- Wrap every dynamic runtime injection in its canonical semantic XML tag: `<runtime_snapshot>` (carrying `now_utc` with weekday on both Foreground and Bots), `<task_anchor>`, `<recalled_memory scope="...">`, `<browser_tabs>`, `<scheduler_context>`, `<system_reminder>` (stuck/guardrail nudges), and `<untrusted_web_content>`.
+- Wrap every dynamic runtime injection in its canonical semantic XML tag: `<runtime_snapshot>` (carrying `now_utc` with weekday on both Foreground and Bots), `<task_anchor>`, `<recalled_memory scope="...">`, `<browser_tabs>`, `<scheduler_context>`, `<device_locations>`, `<system_reminder>` (stuck/guardrail nudges), and `<untrusted_web_content>`.
 
 ### 7. Emit actionable, non-looping error and truncation guidance
 

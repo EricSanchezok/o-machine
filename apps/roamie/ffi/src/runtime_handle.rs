@@ -20,7 +20,6 @@ use audio::dispatch_audio;
 pub use bot::*;
 pub use chat::Composition;
 pub use control::*;
-pub use location::*;
 pub use media::*;
 pub use speech::SpeechReading;
 

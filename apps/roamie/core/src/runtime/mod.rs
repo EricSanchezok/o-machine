@@ -48,7 +48,7 @@ pub use location::{LocationPurpose, LocationReading, LocationSensor};
 pub use machine::MobilePlatform;
 pub use media_link::MediaLink;
 pub use media_upload::MediaUpload;
-pub use om_ext_location::contract::{Fix as LocationFix, Permission as LocationPermission};
+pub use om_ext_location::contract::{LocationFix, LocationPermission};
 pub use om_ext_todo::completion::{CompletionReview, CompletionTarget};
 pub use om_ext_ui::client::{AnswerRequest, AnswerView};
 pub use oracle::{ModelChange, ModelSettings, ModelSlot};

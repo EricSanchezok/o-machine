@@ -4,7 +4,11 @@
 
 //! A live watch is the only delivery route. Dropping either receiver makes
 //! its corresponding sender unusable, including on handler cancellation.
-use crate::contract::{CoarseFix, FIX_TIMEOUT, Outcome, Permission, Platform, Resolution, Watch};
+use crate::contract::{
+    CoarseLocationFix, DEFAULT_WATCH_WAIT_MS, FIX_TIMEOUT, LocationFix, LocationOutcome,
+    LocationPermission, LocationPlatform, LocationResolution, LocationWatchRequest,
+    MAX_WATCH_WAIT_MS, RETENTION, is_valid_location_id,
+};
 use proto::{CapabilityOutput, SourceId};
 use sdk::ExtensionHandlerError;
 use sha2::{Digest, Sha256};
@@ -13,24 +17,101 @@ use std::{
     fmt::Write as _,
     time::Duration,
 };
-use tokio::{sync::oneshot, time::Instant};
+use tokio::{
+    sync::{oneshot, watch},
+    time::Instant,
+};
 
 use super::{Result, invalid, unauthorized};
 
 const MAX_DEVICES: usize = 16;
-const RETENTION: Duration = Duration::from_mins(30);
-const CLOCK_TOLERANCE: Duration = Duration::from_secs(5);
+const ROLLOVER_GRACE: Duration = Duration::from_secs(2);
 
-#[derive(Default)]
-pub(super) struct Devices(BTreeMap<String, Device>);
+pub(super) struct Devices {
+    entries: BTreeMap<String, Device>,
+    changes: watch::Sender<u64>,
+}
+
+impl Default for Devices {
+    fn default() -> Self {
+        let (changes, _) = watch::channel(0);
+        Self {
+            entries: BTreeMap::new(),
+            changes,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StoredCoarseFix {
+    pub(super) latitude_e2: i16,
+    pub(super) longitude_e2: i16,
+    pub(super) accuracy_km: u16,
+    pub(super) observed_at_ms: i64,
+    expires_at: Instant,
+}
+
+impl StoredCoarseFix {
+    fn anchor(fix: CoarseLocationFix, now_ms: i64, now: Instant) -> Self {
+        let age = Duration::from_millis(fix.observed_age_ms);
+        let observed_at_ms =
+            now_ms.saturating_sub(i64::try_from(fix.observed_age_ms).unwrap_or(i64::MAX));
+        Self {
+            latitude_e2: fix.latitude_e2,
+            longitude_e2: fix.longitude_e2,
+            accuracy_km: fix.accuracy_km,
+            observed_at_ms,
+            expires_at: now + RETENTION.saturating_sub(age),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AnchoredLocationFix {
+    pub(super) latitude: f64,
+    pub(super) longitude: f64,
+    pub(super) accuracy_m: f64,
+    pub(super) observed_at_ms: i64,
+}
+
+impl AnchoredLocationFix {
+    fn anchor(fix: LocationFix, now_ms: i64) -> Self {
+        Self {
+            latitude: fix.latitude,
+            longitude: fix.longitude,
+            accuracy_m: fix.accuracy_m,
+            observed_at_ms: now_ms
+                .saturating_sub(i64::try_from(fix.observed_age_ms).unwrap_or(i64::MAX)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PendingOutcome {
+    Precise(AnchoredLocationFix),
+    Approximate(StoredCoarseFix),
+    Denied,
+    Unavailable,
+    Invalid,
+}
+
+pub(super) enum RequestAttempt {
+    Assigned(oneshot::Receiver<PendingOutcome>),
+    WaitForWatch {
+        changes: watch::Receiver<u64>,
+        until: Instant,
+    },
+    Failed(CapabilityOutput),
+}
 
 pub(super) struct Device {
     pub(super) source: SourceId,
     installation: String,
-    pub(super) platform: Platform,
-    pub(super) permission: Permission,
-    pub(super) coarse: Option<CoarseFix>,
+    pub(super) platform: LocationPlatform,
+    pub(super) permission: LocationPermission,
+    pub(super) coarse: Option<StoredCoarseFix>,
     seen: Instant,
+    rollover_until: Option<Instant>,
     waiting: Option<oneshot::Sender<String>>,
     pending: Option<Pending>,
 }
@@ -38,7 +119,7 @@ pub(super) struct Device {
 struct Pending {
     request: String,
     started: Instant,
-    reply: oneshot::Sender<Outcome>,
+    reply: oneshot::Sender<PendingOutcome>,
 }
 
 impl Device {
@@ -46,14 +127,18 @@ impl Device {
         self.waiting.as_ref().is_some_and(|tx| !tx.is_closed())
     }
 
+    fn in_rollover_grace(&self, now: Instant) -> bool {
+        self.rollover_until.is_some_and(|until| now < until)
+    }
+
     fn owns(&self, source: &SourceId, installation: &str) -> bool {
         self.source == *source && self.installation == installation
     }
 
-    fn remember(&mut self, fix: CoarseFix) {
+    fn remember(&mut self, fix: StoredCoarseFix) {
         if self
             .coarse
-            .is_none_or(|old| old.observed_at_ms <= fix.observed_at_ms)
+            .is_none_or(|old| old.expires_at <= fix.expires_at)
         {
             self.coarse = Some(fix);
         }
@@ -82,69 +167,99 @@ fn request_nonce() -> Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-fn recent(time: i64, now: i64, max_age: Duration) -> bool {
-    let elapsed = now.saturating_sub(time);
-    let limit = if elapsed < 0 {
-        CLOCK_TOLERANCE
-    } else {
-        max_age
-    };
-    Duration::from_millis(elapsed.unsigned_abs()) <= limit
+fn offline() -> CapabilityOutput {
+    CapabilityOutput::error_text(
+        "device_unavailable",
+        "No live fix. Ask the user to open Roamie on that phone or provide a place.",
+    )
+}
+
+enum ResolutionUpdate {
+    Precise(AnchoredLocationFix, StoredCoarseFix),
+    Approximate(StoredCoarseFix),
+    Denied,
+    Unavailable,
 }
 
 impl Devices {
-    pub(super) fn revoke(&mut self, source: &SourceId) {
-        self.0.retain(|_, phone| phone.source != *source);
-    }
-
-    pub(super) fn expire(&mut self, now: i64) {
-        self.0.retain(|_, phone| {
-            if phone
-                .coarse
-                .is_some_and(|p| !recent(p.observed_at_ms, now, RETENTION))
-            {
-                phone.coarse = None;
-            }
-            if phone
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.reply.is_closed() || p.started.elapsed() >= FIX_TIMEOUT)
-            {
-                phone.pending = None;
-            }
-            phone.seen.elapsed() < RETENTION
+    fn notify_change(&self) {
+        self.changes.send_modify(|version| {
+            *version = version.wrapping_add(1);
         });
     }
 
+    pub(super) fn reset(&mut self) {
+        self.entries.clear();
+        self.notify_change();
+    }
+
+    pub(super) fn revoke(&mut self, source: &SourceId) {
+        let before = self.entries.len();
+        self.entries.retain(|_, device| device.source != *source);
+        if self.entries.len() != before {
+            self.notify_change();
+        }
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) {
+        let before = self.entries.len();
+        self.entries.retain(|_, device| {
+            if device.coarse.is_some_and(|fix| now >= fix.expires_at) {
+                device.coarse = None;
+            }
+            if device.pending.as_ref().is_some_and(|pending| {
+                pending.reply.is_closed()
+                    || now.saturating_duration_since(pending.started) >= FIX_TIMEOUT
+            }) {
+                device.pending = None;
+            }
+            if !device.in_rollover_grace(now) {
+                device.rollover_until = None;
+            }
+            let retain = device.available()
+                || device.pending.is_some()
+                || device.in_rollover_grace(now)
+                || device.coarse.is_some();
+            retain && now.saturating_duration_since(device.seen) < RETENTION
+        });
+        if self.entries.len() != before {
+            self.notify_change();
+        }
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &Device)> {
-        self.0.iter()
+        self.entries.iter()
     }
 
     pub(super) fn watch(
         &mut self,
         source: &SourceId,
-        watch: Watch,
-        now: i64,
-    ) -> Result<oneshot::Receiver<String>> {
-        if !crate::contract::valid_id(&watch.installation)
-            || watch.coarse.is_some_and(|fix| {
-                !watch.permission.can_sample()
-                    || !fix.valid()
-                    || !recent(fix.observed_at_ms, now, RETENTION)
-            })
+        watch: LocationWatchRequest,
+        now_ms: i64,
+        now: Instant,
+    ) -> Result<(String, oneshot::Receiver<String>, Duration)> {
+        if !is_valid_location_id(&watch.installation)
+            || watch
+                .coarse
+                .is_some_and(|fix| !watch.permission.can_sample() || !fix.valid())
         {
             return Err(invalid());
         }
+        let wait = match watch.wait_ms {
+            None => Duration::from_millis(DEFAULT_WATCH_WAIT_MS),
+            Some(ms) if (1..=MAX_WATCH_WAIT_MS).contains(&ms) => Duration::from_millis(ms),
+            Some(_) => return Err(invalid()),
+        };
         self.expire(now);
         let id = device_id(source, &watch.installation);
-        let full = self.0.len() >= MAX_DEVICES;
-        let phone = match self.0.entry(id) {
+        let full = self.entries.len() >= MAX_DEVICES;
+        let device = match self.entries.entry(id.clone()) {
             Entry::Occupied(slot) => {
-                let phone = slot.into_mut();
-                if !phone.owns(source, &watch.installation) || phone.platform != watch.platform {
+                let device = slot.into_mut();
+                if !device.owns(source, &watch.installation) || device.platform != watch.platform {
                     return Err(invalid());
                 }
-                phone
+                device
             }
             Entry::Vacant(_) if full => {
                 return Err(ExtensionHandlerError::unavailable(
@@ -157,103 +272,156 @@ impl Devices {
                 platform: watch.platform,
                 permission: watch.permission,
                 coarse: None,
-                seen: Instant::now(),
+                seen: now,
+                rollover_until: None,
                 waiting: None,
                 pending: None,
             }),
         };
-        phone.seen = Instant::now();
-        phone.permission = watch.permission;
+        device.seen = now;
+        device.rollover_until = None;
+        device.permission = watch.permission;
         if !watch.permission.can_sample() {
-            phone.coarse = None;
+            device.coarse = None;
         } else if let Some(fix) = watch.coarse {
-            phone.remember(fix);
+            device.remember(StoredCoarseFix::anchor(fix, now_ms, now));
         }
         // A new wait replaces a lost connection. An old reply cannot complete
         // the next call, even if both connections use the same pairing.
-        phone.pending = None;
+        device.pending = None;
         let (tx, rx) = oneshot::channel();
-        phone.waiting = Some(tx);
-        Ok(rx)
+        device.waiting = Some(tx);
+        self.notify_change();
+        Ok((id, rx, wait))
     }
 
-    pub(super) fn request(
+    pub(super) fn begin_rollover(&mut self, id: &str, now: Instant) {
+        if let Some(device) = self.entries.get_mut(id)
+            && !device.available()
+            && device.permission != LocationPermission::Denied
+        {
+            device.rollover_until = Some(now + ROLLOVER_GRACE);
+        }
+    }
+
+    pub(super) fn try_request(
         &mut self,
         id: &str,
-    ) -> std::result::Result<oneshot::Receiver<Outcome>, CapabilityOutput> {
-        let Some(phone) = self.0.get_mut(id) else {
-            return Err(CapabilityOutput::error_text(
+        now: Instant,
+        allow_grace: bool,
+    ) -> Result<RequestAttempt> {
+        self.expire(now);
+        let Some(device) = self.entries.get_mut(id) else {
+            return Ok(RequestAttempt::Failed(CapabilityOutput::error_text(
                 "unknown_device",
-                "Use a listed device ID or ask which phone to use.",
-            ));
+                "Use a listed device ID from <device_locations> or ask which phone to use.",
+            )));
         };
-        if phone.permission == Permission::Denied {
-            return Err(denied());
+        if device.permission == LocationPermission::Denied {
+            return Ok(RequestAttempt::Failed(denied()));
         }
-        let offline = || {
-            CapabilityOutput::error_text(
-                "device_unavailable",
-                "No live fix. Ask the user to open Roamie on that phone or provide a place.",
-            )
-        };
-        let request = request_nonce().map_err(|_| offline())?;
-        let wait = phone.waiting.take().ok_or_else(offline)?;
-        wait.send(request.clone()).map_err(|_| offline())?;
-        let (reply, result) = oneshot::channel();
-        phone.pending = Some(Pending {
-            request,
-            started: Instant::now(),
-            reply,
-        });
-        Ok(result)
+        if device.available() {
+            let request = request_nonce()?;
+            if let Some(wait) = device.waiting.take()
+                && wait.send(request.clone()).is_ok()
+            {
+                let (reply, result) = oneshot::channel();
+                device.rollover_until = None;
+                device.pending = Some(Pending {
+                    request,
+                    started: now,
+                    reply,
+                });
+                return Ok(RequestAttempt::Assigned(result));
+            }
+        }
+        if allow_grace && let Some(until) = device.rollover_until.filter(|&until| now < until) {
+            return Ok(RequestAttempt::WaitForWatch {
+                changes: self.changes.subscribe(),
+                until,
+            });
+        }
+        Ok(RequestAttempt::Failed(offline()))
     }
 
     pub(super) fn resolve(
         &mut self,
         source: &SourceId,
-        result: &Resolution,
-        now: i64,
+        result: &LocationResolution,
+        now_ms: i64,
+        now: Instant,
     ) -> Result<()> {
-        let phone = self
-            .0
+        let device = self
+            .entries
             .get_mut(&device_id(source, &result.installation))
             .filter(|d| d.owns(source, &result.installation))
             .ok_or_else(unauthorized)?;
-        let pending = phone.pending.as_ref().ok_or_else(unauthorized)?;
+        let pending = device.pending.as_ref().ok_or_else(unauthorized)?;
         if pending.request != result.request
-            || pending.started.elapsed() >= FIX_TIMEOUT
+            || now.saturating_duration_since(pending.started) >= FIX_TIMEOUT
             || pending.reply.is_closed()
         {
             return Err(unauthorized());
         }
-        let max_age = pending.started.elapsed() + CLOCK_TOLERANCE;
-        let coarse = match &result.outcome {
-            Outcome::Precise(fix)
-                if phone.permission != Permission::Approximate
+        let max_age = now.saturating_duration_since(pending.started);
+        // The single-use request nonce belongs to this authenticated device.
+        // Consume pending immediately so an invalid fix never leaks the slot.
+        let pending = device.pending.take().ok_or_else(unauthorized)?;
+        let update = match result.outcome {
+            LocationOutcome::Precise(fix)
+                if device.permission != LocationPermission::Approximate
                     && fix.valid()
-                    && recent(fix.observed_at_ms, now, max_age) =>
+                    && Duration::from_millis(fix.observed_age_ms) <= max_age =>
             {
-                fix.coarse()
+                let Some(coarse) = fix
+                    .coarse()
+                    .map(|c| StoredCoarseFix::anchor(c, now_ms, now))
+                else {
+                    let _ = pending.reply.send(PendingOutcome::Invalid);
+                    return Err(invalid());
+                };
+                ResolutionUpdate::Precise(AnchoredLocationFix::anchor(fix, now_ms), coarse)
             }
-            Outcome::Approximate(fix)
-                if fix.valid() && recent(fix.observed_at_ms, now, max_age) =>
+            LocationOutcome::Approximate(fix)
+                if fix.valid() && Duration::from_millis(fix.observed_age_ms) <= max_age =>
             {
-                Some(*fix)
+                ResolutionUpdate::Approximate(StoredCoarseFix::anchor(fix, now_ms, now))
             }
-            Outcome::Denied | Outcome::Unavailable => None,
-            _ => return Err(invalid()),
+            LocationOutcome::Denied => ResolutionUpdate::Denied,
+            LocationOutcome::Unavailable => ResolutionUpdate::Unavailable,
+            _ => {
+                let _ = pending.reply.send(PendingOutcome::Invalid);
+                return Err(invalid());
+            }
         };
-        let pending = phone.pending.take().ok_or_else(unauthorized)?;
-        let denied = matches!(result.outcome, Outcome::Denied);
-        pending
-            .reply
-            .send(result.outcome)
-            .map_err(|_| unauthorized())?;
-        if denied {
-            phone.permission = Permission::Denied;
-            phone.coarse = None;
-        } else if let Some(fix) = coarse {
-            phone.remember(fix);
+        let outcome = match update {
+            ResolutionUpdate::Precise(fix, _) => PendingOutcome::Precise(fix),
+            ResolutionUpdate::Approximate(fix) => PendingOutcome::Approximate(fix),
+            ResolutionUpdate::Denied => PendingOutcome::Denied,
+            ResolutionUpdate::Unavailable => PendingOutcome::Unavailable,
+        };
+        pending.reply.send(outcome).map_err(|_| unauthorized())?;
+        device.seen = now;
+        match update {
+            ResolutionUpdate::Denied => {
+                device.permission = LocationPermission::Denied;
+                device.coarse = None;
+                device.rollover_until = None;
+                self.notify_change();
+            }
+            ResolutionUpdate::Precise(_, coarse) => {
+                device.permission = LocationPermission::Precise;
+                device.remember(coarse);
+                device.rollover_until = Some(now + ROLLOVER_GRACE);
+            }
+            ResolutionUpdate::Approximate(coarse) => {
+                device.permission = LocationPermission::Approximate;
+                device.remember(coarse);
+                device.rollover_until = Some(now + ROLLOVER_GRACE);
+            }
+            ResolutionUpdate::Unavailable => {
+                device.rollover_until = Some(now + ROLLOVER_GRACE);
+            }
         }
         Ok(())
     }

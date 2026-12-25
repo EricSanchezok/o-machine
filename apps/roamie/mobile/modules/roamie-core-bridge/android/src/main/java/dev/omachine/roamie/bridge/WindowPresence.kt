@@ -217,6 +217,12 @@ internal class WindowPresence(private val changed: (ApplicationState) -> Unit) :
         return hiddenCount.takeIf { access.value == WindowAccess.INTERACTIVE }
     }
 
+    suspend fun awaitInteractive(): Long? {
+        refresh.run()
+        val state = access.first { it != WindowAccess.VISIBLE }
+        return hiddenCount.takeIf { state == WindowAccess.INTERACTIVE }
+    }
+
     suspend fun awaitInterruption() {
         access.first { it != WindowAccess.INTERACTIVE }
     }

@@ -81,9 +81,26 @@ function privacyManifest(name) {
       NSPrivacyAccessedAPIType: 'NSPrivacyAccessedAPICategorySystemBootTime',
       NSPrivacyAccessedAPITypeReasons: ['35F9.1'],
     });
+  const collected = app
+    ? [
+        {
+          NSPrivacyCollectedDataType: 'NSPrivacyCollectedDataTypePreciseLocation',
+          NSPrivacyCollectedDataTypeLinked: false,
+          NSPrivacyCollectedDataTypeTracking: false,
+          NSPrivacyCollectedDataTypePurposes: ['NSPrivacyCollectedDataTypePurposeAppFunctionality'],
+        },
+        {
+          NSPrivacyCollectedDataType: 'NSPrivacyCollectedDataTypeCoarseLocation',
+          NSPrivacyCollectedDataTypeLinked: false,
+          NSPrivacyCollectedDataTypeTracking: false,
+          NSPrivacyCollectedDataTypePurposes: ['NSPrivacyCollectedDataTypePurposeAppFunctionality'],
+        },
+      ]
+    : [];
   return {
     NSPrivacyTracking: false,
     NSPrivacyTrackingDomains: [],
+    NSPrivacyCollectedDataTypes: collected,
     NSPrivacyAccessedAPITypes: reasons,
   };
 }

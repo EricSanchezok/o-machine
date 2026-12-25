@@ -77,6 +77,7 @@ withTemporaryDirectory((scratch) => {
   }
   probe("Language", [strings]);
   probe("Audio", []);
+  probe("Location", [join(core, "System", "PhoneLocation.swift")]);
   probe("Media", [...runtime, ...media]);
   probe("Notification", [join(core, "Runtime", "HostFailure.swift"),
     join(core, "Notifications", "NotificationConsent.swift"), hint]);

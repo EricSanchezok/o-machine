@@ -63,11 +63,12 @@ final class RuntimeHost {
         defer { startup = nil }
         do { try await task.value }
         catch {
+            let tasks = detachObservers()
             if let runtime = worker {
-                stopObserving()
                 worker = nil
                 try? await runtime.shutdown()
             }
+            await tasks.finish()
             throw error
         }
     }
@@ -163,25 +164,39 @@ final class RuntimeHost {
         onChange?()
     }
 
-    private func stopObserving() {
-        locationTask?.cancel()
+    private struct DetachedObservers {
+        let location: Task<Void, Never>?
+        let observation: Task<Void, Never>?
+
+        func finish() async {
+            await location?.value
+            await observation?.value
+        }
+    }
+
+    private func detachObservers() -> DetachedObservers {
+        let location = locationTask
         locationTask = nil
-        observation?.cancel()
-        subscription?.cancel()
+        location?.cancel()
+        let currentObservation = observation
         observation = nil
+        currentObservation?.cancel()
+        subscription?.cancel()
         subscription = nil
         lastConnected = nil
+        return DetachedObservers(location: location, observation: currentObservation)
     }
 
     func shutdown() async {
         guard !closed else { return }
         closed = true
         startup?.cancel()
-        stopObserving()
+        let tasks = detachObservers()
         let runtime = worker
         worker = nil
         _ = await pendingHostUpdate?.result
         try? await runtime?.shutdown()
+        await tasks.finish()
         _ = await startup?.result
     }
 }

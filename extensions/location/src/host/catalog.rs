@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use crate::contract::{INTERFACE, RESOLVE, WATCH};
+use crate::contract::{INTERFACE, MAX_WATCH_WAIT_MS, RESOLVE, WATCH};
 use proto::{
     ControlActionSpec, ControlServiceSpec, InterfaceContract,
     capability::{AgentExposure, CapabilityEffect, CapabilityGroup, CapabilitySpec},
@@ -28,14 +28,14 @@ pub(super) fn registration(
         interface: Some(interface.clone()),
         claim: None,
         instructions: Some(
-            "A phone may be far from its owner. Choose from the current list using the conversation, message source and observation times. Ask if unclear. Verify place names with a geographic lookup. Omit coordinates from replies unless explicitly requested.".into()
+            "A phone may be far from its owner. Read <device_locations> and choose a device using the conversation, message_source and observation times; ask the user if unclear. Call {{tool:locate}} only for rows whose live_fix allows a live request (skip denied or unavailable rows). If a geographic lookup tool is available, verify place names before naming them; otherwise state uncertainty honestly. Omit raw coordinates from replies unless explicitly requested.".into()
         ),
         entries: vec![CapabilitySpec::new(
             TOOL,
-            "Request one current position from a selected foreground phone when the task needs it. Skip for named places or sufficient approximate observations. May prompt for system permission and waits up to 20 seconds. A successful fix enters shared conversation history. No background tracking.",
+            "Request one fresh position from a single listed foreground phone whose live_fix in <device_locations> is precise_allowed, approximate_only, or may_prompt. Do not call for denied or unavailable devices, named places, or when last_observation is already sufficient. May show a system permission prompt on the phone and blocks up to 20 seconds. A successful fix enters shared conversation history. No background tracking.",
             json!({
                 "type":"object", "additionalProperties":false, "required":["device"],
-                "properties":{"device":{"type":"string","description":"Copy device from the selected phone’s row. Several phones can share the same message_source."}}
+                "properties":{"device":{"type":"string","description":"Exact device ID copied from a row in <device_locations> whose live_fix is not denied or unavailable. Several phones can share the same message_source."}}
             }),
         ).with_effect(CapabilityEffect::immediate(vec![], vec![]))],
         requires: Vec::new(),
@@ -54,14 +54,15 @@ pub(super) fn registration(
                         "installation":installation,
                         "platform":{"type":"string","enum":["android","ios"],"description":"Phone operating system."},
                         "permission":{"type":"string","enum":["undetermined","denied","approximate","precise"],"description":"Current system location authorization."},
-                        "coarse":{"type":"object","description":"Optional observation in hundredths of a degree, kilometres and Unix milliseconds."}
+                        "coarse":{"type":"object","description":"Optional observation in hundredths of a degree, kilometres and monotonic age in milliseconds."},
+                        "wait_ms":{"type":"integer","minimum":1,"maximum":MAX_WATCH_WAIT_MS,"description":"Optional bounded server hold duration in milliseconds."}
                     }
                 })),
             ControlActionSpec::new(RESOLVE, "Answer one live request on the original phone.")
                 .with_input_schema(json!({
                     "type":"object","additionalProperties":false,
                     "required":["installation","request","outcome"],
-                    "properties":{"installation":installation,"request":key("Single-use request from the latest watch."),"outcome":{"type":"object","description":"A precise or approximate reading, denial or unavailability."}}
+                    "properties":{"installation":installation,"request":key("Single-use request from the latest watch."),"outcome":{"type":"object","description":"A precise or approximate reading with monotonic age in milliseconds, denial or unavailability."}}
                 })),
         ]);
     Ok(ExtensionRegistration::new(source.clone())
