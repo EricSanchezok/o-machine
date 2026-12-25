@@ -26,6 +26,10 @@ inputs:
   expected_relay_origin:
     description: Expected trusted HTTPS relay origin embedded in Distribution.kt
     required: true
+  android_abi:
+    description: Target Android ABI(s) for OMACHINE_ROAMIE_ANDROID_ABI (e.g. arm64-v8a)
+    required: false
+    default: arm64-v8a
 
 runs:
   using: composite
@@ -81,17 +85,23 @@ runs:
         echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
         echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
-    - name: Install pinned Rust toolchain (Android targets)
+    - name: Set up Gradle build and dependency cache
+      uses: gradle/actions/setup-gradle@v4
+      with:
+        cache-read-only: false
+
+    - name: Install pinned Rust toolchain (Android target)
       uses: dtolnay/rust-toolchain@master
       with:
         toolchain: "1.98.1"
-        targets: aarch64-linux-android,x86_64-linux-android
+        targets: aarch64-linux-android
 
     - name: Rust build cache (Roamie Android release-isolated)
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: apps/roamie
         prefix-key: v1-roamie-android-release
+        key: ${{ inputs.android_abi }}
 
     - name: Install pinned cargo-ndk (SHA-256 verified)
       shell: bash
@@ -118,6 +128,7 @@ runs:
         OMACHINE_ROAMIE_EXPECTED_CERT_SHA256: ${{ inputs.expected_cert_sha256 }}
         OMACHINE_ROAMIE_EXPECTED_PROVIDERS: ${{ inputs.expected_providers }}
         OMACHINE_ROAMIE_EXPECTED_RELAY_ORIGIN: ${{ inputs.expected_relay_origin }}
+        OMACHINE_ROAMIE_ANDROID_ABI: ${{ inputs.android_abi }}
       run: |
         set -euo pipefail
         rm -rf apps/roamie/target/native/android

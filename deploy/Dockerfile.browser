@@ -15,7 +15,7 @@
 
 ARG RUST_VERSION=1.98
 ARG RUST_IMAGE=rust:${RUST_VERSION}-bookworm
-ARG DEBIAN_IMAGE=debian:bookworm-slim
+ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 FROM ${RUST_IMAGE} AS builder
 

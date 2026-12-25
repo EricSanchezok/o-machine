@@ -1,0 +1,148 @@
+name: Build and Package Release Platform
+description: Builds, packages, and uploads O-Machine core, push-relay, and official extension binaries for a single release platform.
+
+inputs:
+  platform:
+    description: Target platform identifier (linux-x86_64, linux-aarch64, macos-aarch64, windows-x86_64)
+    required: true
+  archive_ext:
+    description: Core archive extension (tar.gz or zip)
+    required: true
+  exe_ext:
+    description: Executable suffix (empty on Unix, .exe on Windows)
+    required: false
+    default: ""
+  release_tag:
+    description: Release tag (e.g. v0.1.6 or v0.0.0-dryrun)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Exclude workspace and Cargo paths from Windows Defender (best-effort)
+      if: runner.os == 'Windows'
+      shell: powershell
+      run: |
+        $paths = @(
+          $env:GITHUB_WORKSPACE,
+          $(if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }),
+          $(if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" })
+        ) | Where-Object { $_ } | Select-Object -Unique
+        try {
+          Add-MpPreference -ExclusionPath $paths
+          Write-Host "Added Windows Defender exclusions: $($paths -join ', ')"
+        } catch {
+          Write-Host "Defender exclusion skipped: $_"
+        }
+
+    - name: Install pinned Rust toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: "1.98.1"
+
+    - name: Rust build cache (release-isolated)
+      uses: Swatinem/rust-cache@v2
+      with:
+        prefix-key: v1-release
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+
+    - name: Build release binaries (3 batched workspace invocations)
+      shell: bash
+      run: |
+        set -euo pipefail
+        # 1. Core server + CLI + host-managed self-ops daemon + standalone push relay
+        #    (`oms`, `om`, `oms-ext-ops`, `roamie-push-relay`)
+        cargo build --release --locked \
+          -p o-machine-server -p o-machine-cli -p om-ext-ops -p roamie-push-relay --bins
+
+        # 2. Lean `host`-only extension daemons (`oms-ext-*`)
+        cargo build --release --locked --no-default-features --features host \
+          -p om-ext-mcp -p om-ext-workspace -p om-ext-memory -p om-ext-browser \
+          -p om-ext-scheduler -p om-ext-todo -p om-ext-realtime -p om-ext-embodied \
+          -p om-ext-push -p om-ext-speech -p om-ext-ui -p om-ext-location \
+          --bins
+
+        # 3. Lean `client`-only companion CLIs (`om-*`)
+        cargo build --release --locked --no-default-features --features client \
+          -p om-ext-mcp -p om-ext-workspace -p om-ext-memory -p om-ext-browser \
+          -p om-ext-scheduler -p om-ext-todo -p om-ext-realtime -p om-ext-embodied \
+          -p om-ext-push \
+          --bins
+
+    - name: Package core binaries and official extensions
+      shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        ARCHIVE_EXT: ${{ inputs.archive_ext }}
+        EXE_EXT: ${{ inputs.exe_ext }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
+      run: |
+        set -euo pipefail
+        mkdir -p dist/core dist/extensions
+
+        # 1. Core server + CLI + host-managed self-ops bundle (`oms`, `om`, `oms-ext-ops`)
+        CORE_STAGE="$(mktemp -d)"
+        cp "target/release/oms${EXE_EXT}" "${CORE_STAGE}/"
+        cp "target/release/om${EXE_EXT}" "${CORE_STAGE}/"
+        cp "target/release/oms-ext-ops${EXE_EXT}" "${CORE_STAGE}/"
+        if [ "${ARCHIVE_EXT}" = "zip" ]; then
+          (cd "${CORE_STAGE}" && 7z a -tzip "${GITHUB_WORKSPACE}/dist/core/o-machine-core-${RELEASE_TAG}-${PLATFORM}.zip" .)
+        else
+          COPYFILE_DISABLE=1 tar -czf "dist/core/o-machine-core-${RELEASE_TAG}-${PLATFORM}.tar.gz" -C "${CORE_STAGE}" "oms${EXE_EXT}" "om${EXE_EXT}" "oms-ext-ops${EXE_EXT}"
+        fi
+        rm -rf "${CORE_STAGE}"
+
+        # 1b. Standalone Roamie notification relay (`roamie-push-relay`)
+        RELAY_STAGE="$(mktemp -d)"
+        cp "target/release/roamie-push-relay${EXE_EXT}" "${RELAY_STAGE}/"
+        if [ "${ARCHIVE_EXT}" = "zip" ]; then
+          (cd "${RELAY_STAGE}" && 7z a -tzip "${GITHUB_WORKSPACE}/dist/core/o-machine-push-relay-${RELEASE_TAG}-${PLATFORM}.zip" .)
+        else
+          COPYFILE_DISABLE=1 tar -czf "dist/core/o-machine-push-relay-${RELEASE_TAG}-${PLATFORM}.tar.gz" -C "${RELAY_STAGE}" "roamie-push-relay${EXE_EXT}"
+        fi
+        rm -rf "${RELAY_STAGE}"
+
+        # 2. Official extension bundles + standalone companion CLIs + registry metadata
+        for ext in mcp workspace memory browser scheduler todo realtime embodied push speech ui location; do
+          node scripts/build-extension-bundle.mjs pack \
+            --ext-dir "extensions/${ext}" \
+            --platform "${PLATFORM}" \
+            --target-dir target/release \
+            --out-dir dist/extensions
+        done
+
+        # 3. Stage Linux daemon binaries for zero-recompile container packaging
+        if [[ "${PLATFORM}" == linux-* ]]; then
+          mkdir -p linux-container-bins
+          cp target/release/oms target/release/om target/release/oms-ext-ops target/release/oms-ext-workspace target/release/oms-ext-browser target/release/roamie-push-relay linux-container-bins/
+        fi
+
+        # 4. Stage lean `oms-ext-workspace` sidecar binary for `build-homie-*` (zero recompile)
+        mkdir -p homie-sidecar-bin
+        cp "target/release/oms-ext-workspace${EXE_EXT}" homie-sidecar-bin/
+
+    - name: Upload platform release artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: release-${{ inputs.platform }}
+        path: dist/
+        retention-days: 7
+
+    - name: Upload prebuilt Linux binaries for container packaging
+      if: startsWith(inputs.platform, 'linux-')
+      uses: actions/upload-artifact@v4
+      with:
+        name: linux-bins-${{ inputs.platform }}
+        path: linux-container-bins/
+        retention-days: 1
+
+    - name: Upload prebuilt workspace sidecar for Homie packaging
+      uses: actions/upload-artifact@v4
+      with:
+        name: workspace-bin-${{ inputs.platform }}
+        path: homie-sidecar-bin/
+        retention-days: 1

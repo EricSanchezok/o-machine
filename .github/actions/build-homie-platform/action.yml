@@ -1,0 +1,163 @@
+name: Build and Verify Homie Desktop Platform
+description: Builds, verifies, and uploads Homie Tauri v2 installers for a single release platform using the prebuilt workspace sidecar.
+
+inputs:
+  platform:
+    description: Target platform identifier (linux-x86_64, linux-aarch64, macos-aarch64, windows-x86_64)
+    required: true
+  target_triple:
+    description: Rust target triple for Tauri externalBin sidecar naming
+    required: true
+  exe_ext:
+    description: Executable suffix (empty on Unix, .exe on Windows)
+    required: false
+    default: ""
+  bundles:
+    description: Comma-separated Tauri bundle targets (e.g. deb,appimage or app,dmg or nsis)
+    required: true
+  release_tag:
+    description: Release tag (e.g. v0.1.6 or v0.0.0-dryrun)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Exclude workspace and Cargo paths from Windows Defender (best-effort)
+      if: runner.os == 'Windows'
+      shell: powershell
+      run: |
+        $paths = @(
+          $env:GITHUB_WORKSPACE,
+          $(if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }),
+          $(if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" })
+        ) | Where-Object { $_ } | Select-Object -Unique
+        try {
+          Add-MpPreference -ExclusionPath $paths
+          Write-Host "Added Windows Defender exclusions: $($paths -join ', ')"
+        } catch {
+          Write-Host "Defender exclusion skipped: $_"
+        }
+
+    - name: Install Tauri Linux system dependencies
+      if: startsWith(inputs.platform, 'linux-')
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libwebkit2gtk-4.1-dev \
+          libayatana-appindicator3-dev \
+          librsvg2-dev \
+          libxdo-dev \
+          patchelf \
+          libfuse2
+
+    - name: Install pinned Rust toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: "1.98.1"
+
+    - name: Rust build cache (Homie release-isolated)
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: apps/homie
+        prefix-key: v1-homie-release
+
+    - name: Set up pnpm
+      uses: pnpm/action-setup@v4
+      with:
+        version: "11.7.0"
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: pnpm
+        cache-dependency-path: apps/homie/web/pnpm-lock.yaml
+
+    - name: Download prebuilt workspace sidecar (zero recompile)
+      uses: actions/download-artifact@v4
+      with:
+        name: workspace-bin-${{ inputs.platform }}
+        path: prebuilt-sidecar
+
+    - name: Stage bundled oms-ext-workspace sidecar for Tauri externalBin
+      shell: bash
+      env:
+        TARGET_TRIPLE: ${{ inputs.target_triple }}
+        EXE_EXT: ${{ inputs.exe_ext }}
+      run: |
+        set -euo pipefail
+        mkdir -p apps/homie/desktop/binaries
+        DST="apps/homie/desktop/binaries/oms-ext-workspace-${TARGET_TRIPLE}${EXE_EXT}"
+        cp "prebuilt-sidecar/oms-ext-workspace${EXE_EXT}" "${DST}"
+        if [ -z "${EXE_EXT}" ]; then
+          chmod 0755 "${DST}"
+        fi
+        ls -lh "${DST}"
+
+    - name: Install Homie web dependencies
+      shell: bash
+      run: pnpm --dir apps/homie/web install --frozen-lockfile
+
+    - name: Build Homie desktop installers (Tauri v2)
+      shell: bash
+      env:
+        BUNDLES: ${{ inputs.bundles }}
+        APPIMAGE_EXTRACT_AND_RUN: "1"
+        NO_STRIP: "true"
+      run: |
+        set -euo pipefail
+        node apps/homie/scripts/run-tauri.mjs build --ci --config tauri.release.conf.json --bundles "${BUNDLES}"
+
+    - name: Normalize and verify Homie installers
+      shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
+      run: |
+        set -euo pipefail
+        TARGET_DIR="$(cargo metadata --manifest-path apps/homie/Cargo.toml --no-deps --format-version 1 | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).target_directory)')"
+        BUNDLE_DIR="${TARGET_DIR}/release/bundle"
+        mkdir -p dist/homie
+
+        case "${PLATFORM}" in
+          macos-aarch64)
+            APP_BUNDLE="${BUNDLE_DIR}/macos/Homie.app"
+            test -d "${APP_BUNDLE}" || { echo "Missing Homie.app bundle" >&2; exit 1; }
+            test -x "${APP_BUNDLE}/Contents/MacOS/homie" || { echo "Missing homie binary in Homie.app" >&2; exit 1; }
+            test -x "${APP_BUNDLE}/Contents/MacOS/oms-ext-workspace" || { echo "Missing bundled oms-ext-workspace sidecar in Homie.app" >&2; exit 1; }
+            test -f "${APP_BUNDLE}/Contents/Resources/icon.icns" || { echo "Missing icon.icns in Homie.app" >&2; exit 1; }
+            COPYFILE_DISABLE=1 tar -czf "dist/homie/o-machine-homie-${RELEASE_TAG}-macos-aarch64.app.tar.gz" -C "${BUNDLE_DIR}/macos" Homie.app
+
+            DMG_FILE="$(find "${BUNDLE_DIR}/dmg" -maxdepth 1 -type f -name '*.dmg' | head -n 1)"
+            test -n "${DMG_FILE}" && test -f "${DMG_FILE}" || { echo "Missing macOS .dmg installer" >&2; exit 1; }
+            cp "${DMG_FILE}" "dist/homie/o-machine-homie-${RELEASE_TAG}-macos-aarch64.dmg"
+            ;;
+          windows-x86_64)
+            SETUP_EXE="$(find "${BUNDLE_DIR}/nsis" -maxdepth 1 -type f -name '*-setup.exe' | head -n 1)"
+            test -n "${SETUP_EXE}" && test -f "${SETUP_EXE}" || { echo "Missing Windows NSIS installer" >&2; exit 1; }
+            cp "${SETUP_EXE}" "dist/homie/o-machine-homie-${RELEASE_TAG}-windows-x86_64-setup.exe"
+            ;;
+          linux-*)
+            DEB_FILE="$(find "${BUNDLE_DIR}/deb" -maxdepth 1 -type f -name '*.deb' | head -n 1)"
+            test -n "${DEB_FILE}" && test -f "${DEB_FILE}" || { echo "Missing Linux .deb package" >&2; exit 1; }
+            cp "${DEB_FILE}" "dist/homie/o-machine-homie-${RELEASE_TAG}-${PLATFORM}.deb"
+
+            APPIMAGE_FILE="$(find "${BUNDLE_DIR}/appimage" -maxdepth 1 -type f -name '*.AppImage' | head -n 1)"
+            test -n "${APPIMAGE_FILE}" && test -f "${APPIMAGE_FILE}" || { echo "Missing Linux .AppImage bundle" >&2; exit 1; }
+            cp "${APPIMAGE_FILE}" "dist/homie/o-machine-homie-${RELEASE_TAG}-${PLATFORM}.AppImage"
+            chmod 0755 "dist/homie/o-machine-homie-${RELEASE_TAG}-${PLATFORM}.AppImage"
+            ;;
+          *)
+            echo "Unsupported Homie platform: ${PLATFORM}" >&2
+            exit 1
+            ;;
+        esac
+        ls -lh dist/homie/
+
+    - name: Upload Homie platform installers
+      uses: actions/upload-artifact@v4
+      with:
+        name: homie-${{ inputs.platform }}
+        path: dist/homie/
+        retention-days: 7
