@@ -1,21 +1,23 @@
 {
   "name": "@o-machine/homie-web",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.1.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "lint": "biome check .",
+    "lint": "biome check . && cd ../../../extensions/ui/client && biome check .",
     "format": "biome check --write .",
     "lint:design": "node ../scripts/verify-ui.mjs",
-    "check": "pnpm lint && pnpm lint:design && pnpm typecheck && pnpm build",
+    "test": "node --test tests/*.test.mjs",
+    "check": "pnpm lint && pnpm lint:design && pnpm typecheck && pnpm test && pnpm build",
     "tauri:dev": "node ../scripts/run-tauri.mjs dev",
     "tauri:build": "node ../scripts/run-tauri.mjs build"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
+    "@o-machine/interactive-answers": "link:../../../extensions/ui/client",
     "@phosphor-icons/react": "^2.1.10",
     "@tanstack/react-table": "^9.3.1",
     "@tauri-apps/api": "^2.13.0",

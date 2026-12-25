@@ -67,7 +67,8 @@ withTemporaryDirectory((scratch) => {
       ...sources, join(tests, name + "Probe.swift"), "-o", output]);
     if (name !== "Voice" || live === "voice") {
       const liveRun = live === name.toLowerCase();
-      run(output, liveRun ? ["--pairing-stdin"] : [], {
+      const fixtures = name === "Audio" ? [join(workspace, "core/tests/fixtures/nihao.wav")] : [];
+      run(output, liveRun ? ["--pairing-stdin"] : fixtures, {
         stdio: [liveRun ? "inherit" : "ignore", "inherit", "inherit"],
         env: { ...process.env, TMPDIR: scratch, DYLD_LIBRARY_PATH: [host, library].join(":") },
         timeout: 125_000,

@@ -8,14 +8,15 @@ use o_machine_homie_core::contract::{
     ChatDeliveryState, ChatPart, ChatPresenceKind, MessageOrigin, MessageOriginKind,
 };
 use o_machine_homie_core::runtime::{
-    ChatState, ForegroundActivity, ProtocolByteRangeOutcome, detect_attachment_mime,
-    extract_bubble_preview, format_tool_args_json, format_tool_output, parse_protocol_blob_id,
-    parse_protocol_byte_range, resolve_presigned_url, summarize_tool_args,
+    ChatState, ForegroundActivity, ProtocolByteRangeOutcome, SessionBlobUrls,
+    detect_attachment_mime, extract_bubble_preview, format_tool_args_json, format_tool_output,
+    parse_protocol_blob_id, parse_protocol_byte_range, summarize_tool_args,
 };
-use proto::SourceId;
+use proto::control::{BlobDisposition, BlobPresignReceipt};
 use proto::event::{
     AssistantTurn, Event, EventKind, EventStream, Part, Source, StreamFrame, TrajectoryTrigger,
 };
+use proto::{BlobId, SourceId};
 use serde_json::json;
 
 use crate::TestResult;
@@ -354,6 +355,37 @@ fn bot_tool_formatting_helpers_extract_priority_args_and_output() {
 }
 
 #[test]
+fn image_import_uses_bytes_before_filename_and_recognizes_camera_extensions() {
+    assert_eq!(
+        detect_attachment_mime(Path::new("letter.txt"), b"BM sample document"),
+        "text/plain"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("letter.bmp"), b"BM sample document"),
+        "application/octet-stream"
+    );
+    for brand in [b"avis", b"msf1"] {
+        let mut sequence = b"\0\0\0\x14ftypavis\0\0\0\0avif".to_vec();
+        sequence[8..12].copy_from_slice(brand);
+        assert!(!detect_attachment_mime(Path::new("movie.avif"), &sequence).starts_with("image/"));
+    }
+    let photo = include_bytes!("../../../../../crates/raster/tests/fixtures/photo.heic");
+    let avif = include_bytes!("../../../../../crates/raster/tests/fixtures/alpha.avif");
+    assert_eq!(
+        detect_attachment_mime(Path::new("camera.jpg"), photo),
+        "image/heic"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("image.bin"), avif),
+        "image/avif"
+    );
+    assert_eq!(
+        detect_attachment_mime(Path::new("file.HEIF"), &[]),
+        "image/heif"
+    );
+}
+
+#[test]
 fn detect_attachment_mime_refines_ooxml_zip_and_video_formats() {
     let zip_magic = b"PK\x03\x04\x14\x00\x00\x00\x00\x00";
     assert_eq!(
@@ -427,6 +459,15 @@ fn forward_sync_without_has_more_override_preserves_backward_history_flag() {
     let _ = chat.ingest_events(&sync_batch, None);
     assert!(chat.snapshot().has_more_history);
     assert_eq!(chat.last_seen_event_id(), 12);
+
+    let older = sample_user_event(1, "first", None, None);
+    chat.ingest_events(&[older], Some(false));
+    chat.ingest_events(&page, Some(true));
+    assert_eq!(chat.snapshot().oldest_event_id, Some(1));
+    assert!(
+        !chat.snapshot().has_more_history,
+        "rehydrating the tail must preserve the older cursor"
+    );
 }
 
 #[test]
@@ -666,35 +707,23 @@ fn clear_stream_transitions_unacked_sending_messages_to_failed() {
 }
 
 #[test]
-fn resolve_presigned_url_rewrites_iroh_endpoints_onto_local_blob_scheme() {
-    let blob_path = "/v1/blobs/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?ticket=secret_123";
+fn resolve_attachment_url_normalizes_direct_https_trailing_slash() -> TestResult {
+    let blob_id =
+        BlobId::new("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?;
+    let blob_path = format!("/v1/blobs/{blob_id}?ticket=secret_123");
+    let receipt = BlobPresignReceipt {
+        id: blob_id,
+        url_path: blob_path.clone(),
+        ticket: "secret_123".to_owned(),
+        expires_at_ms: 1_700_000_000_000,
+        disposition: BlobDisposition::Inline,
+    };
     assert_eq!(
-        resolve_presigned_url("https://machine.example.com:8443/", blob_path),
+        SessionBlobUrls::default()
+            .resolve_attachment_url("https://machine.example.com:8443/", &receipt),
         format!("https://machine.example.com:8443{blob_path}")
     );
-
-    let iroh_resolved = resolve_presigned_url(
-        "iroh://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?relay=https%3A%2F%2Frelay.example.com",
-        blob_path,
-    );
-    assert!(
-        !iroh_resolved.starts_with("iroh://"),
-        "WebView attachment URL must never expose raw iroh:// scheme: {iroh_resolved}"
-    );
-    assert!(
-        !iroh_resolved.contains("ticket="),
-        "local om-blob URL must strip presign ticket query: {iroh_resolved}"
-    );
-    #[cfg(target_os = "windows")]
-    assert_eq!(
-        iroh_resolved,
-        "http://om-blob.localhost/v1/blobs/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    );
-    #[cfg(not(target_os = "windows"))]
-    assert_eq!(
-        iroh_resolved,
-        "om-blob://localhost/v1/blobs/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    );
+    Ok(())
 }
 
 #[test]

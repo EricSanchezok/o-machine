@@ -6,6 +6,7 @@
 use super::{RoamieRuntime, RuntimeError, RuntimeResult, SessionHandle, selection::Selection};
 use crate::{
     contract::{
+        attachments::HistoryAttachment,
         delivery::MessageEnqueueReceipt,
         identifiers::{ChannelEventId, LocalMessageId},
     },
@@ -66,14 +67,20 @@ impl SessionHandle {
         &self,
         revision: LocalMessageId,
         media: Vec<StagedAttachment>,
+        references: Vec<HistoryAttachment>,
     ) -> RuntimeResult<MessageEnqueueReceipt> {
         self.call(move |session, resources| {
-            if !media.is_empty() && !session.pairing.profile().planes.control {
+            if (!media.is_empty() || !references.is_empty())
+                && !session.pairing.profile().planes.control
+            {
                 return Err(RuntimeError::PermissionDenied);
             }
-            Ok(resources
-                .store
-                .enqueue_composition(&mut session.stored, revision, &media)?)
+            Ok(resources.store.enqueue_composition(
+                &mut session.stored,
+                revision,
+                &media,
+                &references,
+            )?)
         })
         .await
     }

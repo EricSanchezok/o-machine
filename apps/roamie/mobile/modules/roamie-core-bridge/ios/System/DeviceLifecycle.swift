@@ -14,17 +14,20 @@ final class DeviceLifecycle: NSObject {
     private let host: RuntimeHost
     private let voice: VoiceCoordinator
     private let notifications: NotificationCoordinator
+    private let media: PrivateMedia
     private let path = NWPathMonitor()
     private var running = false
     private var snapshotCovers: [UIView] = []
     private var backgroundCount = 0
+    private var microphonePromptOpen = false
     private var transition = 0
     private var permissionResume: CheckedContinuation<Void, Never>?
 
-    init(host: RuntimeHost, voice: VoiceCoordinator, notifications: NotificationCoordinator) {
+    init(host: RuntimeHost, voice: VoiceCoordinator, notifications: NotificationCoordinator, media: PrivateMedia) {
         self.host = host
         self.voice = voice
         self.notifications = notifications
+        self.media = media
     }
 
     static var application: ApplicationState {
@@ -130,6 +133,7 @@ final class DeviceLifecycle: NSObject {
         switch notice.name {
         case UIApplication.didBecomeActiveNotification:
             uncoverTaskPreview()
+            Task { [media] in await media.sweepTemporary() }
             application = .foreground
         case UIApplication.willResignActiveNotification:
             coverTaskPreview()
@@ -147,7 +151,9 @@ final class DeviceLifecycle: NSObject {
         if application != .inactive { finishPermissionTransition() }
         transition += 1
         let version = transition
-        if application != .foreground { voice.suspendAudio() }
+        if application != .foreground {
+            voice.suspendAudio(preservePermissionRequest: application == .inactive && microphonePromptOpen)
+        }
         Task {
             guard running, transition == version else { return }
             try? await host.update {
@@ -172,6 +178,9 @@ final class DeviceLifecycle: NSObject {
     func requireMicrophone() async throws {
         let before = backgroundCount
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            guard !microphonePromptOpen else { throw HostFailure.staleOperation }
+            microphonePromptOpen = true
+            defer { microphonePromptOpen = false }
             _ = await AVCaptureDevice.requestAccess(for: .audio)
             if running, Self.application == .inactive, Self.microphonePermitted, before == backgroundCount {
                 guard permissionResume == nil else { throw HostFailure.staleOperation }

@@ -33,7 +33,7 @@ final class DeviceHost {
         runtime = RuntimeHost(state: DeviceLifecycle.initial)
         voice = VoiceCoordinator(host: runtime, device: VoiceDevice(), recordingIntent: recordingIntent)
         notifications = NotificationCoordinator(host: runtime, vault: NativeSecretVault(bridge: vault))
-        lifecycle = DeviceLifecycle(host: runtime, voice: voice, notifications: notifications)
+        lifecycle = DeviceLifecycle(host: runtime, voice: voice, notifications: notifications, media: media)
         RoamieSystemEntry.shared.notifications = notifications
         entries.onChange = { emit("entry", [:]) }
         runtime.onChange = { emit("changed", [:]) }
@@ -77,9 +77,9 @@ final class DeviceHost {
         try await runtime.redeem(uri)
     }
 
-    func submit(generation: String, bot: String?, revision: String, files: [String], original: Bool) async throws {
+    func submit(generation: String, bot: String?, revision: String, files: [String], references: String) async throws {
         try await runtime.withSession(generation) { session in
-            try await media.submit(files, revision: revision, original: original, session: session, bot: bot)
+            try await media.submit(files, revision: revision, session: session, bot: bot, references: references)
         }
     }
 
@@ -100,10 +100,17 @@ final class DeviceHost {
         Signal \(view.environment.signal)
         Outbox \(view.chat.outbox.count)
         """
+        try presentShare(text, from: presenter)
+    }
+
+    func presentShare(_ item: Any, from presenter: UIViewController, retaining original: OriginalFile? = nil) throws {
         guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else {
             throw HostFailure.unavailable
         }
-        let sheet = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        let sheet = UIActivityViewController(activityItems: [item], applicationActivities: nil)
+        if let original {
+            sheet.completionWithItemsHandler = { _, _, _, _ in withExtendedLifetime(original) {} }
+        }
         if let popover = sheet.popoverPresentationController {
             let bounds = presenter.view.bounds
             popover.sourceView = presenter.view

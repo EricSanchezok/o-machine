@@ -9,8 +9,11 @@ use std::convert::Infallible;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use bytes::Bytes;
-use futures_util::stream;
+use bytes::{Bytes, BytesMut};
+use futures_util::{
+    StreamExt as _, TryStreamExt as _,
+    stream::{self, BoxStream},
+};
 use http::header::CONTENT_LENGTH;
 use http::{HeaderMap, Method, StatusCode};
 use proto::{ConnectionTransport, IrohRelayMode, is_iroh_endpoint};
@@ -95,6 +98,60 @@ impl HttpRequestSpec {
     }
 }
 
+fn check_response_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<()> {
+    if let Some(len) = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && len > max_bytes as u64
+    {
+        return Err(GatewayError::PayloadTooLarge { max_bytes });
+    }
+    Ok(())
+}
+
+/// The caller validates response identity before consuming any body bytes.
+pub(super) struct HttpResponseStream {
+    pub(super) status: StatusCode,
+    pub(super) headers: HeaderMap,
+    pub(super) body: BoxStream<'static, Result<Bytes>>,
+}
+
+impl HttpResponseStream {
+    /// Empty frames are not progress. Only delivered bytes restart the idle clock.
+    pub(super) async fn next_chunk(&mut self, idle: Duration) -> Result<Option<Bytes>> {
+        let deadline = tokio::time::Instant::now() + idle;
+        loop {
+            let chunk = tokio::time::timeout_at(deadline, self.body.try_next())
+                .await
+                .map_err(|_| GatewayError::Timeout("HTTP response body stalled".to_owned()))??;
+            if chunk.as_ref().is_none_or(|bytes| !bytes.is_empty()) {
+                return Ok(chunk);
+            }
+        }
+    }
+
+    pub(super) async fn collect(
+        mut self,
+        max_bytes: usize,
+        idle: Duration,
+    ) -> Result<HttpResponseData> {
+        check_response_content_length(&self.headers, max_bytes)?;
+        let mut body = BytesMut::new();
+        while let Some(chunk) = self.next_chunk(idle).await? {
+            if chunk.len() > max_bytes.saturating_sub(body.len()) {
+                return Err(GatewayError::PayloadTooLarge { max_bytes });
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(HttpResponseData {
+            status: self.status,
+            headers: self.headers,
+            body: body.freeze(),
+        })
+    }
+}
+
 pub(super) struct HttpResponseData {
     pub(super) status: StatusCode,
     pub(super) headers: HeaderMap,
@@ -144,7 +201,6 @@ pub(super) struct ClientTransport {
     loopback_http: reqwest::Client,
     remote_http: reqwest::Client,
     connect_timeout: Duration,
-    #[cfg(feature = "iroh-client")]
     request_timeout: Duration,
     #[cfg(feature = "iroh-client")]
     iroh: Arc<IrohClientDialer>,
@@ -184,7 +240,6 @@ impl ClientTransport {
             loopback_http,
             remote_http,
             connect_timeout,
-            #[cfg(feature = "iroh-client")]
             request_timeout,
             #[cfg(feature = "iroh-client")]
             iroh: Arc::new(IrohClientDialer::new(iroh_relay_mode, iroh_relay_urls)),
@@ -199,12 +254,11 @@ impl ClientTransport {
         iroh_relay_urls: Vec<String>,
     ) -> Self {
         #[cfg(not(feature = "iroh-client"))]
-        let _ = (request_timeout, iroh_relay_mode, iroh_relay_urls);
+        let _ = (iroh_relay_mode, iroh_relay_urls);
         Self {
             loopback_http: http.clone(),
             remote_http: http,
             connect_timeout,
-            #[cfg(feature = "iroh-client")]
             request_timeout,
             #[cfg(feature = "iroh-client")]
             iroh: Arc::new(IrohClientDialer::new(iroh_relay_mode, iroh_relay_urls)),
@@ -219,28 +273,56 @@ impl ClientTransport {
         }
     }
 
-    pub(super) async fn send_http(
+    /// Public health, identity and pairing documents are bounded before
+    /// deserialization. They establish identity independently of bearer calls.
+    pub(super) async fn send_handshake(
         &self,
         base_endpoint: &str,
         spec: HttpRequestSpec,
     ) -> Result<HttpResponseData> {
+        const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let response = self
+            .open_http(base_endpoint, spec, self.request_timeout)
+            .await?;
+        tokio::time::timeout_at(
+            deadline,
+            response.collect(MAX_DOCUMENT_BYTES, self.request_timeout),
+        )
+        .await
+        .map_err(|_| GatewayError::Timeout("HTTP response body timed out".to_owned()))?
+    }
+
+    /// Keep the ordinary deadline for headers even when the consumer allows a
+    /// longer body transfer. Iroh and direct HTTP expose the same byte stream.
+    pub(super) async fn open_http(
+        &self,
+        base_endpoint: &str,
+        spec: HttpRequestSpec,
+        body_budget: Duration,
+    ) -> Result<HttpResponseStream> {
         if is_iroh_endpoint(base_endpoint) {
             #[cfg(not(feature = "iroh-client"))]
             return Err(iroh_client_disabled(base_endpoint));
             #[cfg(feature = "iroh-client")]
-            return Box::pin(self.send_http_iroh(base_endpoint, spec)).await;
+            {
+                let uri = proto::IrohEndpointUri::parse(base_endpoint)
+                    .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
+                return Box::pin(self.iroh.open_http(
+                    &uri,
+                    spec,
+                    self.connect_timeout,
+                    self.request_timeout,
+                ))
+                .await;
+            }
         }
-        Box::pin(self.send_http_reqwest(base_endpoint, spec)).await
-    }
-
-    async fn send_http_reqwest(
-        &self,
-        base_endpoint: &str,
-        spec: HttpRequestSpec,
-    ) -> Result<HttpResponseData> {
         let url = format!("{base_endpoint}{}", spec.path_and_query);
         let http = self.http_client_for(base_endpoint);
         let mut req = http.request(spec.method, url).headers(spec.headers);
+        if body_budget > self.request_timeout {
+            req = req.timeout(body_budget);
+        }
         req = match spec.body {
             HttpRequestBody::Empty => req,
             HttpRequestBody::Bytes(raw) => req.body(raw),
@@ -252,28 +334,18 @@ impl ClientTransport {
                 ))),
         };
 
-        let resp = req.send().await.map_err(|err| map_reqwest_err(&err))?;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let body = resp.bytes().await.map_err(|err| map_reqwest_err(&err))?;
-        Ok(HttpResponseData {
-            status,
-            headers,
-            body,
-        })
-    }
-
-    #[cfg(feature = "iroh-client")]
-    async fn send_http_iroh(
-        &self,
-        base_endpoint: &str,
-        spec: HttpRequestSpec,
-    ) -> Result<HttpResponseData> {
-        let uri = proto::IrohEndpointUri::parse(base_endpoint)
-            .map_err(|err| GatewayError::InvalidArgument(err.to_string()))?;
-        self.iroh
-            .send_http(&uri, spec, self.connect_timeout, self.request_timeout)
+        let response = tokio::time::timeout(self.request_timeout, req.send())
             .await
+            .map_err(|_| GatewayError::Timeout("HTTP response headers timed out".to_owned()))?
+            .map_err(|err| map_reqwest_err(&err))?;
+        Ok(HttpResponseStream {
+            status: response.status(),
+            headers: response.headers().clone(),
+            body: response
+                .bytes_stream()
+                .map_err(|err| map_reqwest_err(&err))
+                .boxed(),
+        })
     }
 
     pub(super) async fn connect_ws(

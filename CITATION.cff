@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use O-Machine in your research, please cite the software."
+message: "If you use O-Machine in your research, please cite the paper below."
 type: software
 title: O-Machine
 authors:
@@ -9,3 +9,26 @@ date-released: 2026-12-17
 license: MPL-2.0
 repository-code: "https://github.com/EricSanchezok/o-machine"
 url: "https://github.com/EricSanchezok/o-machine/releases/tag/v0.1.0"
+preferred-citation:
+  type: generic
+  status: preprint
+  title: "O-Machine: Asynchronous Agent Harnesses for Persistent Intelligence"
+  authors:
+    - given-names: Xiaohang
+      family-names: Nie
+    - given-names: Zhengxi
+      family-names: Yu
+    - given-names: Youling
+      family-names: Xiang
+    - given-names: Zihan
+      family-names: Guo
+    - given-names: Hanwen
+      family-names: Zhu
+    - given-names: Yuanjian
+      family-names: Zhou
+    - given-names: Weinan
+      family-names: Zhang
+  year: 2026
+  notes: "arXiv:2612.34304 [cs.AI]"
+  doi: "10.48550/arXiv.2612.34304"
+  url: "https://arxiv.org/abs/2612.34304"

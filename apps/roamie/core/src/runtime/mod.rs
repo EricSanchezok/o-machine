@@ -5,6 +5,8 @@
 //! One mobile session owner per host. The host supplies a Tokio runtime with I/O and timers.
 //! Native audio sinks enqueue work and return promptly. They must not reenter the worker.
 
+mod answers;
+mod attachments;
 mod blob;
 mod bot;
 mod channels;
@@ -14,7 +16,7 @@ mod control;
 mod downloads;
 mod error;
 mod extension;
-mod image_compress;
+mod images;
 mod lifecycle;
 mod machine;
 mod media_link;
@@ -39,16 +41,18 @@ pub use bot::{
 pub use channels::{ReadOnlyChannel, ReadOnlyPage};
 pub use downloads::MediaChunk;
 pub use error::{RuntimeError, RuntimeResult};
-pub use image_compress::{photo_thumbnail, prepare_photo};
+pub use images::{photo_thumbnail, prepare_photo, preview_original_photo};
 pub use lifecycle::HostState;
 pub use machine::MobilePlatform;
 pub use media_link::MediaLink;
 pub use media_upload::MediaUpload;
+pub use om_ext_todo::completion::{CompletionReview, CompletionTarget};
+pub use om_ext_ui::client::{AnswerRequest, AnswerView};
 pub use oracle::{ModelChange, ModelSettings, ModelSlot};
 pub use progress::{ProgressDestination, ProgressStatus};
 pub use push::{PushEnrollment, recognizes_notification};
 pub use services::{ServiceOperation, ServiceView};
-pub use speech::{SpeechDirectory, SpeechProfile, SpeechReading, split_for_reading};
+pub use speech::{SpeechDirectory, SpeechProfile, SpeechReading, SpeechTarget, split_for_reading};
 pub use uploads::{UploadFailure, UploadId, UploadProgress};
 pub use voice::{AudioRequest, VoiceAction};
 

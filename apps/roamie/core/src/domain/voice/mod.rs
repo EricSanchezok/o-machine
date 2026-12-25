@@ -136,6 +136,28 @@ impl ChatSession {
         Ok(())
     }
 
+    /// A failed transcription or unavailable reading can skip only its own turn.
+    /// Never reopen a stopped, muted, manual or superseded recorder.
+    pub fn resume_listening(
+        &mut self,
+        operation_id: VoiceOperationId,
+        session_id: &SessionId,
+    ) -> Result<VoiceEffect> {
+        self.require_active(session_id)?;
+        let voice = self.voice.snapshot;
+        let recognizing = voice.recognition == SpeechRecognitionState::Finalizing { operation_id };
+        let playing = matches!(voice.playback, SpeechPlaybackState::Playing {
+            operation_id: current, ..
+        } if current == operation_id);
+        if voice.mode != Some(VoiceInteractionMode::HandsFree) || !(recognizing || playing) {
+            return Err(RoamieError::StaleOperation);
+        }
+        let format = voice.input_format.ok_or(RoamieError::InvalidTransition)?;
+        let effect = self.begin_capture(VoiceInteractionMode::HandsFree, format)?;
+        self.advance_revision(Projection::Voice);
+        Ok(effect)
+    }
+
     /// Ignore delayed platform errors from capture, transcription or playback that already stopped.
     pub fn on_voice_operation_failed(
         &mut self,

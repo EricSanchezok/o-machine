@@ -8,7 +8,8 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import android from "../mobile/plugins/android-build.json" with { type: "json" };
 import {
-  buildLibrary, capture, generateBindings, libraryName, run, withTemporaryDirectory, workspace,
+  buildLibrary, capture, generateBindings, libraryName, readIosDeploymentTarget, run,
+  withTemporaryDirectory, workspace,
 } from "./native-tools.mjs";
 
 const { positionals, values } = parseArgs({
@@ -27,9 +28,15 @@ function buildApple(bindings, scratch) {
   const module = libraryName + "FFI";
   copyFileSync(join(bindings, module + ".h"), join(headers, module + ".h"));
   copyFileSync(join(bindings, module + ".modulemap"), join(headers, "module.modulemap"));
-  const device = buildLibrary("aarch64-apple-ios");
+  // Align rustc and C/asm crates (aws-lc-sys, ring) to RoamieBindings.podspec's iOS minimum
+  // rather than letting rustc default to iOS 10.0 while Xcode SDK compiles for the latest iOS.
+  const deploymentTarget = process.env.IPHONEOS_DEPLOYMENT_TARGET || readIosDeploymentTarget();
+  const buildOptions = { env: { ...process.env, IPHONEOS_DEPLOYMENT_TARGET: deploymentTarget } };
+  const device = buildLibrary("aarch64-apple-ios", buildOptions);
   const simulator = join(scratch, "lib" + libraryName + ".a");
-  const slices = ["aarch64-apple-ios-sim", "x86_64-apple-ios"].map(buildLibrary);
+  const slices = ["aarch64-apple-ios-sim", "x86_64-apple-ios"].map((target) =>
+    buildLibrary(target, buildOptions),
+  );
   run("xcrun", ["lipo", "-create", ...slices, "-output", simulator]);
   const framework = join(destination, "RoamieCore.xcframework");
   if (existsSync(framework)) throw new Error("Use a fresh output directory for " + framework);

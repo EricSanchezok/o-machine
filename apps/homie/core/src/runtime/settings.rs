@@ -32,7 +32,7 @@ impl HomieRuntime {
     /// Returns `true` if and only if `target` exists and its canonicalized path lies strictly
     /// within the active download directory, Homie's managed blob cache, or Homie's logs directory.
     #[must_use]
-    pub fn is_allowed_reveal_path(&self, target: &Path) -> bool {
+    fn is_allowed_reveal_path(&self, target: &Path) -> bool {
         let Ok(canonical_target) = std::fs::canonicalize(target) else {
             return false;
         };

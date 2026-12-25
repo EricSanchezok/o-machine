@@ -13,6 +13,9 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.runBlocking
+import uniffi.o_machine_roamie_ffi.FileExport
+import uniffi.o_machine_roamie_ffi.fileExport
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -30,6 +33,15 @@ class PhotoPreviewTest {
         root.deleteRecursively()
     }
 
+    @Test fun nativeExportRulesStayAlignedWithThePackagedLibrary() {
+        val pdf = fileExport(" Application/PDF ; charset=utf-8", "PDF 文档") as FileExport.UseType
+        assertEquals("PDF 文档.pdf", exportLabel("PDF 文档", pdf.suffix))
+        assertEquals(FileExport.UseType("text/plain", "txt"), fileExport("text/plain", "notes.html"))
+        assertEquals(FileExport.UseType("application/octet-stream", "bin"), fileExport("application/octet-stream", "run.sh"))
+        assertEquals(FileExport.InspectImage, fileExport(" Image/Heif ", "photo.heic"))
+        assertEquals(null, fileExport("text/plain", mediaDisplayName("file.A\u202epK ")))
+    }
+
     private fun picture(name: String, width: Int, height: Int, format: Bitmap.CompressFormat): File {
         val file = File(root, name)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -41,7 +53,7 @@ class PhotoPreviewTest {
         return file
     }
 
-    private fun rejected(action: () -> Unit) {
+    private inline fun rejected(action: () -> Unit) {
         try {
             action()
             fail("Unexpected attachment acceptance")
@@ -50,10 +62,62 @@ class PhotoPreviewTest {
         }
     }
 
-    @Test fun previewUsesDecodedTypeAndKeepsOriginalExportBytes() {
+    @Test fun cameraUsesPrivateBytesForDraftThumbnailAndOriginalSend() = runBlocking {
+        val media = PrivateMedia(context)
+        val fixtures = InstrumentationRegistry.getInstrumentation().context.assets
+        for ((name, mime, width) in listOf(
+            Triple("photo.heic", "image/heic", 384),
+            Triple("alpha.avif", "image/avif", 64),
+        )) {
+            val bytes = fixtures.open(name).use { it.readBytes() }
+            val capture = File(root, "camera.jpg").apply { writeBytes(bytes) }
+            val imported = media.importCamera(capture)
+            val id = imported.getValue("id") as String
+            try {
+                capture.writeBytes(byteArrayOf(0))
+                assertEquals(mime, imported["mime"])
+                assertEquals("photo." + name.substringAfterLast('.'), imported["name"])
+                assertEquals(false, imported["photo"])
+                val preview = requireNotNull(media.thumbnail(id))
+                val image = requireNotNull(BitmapFactory.decodeByteArray(preview, 0, preview.size))
+                assertEquals(width, image.width)
+                image.recycle()
+                for (original in listOf(false, true)) {
+                    val staged = media.stage(listOf(id), "1", original).single()
+                    assertEquals(mime, staged.mime)
+                    assertArrayEquals(bytes, staged.content)
+                }
+            } finally {
+                media.release(id)
+            }
+        }
+    }
+
+    @Test fun originalsStayViewableAndKeepTheirEncodingAcrossAndroidVersions() = runBlocking {
+        for ((name, mime, width) in listOf(
+            Triple("photo.heic", "image/heic", 640),
+            Triple("alpha.avif", "image/avif", 64),
+        )) {
+            val content = context.assets.open(name).use { it.readBytes() }
+            val input = File(root, "picked.tmp").apply { writeBytes(content) }
+            val verified = OriginalFile(input, "image/jpeg").prepareImage(requireImage = true)
+            assertEquals(mime, verified.mime)
+            assertEquals(name.substringAfterLast('.'), verified.file.extension)
+            assertArrayEquals(content, verified.file.readBytes())
+            val image = verified.decode()
+            try {
+                assertEquals(width, image.width)
+                assertTrue(Color.red(image.getPixel(width / 4, 8)) > 200)
+            } finally {
+                image.recycle()
+            }
+        }
+    }
+
+    @Test fun previewUsesDecodedTypeAndKeepsOriginalExportBytes() = runBlocking {
         val source = picture("camera.jpg", 4096, 32, Bitmap.CompressFormat.PNG)
         val original = source.readBytes()
-        val verified = PreviewFile(source, "image/jpeg").verifyImage()
+        val verified = OriginalFile(source, "image/jpeg").prepareImage(requireImage = true)
         assertEquals("image/png", verified.mime)
         assertEquals("png", verified.file.extension)
         assertFalse(source.exists())
@@ -63,13 +127,13 @@ class PhotoPreviewTest {
         assertArrayEquals(original, verified.file.readBytes())
     }
 
-    @Test fun displayFollowsCameraOrientation() {
+    @Test fun displayFollowsCameraOrientation() = runBlocking {
         val source = picture("camera.jpg", 16, 48, Bitmap.CompressFormat.JPEG)
         ExifInterface(source.path).apply {
             setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_ROTATE_90.toString())
             saveAttributes()
         }
-        val image = PreviewFile(source, "image/jpeg").verifyImage().decode()
+        val image = OriginalFile(source, "image/jpeg").prepareImage(requireImage = true).decode()
         try {
             assertEquals(48, image.width)
             assertEquals(16, image.height)
@@ -105,7 +169,7 @@ class PhotoPreviewTest {
         }
     }
 
-    @Test fun reflectedCameraImagePreservesCornerOrderAndExportBytes() {
+    @Test fun reflectedCameraImagePreservesCornerOrderAndExportBytes() = runBlocking {
         val source = File(root, "mirrored.jpg")
         val bitmap = Bitmap.createBitmap(32, 64, Bitmap.Config.ARGB_8888)
         try {
@@ -122,7 +186,7 @@ class PhotoPreviewTest {
             saveAttributes()
         }
         val original = source.readBytes()
-        val preview = PreviewFile(source, "image/jpeg").verifyImage()
+        val preview = OriginalFile(source, "image/jpeg").prepareImage(requireImage = true)
         val image = preview.decode()
         try {
             assertEquals(64, image.width)
@@ -135,18 +199,34 @@ class PhotoPreviewTest {
         }
     }
 
-    @Test fun malformedAndOversizedInputsCannotBecomePreviewImages() {
+    @Test fun malformedAndOversizedInputsCannotBecomePreviewImages() = runBlocking {
         val invalid = File(root, "claim.png").apply { writeText("This is not an image") }
-        rejected { PreviewFile(invalid, "image/png").verifyImage() }
+        rejected { OriginalFile(invalid, "image/png").prepareImage(requireImage = true) }
         val tooWide = picture("line.png", 65537, 1, Bitmap.CompressFormat.PNG)
-        rejected { PreviewFile(tooWide, "image/png").verifyImage() }
+        rejected { OriginalFile(tooWide, "image/png").prepareImage(requireImage = true) }
         val tiny = picture("tiny.png", 1, 1, Bitmap.CompressFormat.PNG)
-        rejected { PreviewFile(tiny, "application/octet-stream").verifyImage() }
+        rejected { OriginalFile(tiny, "application/octet-stream").prepareImage(requireImage = true) }
     }
 
-    @Test fun saveRequiresAnExternalDocumentWithWritePermission() {
+    @Test fun anUndecodableOriginalKeepsItsBytesWithoutAcquiringAnImageType() = runBlocking {
+        val content = "unsupported content".toByteArray()
+        val source = File(root, "claimed.heic").apply { writeBytes(content) }
+        val original = OriginalFile(source, "Image/HEIC").prepareImage(requireImage = false)
+        assertEquals("application/octet-stream", original.mime)
+        assertEquals("bin", original.file.extension)
+        assertArrayEquals(content, original.file.readBytes())
+        rejected { original.decode() }
+
+        val oversized = File(root, "large.heic").apply { writeBytes(content) }
+        java.io.RandomAccessFile(oversized, "rw").use { it.setLength(MAX_LOCAL_PHOTO_BYTES + 1L) }
+        val large = OriginalFile(oversized, "image/heic").prepareImage(requireImage = false)
+        assertEquals(MAX_LOCAL_PHOTO_BYTES + 1L, large.file.length())
+        assertEquals("bin", large.file.extension)
+    }
+
+    @Test fun saveRequiresAnExternalDocumentWithWritePermission() = runBlocking {
         val source = picture("source.png", 4, 4, Bitmap.CompressFormat.PNG)
-        val photo = PreviewFile(source, "image/png").verifyImage()
+        val photo = OriginalFile(source, "image/png").prepareImage(requireImage = true)
         val existing = File(root, "existing.txt").apply { writeText("Keep this file") }
         rejected { photo.save(context, Uri.fromFile(existing)) }
         rejected { photo.save(context, Uri.parse("content://${context.packageName}.media/existing")) }

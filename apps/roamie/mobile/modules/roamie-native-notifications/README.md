@@ -1,6 +1,8 @@
 # Notification distributions
 
-Settings → Notifications opts a paired machine in on this phone. Installation, permission and relay proof are separate. The default app ships without a provider project or a production relay. Users can continue chatting in the foreground. A trusted build and a matching [relay deployment](../../../../push-relay/README.md) enable delivery. The [broker](../../../../../extensions/push/README.md) decides when a given installation can receive an alert.
+Roamie requests notification permission on first use when the build has a supported system channel. A fresh grant enables an unambiguous trusted route for the first pairing during onboarding. The offer to activate automatically expires after 30 minutes or on process exit. Existing system permission, multiple choices and independent distributors require an in-app choice. The main conversation offers setup and retry. Dismiss the offer for three days or turn off this pairing in Settings → Notifications. An SDK has 30 seconds to obtain a device address. Reopening the app checks the original deadline even when the original process was killed. A delivery proof can complete automatically in the foreground or through a tap. If none arrives, retry after 45 seconds. A retry replaces the pending proof and keeps any verified route during rotation. The default app ships without a provider project or a production relay. Users can continue chatting in the foreground. A trusted build and a matching [relay deployment](../../../../push-relay/README.md) enable delivery. The [broker](../../../../../extensions/push/README.md) decides when a given installation can receive an alert.
+
+A blocked system permission opens the notification controls for the app. If only the Android activity channel is blocked, the same action opens that channel directly. Restoring system access keeps an existing verified registration. Verification has its own localized tap instruction. Ordinary alerts stay generic.
 
 ## Build inputs
 
@@ -34,6 +36,10 @@ Changing a relay, even to a second origin the build trusts, does not transfer de
 - Each SDK reports an address, failure or bounded hint to the non-exported receiver. The [host coordinator](../../targets/android/messaging/NotificationCoordinator.kt) checks the original opt-in. It resumes registration after a foreground reconnect. A background callback never activates a pairing. Failure to obtain an address may select another eligible provider. An unknown send result never triggers automatic fan-out.
 - The pairing index contains selection and status only. The runtime stores receipts and grants in protected native storage. Stop local registration even if remote revocation cannot be confirmed. An OS-rendered alert can outlive that decision. Its tap must still pass pairing, permission, validity, authority and target checks.
 - The app reads registration callbacks and verified routes separately. The UI receives a one-use local request ID. A cold tap can open an archived Bot outside the live roster. A challenge cannot navigate to a conversation. No message text, machine name or Bot identifier belongs in a provider payload.
+
+## Verify a Huawei distribution
+
+Generate Android with a Huawei client profile. On a signed build with a matching Huawei project, check actual receipt on a Huawei phone. Grant permission at first use, pair a machine with one trusted broker and stay in the conversation. Check for automatic verification. Repeat with the app in the background and tap the verification prompt. Then receive an ordinary alert, tap it after process eviction and verify the highlighted message. Record the outcome of each step without retaining push addresses or hints. A healthy relay and a successful provider submission alone do not establish receipt.
 
 ## References and redistribution
 

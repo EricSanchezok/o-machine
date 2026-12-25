@@ -17,7 +17,7 @@ use crate::contract::{
     BotDetail, BotProcessBlock, BotProcessItem, BotRunState, BotSummary, BotThreadMessage,
     BotThreadSnapshot, BotToolCall, BotToolStatus, ChatMessageRole, ChatPart,
 };
-use crate::runtime::chat::{classify_message_origin, now_epoch_ms};
+use crate::runtime::chat::{classify_message_origin, now_epoch_ms, page_reaches_oldest};
 
 const PRESIGN_REFRESH_MARGIN_MS: i64 = 30_000;
 const MAX_ARGS_SUMMARY_CHARS: usize = 72;
@@ -170,15 +170,14 @@ impl BotThreadState {
         }
     }
 
-    pub(in crate::runtime) fn clear_local_attachment_urls(&mut self) {
-        self.presign_cache
-            .retain(|_, entry| !crate::runtime::blob::is_local_attachment_url(&entry.url));
+    pub(in crate::runtime) fn clear_attachment_urls(&mut self) {
+        self.presign_cache.clear();
         for message in self
             .projected_committed
             .iter_mut()
             .chain(self.optimistic_user.iter_mut())
         {
-            crate::runtime::blob::clear_local_attachment_urls(&mut message.parts);
+            crate::runtime::blob::clear_attachment_urls(&mut message.parts);
         }
     }
 
@@ -216,9 +215,30 @@ impl BotThreadState {
             });
     }
 
+    /// After an absence longer than the catch-up window, keep an explicit path
+    /// to load older events instead of splicing two disconnected pages together.
+    pub(super) fn refresh_recent_events(
+        &mut self,
+        events: &[Event],
+        has_more: bool,
+    ) -> Vec<BlobId> {
+        if has_more
+            && let (Some(first), Some(last)) = (events.first(), self.committed.keys().next_back())
+            && first.id > *last
+        {
+            self.committed.clear();
+        }
+        self.ingest_events(events, Some(has_more))
+    }
+
     /// Ingests a historical, initial-open, or reconnect `events_before` page of `Timeline::Bot`
     /// events without allowing historical assistant timestamps to overwrite the live turn clock.
     pub fn ingest_events(&mut self, events: &[Event], has_more: Option<bool>) -> Vec<BlobId> {
+        if let Some(more) = has_more
+            && page_reaches_oldest(events, self.committed.keys().next().copied())
+        {
+            self.has_more_history = more;
+        }
         let prev_max_id = self.committed.keys().next_back().copied();
         let mut tail_saw_user = false;
         let mut tail_saw_assistant = false;
@@ -251,9 +271,6 @@ impl BotThreadState {
             self.committed.insert(ev.id, ev.clone());
         }
 
-        if let Some(more) = has_more {
-            self.has_more_history = more;
-        }
         if tail_saw_user {
             self.optimistic_user = None;
         }
@@ -1050,7 +1067,13 @@ fn project_parts(
                     presigned_url: presign_lookup(id.as_str()),
                 });
             }
-            Part::Data { .. } => {}
+            Part::Data { .. } => {
+                if let Some(document_id) = om_ext_ui::contract::document_id(part) {
+                    out.push(ChatPart::Presentation {
+                        document_id: document_id.to_string(),
+                    });
+                }
+            }
         }
     }
     out

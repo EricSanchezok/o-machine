@@ -27,6 +27,14 @@ mirror_enum!(
     Dictation
 );
 
+#[derive(Clone, uniffi::Record)]
+pub struct ResolvedSpeech {
+    pub namespace: String,
+    pub revision: String,
+    pub recognition: SpeechAvailability,
+    pub playback: SpeechAvailability,
+}
+
 #[derive(Clone, Copy, uniffi::Record)]
 pub struct VoiceCapabilities {
     pub microphone_permitted: bool,
@@ -81,6 +89,9 @@ pub enum VoiceAction {
     PlaybackFinished {
         operation_id: String,
     },
+    ResumeListening {
+        operation_id: String,
+    },
     Failed {
         operation_id: String,
     },
@@ -108,6 +119,9 @@ impl TryFrom<VoiceAction> for runtime::VoiceAction {
             }
             VoiceAction::PlaybackFinished { operation_id } => {
                 Self::PlaybackFinished(operation_id.try_into()?)
+            }
+            VoiceAction::ResumeListening { operation_id } => {
+                Self::ResumeListening(operation_id.try_into()?)
             }
             VoiceAction::Failed { operation_id } => Self::Failed(operation_id.try_into()?),
             VoiceAction::Interrupt => Self::Interrupt,

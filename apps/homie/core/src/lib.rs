@@ -27,6 +27,8 @@ pub use layout::{
     BLOBS_CACHE_SUBDIR, CACHE_DIR_NAME, HomieLayout, LOGS_DIR_NAME, MACHINES_CONFIG_FILE,
     SETTINGS_FILE_NAME, TOKENS_DIR_NAME, WORKSPACE_DIR_NAME,
 };
+pub use om_ext_todo::completion::{CompletionReview, CompletionTarget};
+pub use om_ext_ui::client::{AnswerRequest, AnswerView};
 pub use runtime::{
     ForegroundActivity, HomieRuntime, RuntimeSignals, reduce_avatar_intent,
     sanitize_download_filename,

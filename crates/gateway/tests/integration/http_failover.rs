@@ -101,3 +101,37 @@ async fn refused_connection_can_fail_over_before_submission() -> TestResult {
     assert_eq!(writes.load(Ordering::SeqCst), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_refused_request_and_an_oversized_response_have_different_outcomes() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let client = OMachineClient::new(ClientConfig::new(
+        format!("http://{}", listener.local_addr()?),
+        "fixture",
+    ))?;
+    let server = tokio::spawn(async move {
+        for reply in [
+            "413 Content Too Large\r\nContent-Length: 0",
+            "200 OK\r\nContent-Length: 67108865",
+        ] {
+            let mut input = BufReader::new(listener.accept().await?.0);
+            let mut header = String::new();
+            while !header.ends_with("\r\n\r\n") {
+                if input.read_line(&mut header).await? == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            input
+                .get_mut()
+                .write_all(format!("HTTP/1.1 {reply}\r\nConnection: close\r\n\r\n").as_bytes())
+                .await?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    let refused = client.control("sample.increment", json!({})).await;
+    assert!(matches!(refused, Err(GatewayError::PayloadTooLarge { .. })));
+    let oversized = client.control("sample.increment", json!({})).await;
+    assert!(matches!(oversized, Err(GatewayError::OutcomeUnknown(_))));
+    server.await??;
+    Ok(())
+}

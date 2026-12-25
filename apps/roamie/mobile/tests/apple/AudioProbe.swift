@@ -11,21 +11,32 @@ import o_machine_roamie_ffi
 /// through Apple's actual converter and the generated Rust detector.
 @main
 struct AudioProbe {
-    static func main() throws {
+    @MainActor
+    static func main() async throws {
+        let file = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+        let speech = file.withUnsafeBytes { bytes in
+            stride(from: 44, to: file.count, by: 2).map { offset in
+                Float(bytes.loadUnaligned(fromByteOffset: offset, as: Int16.self)) / 32768
+            }
+        }
         for rate in [8_000.0, 16_000, 24_000, 44_100, 48_000] {
-            try detect(rate: rate)
+            try detect(rate: rate, speech: speech)
         }
         try playback()
+        try await pausedWatchdog()
+        try routeChanges()
         print("Speech endpointing, interrupted input and playback buffers passed")
     }
 
-    private static func detect(rate: Double) throws {
+    private static func detect(rate: Double, speech: [Float]) throws {
         let source = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
         let input = try InputConverter(source: source)
         let capture = SpeechCapture(mode: .bargeIn)
         var signals: [SpeechSignal] = []
         var position = 0
         var finished = false
+        var paused = false
+        var elapsedMs = 0
         var frames = 0
         let chunks = [257, 101, 512, 420, 129, 89]
         for index in 0..<600 {
@@ -35,7 +46,12 @@ struct AudioProbe {
             buffer.frameLength = buffer.frameCapacity
             for i in 0..<count {
                 let t = Double(position + i) / rate
-                let sample: Float = t >= 0.4 && t < 1.2 ? Float(sin(2 * .pi * 440 * t) * 0.3) : 0
+                let offset = (t - 0.40) * 16_000
+                let n = Int(floor(offset))
+                var sample: Float = 0
+                if n >= 0 && n + 1 < speech.count {
+                    sample = speech[n] + Float(offset - Double(n)) * (speech[n + 1] - speech[n])
+                }
                 for channel in 0..<2 { buffer.floatChannelData![channel][i] = sample }
             }
             position += count
@@ -43,15 +59,81 @@ struct AudioProbe {
                 precondition(frame.count == 640)
                 frames += 1
                 let value = try capture.acceptFrame(pcm: frame, echoControlled: true)
+                paused = paused || value.pausePlayback
+                elapsedMs = Int(value.elapsedMs)
                 if value.signal != .none { signals.append(value.signal) }
                 return value.signal != .end
             }
         }
-        precondition(signals == [.start, .end] && (90...96).contains(frames))
+        precondition(paused && signals == [.start, .end] && (50...100).contains(frames))
         let utterance = try capture.finishWave()
-        precondition(utterance.count > 49_000 && utterance.count < 57_000)
+        precondition(utterance.count == 44 + elapsedMs * 32 && elapsedMs >= 900)
         input.discard()
         print("Converted", Int(rate), "Hz into", frames, "frames")
+    }
+
+    private static func routeChanges() throws {
+        let builtIn = [AudioRoute(id: "auto", name: "auto"), AudioRoute(id: "speaker", name: "speaker")]
+        let wired = builtIn + [AudioRoute(id: "earbuds", name: "wired")]
+        func expectLoss(_ choice: CallOutput, _ ports: [AudioRoute], connected: Bool) throws {
+            var output = choice
+            do {
+                _ = try output.resume(available: ports, accessoryConnected: connected)
+                fatalError("Lost call output silently fell back to speaker")
+            } catch is CallOutputLost {}
+        }
+        var output = CallOutput()
+        _ = try output.resume(available: wired, accessoryConnected: true)
+        try expectLoss(output, builtIn, connected: false)
+        output = CallOutput()
+        _ = try output.resume(available: builtIn, accessoryConnected: false)
+        output.observeAccessory()
+        try expectLoss(output, builtIn, connected: false)
+        output.select("earbuds", accessoryConnected: true)
+        try expectLoss(output, builtIn + [AudioRoute(id: "other", name: "bluetooth")], connected: true)
+        output.select("speaker", accessoryConnected: true)
+        output.observeAccessory()
+        let selected = try output.resume(available: builtIn, accessoryConnected: false)
+        precondition(selected == "speaker")
+    }
+
+    @MainActor
+    private static func pausedWatchdog() async throws {
+        var paused = true
+        var active = true
+        let task = Task { @MainActor in
+            try await SpeechOutput.waitUnpausedDrain(
+                timeoutMs: 60, stepMs: 10,
+                isPaused: { paused }, isActive: { active }
+            )
+        }
+        // Stay paused well beyond the 60ms unpaused drain timeout.
+        try await Task.sleep(for: .milliseconds(140))
+        precondition(!task.isCancelled)
+        var finishedWhilePaused = false
+        let race = Task { @MainActor in
+            _ = try? await task.value
+            finishedWhilePaused = paused
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(!finishedWhilePaused, "Drain watchdog expired while playback was paused")
+        paused = false
+        let expired = try await task.value
+        _ = await race.value
+        precondition(expired, "Drain watchdog did not expire after resuming unpaused")
+
+        // Deactivating while paused exits cleanly without expiring.
+        paused = true
+        let cancelled = Task { @MainActor in
+            try await SpeechOutput.waitUnpausedDrain(
+                timeoutMs: 60, stepMs: 10,
+                isPaused: { paused }, isActive: { active }
+            )
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        active = false
+        let cancelledExpired = try await cancelled.value
+        precondition(!cancelledExpired)
     }
 
     private static func playback() throws {

@@ -2,111 +2,75 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Provider data never crosses the mobile bridge. Read-aloud can access only the text
+//! Provider credentials and URLs stay on OMS. Read-aloud can access only the text
 //! the voice state machine has already authorized for that operation.
 
-use super::{
-    RuntimeError, RuntimeResult, SessionHandle,
-    extension::{instances, supervised_owner},
-};
+mod phrases;
+mod settings;
+pub use phrases::split_for_reading;
+pub use settings::{SpeechDirectory, SpeechProfile};
+
+use super::{RuntimeError, RuntimeResult, SessionHandle, extension::instances};
 use crate::{
     RoamieError,
     contract::{
         chat::ChatPart,
         extension::ExtensionService,
         identifiers::VoiceOperationId,
-        voice::{SpeechPlaybackState, SpeechRecognitionState},
+        voice::{
+            SpeechAvailability, SpeechPlaybackState, SpeechRecognitionState, VoiceInteractionMode,
+        },
     },
 };
 use om_ext_speech::{
-    ACTIONS, INTERFACE, MAX_READING_PARTS, MAX_TEXT_CHARACTERS, PreviewLanguage, ReadingPart,
-    SpeechClient,
+    ACTIONS, INTERFACE, PreviewLanguage, ReadingMode, SYNTHESIZE_NEXT, SpeechClient, SpeechReader,
+    SpeechState,
 };
-use proto::ExtensionConfigPatchRequest;
 use sdk::OMachineClient;
-use serde::Serialize;
 
-#[derive(Serialize)]
-pub struct SpeechDirectory {
-    pub instances: Vec<String>,
-    pub selected: Option<SpeechProfile>,
+/// Runtime facts for opening the microphone or starting playback. Looking up a
+/// target never needs permission to read the managed extension configuration.
+pub struct SpeechTarget {
+    pub namespace: String,
+    pub revision: u64,
+    pub recognition: SpeechAvailability,
+    pub playback: SpeechAvailability,
 }
 
-#[derive(Serialize)]
-pub struct SpeechProfile {
-    pub namespace: String,
-    pub configured: bool,
-    pub voice: String,
-    pub voices: Vec<String>,
-    pub revision: String,
-    pub saved_voice: Option<String>,
-    pub saved_revision: Option<String>,
-    pub provider: String,
-    pub recognition_model: String,
-    pub synthesis_model: String,
+fn availability(state: SpeechState) -> SpeechAvailability {
+    if state == SpeechState::Configured {
+        SpeechAvailability::OnlineOnly
+    } else {
+        SpeechAvailability::Unavailable
+    }
+}
+
+fn select_service<'a>(
+    services: &'a [ExtensionService],
+    preferred: Option<&str>,
+) -> Option<&'a ExtensionService> {
+    match preferred {
+        Some(name) => services.iter().find(|service| service.namespace == name),
+        None if services.len() == 1 => services.first(),
+        None => None,
+    }
 }
 
 impl SessionHandle {
-    pub async fn speech_directory(
-        &self,
-        preferred: Option<String>,
-    ) -> RuntimeResult<SpeechDirectory> {
+    pub async fn resolve_speech(&self, preferred: Option<String>) -> RuntimeResult<SpeechTarget> {
         self.control(|client| async move {
-            let available = instances(&client, INTERFACE, &ACTIONS).await?;
-            let service = match preferred {
-                Some(name) => available.iter().find(|service| service.namespace == name),
-                None if available.len() == 1 => available.first(),
-                None => None,
-            };
-            let selected = if let Some(service) = service {
-                Some(profile(&client, service).await?)
-            } else {
-                None
-            };
-            Ok(SpeechDirectory {
-                instances: available
-                    .into_iter()
-                    .map(|service| service.namespace)
-                    .collect(),
-                selected,
+            let services = instances(&client, INTERFACE, &ACTIONS).await?;
+            let service = select_service(&services, preferred.as_deref())
+                .ok_or(RoamieError::SpeechUnavailable)?;
+            let status = SpeechClient::new(&client, &service.namespace)?
+                .status()
+                .await?;
+            Ok(SpeechTarget {
+                namespace: service.namespace.clone(),
+                revision: status.revision,
+                recognition: availability(status.recognition_state),
+                playback: availability(status.synthesis_state),
             })
-        })
-        .await
-    }
-
-    pub async fn change_shared_voice(
-        &self,
-        namespace: String,
-        expected_revision: u64,
-        voice: String,
-    ) -> RuntimeResult<SpeechProfile> {
-        self.control(|client| async move {
-            let service = require_service(&client, &namespace).await?;
-            let owner = supervised_owner(&client, &service)
-                .await?
-                .ok_or(RuntimeError::PermissionDenied)?;
-            let active = SpeechClient::new(&client, &namespace)?.status().await?;
-            if !active.voices.contains(&voice) {
-                return Err(RoamieError::InvalidTransition.into());
-            }
-            // ext.config.patch has no CAS. Reject known stale forms and re-read after the write.
-            let before = client.extensions().config_get(owner.as_str()).await?;
-            if before.extension_id != owner || before.revision != expected_revision {
-                return Err(RoamieError::StaleOperation.into());
-            }
-            let patch = ExtensionConfigPatchRequest {
-                id: owner,
-                set: [("voice".into(), serde_json::Value::String(voice.clone()))].into(),
-                unset: std::collections::BTreeSet::new(),
-            };
-            let saved = client.extensions().config_patch(&patch).await?;
-            let current = profile(&client, &service).await?;
-            if current.saved_revision.as_deref() != Some(saved.config.revision.to_string().as_str())
-                || current.saved_voice.as_ref() != Some(&voice)
-            {
-                return Err(RoamieError::StaleOperation.into());
-            }
-            Ok(current)
         })
         .await
     }
@@ -116,6 +80,8 @@ impl SessionHandle {
         namespace: String,
         voice: String,
         chinese: bool,
+        revision: u64,
+        synthesis_speed: Option<f64>,
     ) -> RuntimeResult<Vec<u8>> {
         self.control(|client| async move {
             require_service(&client, &namespace).await?;
@@ -125,7 +91,7 @@ impl SessionHandle {
                 PreviewLanguage::En
             };
             Ok(SpeechClient::new(&client, &namespace)?
-                .preview(voice, language)
+                .preview(voice, language, revision, synthesis_speed)
                 .await?)
         })
         .await
@@ -163,7 +129,7 @@ impl SessionHandle {
         namespace: String,
         operation: VoiceOperationId,
     ) -> RuntimeResult<SpeechReading> {
-        let (parts, hands_free) = self
+        let parts = self
             .call(move |session, _| {
                 let chat = session.stored.chat()?;
                 let voice = chat.voice_snapshot();
@@ -190,29 +156,50 @@ impl SessionHandle {
                         _ => None,
                     })
                     .collect();
-                Ok((
-                    parts,
-                    voice.mode == Some(crate::contract::voice::VoiceInteractionMode::HandsFree),
-                ))
+                Ok(parts)
             })
             .await?;
-        let utterances = split_for_reading(&parts.join("\n"))?;
-        let (namespace, revision) = self
+        let selected = &namespace;
+        let mode = self
             .control(|client| async move {
-                require_service(&client, &namespace).await?;
-                let status = SpeechClient::new(&client, &namespace)?.status().await?;
-                Ok((namespace, status.revision))
+                let service = require_service(&client, selected).await?;
+                if service
+                    .actions
+                    .iter()
+                    .any(|action| action == SYNTHESIZE_NEXT)
+                {
+                    return Ok(ReadingMode::Progressive);
+                }
+                let status = SpeechClient::new(&client, selected)?.status().await?;
+                if status.synthesis_state != SpeechState::Configured {
+                    return Err(RoamieError::SpeechUnavailable.into());
+                }
+                Ok(ReadingMode::WholeParts {
+                    revision: status.revision,
+                })
             })
             .await?;
+        let hands_free = self
+            .call(move |session, _| {
+                let voice = session.stored.chat()?.voice_snapshot();
+                if !matches!(
+                    voice.playback,
+                    SpeechPlaybackState::Playing { operation_id, .. } if operation_id == operation
+                ) {
+                    return Err(RoamieError::StaleOperation.into());
+                }
+                Ok(voice.mode == Some(VoiceInteractionMode::HandsFree))
+            })
+            .await?;
+        let utterances = split_for_reading(&parts.join("\n"), mode)?;
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        let reading_id = format!("{:032x}", u128::from_le_bytes(random));
         Ok(SpeechReading {
-            reading_id: format!("{:032x}", u128::from_le_bytes(random)),
             session: self.clone(),
-            namespace,
             operation,
-            revision,
-            utterances,
+            reader: SpeechReader::new(namespace, reading_id, utterances, mode)?,
+            state: ReadingState::Active,
             hands_free,
         })
     }
@@ -229,61 +216,52 @@ async fn require_service(
         .ok_or(RoamieError::StaleOperation.into())
 }
 
-async fn profile(
-    client: &OMachineClient,
-    service: &ExtensionService,
-) -> RuntimeResult<SpeechProfile> {
-    let status = SpeechClient::new(client, &service.namespace)?
-        .status()
-        .await?;
-    let mut profile = SpeechProfile {
-        namespace: service.namespace.clone(),
-        voice: status.voice,
-        voices: status.voices,
-        revision: status.revision.to_string(),
-        configured: status.configured,
-        saved_voice: None,
-        saved_revision: None,
-        provider: status.provider,
-        recognition_model: status.recognition_model,
-        synthesis_model: status.synthesis_model,
-    };
-    if let Some(owner) = supervised_owner(client, service).await?
-        && let Ok(config) = client.extensions().config_get(owner.as_str()).await
-        && config.extension_id == owner
-        && let Some(voice) = config
-            .effective_values
-            .get("voice")
-            .and_then(serde_json::Value::as_str)
-    {
-        profile.saved_revision = Some(config.revision.to_string());
-        profile.saved_voice = Some(voice.into());
-    }
-    Ok(profile)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadingState {
+    Active,
+    Completed,
+    Retired,
 }
 
-/// An immutable, operation-scoped reading. The UI cannot pass arbitrary text for playback.
+/// A serial, operation-scoped reading. The device can pull audio for this
+/// message only. The same session must still own the playback after each pull.
 pub struct SpeechReading {
-    reading_id: String,
     session: SessionHandle,
-    namespace: String,
     operation: VoiceOperationId,
-    revision: u64,
-    utterances: Vec<String>,
+    reader: SpeechReader,
+    state: ReadingState,
     pub hands_free: bool,
 }
 
 impl SpeechReading {
-    pub fn part_count(&self) -> usize {
-        self.utterances.len()
+    pub async fn next_wave(&mut self) -> RuntimeResult<Option<Vec<u8>>> {
+        match self.state {
+            ReadingState::Retired => return Err(RoamieError::OperationCancelled.into()),
+            ReadingState::Completed => {
+                self.require_playback().await?;
+                return Ok(None);
+            }
+            ReadingState::Active => {}
+        }
+        // Mark retired before any `.await` so a dropped/aborted future or error
+        // can never look like a completed reading on a subsequent pull.
+        self.state = ReadingState::Retired;
+        self.require_playback().await?;
+        let reader = &mut self.reader;
+        let wave = self
+            .session
+            .control(|client| async move { Ok(reader.next_wave(&client).await?) })
+            .await?;
+        self.require_playback().await?;
+        self.state = if wave.is_none() || self.reader.is_finished() {
+            ReadingState::Completed
+        } else {
+            ReadingState::Active
+        };
+        Ok(wave)
     }
 
-    pub async fn synthesize_part(&self, index: usize) -> RuntimeResult<Vec<u8>> {
-        let text = self
-            .utterances
-            .get(index)
-            .ok_or(RoamieError::InvalidTransition)?
-            .clone();
+    async fn require_playback(&self) -> RuntimeResult<()> {
         let operation = self.operation;
         self.session.call(move |session, _| {
             let playback = session.stored.chat()?.voice_snapshot().playback;
@@ -291,58 +269,6 @@ impl SpeechReading {
                 return Err(RoamieError::StaleOperation.into());
             }
             Ok(())
-        }).await?;
-        self.session
-            .control(|client| async move {
-                Ok(SpeechClient::new(&client, &self.namespace)?
-                    .synthesize(
-                        text,
-                        self.revision,
-                        Some(ReadingPart {
-                            id: self.reading_id.clone(),
-                            index,
-                            count: self.part_count(),
-                        }),
-                    )
-                    .await?)
-            })
-            .await
+        }).await
     }
-}
-
-/// Break on sentence boundaries, then words. Leave headroom for slower spoken Chinese.
-/// Reject an oversized reading as a whole before any provider call.
-pub fn split_for_reading(text: &str) -> RuntimeResult<Vec<String>> {
-    let mut remaining = text.trim();
-    let mut parts = Vec::new();
-    while !remaining.is_empty() {
-        if parts.len() == MAX_READING_PARTS {
-            return Err(RuntimeError::AtCapacity);
-        }
-        let mut weight = 0;
-        let mut end = 0;
-        let mut sentence = None;
-        let mut space = None;
-        for (offset, character) in remaining.char_indices() {
-            weight += if character.is_ascii() { 1 } else { 2 };
-            if weight > MAX_TEXT_CHARACTERS {
-                break;
-            }
-            end = offset + character.len_utf8();
-            if matches!(character, '。' | '！' | '？' | '?' | '!' | '.' | '\n') {
-                sentence = Some(end);
-            } else if character.is_whitespace() || matches!(character, ',' | '，' | '、') {
-                space = Some(end);
-            }
-        }
-        if end < remaining.len() {
-            end = sentence.or(space).unwrap_or(end);
-        }
-        parts.push(remaining[..end].trim().to_owned());
-        remaining = remaining[end..].trim_start();
-    }
-    if parts.is_empty() {
-        return Err(RoamieError::EmptyMessage.into());
-    }
-    Ok(parts)
 }

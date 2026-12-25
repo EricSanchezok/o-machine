@@ -1,0 +1,60 @@
+[package]
+name = "om-ext-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Compose complete interactive answers for native O-Machine clients"
+
+[lib]
+test = false
+
+[[bin]]
+name = "oms-ext-ui"
+path = "src/bin/oms_ext_ui.rs"
+required-features = ["host"]
+test = false
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+required-features = ["host", "client", "sandbox"]
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+required-features = ["host", "client", "sandbox"]
+
+[features]
+default = ["host", "client", "sandbox"]
+host = ["dep:host", "dep:async-trait", "dep:tokio", "dep:tracing", "sdk/ext-daemon", "dep:wasmi", "dep:flate2", "dep:getrandom"]
+client = ["sdk/client", "dep:tokio", "dep:base64", "dep:raster"]
+sandbox = ["client", "dep:wasmi", "dep:flate2", "dep:getrandom"]
+
+[dependencies]
+proto.workspace = true
+host = { workspace = true, optional = true }
+sdk = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+roxmltree = "0.21"
+async-trait = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+raster = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"], optional = true }
+tracing = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+wasmi = { workspace = true, optional = true }
+
+[dev-dependencies]
+image.workspace = true
+tokio = { workspace = true, features = ["full"] }
+axum.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

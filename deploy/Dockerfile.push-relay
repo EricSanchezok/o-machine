@@ -1,0 +1,71 @@
+# syntax=docker/dockerfile:1.7
+# Minimal Roamie Notification Relay (`roamie-push-relay`) production image.
+#
+# Mount read-only `relay.toml` + `0400` provider credential files under `/etc/roamie-push`
+# and persist `storage.key` + `relay.sqlite` in `/var/lib/roamie-push` (UID/GID 10001).
+#
+# Optional build-time mirror overrides (defaults stay global upstream for CI):
+#   docker build -f deploy/Dockerfile.push-relay --build-arg APT_MIRROR=mirrors.aliyun.com .
+
+ARG RUST_VERSION=1.98
+ARG RUST_IMAGE=rust:${RUST_VERSION}-bookworm
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
+
+ARG TARGETARCH
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY apps ./apps
+COPY extensions ./extensions
+COPY skills ./skills
+
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=cargo-target-push-relay-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked --package roamie-push-relay --bin roamie-push-relay \
+    && cp /src/target/release/roamie-push-relay /usr/local/bin/
+
+FROM ${DEBIAN_IMAGE} AS runtime
+
+ARG APT_MIRROR=
+
+LABEL org.opencontainers.image.title="o-machine-push-relay" \
+      org.opencontainers.image.description="Minimal standalone Roamie mobile notification relay (roamie-push-relay)" \
+      org.opencontainers.image.source="https://github.com/EricSanchezok/o-machine" \
+      org.opencontainers.image.licenses="MPL-2.0"
+
+RUN if [ -n "${APT_MIRROR}" ]; then \
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        [ -f "$f" ] && sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" "$f"; \
+      done; \
+    fi \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 roamie-push \
+    && useradd --uid 10001 --gid 10001 --home-dir /var/lib/roamie-push --shell /usr/sbin/nologin --no-create-home roamie-push \
+    && install -d -m 0700 -o 10001 -g 10001 /var/lib/roamie-push \
+    && install -d -m 0755 -o 10001 -g 10001 /etc/roamie-push
+
+COPY --from=builder /usr/local/bin/roamie-push-relay /usr/local/bin/roamie-push-relay
+
+ENV MALLOC_ARENA_MAX=2 \
+    MALLOC_MMAP_THRESHOLD_=131072
+
+USER 10001:10001
+WORKDIR /var/lib/roamie-push
+VOLUME ["/var/lib/roamie-push"]
+EXPOSE 9080
+STOPSIGNAL SIGTERM
+
+# Build-time ABI & non-root smoke check across amd64/arm64.
+RUN /usr/local/bin/roamie-push-relay --version
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:9080/health"]
+
+ENTRYPOINT ["/usr/local/bin/roamie-push-relay"]
+CMD ["serve", "/etc/roamie-push/relay.toml"]

@@ -88,7 +88,9 @@ async fn a_blocked_directory_row_exposes_only_counts_until_the_user_clears_it() 
                 None,
             )
             .await?;
-        session.enqueue_composition(revision, vec![]).await?;
+        session
+            .enqueue_composition(revision, vec![], "[]".into())
+            .await?;
         let view: Value = serde_json::from_str(&runtime.home_view().await?)?;
         assert!(view["machines"][0]["blocked_outbox_count"].is_null());
         assert!(view.to_string().contains("held offline"));
@@ -182,7 +184,12 @@ async fn drafts_and_cached_media_follow_the_active_pairing_across_transport_reco
                 .code,
             FailureCode::StaleOperation
         );
-        assert!(session.enqueue_composition(revision, vec![]).await.is_err());
+        assert!(
+            session
+                .enqueue_composition(revision, vec![], "[]".into())
+                .await
+                .is_err()
+        );
         assert_eq!(
             runtime
                 .open_composition(instance.clone(), None)
@@ -364,7 +371,9 @@ async fn paging_after_eviction_recovers_committed_rows_without_resending() -> Te
                 None,
             )
             .await?;
-        session.enqueue_composition(revision, vec![]).await?;
+        session
+            .enqueue_composition(revision, vec![], "[]".into())
+            .await?;
         loop {
             changes.latest().await?;
             let chat = session.snapshot().await?.chat;

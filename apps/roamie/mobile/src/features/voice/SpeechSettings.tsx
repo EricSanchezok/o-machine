@@ -3,12 +3,15 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import AudioLines from 'lucide-react-native/icons/audio-lines';
+import Gauge from 'lucide-react-native/icons/gauge';
 import Play from 'lucide-react-native/icons/play';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
+import SlidersHorizontal from 'lucide-react-native/icons/sliders-horizontal';
 import Square from 'lucide-react-native/icons/square';
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
-import { usePreviewOwner } from '../../bridge/audio';
+import { RoamieAvatar } from '../../avatar/RoamieAvatar';
+import { useAudio } from '../../bridge/audio';
 import { native, request } from '../../bridge/client';
 import { failureCode, failureTitle } from '../../bridge/failure';
 import { useCommand, useResource } from '../../bridge/operations';
@@ -16,99 +19,115 @@ import type { ActiveHome, SpeechProfile } from '../../bridge/types';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
 import { EmptyState, Group, Page } from '../../design/primitives/Page';
-import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
-import { space } from '../../design/tokens';
+import { size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import { SpeakingSpeed, SpeechDetails, VoiceChoices } from './SpeechChoices';
+import {
+  type SpeechDraft,
+  speechPreferences,
+  unavailableSpeechHint,
+  voiceName,
+} from './speechPreferences';
+import { useVoicePreview } from './useVoicePreview';
+
+type Panel = 'voices' | 'speed' | 'service';
+
+function SampleAvatar({ visible, playing }: { visible: boolean; playing: boolean }) {
+  const audio = useAudio();
+  return (
+    <RoamieAvatar
+      visible={visible}
+      size={size.thumbnail}
+      state={playing ? 'speaking' : 'idle'}
+      level={playing ? audio.level : 0}
+    />
+  );
+}
 
 export function SpeechSettings({
   home,
   back,
   instance,
+  visible,
 }: {
   home: ActiveHome;
   back: () => void;
   instance?: string;
+  visible: boolean;
 }) {
-  const [requested, setRequested] = useState(instance);
   const { t, language } = useLanguage();
   const showDialog = useDialog();
-  const { generation } = home.session;
+  const { generation, environment } = home.session;
   const { run, busy } = useCommand();
+  const [requested, setRequested] = useState(instance);
+  const [draft, setDraft] = useState<SpeechDraft>();
+  const [panel, setPanel] = useState<Panel>();
+  const [notice, setNotice] = useState<'changed' | 'unknownOutcome' | 'saved'>();
+  // The app may resume before the session reconnects. Re-read the directory
+  // on admission, without replaying a preview or an unconfirmed write.
+  const offline = environment.network === 'offline';
+  const canLoad = visible && !offline && environment.data === 'connected';
   const directory = useResource(
     useCallback(async () => {
+      if (!canLoad) return;
       const preferred = requested ?? (await native.speechTarget(generation));
       return request(generation, 'speech_directory', { preferred });
-    }, [generation, requested]),
+    }, [canLoad, generation, requested]),
   );
-  const [voiceChoice, setVoiceChoice] = useState<{ namespace: string; voice: string }>();
-  const [notice, setNotice] = useState<'changed' | 'unknownOutcome'>();
-  const owner = useId();
-  const previewActive = usePreviewOwner() === owner;
-  const activeGeneration = useRef<string | undefined>(undefined);
-  const [details, setDetails] = useState<SpeechProfile>();
   const service = directory.value?.selected;
-  const voice =
-    voiceChoice &&
-    service?.namespace === voiceChoice.namespace &&
-    service.voices.includes(voiceChoice.voice)
-      ? voiceChoice.voice
-      : (service?.saved_voice ?? service?.voice);
-  const previewLabel = previewActive ? t('stopPreview') : voice && t('testCandidate', { voice });
-  const pendingRevision =
-    service?.saved_revision !== service?.revision ? service?.saved_revision : null;
-  const stop = useCallback(
-    () => native.voice(generation, 'stop_preview', owner),
-    [generation, owner],
-  );
-
-  useLayoutEffect(() => {
-    activeGeneration.current = generation;
-    return () => {
-      activeGeneration.current = undefined;
-      void stop().catch(() => {});
-    };
-  }, [generation, stop]);
-
-  async function togglePreview() {
-    try {
-      if (previewActive) {
-        await stop();
-        return;
-      }
-      if (!service || !voice) return;
-      await native.previewVoice(
-        generation,
-        owner,
-        service.namespace,
-        voice,
-        language === 'zh-Hans',
-      );
-      // The previous screen may have closed before native playback started.
-      if (activeGeneration.current !== generation) await stop();
-    } catch (error) {
-      if (activeGeneration.current === generation) throw error;
-    }
-  }
+  const selection = service && speechPreferences(service, draft);
+  const pendingRevision = selection?.applying ? service?.saved_revision : null;
+  const disabled = busy || directory.loading || !!directory.error || !!pendingRevision;
+  const { playing, preview: playSample, stop } = useVoicePreview(generation, visible);
 
   useEffect(() => {
-    // Give a newly saved revision one automatic recheck. If the service stays
-    // behind, show both values until the user explicitly refreshes.
-    if (!pendingRevision) return;
-    const timer = setTimeout(directory.refresh, 2200);
-    return () => clearTimeout(timer);
-  }, [pendingRevision, directory.refresh]);
+    if (!visible || !pendingRevision) return;
+    // Retry reads only. A stopped service should not keep polling in the background.
+    const timers = [1200, 4000, 12000].map((delay) => setTimeout(directory.refresh, delay));
+    return () => {
+      for (const timer of timers) clearTimeout(timer);
+    };
+  }, [visible, pendingRevision, directory.refresh]);
 
-  function confirm(selected: SpeechProfile, next: string) {
+  function preview(voice: string) {
+    if (!service || !selection || disabled) return;
+    void run(() => playSample(service, voice, selection.speed));
+  }
+
+  function openPanel(next: Panel) {
+    void stop().catch(() => {});
+    setPanel(next);
+  }
+
+  function closePanel() {
+    setPanel(undefined);
+    if (panel === 'voices') void stop().catch(() => {});
+  }
+
+  function choose(edit: { voice: string } | { speed: number }) {
+    if (!selection) return;
+    closePanel();
+    setDraft({ ...selection.edits, ...edit });
+    setNotice(undefined);
+  }
+
+  function confirm(selected: SpeechProfile) {
     const revision = selected.saved_revision;
-    if (!revision) return;
+    if (!revision || !selection?.canSave) return;
+    const { voice, speed } = selection;
+    const describe = (id: string, rate: number | null) => {
+      const name = voiceName(selected, id, language);
+      return rate === null
+        ? name
+        : t('speechSummary', { voice: name, speed: t('speedValue', { speed: rate }) });
+    };
     showDialog(
       t('shared'),
-      t('saveChange', {
-        field: t('voice'),
+      t('confirmVoiceChange', {
         name: home.machine.label,
-        before: selected.saved_voice ?? selected.voice,
-        after: next,
+        before: describe(selected.voice, selected.synthesis_speed),
+        after: describe(voice, speed),
       }),
       [
         { text: t('cancel'), style: 'cancel' },
@@ -116,15 +135,17 @@ export function SpeechSettings({
           text: t('save'),
           onPress: () =>
             void run(async () => {
-              if (previewActive) await stop();
+              await stop();
               setNotice(undefined);
               try {
                 await request(generation, 'change_shared_voice', {
                   namespace: selected.namespace,
-                  voice: next,
+                  voice,
                   revision,
+                  synthesis_speed: speed === selected.synthesis_speed ? null : speed,
                 });
-                setVoiceChoice(undefined);
+                setDraft(undefined);
+                setNotice('saved');
               } catch (error) {
                 const failure = failureTitle(error);
                 if (failureCode(error) === 'stale_operation') setNotice('changed');
@@ -140,128 +161,168 @@ export function SpeechSettings({
     );
   }
 
+  const hint = service && unavailableSpeechHint(service);
+  const canRead = service?.synthesis_state === 'configured';
+  const canDictate = service?.recognition_state === 'configured';
+  const instances = directory.value?.instances ?? [];
   return (
     <Page
-      title={t('voice')}
+      title={t('speechSettings')}
       back={back}
       action={
         <Action
           iconOnly
           icon={RefreshCw}
           label={t('refresh')}
-          disabled={busy}
-          onPress={directory.refresh}
+          disabled={!canLoad || busy || directory.loading}
+          onPress={() =>
+            void run(async () => {
+              await stop();
+              setNotice(undefined);
+              directory.refresh();
+            })
+          }
         />
       }
       footer={
-        previewLabel && (
-          <View style={{ gap: space.small }}>
-            <Action
-              label={previewLabel}
-              tone="surface"
-              icon={previewActive ? Square : Play}
-              disabled={
-                busy ||
-                (!previewActive && (!service?.configured || directory.loading || !!directory.error))
-              }
-              onPress={() => void run(togglePreview)}
-            />
-            {service?.saved_revision != null && voice && voice !== service.saved_voice && (
-              <Action
-                label={t('save')}
-                tone="primary"
-                busy={busy}
-                disabled={directory.loading || !!directory.error}
-                onPress={() => confirm(service, voice)}
-              />
-            )}
-          </View>
+        service &&
+        selection?.canSave && (
+          <Action
+            label={t('save')}
+            tone="primary"
+            busy={busy}
+            disabled={disabled}
+            onPress={() => confirm(service)}
+          />
         )
       }
     >
-      {directory.loading && !directory.value && (
-        <ActivityIndicator accessibilityLabel={t('loading')} />
-      )}
-      {!!directory.error && <Text tone="danger">{t(failureTitle(directory.error))}</Text>}
-      {notice && (
-        <Text accessibilityLiveRegion="polite" tone="danger">
-          {t(notice)}
+      {visible && !canLoad && (
+        <Text accessibilityLiveRegion="polite" tone="secondary">
+          {t(offline ? 'networkRequired' : 'reconnecting')}
         </Text>
       )}
-      {!directory.loading && directory.value?.instances.length === 0 && (
+      {canLoad && directory.loading && !directory.value && (
+        <ActivityIndicator accessibilityLabel={t('loading')} />
+      )}
+      {!!directory.error && (
+        <Text accessibilityLiveRegion="polite" tone="danger">
+          {t(failureTitle(directory.error))}
+        </Text>
+      )}
+      {!directory.loading && directory.value && instances.length === 0 && (
         <EmptyState title={t('noSpeech')} />
       )}
-      {directory.value &&
-        (directory.value.instances.length > 1 || !service) &&
-        directory.value.instances.length > 0 && (
-          <Group title={t('voiceSelection')}>
-            {directory.value.instances.map((name) => (
-              <Row
-                key={name}
-                title={name}
-                checked={service?.namespace === name}
-                disabled={busy}
-                onPress={() =>
-                  void run(async () => {
-                    if (previewActive) await stop();
-                    await native.selectSpeech(generation, name);
-                    setRequested(undefined);
-                    setVoiceChoice(undefined);
-                    setNotice(undefined);
-                    directory.refresh();
-                  })
-                }
-              />
-            ))}
-          </Group>
-        )}
-      {service && (
+      {instances.length > 0 && (instances.length > 1 || !service) && (
+        <Group title={service ? t('voiceSelection') : t('chooseSpeechService')}>
+          {instances.map((name) => (
+            <Row
+              key={name}
+              title={name}
+              checked={service?.namespace === name}
+              disabled={busy || directory.loading}
+              onPress={() =>
+                void run(async () => {
+                  await stop();
+                  await native.selectSpeech(generation, name);
+                  setRequested(undefined);
+                  setDraft(undefined);
+                  setNotice(undefined);
+                  directory.refresh();
+                })
+              }
+            />
+          ))}
+        </Group>
+      )}
+      {service && selection && (
         <>
+          <View style={{ alignItems: 'center', gap: space.regular, paddingVertical: space.wide }}>
+            <SampleAvatar visible={visible && !panel} playing={!!playing} />
+            {canRead ? (
+              <Action
+                label={playing ? t('stopPreview') : t('testVoice')}
+                icon={playing ? Square : Play}
+                tone={selection.canSave ? 'surface' : 'primary'}
+                disabled={disabled}
+                onPress={() => preview(playing ?? selection.voice)}
+              />
+            ) : (
+              <Text tone="secondary" style={{ textAlign: 'center' }}>
+                {hint && t(hint)}
+              </Text>
+            )}
+          </View>
+          {canRead && (
+            <Group>
+              <Row
+                icon={AudioLines}
+                title={t('voice')}
+                detail={voiceName(service, selection.voice, language)}
+                disclosure
+                disabled={disabled}
+                onPress={() => openPanel('voices')}
+              />
+              {selection.speed !== null && (
+                <Row
+                  icon={Gauge}
+                  title={t('speakingSpeed')}
+                  detail={
+                    selection.speed === 1
+                      ? t('normalSpeed')
+                      : t('speedValue', { speed: selection.speed })
+                  }
+                  disclosure
+                  disabled={disabled}
+                  onPress={() => openPanel('speed')}
+                />
+              )}
+            </Group>
+          )}
+          {selection.changed && (
+            <Text variant="detail" tone="secondary" style={{ paddingHorizontal: space.small }}>
+              {selection.canSave
+                ? t('sharedVoice')
+                : t('activeVoice', { voice: voiceName(service, service.voice, language) })}
+            </Text>
+          )}
           <Group>
             <Row
-              icon={AudioLines}
-              title={service.provider}
-              detail={
-                service.configured ? t('activeVoice', { voice: service.voice }) : t('notConfigured')
-              }
+              title={t('speechProvider')}
+              icon={SlidersHorizontal}
+              detail={canRead && !canDictate ? t('readAloudOnly') : undefined}
               disclosure
-              onPress={() => setDetails(service)}
+              onPress={() => openPanel('service')}
             />
           </Group>
-          {details === service && (
-            <Sheet title={t('speechProvider')} dismiss={() => setDetails(undefined)}>
-              <Row title={t('recognitionModel')} detail={service.recognition_model} />
-              <Row title={t('synthesisModel')} detail={service.synthesis_model} />
-            </Sheet>
+          {panel === 'voices' && (
+            <VoiceChoices
+              service={service}
+              selected={selection.voice}
+              playing={playing}
+              busy={disabled}
+              choose={(voice) => choose({ voice })}
+              preview={preview}
+              dismiss={closePanel}
+            />
           )}
-          {!!pendingRevision && !!service.saved_voice && (
-            <Text tone="secondary">
-              {t('savedVoice', { voice: service.saved_voice })} {t('applying')}
-            </Text>
+          {panel === 'speed' && selection.speed !== null && (
+            <SpeakingSpeed
+              current={selection.speed}
+              choose={(speed) => choose({ speed })}
+              dismiss={closePanel}
+            />
           )}
-          <Group>
-            {service.voices.map((option) => (
-              <Row
-                key={option}
-                title={option}
-                checked={voice === option}
-                disabled={busy}
-                onPress={() =>
-                  void run(async () => {
-                    if (previewActive) await stop();
-                    setVoiceChoice({ namespace: service.namespace, voice: option });
-                    setNotice(undefined);
-                  })
-                }
-              />
-            ))}
-          </Group>
-          {service.saved_revision != null && (
-            <Text variant="detail" tone="secondary">
-              {t('sharedVoice')}
-            </Text>
-          )}
+          {panel === 'service' && <SpeechDetails service={service} dismiss={closePanel} />}
         </>
+      )}
+      {(pendingRevision || notice) && (
+        <Text
+          accessibilityLiveRegion="polite"
+          tone={pendingRevision || notice === 'saved' ? 'secondary' : 'danger'}
+        >
+          {pendingRevision ? t('applying') : notice && t(notice)}
+        </Text>
       )}
     </Page>
   );

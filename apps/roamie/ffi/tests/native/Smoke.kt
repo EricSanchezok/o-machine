@@ -64,6 +64,8 @@ private suspend fun verifyMedia(runtime: RoamieRuntimeHandle, pairing: PairingHa
                 thread.leave()
             }
         }
+        val thumbnail = withMediaCancellation { token -> session.visiblePhotoThumbnail(blob.blobId, token) }
+        check(thumbnail == null) { "An audio attachment cannot have a photo preview" }
         session.mediaLink(blob.blobId, BlobDisposition.INLINE, null).use { link ->
             check(link.currentUrl().isNotEmpty())
             check(link.metadata().expiresAtMs == link.expiresAtMs())
@@ -149,6 +151,10 @@ private suspend fun verifyOfflineMessage(
 }
 
 fun main() = runBlocking {
+    check(fileExport("application/pdf", "PDF 文档") == FileExport.UseType("application/pdf", "pdf"))
+    check(fileExport("text/plain", "install.sh") == FileExport.UseType("text/plain", "txt"))
+    check(fileExport(" Image/Heif ; quality=1", "test") == FileExport.InspectImage)
+    check(fileExport("text/plain", "file.Apk") == null)
     verifyApplicationLifetime()
     val root = Files.createTempDirectory("roamie-bridge").toRealPath()
     try {

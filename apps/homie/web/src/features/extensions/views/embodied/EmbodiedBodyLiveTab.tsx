@@ -96,9 +96,19 @@ export function EmbodiedBodyLiveTab({
   const [telemetryOpen, setTelemetryOpen] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
 
+  const session = useHomieStore((s) => s.machine.session);
   const senseReqRef = useRef(0);
   const lastAutoNonceRef = useRef(0);
   const senseSectionRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    void session;
+    senseReqRef.current++;
+    setSensing(false);
+    setPresigning(false);
+    setResolvedFrames([]);
+    setSenseData(null);
+  }, [session]);
 
   // Sync default media toggle when handshake arrives
   useEffect(() => {
@@ -107,7 +117,7 @@ export function EmbodiedBodyLiveTab({
 
   const runSense = useCallback(
     async (captureMedia: boolean) => {
-      if (!body.online) return;
+      if (!body.online || !session) return;
       const reqId = ++senseReqRef.current;
       setSensing(true);
       try {
@@ -128,6 +138,7 @@ export function EmbodiedBodyLiveTab({
           frames.map(async (frame): Promise<ResolvedFrame> => {
             try {
               const signed = await homieBridge.presignBlob({
+                session,
                 blobId: frame.blob_id,
                 forceRefresh: false,
               });
@@ -153,7 +164,7 @@ export function EmbodiedBodyLiveTab({
         }
       }
     },
-    [body.online, body.spec.id, hasMediaStreams, namespace],
+    [body.online, body.spec.id, hasMediaStreams, namespace, session],
   );
 
   useEffect(() => {

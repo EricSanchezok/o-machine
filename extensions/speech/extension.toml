@@ -2,14 +2,14 @@ schema_version = 2
 
 [extension]
 package = "omachine/speech"
-version = "0.1.2"
+version = "0.1.6"
 name = "Speech"
 description = "Short-utterance speech recognition and synthesis with one shared voice"
 protocol = "om-ext/1"
 api_level = 1
 
 [contracts]
-provides = ["speech@1.0"]
+provides = ["speech@1.1"]
 
 [runtime]
 command = "bin/oms-ext-speech"
@@ -29,14 +29,102 @@ reload = "hot"
 key = "api_key"
 type = "string"
 title = "DashScope API key"
-description = "Mainland China Model Studio key, stored in the host-managed ext.vault"
+description = "One Beijing Model Studio key for both directions. Only used with DashScope."
 secret = true
 max_len = 512
 
 [[config.fields]]
 key = "voice"
-type = "enum"
+type = "string"
 title = "Shared voice"
-description = "Voice used by every client of this Speech instance"
-options = ["Cherry", "Ethan", "Serena", "Chelsie", "Momo", "Vivian"]
-default = "Cherry"
+description = "Optional voice ID. Choose by ear in Roamie, or use a custom voice supported by your model."
+min_len = 1
+max_len = 128
+
+[[config.fields]]
+key = "recognition_provider"
+type = "enum"
+title = "Dictation"
+options = ["dashscope", "openai-compatible", "disabled"]
+default = "dashscope"
+
+[[config.fields]]
+key = "synthesis_provider"
+type = "enum"
+title = "Read aloud"
+options = ["dashscope", "openai-compatible", "disabled"]
+default = "dashscope"
+
+[[config.fields]]
+key = "voices"
+type = "string_list"
+title = "Voice choices"
+description = "Optional ordered voice IDs. Leave empty for the model's suggestions. The active voice is always included."
+max_items = 64
+visible_when = { field = "synthesis_provider", in = ["dashscope", "openai-compatible"] }
+
+[[config.fields]]
+key = "synthesis_speed"
+type = "number"
+title = "Speaking speed"
+description = "A multiplier for compatible speech endpoints. Normal speed is 1."
+min = 0.25
+max = 4.0
+default = 1.0
+visible_when = { field = "synthesis_provider", equals = "openai-compatible" }
+
+[[config.fields]]
+key = "recognition_model"
+type = "string"
+title = "Dictation model"
+description = "DashScope defaults to qwen3-asr-flash. Choose a model ID for a compatible service."
+suggestions = ["qwen3-asr-flash"]
+min_len = 1
+max_len = 128
+visible_when = { field = "recognition_provider", in = ["dashscope", "openai-compatible"] }
+
+[[config.fields]]
+key = "recognition_base_url"
+type = "string"
+title = "Dictation API base URL"
+description = "Include the API prefix, for example https://speech.example.com/v1. Anonymous local services can use http://127.0.0.1:8000/v1."
+min_len = 1
+max_len = 512
+visible_when = { field = "recognition_provider", equals = "openai-compatible" }
+
+[[config.fields]]
+key = "recognition_credential"
+type = "string"
+title = "Dictation authorization"
+description = "Optional for compatible services. Store the HTTPS base URL and bearer token separated by a space, so a URL change cannot redirect this key."
+secret = true
+max_len = 2048
+visible_when = { field = "recognition_provider", equals = "openai-compatible" }
+
+[[config.fields]]
+key = "synthesis_model"
+type = "string"
+title = "Reading model"
+description = "DashScope defaults to qwen3-tts-flash. Choose a model ID for a compatible service."
+suggestions = ["qwen3-tts-flash"]
+min_len = 1
+max_len = 128
+visible_when = { field = "synthesis_provider", in = ["dashscope", "openai-compatible"] }
+
+[[config.fields]]
+key = "synthesis_base_url"
+type = "string"
+title = "Reading API base URL"
+description = "Include the API prefix, for example https://speech.example.com/v1. Anonymous local services can use http://127.0.0.1:8000/v1."
+min_len = 1
+max_len = 512
+visible_when = { field = "synthesis_provider", equals = "openai-compatible" }
+
+[[config.fields]]
+key = "synthesis_credential"
+type = "string"
+title = "Reading authorization"
+description = "Optional for compatible services. Store the HTTPS base URL and bearer token separated by a space, so a URL change cannot redirect this key."
+secret = true
+max_len = 2048
+visible_when = { field = "synthesis_provider", equals = "openai-compatible" }

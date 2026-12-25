@@ -14,7 +14,11 @@ final class NotificationService: UNNotificationServiceExtension {
         notice.body = SystemText.notification
         if let hint = NotificationHint.read(request.content.userInfo) {
             notice.userInfo = ["roamie_hint": hint]
-            notice.sound = .default
+            if NotificationHint.isVerification(hint) {
+                notice.body = SystemText.notificationVerification
+            } else {
+                notice.sound = .default
+            }
         }
         contentHandler(notice)
     }

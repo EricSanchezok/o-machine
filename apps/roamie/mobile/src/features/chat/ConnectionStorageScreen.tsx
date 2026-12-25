@@ -16,7 +16,7 @@ import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { useLanguage } from '../../i18n/Language';
 import { formatBytes } from '../../i18n/locale';
-import { StagedAttachment } from './media/Attachment';
+import { StagedAttachment } from './messages/StagedAttachment';
 import { outboxRows } from './timeline/outbox';
 
 export function ConnectionStorageScreen({ home, back }: { home: ActiveHome; back: () => void }) {

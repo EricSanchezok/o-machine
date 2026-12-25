@@ -15,9 +15,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 
 /** Streams consecutive validated PCM16 waves onto one output and drains it before advancing a turn. */
-class SpeechOutput(private val onMeter: (Double) -> Unit) : AutoCloseable {
+class SpeechOutput(forCall: Boolean, private val onMeter: (Double) -> Unit) : AutoCloseable {
     private val track = AudioTrack.Builder()
-        .setAudioAttributes(speechAttributes())
+        .setAudioAttributes(speechAttributes(forCall))
         .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setSampleRate(OUTPUT_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
         .setTransferMode(AudioTrack.MODE_STREAM)
@@ -26,6 +26,8 @@ class SpeechOutput(private val onMeter: (Double) -> Unit) : AutoCloseable {
         .build()
     @Volatile private var stopped = false
     private var submitted = 0
+    private var started = false
+    private var paused = false
     private var closed = false
 
     suspend fun play(wave: ByteArray) {
@@ -38,7 +40,8 @@ class SpeechOutput(private val onMeter: (Double) -> Unit) : AutoCloseable {
             var frames = 0
             synchronized(this) {
                 if (stopped) return
-                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
+                if (!started && !paused) track.play()
+                started = true
             }
             while (samples.hasRemaining() && !stopped) {
                 currentCoroutineContext().ensureActive()
@@ -50,6 +53,7 @@ class SpeechOutput(private val onMeter: (Double) -> Unit) : AutoCloseable {
                     // wait for playback while holding the lock needed for barge-in.
                     val written = synchronized(this) {
                         if (stopped) return
+                        if (paused) return@synchronized 0
                         val size = track.write(frame, position, count - position, AudioTrack.WRITE_NON_BLOCKING)
                         check(size >= 0) { "Playback unavailable" }
                         submitted += size
@@ -67,11 +71,24 @@ class SpeechOutput(private val onMeter: (Double) -> Unit) : AutoCloseable {
     }
 
     suspend fun drain() {
-        val until = SystemClock.elapsedRealtime() + 2_000
-        while (synchronized(this) { !stopped && track.playbackHeadPosition < submitted }) {
-            check(SystemClock.elapsedRealtime() < until)
+        var deadline = SystemClock.elapsedRealtime() + 2_000
+        while (true) {
+            synchronized(this) {
+                if (stopped || (!paused && track.playbackHeadPosition >= submitted)) return
+                val now = SystemClock.elapsedRealtime()
+                if (paused) deadline = now + 2_000
+                check(now < deadline)
+            }
             delay(8)
         }
+    }
+
+    /** Preserve the queue and the exact playback head through a tentative interruption. */
+    @Synchronized fun setPaused(value: Boolean) {
+        if (stopped || paused == value) return
+        paused = value
+        if (!started) return
+        if (value) track.pause() else track.play()
     }
 
     /** Safe to call from the microphone thread before scheduling the Rust transition. */
@@ -90,7 +107,7 @@ class SpeechOutput(private val onMeter: (Double) -> Unit) : AutoCloseable {
     }
 }
 
-internal fun speechAttributes(): AudioAttributes = AudioAttributes.Builder()
-    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+internal fun speechAttributes(forCall: Boolean): AudioAttributes = AudioAttributes.Builder()
+    .setUsage(if (forCall) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA)
     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
     .build()

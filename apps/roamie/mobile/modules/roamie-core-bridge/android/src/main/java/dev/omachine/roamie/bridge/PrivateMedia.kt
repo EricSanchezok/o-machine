@@ -4,8 +4,10 @@
 
 package dev.omachine.roamie.bridge
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
@@ -28,10 +30,10 @@ internal fun localId(): String = BigInteger(127, SecureRandom()).add(BigInteger.
 /** Provider names are untrusted labels. Only random IDs ever address local files. */
 internal class PrivateMedia(private val context: Context) {
     private val directory = File(context.cacheDir, "roamie-attachments").apply { mkdirs() }
-    private val preview = File(context.cacheDir, "roamie-previews").apply { mkdirs() }
+    private val temporary = File(context.cacheDir, "roamie-previews").apply { mkdirs() }
     private val thumbnailRead = Mutex()
     private val entries = ConcurrentHashMap<String, Entry>()
-    private val inFlight = ConcurrentHashMap.newKeySet<File>()
+    private val inFlight = HashSet<File>()
 
     private data class Entry(
         val file: File,
@@ -50,15 +52,21 @@ internal class PrivateMedia(private val context: Context) {
 
     init {
         val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
-        for (dir in listOf(directory, preview)) dir.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
+        for (dir in listOf(directory, temporary)) dir.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
     }
 
-    private fun protect(file: File): File = canonicalFile(file).also { inFlight.add(it) }
+    @Synchronized
+    private fun protect(file: File) { inFlight.add(canonicalFile(file)) }
+
+    @Synchronized
+    private fun newImport(prefix: String, suffix: String, folder: File): File =
+        File.createTempFile(prefix, suffix, folder).also(::protect)
+
+    @Synchronized
     private fun unprotect(file: File) { inFlight.remove(canonicalFile(file)) }
 
     suspend fun <T> withCameraPhoto(action: suspend (File) -> T): T {
-        val capture = File.createTempFile("camera-", ".jpg", preview)
-        protect(capture)
+        val capture = newImport("camera-", ".jpg", temporary)
         return try {
             action(capture)
         } finally {
@@ -67,20 +75,28 @@ internal class PrivateMedia(private val context: Context) {
         }
     }
 
-    fun uri(file: File): Uri = FileProvider.getUriForFile(context, context.packageName + ".media", file)
+    fun uri(file: File, label: String? = null): Uri =
+        if (label == null) FileProvider.getUriForFile(context, context.packageName + ".media", file)
+        else FileProvider.getUriForFile(context, context.packageName + ".media", file, label)
 
     private fun importAndRegister(
         input: InputStream,
         remaining: Long,
-        mime: String,
-        name: String,
-        photo: Boolean,
+        allowPhotoOptimization: Boolean,
+        declaredMime: String? = null,
+        displayName: String? = null,
     ): Pair<Map<String, Any>, Long> {
-        val file = File.createTempFile("picked-", ".bin", directory)
-        protect(file)
+        val file = newImport("picked-", ".bin", directory)
         try {
             val length = copyAttachment(input, file, remaining)
-            val entry = Entry(file, length, mime, name, photo && isOptimizablePhoto(mime))
+            // A camera may encode HEIF even when its output URI ends in .jpg.
+            // Inspect the immutable copy after the provider has finished.
+            val inspect = declaredMime == null || declaredMime.startsWith("image/", ignoreCase = true) ||
+                declaredMime.equals("application/octet-stream", ignoreCase = true)
+            val detected = if (inspect) file.imageTypeHint() else null
+            val mime = detected?.mime ?: declaredMime ?: throw HostFailure("invalid_attachment")
+            val name = displayName ?: detected?.let { "photo.${it.suffix}" } ?: throw HostFailure("invalid_attachment")
+            val entry = Entry(file, length, mime, name, allowPhotoOptimization && detected?.canOptimizeUpload == true)
             return register(entry) to length
         } catch (failure: Exception) {
             file.delete()
@@ -98,7 +114,9 @@ internal class PrivateMedia(private val context: Context) {
     }
 
     fun importCamera(capture: File): Map<String, Any> =
-        capture.inputStream().use { importAndRegister(it, MAX_IMPORT_BYTES, "image/jpeg", "photo.jpg", true).first }
+        capture.inputStream().use {
+            importAndRegister(it, MAX_IMPORT_BYTES, allowPhotoOptimization = true).first
+        }
 
     fun importDocuments(sources: List<Uri>, allowPhotoOptimization: Boolean): List<Map<String, Any>> {
         if (sources.size > MAX_PARTS) throw HostFailure("media_too_large")
@@ -117,9 +135,9 @@ internal class PrivateMedia(private val context: Context) {
                     importAndRegister(
                         it,
                         remaining,
-                        mime,
-                        mediaDisplayName(name),
-                        allowPhotoOptimization && isOptimizablePhoto(mime),
+                        allowPhotoOptimization,
+                        declaredMime = mime,
+                        displayName = mediaDisplayName(name),
                     )
                 }
                 imported.add(display)
@@ -134,21 +152,22 @@ internal class PrivateMedia(private val context: Context) {
 
     fun release(id: String) { entries.remove(id)?.file?.delete() }
 
+    @Synchronized
     fun sweepTemporary() {
         val referenced = entries.values.mapTo(HashSet()) { canonicalFile(it.file) }
-        sweepTemporaryFiles(preview, directory, referenced, inFlight.toHashSet())
+        sweepTemporaryFiles(temporary, directory, referenced, inFlight)
     }
 
     // Read one selected file at a time. Originals never cross into JavaScript.
     suspend fun thumbnail(id: String): ByteArray? = thumbnailRead.withLock {
         val entry = entries[id] ?: return@withLock null
-        if (!entry.mime.startsWith("image/") || entry.bytes !in 1..8L * 1024 * 1024) {
+        if (!entry.mime.startsWith("image/") || entry.bytes !in 1..MAX_LOCAL_PHOTO_BYTES) {
             return@withLock null
         }
         photoThumbnail(entry.read())
     }
 
-    suspend fun stage(ids: List<String>, revision: String, original: Boolean): List<StagedAttachment> {
+    suspend fun stage(ids: List<String>, revision: String, original: Boolean = false): List<StagedAttachment> {
         if (ids.size > MAX_PARTS || ids.distinct().size != ids.size) throw HostFailure("invalid_attachment")
         val sources = ids.map { entries[it] ?: throw HostFailure("invalid_attachment") }
         if (sources.sumOf { it.bytes } > MAX_IMPORT_BYTES) throw HostFailure("media_too_large")
@@ -183,13 +202,18 @@ internal class PrivateMedia(private val context: Context) {
         }
     }
 
-    private suspend fun preview(
+    suspend fun original(
         session: SessionHandle, kind: String, id: String, mime: String, name: String,
-    ): PreviewFile {
+        requireImage: Boolean = false,
+    ): OriginalFile {
         val local = if (kind == "local") entries[id] ?: throw HostFailure("invalid_attachment") else null
-        val type = local?.mime ?: mediaType(mime)
-        val suffix = previewSuffix(local?.name ?: name, type)
-        val target = File(preview, UUID.randomUUID().toString() + "." + suffix)
+        val type = local?.mime ?: mime
+        val export = fileExport(type, mediaDisplayName(local?.name ?: name))
+            ?: throw HostFailure("invalid_attachment")
+        if (requireImage && export !is FileExport.InspectImage) throw HostFailure("invalid_attachment")
+        // Decoders inspect bytes before an image gets a usable extension or content URI.
+        val suffix = (export as? FileExport.UseType)?.suffix ?: "tmp"
+        val target = File(temporary, UUID.randomUUID().toString() + "." + suffix)
         protect(target)
         try {
             when {
@@ -198,14 +222,17 @@ internal class PrivateMedia(private val context: Context) {
                     local.file.copyTo(target)
                 }
                 kind == "blob" -> withMediaCancellation { token ->
-                    PreviewWriter(target).use { writer ->
-                        session.streamPreview(id, writer, token)
+                    OriginalWriter(target).use { writer ->
+                        session.streamViewerOriginal(id, writer, token)
                         writer.finish()
                     }
                 }
                 else -> throw HostFailure("invalid_attachment")
             }
-            return PreviewFile(target, type)
+            return when (export) {
+                is FileExport.UseType -> OriginalFile(target, export.mime)
+                is FileExport.InspectImage -> OriginalFile(target, mediaType(type)).prepareImage(requireImage, ::renameProtected)
+            }
         } catch (failure: Exception) {
             target.delete()
             unprotect(target)
@@ -213,35 +240,27 @@ internal class PrivateMedia(private val context: Context) {
         }
     }
 
-    suspend fun photo(session: SessionHandle, kind: String, id: String, mime: String, name: String): PreviewFile {
-        val source = preview(session, kind, id, mime, name)
-        return try {
-            val verified = source.verifyImage()
-            if (canonicalFile(verified.file) != canonicalFile(source.file)) {
-                protect(verified.file)
-                unprotect(source.file)
-            }
-            verified
-        } catch (failure: Exception) {
-            source.file.delete()
-            unprotect(source.file)
-            throw failure
-        }
+    // Keep renaming the temporary file and moving its cleanup exemption atomic with a sweep.
+    @Synchronized
+    private fun renameProtected(source: File, destination: File): Boolean {
+        if (!source.renameTo(destination)) return false
+        protect(destination)
+        unprotect(source)
+        return true
     }
 
-    suspend fun <T> withPhoto(
+    suspend fun decodeOriginal(
         session: SessionHandle, kind: String, id: String, mime: String, name: String,
-        action: (PreviewFile) -> T,
-    ): T {
-        val image = photo(session, kind, id, mime, name)
+    ): Bitmap {
+        val image = original(session, kind, id, mime, name, requireImage = true)
         return try {
-            action(image)
+            image.decode()
         } finally {
-            releasePreview(image.file, delete = true)
+            releaseOriginal(image.file, delete = true)
         }
     }
 
-    fun releasePreview(file: File, delete: Boolean) {
+    fun releaseOriginal(file: File, delete: Boolean) {
         try {
             if (delete) file.delete()
         } finally {
@@ -250,14 +269,18 @@ internal class PrivateMedia(private val context: Context) {
     }
 
     suspend fun open(session: SessionHandle, kind: String, id: String, mime: String, name: String) {
-        val (target, type) = preview(session, kind, id, mime, name)
+        val attachment = original(session, kind, id, mime, name)
         try {
-            val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri(target), type)
+            val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri(attachment.file), attachment.mime)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            releasePreview(target, delete = false)
+            try {
+                context.startActivity(intent)
+            } catch (_: ActivityNotFoundException) {
+                attachment.share(context, uri(attachment.file))
+            }
+            releaseOriginal(attachment.file, delete = false)
         } catch (failure: Exception) {
-            releasePreview(target, delete = true)
+            releaseOriginal(attachment.file, delete = true)
             throw failure
         }
     }

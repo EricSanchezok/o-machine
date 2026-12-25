@@ -2,23 +2,65 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Keep one network range in flight. Only complete, verified bytes enter the cache.
+//! Stream directly to the caller with bounded backpressure. Only complete, verified bytes enter the cache.
 
 use super::{
-    RoamieRuntime, RuntimeError, RuntimeResult, SessionHandle, blob::validate_blob_path,
-    control::RequestClass, image_compress::MAX_THUMBNAIL_SOURCE,
+    RoamieRuntime, RuntimeError, RuntimeResult, SessionHandle,
+    blob::{MAX_CACHED_ORIGINAL_BYTES, validate_blob_path},
+    control::RequestClass,
 };
-use crate::storage::StorageError;
+use crate::storage::{Rendition, StorageError};
 use proto::BlobId;
-use sha2::{Digest, Sha256};
+pub use sdk::BlobChunk as MediaChunk;
+use std::{
+    collections::HashMap,
+    hash::Hash,
+    sync::{Arc, Weak},
+};
+use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
+
+mod photos;
 
 const RANGE_BYTES: usize = 512 * 1024;
 
-/// A borrowed range. Treat bytes as provisional until the entire operation returns success.
-pub struct MediaChunk<'a> {
-    pub offset: usize,
-    pub total_bytes: usize,
-    pub bytes: &'a [u8],
+/// Only in-flight work for this session can be shared. A cancelled owner
+/// releases its guard and a waiter rechecks the verified cache.
+#[derive(Default)]
+pub(super) struct SessionDownloads {
+    thumbnail_slot: Arc<Mutex<()>>,
+    pending: HashMap<(BlobId, Rendition), Weak<Mutex<()>>>,
+    inspections: HashMap<BlobId, Weak<OnceCell<sdk::BlobInspection>>>,
+}
+
+// The table never keeps an operation or a successful authorization alive.
+// No result survives the last reader, including after cancellation.
+fn share_while_active<K: Hash + Eq, V: Default>(table: &mut HashMap<K, Weak<V>>, key: K) -> Arc<V> {
+    table.retain(|_, value| value.strong_count() > 0);
+    let slot = table.entry(key).or_default();
+    if let Some(value) = slot.upgrade() {
+        return value;
+    }
+    let value = Arc::default();
+    *slot = Arc::downgrade(&value);
+    value
+}
+
+impl super::session::Session {
+    fn read_cached_media<T>(
+        &self,
+        store: &crate::storage::LocalStore,
+        id: &BlobId,
+        choices: &[(Rendition, usize)],
+        read: impl FnMut(Rendition, &[u8]) -> T,
+    ) -> RuntimeResult<Option<T>> {
+        self.stored.chat()?.environment().require_authenticated()?;
+        match store.read_cached_rendition(&self.pairing, id, choices, read) {
+            Ok(hit) => Ok(hit),
+            Err(StorageError::PairingRemoved) => Err(StorageError::PairingRemoved.into()),
+            // Cache health cannot block a verified network transfer.
+            Err(_) => Ok(None),
+        }
+    }
 }
 
 impl RoamieRuntime {
@@ -40,40 +82,25 @@ impl RoamieRuntime {
 }
 
 impl SessionHandle {
-    /// Download directly to a consumer without populating the cache. Flush each range promptly.
+    /// Download directly to a consumer without populating the cache. Flush each block promptly.
     /// Returning an error stops the transfer. Discard partial output on error or cancellation.
     pub async fn stream_media(
         &self,
         id: &BlobId,
-        mut consume: impl FnMut(MediaChunk<'_>) -> std::io::Result<()> + Send,
+        consume: impl FnMut(MediaChunk<'_>) -> std::io::Result<()> + Send,
     ) -> RuntimeResult<()> {
         validate_blob_path(id)?;
         self.control_for(RequestClass::Download, move |client| async move {
-            let blobs = client.blobs();
-            let size = blobs.head(id).await?.size_bytes;
-            let total_bytes = usize::try_from(size).map_err(|_| StorageError::MediaTooLarge)?;
-            if !(1..=proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES).contains(&total_bytes) {
+            let meta = client
+                .blobs()
+                .download_to(id, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES, consume)
+                .await
+                .map_err(|err| match err {
+                    sdk::GatewayError::Io(error) => RuntimeError::from(StorageError::from(error)),
+                    error => error.into(),
+                })?;
+            if meta.size_bytes == 0 {
                 return Err(StorageError::MediaTooLarge.into());
-            }
-            let mut digest = Sha256::new();
-            for offset in (0..total_bytes).step_by(RANGE_BYTES) {
-                let end = (offset + RANGE_BYTES).min(total_bytes);
-                let (bytes, total) = blobs
-                    .download_range(id, offset as u64, (end - 1) as u64)
-                    .await?;
-                if total != size || bytes.len() != end - offset {
-                    return Err(RuntimeError::Protocol);
-                }
-                digest.update(&bytes);
-                consume(MediaChunk {
-                    offset,
-                    total_bytes,
-                    bytes: &bytes,
-                })
-                .map_err(StorageError::from)?;
-            }
-            if id.as_str() != super::blob::content_id(&digest.finalize()) {
-                return Err(RuntimeError::Protocol);
             }
             Ok(())
         })
@@ -85,38 +112,40 @@ impl SessionHandle {
             .await
     }
 
-    pub(super) async fn read_cached_media(
+    async fn download_lock(
         &self,
         id: &BlobId,
-        max_bytes: usize,
-    ) -> RuntimeResult<Option<Vec<u8>>> {
+        rendition: Rendition,
+    ) -> RuntimeResult<OwnedMutexGuard<()>> {
+        let key = (id.clone(), rendition);
+        let slot = self
+            .call(move |session, _| Ok(share_while_active(&mut session.downloads.pending, key)))
+            .await?;
+        Ok(slot.lock_owned().await)
+    }
+
+    async fn cached_original(&self, id: &BlobId, limit: usize) -> RuntimeResult<Option<Vec<u8>>> {
         let lookup = id.clone();
         self.call(move |session, resources| {
-            session
-                .stored
-                .chat()?
-                .environment()
-                .require_authenticated()?;
-            match resources
-                .store
-                .cached_media_with_limit(&session.pairing, &lookup, max_bytes)
-            {
-                Ok(hit) => Ok(hit),
-                Err(StorageError::PairingRemoved) => Err(StorageError::PairingRemoved.into()),
-                Err(_) => Ok(None),
-            }
+            session.read_cached_media(
+                &resources.store,
+                &lookup,
+                &[(Rendition::Original, limit)],
+                |_, bytes| bytes.to_vec(),
+            )
         })
         .await
     }
 
     /// Supply a temporary viewer file. Large originals stream directly. For
     /// smaller media, allow offline replay and remember only verified downloads.
-    pub async fn stream_preview(
+    pub async fn stream_viewer_original(
         &self,
         id: BlobId,
         mut consume: impl FnMut(MediaChunk<'_>) -> std::io::Result<()> + Send,
     ) -> RuntimeResult<()> {
-        if let Some(cached) = self.read_cached_media(&id, MAX_THUMBNAIL_SOURCE).await? {
+        let _owner = self.download_lock(&id, Rendition::Original).await?;
+        if let Some(cached) = self.cached_original(&id, MAX_CACHED_ORIGINAL_BYTES).await? {
             for (index, bytes) in cached.chunks(RANGE_BYTES).enumerate() {
                 consume(MediaChunk {
                     offset: index * RANGE_BYTES,
@@ -139,7 +168,7 @@ impl SessionHandle {
         }
         let mut cache = None;
         self.stream_media(&id, |chunk| {
-            if chunk.offset == 0 && chunk.total_bytes <= MAX_THUMBNAIL_SOURCE {
+            if chunk.offset == 0 && chunk.total_bytes <= MAX_CACHED_ORIGINAL_BYTES {
                 let mut buffer = Vec::new();
                 if buffer.try_reserve_exact(chunk.total_bytes).is_ok() {
                     cache = Some(buffer);
@@ -152,15 +181,16 @@ impl SessionHandle {
         })
         .await?;
         if let Some(bytes) = cache {
-            self.remember_download(id, bytes).await?;
+            self.cache_rendition(id, Rendition::Original, bytes).await?;
         }
         Ok(())
     }
 
     /// Read a downloaded blob offline when present. A cache write failure cannot lose a successful fetch.
     pub async fn media(&self, id: BlobId) -> RuntimeResult<Vec<u8>> {
+        let _owner = self.download_lock(&id, Rendition::Original).await?;
         if let Some(bytes) = self
-            .read_cached_media(&id, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+            .cached_original(&id, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
             .await?
         {
             return Ok(bytes);
@@ -176,20 +206,28 @@ impl SessionHandle {
             Ok(())
         })
         .await?;
-        self.remember_download(id, content).await
+        self.cache_rendition(id, Rendition::Original, content).await
     }
 
-    async fn remember_download(&self, id: BlobId, content: Vec<u8>) -> RuntimeResult<Vec<u8>> {
+    async fn cache_rendition(
+        &self,
+        id: BlobId,
+        rendition: Rendition,
+        content: Vec<u8>,
+    ) -> RuntimeResult<Vec<u8>> {
         self.call(move |session, resources| {
-            session
-                .stored
-                .chat()?
-                .environment()
-                .require_delivery_connection()?;
+            let environment = session.stored.chat()?.environment();
+            // Both preview sizes can come from a verified offline original.
+            // The download path itself validates the connection for remote reads.
+            match rendition {
+                Rendition::Preview(_) => environment.require_authenticated()?,
+                Rendition::Original => environment.require_delivery_connection()?,
+            }
             if content.len() <= resources.config.media_budget_bytes
-                && let Err(StorageError::PairingRemoved) = resources.store.cache_media(
+                && let Err(StorageError::PairingRemoved) = resources.store.cache_rendition(
                     &session.pairing,
                     &id,
+                    rendition,
                     &content,
                     resources.config.media_budget_bytes,
                 )

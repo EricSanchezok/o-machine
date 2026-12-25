@@ -10,6 +10,16 @@ export type Glyph = ComponentType<GlyphProps>;
 
 // Native equivalents of Homie's BotsIcon, CapabilitiesIcon and PreferencesIcon
 // (apps/homie/web/src/design/icons.tsx). Keep the web and mobile bundles independent.
+export function LibraryIcon({ size, color }: GlyphProps) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill={color}>
+      <Rect x={3} y={5} width={4.5} height={15} rx={1.6} />
+      <Rect x={9} y={3.5} width={4.5} height={16.5} rx={1.6} opacity={0.58} />
+      <Rect x={14.4} y={6.5} width={4.4} height={14.2} rx={1.6} transform="rotate(-14 14.4 6.5)" />
+    </Svg>
+  );
+}
+
 export function BotsIcon({ size, color }: GlyphProps) {
   return (
     <Svg width={size} height={size} viewBox="0 0 24 24" fill={color}>

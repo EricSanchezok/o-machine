@@ -6,6 +6,8 @@
 //! `GET /v1/blobs/{id}`) with `If-None-Match` (`304`), RFC 9110 `Range` (`206` / `416`),
 //! and `Cache-Control: immutable` for zero-Base64 content-addressed media transport.
 
+pub(super) mod previews;
+
 use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
@@ -236,6 +238,10 @@ pub(super) async fn handle_head(
     };
 
     let mut resp = StatusCode::OK.into_response();
+    resp.headers_mut().insert(
+        crate::protocol::HEADER_BLOB_PREVIEW_VERSION,
+        HeaderValue::from_static(crate::protocol::BLOB_PREVIEW_VERSION),
+    );
     apply_blob_headers(
         resp.headers_mut(),
         &meta,

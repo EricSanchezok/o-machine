@@ -22,12 +22,15 @@ name = "integration"
 path = "tests/integration/main.rs"
 
 [dependencies]
+om-ext-ui = { path = "../../../extensions/ui", default-features = false, features = ["client", "sandbox"] }
+earshot.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 getrandom.workspace = true
 rusqlite.workspace = true
 zeroize.workspace = true
 indexmap.workspace = true
 image.workspace = true
+raster.workspace = true
 sha2.workspace = true
 mime.workspace = true
 serde.workspace = true
@@ -41,10 +44,12 @@ om-ext-mcp = { path = "../../../extensions/mcp", default-features = false }
 om-ext-memory = { path = "../../../extensions/memory", default-features = false }
 om-ext-push = { path = "../../../extensions/push", default-features = false, features = ["ext-client"] }
 om-ext-scheduler = { path = "../../../extensions/scheduler", default-features = false }
-om-ext-todo = { path = "../../../extensions/todo", default-features = false }
+om-ext-todo = { path = "../../../extensions/todo", default-features = false, features = ["control"] }
 om-ext-speech = { path = "../../../extensions/speech", default-features = false, features = ["client"] }
 
 [dev-dependencies]
+futures-util = "0.3"
+om-ext-speech = { path = "../../../extensions/speech", default-features = false, features = ["host"] }
 om-ext-push = { path = "../../../extensions/push", default-features = false, features = ["host"] }
 toml = "1.2"
 png.workspace = true

@@ -4,14 +4,14 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { homieBridge } from '@/bridge/client';
 import { type PanelTabId, useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
-import { useAttachmentPreviewStore } from '@/design/attachmentPreview';
+import { AttachmentSession, useAttachmentPreviewStore } from '@/design/attachmentPreview';
 import { ErrorBoundary } from '@/design/ErrorBoundary';
 import { DarkThemeIcon, DndIcon, IconContext, LightThemeIcon, SkinIcon } from '@/design/icons';
 import { VIEW_VARIANTS } from '@/design/motion';
 import { type CommandItemSpec, CommandMenu, HomieToaster, Skeleton } from '@/design/primitives';
 import { HOMIE_SKINS } from '@/design/skins';
 import { BotsView } from '@/features/bots/BotsView';
-import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
+import { newBotDraftKey, useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
 import { ChatView } from '@/features/chat/ChatView';
 import { ExtensionViewHost } from '@/features/extensions/views/ExtensionViewHost';
 import { resolveLiveExtensionNavItems } from '@/features/extensions/views/registry';
@@ -92,6 +92,7 @@ export function PanelSurface() {
   const panelSkin = useHomieStore((s) => s.settings.preferences.panelSkin);
   const dnd = useHomieStore((s) => s.settings.preferences.dnd);
   const patchSettings = useHomieStore((s) => s.patchSettings);
+  const session = useHomieStore((s) => s.machine.session);
   const hasAttachmentPreview = useAttachmentPreviewStore((s) => s.active !== null);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
@@ -104,7 +105,8 @@ export function PanelSurface() {
   useEffect(() => {
     void homieBridge.setPanelChatActive(activeTab === 'chat');
     if (activeTab !== 'bots') {
-      useBotWorkspaceStore.getState().reconcileOnTabExit(activeMachine);
+      const staged = useHomieStore.getState().draftUploadIds[newBotDraftKey(activeMachine)];
+      useBotWorkspaceStore.getState().reconcileOnTabExit(activeMachine, Boolean(staged?.length));
       void useHomieStore
         .getState()
         .openBot(null)
@@ -305,7 +307,9 @@ export function PanelSurface() {
                       }
                       fallbackActionLabel="返回对话"
                     >
-                      {renderTabView(activeTab)}
+                      <AttachmentSession value={session}>
+                        {renderTabView(activeTab)}
+                      </AttachmentSession>
                     </ErrorBoundary>
                   </motion.div>
                 </AnimatePresence>

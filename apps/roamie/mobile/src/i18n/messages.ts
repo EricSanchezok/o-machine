@@ -2,8 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { answerMessages } from '@o-machine/interactive-answers';
+
 // Keep each pair together. The gate verifies matching interpolation parameters.
 export const messages = {
+  ...answerMessages,
   // Navigation and actions
   appName: ['Roamie', 'Roamie'],
   back: ['Back', '返回'],
@@ -157,9 +160,15 @@ export const messages = {
   copyMessage: ['Copy text', '复制文字'],
   copyPhoto: ['Copy image', '复制图片'],
   savePhoto: ['Save image', '保存图片'],
+  viewOriginal: ['View original', '查看原图'],
+  loadingOriginal: ['Loading original…', '正在加载原图…'],
+  retryOriginal: ['Retry original', '重新加载原图'],
+  preparingFile: ['Preparing file…', '正在准备文件…'],
   openIn: ['Open with another app', '用其他应用打开'],
   previousPhoto: ['Previous image', '上一张图片'],
   nextPhoto: ['Next image', '下一张图片'],
+  retryMorePhotos: ['Retry loading more photos', '重新加载更多图片'],
+  photoIndex: ['Image {index}', '第 {index} 张'],
   photoPosition: ['{index} of {total}', '第 {index} 张，共 {total} 张'],
   photoUnavailable: ['Unable to display this image.', '无法显示这张图片。'],
   replyToPhoto: ['Reply to this photo', '回复这张图片'],
@@ -281,9 +290,8 @@ export const messages = {
   ],
   dictate: ['Dictate a message', '语音转文字'],
   voiceNote: ['Voice message', '语音消息'],
-  record: ['Start recording', '开始录音'],
   sendRecording: ['Send recording', '发送录音'],
-  release: ['Release to send · Slide up to cancel', '松开发送 · 上滑取消'],
+  release: ['Release to send · Slide away to cancel', '松开发送 · 滑开取消'],
   releaseCancel: ['Release to cancel', '松开取消'],
   voiceMode: ['Voice input', '语音输入'],
   listening: ['Listening', '我在听'],
@@ -300,6 +308,10 @@ export const messages = {
   earpiece: ['Earpiece', '听筒'],
   systemRoute: ['System default', '系统默认'],
   endCall: ['End conversation', '结束对话'],
+  speechUnavailable: [
+    'This voice feature is unavailable. Check Voice settings.',
+    '暂时无法使用此功能，请检查语音设置。',
+  ],
   noSpeech: [
     'Enable Speech on your machine for dictation and read-aloud.',
     '在机器上启用 Speech 即可使用听写和朗读。',
@@ -313,10 +325,19 @@ export const messages = {
   recordOnly: ['Send original recording', '发送原声消息'],
   useDictation: ['Transcribe and send text', '转成文字后发送'],
   cancelRecording: ['Cancel recording', '取消录音'],
-  voiceDetected: ['Recording… Finish when you’re ready.', '正在录音，说完后可以发送。'],
+  preparingMic: ['Getting ready…', '准备中…'],
+  recordingRemaining: ['{count}s left', '还剩 {count} 秒'],
+  utteranceRemaining: ['This turn · {count}s left', '本段还剩 {count} 秒'],
+  recordingStopped: ['Recorded · {duration}', '已录完 · {duration}'],
+  trySpeakingAgain: ['I missed that. Please say it again.', '没听清，请再说一次。'],
+  readAloudMissed: [
+    'Couldn’t play the reply. It’s in the chat.',
+    '这条回复没能朗读，可以在对话里查看。',
+  ],
+  preparingVoice: ['Getting ready to speak…', '准备回答…'],
   recordingHint: [
-    'Tap for recording controls or hold to talk.',
-    '点按打开录音控制，也可以按住说话。',
+    'Tap to record or hold to talk. Slide away to cancel.',
+    '轻点录音，或按住说话，滑开取消。',
   ],
   recordingTextNotice: [
     'Record up to 30 seconds. When you send, this machine’s speech provider transcribes the audio. Only the text appears in the chat.',
@@ -325,10 +346,6 @@ export const messages = {
   recordingAudioNotice: [
     'Record up to 30 seconds. Send the original audio to this conversation.',
     '最多录制 30 秒。发送后，对话里会保留原声录音。',
-  ],
-  recordingShortcut: [
-    'You can also hold the microphone in the chat. Release to send or slide up to cancel.',
-    '也可以在对话里按住麦克风说话，松开发送，上滑取消。',
   ],
   sendDictation: ['Transcribe and send', '转文字并发送'],
   enableMicrophone: ['Allow microphone access', '允许使用麦克风'],
@@ -361,6 +378,31 @@ export const messages = {
   botModel: ['Bot model', 'Bot 模型'],
   voice: ['Voice', '音色'],
   testVoice: ['Preview voice', '试听音色'],
+  speechSettings: ['Voice settings', '语音设置'],
+  searchVoices: ['Search voices', '搜索音色'],
+  noMatchingVoices: ['Try a different name.', '换个名称试试。'],
+  speakingSpeed: ['Speaking speed', '语速'],
+  speedValue: ['{speed}×', '{speed} 倍'],
+  normalSpeed: ['Normal', '标准'],
+  speechOff: ['Off', '已关闭'],
+  speechNeedsKey: ['Add an API key in Speech settings.', '在 Speech 扩展中添加密钥。'],
+  speechNeedsSetup: ['Check the Speech settings.', '请检查 Speech 扩展设置。'],
+  manageSpeech: [
+    'Manage providers and models in the Speech extension.',
+    '可在 Speech 扩展中更改服务商和模型。',
+  ],
+  dictationOnly: ['Dictation only', '仅支持语音转文字'],
+  readAloudOnly: ['Read-aloud only', '仅支持朗读'],
+  speechOffHint: [
+    'Turn on dictation or read-aloud in the Speech extension.',
+    '在 Speech 扩展中开启语音转文字或朗读。',
+  ],
+  chooseSpeechService: ['Choose a voice service', '选择语音服务'],
+  speechSummary: ['{voice} · {speed}', '{voice} · {speed}'],
+  confirmVoiceChange: [
+    'Voice settings for {name}\nCurrent · {before}\nNew · {after}',
+    '{name} 的语音设置\n当前　{before}\n改为　{after}',
+  ],
   saveChange: [
     'Change {field} on {name} from {before} to {after}?',
     '将「{name}」的{field}从「{before}」改为「{after}」？',
@@ -375,12 +417,16 @@ export const messages = {
   notConfigured: ['Not configured', '未配置'],
   aboutRoamie: ['About Roamie', '关于 Roamie'],
   appVersion: ['Version {version}', '版本 {version}'],
-  artworkLicenses: ['Avatar and icon licenses', '头像与图标许可'],
+  openSourceLicenses: ['Open-source licenses', '开源许可'],
 
   // Voice controls
   audioInterrupted: [
-    'Audio paused. When you’re ready, start speaking again.',
-    '音频已中断。准备好后，可重新开始对话。',
+    'Audio stopped. Start again when you’re ready.',
+    '音频已中断，准备好后可以重新开始。',
+  ],
+  audioOutputLost: [
+    'Voice chat ended because your audio device disconnected.',
+    '音频设备已断开，语音对话已结束。',
   ],
   audioTimeout: ['I didn’t hear you. Tap to try again.', '没有听到说话声，轻点可重新开始。'],
   speechProvider: ['Speech service', '语音服务'],
@@ -392,10 +438,9 @@ export const messages = {
   recognitionModel: ['Speech recognition', '语音识别'],
   synthesisModel: ['Speech synthesis', '语音合成'],
   activeVoice: ['Current voice · {voice}', '当前音色 · {voice}'],
-  savedVoice: ['Saved voice · {voice}', '已保存音色 · {voice}'],
   sharedVoice: [
-    'Saving changes the voice on every device using this service.',
-    '保存后，使用这项服务的所有设备都会换成这个音色。',
+    'Saves to all devices using this voice service.',
+    '保存后将同步到使用此服务的所有设备。',
   ],
   testCandidate: ['Preview {voice}', '试听 {voice}'],
   stopPreview: ['Stop preview', '停止试听'],
@@ -575,7 +620,18 @@ export const messages = {
   ],
   notificationEnable: ['Turn on notifications', '开启通知'],
   notificationDisable: ['Turn off notifications', '关闭通知'],
-  notificationRetry: ['Retry registration', '重试登记'],
+  notificationRetry: ['Try again', '重新尝试'],
+  notificationOffer: ['Get notified when replies arrive', '有新回复时通知我'],
+  notificationResume: ['Finish turning on notifications', '继续开启通知'],
+  notificationLater: ['Remind me later', '稍后提醒'],
+  notificationDelayed: [
+    'No confirmation yet. Check that notifications are allowed, then try again.',
+    '还未收到确认。请检查系统通知权限，然后重试。',
+  ],
+  notificationUncertain: [
+    'No response from the notification service yet. We’ll keep checking for a confirmation.',
+    '暂时联系不上推送服务，正在等候确认。',
+  ],
   notificationDisableFirst: [
     'Turn off notifications before changing the relay or delivery channel.',
     '请先关闭通知，再切换中继或推送渠道。',
@@ -619,10 +675,10 @@ export const messages = {
     'System notifications are off. Allow them in device settings to receive alerts.',
     '系统通知已关闭。请在设备设置中允许通知。',
   ],
-  notificationWorking: ['Requesting a delivery address…', '正在申请推送地址…'],
+  notificationWorking: ['Connecting to notification service…', '正在连接推送服务…'],
   notificationVerify: [
-    'Waiting for verification. Open the verification notification if one appears.',
-    '等待验证。如果收到验证通知，请点开它。',
+    'Checking delivery… Keep Roamie open, or tap the alert if it appears.',
+    '正在确认通知能否送达。保持页面打开即可，若收到通知也可轻点确认。',
   ],
   notificationRenew: [
     'Register again to keep receiving notifications.',
@@ -664,10 +720,7 @@ export const messages = {
   ],
 
   // Recording and attachment errors
-  recordingNotReady: [
-    'Recording hadn’t started. Hold a little longer and try again.',
-    '录音还没开始，请再按住久一点。',
-  ],
+  recordingNotReady: ['Recording hadn’t started. Try again.', '录音还没开始，请再试一次。'],
   audioEmpty: ['No speech detected. Try recording again.', '没有检测到说话声，请重新录音。'],
   invalidMedia: ['Check the file size and format, then try again.', '请检查文件大小和格式后重试。'],
   mediaTooLarge: [
@@ -676,7 +729,26 @@ export const messages = {
   ],
 
   // Conversation progress
-  recentPhotos: ['Recent photos', '近期图片'],
+  library: ['Library', '资料空间'],
+  librarySearch: ['Search the library', '搜索资料空间'],
+  libraryEmpty: [
+    'Photos and files from this chat will appear here.',
+    '聊过的照片和文件会出现在这里',
+  ],
+  libraryNoResults: ['No matching files', '没有找到相关资料'],
+  libraryNoFiles: ['Nothing here yet', '这里还没有资料'],
+  libraryUnavailable: ['Couldn’t load files', '资料暂时无法加载'],
+  libraryAll: ['All', '全部'],
+  libraryPhotos: ['Photos', '照片'],
+  libraryDocuments: ['Documents', '文档'],
+  libraryOther: ['Other', '其他'],
+  useInChat: ['Add to chat', '放入对话'],
+  showInChat: ['Show in chat', '查看原消息'],
+  saveFile: ['Save to device', '保存到手机'],
+  shareFile: ['Share', '分享'],
+  fileLimit: ['Add up to 8 files per message.', '一条消息最多可以放 8 个附件'],
+  clearSearchText: ['Clear search', '清空搜索'],
+  searchFilesByText: ['Search by file name or message', '搜索文件名或消息内容'],
   conversationDetails: ['Conversation details', '对话详情'],
   destinationCheck: [
     'Connect to the machine to verify this conversation.',
@@ -769,10 +841,15 @@ export const messages = {
   // Attachment descriptions
   pictureCount: ['{count} images', '{count} 张图片'],
   fileImage: ['Image', '图片'],
+  previewUnavailable: ['No preview. Tap to open', '无法预览，点按查看'],
   fileText: ['Text document', '文本文档'],
   fileVideo: ['Video', '视频'],
   fileAudio: ['Audio', '音频'],
   filePdf: ['PDF document', 'PDF 文档'],
+  fileDocument: ['Document', '文档'],
+  fileSpreadsheet: ['Spreadsheet', '电子表格'],
+  filePresentation: ['Presentation', '演示文稿'],
+  fileArchive: ['Archive', '压缩包'],
   fileOther: ['File', '文件'],
 
   // Execution details

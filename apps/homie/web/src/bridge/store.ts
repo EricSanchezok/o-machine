@@ -1,3 +1,4 @@
+import { drawingColors } from '@o-machine/interactive-answers';
 import { useEffect } from 'react';
 import { create } from 'zustand';
 import { HOMIE_EVENTS, homieBridge } from '@/bridge/client';
@@ -12,7 +13,16 @@ import {
   DEFAULT_SETTINGS,
   DEFAULT_WORKSPACE,
 } from '@/bridge/defaults';
+import {
+  addDraftUploads,
+  CHAT_DRAFT,
+  type DraftUploads,
+  newDraftPaths,
+  removeUploads,
+  replaceUploads,
+} from '@/bridge/draftUploads';
 import type {
+  AttachmentReference,
   AvatarIntent,
   AvatarInteraction,
   BlobUploadItem,
@@ -59,10 +69,10 @@ export type PanelTabId =
 
 const MAX_RECENT_EXTENSION_SIGNALS = 64;
 
-interface HomieStoreState {
+interface HomieStoreState extends DraftUploads {
   surface: HomieSurfaceKind;
   hydrated: boolean;
-  panelOpen: boolean;
+  panelFrontmost: boolean;
   petOverlay: PetOverlayState;
   activeTab: PanelTabId;
   previousTab: PanelTabId;
@@ -78,8 +88,6 @@ interface HomieStoreState {
   extensions: ExtensionsSnapshot;
   workspace: LocalWorkspaceState;
   settings: SettingsSnapshot;
-  blobUploads: Record<string, BlobUploadItem>;
-  chatDraftUploadIds: string[];
 
   setActiveTab: (tab: PanelTabId) => void;
   exitBotsWorkspace: () => void;
@@ -125,20 +133,10 @@ interface HomieStoreState {
   clearPetAttachments: (uploadId?: string) => Promise<PetOverlayState>;
   setPetBubbleFolded: (folded: boolean) => Promise<PetOverlayState>;
 
-  stageBlobUploads: (paths: string[]) => Promise<BlobUploadItem[]>;
+  attachToChat: (reference: AttachmentReference, signal: AbortSignal) => Promise<boolean>;
+  stageDraftFiles: (draft: string, droppedPaths?: string[]) => Promise<void>;
   cancelBlobUpload: (uploadId: string) => Promise<void>;
-  retryBlobUpload: (uploadId: string) => Promise<BlobUploadItem>;
-  addChatDraftUploadIds: (uploadIds: string[]) => void;
-  removeChatDraftUploadId: (uploadId: string) => void;
-  clearChatDraftUploadIds: () => void;
-}
-
-function indexBlobUploads(items: readonly BlobUploadItem[]): Record<string, BlobUploadItem> {
-  const out: Record<string, BlobUploadItem> = {};
-  for (const item of items) {
-    out[item.uploadId] = item;
-  }
-  return out;
+  retryBlobUpload: (uploadId: string) => Promise<void>;
 }
 
 let activeThemeMode: ThemeMode = 'system';
@@ -152,9 +150,18 @@ function resolveEffectiveTheme(theme: ThemeMode): 'light' | 'dark' {
   return 'light';
 }
 
+function applyTheme(theme: ThemeMode) {
+  const effective = resolveEffectiveTheme(theme);
+  const root = document.documentElement;
+  root.setAttribute('data-theme', effective);
+  for (const [name, value] of Object.entries(drawingColors[effective])) {
+    root.style.setProperty(`--figure-${name}`, value);
+  }
+}
+
 function handleSystemColorSchemeChange(): void {
   if (activeThemeMode === 'system' && typeof document !== 'undefined') {
-    document.documentElement.setAttribute('data-theme', resolveEffectiveTheme('system'));
+    applyTheme('system');
   }
 }
 
@@ -167,7 +174,7 @@ function applyAppearanceToDocument(theme: ThemeMode, panelSkin: string): void {
     }
   }
   if (typeof document !== 'undefined') {
-    document.documentElement.setAttribute('data-theme', resolveEffectiveTheme(theme));
+    applyTheme(theme);
     document.documentElement.setAttribute('data-skin', resolveSkinId(panelSkin));
   }
 }
@@ -180,7 +187,8 @@ function applyMachineUpdate(
     prev.machine.activeMachine !== null && prev.machine.activeMachine !== machine.activeMachine;
   if (
     switchedHost ||
-    (prev.machine.connection === 'connected' && machine.connection === 'offline')
+    prev.machine.session !== machine.session ||
+    (prev.machine.connection === 'connected' && machine.connection !== 'connected')
   ) {
     clearAttachmentSession();
   }
@@ -191,7 +199,7 @@ function applyMachineUpdate(
       botThread: null,
       oracle: DEFAULT_ORACLE,
       blobUploads: {},
-      chatDraftUploadIds: [],
+      draftUploadIds: {},
       activeTab: prev.activeTab.startsWith('ext:') ? 'chat' : prev.activeTab,
     };
   }
@@ -309,7 +317,7 @@ function appendExtensionSignal(
 export const useHomieStore = create<HomieStoreState>((set, get) => ({
   surface: 'panel',
   hydrated: false,
-  panelOpen: false,
+  panelFrontmost: false,
   petOverlay: DEFAULT_PET_OVERLAY,
   activeTab: 'chat',
   previousTab: 'chat',
@@ -326,7 +334,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   workspace: DEFAULT_WORKSPACE,
   settings: DEFAULT_SETTINGS,
   blobUploads: {},
-  chatDraftUploadIds: [],
+  draftUploadIds: {},
 
   setActiveTab: (activeTab) =>
     set((prev) => ({
@@ -377,8 +385,8 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         avatar,
         settings,
         petOverlay,
-        panelOpen: panelState.open,
-        blobUploads: indexBlobUploads(uploads),
+        panelFrontmost: panelState.open,
+        ...replaceUploads(get(), uploads),
       });
       return;
     }
@@ -399,7 +407,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     set({
       surface,
       hydrated: true,
-      panelOpen: panelState.open,
+      panelFrontmost: panelState.open,
       machine,
       avatar,
       chat,
@@ -408,7 +416,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
       extensions,
       workspace,
       settings,
-      blobUploads: indexBlobUploads(uploads),
+      ...replaceUploads(get(), uploads),
     });
   },
 
@@ -442,10 +450,10 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     if (surface === 'panel' || surface === 'pet-tray') {
       listenerPromises.push(
         homieBridge.onEvent<PanelWindowState>(HOMIE_EVENTS.WINDOW_PANEL_STATE, (state) => {
-          set({ panelOpen: state.open });
+          set({ panelFrontmost: state.open });
         }),
         homieBridge.onEvent<BlobUploadItem[]>(HOMIE_EVENTS.BLOB_UPLOADS_CHANGED, (uploads) => {
-          set({ blobUploads: indexBlobUploads(uploads) });
+          set((prev) => replaceUploads(prev, uploads));
         }),
       );
     }
@@ -554,13 +562,13 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   reconnectMachine: async () => {
     const machine = await homieBridge.reconnectMachine();
-    clearAttachmentSession();
-    set({ machine });
+    set((prev) => applyMachineUpdate(prev, machine));
     return machine;
   },
 
   sendMessage: async (input) => {
     const chat = await homieBridge.sendMessage(input);
+    if (input.uploadIds.length) set((prev) => removeUploads(prev, input.uploadIds));
     if (get().surface === 'panel') {
       set((prev) => {
         const prevMaxId = prev.chat.messages.reduce((max, m) => Math.max(max, m.eventId ?? 0), 0);
@@ -602,12 +610,14 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   spawnBot: async (input) => {
     const botThread = await homieBridge.spawnBot(input);
+    if (input.uploadIds.length) set((prev) => removeUploads(prev, input.uploadIds));
     set({ botThread });
     return botThread;
   },
 
   talkBot: async (input) => {
     const bots = await homieBridge.talkBot(input);
+    if (input.uploadIds.length) set((prev) => removeUploads(prev, input.uploadIds));
     set({ bots });
     return bots;
   },
@@ -703,7 +713,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   togglePanel: async () => {
     const next = await homieBridge.togglePanel();
-    set({ panelOpen: next.open });
+    set({ panelFrontmost: next.open });
     return next.open;
   },
 
@@ -737,49 +747,59 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     return petOverlay;
   },
 
-  stageBlobUploads: async (paths) => {
-    const created = await homieBridge.stageBlobUploads({ paths });
-    if (created.length > 0) {
-      set((prev) => {
-        const next = { ...prev.blobUploads };
-        for (const item of created) {
-          next[item.uploadId] = item;
-        }
-        return { blobUploads: next };
-      });
+  attachToChat: async (reference, signal) => {
+    if (signal.aborted || get().machine.session !== reference.session) return false;
+    const file = await homieBridge.stageHistoryAttachment(reference);
+    const { machine, blobUploads } = get();
+    const current = blobUploads[file.uploadId] ?? file;
+    if (
+      signal.aborted ||
+      machine.session !== reference.session ||
+      machine.connection !== 'connected' ||
+      current.stage !== 'ready'
+    ) {
+      await homieBridge.cancelBlobUpload(file.uploadId);
+      return false;
     }
-    return created;
+    set((prev) => addDraftUploads(prev, CHAT_DRAFT, [current]));
+    return true;
+  },
+
+  stageDraftFiles: async (draft, droppedPaths) => {
+    const { session, activeMachine } = get().machine;
+    const paths = droppedPaths ?? (await homieBridge.pickFiles());
+    if (!paths.length) return;
+    const state = get();
+    if (state.machine.session !== session || state.machine.activeMachine !== activeMachine) {
+      throw new Error('连接已切换，请重新添加附件');
+    }
+    const fresh = newDraftPaths(state, draft, paths);
+    if (!fresh.length) return;
+    const created = await homieBridge.stageBlobUploads({ session, paths: fresh });
+    if (!created.length) return;
+    const current = get().machine;
+    if (current.session !== session || current.activeMachine !== activeMachine) {
+      await Promise.all(created.map((item) => homieBridge.cancelBlobUpload(item.uploadId)));
+      throw new Error('连接已切换，请重新添加附件');
+    }
+    set((prev) => addDraftUploads(prev, draft, created));
   },
 
   cancelBlobUpload: async (uploadId) => {
-    set((prev) => {
-      if (!(uploadId in prev.blobUploads)) return prev;
-      const next = { ...prev.blobUploads };
-      delete next[uploadId];
-      return { blobUploads: next };
-    });
     await homieBridge.cancelBlobUpload(uploadId);
+    set((prev) => removeUploads(prev, [uploadId]));
   },
 
   retryBlobUpload: async (uploadId) => {
+    const original = get().blobUploads[uploadId];
+    if (!original) return;
     const updated = await homieBridge.retryBlobUpload(uploadId);
-    set((prev) => ({
-      blobUploads: { ...prev.blobUploads, [updated.uploadId]: updated },
-    }));
-    return updated;
+    set((prev) =>
+      prev.blobUploads[uploadId] === original
+        ? { blobUploads: { ...prev.blobUploads, [uploadId]: updated } }
+        : prev,
+    );
   },
-
-  addChatDraftUploadIds: (uploadIds) =>
-    set((prev) => ({
-      chatDraftUploadIds: Array.from(new Set([...prev.chatDraftUploadIds, ...uploadIds])),
-    })),
-
-  removeChatDraftUploadId: (uploadId) =>
-    set((prev) => ({
-      chatDraftUploadIds: prev.chatDraftUploadIds.filter((id) => id !== uploadId),
-    })),
-
-  clearChatDraftUploadIds: () => set({ chatDraftUploadIds: [] }),
 }));
 
 /**

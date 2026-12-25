@@ -15,9 +15,9 @@ const cases = [
     },
   ],
   [
-    'illegal chat dependency',
+    'illegal dependency',
     {
-      'features/chat/media/Image.tsx': "export * from '@/features/chat/ChatScreen';",
+      'media/Image.tsx': "export * from '@/features/chat/ChatScreen';",
       'features/chat/ChatScreen.tsx': '',
     },
   ],

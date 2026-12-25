@@ -6,8 +6,10 @@ CREATE TABLE media_cache (
     sequence INTEGER PRIMARY KEY,
     pairing_id BLOB NOT NULL CHECK (length(pairing_id) = 16),
     blob_id TEXT NOT NULL,
+    rendition TEXT NOT NULL,
+    digest TEXT,
     content BLOB NOT NULL CHECK (length(content) > 0),
-    UNIQUE (pairing_id, blob_id)
+    UNIQUE (pairing_id, blob_id, rendition)
 ) STRICT;
 
 CREATE INDEX media_eviction_order ON media_cache(pairing_id, sequence);

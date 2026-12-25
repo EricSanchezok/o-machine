@@ -1,7 +1,7 @@
 {
   "name": "@o-machine/roamie-mobile",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.1.6",
   "main": "src/app/index.ts",
   "description": "First-party native mobile companion app (iOS & Android) for O-Machine built on React Native New Architecture, Expo CNG, and UniFFI Rust Core",
   "scripts": {
@@ -24,6 +24,7 @@
     "ffi:sync": "node ../scripts/sync-bindings.mjs"
   },
   "dependencies": {
+    "@o-machine/interactive-answers": "file:../../../extensions/ui/client",
     "@luce-ui/bot-avatar": "0.10.2",
     "@shopify/react-native-skia": "2.6.2",
     "expo": "~57.0.34",

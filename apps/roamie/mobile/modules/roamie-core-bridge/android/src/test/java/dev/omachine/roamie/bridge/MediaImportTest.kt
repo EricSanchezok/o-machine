@@ -15,17 +15,23 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class MediaImportTest {
-    @Test fun providerNamesAreLabelsAndPackageInstallersNeverOpen() {
+    @Test fun providerNamesAreLabelsAndMimeParametersAreIgnored() {
         assertEquals("plan.pdf", mediaDisplayName("remote/dir\\p\u202el\u2069an.p\u0000df"))
         assertEquals("file", mediaDisplayName(".."))
         assertEquals(179, mediaDisplayName("x".repeat(179) + "🚁").length)
         assertEquals("image/png", mediaType(" Image/PnG ; ignored=true"))
         assertEquals("application/octet-stream", mediaType("*/*"))
-        assertEquals("bin", previewSuffix("no-extension", "text/plain"))
-        assertEquals("jpg", previewSuffix("photo.JpG", "image/jpeg"))
-        assertFailsWith<HostFailure> { previewSuffix("file.A\u202epK ", "text/plain") }
-        val installer = mediaType(" APPLICATION/vnd.android.package-archive; v=2")
-        assertFailsWith<HostFailure> { previewSuffix("notes.txt", installer) }
+        assertEquals("image/png", mediaType(" Image/Png ; name=" + "a".repeat(200)))
+        assertEquals("file.ApK", mediaDisplayName("file.A\u202epK "))
+    }
+
+    @Test fun exportLabelsKeepOnlyTheVerifiedSuffixAndFitTheFileSystem() {
+        assertEquals("report.pdf", exportLabel("../report.csv", "pdf"))
+        assertEquals("PDF 文档.pdf", exportLabel("PDF 文档", "pdf"))
+        assertEquals("notes.txt", exportLabel("notes.html", "txt"))
+        assertEquals("Roamie.bin", exportLabel(".hidden.file", "bin"))
+        val label = exportLabel("🚁".repeat(60) + ".pdf", "pdf")
+        assertEquals("🚁".repeat(50) + ".pdf", label)
     }
 
     @Test fun copyingIsBoundedByTheRemainingBatchBudget() = withTarget { target ->
@@ -36,30 +42,21 @@ class MediaImportTest {
         assertContentEquals(content, target.readBytes())
     }
 
-    @Test fun previewRejectsChangedSizeGapsTruncationAndLateWrites() = withTarget { target ->
-        PreviewWriter(target).use { writer ->
+    @Test fun originalWriterRejectsChangedSizeGapsTruncationAndLateWrites() = withTarget { target ->
+        OriginalWriter(target).use { writer ->
             writer.write(0u, 3u, byteArrayOf(1))
             assertFailsWith<MediaIoFailure> { writer.write(2u, 3u, byteArrayOf(3)) }
             assertFailsWith<MediaIoFailure> { writer.write(1u, 4u, byteArrayOf(2)) }
             assertFailsWith<MediaIoFailure> { writer.write(1u, 3u, byteArrayOf()) }
             assertFailsWith<HostFailure> { writer.finish() }
         }
-        PreviewWriter(target).use { writer ->
+        OriginalWriter(target).use { writer ->
             writer.write(0u, 3u, byteArrayOf(1))
             writer.write(1u, 3u, byteArrayOf(2, 3))
             writer.finish()
             assertFailsWith<MediaIoFailure> { writer.write(3u, 3u, byteArrayOf(4)) }
             assertContentEquals(byteArrayOf(1, 2, 3), target.readBytes())
         }
-    }
-
-    @Test fun photoOptimizationEligibilityFollowsResolvedMimeType() {
-        assertTrue(isOptimizablePhoto("image/jpeg"))
-        assertTrue(isOptimizablePhoto("image/png"))
-        assertTrue(isOptimizablePhoto("image/webp"))
-        assertFalse(isOptimizablePhoto("image/gif"))
-        assertFalse(isOptimizablePhoto("application/pdf"))
-        assertFalse(isOptimizablePhoto("application/octet-stream"))
     }
 
     @Test fun sweepingTemporaryMediaClearsPlaintextPreviewsAndOrphansWhileSparingActiveFiles() {

@@ -34,10 +34,11 @@ pub use iroh_io::{
 };
 pub use proto::{
     ConnectionTransport, EndpointTransport, IROH_ALPN, IrohEndpointUri, IrohRelayMode,
-    classify_endpoint_transport, is_iroh_endpoint,
+    Presentation, PresentationDocument, PresentationFormats, classify_endpoint_transport,
+    is_iroh_endpoint,
 };
 pub use protocol::{
-    IpNet, is_secure_or_loopback_endpoint, parse_ip_net, resolve_client_ip_from_xff,
+    BlobPreview, IpNet, is_secure_or_loopback_endpoint, parse_ip_net, resolve_client_ip_from_xff,
     resolve_client_ip_from_xff_bytes,
 };
 
@@ -53,18 +54,18 @@ pub use server::{
 
 #[cfg(feature = "client")]
 pub use client::{
-    AgentExposure, BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport,
-    BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch,
-    BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi, CapabilityGroupSummary,
-    CapabilitySelector, CapabilitySnapshot, CatalogModelSummary, CatalogProviderSummary,
-    CatalogRefreshResult, ChannelLedgerSummary, ClientConfig, ConfigApi, ConfigApplyAction,
-    ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType, ConfigReloadMode,
-    ConfigSuggestionSource, ControlActionSpec, ControlCallMeta, ControlListRequest,
-    ControlListScope, ControlServiceSpec, ControlServiceSummary, CreatePairingRequest,
-    CreateTokenRequest, CreatedPairingTicket, CreatedToken, DataConnection, DataEvent, DoctorCheck,
-    DoctorReport, DoctorStatus, DraftProviderProbe, EventAppendReceipt, EventAppendRequest,
-    EventAppendRole, EventGetRequest, EventGetResponse, EventPage, EventSearchPage,
-    EventSearchRequest, ExtensionConfigPatchRequest, ExtensionConfigPatchResult,
+    AgentExposure, BlobChunk, BlobDisposition, BlobInspection, BlobPresignReceipt,
+    BlobPresignRequest, BlobSweepReport, BlobUploadReceipt, BlobsApi, BotPatch, BotPolicy,
+    BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi,
+    CapabilityGroupSummary, CapabilitySelector, CapabilitySnapshot, CatalogModelSummary,
+    CatalogProviderSummary, CatalogRefreshResult, ChannelLedgerSummary, ClientConfig, ConfigApi,
+    ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
+    ConfigReloadMode, ConfigSuggestionSource, ControlActionSpec, ControlCallMeta,
+    ControlListRequest, ControlListScope, ControlServiceSpec, ControlServiceSummary,
+    CreatePairingRequest, CreateTokenRequest, CreatedPairingTicket, CreatedToken, DataConnection,
+    DataEvent, DoctorCheck, DoctorReport, DoctorStatus, DraftProviderProbe, EventAppendReceipt,
+    EventAppendRequest, EventAppendRole, EventGetRequest, EventGetResponse, EventPage,
+    EventSearchPage, EventSearchRequest, ExtensionConfigPatchRequest, ExtensionConfigPatchResult,
     ExtensionConfigSchema, ExtensionConfigSnapshot, ExtensionConfigTestRequest,
     ExtensionConfigTestResult, ExtensionConfigView, ExtensionConnection, ExtensionEvent,
     ExtensionManagement, ExtensionSender, ExtensionsApi, HOST_CONTROL_NAMESPACE, HealthStatus,

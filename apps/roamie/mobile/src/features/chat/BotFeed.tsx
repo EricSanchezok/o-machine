@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 import { FlatList, Keyboard, View } from 'react-native';
 import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
 import type { Timeline } from '../../bridge/types';
@@ -12,7 +12,6 @@ import { useTheme } from '../../design/Theme';
 import { motion, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
 import { HistoryBoundary } from './messages/HistoryBoundary';
-import { JumpToLatest } from './messages/JumpToLatest';
 import { BotTimelineRow } from './progress/BotTimelineRow';
 import { ProcessSheet } from './progress/ProcessSheet';
 import { ProcessSummary } from './progress/ProcessSummary';
@@ -22,6 +21,7 @@ import type { useConversationList } from './timeline/useConversationList';
 
 export function BotFeed({
   generation,
+  visible,
   viewport,
   timeline,
   connected,
@@ -30,10 +30,11 @@ export function BotFeed({
   constrained,
   paging,
   loadEarlier,
-  returnToLatest,
+  jump,
   reuseText,
 }: {
   generation: string;
+  visible: boolean;
   viewport: ReturnType<typeof useConversationList<BotItem>>;
   timeline?: Timeline;
   connected: boolean;
@@ -42,12 +43,12 @@ export function BotFeed({
   constrained: boolean;
   paging: boolean;
   loadEarlier: () => void;
-  returnToLatest: () => void;
+  jump?: ReactNode;
   reuseText?: (text: string) => void;
 }) {
   const { t } = useLanguage();
   const { reduceMotion } = useTheme();
-  const { list, rows, newestFirst, following, events, showJump } = viewport;
+  const { rows, newestFirst, following, events } = viewport;
   const entering = useArrivals(connected && following && !reduceMotion ? rows : undefined);
   const [input, setInput] = useState<string>();
   const [selection, setSelection] = useState<string>();
@@ -69,7 +70,6 @@ export function BotFeed({
     <>
       <View style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
         <FlatList
-          ref={list}
           inverted
           data={newestFirst}
           keyExtractor={(item) => item.key}
@@ -112,6 +112,10 @@ export function BotFeed({
                 selectInput={setInput}
                 reuseText={reuseText}
                 item={item}
+                inViewport={
+                  visible && !selected && !constrained && viewport.visibleKeys.has(item.key)
+                }
+                connected={connected}
                 working={working && last === item.row}
                 generation={generation}
                 inspect={inspect}
@@ -143,7 +147,7 @@ export function BotFeed({
         />
         <EdgeFade edge="top" height={space.small} />
         <EdgeFade edge="bottom" height={space.medium} />
-        {showJump && <JumpToLatest onPress={returnToLatest} />}
+        {jump}
       </View>
       {selection && selected?.kind === 'process' && (
         <ProcessSheet key={selection} block={selected} dismiss={() => setSelection(undefined)} />

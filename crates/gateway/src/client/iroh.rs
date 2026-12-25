@@ -26,7 +26,7 @@ use proto::{ConnectionTransport, IROH_ALPN, IrohEndpointUri, IrohRelayMode};
 use tokio::sync::OnceCell;
 use tokio::time::{Instant, timeout_at};
 
-use super::transport::{HttpRequestBody, HttpRequestSpec, HttpResponseData, upload_chunks};
+use super::transport::{HttpRequestBody, HttpRequestSpec, HttpResponseStream, upload_chunks};
 use crate::error::{GatewayError, Result};
 use crate::iroh_io::{IrohBiStream, build_iroh_relay_mode};
 
@@ -146,13 +146,13 @@ impl IrohClientDialer {
         Ok((IrohBiStream::new(send, recv), connection))
     }
 
-    pub(super) async fn send_http(
+    pub(super) async fn open_http(
         &self,
         uri: &IrohEndpointUri,
         spec: HttpRequestSpec,
         connect_timeout: Duration,
         request_timeout: Duration,
-    ) -> Result<HttpResponseData> {
+    ) -> Result<HttpResponseStream> {
         let start = Instant::now();
         let deadline = start + request_timeout;
         let setup = async {
@@ -179,21 +179,15 @@ impl IrohClientDialer {
                     status: 0,
                     message: format!("Iroh HTTP request failed: {err}"),
                 })?;
-            let status = resp.status();
-            let headers = resp.headers().clone();
-            let body = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|err| GatewayError::Http {
-                    status: 0,
-                    message: format!("read Iroh HTTP response body failed: {err}"),
-                })?
-                .to_bytes();
-            Ok::<HttpResponseData, GatewayError>(HttpResponseData {
-                status,
-                headers,
-                body,
+            let (parts, body) = resp.into_parts();
+            let stream = body.into_data_stream().map_err(|err| GatewayError::Http {
+                status: 0,
+                message: format!("read Iroh HTTP response body failed: {err}"),
+            });
+            Ok(HttpResponseStream {
+                status: parts.status,
+                headers: parts.headers,
+                body: Box::pin(stream),
             })
         })
         .await

@@ -35,9 +35,12 @@ required-features = ["host", "client"]
 
 [features]
 default = ["host", "client"]
+control = []
 client = [
+    "control",
     "dep:clap",
     "sdk/ext-cli",
+    "dep:host",
     "host/tui",
     "dep:tokio",
 ]
@@ -49,6 +52,7 @@ host = [
     "dep:rusqlite",
     "dep:rusqlite_migration",
     "sdk/ext-daemon",
+    "dep:host",
     "host/process",
     "dep:tokio",
     "dep:tokio-rusqlite",
@@ -58,7 +62,7 @@ host = [
 
 [dependencies]
 proto.workspace = true
-host.workspace = true
+host = { workspace = true, optional = true }
 sdk = { workspace = true, default-features = false, features = ["client"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -3,6 +3,14 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import type {
+  AnswerRequest,
+  AnswerView,
+  TodoReview,
+  TodoTarget,
+} from '@o-machine/interactive-answers';
+import type {
+  AttachmentPage,
+  AttachmentQuery,
   Bot,
   BotCursor,
   BotDirectoryPage,
@@ -17,6 +25,10 @@ import type {
 
 // Keep the request and its result adjacent. Every entry has a closed Rust variant.
 export type ScreenActions = {
+  interactive_answer: [{ request: AnswerRequest }, AnswerView];
+  review_todo: [{ target: TodoTarget }, TodoReview];
+  confirm_todo: [{ review: TodoReview }, null];
+  attachments: [{ query: AttachmentQuery }, AttachmentPage];
   earlier_messages: [{ before: string | null }, number];
   quote: [{ event_id: string }, Message | null];
   discard_message: [{ message: string }, null];
@@ -36,7 +48,10 @@ export type ScreenActions = {
     { settings: ModelSettings; confirmed: boolean },
   ];
   speech_directory: [{ preferred: string | null }, SpeechDirectory];
-  change_shared_voice: [{ namespace: string; revision: string; voice: string }, SpeechProfile];
+  change_shared_voice: [
+    { namespace: string; revision: string; voice: string; synthesis_speed: number | null },
+    SpeechProfile,
+  ];
   context: [undefined, { usage_percent: number | null; has_compacted_history: boolean }];
 };
 

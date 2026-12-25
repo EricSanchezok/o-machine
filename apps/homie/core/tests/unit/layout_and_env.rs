@@ -164,6 +164,12 @@ fn prune_blob_cache_dir_evicts_oldest_buckets_by_count_and_bytes() -> crate::Tes
 
 #[test]
 fn sanitize_download_filename_strips_traversal_and_infers_mime_extensions() {
+    for extension in ["heic", "heif", "avif"] {
+        assert_eq!(
+            sanitize_download_filename(None, Some(&format!("image/{extension}"))),
+            format!("attachment.{extension}")
+        );
+    }
     assert_eq!(
         sanitize_download_filename(
             Some("../../welding-robot-brief.md"),
@@ -267,4 +273,26 @@ fn native_open_extension_allowlist_and_macos_bundle_guards_block_executables() {
     assert!(is_macos_package_bundle(std::path::Path::new(
         "/tmp/Install.pkg"
     )));
+}
+
+#[test]
+fn pruning_spares_incoming_files_and_legacy_transfers_under_pressure() -> crate::TestResult {
+    let dir = TempDir::new()?;
+    let legacy = dir.path().join("legacy");
+    let evictable = dir.path().join("complete");
+    std::fs::create_dir_all(&legacy)?;
+    std::fs::create_dir_all(&evictable)?;
+    let current = dir.path().join(".homie-abcd.part");
+    let previous = legacy.join(".homie-efgh.part");
+    for path in [&current, &previous, &evictable.join("book.txt")] {
+        std::fs::write(path, b"copy")?;
+    }
+    prune_blob_cache_dir(dir.path(), 0, 0);
+    assert!(!evictable.exists());
+    assert_eq!(std::fs::read(current)?, b"copy");
+    assert_eq!(std::fs::read(&previous)?, b"copy");
+    std::fs::remove_file(previous)?;
+    prune_blob_cache_dir(dir.path(), 0, 0);
+    assert!(!legacy.exists());
+    Ok(())
 }

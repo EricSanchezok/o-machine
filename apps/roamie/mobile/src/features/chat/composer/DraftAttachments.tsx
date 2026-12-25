@@ -5,31 +5,38 @@
 import X from 'lucide-react-native/icons/x';
 import { ScrollView, View } from 'react-native';
 import type { Photo } from '../../../bridge/photo';
-import type { LocalFile } from '../../../bridge/types';
 import { Action } from '../../../design/primitives/Action';
-import { ToggleRow } from '../../../design/primitives/ToggleRow';
 import { useTheme } from '../../../design/Theme';
 import { radius, size, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
-import { fileTypeLabel, formatBytes } from '../../../i18n/locale';
-import { Attachment } from '../media/Attachment';
-import { PhotoTile } from '../media/PhotoTile';
-import type { SelectedPhoto } from '../media/PhotoViewer';
+import { formatBytes } from '../../../i18n/locale';
+import { Attachment } from '../../../media/Attachment';
+import { fileKind, fileTypeLabel } from '../../../media/fileType';
+import { PhotoTile } from '../../../media/PhotoTile';
+import type { SelectedPhoto } from '../../../media/PhotoViewer';
+import type { DraftFile } from './draftFiles';
 
 type Props = {
   generation: string;
-  files: LocalFile[];
+  files: DraftFile[];
   photos: Photo[];
   openPhoto: (selection: SelectedPhoto) => void;
-  quality?: { original: boolean; change: (enabled: boolean) => void };
-  remove: (file: LocalFile) => void;
+  remove: (file: DraftFile) => void;
   disabled: boolean;
 };
 
-export function draftPhotos(files: LocalFile[], generation: string): Photo[] {
-  return files
-    .filter((file) => fileTypeLabel(file.mime) === 'fileImage')
-    .map(({ id, name, mime }) => ({ generation, kind: 'local', id, name, mime }));
+function isPhoto(file: DraftFile) {
+  return fileKind(file.mime) === 'image';
+}
+
+export function draftPhotos(files: DraftFile[], generation: string): Photo[] {
+  return files.filter(isPhoto).map((file) => ({
+    generation,
+    kind: 'position' in file ? 'blob' : 'local',
+    id: 'blobId' in file ? file.blobId : file.id,
+    name: file.name,
+    mime: file.mime,
+  }));
 }
 
 export function DraftAttachments({
@@ -37,80 +44,72 @@ export function DraftAttachments({
   files,
   photos,
   openPhoto,
-  quality,
   remove,
   disabled,
 }: Props) {
   const { t, language } = useLanguage();
   const { colors } = useTheme();
+  const photoFiles = files.filter(isPhoto);
   return (
-    <>
-      <ScrollView
-        horizontal
-        keyboardShouldPersistTaps="handled"
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={{
-          paddingHorizontal: space.small,
-          gap: space.small,
-          alignItems: 'center',
-        }}
-      >
-        {files.map((file) => {
-          const index = photos.findIndex((photo) => photo.id === file.id);
-          const close = (
-            <Action
-              label={t('removeFile', { name: file.name })}
-              onPress={() => remove(file)}
-              disabled={disabled}
-              tone="primary"
-              icon={X}
-              iconOnly
-              insetIcon
-            />
-          );
-          if (index < 0)
-            return (
-              <View key={file.id} style={{ width: size.menu }}>
-                <Attachment
-                  generation={generation}
-                  id={file.id}
-                  kind="local"
-                  compact
-                  name={file.name}
-                  mime={file.mime}
-                  detail={formatBytes(file.bytes, language)}
-                  trailing={close}
-                />
-              </View>
-            );
+    <ScrollView
+      horizontal
+      keyboardShouldPersistTaps="handled"
+      showsHorizontalScrollIndicator={false}
+      contentContainerStyle={{
+        paddingHorizontal: space.small,
+        gap: space.small,
+        alignItems: 'center',
+      }}
+    >
+      {files.map((file) => {
+        const index = photoFiles.indexOf(file);
+        const close = (
+          <Action
+            label={t('removeFile', { name: file.name })}
+            onPress={() => remove(file)}
+            disabled={disabled}
+            tone="primary"
+            icon={X}
+            iconOnly
+            insetIcon
+          />
+        );
+        if (index < 0)
           return (
-            <View
-              key={file.id}
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                borderRadius: radius.medium,
-                backgroundColor: colors.raised,
-              }}
-            >
-              <PhotoTile
-                photo={photos[index]}
-                square={size.thumbnail}
-                open={(origin) => openPhoto({ id: file.id, index, origin })}
+            <View key={file.id} style={{ width: size.menu }}>
+              <Attachment
+                generation={generation}
+                id={'blobId' in file ? file.blobId : file.id}
+                kind={'position' in file ? 'blob' : 'local'}
+                compact
+                name={file.name}
+                mime={file.mime}
+                detail={
+                  'bytes' in file ? formatBytes(file.bytes, language) : t(fileTypeLabel(file.mime))
+                }
+                trailing={close}
               />
-              {close}
             </View>
           );
-        })}
-      </ScrollView>
-      {quality && files.some((file) => file.photo) && (
-        <ToggleRow
-          title={t('original')}
-          checked={quality.original}
-          change={quality.change}
-          disabled={disabled}
-        />
-      )}
-    </>
+        return (
+          <View
+            key={file.id}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              borderRadius: radius.medium,
+              backgroundColor: colors.raised,
+            }}
+          >
+            <PhotoTile
+              photo={photos[index]}
+              square={size.thumbnail}
+              open={(origin) => openPhoto({ id: photos[index].id, index, origin })}
+            />
+            {close}
+          </View>
+        );
+      })}
+    </ScrollView>
   );
 }

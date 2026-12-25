@@ -14,17 +14,22 @@ path = "src/lib.rs"
 test = false
 
 [dependencies]
+om-ext-todo = { path = "../../../extensions/todo", default-features = false, features = ["control"] }
+om-ext-ui = { path = "../../../extensions/ui", default-features = false, features = ["client", "sandbox"] }
 proto = { workspace = true, features = ["verify"] }
 host.workspace = true
 sdk = { workspace = true, features = ["client"] }
 
 bytes.workspace = true
 image.workspace = true
+raster.workspace = true
 infer.workspace = true
 qrcode.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
@@ -33,11 +38,11 @@ ts-rs.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 async-trait.workspace = true
 gateway = { path = "../../../crates/gateway", features = ["server", "client"] }
 kernel = { path = "../../../crates/kernel" }
 storage = { path = "../../../crates/storage" }
-tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 
 [lints]

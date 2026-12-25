@@ -43,7 +43,7 @@ class NotificationReceiver : BroadcastReceiver() {
                         recipients.forEach { recipient ->
                             val owner = coordinator
                             if (owner != null) owner.platformResult(recipient, kind, value)
-                            else consent.save(recipient.copy(phase = "refresh"))
+                            else consent.save(recipient.copy(phase = recipient.coldPhaseAfter(kind)))
                         }
                 }
             } catch (_: Exception) {

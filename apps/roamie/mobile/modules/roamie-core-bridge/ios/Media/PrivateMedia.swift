@@ -3,7 +3,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import Foundation
-import UniformTypeIdentifiers
 import o_machine_roamie_ffi
 
 struct LocalFile: Sendable {
@@ -28,23 +27,26 @@ struct PendingShare: Sendable {
 
 actor PrivateMedia {
     private let imports: URL
-    private let previews: URL
+    private let originals: URL
+    private var activeOriginals = Set<String>()
     private var files: [String: ImportedFile] = [:]
 
     init(caches: URL) throws {
         let directory = try StorageLocation.privateRoot(caches, name: "RoamieAttachments")
         let root = URL(fileURLWithPath: directory, isDirectory: true)
         imports = root.appendingPathComponent("files", isDirectory: true)
-        previews = root.appendingPathComponent("previews", isDirectory: true)
+        originals = root.appendingPathComponent("previews", isDirectory: true)
         let manager = FileManager.default
         let cutoff = Date(timeIntervalSinceNow: -24 * 3600)
-        for folder in [imports, previews] {
+        for folder in [imports, originals] {
             try manager.createDirectory(at: folder, withIntermediateDirectories: true,
                                         attributes: [.posixPermissions: 0o700])
             for item in try manager.contentsOfDirectory(at: folder,
                                                        includingPropertiesForKeys: [.contentModificationDateKey]) {
                 let date = try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                if let date, date < cutoff { try? manager.removeItem(at: item) }
+                if folder == originals || (date ?? .distantPast) < cutoff {
+                    try? manager.removeItem(at: item)
+                }
             }
         }
     }
@@ -56,7 +58,8 @@ actor PrivateMedia {
         try batch.contents.validate(in: batch.directory, now: Date())
         var received: [LocalFile] = []
         do {
-            for file in batch.contents.files {
+            for imported in batch.contents.files {
+                let file = try identifyImage(imported, in: batch.directory)
                 try FileManager.default.moveItem(at: file.location(in: batch.directory), to: file.location(in: imports))
                 let id = localIdentifier()
                 files[id] = file
@@ -67,6 +70,24 @@ actor PrivateMedia {
             received.forEach { release($0.id) }
             throw error
         }
+    }
+
+    // The share extension does not link the core. Reconcile picker hints
+    // in the containing app before publishing any selection to the draft.
+    private func identifyImage(_ file: ImportedFile, in directory: URL) throws -> ImportedFile {
+        var mime = file.mime.lowercased()
+        var canOptimizeUpload = false
+        if mime.hasPrefix("image/") || mime == "application/octet-stream" {
+            let input = try ImportedFile.openRegular(file.location(in: directory), limit: file.bytes)
+            defer { try? input.close() }
+            if let prefix = try input.read(upToCount: 32), let detected = detectImageType(prefix: prefix) {
+                mime = detected.mime
+                canOptimizeUpload = detected.canOptimizeUpload
+            }
+        }
+        let requested = file.requestedPhotoOptimization ?? file.photo
+        return ImportedFile(key: file.key, name: file.name, mime: mime, bytes: file.bytes,
+                            photo: requested && canOptimizeUpload)
     }
 
     func claimShare() throws -> PendingShare? {
@@ -90,14 +111,29 @@ actor PrivateMedia {
         return data
     }
 
-    func thumbnail(_ id: String) async throws -> Data? {
-        guard let file = files[id], file.bytes <= 8 * 1024 * 1024, file.mime.hasPrefix("image/") else {
-            return nil
+    func thumbnail(session: SessionHandle, kind: String, id: String, policy: String?) async throws -> Data? {
+        switch kind {
+        case "local":
+            guard let file = files[id], file.bytes <= PhotoDecoder.maxLocalPhotoBytes, file.mime.hasPrefix("image/") else {
+                return nil
+            }
+            return try await photoThumbnail(bytes: read(file))
+        case "blob":
+            guard policy == "allowOriginal" || policy == "derived" else {
+                return try await session.cachedPhotoThumbnail(blobId: id)
+            }
+            let token = MediaCancellation()
+            return try await withTaskCancellationHandler {
+                if policy == "derived" {
+                    return try await session.derivedPhotoThumbnail(blobId: id, cancellation: token)
+                }
+                return try await session.visiblePhotoThumbnail(blobId: id, cancellation: token)
+            } onCancel: { token.cancel() }
+        default: return nil
         }
-        return try await photoThumbnail(bytes: read(file))
     }
 
-    func stage(_ ids: [String], revision: String, original: Bool) async throws -> [StagedAttachment] {
+    func stage(_ ids: [String], revision: String, original: Bool = false) async throws -> [StagedAttachment] {
         guard ids.count <= ImportedFile.maximumCount, ids.count == Set(ids).count else {
             throw HostFailure.invalidAttachment
         }
@@ -116,15 +152,16 @@ actor PrivateMedia {
         return staged
     }
 
-    func submit(_ ids: [String], revision: String, original: Bool,
-                session: SessionHandle, bot: String?) async throws {
-        let media = try await stage(ids, revision: revision, original: original)
+    func submit(_ ids: [String], revision: String,
+                session: SessionHandle, bot: String?, references: String) async throws {
+        let media = try await stage(ids, revision: revision)
         if let bot {
+            guard references == "[]" else { throw HostFailure.invalidAttachment }
             let uploads = try await upload(media, to: session)
             try Task.checkCancellation()
             _ = try await session.sendBotComposition(botId: bot, revision: revision, uploads: uploads)
         } else {
-            _ = try await session.enqueueComposition(revision: revision, media: media)
+            _ = try await session.enqueueComposition(revision: revision, media: media, referencesJson: references)
         }
     }
 
@@ -161,82 +198,66 @@ actor PrivateMedia {
         return uploads
     }
 
-    static func previewExtension(mime: String, name: String? = nil) throws -> String {
-        let normalized = mime.split(separator: ";", maxSplits: 1).first
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
-        guard !normalized.isEmpty, let type = UTType(mimeType: normalized),
-              !type.conforms(to: .executable), !type.conforms(to: .application) else {
+    /// Only the short-lived working copies belong here. Local drafts live under imports.
+    func sweepTemporary() {
+        let manager = FileManager.default
+        guard let items = try? manager.contentsOfDirectory(at: originals, includingPropertiesForKeys: nil) else { return }
+        for item in items where !activeOriginals.contains(item.lastPathComponent) {
+            try? manager.removeItem(at: item)
+        }
+    }
+
+    private func discardOriginal(_ directory: URL) {
+        activeOriginals.remove(directory.lastPathComponent)
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// Protect the whole directory before suspending to receive bytes. A foreground sweep
+    /// must spare partial writes and open viewers without keeping abandoned plaintext.
+    func makeOriginal(name: String, mime: String, requireImage: Bool = false,
+                      write: @Sendable (URL) async throws -> Void) async throws -> OriginalFile {
+        let label = ImportedFile.label(name)
+        guard let export = fileExport(mime: mime, label: label), !requireImage || export == .inspectImage else {
             throw HostFailure.invalidAttachment
         }
-        if let ext = type.preferredFilenameExtension {
-            guard !ext.isEmpty, ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
-                throw HostFailure.invalidAttachment
-            }
-            return ext
-        }
-        guard type == .data else { throw HostFailure.invalidAttachment }
-        return fallbackExtension(from: name)
-    }
-
-    private static func fallbackExtension(from name: String?) -> String {
-        guard let name else { return "bin" }
-        let label = ImportedFile.label(name)
-        let candidate = URL(fileURLWithPath: label).pathExtension.lowercased()
-        guard !candidate.isEmpty, candidate.count <= 10,
-              candidate.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
-            return "bin"
-        }
-        if let hinted = UTType(filenameExtension: candidate),
-           hinted.conforms(to: .executable) || hinted.conforms(to: .application) ||
-           hinted.conforms(to: .script) || hinted.conforms(to: .bundle) ||
-           hinted.conforms(to: .package) {
-            return "bin"
-        }
-        return candidate
-    }
-
-    func photo(session: SessionHandle, kind: String, id: String, mime: String) async throws -> PreviewPhoto {
-        let file = try await preview(session: session, kind: kind, id: id, mime: mime)
+        let directory = originals.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        activeOriginals.insert(directory.lastPathComponent)
         do {
-            let image = try PreviewPhoto(file: file)
-            guard let actual = UTType(filenameExtension: file.pathExtension),
-                  actual == image.type else { throw HostFailure.invalidAttachment }
-            return image
+            let staged = directory.appendingPathComponent(".partial")
+            try await write(staged)
+            try Task.checkCancellation()
+            return try await OriginalFile(staged: staged, label: label, export: export, requireImage: requireImage) { [self] in
+                Task { await discardOriginal(directory) }
+            }
         } catch {
-            try? FileManager.default.removeItem(at: file)
+            discardOriginal(directory)
             throw error
         }
     }
 
-    func preview(session: SessionHandle, kind: String, id: String, mime: String,
-                 name: String? = nil) async throws -> URL {
-        let file = files[id]
-        guard let sourceType = kind == "local" ? file?.mime : mime else {
-            throw HostFailure.invalidAttachment
-        }
-        let ext = try Self.previewExtension(mime: sourceType, name: kind == "local" ? file?.name : name)
-        let destination = previews.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
-        do {
-            switch kind {
-            case "local":
-                guard let file else { throw HostFailure.invalidAttachment }
-                try file.validate(in: imports)
-                try FileManager.default.copyItem(at: file.location(in: imports), to: destination)
-            case "blob":
+    func original(session: SessionHandle, kind: String, id: String, mime: String,
+                  name: String, requireImage: Bool = false) async throws -> OriginalFile {
+        switch kind {
+        case "local":
+            guard let file = files[id] else { throw HostFailure.invalidAttachment }
+            let folder = imports
+            return try await makeOriginal(name: file.name, mime: file.mime, requireImage: requireImage) { target in
+                try file.validate(in: folder)
+                try FileManager.default.copyItem(at: file.location(in: folder), to: target)
+            }
+        case "blob":
+            return try await makeOriginal(name: name, mime: mime, requireImage: requireImage) { target in
                 let token = MediaCancellation()
-                let writer = try PreviewWriter(destination: destination)
+                let writer = try OriginalWriter(destination: target)
                 defer { writer.discard() }
                 try await withTaskCancellationHandler {
-                    try await session.streamPreview(blobId: id, writer: writer, cancellation: token)
+                    try await session.streamViewerOriginal(blobId: id, writer: writer, cancellation: token)
                 } onCancel: { token.cancel() }
-                try Task.checkCancellation()
                 try writer.finish()
-            default: throw HostFailure.invalidAttachment
             }
-            return destination
-        } catch {
-            try? FileManager.default.removeItem(at: destination)
-            throw error
+        default: throw HostFailure.invalidAttachment
         }
     }
 }

@@ -34,6 +34,65 @@ pub const PATH_IDENTITY: &str = "/v1/identity";
 /// Single-use pairing ticket redemption endpoint (`POST`).
 pub const PATH_PAIR_REDEEM: &str = "/v1/pair/redeem";
 
+/// The two negotiated still-image renditions. Originals retain the normal blob path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlobPreview {
+    /// Compact grid and timeline image.
+    Thumbnail,
+    /// Fitted viewer image.
+    Viewer,
+}
+
+impl BlobPreview {
+    /// Longest decoded edge, in pixels.
+    #[must_use]
+    pub const fn max_edge(self) -> u32 {
+        match self {
+            Self::Thumbnail => 384,
+            Self::Viewer => 1280,
+        }
+    }
+
+    /// Upper bound on encoded response bytes before allocation.
+    #[must_use]
+    pub const fn max_bytes(self) -> usize {
+        match self {
+            Self::Thumbnail => 640 * 1024,
+            Self::Viewer => 6 * 1024 * 1024,
+        }
+    }
+
+    /// Parse a case-sensitive path component from a preview request.
+    #[must_use]
+    pub fn from_path(value: &str) -> Option<Self> {
+        [Self::Thumbnail, Self::Viewer]
+            .into_iter()
+            .find(|size| size.as_str() == value)
+    }
+
+    /// Versioned cache and path component.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Thumbnail => "thumbnail",
+            Self::Viewer => "viewer",
+        }
+    }
+}
+
+/// Advertised on the authenticated original HEAD response.
+pub const HEADER_BLOB_PREVIEW_VERSION: &str = "x-blob-previews";
+/// Original name for the preview capability version header.
+pub use HEADER_BLOB_PREVIEW_VERSION as HEADER_BLOB_PREVIEWS;
+/// Original address bound to a derivative.
+pub const HEADER_BLOB_SOURCE: &str = "x-blob-source";
+/// Size class bound to the derivative.
+pub const HEADER_BLOB_PREVIEW_SIZE: &str = "x-blob-preview";
+/// Original name for the response size class header.
+pub use HEADER_BLOB_PREVIEW_SIZE as HEADER_BLOB_PREVIEW;
+/// Rendition encoding and size contract.
+pub const BLOB_PREVIEW_VERSION: &str = "v1";
+
 /// Default human-readable JSON WebSocket subprotocol identifier.
 pub const SUBPROTOCOL_JSON: &str = "o-machine.v1";
 /// Gzip-compressed binary JSON WebSocket subprotocol identifier.
@@ -54,6 +113,8 @@ pub const HEADER_MACHINE_ID: &str = "x-o-machine-id";
 /// Response header advertising the monotonically increasing version number of the server's active
 /// [`proto::identity::SignedIdentityProfile`] as a zero-RTT cache-invalidation hint.
 pub const HEADER_PROFILE_VERSION: &str = "x-o-machine-profile-version";
+/// Comma-separated supported v1 presentation formats on Data, Signal and Control requests.
+pub const HEADER_PRESENTATION_FORMATS: &str = "x-o-machine-presentation-v1";
 
 /// Parsed result of inspecting client `Sec-WebSocket-Protocol` offer headers.
 #[derive(Clone, PartialEq, Eq)]

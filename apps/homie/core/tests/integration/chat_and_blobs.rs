@@ -37,7 +37,7 @@ fn assert_uploaded_png_attachment(parts: &[ChatPart]) -> TestResult {
             name,
             presigned_url,
         } => Some((blob_id, mime, name, presigned_url)),
-        ChatPart::Text { .. } => None,
+        ChatPart::Text { .. } | ChatPart::Presentation { .. } => None,
     });
     let (blob_id, mime, name, presigned_url) =
         attachment.ok_or("expected uploaded PNG attachment part")?;
@@ -412,8 +412,7 @@ async fn panel_bubble_suppression_preserves_animations_and_uploads_utf8_docx() -
 }
 
 #[tokio::test]
-async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_retry() -> TestResult
-{
+async fn staged_upload_checks_paths_send_gate_and_cancellation() -> TestResult {
     let rig = HomieTestRig::start().await?;
     let (dir, runtime, mut rx) = rig.pair_fresh_homie("staged-upload-mac").await?;
 
@@ -422,6 +421,7 @@ async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_re
     fs::write(&secret_file, b"super-secret-material")?;
     let err = runtime
         .stage_blob_uploads(&BlobStageUploadsInput {
+            session: None,
             paths: vec![secret_file.display().to_string()],
         })
         .await
@@ -459,6 +459,9 @@ async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_re
     let snap = runtime.blob_upload_snapshot();
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].stage, BlobUploadStage::Ready);
+    assert_eq!(snap[0].session, runtime.machine_snapshot().session);
+    assert!(runtime.retry_blob_upload(&ids[0]).is_err());
+    assert_eq!(runtime.blob_upload_snapshot(), snap);
     assert!((snap[0].progress - 1.0).abs() < f32::EPSILON);
     assert!(
         snap[0]
@@ -471,13 +474,14 @@ async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_re
     runtime.cancel_blob_upload(&ids[0]);
     assert!(runtime.blob_upload_snapshot().is_empty());
 
-    // 4. Retry in place recovers a failed upload once the file exists again.
+    // 4. A path removed before validation never enters the queue.
     let retry_file = dir.path().join("retry-demo.txt");
     fs::write(&retry_file, b"retry payload")?;
     runtime.approve_attachment_paths([retry_file.clone()]);
     fs::remove_file(&retry_file)?;
     let staged_missing = runtime
         .stage_blob_uploads(&BlobStageUploadsInput {
+            session: None,
             paths: vec![retry_file.display().to_string()],
         })
         .await;
@@ -487,25 +491,47 @@ async fn staged_upload_rejects_unapproved_paths_enforces_send_gate_cancel_and_re
         Err(HomieError::InvalidArgument(_))
     ));
 
-    // Re-create file, stage, then verify retry_blob_upload preserves upload_id and reaches Ready.
-    fs::write(&retry_file, b"retry payload restored")?;
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_keeps_the_failed_upload_id_and_reads_the_current_file_size() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (dir, runtime, mut rx) = rig.pair_fresh_homie("retry-upload").await?;
+    let retry_file = dir.path().join("retry-demo.txt");
+    fs::File::create(&retry_file)?
+        .set_len(u64::try_from(proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)? + 1)?;
     runtime.approve_attachment_paths([retry_file.clone()]);
-    let retry_ids =
-        stage_and_wait_ready(&runtime, &mut rx, vec![retry_file.display().to_string()]).await?;
-    // Drain any pre-retry Ready events buffered in `rx` so wait_for_event only matches the retry.
-    while rx.try_recv().is_ok() {}
-    let retried = runtime.retry_blob_upload(&retry_ids[0])?;
-    assert_eq!(retried.upload_id, retry_ids[0]);
+    let failed = runtime
+        .stage_blob_uploads(&BlobStageUploadsInput {
+            session: runtime.machine_snapshot().session,
+            paths: vec![retry_file.display().to_string()],
+        })
+        .await?;
+    assert_eq!(failed[0].stage, BlobUploadStage::Failed);
+    assert_eq!(failed[0].session, None);
+    let restored = b"retry payload restored";
+    fs::write(&retry_file, restored)?;
+    let retried = runtime.retry_blob_upload(&failed[0].upload_id)?;
+    assert_eq!(retried.upload_id, failed[0].upload_id);
+    assert_eq!(retried.stage, BlobUploadStage::Preparing);
+    assert!(runtime.retry_blob_upload(&retried.upload_id).is_err());
     wait_for_event(&mut rx, "retried upload ready", |ev| {
         matches!(
             ev,
             HomieEvent::BlobUploadsChanged(items)
                 if items
                     .iter()
-                    .any(|it| it.upload_id == retry_ids[0] && it.stage == BlobUploadStage::Ready)
+                    .any(|it| it.upload_id == retried.upload_id && it.stage == BlobUploadStage::Ready)
         )
     })
     .await?;
+    let ready = runtime.blob_upload_snapshot();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].original_bytes, u64::try_from(restored.len())?);
+    assert_eq!(ready[0].uploaded_bytes, Some(ready[0].original_bytes));
+    assert_eq!(ready[0].session, runtime.machine_snapshot().session);
 
     runtime.shutdown().await;
     Ok(())
@@ -528,6 +554,7 @@ async fn blob_presign_mints_caches_refreshes_and_rejects_malformed_id() -> TestR
 
     let first = runtime
         .presign_blob(&BlobPresignInput {
+            session: None,
             previous_local_handle: None,
             blob_id: receipt.id.as_str().to_owned(),
             force_refresh: false,
@@ -549,6 +576,7 @@ async fn blob_presign_mints_caches_refreshes_and_rejects_malformed_id() -> TestR
     // Without `force_refresh`, cache returns the same live presigned URL without re-minting.
     let cached = runtime
         .presign_blob(&BlobPresignInput {
+            session: None,
             previous_local_handle: None,
             blob_id: receipt.id.as_str().to_owned(),
             force_refresh: false,
@@ -557,9 +585,14 @@ async fn blob_presign_mints_caches_refreshes_and_rejects_malformed_id() -> TestR
     assert_eq!(cached.presigned_url, first.presigned_url);
     assert_eq!(cached.expires_at_ms, first.expires_at_ms);
 
+    // Advance past the current millisecond so the deterministic Ed25519 ticket
+    // (`expires_at_ms`) cannot collide with `first` on fast hosts.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
     // With `force_refresh: true`, server mints a brand-new ticket.
     let refreshed = runtime
         .presign_blob(&BlobPresignInput {
+            session: None,
             previous_local_handle: None,
             blob_id: receipt.id.as_str().to_owned(),
             force_refresh: true,
@@ -570,6 +603,7 @@ async fn blob_presign_mints_caches_refreshes_and_rejects_malformed_id() -> TestR
 
     let err = runtime
         .presign_blob(&BlobPresignInput {
+            session: None,
             previous_local_handle: None,
             blob_id: "../invalid/blob id".to_owned(),
             force_refresh: false,
@@ -601,6 +635,7 @@ async fn blob_read_text_handles_utf8_bom_empty_and_multibyte_truncation() -> Tes
 
     let full = runtime
         .read_blob_text(&BlobReadTextInput {
+            session: None,
             blob_id: md_receipt.id.as_str().to_owned(),
             max_bytes: None,
         })
@@ -612,6 +647,7 @@ async fn blob_read_text_handles_utf8_bom_empty_and_multibyte_truncation() -> Tes
     // "# 焊" = 2 ASCII bytes + 3 UTF-8 bytes; requesting 4 bytes cuts right inside '焊'.
     let partial = runtime
         .read_blob_text(&BlobReadTextInput {
+            session: None,
             blob_id: md_receipt.id.as_str().to_owned(),
             max_bytes: Some(4),
         })
@@ -630,6 +666,7 @@ async fn blob_read_text_handles_utf8_bom_empty_and_multibyte_truncation() -> Tes
         .await?;
     let bom_out = runtime
         .read_blob_text(&BlobReadTextInput {
+            session: None,
             blob_id: bom_receipt.id.as_str().to_owned(),
             max_bytes: None,
         })
@@ -646,6 +683,7 @@ async fn blob_read_text_handles_utf8_bom_empty_and_multibyte_truncation() -> Tes
         .await?;
     let empty_out = runtime
         .read_blob_text(&BlobReadTextInput {
+            session: None,
             blob_id: empty_receipt.id.as_str().to_owned(),
             max_bytes: None,
         })
@@ -663,17 +701,9 @@ async fn blob_download_dedup_and_native_cache_work_end_to_end() -> TestResult {
     let rig = HomieTestRig::start().await?;
     let (dir, runtime, _rx) = rig.pair_fresh_homie("blob-dl-mac").await?;
 
-    // Unapproved path, filesystem root, and Homie's own data directory must all be rejected.
+    // Filesystem root and Homie's own data directory must both be rejected even when approved.
     let external_dl_dir = tempfile::TempDir::new()?;
     let downloads_dir = external_dl_dir.path().join("my-downloads");
-    let unapproved_err = runtime
-        .patch_settings(&SettingsPatchInput {
-            download_dir: Some(downloads_dir.display().to_string()),
-            ..SettingsPatchInput::default()
-        })
-        .err()
-        .ok_or("expected unapproved download_dir to fail")?;
-    assert!(matches!(unapproved_err, HomieError::InvalidArgument(_)));
 
     runtime.approve_download_directory(std::path::Path::new("/"));
     let root_err = runtime
@@ -714,48 +744,46 @@ async fn blob_download_dedup_and_native_cache_work_end_to_end() -> TestResult {
         ))
         .await?;
 
-    let first_dl = runtime
-        .download_blob(&BlobDownloadInput {
-            blob_id: md_receipt.id.as_str().to_owned(),
-            suggested_name: Some("welding-robot-brief.md".to_owned()),
-            mime: Some("text/markdown".to_owned()),
-        })
-        .await?;
+    let download = BlobDownloadInput {
+        session: None,
+        blob_id: md_receipt.id.to_string(),
+        suggested_name: Some("welding-robot-brief.md".to_owned()),
+        mime: Some("text/markdown".to_owned()),
+    };
+    let first_dl = runtime.download_blob(&download).await?;
     assert_eq!(first_dl.file_name, "welding-robot-brief.md");
     assert_eq!(first_dl.byte_len, u64::try_from(markdown.len())?);
     assert_eq!(fs::read_to_string(&first_dl.saved_path)?, markdown);
-
-    let second_dl = runtime
-        .download_blob(&BlobDownloadInput {
-            blob_id: md_receipt.id.as_str().to_owned(),
-            suggested_name: Some("welding-robot-brief.md".to_owned()),
-            mime: Some("text/markdown".to_owned()),
-        })
-        .await?;
+    let second_dl = runtime.download_blob(&download).await?;
     assert_eq!(second_dl.file_name, "welding-robot-brief (1).md");
     assert_ne!(second_dl.saved_path, first_dl.saved_path);
     assert_eq!(fs::read_to_string(&second_dl.saved_path)?, markdown);
 
-    let first_open = runtime
-        .prepare_native_blob_file(&BlobOpenNativeInput {
-            blob_id: md_receipt.id.as_str().to_owned(),
-            suggested_name: Some("welding-robot-brief.md".to_owned()),
-            mime: Some("text/markdown".to_owned()),
-        })
-        .await?;
+    let mut open = BlobOpenNativeInput {
+        session: None,
+        blob_id: download.blob_id,
+        suggested_name: download.suggested_name,
+        mime: download.mime,
+    };
+    let first_open = runtime.prepare_native_blob_file(&open).await?;
     assert_eq!(fs::read_to_string(&first_open.opened_path)?, markdown);
-
-    let second_open = runtime
-        .prepare_native_blob_file(&BlobOpenNativeInput {
-            blob_id: md_receipt.id.as_str().to_owned(),
-            suggested_name: Some("welding-robot-brief.md".to_owned()),
-            mime: Some("text/markdown".to_owned()),
-        })
-        .await?;
+    fs::write(&first_open.opened_path, vec![b'x'; markdown.len()])?;
+    let second_open = runtime.prepare_native_blob_file(&open).await?;
     assert_eq!(second_open.opened_path, first_open.opened_path);
+    assert_eq!(fs::read_to_string(&second_open.opened_path)?, markdown);
+    open.session = Some("retired".into());
+    assert!(runtime.prepare_native_blob_file(&open).await.is_err());
 
-    assert!(runtime.is_allowed_reveal_path(std::path::Path::new(&first_dl.saved_path)));
-    assert!(runtime.is_allowed_reveal_path(std::path::Path::new(&first_open.opened_path)));
+    assert!(
+        runtime
+            .validate_reveal_path(std::path::Path::new(&first_dl.saved_path))
+            .is_ok()
+    );
+    assert!(
+        runtime
+            .validate_reveal_path(std::path::Path::new(&first_open.opened_path))
+            .is_ok()
+    );
     assert!(runtime.is_exact_allowed_reveal_root(&std::fs::canonicalize(&downloads_dir)?));
     assert!(!runtime.is_exact_allowed_reveal_root(std::path::Path::new(&first_dl.saved_path)));
 
@@ -885,5 +913,83 @@ async fn wait_for_idle_celebrate(
     if let HomieEvent::AvatarChanged(intent) = celebrate {
         assert_ne!(intent.phase, AvatarPhase::Thinking);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_cache_hits_refresh_recency_and_bound_each_named_copy() -> TestResult {
+    let rig = HomieTestRig::start().await?;
+    let (_dir, runtime, _rx) = rig.pair_fresh_homie("native").await?;
+    let receipt = rig
+        .admin_client()?
+        .blobs()
+        .upload(BlobData::new("text/plain", None, b"memo".to_vec()))
+        .await?;
+    let mut open = BlobOpenNativeInput {
+        session: None,
+        blob_id: receipt.id.to_string(),
+        suggested_name: Some("first.txt".into()),
+        mime: None,
+    };
+    let (first, second) = tokio::try_join!(
+        runtime.prepare_native_blob_file(&open),
+        runtime.prepare_native_blob_file(&open),
+    )?;
+    assert_eq!(first.opened_path, second.opened_path);
+    assert_eq!(fs::read(&first.opened_path)?, b"memo");
+    let path = std::path::Path::new(&second.opened_path);
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+    fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(old)?;
+    let (left, right) = tokio::try_join!(
+        runtime.prepare_native_blob_file(&open),
+        runtime.prepare_native_blob_file(&open)
+    )?;
+    assert_eq!(left.opened_path, right.opened_path);
+    assert!(fs::metadata(path)?.modified()? > old);
+
+    open.suggested_name = Some("other.txt".into());
+    let other = runtime.prepare_native_blob_file(&open).await?;
+    assert_ne!(
+        path.parent(),
+        std::path::Path::new(&other.opened_path).parent()
+    );
+    runtime.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_staging_queue_never_evicts_files_from_another_unsent_draft() -> TestResult {
+    use o_machine_homie_core::{HomieLayout, HomieRuntime};
+    let dir = tempfile::tempdir()?;
+    let runtime = HomieRuntime::with_options(HomieLayout::new(dir.path()), None, None);
+    let paths = (0..130)
+        .map(|i| dir.path().join(format!("note-{i}.txt")))
+        .collect::<Vec<_>>();
+    for path in &paths {
+        fs::write(path, b"draft")?;
+    }
+    runtime.approve_attachment_paths(paths.clone());
+    let stage = |range: std::ops::Range<usize>| BlobStageUploadsInput {
+        session: None,
+        paths: paths[range]
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+    };
+    let first = runtime.stage_blob_uploads(&stage(0..127)).await?;
+    let overflow = runtime.stage_blob_uploads(&stage(127..129)).await;
+    assert!(matches!(overflow, Err(HomieError::InvalidArgument(_))));
+    assert_eq!(runtime.blob_upload_snapshot().len(), first.len());
+    assert!(runtime.stage_blob_uploads(&stage(127..128)).await.is_ok());
+    assert!(runtime.stage_blob_uploads(&stage(128..129)).await.is_err());
+    let full = runtime.blob_upload_snapshot();
+    assert_eq!(full.len(), 128);
+    assert_eq!(full[0].upload_id, first[0].upload_id);
+    runtime.cancel_blob_upload(&first[0].upload_id);
+    assert!(runtime.stage_blob_uploads(&stage(129..130)).await.is_ok());
+    runtime.shutdown().await;
     Ok(())
 }

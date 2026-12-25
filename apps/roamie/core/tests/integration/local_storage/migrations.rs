@@ -35,7 +35,7 @@ fn upgrade_captures_uncheckpointed_writes_once() -> TestResult {
     LocalStore::open(&directories)?.verify_integrity()?;
     assert_eq!(
         writer.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?,
-        7
+        9
     );
     let backups: Vec<_> = fs::read_dir(path.parent().ok_or("parent")?)?
         .collect::<Result<Vec<_>, _>>()?
@@ -359,5 +359,25 @@ fn verify_mobile_upgrade(version: i64) -> TestResult {
             .get::<_, i64>(0))?,
         2
     );
+    Ok(())
+}
+
+#[test]
+fn a_current_database_without_the_attachment_index_is_rejected_at_open() -> TestResult {
+    for table in [
+        "attachment_sources",
+        "message_attachments",
+        "attachment_backfill",
+    ] {
+        let root = tempfile::tempdir()?;
+        let directories = layout(root.path())?;
+        drop(LocalStore::open(&directories)?);
+        let db = Connection::open(database_path(root.path()))?;
+        db.execute_batch(&format!("DROP TABLE {table}"))?;
+        assert!(
+            matches!(LocalStore::open(&directories), Err(StorageError::Corrupt)),
+            "{table}"
+        );
+    }
     Ok(())
 }

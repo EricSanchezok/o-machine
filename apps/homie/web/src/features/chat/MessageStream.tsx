@@ -2,8 +2,10 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   Fragment,
   type ReactNode,
+  type Ref,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -41,6 +43,7 @@ import {
 } from '@/design/motion';
 import { ScrollArea } from '@/design/primitives';
 import { formatMessageOrigin, UserMessageContent } from '@/design/UserMessageContent';
+import { MessageAnswer } from '@/features/answers/MessageAnswer';
 
 const MAX_QUOTE_PREVIEW_CHARS = 44;
 
@@ -361,7 +364,7 @@ function AssistantMessageBubble({
   for (const part of parts) {
     if (part.type === 'attachment') {
       attachments.push(part);
-    } else if (part.text.length > 0) {
+    } else if (part.type === 'text' && part.text.length > 0) {
       texts.push(part.text);
     }
   }
@@ -490,6 +493,7 @@ function MessageItem({
           />
         </div>
 
+        <MessageAnswer message={message} />
         {message.delivery.state === 'failed' ? (
           <div className="inline-flex max-w-[80%] items-center gap-1 pr-1 text-2xs text-err">
             <WarningIcon className="h-3 w-3 shrink-0" />
@@ -558,6 +562,7 @@ function MessageItem({
         ) : null}
       </div>
 
+      <MessageAnswer message={message} />
       {message.interrupted ? (
         <span className="mt-1 block pl-1 text-2xs text-muted select-none">已中止</span>
       ) : null}
@@ -605,13 +610,18 @@ function TypingDotsBubble({
   );
 }
 
+export interface MessageStreamHandle {
+  locate: (eventId: number) => boolean;
+}
+
 export interface MessageStreamProps {
+  ref?: Ref<MessageStreamHandle>;
   onReply: (target: ChatReplyTarget) => void;
 }
 
-export function MessageStream({ onReply }: MessageStreamProps) {
+export function MessageStream({ onReply, ref }: MessageStreamProps) {
   const hydrated = useHomieStore((s) => s.hydrated);
-  const panelOpen = useHomieStore((s) => s.panelOpen);
+  const panelFrontmost = useHomieStore((s) => s.panelFrontmost);
   const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const messages = useHomieStore((s) => s.chat.messages);
   const activity = useHomieStore((s) => s.chat.activity);
@@ -641,7 +651,7 @@ export function MessageStream({ onReply }: MessageStreamProps) {
     return map;
   }, [messages]);
 
-  const liveVisible = hydrated && panelOpen;
+  const liveVisible = hydrated && panelFrontmost;
   if (prevMachineRef.current !== activeMachine) {
     prevMachineRef.current = activeMachine;
     settledIdsRef.current = new Set(messages.map((m) => m.id));
@@ -674,9 +684,9 @@ export function MessageStream({ onReply }: MessageStreamProps) {
 
   const handleJumpTo = useCallback((eventId: number) => {
     const container = viewportRef.current;
-    if (!container) return;
+    if (!container) return false;
     const targetEl = container.querySelector<HTMLElement>(`[data-event-id="${eventId}"]`);
-    if (!targetEl) return;
+    if (!targetEl) return false;
     targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
     setHighlightedEventId(null);
     requestAnimationFrame(() => {
@@ -689,7 +699,10 @@ export function MessageStream({ onReply }: MessageStreamProps) {
       highlightTimerRef.current = null;
       setHighlightedEventId(null);
     }, 1300);
+    return true;
   }, []);
+
+  useImperativeHandle(ref, () => ({ locate: handleJumpTo }), [handleJumpTo]);
 
   const handleCancelSingleTurn = useCallback(
     (turnId: number) => {

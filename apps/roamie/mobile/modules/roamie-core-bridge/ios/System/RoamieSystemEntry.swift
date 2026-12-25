@@ -52,7 +52,7 @@ public final class RoamieSystemEntry: NSObject, UNUserNotificationCenterDelegate
     ) async -> UNNotificationPresentationOptions {
         guard let hint = NotificationHint.read(notification.request.content.userInfo) else { return [] }
         if await notifications?.confirmIfVisible(hint) == true { return [] }
-        return [.banner, .list, .sound]
+        return NotificationHint.isVerification(hint) ? [.banner, .list] : [.banner, .list, .sound]
     }
 
     public nonisolated func userNotificationCenter(

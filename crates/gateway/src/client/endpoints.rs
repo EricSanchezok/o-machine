@@ -202,14 +202,16 @@ impl EndpointPool {
             }
             Ok(Err(err)) => {
                 if self.len() > 1 {
-                    self.probe_and_select(Some(expected), probe_timeout).await
+                    self.probe_and_select(Some(expected), probe_timeout, None)
+                        .await
                 } else {
                     Err(err)
                 }
             }
             Err(_) => {
                 if self.len() > 1 {
-                    self.probe_and_select(Some(expected), probe_timeout).await
+                    self.probe_and_select(Some(expected), probe_timeout, None)
+                        .await
                 } else {
                     Err(GatewayError::Timeout(format!(
                         "endpoint identity verification probe timed out for '{active}'"
@@ -225,8 +227,10 @@ impl EndpointPool {
         &self,
         expected_machine_id: Option<&MachineId>,
         probe_timeout: Duration,
+        exclude: Option<&str>,
     ) -> Result<String> {
-        let candidates = self.endpoints_snapshot();
+        let mut candidates = self.endpoints_snapshot();
+        candidates.retain(|endpoint| Some(endpoint.as_str()) != exclude);
         if candidates.is_empty() {
             return Err(GatewayError::InvalidArgument(
                 "endpoint pool has no configured endpoints".to_owned(),
@@ -312,7 +316,7 @@ async fn probe_single_endpoint(
     expected_machine_id: Option<&MachineId>,
 ) -> Result<()> {
     let resp = transport
-        .send_http(endpoint, HttpRequestSpec::get(PATH_HEALTHZ))
+        .send_handshake(endpoint, HttpRequestSpec::get(PATH_HEALTHZ))
         .await?;
     if !resp.status.is_success() {
         return Err(GatewayError::Http {

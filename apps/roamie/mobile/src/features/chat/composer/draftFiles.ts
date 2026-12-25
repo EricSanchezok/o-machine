@@ -2,14 +2,22 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import type { LocalFile } from '../../../bridge/types';
+import type { AttachmentPosition, LibraryItem, LocalFile } from '../../../bridge/types';
 
-export type FileSelection = { files: LocalFile[]; hasUnsentFiles: boolean };
+type ExistingFile = {
+  id: string;
+  blobId: string;
+  name: string;
+  mime: string;
+  position: AttachmentPosition;
+};
+export type DraftFile = LocalFile | ExistingFile;
+export type FileSelection = { files: DraftFile[]; hasUnsentFiles: boolean };
 
 // A selection belongs to one editor. Keep its private files alive while the
 // confirmed delivery is waiting for a draft save, an upload or a receipt.
 export class DraftFiles {
-  private selected: LocalFile[] = [];
+  private selected: DraftFile[] = [];
   private sending = false;
   private attached = false;
 
@@ -30,19 +38,37 @@ export class DraftFiles {
     return !this.sending && this.selected.length > 0;
   }
 
+  attach(item: LibraryItem, name: string) {
+    if (!this.attached || this.sending) return false;
+    const { blob, position } = item;
+    const id = `history/${position.event_id}/${position.part_index}`;
+    if (this.selected.some((file) => file.id === id)) return true;
+    if (this.selected.length >= 8) return false;
+    this.selected = this.selected.concat({
+      id,
+      blobId: blob.blob_id,
+      mime: blob.mime,
+      name,
+      position,
+    });
+    this.publish();
+    return true;
+  }
+
   add(files: LocalFile[]) {
-    if (!this.attached || this.sending) {
+    if (!this.attached || this.sending || this.selected.length + files.length > 8) {
       for (const file of files) this.release(file.id);
-      return;
+      return false;
     }
     this.selected = this.selected.concat(files);
     this.publish();
+    return true;
   }
 
-  remove(file: LocalFile) {
+  remove(file: DraftFile) {
     if (this.sending || !this.selected.includes(file)) return;
     this.selected = this.selected.filter((item) => item !== file);
-    this.release(file.id);
+    if (!('position' in file)) this.release(file.id);
     this.publish();
   }
 
@@ -54,11 +80,18 @@ export class DraftFiles {
     return this.sending;
   }
 
-  beginSend(): string[] {
+  beginSend() {
     if (!this.attached || this.sending) throw new Error('Selection unavailable');
     this.sending = true;
     if (this.selected.length) this.publish();
-    return this.selected.map((file) => file.id);
+    const files: string[] = [];
+    const references: { position: AttachmentPosition; draft_index: number; blob_id: string }[] = [];
+    this.selected.forEach((file, index) => {
+      if ('position' in file)
+        references.push({ draft_index: index, position: file.position, blob_id: file.blobId });
+      else files.push(file.id);
+    });
+    return { files, references };
   }
 
   finishSend(consumed: boolean) {
@@ -69,7 +102,7 @@ export class DraftFiles {
 
   discardUnsent() {
     if (!this.hasUnsent) return;
-    for (const file of this.selected) this.release(file.id);
+    for (const file of this.selected) if (!('position' in file)) this.release(file.id);
     this.selected = [];
     if (this.attached) this.publish();
   }

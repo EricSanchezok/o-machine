@@ -33,6 +33,8 @@ declare class CoreBridge extends NativeModule<Events> {
   initialize(): Promise<DevicePreferences>;
   readHome(): Promise<string>;
   nextEntry(): Promise<ExternalEntry | null>;
+  requestInitialNotifications(): Promise<void>;
+  deferNotifications(generation: string): Promise<void>;
   notificationSettings(generation: string): Promise<string>;
   enableNotifications(
     generation: string,
@@ -81,7 +83,7 @@ declare class CoreBridge extends NativeModule<Events> {
     bot: string | null,
     revision: string,
     files: string[],
-    original: boolean,
+    references: string,
   ): Promise<void>;
   pick(source: InputSource): Promise<LocalFile[]>;
   releaseFile(id: string): void;
@@ -92,13 +94,13 @@ declare class CoreBridge extends NativeModule<Events> {
     mime: string,
     name: string,
   ): Promise<void>;
-  exportPhoto(
+  exportFile(
     generation: string,
     kind: 'blob' | 'local',
     id: string,
     mime: string,
     name: string,
-    action: 'copy' | 'save',
+    action: 'copy' | 'save' | 'share',
   ): Promise<void>;
   requestMicrophonePermission(): Promise<void>;
   updateRecordingIntent(id: string, active: boolean): void;
@@ -111,11 +113,14 @@ declare class CoreBridge extends NativeModule<Events> {
     namespace: string,
     voice: string,
     chinese: boolean,
+    revision: string,
+    synthesisSpeed: number | null,
   ): Promise<void>;
   touchFeedback(kind: 'hold' | 'threshold'): void;
   copyText(text: string): Promise<void>;
   shareDiagnostics(generation: string): Promise<void>;
   openSettings(): void;
+  openNotificationSettings(): void;
 }
 
 export const native = requireNativeModule<CoreBridge>('RoamieCoreBridge');

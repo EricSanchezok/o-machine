@@ -44,7 +44,9 @@ The SQLite database and its WAL belong to one stateful deployment. Back up with 
 
 Upgrade relays before rolling out new FCM clients. New Android registrations set `fcm_target` to `installation_id`, so HTTP v1 uses `message.fid`. Existing addresses omit this field and retain `message.token`. Never infer the target type from the identifier bytes. FCM invalidates the prior registration token when a device migrates. The new route needs its own challenge.
 
-An [APNs alert](https://developer.apple.com/documentation/UserNotifications/generating-a-remote-notification) contains a generic title and body, sound and `mutable-content`. The iOS service extension can localize it offline before delivery. The original remains safe to display if the extension times out. The only routing data is the opaque `roamie_hint`. Background content fetch is never requested.
+For [Huawei foreground delivery](https://developer.huawei.com/consumer/cn/doc/HMSCore-Guides-V5/android-fgrd-show-0000001050040126-V5/), a verification alert requests direct delivery to the app through `foreground_show=false`. The Android notification channel and tap intent remain available in the background. Receipt still requires a matching pending registration and a successful proof exchange.
+
+An [APNs alert](https://developer.apple.com/documentation/UserNotifications/generating-a-remote-notification) contains a neutral title and body with `mutable-content`. Ordinary activity requests the default sound. Verification uses a localized tap instruction and omits sound. The iOS service extension can localize it offline before delivery. The original remains safe to display if the extension times out. The only routing data is the opaque `roamie_hint`. Background content fetch is never requested.
 
 To rotate a provider account, replace the private file atomically, run `check`, restart the service and confirm an enrollment and a single delivery. Retire the old account after verification. Keep the matching app build available. Credential changes that invalidate device addresses require registration again.
 

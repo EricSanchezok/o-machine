@@ -5,6 +5,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  replyArmed,
+  replyDisplacement,
+  replyThreshold,
+  shouldCommitReply,
+} from '../../src/features/chat/messages/replyGesture';
+import {
   constrainPhoto,
   doubleTapZoom,
   fittedSize,
@@ -14,13 +20,7 @@ import {
   shouldMovePhoto,
   thumbnailTransform,
   zoomPhoto,
-} from '../../src/features/chat/media/photoGeometry';
-import {
-  replyArmed,
-  replyDisplacement,
-  replyThreshold,
-  shouldCommitReply,
-} from '../../src/features/chat/messages/replyGesture';
+} from '../../src/media/photoGeometry';
 
 test('a right swipe arms on entry, re-arms after retreat and commits only at release', () => {
   const travel = [0, 12, 47, 48, 46, 48, 45, 52, 36, 48, 49];

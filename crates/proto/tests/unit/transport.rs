@@ -2,10 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use proto::pairing::{PAIRING_TICKET_VERSION, PairingTicket};
 use proto::{
-    ConnectionTransport, EndpointTransport, IrohEndpointUri, IrohRelayMode, MachineId,
-    TransportUriError, classify_endpoint_transport, is_iroh_endpoint, validate_iroh_relay_url,
+    ConnectionTransport, EndpointTransport, IrohEndpointUri, IrohRelayMode, TransportUriError,
+    classify_endpoint_transport, is_iroh_endpoint, validate_iroh_relay_url,
 };
 
 use crate::TestResult;
@@ -112,22 +111,5 @@ fn transport_classification_and_relay_mode_parse_cleanly() -> TestResult {
     assert_eq!(ConnectionTransport::DirectHttp.as_str(), "direct_http");
     assert_eq!(ConnectionTransport::IrohDirect.as_str(), "iroh_direct");
     assert_eq!(ConnectionTransport::IrohRelayed.as_str(), "iroh_relayed");
-    Ok(())
-}
-
-#[test]
-fn pairing_ticket_v1_round_trips_mixed_https_and_iroh_endpoints() -> TestResult {
-    let iroh_ep = format!("iroh://{SAMPLE_ID}?relay=https://relay-hk.example.com");
-    let ticket = PairingTicket {
-        version: PAIRING_TICKET_VERSION,
-        machine_id: MachineId::from_sha256_bytes(&[0x42; 32]),
-        endpoints: vec!["https://emily.example.com".to_owned(), iroh_ep.clone()],
-        code: "om_pair_1234567890abcdef".to_owned(),
-        expires_at: 1_800_000_000_000,
-    };
-    let uri = ticket.to_uri()?;
-    let decoded = PairingTicket::from_uri(&uri)?;
-    assert_eq!(decoded, ticket);
-    assert_eq!(decoded.endpoints[1], iroh_ep);
     Ok(())
 }

@@ -140,6 +140,7 @@ fn secret_bearing_inputs_redact_credentials_in_debug() {
     assert!(blob_presign_dbg.contains("[REDACTED]"));
 
     let blob_upload = BlobUploadItem {
+        session: None,
         upload_id: "u_1".to_owned(),
         local_path: "/tmp/file.png".to_owned(),
         name: "file.png".to_owned(),

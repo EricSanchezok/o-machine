@@ -2,7 +2,7 @@ schema_version = 2
 
 [extension]
 package = "omachine/push"
-version = "0.1.2"
+version = "0.1.6"
 name = "Push Notification Broker"
 description = "Private per-installation mobile notification delivery through a configured relay"
 protocol = "om-ext/1"
@@ -32,6 +32,6 @@ test_action = "$self.test_config"
 key = "relay_origin"
 type = "string"
 title = "Roamie relay origin"
-description = "HTTPS origin of the distributor or self-hosted relay. Leave empty to disable remote delivery."
-default = ""
+description = "HTTPS origin of the official or self-hosted Roamie relay. Defaults to the official relay; set empty to disable remote delivery."
+default = "https://push.omachine.sanchezcloud.net"
 max_len = 512

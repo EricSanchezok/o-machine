@@ -98,6 +98,7 @@ impl BotThread {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(|_| RuntimeError::RuntimeUnavailable)?;
         self.require_focus()?;
+        MessageDraft::check_attachment_count(draft.attachments.len())?;
         self.session.prepare_bot_instruction(
             &self.bot_id,
             draft,

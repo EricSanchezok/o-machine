@@ -24,10 +24,37 @@ internal class NotificationCoordinator(
     private val changes = Mutex()
     private val refreshing = mutableSetOf<String>()
     private val origins get() = NotificationTransports.trustedOrigins
-    private val alerts get() = DeviceAlerts(context)
+    private val alerts = DeviceAlerts(context)
+
+    // A new system grant can activate the first unambiguous, signed route.
+    // Existing OS permission alone is not consent to enroll another pairing.
+    suspend fun requestInitialPermission(request: suspend () -> Unit) {
+        if (origins.isEmpty() || NotificationTransports.automatic(context).isEmpty()) return
+        if (consent.requestedPermission || !alerts.needsRuntimePermission()) return
+        if (!host.isForeground()) throw HostFailure("stale_operation")
+        alerts.ensureChannel()
+        try {
+            request()
+        } catch (failure: HostFailure) {
+            if (failure.code != "permission_required") throw failure
+        }
+        consent.recordSystemGrant(alerts.permitted())
+        host.refreshPermissions()
+        changed()
+    }
+
+    fun recordPermissionDenial() {
+        consent.recordSystemGrant(false)
+        changed()
+    }
+
+    suspend fun deferReminder(generation: String) = host.withSession(generation) { session ->
+        consent.deferReminder(session.pairingInstanceId())
+        changed()
+    }
 
     suspend fun settings(generation: String): String = host.withSession(generation) { session ->
-        val choice = consent.get(session.pairingInstanceId())
+        val instance = session.pairingInstanceId()
         val directory = try {
             JSONObject(session.notificationDirectory(origins))
         } catch (failure: Exception) {
@@ -36,12 +63,20 @@ internal class NotificationCoordinator(
                 .put("instances", JSONArray()).put("offline", true)
         }
         val distributors = NotificationTransports.distributors(context)
-        val providerState = if (choice?.expired() == true) {
-            if (choice.simplifiedChinese != null) "refresh" else "failed"
-        } else choice?.phase
-        directory.put("permitted", alerts.permitted())
+        val choice = consent.get(instance)
+        val providerState = choice?.displayedPhase()
+        val permitted = alerts.permitted()
+        val permission = when {
+            permitted -> "granted"
+            !consent.requestedPermission && alerts.needsRuntimePermission() -> "undetermined"
+            else -> "blocked"
+        }
+        directory.put("permission", permission)
+            .put("initialGrant", consent.hasInitialGrant(instance))
+            .put("reminderAt", consent.reminderAt(instance, permitted))
             .put("automatic", JSONArray(NotificationTransports.automatic(context)))
             .put("distributors", JSONArray(distributors)).put("transport", providerState)
+            .put("addressDeadline", choice?.addressDeadline?.takeIf { providerState == "requesting" })
             .put("selectedNamespace", choice?.namespace)
             .put("selectedProvider", choice?.provider).put("selectedDistributor", choice?.distributor)
             .toString()
@@ -68,7 +103,14 @@ internal class NotificationCoordinator(
             }
             val candidates = if (distributor != null) listOf(NotificationTransports.UNIFIED)
                 else NotificationTransports.automatic(context)
-            if (!request(id, namespace, distributor, candidates)) throw HostFailure("notification_unsupported")
+            val previouslyReady = existing?.previouslyReady == true || existing?.phase == "ready"
+            consent.clearReminder(id)
+            if (!request(
+                    id, namespace, distributor, candidates,
+                    refresh = previouslyReady,
+                    previouslyReady = previouslyReady,
+                    previousLanguage = existing?.simplifiedChinese,
+                )) throw HostFailure("notification_unsupported")
         }
     }
 
@@ -78,14 +120,22 @@ internal class NotificationCoordinator(
         distributor: String?,
         candidates: List<String>,
         refresh: Boolean = false,
+        previouslyReady: Boolean = false,
         previousLanguage: Boolean? = null,
     ): Boolean {
         if (refresh) refreshing.add(instance) else refreshing.remove(instance)
-        val failurePhase = if (refresh) "refresh" else "failed"
+        val failurePhase = if (refresh || previouslyReady) "refresh" else "failed"
         for (provider in candidates) {
+            val requestId = localId()
             val choice = NotificationConsent.Choice(
-                instance, namespace, provider, distributor, "requesting",
+                instance = instance,
+                namespace = namespace,
+                provider = provider,
+                distributor = distributor,
+                phase = "requesting",
                 simplifiedChinese = previousLanguage,
+                previouslyReady = previouslyReady,
+                requestId = requestId,
             )
             consent.save(choice)
             val started = runCatching {
@@ -94,13 +144,12 @@ internal class NotificationCoordinator(
             if (started) {
                 changed()
                 scope.launch {
-                    delay(30_100)
+                    delay(NotificationConsent.ADDRESS_TIMEOUT_MS + 100)
                     changes.withLock {
                         val current = consent.get(instance)
-                        if (current?.expired() == true) {
-                            if (refreshing.remove(instance) || current.simplifiedChinese != null) {
-                                consent.save(current.copy(phase = "refresh", changedAt = System.currentTimeMillis()))
-                            }
+                        if (current != null && current.requestId == requestId && current.expired()) {
+                            val timedOutPhase = if (refreshing.remove(instance) || current.previouslyReady) "refresh" else "failed"
+                            consent.save(current.copy(phase = timedOutPhase, changedAt = System.currentTimeMillis()))
                             changed()
                         }
                     }
@@ -118,10 +167,9 @@ internal class NotificationCoordinator(
         scope.launch {
             changes.withLock {
                 val current = consent.get(choice.instance) ?: return@withLock
-                if (choice.provider != current.provider || choice.namespace != current.namespace) return@withLock
-                val isRefresh = refreshing.contains(current.instance) ||
-                    current.phase == "ready" || current.phase == "refresh" ||
-                    (current.phase == "requesting" && current.simplifiedChinese != null)
+                if (!choice.matchesCallback(current)) return@withLock
+                val isRefresh = refreshing.contains(current.instance) || current.previouslyReady ||
+                    current.phase == "ready"
                 if (kind == PlatformEvents.FAILED && current.phase == "requesting" && current.distributor == null) {
                     val remaining = NotificationTransports.automatic(context)
                         .dropWhile { it != current.provider }.drop(1)
@@ -131,6 +179,7 @@ internal class NotificationCoordinator(
                             null,
                             remaining,
                             refresh = isRefresh,
+                            previouslyReady = current.previouslyReady,
                             previousLanguage = current.simplifiedChinese,
                         )) {
                         return@withLock
@@ -145,8 +194,12 @@ internal class NotificationCoordinator(
                 }
                 refreshing.remove(current.instance)
                 val savedLanguage = if (phase == "ready") simplifiedChinese else current.simplifiedChinese
-                consent.save(current.copy(phase = phase, changedAt = System.currentTimeMillis(),
-                    simplifiedChinese = savedLanguage))
+                consent.save(current.copy(
+                    phase = phase,
+                    changedAt = System.currentTimeMillis(),
+                    simplifiedChinese = savedLanguage,
+                    previouslyReady = current.previouslyReady || phase == "ready",
+                ))
                 changed()
             }
         }
@@ -198,6 +251,7 @@ internal class NotificationCoordinator(
             val revoked = session.disableNotifications()
             refreshing.remove(id)
             consent.forget(context, id)
+            consent.disableReminder(id)
             changed()
             revoked
         }
@@ -219,17 +273,19 @@ internal class NotificationCoordinator(
                         active.use { session -> consent.get(session.pairingInstanceId()) }
                     } ?: return@withLock
                     if (!alerts.permitted() || !host.isForeground()) return@withLock
-                    val elapsed = System.currentTimeMillis() - choice.changedAt
-                    val expiredRefresh = choice.phase == "requesting" && choice.expired() &&
-                        choice.simplifiedChinese != null
-                    if (choice.phase == "refresh" || expiredRefresh || (choice.phase == "ready" &&
-                        (choice.simplifiedChinese != context.useSimplifiedChinese() || elapsed !in 0..86_400_000))) {
+                    if (choice.shouldRefresh(System.currentTimeMillis(), context.useSimplifiedChinese())) {
+                        val candidates = if (choice.previouslyReady || choice.distributor != null) {
+                            listOf(choice.provider)
+                        } else {
+                            NotificationTransports.automatic(context).ifEmpty { listOf(choice.provider) }
+                        }
                         request(
                             choice.instance,
                             choice.namespace,
                             choice.distributor,
-                            listOf(choice.provider),
-                            refresh = true,
+                            candidates,
+                            refresh = choice.previouslyReady,
+                            previouslyReady = choice.previouslyReady,
                             previousLanguage = choice.simplifiedChinese,
                         )
                     }

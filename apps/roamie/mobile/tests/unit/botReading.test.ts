@@ -103,6 +103,41 @@ test('transient reconnect can keep an authorized page but cannot cross a Bot bou
   assert.equal(invalid.live, undefined);
 });
 
+test('reopening keeps readable rows but invalidates the observer and its paging cursor', () => {
+  const live = botReading(initialReading, { kind: 'snapshot', update });
+  const browsing = botReading(live, { kind: 'earlier', viewport: live.viewport, page: older });
+  const waiting = botReading(browsing, { kind: 'open' });
+  assert.equal(waiting.live, live.live);
+  assert.equal(waiting.history, older);
+  assert.equal(waiting.status, undefined);
+  const connecting = botReading(waiting, {
+    kind: 'snapshot',
+    update: {
+      ...update,
+      opening: 'next',
+      generation: '2',
+      connection: 'connecting',
+      timeline: undefined,
+    },
+  });
+  assert.equal(connecting.history, older);
+  const replacement = botReading(connecting, {
+    kind: 'snapshot',
+    update: {
+      ...update,
+      opening: 'next',
+      generation: '2',
+      timeline: JSON.stringify({ ...last, generation: '2' }),
+    },
+  });
+  assert.equal(replacement.live?.generation, '2');
+  assert.equal(replacement.history, undefined);
+  assert.equal(
+    botReading(replacement, { kind: 'earlier', page: older, viewport: browsing.viewport }),
+    replacement,
+  );
+});
+
 test('a Bot retains its last observed name across retries without replaying a running status', () => {
   const first = botReading(initialReading, { kind: 'snapshot', update });
   const rename = { ...update, name: 'Night shift' };

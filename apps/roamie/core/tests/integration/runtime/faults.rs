@@ -22,7 +22,7 @@ use o_machine_roamie_core::{
         blob::MessageAttachment,
         identifiers::{LocalAttachmentId, LocalMessageId},
     },
-    runtime::{RoamieRuntime, RuntimeConfig, SessionHandle},
+    runtime::{RoamieRuntime, RuntimeConfig, SessionHandle, UploadProgress},
     storage::StagedAttachment,
 };
 use proto::{BlobId, BotId, MachineId, Signal, event::BlobData, store::BotStatus};
@@ -35,11 +35,14 @@ use std::{
 use tokio::sync::oneshot;
 
 pub(super) enum Reply {
+    PauseBody,
     Forward,
     Reject(StatusCode),
+    WithoutIdentity(StatusCode),
     WrongMachine,
     Control(serde_json::Value),
     CorruptBody,
+    LegacyHead,
 }
 
 struct PlannedReply {
@@ -74,18 +77,42 @@ impl Responses {
         let Some(PlannedReply { reply, barrier }) = plan else {
             return next.run(request).await;
         };
+        if matches!(reply, Reply::PauseBody)
+            && let Some((arrived, release)) = barrier
+        {
+            use futures_util::{StreamExt as _, stream};
+            let (parts, body) = next.run(request).await.into_parts();
+            let mut bytes = axum::body::to_bytes(body, proto::DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+                .await
+                .unwrap_or_default();
+            let prefix = bytes.split_to(bytes.len() / 2);
+            let chunks =
+                stream::iter([Ok::<_, std::io::Error>(prefix)]).chain(stream::once(async move {
+                    let _ = arrived.send(());
+                    let _ = release.await;
+                    Ok(bytes)
+                }));
+            return Response::from_parts(parts, Body::from_stream(chunks));
+        }
         if let Some((arrived, release)) = barrier {
             let _ = arrived.send(());
             let _ = release.await;
         }
         let (status, machine) = match reply {
-            Reply::Forward => return next.run(request).await,
+            Reply::Forward | Reply::PauseBody => return next.run(request).await,
             Reply::Control(value) => {
                 return Response::builder()
                     .header(HEADER_MACHINE_ID, id.as_str())
                     .header("content-type", "application/json")
                     .body(Body::from(value.to_string()))
                     .unwrap_or_default();
+            }
+            Reply::LegacyHead => {
+                let mut response = next.run(request).await;
+                response
+                    .headers_mut()
+                    .remove(gateway::protocol::HEADER_BLOB_PREVIEW_VERSION);
+                return response;
             }
             Reply::CorruptBody => {
                 let (parts, body) = next.run(request).await.into_parts();
@@ -97,6 +124,12 @@ impl Responses {
                     *first ^= 1;
                 }
                 return Response::from_parts(parts, Body::from(bytes));
+            }
+            Reply::WithoutIdentity(status) => {
+                return Response::builder()
+                    .status(status)
+                    .body(Body::from("upstream unavailable"))
+                    .unwrap_or_default();
             }
             Reply::Reject(status) => (status, id.clone()),
             Reply::WrongMachine => (
@@ -118,6 +151,7 @@ pub(super) struct HeldReply {
 }
 
 pub(super) struct Connected {
+    pub layout: o_machine_roamie_core::layout::RoamieLayout,
     pub runtime: RoamieRuntime,
     pub session: SessionHandle,
     pub vault: Arc<DeviceVault>,
@@ -128,6 +162,20 @@ pub(super) struct Connected {
 }
 
 impl Connected {
+    /// HTTP can reach a held reply before the worker publishes the new attempts.
+    /// Return the whole snapshot that first shows the expected upload.
+    pub(super) async fn wait_for_upload_progress(
+        &self,
+        matches_upload: impl Fn(&UploadProgress) -> bool,
+    ) -> TestResult<Vec<UploadProgress>> {
+        let status = self
+            .runtime
+            .subscribe()
+            .wait_for(|status| status.upload_progress.iter().any(&matches_upload))
+            .await?;
+        Ok(status.upload_progress)
+    }
+
     pub(super) async fn spawn_bot(&self) -> TestResult<BotId> {
         let revision = self.runtime.status().bot_revision;
         let bot = self.session.spawn_bot("task".into(), "test".into()).await?;
@@ -261,6 +309,7 @@ pub(super) async fn with_clock(
         wait_until(&runtime, |_| true).await?;
         runtime.subscribe().wait_for(|s| s.bot_revision > 0).await?;
         let result = scenario(Connected {
+            layout: layout(root.path())?,
             runtime: runtime.clone(),
             vault,
             admin,

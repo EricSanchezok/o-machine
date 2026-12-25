@@ -18,6 +18,7 @@ import { native } from '../../../bridge/client';
 import { draftTextLimit } from '../../../bridge/editor';
 import { useCommand } from '../../../bridge/operations';
 import type { InputSource } from '../../../bridge/types';
+import { LibraryIcon } from '../../../design/glyphs';
 import { Action, Row } from '../../../design/primitives/Action';
 import { AnchoredMenu } from '../../../design/primitives/AnchoredMenu';
 import { useDialog } from '../../../design/primitives/Dialog';
@@ -36,13 +37,12 @@ import {
   space,
 } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
-import { PhotoViewer, type SelectedPhoto } from '../media/PhotoViewer';
+import { PhotoViewer, type SelectedPhoto } from '../../../media/PhotoViewer';
 import { QuotePill } from '../messages/QuotePill';
 import type { QuotePreview } from '../timeline/messageText';
 import { DraftAttachments, draftPhotos } from './DraftAttachments';
-import { PushToTalk, type RecordingOptions, type RecordingState } from './PushToTalk';
-
 import type { useEditor } from './useEditor';
+import { type RecordingOptions, type RecordingState, VoiceRecorder } from './VoiceRecorder';
 
 type ComposerProps = ReturnType<typeof useEditor> & {
   generation: string;
@@ -56,6 +56,7 @@ type ComposerProps = ReturnType<typeof useEditor> & {
   locateQuote?: () => void;
   focusRequest?: number;
   playing?: boolean;
+  library?: () => void;
   stopBot?: () => void;
 };
 
@@ -76,10 +77,10 @@ export function Composer(props: ComposerProps) {
   const [viewer, setViewer] = useState<SelectedPhoto>();
   const photos = useMemo(() => draftPhotos(files, generation), [files, generation]);
   const [sheet, setSheet] = useState<'add' | 'review'>();
-  const [original, setOriginal] = useState(false);
   const [picking, setPicking] = useState(false);
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
-  const recording = recordingState !== 'idle';
+  const canRecord = routeActive && !!recordingOptions;
+  const recording = canRecord && recordingState !== 'idle';
   const selection = [
     quote && t('reply'),
     files.length > 0 && t('selectedFiles', { count: files.length }),
@@ -103,7 +104,8 @@ export function Composer(props: ComposerProps) {
     void run(async () => {
       setPicking(true);
       try {
-        attachments.add(await native.pick(source));
+        if (!attachments.add(await native.pick(source)) && attachments.mounted)
+          showDialog(t('fileLimit'));
       } finally {
         setPicking(false);
       }
@@ -111,7 +113,7 @@ export function Composer(props: ComposerProps) {
   }
 
   function submit() {
-    void run(() => props.send(generation, original, props.submitted));
+    void run(() => props.send(generation, props.submitted));
   }
 
   function reviewSelection() {
@@ -139,7 +141,6 @@ export function Composer(props: ComposerProps) {
             Keyboard.dismiss();
             setViewer(photo);
           }}
-          quality={{ original, change: setOriginal }}
           remove={(file) => attachments.remove(file)}
           disabled={disabled}
         />
@@ -203,15 +204,15 @@ export function Composer(props: ComposerProps) {
           />
         </View>
       )}
-      {(recordingState === 'release' || recordingState === 'releaseCancel') && (
+      {(recordingState === 'hold' || recordingState === 'holdCancel') && canRecord && (
         <Text
-          testID={recordingState === 'releaseCancel' ? 'cancel-on-release' : 'send-on-release'}
-          tone={recordingState === 'releaseCancel' ? 'danger' : 'live'}
+          testID={recordingState === 'holdCancel' ? 'cancel-on-release' : 'send-on-release'}
+          tone={recordingState === 'holdCancel' ? 'danger' : 'live'}
           variant="detail"
           accessibilityLiveRegion="polite"
           style={{ padding: space.small, textAlign: 'center' }}
         >
-          {t(recordingState)}
+          {t(recordingState === 'holdCancel' ? 'releaseCancel' : 'release')}
         </Text>
       )}
       <View
@@ -232,64 +233,72 @@ export function Composer(props: ComposerProps) {
             paddingHorizontal: space.hair,
           }}
         >
-          {!showSelection && selection ? (
-            <Action
-              iconOnly
-              insetIcon={!files.length}
-              tone="surface"
-              icon={files.length ? Paperclip : Reply}
-              label={selection}
-              testID="review-selection"
-              style={files.length ? { paddingHorizontal: space.small, gap: space.tiny } : undefined}
-              onPress={reviewSelection}
-            >
-              {files.length ? (
-                <Text variant="caption" numberOfLines={1}>
-                  {files.length}
-                </Text>
-              ) : null}
-            </Action>
-          ) : (
-            control &&
-            !locked && (
-              <Action
-                label={t('add')}
-                iconOnly
-                insetIcon
-                icon={Plus}
-                tone="surface"
-                disabled={disabled}
-                busy={picking}
-                testID="add-attachment"
-                style={stacked ? { position: 'absolute', bottom: 0, left: space.hair } : undefined}
-                onPress={() => {
-                  Keyboard.dismiss();
-                  setSheet('add');
+          {!recording && (
+            <>
+              {!showSelection && selection ? (
+                <Action
+                  iconOnly
+                  insetIcon={!files.length}
+                  tone="surface"
+                  icon={files.length ? Paperclip : Reply}
+                  label={selection}
+                  testID="review-selection"
+                  style={
+                    files.length ? { paddingHorizontal: space.small, gap: space.tiny } : undefined
+                  }
+                  onPress={reviewSelection}
+                >
+                  {files.length ? (
+                    <Text variant="caption" numberOfLines={1}>
+                      {files.length}
+                    </Text>
+                  ) : null}
+                </Action>
+              ) : (
+                control &&
+                !locked && (
+                  <Action
+                    label={t('add')}
+                    iconOnly
+                    insetIcon
+                    icon={Plus}
+                    tone="surface"
+                    disabled={disabled}
+                    busy={picking}
+                    testID="add-attachment"
+                    style={
+                      stacked ? { position: 'absolute', bottom: 0, left: space.hair } : undefined
+                    }
+                    onPress={() => {
+                      Keyboard.dismiss();
+                      setSheet('add');
+                    }}
+                  />
+                )
+              )}
+              <Field
+                label={props.placeholder}
+                placeholder={shortHint ? t('messageHint') : props.placeholder}
+                value={text}
+                onChangeText={props.change}
+                embedded
+                multiline
+                testID="composer"
+                focusRequest={props.focusRequest}
+                maxLength={draftTextLimit}
+                editable={!disabled && !locked}
+                style={{
+                  flex: stacked ? undefined : 1,
+                  alignSelf: stacked ? 'stretch' : undefined,
+                  minHeight: size.action,
+                  maxHeight: size.action * (constrained ? 1 : compact ? 1.75 : 3),
+                  paddingVertical: space.small,
+                  paddingLeft: !stacked && control && !locked ? 0 : space.regular,
+                  paddingRight: stacked ? space.regular : space.tiny,
                 }}
               />
-            )
+            </>
           )}
-          <Field
-            label={props.placeholder}
-            placeholder={shortHint ? t('messageHint') : props.placeholder}
-            value={text}
-            onChangeText={props.change}
-            embedded
-            multiline
-            testID="composer"
-            focusRequest={props.focusRequest}
-            maxLength={draftTextLimit}
-            editable={!disabled && !locked}
-            style={{
-              flex: stacked ? undefined : 1,
-              alignSelf: stacked ? 'stretch' : undefined,
-              minHeight: size.action,
-              maxHeight: size.action * (constrained ? 1 : compact ? 1.75 : 3),
-              paddingVertical: space.small,
-              paddingLeft: !stacked && control && !locked ? 0 : space.regular,
-              paddingRight: stacked ? space.regular : space.tiny,
-            }}
-          />
           {props.stopBot && !hasMessage && !locked ? (
             <Action
               iconOnly
@@ -327,14 +336,13 @@ export function Composer(props: ComposerProps) {
               onPress={() => run(() => native.voice(generation, 'cancel', ''))}
             />
           ) : (
-            routeActive &&
-            recordingOptions && (
-              <PushToTalk
+            canRecord && (
+              <VoiceRecorder
                 generation={generation}
                 {...recordingOptions}
                 disabled={busy || !props.ready}
                 state={recordingState}
-                feedback={setRecordingState}
+                onStateChange={setRecordingState}
               />
             )
           )}
@@ -369,6 +377,14 @@ export function Composer(props: ComposerProps) {
           <Row title={t('photo')} icon={ImageIcon} onPress={() => pick('photo')} />
           <Row title={t('camera')} icon={Camera} onPress={() => pick('camera')} />
           <Row title={t('file')} icon={File} onPress={() => pick('file')} />
+          {props.library && (
+            <Row
+              title={t('library')}
+              icon={LibraryIcon}
+              testID="pick-library"
+              onPress={props.library}
+            />
+          )}
         </AnchoredMenu>
       )}
     </View>

@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use proto::Actor;
 use proto::signal::{CustomSignal, Signal, SignalChannel, SignalFilter};
+use proto::{Actor, PresentationFormats};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
@@ -200,6 +200,7 @@ impl SignalBus {
             custom_registration,
             filter,
             subscriber,
+            presentation_formats: None,
         }
     }
 }
@@ -228,6 +229,7 @@ pub struct SignalSubscription {
     custom_registration: Option<(Arc<CustomSubscriberRegistry>, u64)>,
     filter: SignalFilter,
     subscriber: Option<Actor>,
+    presentation_formats: Option<Arc<PresentationFormats>>,
 }
 
 impl Drop for SignalSubscription {
@@ -258,6 +260,13 @@ impl SignalSubscription {
         &self.filter
     }
 
+    /// Attaches negotiated [`PresentationFormats`] so `Signal::EventAppended` payloads are
+    /// projected per subscriber while keeping internal/extension subscribers untouched.
+    pub(crate) fn with_presentation_formats(mut self, formats: Arc<PresentationFormats>) -> Self {
+        self.presentation_formats = Some(formats);
+        self
+    }
+
     /// Awaits the next matching [`Signal`], enforcing strict `Fact > Custom > Stream` priority
     /// when multiple channels are subscribed and reporting ring lag per channel explicitly.
     pub async fn recv(&mut self) -> SignalRecv {
@@ -270,7 +279,10 @@ impl SignalSubscription {
             };
             match res {
                 Ok(signal) if self.filter.matches_for(&signal, self.subscriber.as_ref()) => {
-                    return SignalRecv::Signal(signal);
+                    return SignalRecv::Signal(project_signal(
+                        signal,
+                        self.presentation_formats.as_deref(),
+                    ));
                 }
                 Ok(_) => {}
                 Err(RecvError::Lagged(skipped)) => {
@@ -295,12 +307,14 @@ impl SignalSubscription {
 
     /// Non-blocking poll for the next matching signal already queued (`Fact > Custom > Stream`).
     pub fn try_recv(&mut self) -> Option<SignalRecv> {
+        let formats = self.presentation_formats.as_deref();
         let has_others_after_fact = self.custom_rx.is_some() || self.stream_rx.is_some();
         if let Some(res) = try_recv_channel(
             &mut self.fact_rx,
             SignalChannel::Fact,
             &self.filter,
             self.subscriber.as_ref(),
+            formats,
         ) && (!matches!(res, SignalRecv::Closed) || !has_others_after_fact)
         {
             return Some(res);
@@ -311,6 +325,7 @@ impl SignalSubscription {
             SignalChannel::Custom,
             &self.filter,
             self.subscriber.as_ref(),
+            formats,
         ) && (!matches!(res, SignalRecv::Closed) || !has_others_after_custom)
         {
             return Some(res);
@@ -321,6 +336,7 @@ impl SignalSubscription {
             SignalChannel::Stream,
             &self.filter,
             self.subscriber.as_ref(),
+            formats,
         ) && (!matches!(res, SignalRecv::Closed) || !has_others_after_stream)
         {
             return Some(res);
@@ -330,6 +346,18 @@ impl SignalSubscription {
         }
         None
     }
+}
+
+/// Keep shared bus events borrowed unless this subscriber needs a different presentation view.
+fn project_signal(mut signal: Arc<Signal>, formats: Option<&PresentationFormats>) -> Arc<Signal> {
+    if let Some(formats) = formats
+        && let Signal::EventAppended { event, .. } = signal.as_ref()
+        && formats.needs_fallback(event.kind.message_parts())
+        && let Signal::EventAppended { event, .. } = Arc::make_mut(&mut signal)
+    {
+        formats.project_event(event);
+    }
+    signal
 }
 
 async fn select_next_channel(
@@ -362,12 +390,16 @@ fn try_recv_channel(
     channel: SignalChannel,
     filter: &SignalFilter,
     subscriber: Option<&Actor>,
+    presentation_formats: Option<&PresentationFormats>,
 ) -> Option<SignalRecv> {
     loop {
         let rx = slot.as_mut()?;
         match rx.try_recv() {
             Ok(signal) if filter.matches_for(&signal, subscriber) => {
-                return Some(SignalRecv::Signal(signal));
+                return Some(SignalRecv::Signal(project_signal(
+                    signal,
+                    presentation_formats,
+                )));
             }
             Ok(_) => {}
             Err(TryRecvError::Lagged(skipped)) => {

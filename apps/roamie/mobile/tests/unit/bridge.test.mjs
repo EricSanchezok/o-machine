@@ -37,12 +37,14 @@ function nativeParameter(parameter) {
   const kind = {
     String: 'string',
     Int: 'number',
+    Double: 'number',
     Bool: 'boolean',
     Boolean: 'boolean',
     '[String]': 'string[]',
     'List<String>': 'string[]',
   }[type];
   assert.ok(kind, `Unexpected bridge parameter ${parameter}`);
+  if (name === 'synthesisSpeed') assert.equal(type, 'Double', 'Preserve fractional rates');
   return `${name}:${kind}${raw.endsWith('?') ? '?' : ''}`;
 }
 
@@ -107,16 +109,44 @@ for (const [platform, source] of [
       /requireNativeModule<CoreBridge>\('(\w+)'\)/.exec(client.text)[1],
     );
   });
-  test(`${platform} photos exchange only identity, preview metadata and dimensions`, () => {
+  test(`${platform} photo results pair a request ID with dimensions only`, () => {
     const declaration = read('src/bridge/photo.ts');
+    const view = read(
+      root +
+        (platform === 'ios'
+          ? 'ios/NativePhotoView.swift'
+          : 'android/src/main/java/dev/omachine/roamie/bridge/NativePhotoView.kt'),
+    );
     assert.match(declaration, /source: PhotoSource;/);
-    assert.match(declaration, /onPhotoLoad\?: .*width: number; height: number/);
+    assert.match(
+      declaration,
+      /type PhotoLoad = \{ width: number; height: number; requestId: string \}/,
+    );
+    assert.match(declaration, /onPhotoLoad\?: .*NativeSyntheticEvent<PhotoLoad>/);
     assert.match(
       source,
       /View\(NativePhotoView.*\)\s*\{[^{}]+Events\("onPhotoLoad"\)\s*Prop\("source"\)/,
     );
-    const keys = [...source.matchAll(/source\?(?:\.get\(|\[)"(\w+)"/g)].map((match) => match[1]);
-    assert.deepEqual(keys.sort(), ['generation', 'id', 'kind', 'mime', 'name', 'purpose']);
-    for (const key of keys) assert.ok(declaration.includes(`${key}:`));
+    const display = platform === 'ios' ? read(root + 'ios/Media/PhotoDisplay.swift') : '';
+    const keys = new Set(
+      [...(source + view + display).matchAll(/source\?(?:\.get\(|\[)"(\w+)"/g)].map(
+        (match) => match[1],
+      ),
+    );
+    assert.deepEqual([...keys].sort(), [
+      'displayPairing',
+      'fit',
+      'generation',
+      'id',
+      'kind',
+      'mime',
+      'name',
+      'rendition',
+      'requestId',
+      'thumbnailPolicy',
+    ]);
+    for (const key of keys) assert.match(declaration, new RegExp(`\\b${key}\\??:`));
+    const emitted = [...view.matchAll(/"(\w+)"(?:\s+to\s+|:\s+)/g)].map((match) => match[1]);
+    assert.deepEqual(emitted.sort(), ['height', 'requestId', 'width']);
   });
 }

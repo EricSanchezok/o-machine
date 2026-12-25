@@ -73,7 +73,9 @@ impl SessionHandle {
                 self.runtime.synchronize_visibility().await;
                 return Ok(());
             }
-            return Ok(());
+            if now < pending.verification_retry_at_ms() {
+                return Ok(());
+            }
         }
         if device.pending.is_none()
             && let Some(mut active) = device.active.clone()
@@ -110,8 +112,12 @@ impl SessionHandle {
             let _ = relay.revoke(&previous.revoke_request()).await;
         }
         let outcome = relay.challenge(&challenge).await.outcome;
-        if matches!(outcome, Outcome::Accepted | Outcome::Unknown) {
-            return Ok(());
+        match outcome {
+            Outcome::Accepted => return Ok(()),
+            // A reply may have been lost after submission. Preserve the pending
+            // proof so a late push can complete enrollment without resending.
+            Outcome::Unknown => return Err(RuntimeError::Interrupted),
+            _ => {}
         }
         device.pending = None;
         self.runtime.save_push(&pairing, &device).await?;

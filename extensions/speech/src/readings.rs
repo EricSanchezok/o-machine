@@ -2,8 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Preserve a voice across a bounded sequence without retaining text, audio or credentials.
-//! A missing or replayed part aborts the sequence instead of silently changing voices.
+//! Preserve synthesis settings across a bounded sequence without retaining text, audio or credentials.
+//! A missing or replayed part aborts the sequence instead of silently changing destinations.
 
 use std::{
     sync::{Arc, Mutex, MutexGuard},
@@ -12,7 +12,7 @@ use std::{
 
 use sdk::ExtensionHandlerError;
 
-use super::{MAX_READING_PARTS, ReadingPart};
+use super::{ReadingPart, route::SynthesisPlan};
 
 const MAX_ACTIVE_READINGS: usize = 64;
 const MAX_READINGS_PER_ACTOR: usize = 8;
@@ -23,20 +23,20 @@ type Result<T> = std::result::Result<T, ExtensionHandlerError>;
 struct Reading {
     actor: String,
     next: ReadingPart,
-    voice: String,
+    plan: SynthesisPlan,
     revision: u64,
     last_activity: Instant,
     in_flight: Option<Arc<()>>,
 }
 
-#[derive(Default)]
-pub(super) struct ActiveReadings(Mutex<Vec<Reading>>);
+#[derive(Clone, Default)]
+pub(super) struct ActiveReadings(Arc<Mutex<Vec<Reading>>>);
 
 /// A dropped provider future retires its sequence. Ticket identity fences a late
 /// completion from a new reading even if a client reuses the same ID.
-pub(super) struct VoiceSelection<'a> {
-    pub(super) voice: String,
-    readings: &'a ActiveReadings,
+pub(super) struct ReadingPartGuard {
+    pub(super) plan: SynthesisPlan,
+    readings: ActiveReadings,
     ticket: Option<Arc<()>>,
 }
 
@@ -47,18 +47,18 @@ impl ActiveReadings {
             .map_err(|_| ExtensionHandlerError::unavailable("Speech is busy"))
     }
 
-    pub(super) fn select_voice(
+    pub(super) fn begin_part(
         &self,
         actor: &str,
         part: Option<ReadingPart>,
         revision: u64,
         current_revision: u64,
-        current_voice: &str,
-    ) -> Result<VoiceSelection<'_>> {
+        current_plan: Result<SynthesisPlan>,
+    ) -> Result<ReadingPartGuard> {
         let Some(part) = part else {
-            return Ok(VoiceSelection {
-                voice: current(revision, current_revision, current_voice)?,
-                readings: self,
+            return Ok(ReadingPartGuard {
+                plan: current(revision, current_revision, current_plan?)?,
+                readings: self.clone(),
                 ticket: None,
             });
         };
@@ -72,48 +72,42 @@ impl ActiveReadings {
             .iter()
             .position(|reading| reading.actor == actor && reading.next.id == part.id)
             .map(|index| entries.remove(index));
-        if part.id.len() != 32
-            || !part.id.bytes().all(|c| c.is_ascii_hexdigit())
-            || !(1..=MAX_READING_PARTS).contains(&part.count)
-            || part.index >= part.count
-        {
+        if !part.is_valid() {
             return Err(ExtensionHandlerError::invalid_argument(
                 "Invalid reading part",
             ));
         }
-        let voice = if let Some(reading) = previous {
+        let plan = current_plan?;
+        let plan = if let Some(reading) = previous {
             if reading.in_flight.is_some()
                 || reading.next.index != part.index
                 || reading.next.count != part.count
                 || reading.revision != revision
+                || reading.plan.destination != plan.destination
             {
                 return Err(stale());
             }
-            reading.voice
+            reading.plan
         } else if part.index == 0 {
-            current(revision, current_revision, current_voice)?
+            current(revision, current_revision, plan)?
         } else {
             return Err(stale());
         };
-        let ticket = if part.count > 1 {
-            make_room(&mut entries, actor)?;
-            let ticket = Arc::new(());
-            entries.push(Reading {
-                actor: actor.to_owned(),
-                next: part,
-                voice: voice.clone(),
-                revision,
-                last_activity: Instant::now(),
-                in_flight: Some(ticket.clone()),
-            });
-            Some(ticket)
-        } else {
-            None
-        };
-        Ok(VoiceSelection {
-            voice,
-            readings: self,
-            ticket,
+        // A one-part reading can itself span multiple audio blocks.
+        make_room(&mut entries, actor)?;
+        let ticket = Arc::new(());
+        entries.push(Reading {
+            actor: actor.to_owned(),
+            next: part,
+            plan: plan.clone(),
+            revision,
+            last_activity: Instant::now(),
+            in_flight: Some(ticket.clone()),
+        });
+        Ok(ReadingPartGuard {
+            plan,
+            readings: self.clone(),
+            ticket: Some(ticket),
         })
     }
 }
@@ -140,7 +134,20 @@ fn make_room(entries: &mut Vec<Reading>, actor: &str) -> Result<()> {
     Ok(())
 }
 
-impl VoiceSelection<'_> {
+impl ReadingPartGuard {
+    pub(super) fn check_active(&self) -> Result<()> {
+        if let Some(ticket) = &self.ticket
+            && !self
+                .readings
+                .entries()?
+                .iter()
+                .any(|reading| reading.owns(ticket))
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
     pub(super) fn complete(mut self) -> Result<String> {
         if let Some(ticket) = self.ticket.take() {
             let mut entries = self.readings.entries()?;
@@ -157,11 +164,11 @@ impl VoiceSelection<'_> {
                 reading.last_activity = Instant::now();
             }
         }
-        Ok(std::mem::take(&mut self.voice))
+        Ok(std::mem::take(&mut self.plan.voice))
     }
 }
 
-impl Drop for VoiceSelection<'_> {
+impl Drop for ReadingPartGuard {
     fn drop(&mut self) {
         if let Some(ticket) = &self.ticket
             && let Ok(mut entries) = self.readings.entries()
@@ -179,9 +186,9 @@ impl Reading {
     }
 }
 
-fn current(revision: u64, active: u64, voice: &str) -> Result<String> {
+fn current(revision: u64, active: u64, plan: SynthesisPlan) -> Result<SynthesisPlan> {
     if revision == active {
-        Ok(voice.to_owned())
+        Ok(plan)
     } else {
         Err(stale())
     }

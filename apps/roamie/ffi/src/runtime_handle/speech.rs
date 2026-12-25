@@ -4,43 +4,83 @@
 
 //! Native-only audio transfers. The JavaScript boundary receives settings and meter levels.
 
-use crate::{BridgeError, SessionHandle, executor::execute};
+use crate::{
+    BridgeError, SessionHandle,
+    executor::{Cursor, execute},
+    types::ResolvedSpeech,
+};
 use o_machine_roamie_core::{RoamieError, runtime};
 use std::sync::Arc;
 
 #[derive(uniffi::Object)]
 pub struct SpeechReading {
-    reading: runtime::SpeechReading,
+    cursor: Arc<Cursor<runtime::SpeechReading>>,
+    hands_free: bool,
 }
 
 #[uniffi::export]
 impl SpeechReading {
-    pub fn part_count(&self) -> u32 {
-        u32::try_from(self.reading.part_count()).unwrap_or_default()
-    }
-
     pub fn hands_free(&self) -> bool {
-        self.reading.hands_free
+        self.hands_free
     }
 
-    pub async fn synthesize_part(self: Arc<Self>, index: u32) -> Result<Vec<u8>, BridgeError> {
-        execute(async move { self.reading.synthesize_part(index as usize).await }).await
+    pub fn cancel(&self) {
+        self.cursor.cancel();
+    }
+
+    pub async fn next_wave(self: Arc<Self>) -> Result<Option<Vec<u8>>, BridgeError> {
+        struct CancelOnDrop {
+            cursor: Arc<Cursor<runtime::SpeechReading>>,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.cursor.cancel();
+                }
+            }
+        }
+        let mut cancel_on_drop = CancelOnDrop {
+            cursor: self.cursor.clone(),
+            armed: true,
+        };
+        let result = execute(async move {
+            let mut attempted = false;
+            let result = self
+                .cursor
+                .read(async |reading| {
+                    attempted = true;
+                    reading.next_wave().await
+                })
+                .await;
+            if attempted && result.is_err() {
+                self.cursor.cancel();
+            }
+            result
+        })
+        .await;
+        cancel_on_drop.armed = false;
+        result
     }
 }
 
 #[uniffi::export]
 impl SessionHandle {
-    /// A missing service, ambiguous installation or unconfigured instance disables voice only.
-    pub async fn resolve_speech(&self, preferred: Option<String>) -> Result<String, BridgeError> {
+    /// Resolve recognition and playback independently. The domain checks which
+    /// capabilities the requested interaction needs before starting any audio.
+    pub async fn resolve_speech(
+        &self,
+        preferred: Option<String>,
+    ) -> Result<ResolvedSpeech, BridgeError> {
         let session = self.session.clone();
         execute(async move {
-            session
-                .speech_directory(preferred)
-                .await?
-                .selected
-                .filter(|profile| profile.configured)
-                .map(|profile| profile.namespace)
-                .ok_or_else(|| RoamieError::SpeechUnavailable.into())
+            let target = session.resolve_speech(preferred).await?;
+            Ok(ResolvedSpeech {
+                namespace: target.namespace,
+                revision: target.revision.to_string(),
+                recognition: target.recognition.into(),
+                playback: target.playback.into(),
+            })
         })
         .await
     }
@@ -50,9 +90,19 @@ impl SessionHandle {
         namespace: String,
         voice: String,
         chinese: bool,
+        revision: String,
+        synthesis_speed: Option<f64>,
     ) -> Result<Vec<u8>, BridgeError> {
         let session = self.session.clone();
-        execute(async move { session.preview_voice(namespace, voice, chinese).await }).await
+        execute(async move {
+            let revision = revision
+                .parse()
+                .map_err(|_| RoamieError::InvalidTransition)?;
+            session
+                .preview_voice(namespace, voice, chinese, revision, synthesis_speed)
+                .await
+        })
+        .await
     }
 
     pub async fn recognize_capture(
@@ -80,7 +130,10 @@ impl SessionHandle {
             let reading = session
                 .prepare_reading(namespace, operation_id.try_into()?)
                 .await?;
-            Ok(Arc::new(SpeechReading { reading }))
+            Ok(Arc::new(SpeechReading {
+                hands_free: reading.hands_free,
+                cursor: Cursor::new(reading),
+            }))
         })
         .await
     }

@@ -7,7 +7,6 @@ import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import ChevronUp from 'lucide-react-native/icons/chevron-up';
 import { useState } from 'react';
 import { View } from 'react-native';
-import { artworkLicenses } from '../../design/artworkLicenses';
 import { BrandMark } from '../../design/BrandMark';
 import { Row } from '../../design/primitives/Action';
 import { Group } from '../../design/primitives/Page';
@@ -16,6 +15,7 @@ import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
 import { size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import { openSourceLicenses } from './openSourceLicenses';
 
 export function AboutSheet({ dismiss }: { dismiss: () => void }) {
   const { t } = useLanguage();
@@ -32,8 +32,8 @@ export function AboutSheet({ dismiss }: { dismiss: () => void }) {
           </Text>
         )}
       </View>
-      <Group title={t('artworkLicenses')}>
-        {artworkLicenses.map(({ name, license }) => {
+      <Group title={t('openSourceLicenses')}>
+        {openSourceLicenses.map(({ name, license }) => {
           const expanded = expandedLicense === name;
           const Chevron = expanded ? ChevronUp : ChevronDown;
           return (

@@ -14,6 +14,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -31,7 +32,15 @@ class SpeechConversationTest {
         override fun dispatch(request: AudioRequest) { effects.trySend(request.effect) }
     }
 
-    @Test fun recognizesAndInterruptsCommittedReply() {
+    @Test fun previewsCurrentVoice() = withSpeechSession { session, target, voice ->
+        val wave = session.previewVoice(target.namespace, voice, false, target.revision, null)
+        assertTrue(wave.size > 44)
+        assertEquals(24_000, ByteBuffer.wrap(wave).order(ByteOrder.LITTLE_ENDIAN).getInt(24))
+        assertEquals(target.revision, session.resolveSpeech(target.namespace).revision)
+        report("preview_samples", (wave.size - 44) / 2L)
+    }
+
+    private fun withSpeechSession(checkSpeech: suspend (SessionHandle, ResolvedSpeech, String) -> Unit) {
         val invitation = File(context.cacheDir, "speech-test-invitation")
         val required = InstrumentationRegistry.getArguments().getString("requireSpeech") == "1"
         if (required) assertTrue("Missing test invitation", invitation.isFile)
@@ -52,7 +61,15 @@ class SpeechConversationTest {
                 worker.pair(uri, MobilePlatform.ANDROID, "Speech test").use { pairing ->
                     try {
                         worker.activate(pairing).use { session ->
-                            withTimeout(90_000) { converse(session) }
+                            withTimeout(90_000) {
+                                while (session.snapshot().environment.data != ConnectionState.CONNECTED) delay(50)
+                                val target = session.resolveSpeech(null)
+                                val directory = session.screenAction("""{"action":"speech_directory"}""")
+                                val selected = JSONObject(directory).getJSONObject("selected")
+                                assertEquals(target.namespace, selected.getString("namespace"))
+                                assertEquals(target.revision, selected.getString("revision"))
+                                checkSpeech(session, target, selected.getString("voice"))
+                            }
                         }
                     } finally { worker.removePairing(pairing) }
                 }
@@ -64,11 +81,10 @@ class SpeechConversationTest {
         }
     }
 
-    private suspend fun converse(session: SessionHandle) {
-        while (session.snapshot().environment.data != ConnectionState.CONNECTED) delay(50)
-        val speech = session.resolveSpeech(null)
-        val english = session.previewVoice(speech, "Ethan", false)
-        val chinese = session.previewVoice(speech, "Cherry", true)
+    @Test fun recognizesAndInterruptsCommittedReply() = withSpeechSession { session, target, voice ->
+        val speech = target.namespace
+        val english = session.previewVoice(speech, voice, false, target.revision, null)
+        val chinese = session.previewVoice(speech, voice, true, target.revision, null)
         session.voice(VoiceAction.Start(VoiceInteractionMode.HANDS_FREE, VoiceInputFormat.DICTATION))
         val first = effects.receive() as VoiceEffect.StartCapture
         val utterance = detect(english, CaptureMode.HANDS_FREE) {
@@ -76,6 +92,8 @@ class SpeechConversationTest {
         }
         val endOfSpeech = elapsedRealtimeNanos()
         val transcript = recognize(session, speech, first.operationId, utterance)
+        val recognized = elapsedRealtimeNanos()
+        report("recognition_ms", (recognized - endOfSpeech) / 1_000_000)
         // A greeting may be omitted or punctuated differently. Require a phrase
         // from this preview, including words beyond the initial "Hello".
         val englishWords = transcript.lowercase().split(Regex("[^a-z]+")).toSet()
@@ -85,24 +103,25 @@ class SpeechConversationTest {
         assertTrue("English preview not recognized", englishMatches >= 2)
         session.submitTranscript(first.operationId, localId(), transcript)
         val play = effects.receive() as VoiceEffect.PlayReply
-        val response = session.prepareReading(speech, play.operationId).use { reading ->
+        val committed = elapsedRealtimeNanos()
+        report("transcript_to_reply_ms", (committed - recognized) / 1_000_000)
+        val interruption = session.prepareReading(speech, play.operationId).use { reading ->
             assertTrue(reading.handsFree())
-            reading.synthesizePart(0u)
-        }
-        assertTrue(response.size > 44)
-        report("end_to_first_wave_ms", (elapsedRealtimeNanos() - endOfSpeech) / 1_000_000)
-        val interruption = coroutineScope {
-            val firstOutput = CompletableDeferred<Long>()
-            SpeechOutput { firstOutput.complete(elapsedRealtimeNanos()) }.use { output ->
-                val playback = launch(Dispatchers.IO) { output.play(response); output.drain() }
-                report("end_to_output_meter_ms", (firstOutput.await() - endOfSpeech) / 1_000_000)
-                assertTrue("No active playout to interrupt", playback.isActive)
-                detect(chinese, CaptureMode.BARGE_IN) {
-                    val onset = elapsedRealtimeNanos()
-                    output.stop()
-                    report("onset_to_stop_us", (elapsedRealtimeNanos() - onset) / 1_000)
-                    playback.join()
-                    session.voice(VoiceAction.SpeechDuringPlayback(play.operationId))
+            coroutineScope {
+                val firstOutput = CompletableDeferred<Long>()
+                SpeechOutput(forCall = true) { firstOutput.complete(elapsedRealtimeNanos()) }.use { output ->
+                    val playback = launch(Dispatchers.IO) { playReading(reading, output) }
+                    val outputAt = firstOutput.await()
+                    report("reply_to_output_meter_ms", (outputAt - committed) / 1_000_000)
+                    report("end_to_output_meter_ms", (outputAt - endOfSpeech) / 1_000_000)
+                    assertTrue("No active playout to interrupt", playback.isActive)
+                    detect(chinese, CaptureMode.BARGE_IN) {
+                        val onset = elapsedRealtimeNanos()
+                        output.stop()
+                        report("onset_to_stop_us", (elapsedRealtimeNanos() - onset) / 1_000)
+                        playback.cancelAndJoin()
+                        session.voice(VoiceAction.SpeechDuringPlayback(play.operationId))
+                    }
                 }
             }
         }

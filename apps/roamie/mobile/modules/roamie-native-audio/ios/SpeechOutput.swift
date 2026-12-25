@@ -55,6 +55,7 @@ final class SpeechOutput {
     private var current: CheckedContinuation<Void, Error>?
     private var sequence: UInt64 = 0
     private var stopped = false
+    private var paused = false
 
     init(engine: AVAudioEngine) throws {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1) else {
@@ -74,12 +75,19 @@ final class SpeechOutput {
         let part = sequence
         let meter = Task { [weak self] in
             for value in buffer.meters {
-                guard !Task.isCancelled else { return }
+                while self?.paused == true {
+                    try await Task.sleep(for: .milliseconds(20))
+                    guard !Task.isCancelled, self?.sequence == part else { return }
+                }
+                guard !Task.isCancelled, self?.sequence == part else { return }
                 onMeter(value)
                 try await Task.sleep(nanoseconds: 60_000_000)
             }
-            try await Task.sleep(nanoseconds: 2_000_000_000)
-            if self?.sequence == part { self?.stop() }
+            let expired = try await Self.waitUnpausedDrain(
+                isPaused: { self?.paused == true },
+                isActive: { self?.sequence == part }
+            )
+            if expired, self?.sequence == part { self?.stop() }
         }
         defer { meter.cancel() }
         try await withTaskCancellationHandler {
@@ -88,7 +96,7 @@ final class SpeechOutput {
                 node.scheduleBuffer(buffer.samples, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                     Task { @MainActor in self?.finish(part) }
                 }
-                if !node.isPlaying { node.play() }
+                if !paused && !node.isPlaying { node.play() }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -97,11 +105,33 @@ final class SpeechOutput {
         }
     }
 
+    static func waitUnpausedDrain(
+        timeoutMs: Int = 2_000,
+        stepMs: Int = 20,
+        isPaused: @MainActor () -> Bool,
+        isActive: @MainActor () -> Bool
+    ) async throws -> Bool {
+        var remainingMs = timeoutMs
+        while remainingMs > 0 {
+            try await Task.sleep(for: .milliseconds(stepMs))
+            guard !Task.isCancelled, isActive() else { return false }
+            if !isPaused() { remainingMs -= stepMs }
+        }
+        return !Task.isCancelled && isActive()
+    }
+
     private func finish(_ part: UInt64) {
         guard sequence == part, !stopped else { return }
         let continuation = current
         current = nil
         continuation?.resume()
+    }
+
+    func setPaused(_ value: Bool) {
+        guard !stopped, paused != value else { return }
+        paused = value
+        guard current != nil else { return }
+        if paused { node.pause() } else { node.play() }
     }
 
     func stop() {

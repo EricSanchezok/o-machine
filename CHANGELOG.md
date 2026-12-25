@@ -6,6 +6,125 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+
+
+
+## [v0.1.6] - 2026-12-24
+
+### Features
+
+- **ui**: draw and explore native visual answers in Homie and Roamie (`cdc241f`)
+- **ui**: delegate visual answers with a session-scoped visualize skill (`57891f7`)
+- **ui**: deliver interactive answers to Homie and Roamie (`d18b394`)
+- **todo**: bind task completions to a reviewed item and revision (`100fb3a`)
+
+### Fixes
+
+- **ui**: meter calculations and preserve interactive answers across reconnects (`721cd5f`)
+- **media**: bound still decoding and preserve original exports across clients (`4257eea`)
+- **media**: render camera stills across previews and model inputs (`9b66d15`)
+
+### Other Changes
+
+- showcase Homie, Roamie and distributed extensions on the homepage (`abc9c78`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.5...v0.1.6
+## [v0.1.5] - 2026-12-23
+
+### Features
+
+- **homie**: browse and reuse paired conversation attachments with session-bound previews (`d51e291`)
+- **roamie**: browse, locate and reuse confirmed files from the conversation library (`2215937`)
+- **roamie**: index confirmed attachments by paired conversation and source position (`f88ba69`)
+- **media**: negotiate private image renditions and isolate the mobile cache (`81a66a5`)
+- **gateway**: stream verified originals and resume interrupted downloads without replay (`48621a5`)
+
+### Fixes
+
+- **roamie**: keep displayed photos and their strip attached through network changes (`34d9b6c`)
+- **roamie**: animate adjacent photo buttons without replaying settled swipes (`e855af8`)
+- **roamie**: follow bounded list measurement progress when locating a message (`6d9c31f`)
+- **roamie**: use consistent file labels and bind automatic previews to their session (`126b6e4`)
+- **homie**: bind staged thumbnails to verified uploads and honor declared file types (`0fdc521`)
+- **browser**: recheck the tab location before answering a dialog (`4a49776`)
+- **roamie**: scope message lookup and file selection to the retained conversation (`893a118`)
+- **roamie**: keep library results mounted and retry album continuations at the failed cursor (`e6c84c8`)
+- **roamie**: separate photo requests from layout and retry the failed viewer independently (`73c53a6`)
+- **roamie**: share export type decisions and scope temporary originals to native readers (`b74992b`)
+- **homie**: reconcile staged files across drafts and reject excess batches without eviction (`bfec805`)
+- **homie**: continue photo navigation across pages and retain history on reconnect (`0f06b4f`)
+- **homie**: bind media actions to the displayed session and preserve library state on blur (`a0da5a2`)
+- **homie**: coalesce preview reads and isolate original grants by session (`f2decb6`)
+- **homie**: separate blob authorization and stream verified native files outside cache eviction (`1db00df`)
+- **roamie**: bound new drafts in core and isolate local library indexing (`e0dcbad`)
+- **roamie**: keep cache cleanup available under disk pressure and verify local photo sources (`ac49a01`)
+- **media**: bound raster decoding and cache verified preview outcomes (`42a0013`)
+- **gateway**: verify response headers before buffering and recover interrupted blob reads (`827a3fa`)
+- **roamie**: show cold previews early and continue albums across library pages (`af751af`)
+- **media**: respect download progress and preserve pairings through proxy failures (`b1b0959`)
+- **roamie**: retain visible photo surfaces through page turns and delayed decodes (`27b5d71`)
+- **roamie**: keep photo previews stable across streaming and reconnects (`e9fd042`)
+- **browser**: preserve input uncertainty and reconcile tabs after cancellation (`1674587`)
+- **mcp**: keep authenticated HTTP redirects on the configured origin (`61e2014`)
+- **roamie**: keep replies at the live edge and load visible photo previews (`335897e`)
+- **mcp**: negotiate a legacy session when an HTTP gateway rejects discovery (`8565a22`)
+- **browser**: dispatch each click once and stop on uncertain input (`4ee6b6e`)
+- **roamie-mobile**: harden voice recorder gestures, notification state, call captions, and naming (`e42b694`)
+- **roamie-native**: fix Android/iOS audio routes, presence cover, voice races, and notification consent (`159eee3`)
+- **roamie-core**: harden SpeechReading state, phrase boundaries, VAD cleanup, and push recovery (`4dcbc35`)
+- **speech**: harden waiting stream lifecycle, voice pinning, and streaming names (`5fff3b4`)
+- **roamie**: preserve visible windows and recover notification enrollment (`ba46a99`)
+
+### Other Changes
+
+- **apps**: prune obsolete Homie/Roamie tests, dead Iroh branch, and presign flake (`edf0828`)
+- test(core,extensions): prune redundant, obsolete, and dead-harness tests (`e1fd515`)
+- **roamie**: isolate registration denial from concurrent push presence checks (`e4f7e8f`)
+- Keep the latest voice caption visible in small windows and across collapse (`cd978a3`)
+- Prevent unexpected speaker playback after losing a call device and honor delayed microphone cancellation (`268928f`)
+- Keep short answers across the transition from playback to listening (`3091b4d`)
+- Recover notification setup deadlines after the mobile process restarts (`667ff26`)
+- Restore focused conversations on a rapid return from Android Overview (`0cf5343`)
+- Keep Android audio routing off the main thread and honor hangup during startup (`ed41d1e`)
+- Keep Android task restoration and notification taps in step with window visibility (`6730092`)
+- Stream bounded Speech audio to Roamie over negotiated Control pulls (`36373d3`)
+- Keep Roamie voice calls alive across noise and preserve capped recordings (`4fadd2b`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.4...v0.1.5
+## [v0.1.4] - 2026-12-22
+
+### Features
+
+- **release**: wire official Roamie push distribution, Android signing, push-relay container, stdio MCP runtimes, and speech fixes (`d81cf92`)
+- **speech**: configure recognition and synthesis independently across clients (`1c53cde`)
+
+### Other Changes
+
+- link the O-Machine paper and citations to arXiv (#38) (`d434108`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.3...v0.1.4
+## [v0.1.3] - 2026-12-22
+
+### Features
+
+- **roamie, speech, push**: add the Roamie mobile companion (`apps/roamie`) with shared `speech@1.0` (`om-ext-speech`) and `push@1.0` (`om-ext-push`) extensions, standalone `roamie-push-relay` binary, Android release APK, and iOS XCFramework release bundle (#31) (`e06ae4f`)
+- **messages**: carry versioned message presentations across `proto`, `storage`, `kernel`, `gateway`, and `sdk` with per-reader format negotiation, unified Signal projection, cancel-safe asset pinning, bounded client downloads, and SQLite recovery (Spec 0055, ADR 0080) (`c7f3272`)
+- **transport**: add optional Iroh 1.7 QUIC NAT-traversal transport (`OMACHINE_IROH_ENABLED`) with direct/relay dialing, pairing profile support, and failover hardening (ADR 0055) (`ea55716`, `aaad9bd`, `280efa8`, `0e1c3ce`)
+
+### Fixes
+
+- **mcp**: auto-negotiate MCP `2026-07-28` discovery and `2025-11-25` legacy initialize lifecycles (with strict-legacy stdio respawn), handle deferred 401/403 runtime and discovery challenges with generation-guarded teardown and Agent-Native diagnostics, append Google OAuth offline/consent parameters, union 403 `insufficient_scope` grants, detect public PKCE `client_id` rotation, and zeroize extracted refresh tokens (`02b3e3d`)
+- **homie**: anchor Bot live elapsed timer on active turn (#30) (`cdd4cb6`) and publish routable pairing tickets with session-bound local media (`18013d8`)
+- **embodied**: serialize control admission, recover failed dialogue deliveries, ignore replayed dialogue before updating pending speech, revoke suspended directives on halt during a Brain turn, keep notifications distinct across restarts, preserve active lease assignments, and allow fresh handoffs after actuation settles (`d8f3a4f`, `63e75ff`, `5355e35`, `df4df77`, `94e88f1`, `a3187ac`)
+- **roamie**: align iOS FFI builds with `RoamieBindings.podspec`'s `IPHONEOS_DEPLOYMENT_TARGET` (`16.4`) across device and simulator targets (`3678dfb`)
+
+### Release, Docs & Other Changes
+
+- **release**: harden Roamie Android/iOS release builds (SHA-256-verified `cargo-ndk` v4.1.2, `setup-android@v4`, runner disk cleanup, pinned CMake, direct `build-ffi.mjs ios`) and extend `preflight` CI wait timeout to 20 minutes (`3788976`)
+- **docs**: publish the O-Machine preprint as the preferred citation (#36) (`7c2b9f9`) and showcase distributed extensions on the homepage (#29) (`2a7557f`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.2...v0.1.3
+
 ## [v0.1.2] - 2026-12-19
 
 ### Features

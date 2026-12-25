@@ -83,7 +83,11 @@ where
             }
             if endpoints.len() > 1 && (is_identity_err || err.is_retryable()) {
                 let best = endpoints
-                    .probe_and_select(config.expected_machine_id.as_ref(), config.connect_timeout)
+                    .probe_and_select(
+                        config.expected_machine_id.as_ref(),
+                        config.connect_timeout,
+                        None,
+                    )
                     .await?;
                 ClientWsSession::connect(config, endpoints.transport(), &best, path_and_query).await
             } else {

@@ -1,0 +1,185 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Prepare selected photos once and render bounded stills. File sends and retries keep their bytes.
+
+use super::{RuntimeError, RuntimeResult};
+use crate::storage::StagedAttachment;
+use image::{
+    DynamicImage, ImageEncoder, ImageFormat,
+    codecs::{jpeg::JpegEncoder, png::PngEncoder},
+};
+use raster::{AnimationPolicy, DecodeBudget, RasterFormat};
+use sdk::BlobPreview;
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+const TARGET_BYTES: usize = 1024 * 1024;
+// Local files already selected by the user have a separate limit from
+// automatic original transfers and the offline original cache.
+const MAX_LOCAL_PHOTO_BYTES: usize = 20 * 1024 * 1024;
+const DECODE_BUDGET: DecodeBudget = DecodeBudget {
+    max_edge: 8192,
+    max_bytes: 64 * 1024 * 1024,
+};
+const MAX_EDGE: u32 = 2048;
+
+// Full resolution decoding is the expensive step. Compose and display share
+// one slot, including cancelled work still running on the blocking pool.
+static DECODER: Semaphore = Semaphore::const_new(1);
+
+pub(super) fn try_decoder_slot() -> Option<SemaphorePermit<'static>> {
+    DECODER.try_acquire().ok()
+}
+
+pub(super) async fn decoder_slot() -> RuntimeResult<SemaphorePermit<'static>> {
+    DECODER
+        .acquire()
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)
+}
+
+/// Prepare one explicitly selected photo before enqueue. Returns the original on an unsupported
+/// format, animation, codec failure, excessive decode cost or lack of a smaller encoding.
+/// Pass-through bytes can retain EXIF data. This operation is not a metadata scrubber.
+pub async fn prepare_photo(mut photo: StagedAttachment) -> RuntimeResult<StagedAttachment> {
+    let mime = crate::storage::validate_media(&photo.mime, photo.content.len())?;
+    let Some(format) = RasterFormat::from_mime(mime.essence_str()) else {
+        return Ok(photo);
+    };
+    if photo.content.len() > MAX_LOCAL_PHOTO_BYTES || !format.can_optimize_upload() {
+        return Ok(photo);
+    }
+    let permit = decoder_slot().await?;
+    let executor =
+        tokio::runtime::Handle::try_current().map_err(|_| RuntimeError::RuntimeUnavailable)?;
+    executor
+        .spawn_blocking(move || {
+            let _permit = permit;
+            if let Some(encoded) = optimize(&photo.content, format.mime()) {
+                photo.content = encoded.content;
+                encoded.format.to_mime_type().clone_into(&mut photo.mime);
+                if let Some(name) = &mut photo.name {
+                    let basename = name.rsplit(['/', '\\']).next().unwrap_or(name);
+                    let stem = basename.rsplit_once('.').map_or(basename, |(stem, _)| stem);
+                    let stem = if stem.chars().all(|ch| ch == '.' || ch.is_whitespace()) {
+                        "photo"
+                    } else {
+                        stem
+                    };
+                    let extension = if encoded.format == ImageFormat::Png {
+                        "png"
+                    } else {
+                        "jpg"
+                    };
+                    *name = format!("{stem}.{extension}");
+                }
+            }
+            photo
+        })
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)
+}
+
+struct EncodedPhoto {
+    format: ImageFormat,
+    content: Vec<u8>,
+}
+
+fn optimize(bytes: &[u8], mime: &str) -> Option<EncodedPhoto> {
+    let format = image::guess_format(bytes).ok()?;
+    if format.to_mime_type() != mime {
+        return None;
+    }
+    let mut decoder = DECODE_BUDGET.open(bytes, format, AnimationPolicy::Skip)?;
+    let (width, height) = decoder.dimensions();
+    let edge = width.max(height);
+    if edge <= MAX_EDGE && bytes.len() <= TARGET_BYTES {
+        return None;
+    }
+    let orientation = decoder.orientation().ok()?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    if edge > MAX_EDGE {
+        image = image.thumbnail(MAX_EDGE, MAX_EDGE);
+    }
+    image.apply_orientation(orientation);
+    encode_smaller(image, bytes.len())
+}
+
+/// A small, orientation-correct still for a native view. An unsupported
+/// attachment retains its regular file action.
+pub async fn photo_thumbnail(bytes: Vec<u8>) -> RuntimeResult<Option<Vec<u8>>> {
+    if bytes.len() > MAX_LOCAL_PHOTO_BYTES {
+        return Ok(None);
+    }
+    render_preview(bytes, BlobPreview::Thumbnail, decoder_slot().await?).await
+}
+
+/// An explicit open on a device without a decoder for the original. Use
+/// the private local copy, never a path supplied by the UI or a remote URL.
+pub async fn preview_original_photo(bytes: Vec<u8>) -> RuntimeResult<Option<Vec<u8>>> {
+    if bytes.len() > MAX_LOCAL_PHOTO_BYTES {
+        return Ok(None);
+    }
+    render_preview(bytes, BlobPreview::Viewer, decoder_slot().await?).await
+}
+
+pub(super) async fn render_preview(
+    bytes: Vec<u8>,
+    size: BlobPreview,
+    permit: SemaphorePermit<'static>,
+) -> RuntimeResult<Option<Vec<u8>>> {
+    let executor =
+        tokio::runtime::Handle::try_current().map_err(|_| RuntimeError::RuntimeUnavailable)?;
+    executor
+        .spawn_blocking(move || {
+            let _permit = permit;
+            DECODE_BUDGET
+                .preview(&bytes, size.max_edge(), size.max_bytes())
+                .map(|preview| preview.bytes)
+        })
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)
+}
+
+fn encode_smaller(mut image: DynamicImage, original_size: usize) -> Option<EncodedPhoto> {
+    let alpha = image.color().has_alpha();
+    let format = if alpha {
+        ImageFormat::Png
+    } else {
+        ImageFormat::Jpeg
+    };
+    let mut best = None;
+    let mut smallest = original_size;
+    for (edge, quality) in [(MAX_EDGE, 88), (1600, 82), (1280, 76), (960, 72)] {
+        if image.width().max(image.height()) > edge {
+            image = image.thumbnail(edge, edge);
+        } else if alpha && edge != MAX_EDGE {
+            // PNG has no quality knob. Repeating the same dimensions cannot help.
+            continue;
+        }
+        let mut content = Vec::new();
+        if alpha {
+            PngEncoder::new(&mut content)
+                .write_image(
+                    image.to_rgba8().as_raw(),
+                    image.width(),
+                    image.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .ok()?;
+        } else {
+            JpegEncoder::new_with_quality(&mut content, quality)
+                .encode_image(&image.to_rgb8())
+                .ok()?;
+        }
+        if content.len() < smallest {
+            smallest = content.len();
+            best = Some(EncodedPhoto { format, content });
+            if smallest <= TARGET_BYTES {
+                break;
+            }
+        }
+    }
+    best
+}

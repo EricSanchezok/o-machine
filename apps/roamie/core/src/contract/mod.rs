@@ -4,6 +4,7 @@
 
 //! Mobile boundary values. Protocol objects stay on the Rust side of projections.
 
+pub mod attachments;
 pub mod avatar;
 pub mod blob;
 pub mod bot;

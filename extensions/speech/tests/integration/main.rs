@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! This opt-in check uses synthetic phrases only. Inject a scoped provider credential
-//! into this test process. No media, signed URL, response body or credential is logged.
+mod client;
+mod compatible;
+mod progressive;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use om_ext_speech::{SpeechService, wave};
@@ -12,9 +13,9 @@ use serde_json::{Value, json};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-#[tokio::test]
-#[ignore = "requires an injected DashScope test credential and network access"]
-async fn mandarin_and_english_round_trip() -> TestResult {
+/// This opt-in check uses synthetic phrases only. Inject a scoped provider credential
+/// into this test process. No media, signed URL, response body or credential is logged.
+fn cloud_fixture() -> TestResult<(SpeechService, Actor, ExtensionConfigSnapshot)> {
     let key = std::env::var("DASHSCOPE_API_KEY").map_err(|_| "missing provider credential")?;
     let service = SpeechService::new(Source::new(SourceId::new("ext:spoken")?, "extension"))
         .map_err(|e| e.message)?;
@@ -23,6 +24,13 @@ async fn mandarin_and_english_round_trip() -> TestResult {
     };
     let mut config = ExtensionConfigSnapshot::default();
     config.secrets.insert("api_key".into(), key);
+    Ok((service, actor, config))
+}
+
+#[tokio::test]
+#[ignore = "requires an injected DashScope test credential and network access"]
+async fn mandarin_and_english_round_trip() -> TestResult {
+    let (service, actor, mut config) = cloud_fixture()?;
     for (voice, phrase, keyword) in [
         ("Cherry", "你好，今天是星期五，明天休息。", "星期五"),
         ("Ethan", "We will meet at the library on Friday.", "friday"),

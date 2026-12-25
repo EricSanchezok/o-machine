@@ -13,6 +13,24 @@ use serde::Serialize;
 
 const INTERFACE: &str = "todo@1.0";
 
+impl super::SessionHandle {
+    pub async fn review_todo(
+        &self,
+        target: crate::runtime::CompletionTarget,
+    ) -> RuntimeResult<crate::runtime::CompletionReview> {
+        self.control(|client| async move { Ok(target.review(&client).await?) })
+            .await
+    }
+
+    pub async fn confirm_todo(
+        &self,
+        review: crate::runtime::CompletionReview,
+    ) -> RuntimeResult<()> {
+        self.control(|client| async move { Ok(review.confirm(&client).await?) })
+            .await
+    }
+}
+
 #[derive(Serialize)]
 pub struct Page {
     lists: Vec<List>,

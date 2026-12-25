@@ -9,16 +9,24 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Process
+import uniffi.o_machine_roamie_ffi.ImageFileType
+import uniffi.o_machine_roamie_ffi.detectImageType
+import java.io.DataInputStream
 import java.io.File
 import java.io.InputStream
 
 internal const val MAX_IMPORT_BYTES = 50L * 1024 * 1024
+internal const val MAX_LOCAL_PHOTO_BYTES = 20L * 1024 * 1024
 
 private val mimePattern = Regex("[a-z0-9.+_-]+/[a-z0-9.+_-]+")
 private val directionalControls = Regex("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
-private val optimizablePhotoMimes = setOf("image/jpeg", "image/png", "image/webp")
 
-internal fun isOptimizablePhoto(mime: String): Boolean = mime in optimizablePhotoMimes
+/** A hint from a completed private copy, never a substitute for decoding. */
+internal fun File.imageTypeHint(): ImageFileType? {
+    val prefix = ByteArray(minOf(length(), 32L).toInt())
+    DataInputStream(inputStream()).use { it.readFully(prefix) }
+    return detectImageType(prefix)
+}
 
 internal fun canonicalFile(file: File): File =
     runCatching { file.canonicalFile }.getOrElse { file.absoluteFile }
@@ -40,7 +48,7 @@ internal fun sweepTemporaryFiles(
 }
 
 internal fun mediaType(value: String?): String =
-    value?.takeIf { it.length <= 128 }?.substringBefore(';')?.trim()?.lowercase()
+    value?.substringBefore(';')?.trim()?.takeIf { it.length <= 128 }?.lowercase()
         ?.takeIf(mimePattern::matches) ?: "application/octet-stream"
 
 internal fun mediaDisplayName(value: String?): String {
@@ -50,12 +58,15 @@ internal fun mediaDisplayName(value: String?): String {
     return label.take(180).dropLastWhile(Char::isHighSurrogate)
 }
 
-internal fun previewSuffix(name: String, mime: String): String {
-    val suffix = mediaDisplayName(name).substringAfterLast('.', "").trim().lowercase()
-    if (mime == "application/vnd.android.package-archive" || suffix == "apk") {
-        throw HostFailure("invalid_attachment")
+/** Leave room for the verified suffix and for a picker to add a collision number. */
+internal fun exportLabel(name: String, suffix: String): String {
+    val stem = mediaDisplayName(name).substringBeforeLast('.')
+    var end = stem.length
+    while (end > 0 && stem.substring(0, end).toByteArray().size > 200) {
+        end = stem.offsetByCodePoints(end, -1)
     }
-    return suffix.takeIf { it.length in 1..10 && it.all(Char::isLetterOrDigit) } ?: "bin"
+    val label = stem.take(end).trimEnd().takeUnless { it.isBlank() || it.startsWith('.') } ?: "Roamie"
+    return "$label.$suffix"
 }
 
 /** An incoming intent cannot borrow Roamie's authority over its own providers.

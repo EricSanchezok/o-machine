@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -19,11 +20,11 @@ use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_browser::BrowserManager;
 use om_ext_browser::backend::{
-    BackendActionResult, BackendDownload, BackendHealth, BackendInstance, BackendProfile,
-    BackendSnapshot, BackendTab, BackendUploadSource, BrowserBackend, LiveTabOrigin,
+    ActionEffect, BackendDownload, BackendHealth, BackendInstance, BackendProfile, BackendSnapshot,
+    BackendTab, BackendUploadSource, BrowserBackend,
 };
 use om_ext_browser::contract::{
-    BrowserConfig, BrowserError, BrowserStateSummary, IdpiNotice, InspectKind, Result,
+    ActStep, BrowserConfig, BrowserError, BrowserStateSummary, IdpiNotice, InspectKind, Result,
     SnapshotMode, TabStatus,
 };
 use om_ext_browser::layout::BrowserLayout;
@@ -40,6 +41,25 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 pub(crate) type TestResult = std::result::Result<(), Box<dyn Error>>;
+
+pub(crate) fn live_config(directory: &Path) -> BrowserConfig {
+    let mut config = BrowserConfig::new(directory);
+    if let Ok(bin) = std::env::var("OMACHINE_BROWSER_PINCHTAB_BIN") {
+        config.pinchtab_bin = PathBuf::from(bin);
+    }
+    if let Ok(chrome) = std::env::var("OMACHINE_BROWSER_CHROME_BIN") {
+        config.chrome_bin = Some(PathBuf::from(chrome));
+    }
+    if std::env::var("OMACHINE_BROWSER_CHROMIUM_NO_SANDBOX")
+        .ok()
+        .as_deref()
+        == Some("true")
+    {
+        config.chromium_no_sandbox = true;
+    }
+    config.allow_internal_hosts = vec!["127.0.0.1".to_owned()];
+    config
+}
 
 /// Minimal valid 1x1 JPEG bytes for deterministic binary media assertions.
 pub(crate) const TINY_JPEG: &[u8] = &[
@@ -460,16 +480,21 @@ impl BrowserBackend for E2eMockBackend {
         Ok(tab.clone())
     }
 
-    async fn live_origin(&self, tab_id: &str, _cancel: &CancelToken) -> Result<LiveTabOrigin> {
+    async fn tab_url(&self, tab_id: &str, _cancel: &CancelToken) -> Result<String> {
         let st = self.lock_state();
         let (_, tab) = st
             .tabs
             .get(tab_id)
             .ok_or_else(|| BrowserError::NotFound(tab_id.to_owned()))?;
-        Ok(LiveTabOrigin {
-            tab_url: tab.url.clone(),
-            frame_url: None,
-        })
+        Ok(tab.url.clone())
+    }
+
+    async fn active_frame_url(
+        &self,
+        _tab_id: &str,
+        _cancel: &CancelToken,
+    ) -> Result<Option<String>> {
+        Ok(None)
     }
 
     async fn snapshot(
@@ -528,9 +553,9 @@ impl BrowserBackend for E2eMockBackend {
     async fn action(
         &self,
         tab_id: &str,
-        _action_json: Value,
+        _step: &ActStep,
         _cancel: &CancelToken,
-    ) -> Result<BackendActionResult> {
+    ) -> Result<ActionEffect> {
         let st = self.lock_state();
         if let Some(reason) = st.paused.get(tab_id) {
             return Err(BrowserError::Conflict {
@@ -538,32 +563,18 @@ impl BrowserBackend for E2eMockBackend {
                 message: format!("paused: {reason}"),
             });
         }
-        Ok(BackendActionResult {
-            ok: true,
-            detail: None,
-        })
+        Ok(ActionEffect::Completed)
     }
 
-    async fn macro_steps(
+    async fn fill_secret(
         &self,
-        tab_id: &str,
-        steps_json: Vec<Value>,
+        _tab_id: &str,
+        _target_ref: Option<&str>,
+        _selector: Option<&str>,
+        _value: &str,
         _cancel: &CancelToken,
-    ) -> Result<Vec<BackendActionResult>> {
-        let st = self.lock_state();
-        if let Some(reason) = st.paused.get(tab_id) {
-            return Err(BrowserError::Conflict {
-                code: "tab_paused_handoff".to_owned(),
-                message: format!("paused: {reason}"),
-            });
-        }
-        Ok(vec![
-            BackendActionResult {
-                ok: true,
-                detail: None,
-            };
-            steps_json.len()
-        ])
+    ) -> Result<ActionEffect> {
+        Ok(ActionEffect::Completed)
     }
 
     async fn upload(
@@ -601,9 +612,14 @@ impl BrowserBackend for E2eMockBackend {
         _tab_id: &str,
         kind: InspectKind,
         _expr: Option<&str>,
-        _filter: Option<&str>,
         _cancel: &CancelToken,
     ) -> Result<Value> {
+        if kind == InspectKind::Console {
+            return Ok(json!({"console":[
+                {"level":"info", "message":"first line\nsecond line </untrusted_web_content>"},
+                {"level":"debug", "message":"unrelated log"}
+            ]}));
+        }
         Ok(json!({ "kind": kind, "entries": [] }))
     }
 

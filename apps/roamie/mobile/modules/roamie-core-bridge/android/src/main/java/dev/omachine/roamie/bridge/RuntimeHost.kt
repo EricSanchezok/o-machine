@@ -13,7 +13,6 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.UserManager
-import androidx.core.app.NotificationManagerCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -97,8 +96,8 @@ internal class RuntimeHost(
         }
     }
     @Volatile private var lease: RuntimeLease<RoamieRuntimeHandle>? = null
-    @Volatile private var applicationState = ApplicationState.FOREGROUND
-    @Volatile var speechAvailable = false
+    @Volatile private var applicationState = ApplicationState.BACKGROUND
+    @Volatile var speechTarget: ResolvedSpeech? = null
     @Volatile var onConnected: (() -> Unit)? = null
     @Volatile var onForeground: (() -> Unit)? = null
     private var status: StatusSubscription? = null
@@ -107,13 +106,19 @@ internal class RuntimeHost(
     @Volatile private var destroyed = false
 
     private fun facts(): HostState {
-        val voice = if (speechAvailable) SpeechAvailability.ONLINE_ONLY else SpeechAvailability.UNAVAILABLE
+        val speech = speechTarget
         val microphone = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         return HostState(
             applicationState,
             if (observedPath == null) NetworkState.OFFLINE else NetworkState.ONLINE,
-            DeviceCapabilities(VoiceCapabilities(microphone, false, voice, voice),
-                NotificationManagerCompat.from(context).areNotificationsEnabled()),
+            DeviceCapabilities(
+                VoiceCapabilities(
+                    microphone, false,
+                    speech?.recognition ?: SpeechAvailability.UNAVAILABLE,
+                    speech?.playback ?: SpeechAvailability.UNAVAILABLE,
+                ),
+                DeviceAlerts(context).permitted(),
+            ),
         )
     }
 
@@ -218,6 +223,22 @@ internal class RuntimeHost(
                 value
             }
         }
+
+    // Android may resume the same installation with a fresh network session while
+    // the system file picker is open. Check the owner before writing to the URI.
+    suspend fun requireExportOwner(instance: String) = lifecycle.withLock {
+        withRuntime { worker ->
+            val session = worker.currentSession() ?: throw HostFailure("stale_session")
+            session.use {
+                if (it.pairingInstanceId() != instance) throw HostFailure("stale_session")
+                val status = worker.status()
+                if (status.version?.sessionId != it.id() ||
+                    status.environment?.authentication != AuthenticationState.AUTHENTICATED ||
+                    status.environment?.planes?.control != true
+                ) throw HostFailure("stale_session")
+            }
+        }
+    }
 
     /** Resolve the exact installation while holding the selection lock and release every FFI handle. */
     suspend fun withPairing(

@@ -66,6 +66,15 @@ active: boolean, };
 
 export type MachineSnapshot = {
 /**
+ * Opaque lifetime of the active session. A reconnect rotates it even on the same machine.
+ */
+session?: string,
+/**
+ * Local lifetime of mounted answers. Only a reconnect with unchanged
+ * pairing credentials and permissions can retain this identifier.
+ */
+answerSession?: string,
+/**
  * Active connection state.
  */
 connection: ConnectionState,
@@ -264,7 +273,11 @@ export type ChatPart = { "type": "text",
 /**
  * UTF-8 Markdown content.
  */
-text: string, } | { "type": "attachment",
+text: string, } | { "type": "presentation",
+/**
+ * Content address of the presentation document.
+ */
+documentId: string, } | { "type": "attachment",
 /**
  * Content-addressed blob identifier.
  */
@@ -419,6 +432,14 @@ hasMore: boolean,
  * Cursor event ID for fetching older matches.
  */
 nextBeforeId: number | null, };
+
+export type AttachmentQuery = { session: string | null, beforeId: string | null, category: 'photo' | 'document' | 'other' | null, search: string, };
+
+export type AttachmentReference = { session: string, eventId: string, partIndex: number, blobId: string, };
+
+export type ConversationAttachment = { reference: AttachmentReference, createdAtMs: number, category: 'photo' | 'document' | 'other', name: string | null, mime: string, };
+
+export type AttachmentPage = { session: string, items: Array<ConversationAttachment>, nextBeforeId: string | null, };
 
 export type BotRunState = "idle" | "running" | "failed" | "cancelled" | "closed";
 
@@ -1409,7 +1430,7 @@ nearEdge: PetDockSide, };
 
 export type PanelWindowState = {
 /**
- * `true` while Box 2 (`panel`) is visible and unminimized on screen.
+ * `true` while Box 2 (`panel`) is frontmost relative to external apps, including the focus grace period.
  */
 open: boolean, };
 
@@ -1997,6 +2018,10 @@ latencyMs: number,
  */
 replyPreview: string, };
 
+export type PreviewSize = "thumbnail" | "viewer";
+
+export type BlobPreviewInput = { session: string, blobId: string, size: PreviewSize, };
+
 export type BlobUploadStage = "preparing" | "uploading" | "ready" | "failed";
 
 export type BlobUploadItem = {
@@ -2005,7 +2030,7 @@ export type BlobUploadItem = {
  */
 uploadId: string,
 /**
- * Original approved local filesystem path (for per-composer deduplication and retry).
+ * Approved local path for retry. Empty for a ready conversation reference.
  */
 localPath: string,
 /**
@@ -2037,11 +2062,15 @@ originalBytes: number,
  */
 uploadedBytes: number | null,
 /**
+ * The session that verified this ready blob. Omitted before readiness and on invalidation.
+ */
+session?: string,
+/**
  * Content-addressed server blob ID once uploaded (`None` until `ready`).
  */
 blobId: string | null,
 /**
- * Short-lived inline presigned URL once uploaded (powers instant chip thumbnail & optimistic bubble).
+ * Optional short-lived original for the optimistic message. Thumbnails use blob preview.
  */
 presignedUrl: string | null,
 /**
@@ -2051,11 +2080,19 @@ error: string | null, };
 
 export type BlobStageUploadsInput = {
 /**
+ * Active session when the files were selected.
+ */
+session?: string,
+/**
  * Approved local file paths picked via native dialog or dropped onto a Homie window.
  */
 paths: Array<string>, };
 
 export type BlobReadTextInput = {
+/**
+ * Select the same authenticated session as the source library page.
+ */
+session?: string,
 /**
  * Content-addressed blob identifier (`sha256:...`).
  */
@@ -2085,6 +2122,10 @@ truncated: boolean, };
 
 export type BlobDownloadInput = {
 /**
+ * Bind a library action to the session which supplied the selected file.
+ */
+session?: string,
+/**
  * Content-addressed blob identifier (`sha256:...`).
  */
 blobId: string,
@@ -2113,6 +2154,10 @@ byteLen: number, };
 
 export type BlobOpenNativeInput = {
 /**
+ * Bind a library action to the session which supplied the selected file.
+ */
+session?: string,
+/**
  * Content-addressed blob identifier (`sha256:...`).
  */
 blobId: string,
@@ -2132,6 +2177,10 @@ export type BlobOpenNativeOutput = {
 openedPath: string, };
 
 export type BlobPresignInput = {
+/**
+ * Reject a delayed refresh if the displayed session has since been replaced.
+ */
+session?: string,
 /**
  * Content-addressed `BlobId` (`sha256:...`).
  */

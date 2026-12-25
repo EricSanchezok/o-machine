@@ -33,6 +33,7 @@ pub enum VoiceAction {
     Play(ChannelEventId),
     SpeechDuringPlayback(VoiceOperationId),
     PlaybackFinished(VoiceOperationId),
+    ResumeListening(VoiceOperationId),
     Failed(VoiceOperationId),
     Interrupt,
 }
@@ -66,6 +67,9 @@ impl SessionHandle {
                     }
                     VoiceAction::PlaybackFinished(operation) => {
                         chat.on_playback_finished(operation, id)
+                    }
+                    VoiceAction::ResumeListening(operation) => {
+                        chat.resume_listening(operation, id).map(Some)
                     }
                     VoiceAction::Failed(operation) => {
                         chat.on_voice_operation_failed(operation, id).map(|()| None)

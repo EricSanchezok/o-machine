@@ -1108,6 +1108,16 @@ pub struct TokenPolicy {
 }
 
 impl TokenPolicy {
+    /// Presentation delivery needs the Control Plane's media APIs and existing blob access.
+    #[must_use]
+    pub fn allows_presentations(&self) -> bool {
+        self.planes.control
+            && self
+                .extension
+                .as_ref()
+                .is_none_or(|permissions| permissions.allows_syscall(SyscallScope::Storage))
+    }
+
     /// Grants Data Plane access only for `source_id`.
     #[must_use]
     pub const fn data_only(source_id: SourceId) -> Self {

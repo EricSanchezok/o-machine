@@ -11,12 +11,26 @@ use serde_json::{Value, json};
 
 pub const ANDROID_CHANNEL: &str = "roamie.activity";
 
+impl Alert {
+    fn is_verification(&self) -> bool {
+        self.hint.starts_with("c1.")
+    }
+
+    fn body(&self) -> &'static str {
+        if self.is_verification() {
+            self.language.verification_body()
+        } else {
+            self.language.body()
+        }
+    }
+}
+
 pub fn apns(alert: &Alert) -> Value {
     let mut aps = json!({
-        "alert": {"title": alert.language.title(), "body": alert.language.body()},
+        "alert": {"title": alert.language.title(), "body": alert.body()},
         "mutable-content": 1
     });
-    if !alert.hint.starts_with("c1.") {
+    if !alert.is_verification() {
         aps["sound"] = json!("default");
     }
     json!({
@@ -32,7 +46,7 @@ pub fn fcm(address: &Address, alert: &Alert, ttl: u64) -> Value {
     };
     json!({"message":{
         (target):address.token,
-        "notification":{"title":alert.language.title(),"body":alert.language.body()},
+        "notification":{"title":alert.language.title(),"body":alert.body()},
         "data":{"roamie_hint":alert.hint},
         "android":{
             "priority":"HIGH","ttl":format!("{ttl}s"),
@@ -58,7 +72,8 @@ pub fn huawei(address: &Address, alert: &Alert, ttl: u64) -> Value {
         "token":[address.token],
         "data":json!({"roamie_hint":alert.hint}).to_string(),
         "android":{"ttl":format!("{ttl}s"),"notification":{
-            "title":alert.language.title(),"body":alert.language.body(),
+            "title":alert.language.title(),"body":alert.body(),
+            "channel_id":ANDROID_CHANNEL,"foreground_show":!alert.is_verification(),
             "click_action":{"type":1,"intent":intent(address,alert)}
         }}
     }})
@@ -69,7 +84,7 @@ pub fn honor(address: &Address, alert: &Alert, ttl: u64) -> Value {
         "token":[address.token],
         "data":json!({"roamie_hint":alert.hint}).to_string(),
         "android":{"ttl":format!("{ttl}s"),"notification":{
-            "title":alert.language.title(),"body":alert.language.body(),
+            "title":alert.language.title(),"body":alert.body(),
             "clickAction":{"type":1,"intent":intent(address,alert)}
         }}
     })
@@ -89,7 +104,7 @@ pub fn xiaomi(
         ("registration_id", address.token.clone()),
         ("restricted_package_name", address.application.clone()),
         ("title", alert.language.title().to_owned()),
-        ("description", alert.language.body().to_owned()),
+        ("description", alert.body().to_owned()),
         ("payload", alert.hint.clone()),
         ("pass_through", "0".into()),
         ("notify_type", "-1".into()),
@@ -110,7 +125,7 @@ pub fn oppo(
     category: Option<&str>,
 ) -> Value {
     let mut notification = json!({
-        "title":alert.language.title(),"content":alert.language.body(),
+        "title":alert.language.title(),"content":alert.body(),
         "channel_id":channel,"click_action_type":5,
         "click_action_url":format!("roamie://notification/{}",alert.hint),
         "off_line":true,"off_line_ttl":ttl,
@@ -130,7 +145,7 @@ pub fn vivo(
 ) -> Value {
     let mut body = json!({
         "regId":address.token,"requestId":alert.delivery.encoded(),
-        "title":alert.language.title(),"content":alert.language.body(),"notifyType":1,
+        "title":alert.language.title(),"content":alert.body(),"notifyType":1,
         "skipType":4,"skipContent":intent(address,alert),"timeToLive":ttl.max(900),
         "classification":classification,"clientCustomMap":{"roamie_hint":alert.hint},
     });

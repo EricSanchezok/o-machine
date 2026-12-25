@@ -14,7 +14,10 @@ use crate::{
         StagedAttachment, UploadFailure, UploadId, VoiceAction, VoiceSnapshot,
     },
 };
-use o_machine_roamie_core::contract::identifiers::ChannelEventId;
+use o_machine_roamie_core::{
+    RoamieError,
+    contract::{attachments::HistoryAttachment, identifiers::ChannelEventId},
+};
 
 #[derive(uniffi::Record)]
 pub struct Composition {
@@ -67,18 +70,27 @@ impl RoamieRuntimeHandle {
 
 #[uniffi::export]
 impl SessionHandle {
+    /// Native code owns the upload bytes. Parse the editor's bounded reference
+    /// list once here. Only typed selections enter the session.
     pub async fn enqueue_composition(
         &self,
         revision: String,
         media: Vec<StagedAttachment>,
+        references_json: String,
     ) -> Result<MessageEnqueueReceipt, BridgeError> {
+        const MAX_REFERENCE_BYTES: usize = 16 * 1024;
+        if references_json.len() > MAX_REFERENCE_BYTES {
+            return Err(RoamieError::InvalidAttachment.into());
+        }
+        let references: Vec<HistoryAttachment> =
+            serde_json::from_str(&references_json).map_err(|_| RoamieError::InvalidAttachment)?;
         let parts = media
             .into_iter()
             .map(TryInto::try_into)
             .collect::<Result<_, _>>()?;
         Ok(self
             .session
-            .enqueue_composition(revision.try_into()?, parts)
+            .enqueue_composition(revision.try_into()?, parts, references)
             .await?
             .into())
     }

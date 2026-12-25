@@ -4,7 +4,8 @@
 
 import type { Message, Part } from '../../../bridge/types';
 import { markdownPreview } from '../../../design/markdown/content';
-import { fileTypeLabel, type translator } from '../../../i18n/locale';
+import type { translator } from '../../../i18n/locale';
+import { fileKind } from '../../../media/fileType';
 
 function partText(part: Part) {
   if (part.kind === 'text') return part.text;
@@ -25,7 +26,7 @@ function quotePreview(message: Message, t: ReturnType<typeof translator>): Quote
   let count = 0;
   let excerpt = '';
   for (const part of message.parts) {
-    if (part.kind === 'blob' && fileTypeLabel(part.blob.mime) === 'fileImage') {
+    if (part.kind === 'blob' && fileKind(part.blob.mime) === 'image') {
       count++;
       photoId ??= part.blob.blob_id;
       continue;

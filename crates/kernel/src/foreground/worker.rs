@@ -567,7 +567,7 @@ async fn commit_trajectory(
         return Ok(Vec::new());
     }
     for ev in &batch.events {
-        pin_event_blobs(core.blobs.as_ref(), &ev.kind).await?;
+        pin_event_blobs(core.blobs.as_ref(), ev).await?;
     }
     match core
         .events

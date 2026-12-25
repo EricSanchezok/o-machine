@@ -10,12 +10,19 @@ import UIKit
 class NativePhotoView: ExpoView {
     let onPhotoLoad = EventDispatcher()
     private let image = UIImageView()
+    private var source: [String: String]?
     private var load: (@MainActor () async throws -> UIImage?)?
     private var loading: Task<Void, Never>?
 
-    func bind(fit: Bool = false, _ load: (@MainActor () async throws -> UIImage?)?) {
-        image.contentMode = fit ? .scaleAspectFit : .scaleAspectFill
+    func bind(_ source: [String: String]?, load: (@MainActor () async throws -> UIImage?)? = nil) {
+        let previous = self.source
+        self.source = source
         self.load = load
+        image.contentMode = source?["fit"] == "contain" ? .scaleAspectFit : .scaleAspectFill
+        if window != nil, let displayed = image.image, canKeepDisplayedPhoto(previous, source) {
+            report(displayed)
+            return
+        }
         refresh()
     }
 
@@ -34,15 +41,22 @@ class NativePhotoView: ExpoView {
         image.frame = bounds
     }
 
+    private func report(_ bitmap: UIImage?) {
+        onPhotoLoad([
+            "width": bitmap?.size.width ?? 0, "height": bitmap?.size.height ?? 0,
+            "requestId": source?["requestId"] ?? "",
+        ])
+    }
+
     private func refresh() {
         loading?.cancel()
         image.image = nil
         guard window != nil, let load else { return }
         loading = Task { [weak self] in
-            let thumbnail = try? await load()
+            let bitmap = try? await load()
             guard let self, !Task.isCancelled else { return }
-            image.image = thumbnail
-            onPhotoLoad(["width": thumbnail?.size.width ?? 0, "height": thumbnail?.size.height ?? 0])
+            image.image = bitmap
+            report(bitmap)
         }
     }
 }

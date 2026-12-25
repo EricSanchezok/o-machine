@@ -11,10 +11,11 @@ import { Text } from '../../../design/primitives/Text';
 import { useTheme } from '../../../design/Theme';
 import { radius, size, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
+import { cachedThumbnail } from '../../../media/photoPreview';
 import type { QuotePreview } from '../timeline/messageText';
 
 function QuotePhoto({ generation, id }: { generation: string; id: string }) {
-  const source = useMemo(() => ({ generation, id, kind: 'blob' as const }), [generation, id]);
+  const source = useMemo(() => cachedThumbnail({ generation, id, kind: 'blob' }), [generation, id]);
   const [missing, setMissing] = useState(false);
   if (missing) return null;
   return (

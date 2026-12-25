@@ -6,12 +6,13 @@ import Foundation
 import o_machine_roamie_ffi
 
 /// Called exclusively on the serial microphone queue. Signals are immediate,
-/// while the UI meter is sampled every three frames. Audio stays on this queue.
+/// as is microphone readiness. Sample the UI meter every three frames after that.
 final class InputFrames: @unchecked Sendable {
-    typealias Publish = @Sendable (SpeechSignal, Double) -> Void
+    typealias Publish = @Sendable (CaptureObservation) -> Void
     private let capture: SpeechCapture
     private let publish: Publish
     private var frames = 0
+    private var paused = false
 
     init(capture: SpeechCapture, publish: @escaping Publish) {
         self.capture = capture
@@ -21,8 +22,9 @@ final class InputFrames: @unchecked Sendable {
     func accept(_ frame: Data, echoControlled: Bool) throws -> Bool {
         let observation = try capture.acceptFrame(pcm: frame, echoControlled: echoControlled)
         frames += 1
-        if observation.signal != .none || frames.isMultiple(of: 3) {
-            publish(observation.signal, observation.level)
+        if frames == 1 || observation.signal != .none || frames.isMultiple(of: 3) || observation.pausePlayback != paused {
+            paused = observation.pausePlayback
+            publish(observation)
         }
         return observation.signal == .none || observation.signal == .start
     }

@@ -1750,3 +1750,27 @@ fn initial_open_clears_live_state_when_latest_event_is_terminal_assistant() -> T
     );
     Ok(())
 }
+
+#[test]
+fn reloading_a_bot_tail_preserves_the_oldest_page_and_cursor() -> TestResult {
+    let mut thread = BotThreadState::new(sample_bot_detail(BotRunState::Idle), "homie:test".into());
+    let message = |id| {
+        bot_event(
+            id,
+            None,
+            EventKind::User {
+                parts: vec![Part::text("hello")],
+            },
+            500,
+        )
+    };
+    let recent = [message(10)?, message(11)?];
+    thread.ingest_events(&recent, Some(true));
+    thread.ingest_events(&[message(1)?], Some(false));
+    thread.ingest_events(&recent, Some(true));
+    let snapshot = thread.snapshot();
+    assert_eq!(snapshot.oldest_event_id, Some(1));
+    assert!(!snapshot.has_more_history);
+    assert_eq!(snapshot.messages.len(), 3);
+    Ok(())
+}

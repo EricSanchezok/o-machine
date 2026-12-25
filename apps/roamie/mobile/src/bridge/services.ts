@@ -99,7 +99,9 @@ const required = {
 export type ServiceKind = keyof typeof required;
 
 export function serviceKind({ interface: contract, actions }: Service): ServiceKind | null {
-  const name = /^([a-z]+)@1\.[0-9]+$/.exec(contract)?.[1];
+  const match = /^([a-z]+)@1\.([0-9]+)$/.exec(contract);
+  const name = match?.[1];
+  if (name === 'speech' && Number(match?.[2]) < 1) return null;
   if (!name || !Object.hasOwn(required, name)) return null;
   const kind = name as ServiceKind;
   return required[kind].every((action) => actions.includes(action)) ? kind : null;

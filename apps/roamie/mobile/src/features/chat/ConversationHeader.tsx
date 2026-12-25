@@ -7,8 +7,10 @@ import Mic from 'lucide-react-native/icons/mic';
 import MicOff from 'lucide-react-native/icons/mic-off';
 import Phone from 'lucide-react-native/icons/phone';
 import PhoneOff from 'lucide-react-native/icons/phone-off';
+import type { ReactNode } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
+import { useCallCountdown, usePlaying } from '../../bridge/audio';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
 import type { ActiveHome, Session } from '../../bridge/types';
@@ -33,7 +35,9 @@ export function ConversationHeader({
   details,
   voice,
   measured,
+  navigation,
 }: {
+  navigation?: ReactNode;
   home: ActiveHome;
   visible: boolean;
   menu: () => void;
@@ -46,6 +50,7 @@ export function ConversationHeader({
   const status = conversationStatus(session);
   const label = machine.label;
   const { width, fontScale } = useWindowDimensions();
+  const playing = usePlaying();
   const compact = isNarrowColumn(width, fontScale);
   return (
     <View
@@ -78,7 +83,11 @@ export function ConversationHeader({
           paddingVertical: space.tiny,
         }}
       >
-        <RoamieAvatar state={session.avatar} size={size.buttonFace} visible={visible} />
+        <RoamieAvatar
+          state={session.avatar === 'speaking' && !playing ? 'waiting' : session.avatar}
+          size={size.buttonFace}
+          visible={visible}
+        />
         <View style={{ flexShrink: 1 }}>
           <Text variant="action" numberOfLines={1} ellipsizeMode="middle">
             {label}
@@ -96,12 +105,14 @@ export function ConversationHeader({
         </View>
       </Action>
       <View pointerEvents="none" style={{ flex: 1 }} />
+      {navigation}
       {machine.control && (
         <Action
           icon={Phone}
           iconOnly
           tone="floating"
           label={t('voiceChat')}
+          disabled={session.voice.mode === 'push_to_talk'}
           onPress={voice}
           testID="voice-chat"
         />
@@ -122,6 +133,8 @@ export function CallStrip({
   const { t } = useLanguage();
   const { busy, run } = useCommand();
   const muted = status === 'muted';
+  const seconds = useCallCountdown(status === 'listening');
+  const label = seconds ? t('utteranceRemaining', { count: seconds }) : t(status);
   return (
     <View
       style={{
@@ -135,10 +148,10 @@ export function CallStrip({
         label={t(muted ? 'unmute' : 'mute')}
         icon={muted ? MicOff : Mic}
         iconOnly
-        disabled={busy}
+        disabled={busy || status === 'preparingMic'}
         onPress={() => run(() => native.voice(generation, muted ? 'unmute' : 'mute', ''))}
       />
-      <Action tone="surface" style={{ flex: 1 }} label={t(status)} onPress={voice} />
+      <Action tone="surface" style={{ flex: 1 }} label={label} onPress={voice} />
       <Action
         label={t('endCall')}
         iconOnly

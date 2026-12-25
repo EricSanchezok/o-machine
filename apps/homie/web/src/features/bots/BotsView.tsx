@@ -3,6 +3,7 @@ import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
 import { BotsIcon, FolderIcon } from '@/design/icons';
+import { AnswerDestination, type ReplyEditor } from '@/features/answers/MessageAnswer';
 import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
 import { BotComposer } from '@/features/bots/components/BotComposer';
 import { BotConfigSheet } from '@/features/bots/components/BotConfigSheet';
@@ -15,6 +16,8 @@ import { useWorkspaceProjects } from '@/features/workspace/projects';
  * drill-in `BotSidebar` inside `PanelSidebar`.
  */
 export function BotsView() {
+  const session = useHomieStore((s) => s.machine.session);
+  const editor = useRef<ReplyEditor>(null);
   const connection = useHomieStore((s) => s.machine.connection);
   const hydrated = useHomieStore((s) => s.hydrated);
   const bots = useHomieStore((s) => s.bots.bots);
@@ -117,7 +120,7 @@ export function BotsView() {
       void openBot(null).catch(() => {});
       return;
     }
-    if (connection !== 'connected') return;
+    if (connection !== 'connected' || !session) return;
     let cancelled = false;
     void openBot(selectedBotId).catch((err) => {
       if (!cancelled) {
@@ -127,10 +130,17 @@ export function BotsView() {
     return () => {
       cancelled = true;
     };
-  }, [connection, mode, openBot, selectedBotId]);
+  }, [connection, mode, openBot, selectedBotId, session]);
 
   const activeThread =
     mode === 'bot' && botThread && botThread.detail.id === selectedBotId ? botThread : null;
+
+  const answerBot = activeThread?.detail.id;
+  const canReply = activeThread?.detail.status !== 'closed';
+  const destination = useMemo(
+    () => (answerBot ? { thread: `bot/${answerBot}`, editor: canReply ? editor : null } : null),
+    [answerBot, canReply],
+  );
 
   const draftProjectMeta = draftProject
     ? projects.find(
@@ -166,7 +176,9 @@ export function BotsView() {
           ) : null}
         </div>
       ) : activeThread ? (
-        <BotMessageStream thread={activeThread} />
+        <AnswerDestination value={destination}>
+          <BotMessageStream thread={activeThread} />
+        </AnswerDestination>
       ) : (
         <div className="flex min-h-0 flex-1 items-center justify-center text-xs text-muted select-none">
           加载中…
@@ -174,6 +186,7 @@ export function BotsView() {
       )}
 
       <BotComposer
+        ref={editor}
         isDraft={mode === 'draft'}
         detail={mode === 'draft' ? null : (activeThread?.detail ?? null)}
         nodes={nodes}

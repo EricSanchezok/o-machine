@@ -8,7 +8,7 @@ plugins {
 }
 
 group = 'dev.omachine.roamie'
-version = '0.1.2'
+version = '0.1.6'
 
 def artifacts = file('../../../../target/native/android')
 def verifier = 'org.rustls:rustls-platform-verifier:0.2.0'
@@ -51,6 +51,7 @@ android {
   namespace 'dev.omachine.roamie.bridge'
   sourceSets.test.resources.srcDirs += [file('../../../tests/shared')]
   sourceSets.androidTest.java.srcDirs += [file('tests/instrumentation')]
+  sourceSets.androidTest.assets.srcDirs += [file('../../../../../../crates/raster/tests/fixtures')]
   defaultConfig {
     testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     versionCode 1

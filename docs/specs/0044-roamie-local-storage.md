@@ -26,6 +26,6 @@ Exercise isolated file-backed databases, abrupt process exit, a loopback gateway
 ## Evidence
 
 - [Upgrade fixtures](../../apps/roamie/core/tests/integration/local_storage/migrations.rs) cover schema identity, live WAL snapshots, existing serialized rows and rollback.
-- [Delivery recovery](../../apps/roamie/core/tests/integration/local_storage/delivery.rs) exercises abrupt process exit, concurrent writers and attachment ownership. [Loopback delivery](../../apps/roamie/core/tests/integration/chat_and_outbox.rs) verifies the original retry frame against a real gateway.
+- [Delivery recovery](../../apps/roamie/core/tests/integration/local_storage/delivery.rs) exercises abrupt process exit, concurrent writers and attachment ownership. [Loopback delivery](../../apps/roamie/core/tests/integration/runtime/delivery.rs) verifies the original retry frame against a real gateway.
 - [History transactions](../../apps/roamie/core/tests/integration/local_storage/history.rs) cover rollback, full-width identifiers, stale receipts, paging and machine isolation.
 - [Vault isolation](../../apps/roamie/core/tests/integration/local_storage/credentials.rs) covers failed deletion, redaction and re-pairing. The [Android envelope tests](../../apps/roamie/mobile/modules/roamie-core-bridge/android/src/test/java/dev/omachine/roamie/bridge/CredentialEnvelopeTest.kt) exercise authenticated storage with a JVM test key. Signed-device checks belong to [host verification](../../apps/roamie/README.md#local-verification).

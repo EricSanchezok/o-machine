@@ -50,6 +50,29 @@ fn target(origin: &str, token: &str) -> PushEnrollment {
 }
 
 #[tokio::test]
+async fn lost_relay_response_can_still_complete_with_late_device_proof() -> TestResult {
+    let mut machine = Machine::start().await?;
+    let root = tempfile::tempdir()?;
+    let runtime = open(&layout(root.path())?, Arc::default(), permitted()).await?;
+    let pairing = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
+    let session = runtime.activate(&pairing).await?;
+    wait_until(&runtime, |_| true).await?;
+    let origin = machine.relay.origin.clone();
+    let result = session.enroll_push(target(&origin, "lost-reply")).await;
+    assert_eq!(result, Err(RuntimeError::Interrupted));
+    let pending = session.push_snapshot().await?;
+    assert_eq!(pending.registration, PushRegistrationState::Registering);
+    assert!(pending.verification_retry_at_ms.is_some());
+    let hint = machine.relay.receive().await?;
+    runtime.accept_notification(&hint, vec![origin]).await?;
+    let verified = session.push_snapshot().await?;
+    assert_eq!(verified.registration, PushRegistrationState::Registered);
+    assert!(verified.verification_retry_at_ms.is_none());
+    runtime.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn trust_and_platform_permission_precede_address_submission_and_pending_survives_restart()
 -> TestResult {
     let mut machine = Machine::start().await?;
@@ -91,10 +114,13 @@ async fn trust_and_platform_permission_precede_address_submission_and_pending_su
         .enroll_push(target(&machine.relay.origin, "fake-address"))
         .await?;
     let challenge = machine.relay.receive().await?;
-    assert_eq!(
-        session.push_snapshot().await?.registration,
-        PushRegistrationState::Registering
-    );
+    let snapshot = session.push_snapshot().await?;
+    assert!(snapshot.verification_retry_at_ms.is_some());
+    session
+        .enroll_push(target(&machine.relay.origin, "fake-address"))
+        .await?;
+    assert!(machine.relay.inbound.try_recv().is_err());
+    assert_eq!(snapshot.registration, PushRegistrationState::Registering);
     assert!(!serde_json::to_string(&session.push_snapshot().await?)?.contains("fake-address"));
     assert!(
         vault
@@ -446,5 +472,109 @@ async fn verify_quiet_hours(active: &o_machine_roamie_core::runtime::SessionHand
     }
     assert!(active.update_push_preferences(invalid).await.is_err());
     assert_eq!(active.push_snapshot().await?.preferences, prefs);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_deadline_is_scoped_to_registering_and_expired_or_confirmed_pending_recover()
+-> TestResult {
+    let mut machine = Machine::start().await?;
+    let root = tempfile::tempdir()?;
+    let vault = Arc::new(crate::harness::DeviceVault::default());
+    let runtime = open(&layout(root.path())?, Arc::clone(&vault), permitted()).await?;
+    let pairing = enroll(&runtime, &machine.admin, CreatePairingRequest::full(None)).await?;
+    let session = runtime.activate(&pairing).await?;
+    wait_until(&runtime, |_| true).await?;
+    let approved = vec![machine.relay.origin.clone()];
+    session
+        .enroll_push(target(&machine.relay.origin, "pending-token"))
+        .await?;
+    let _first = machine.relay.receive().await?;
+    assert!(
+        session
+            .push_snapshot()
+            .await?
+            .verification_retry_at_ms
+            .is_some()
+    );
+
+    // Revoking platform permission clears the retry timer while preserving the pending record.
+    runtime.update_host(host()).await?;
+    let blocked = session.push_snapshot().await?;
+    assert_eq!(
+        blocked.registration,
+        PushRegistrationState::PermissionRequired
+    );
+    assert_eq!(blocked.verification_retry_at_ms, None);
+    runtime.update_host(permitted()).await?;
+
+    // Changing the relay service clears the retry timer on the directory snapshot.
+    let replacement = harness::Relay::start().await?;
+    let both = vec![machine.relay.origin.clone(), replacement.origin.clone()];
+    machine.switch_relay(&replacement.origin).await?;
+    let changed = session.push_directory(both).await?.device;
+    assert_eq!(changed.registration, PushRegistrationState::ServiceChanged);
+    assert_eq!(changed.verification_retry_at_ms, None);
+    machine.switch_relay(&machine.relay.origin.clone()).await?;
+
+    // Once the resend delay elapses, enrolling again supersedes and revokes the old challenge.
+    let slot = format!("roamie-v1-{}-push", pairing.instance_id());
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    {
+        let mut guard = vault.unlocked()?;
+        let mut record: serde_json::Value =
+            serde_json::from_slice(guard.get(&slot).ok_or("missing push slot")?)?;
+        record["pending"]["challenge_until"] = serde_json::json!(now + 200_000);
+        guard.insert(slot.clone(), serde_json::to_vec(&record)?);
+    }
+    session
+        .enroll_push(target(&machine.relay.origin, "pending-token"))
+        .await?;
+    assert!(machine.relay.revoked.try_recv().is_ok());
+    let _second = machine.relay.receive().await?;
+
+    // An expired first-time pending route keeps its provider alongside RenewalRequired.
+    {
+        let mut guard = vault.unlocked()?;
+        let mut record: serde_json::Value =
+            serde_json::from_slice(guard.get(&slot).ok_or("missing push slot")?)?;
+        record["pending"]["challenge_until"] = serde_json::json!(1);
+        guard.insert(slot.clone(), serde_json::to_vec(&record)?);
+    }
+    let expired = session.push_snapshot().await?;
+    assert_eq!(expired.registration, PushRegistrationState::RenewalRequired);
+    assert_eq!(expired.namespace.as_deref(), Some("push"));
+    assert_eq!(expired.provider, Some(Provider::Fcm));
+    assert_eq!(expired.verification_retry_at_ms, None);
+
+    // A confirmed pending route that failed OMS activation reports RenewalRequired
+    // without a retry timer and finishes registration without resending a challenge.
+    {
+        let mut guard = vault.unlocked()?;
+        let mut record: serde_json::Value =
+            serde_json::from_slice(guard.get(&slot).ok_or("missing push slot")?)?;
+        record["pending"]["challenge_until"] = serde_json::json!(now + 300_000);
+        record["pending"]["confirmed_until"] = serde_json::json!(now + 86_400_000);
+        guard.insert(slot, serde_json::to_vec(&record)?);
+    }
+    let confirmed = session.push_snapshot().await?;
+    assert_eq!(
+        confirmed.registration,
+        PushRegistrationState::RenewalRequired
+    );
+    assert_eq!(confirmed.verification_retry_at_ms, None);
+    session
+        .enroll_push(target(&machine.relay.origin, "pending-token"))
+        .await?;
+    assert!(machine.relay.inbound.try_recv().is_err());
+    let registered = session.push_directory(approved).await?.device;
+    assert_eq!(registered.registration, PushRegistrationState::Registered);
+    assert_eq!(registered.verification_retry_at_ms, None);
+
+    runtime.shutdown().await?;
     Ok(())
 }

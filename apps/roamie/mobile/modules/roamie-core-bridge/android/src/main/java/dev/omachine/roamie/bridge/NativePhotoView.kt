@@ -6,6 +6,7 @@ package dev.omachine.roamie.bridge
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
 import android.widget.ImageView
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
@@ -14,10 +15,27 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Only rendered dimensions leave this view. Attaching again rechecks the
+// Display continuity never grants a read. Drafts belong to one generation.
+// Only the open viewer receives a credential-specific pairing for verified blobs.
+internal fun canKeepDisplayedPhoto(previous: Map<String, String>?, source: Map<String, String>?): Boolean {
+    val pairing = source?.get("displayPairing")
+    if (previous == null || source == null || previous["id"] != source["id"] ||
+        previous["kind"] != source["kind"] || previous["rendition"] != source["rendition"] ||
+        previous["displayPairing"] != pairing
+    ) return false
+    val samePairing = !pairing.isNullOrEmpty() && source["kind"] == "blob"
+    return when (source["rendition"]) {
+        "thumbnail" -> samePairing || previous["generation"] == source["generation"]
+        "viewer" -> samePairing
+        else -> false
+    }
+}
+
+/** Only dimensions and a request ID leave this view. Attaching again rechecks the
  * generation and the current cache instead of retaining a private bitmap. */
 class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
     override val shouldUseAndroidLayout = true
@@ -27,15 +45,27 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
     private var loading: Job? = null
+    private var source: Map<String, String>? = null
     private var read: (suspend () -> Bitmap?)? = null
 
     init {
         addView(image, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
-    internal fun bind(fit: Boolean = false, read: (suspend () -> Bitmap?)? = null) {
-        image.scaleType = if (fit) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+    internal fun bind(source: Map<String, String>? = null, read: (suspend () -> Bitmap?)? = null) {
+        val previous = this.source
+        this.source = source
         this.read = read
+        image.scaleType = if (source?.get("fit") == "contain") {
+            ImageView.ScaleType.FIT_CENTER
+        } else {
+            ImageView.ScaleType.CENTER_CROP
+        }
+        val displayed = (image.drawable as? BitmapDrawable)?.bitmap
+        if (isAttachedToWindow && displayed != null && canKeepDisplayedPhoto(previous, source)) {
+            report(displayed)
+            return
+        }
         refresh()
     }
 
@@ -55,23 +85,33 @@ class NativePhotoView(context: Context, appContext: AppContext) : ExpoView(conte
         image.setImageDrawable(null)
     }
 
+    private fun report(bitmap: Bitmap?) {
+        onPhotoLoad(mapOf(
+            "width" to (bitmap?.width ?: 0),
+            "height" to (bitmap?.height ?: 0),
+            "requestId" to source?.get("requestId").orEmpty(),
+        ))
+    }
+
     private fun refresh() {
         clear()
         if (!isAttachedToWindow) return
         val load = read ?: return
         loading = CoroutineScope(Dispatchers.Main.immediate).launch {
-            val thumbnail = try {
+            val bitmap = try {
                 withContext(Dispatchers.IO) {
                     load()
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                // An expired thumbnail is a normal cache miss. The file action remains.
+                // A missing preview still leaves the explicit file action available.
                 null
             }
-            image.setImageBitmap(thumbnail)
-            onPhotoLoad(mapOf("width" to (thumbnail?.width ?: 0), "height" to (thumbnail?.height ?: 0)))
+            // A failure from a retired read must not clear the new binding.
+            if (!isActive) return@launch
+            image.setImageBitmap(bitmap)
+            report(bitmap)
         }
     }
 }

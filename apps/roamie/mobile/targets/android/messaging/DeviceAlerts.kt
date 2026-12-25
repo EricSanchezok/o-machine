@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import dev.omachine.roamie.notifications.R
 
@@ -25,19 +26,36 @@ internal class DeviceAlerts(private val context: Context) {
         manager.createNotificationChannel(NotificationChannel(CHANNEL, title, NotificationManager.IMPORTANCE_DEFAULT))
     }
 
-    fun permitted(): Boolean = manager.areNotificationsEnabled() &&
-        manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+    private val channelBlocked: Boolean
+        get() = manager.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+
+    fun permitted(): Boolean = manager.areNotificationsEnabled() && !channelBlocked
+
+    fun needsRuntimePermission(): Boolean = Build.VERSION.SDK_INT >= 33 &&
+        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+
+    fun settingsIntent(): Intent {
+        val intent = if (manager.areNotificationsEnabled() && channelBlocked) {
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL)
+        } else {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        }
+        return intent.putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
 
     fun post(instance: String, hint: String) {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        if (needsRuntimePermission()) return
         ensureChannel()
         if (!permitted()) return
         val open = Intent(context, RoamieNotificationActivity::class.java)
             .setAction(RoamieNotificationActivity.OPEN).putExtra("roamie_hint", hint)
         val target = PendingIntent.getActivity(context, hint.hashCode(), open,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val body = localized.getString(R.string.roamie_activity_body)
+        val verification = hint.startsWith("c1.")
+        val body = localized.getString(
+            if (verification) R.string.roamie_verification_body else R.string.roamie_activity_body
+        )
         val alert = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.roamie_notification)
             .setContentTitle("Roamie")
@@ -46,7 +64,7 @@ internal class DeviceAlerts(private val context: Context) {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
             .setAutoCancel(true)
-            .setTimeoutAfter(if (hint.startsWith("c1.")) 300_000L else 86_400_000L)
+            .setTimeoutAfter(if (verification) 300_000L else 86_400_000L)
             .setContentIntent(target).build()
         manager.notify(tag(instance), hint.hashCode(), alert)
     }

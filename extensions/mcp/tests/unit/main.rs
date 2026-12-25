@@ -6,6 +6,8 @@
 //! schema normalization, tool-name sanitization, manifest hashing, import parsing,
 //! host `SecretStore`-backed vault invariants, and `om-mcp` CLI flag parsing.
 
+mod cli_polish;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::sync::{Arc, RwLock};

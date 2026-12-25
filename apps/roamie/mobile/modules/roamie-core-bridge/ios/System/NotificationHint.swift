@@ -7,6 +7,10 @@ import Foundation
 /// A size and format check for OS callbacks. Rust authenticates the contents
 /// and determines the actual recipient when the application is in the foreground.
 enum NotificationHint {
+    static func isVerification(_ hint: String) -> Bool {
+        hint.hasPrefix("c1.")
+    }
+
     static func read(_ info: [AnyHashable: Any]) -> String? {
         guard let value = info["roamie_hint"] as? String, value.utf8.count <= 112 else { return nil }
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)

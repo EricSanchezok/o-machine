@@ -47,22 +47,29 @@ class RoamieCoreBridgeModule : Module() {
         if (!closed) {
             if (state != ApplicationState.FOREGROUND) speech.suspendAudio()
             host.transition(state)
+            Incoming.observe(if (state == ApplicationState.FOREGROUND) ::signalEntry else null)
         }
     }
+
+    private fun signalEntry() = emit("entry", emptyMap<String, Any>())
 
     private fun observeWindow() {
         (appContext.currentActivity as? ComponentActivity)?.let(window::attach)
     }
 
-    private suspend fun requirePermission(name: String) = withContext(Dispatchers.Main) {
-        window.guardPermissionRequest {
+    private suspend fun requirePermission(name: String, waitForLaunch: Boolean = false) = withContext(Dispatchers.Main) {
+        window.guardPermissionRequest(waitForLaunch) {
             if (application.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED)
                 return@guardPermissionRequest
             val manager = appContext.permissions ?: throw HostFailure("permission_required")
             suspendCancellableCoroutine { continuation ->
                 manager.askForPermissions({ if (continuation.isActive) continuation.resume(Unit) }, name)
             }
-            if (!manager.hasGrantedPermissions(name)) throw HostFailure("permission_required")
+        }
+        // A dismissed dialog can return a denial after Home. Classify the window
+        // transition first, so only a real denial offers system settings.
+        if (application.checkSelfPermission(name) != PackageManager.PERMISSION_GRANTED) {
+            throw HostFailure("permission_required")
         }
     }
 
@@ -76,27 +83,41 @@ class RoamieCoreBridgeModule : Module() {
                 val generation = source?.get("generation")
                 val id = source?.get("id")
                 val kind = source?.get("kind")
-                val purpose = source?.get("purpose")
+                val rendition = source?.get("rendition")
+                val thumbnailPolicy = source?.get("thumbnailPolicy")
                 val mime = source?.get("mime")
                 val name = source?.get("name")
                 if (generation == null || id == null || kind == null) {
                     view.bind()
-                } else if (purpose == "viewer" && mime != null && name != null) {
-                    view.bind(fit = true) {
+                } else if ((rendition == "viewer" || rendition == "original") && mime != null && name != null) {
+                    view.bind(source) {
                         host.withSession(generation) { session ->
-                            media.withPhoto(session, kind, id, mime, name) { image -> image.decode() }
+                            val preview = if (kind == "blob" && rendition == "viewer") {
+                                withMediaCancellation { token -> session.viewerPhotoPreview(id, token) }
+                            } else null
+                            if (preview != null) {
+                                BitmapFactory.decodeByteArray(preview, 0, preview.size)
+                            } else {
+                                media.decodeOriginal(session, kind, id, mime, name)
+                            }
                         }
                     }
-                } else {
-                    view.bind(fit = purpose == "gallery") {
+                } else if (rendition == "thumbnail") {
+                    view.bind(source) {
                         host.withSession(generation) { session ->
                             when (kind) {
                                 "local" -> media.thumbnail(id)
-                                "blob" -> session.cachedPhotoThumbnail(id)
+                                "blob" -> when (thumbnailPolicy) {
+                                    "allowOriginal" -> withMediaCancellation { token -> session.visiblePhotoThumbnail(id, token) }
+                                    "derived" -> withMediaCancellation { token -> session.derivedPhotoThumbnail(id, token) }
+                                    else -> session.cachedPhotoThumbnail(id)
+                                }
                                 else -> null
                             }?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
                         }
                     }
+                } else {
+                    view.bind()
                 }
             }
             OnViewDestroys { view: NativePhotoView -> view.bind() }
@@ -115,12 +136,11 @@ class RoamieCoreBridgeModule : Module() {
             NotificationReceiver.coordinator = notifications
             host.onConnected = { notifications.refresh() }
             host.onForeground = { media.sweepTemporary() }
-            Incoming.notify = { emit("entry", emptyMap<String, Any>()) }
         }
         OnDestroy {
             closed = true
             main.post { window.detach() }
-            Incoming.notify = null
+            Incoming.observe(null)
             if (::notifications.isInitialized && NotificationReceiver.coordinator === notifications) {
                 NotificationReceiver.coordinator = null
             }
@@ -221,12 +241,30 @@ class RoamieCoreBridgeModule : Module() {
                 }
             }
         }
+        AsyncFunction("requestInitialNotifications") Coroutine { ->
+            deviceOperation {
+                notifications.requestInitialPermission {
+                    if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        requirePermission(Manifest.permission.POST_NOTIFICATIONS, waitForLaunch = true)
+                    }
+                }
+            }
+        }
+        AsyncFunction("deferNotifications") Coroutine { generation: String ->
+            deviceOperation { notifications.deferReminder(generation) }
+        }
         AsyncFunction("notificationSettings") Coroutine { generation: String ->
             deviceOperation { notifications.settings(generation) }
         }
         AsyncFunction("enableNotifications") Coroutine { generation: String, namespace: String, distributor: String? ->
             deviceOperation {
-                if (android.os.Build.VERSION.SDK_INT >= 33) requirePermission(Manifest.permission.POST_NOTIFICATIONS)
+                if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    try { requirePermission(Manifest.permission.POST_NOTIFICATIONS) }
+                    catch (failure: HostFailure) {
+                        if (failure.code == "permission_required") notifications.recordPermissionDenial()
+                        throw failure
+                    }
+                }
                 notifications.enable(generation, namespace, distributor)
             }
         }
@@ -302,39 +340,46 @@ class RoamieCoreBridgeModule : Module() {
         AsyncFunction("openFile") Coroutine { generation: String, kind: String, id: String, mime: String, name: String ->
             deviceOperation { host.withSession(generation) { media.open(it, kind, id, mime, name) } }
         }
-        AsyncFunction("exportPhoto") Coroutine { generation: String, kind: String, id: String, mime: String, name: String, action: String ->
+        AsyncFunction("exportFile") Coroutine { generation: String, kind: String, id: String, mime: String, name: String, action: String ->
             deviceOperation {
-                var temporary: PreviewFile? = null
+                var temporary: OriginalFile? = null
                 try {
-                    val photo = host.withSession(generation) {
-                        media.photo(it, kind, id, mime, name).also { file -> temporary = file }
+                    val (owner, attachment) = host.withSession(generation) {
+                        val instance = it.pairingInstanceId()
+                        val file = media.original(it, kind, id, mime, name, requireImage = action == "copy")
+                        temporary = file
+                        instance to file
                     }
+                    val label = exportLabel(name, attachment.file.extension)
                     when (action) {
-                        "copy" -> {
-                            photo.copy(application, media.uri(photo.file))
-                            // The OS needs the grant until paste. Use the same
-                            // expiring preview directory as an external viewer.
+                        "copy", "share" -> {
+                            val uri = media.uri(attachment.file, label)
+                            if (action == "copy") attachment.copy(application, uri)
+                            else attachment.share(application, uri)
+                            // External readers use the same expiring directory as a file viewer.
                             temporary = null
-                            media.releasePreview(photo.file, delete = false)
+                            media.releaseOriginal(attachment.file, delete = false)
                         }
                         "save" -> {
-                            val destination = input.saveImage(photo.mime, "Roamie.${photo.file.extension}")
+                            val destination = input.saveDocument(attachment.mime, label)
                             if (destination != null) {
-                                host.withSession(generation) { photo.save(application, destination) }
+                                host.requireExportOwner(owner)
+                                attachment.save(application, destination)
                             }
                         }
                         else -> throw HostFailure("invalid_attachment")
                     }
-                } finally { temporary?.let { media.releasePreview(it.file, delete = true) } }
+                } finally { temporary?.let { media.releaseOriginal(it.file, delete = true) } }
             }
         }
-        AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, files: List<String>, original: Boolean ->
+        AsyncFunction("submit") Coroutine { generation: String, bot: String?, revision: String, files: List<String>, references: String ->
             deviceOperation {
                 host.withSession(generation) { session ->
-                    val staged = media.stage(files, revision, original)
+                    val staged = media.stage(files, revision)
                     if (bot == null) {
-                        session.enqueueComposition(revision, staged)
+                        session.enqueueComposition(revision, staged, references)
                     } else {
+                        if (references != "[]") throw HostFailure("invalid_attachment")
                         session.sendBotComposition(bot, revision, media.upload(session, staged))
                     }
                     Unit
@@ -365,20 +410,21 @@ class RoamieCoreBridgeModule : Module() {
         Function("updateRecordingIntent") { id: String, active: Boolean -> speech.recordingIntent.update(id, active) }
         AsyncFunction("voice") Coroutine { generation: String, command: String, argument: String ->
             deviceOperation {
-                if (command in setOf("hands_free", "dictation", "audio_message", "unmute"))
+                speech.command(generation, command, argument) {
                     requirePermission(Manifest.permission.RECORD_AUDIO)
-                speech.command(generation, command, argument)
+                }
             }
         }
         AsyncFunction("speechTarget") Coroutine { generation: String ->
-            deviceOperation { host.withSession(generation) { speech.preferred(it) } }
+            deviceOperation { host.withSession(generation) { speech.preferredSpeech(it) } }
         }
         AsyncFunction("selectSpeech") Coroutine { generation: String, namespace: String? ->
-            deviceOperation { host.withSession(generation) { speech.select(it, namespace) } }
+            deviceOperation { host.withSession(generation) { speech.selectSpeech(it, namespace) } }
         }
         AsyncFunction("previewVoice") Coroutine {
-                generation: String, owner: String, namespace: String, voice: String, chinese: Boolean ->
-            deviceOperation { speech.preview(generation, owner, namespace, voice, chinese) }
+                generation: String, owner: String, namespace: String, voice: String, chinese: Boolean,
+                revision: String, synthesisSpeed: Double? ->
+            deviceOperation { speech.preview(generation, owner, namespace, voice, chinese, revision, synthesisSpeed) }
         }
         AsyncFunction("copyText") Coroutine { text: String ->
             withContext(Dispatchers.Main) {
@@ -398,9 +444,15 @@ class RoamieCoreBridgeModule : Module() {
                 }
             }
         }
-        Function("openSettings") {
-            application.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.parse("package:" + application.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        Function("openSettings") { openAppSettings() }
+        Function("openNotificationSettings") {
+            val app = application
+            runCatching { app.startActivity(DeviceAlerts(app).settingsIntent()) }.getOrElse { openAppSettings() }
         }
+    }
+
+    private fun openAppSettings() {
+        application.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:" + application.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 }

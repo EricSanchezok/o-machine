@@ -28,7 +28,7 @@ use o_machine_roamie_core::{
 use std::sync::Arc;
 
 #[tokio::test]
-async fn range_progress_matches_delivered_bytes_and_corruption_never_enters_cache() -> TestResult {
+async fn stream_progress_matches_delivered_bytes_and_corruption_never_enters_cache() -> TestResult {
     with_responses(async |connected| {
         let bytes = [vec![1; 512 * 1024], vec![2; 512 * 1024], vec![3; 19]].concat();
         let id = connected.upload_blob(bytes.clone()).await?;
@@ -49,8 +49,6 @@ async fn range_progress_matches_delivered_bytes_and_corruption_never_enters_cach
         assert_eq!(read, bytes.len());
         assert_eq!(session.clear_media_cache().await?, 0);
         let path = format!("{PATH_BLOBS}/{id}");
-        connected.next_reply(&path, Reply::Forward)?; // HEAD
-        connected.next_reply(&path, Reply::Forward)?;
         connected.next_reply(&path, Reply::CorruptBody)?;
         assert_eq!(session.media(id.clone()).await, Err(RuntimeError::Protocol));
         assert_eq!(session.clear_media_cache().await?, 0);
@@ -70,7 +68,7 @@ async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ra
         let large_id = connected.upload_blob(vec![7; large]).await?;
         let mut received = 0;
         session
-            .stream_preview(large_id, |chunk| {
+            .stream_viewer_original(large_id, |chunk| {
                 assert_eq!(received, chunk.offset);
                 assert_eq!(chunk.total_bytes, large);
                 assert!(chunk.bytes.len() <= 512 * 1024);
@@ -85,7 +83,7 @@ async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ra
         let id = connected.upload_blob(expected.clone()).await?;
         assert!(
             session
-                .stream_preview(id.clone(), |_| {
+                .stream_viewer_original(id.clone(), |_| {
                     Err(std::io::Error::other("full volume"))
                 })
                 .await
@@ -93,23 +91,23 @@ async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ra
         );
         assert_eq!(session.clear_media_cache().await?, 0);
         let path = format!("{PATH_BLOBS}/{id}");
-        connected.next_reply(&path, Reply::Forward)?;
-        connected.next_reply(&path, Reply::Forward)?;
         connected.next_reply(&path, Reply::CorruptBody)?;
         assert_eq!(
-            session.stream_preview(id.clone(), |_| Ok(())).await,
+            session.stream_viewer_original(id.clone(), |_| Ok(())).await,
             Err(RuntimeError::Protocol)
         );
         assert_eq!(session.clear_media_cache().await?, 0);
 
-        session.stream_preview(id.clone(), |_| Ok(())).await?;
+        session
+            .stream_viewer_original(id.clone(), |_| Ok(()))
+            .await?;
         let mut offline = host();
         offline.network = NetworkState::Offline;
         connected.runtime.update_host(offline).await?;
         let local = connected.runtime.current_session().ok_or("lost session")?;
         let mut replay = Vec::new();
         local
-            .stream_preview(id.clone(), |chunk| {
+            .stream_viewer_original(id.clone(), |chunk| {
                 assert_eq!(chunk.offset, replay.len());
                 assert!(chunk.bytes.len() <= 512 * 1024);
                 replay.extend_from_slice(chunk.bytes);
@@ -120,7 +118,7 @@ async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ra
         assert_eq!(local.clear_media_cache().await?, 1);
         assert!(
             local
-                .stream_preview(id, |_| panic!("uncached offline read"))
+                .stream_viewer_original(id, |_| panic!("uncached offline read"))
                 .await
                 .is_err()
         );
@@ -130,13 +128,11 @@ async fn previews_cache_only_successful_small_transfers_and_replay_offline_in_ra
 }
 
 #[tokio::test]
-async fn cancelling_a_download_after_the_first_range_never_publishes_partial_bytes() -> TestResult {
+async fn cancelling_a_download_during_the_body_never_publishes_partial_bytes() -> TestResult {
     with_responses(async |connected| {
         let id = connected.upload_blob(vec![8; 750_000]).await?;
         let path = format!("{PATH_BLOBS}/{id}");
-        connected.next_reply(&path, Reply::Forward)?;
-        connected.next_reply(&path, Reply::Forward)?;
-        let held = connected.hold_reply(&path, Reply::Forward)?;
+        let held = connected.hold_reply(&path, Reply::PauseBody)?;
         let session = connected.session.clone();
         let download = tokio::spawn(async move { session.media(id).await });
         held.arrived.await?;
@@ -238,7 +234,7 @@ async fn offline_photo_and_original_file_keep_distinct_bytes_across_restart() ->
                 .await
                 .is_err()
         );
-        assert_eq!(reopened.clear_media_cache(pairing.instance_id()).await?, 2);
+        assert_eq!(reopened.clear_media_cache(pairing.instance_id()).await?, 3);
         assert_eq!(reopened.media_cache_bytes(pairing.instance_id()).await?, 0);
         assert!(
             session

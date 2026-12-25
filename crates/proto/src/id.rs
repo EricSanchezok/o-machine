@@ -11,6 +11,21 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
+/// Canonical digest prefix shared by content-addressed files and trees.
+pub const SHA256_DIGEST_PREFIX: &str = "sha256:";
+
+/// Validates a canonical lowercase `"sha256:<64-hex>"` digest string.
+#[must_use]
+pub fn is_valid_sha256_digest(digest: &str) -> bool {
+    let Some(hex) = digest.strip_prefix(SHA256_DIGEST_PREFIX) else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 /// Validation failure when constructing or deserializing a domain identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdError {
@@ -166,6 +181,29 @@ define_id!(
     /// Content-addressed identifier of a binary asset stored in `BlobStore`.
     BlobId
 );
+
+#[cfg(feature = "verify")]
+impl BlobId {
+    /// Compute the canonical content address for upload and download verification.
+    #[must_use]
+    pub fn from_content(bytes: &[u8]) -> Self {
+        use sha2::{Digest as _, Sha256};
+
+        Self::from_sha256(Sha256::digest(bytes).into())
+    }
+
+    /// Construct the same address after hashing an incremental byte stream.
+    #[must_use]
+    pub fn from_sha256(digest: [u8; 32]) -> Self {
+        use std::fmt::Write as _;
+        let mut address = String::with_capacity(SHA256_DIGEST_PREFIX.len() + digest.len() * 2);
+        address.push_str(SHA256_DIGEST_PREFIX);
+        for byte in digest {
+            let _ = write!(&mut address, "{byte:02x}");
+        }
+        Self(Arc::from(address))
+    }
+}
 
 define_id!(
     /// Persistent identifier of a stateful specialist `Bot`.

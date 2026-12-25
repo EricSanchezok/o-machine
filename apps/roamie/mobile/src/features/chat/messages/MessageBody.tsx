@@ -4,7 +4,6 @@
 
 import { useMemo, useState } from 'react';
 import { View } from 'react-native';
-import { blobPhoto } from '../../../bridge/photo';
 import { markdownLayout, parseMarkdown } from '../../../design/markdown/content';
 import { Markdown } from '../../../design/markdown/Markdown';
 import { Action, type ActionAlternatives } from '../../../design/primitives/Action';
@@ -12,16 +11,19 @@ import { Text } from '../../../design/primitives/Text';
 import { useTheme } from '../../../design/Theme';
 import { radius, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
-import { fileTypeLabel } from '../../../i18n/locale';
-import { Attachment, StagedAttachment } from '../media/Attachment';
-import { PhotoTile } from '../media/PhotoTile';
-import { PhotoViewer, type SelectedPhoto } from '../media/PhotoViewer';
-import type { PhotoAnchor } from '../media/photoGeometry';
+import { Attachment } from '../../../media/Attachment';
+import { fileDisplayName, fileKind, fileTypeLabel } from '../../../media/fileType';
+import { PhotoTile } from '../../../media/PhotoTile';
+import { PhotoViewer, type SelectedPhoto } from '../../../media/PhotoViewer';
+import type { PhotoAnchor } from '../../../media/photoGeometry';
+import { blobPhoto } from '../../../media/photoPreview';
 import { messageParts } from '../timeline/messageParts';
 import type { QuotePreview } from '../timeline/messageText';
 import type { DisplayPart } from '../timeline/outbox';
+import { InteractiveAnswer } from './answers/InteractiveAnswer';
 import { MessageGesture, type MessageInteraction } from './MessageGesture';
 import { QuotePill } from './QuotePill';
+import { StagedAttachment } from './StagedAttachment';
 
 type InputMenu = { expanded: boolean; toggle: (held: boolean) => void };
 
@@ -35,10 +37,11 @@ export function MessagePart({
   inputMenu,
   preview = false,
   lifted,
+  inViewport,
   openPhoto,
 }: {
   generation: string;
-  part: DisplayPart;
+  part: Exclude<DisplayPart, { kind: 'presentation' }>;
   user: boolean;
   plain?: boolean;
   conversation?: 'main' | 'bot';
@@ -46,6 +49,7 @@ export function MessagePart({
   inputMenu?: InputMenu;
   preview?: boolean;
   lifted?: boolean;
+  inViewport?: boolean;
   openPhoto?: (origin?: PhotoAnchor) => void;
 }) {
   const { colors } = useTheme();
@@ -59,7 +63,7 @@ export function MessagePart({
   const wide =
     layout !== 'compact' ||
     part.kind === 'staged' ||
-    (part.kind === 'blob' && fileTypeLabel(part.blob.mime) !== 'fileImage');
+    (part.kind === 'blob' && fileKind(part.blob.mime) !== 'image');
   const selectable = !interaction && !preview;
   const bot = conversation === 'bot';
 
@@ -91,14 +95,16 @@ export function MessagePart({
         </View>
       );
     if (part.kind === 'blob') {
-      const { blob_id, mime, name } = part.blob;
-      if (fileTypeLabel(mime) === 'fileImage') {
+      const { blob_id, mime } = part.blob;
+      if (fileKind(mime) === 'image') {
         return (
           <PhotoTile
+            key={`${generation}/${blob_id}`}
+            inViewport={inViewport}
             highlighted={highlighted}
             lifted={lifted}
             alternatives={alternatives}
-            photo={blobPhoto(generation, part.blob, t('fileImage'))}
+            photo={blobPhoto(generation, part.blob, t)}
             open={openPhoto}
           />
         );
@@ -107,7 +113,7 @@ export function MessagePart({
         <View style={{ width: '100%' }}>
           <Attachment
             alternatives={alternatives}
-            name={name ?? t('attachment')}
+            name={fileDisplayName(part.blob, t)}
             mime={mime}
             detail={t(fileTypeLabel(mime))}
             generation={generation}
@@ -179,7 +185,10 @@ export function MessagePart({
 }
 
 export function MessageBody({
+  eventId,
   parts,
+  inViewport = false,
+  connected = true,
   generation,
   user = false,
   plain = user,
@@ -190,7 +199,10 @@ export function MessageBody({
   interaction,
   inputMenu,
 }: {
+  eventId?: string;
+  connected?: boolean;
   parts: DisplayPart[];
+  inViewport?: boolean;
   generation: string;
   user?: boolean;
   plain?: boolean;
@@ -205,35 +217,50 @@ export function MessageBody({
   const [expanded, setExpanded] = useState(false);
   const [viewer, setViewer] = useState<SelectedPhoto>();
   const { visible, photos } = messageParts(parts, user, expanded);
+  const occurrence = eventId ?? interaction?.message.event_id;
   return (
     <View style={{ alignItems: user ? 'flex-end' : 'flex-start', gap: space.tiny }}>
       {quote && <QuotePill quote={quote} generation={generation} locate={locateQuote} />}
-      {visible.map(({ key, part, photo }) => (
-        <MessagePart
-          key={key}
-          generation={generation}
-          part={part}
-          user={user}
-          plain={plain}
-          conversation={conversation}
-          interaction={interaction}
-          inputMenu={inputMenu}
-          lifted={!!photo && photo.index === interaction?.liftedPhoto}
-          openPhoto={
-            photo
-              ? (origin) => {
-                  if (interaction)
-                    interaction.openPhoto({
-                      ...photo,
-                      origin,
-                      eventId: interaction.message.event_id,
-                    });
-                  else setViewer({ ...photo, origin });
-                }
-              : undefined
-          }
-        />
-      ))}
+      {visible.map(({ key, part, photo }) =>
+        part.kind === 'presentation' ? (
+          occurrence && (
+            <InteractiveAnswer
+              key={`${occurrence}/${part.document_id}`}
+              generation={generation}
+              eventId={occurrence}
+              documentId={part.document_id}
+              visible={inViewport}
+              connected={connected}
+            />
+          )
+        ) : (
+          <MessagePart
+            key={key}
+            generation={generation}
+            part={part}
+            inViewport={inViewport && connected}
+            user={user}
+            plain={plain}
+            conversation={conversation}
+            interaction={interaction}
+            inputMenu={inputMenu}
+            lifted={!!photo && photo.index === interaction?.liftedPhoto}
+            openPhoto={
+              photo
+                ? (origin) => {
+                    if (interaction)
+                      interaction.openPhoto({
+                        ...photo,
+                        origin,
+                        eventId: interaction.message.event_id,
+                      });
+                    else setViewer({ ...photo, origin });
+                  }
+                : undefined
+            }
+          />
+        ),
+      )}
       {visible.length < parts.length && (
         <Action label={t('more')} onPress={() => setExpanded(true)} />
       )}
@@ -244,7 +271,7 @@ export function MessageBody({
       )}
       {viewer && (
         <PhotoViewer
-          photos={photos.map((blob) => blobPhoto(generation, blob, t('fileImage')))}
+          photos={photos.map((blob) => blobPhoto(generation, blob, t))}
           selection={viewer}
           onSelect={setViewer}
           dismiss={() => setViewer(undefined)}

@@ -14,3 +14,4 @@ mod sessions;
 mod bots;
 mod media;
 mod native;
+mod speech;

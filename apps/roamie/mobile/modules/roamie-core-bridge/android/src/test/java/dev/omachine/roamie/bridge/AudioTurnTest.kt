@@ -15,29 +15,50 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import uniffi.o_machine_roamie_ffi.VoiceAction
 
 class AudioTurnTest {
     @Test fun aShortInterruptionEndsOnceOnTheNewOperation() {
         val turn = AudioTurn("session", "playback")
-        turn.interrupted = true
-        assertNull(turn.endCapture())
-        assertEquals("recording", turn.adoptCapture("recording")?.operationId)
-        assertNull(turn.endCapture())
+        turn.awaitingCapture = true
+        assertNull(turn.endSpeech())
+        assertEquals(listOf(VoiceAction.SpeechEnded("recording")), turn.adoptCapture("recording"))
+        assertNull(turn.endSpeech())
         assertFailsWith<IllegalStateException> { turn.adoptCapture("another") }
     }
 
     @Test fun aLongInterruptionEndsAfterAdoption() {
         val turn = AudioTurn("session", "playback")
-        turn.interrupted = true
-        assertNull(turn.adoptCapture("recording"))
-        assertEquals("recording", turn.endCapture()?.operationId)
-        assertNull(turn.endCapture())
+        turn.awaitingCapture = true
+        assertTrue(turn.adoptCapture("recording").isEmpty())
+        assertEquals("recording", turn.endSpeech()?.operationId)
+        assertNull(turn.endSpeech())
+    }
+
+    @Test fun anAnswerDuringNaturalHandoffStartsAndEndsOnTheNewOperation() {
+        val turn = AudioTurn("session", "playback", handsFree = true)
+        turn.awaitingCapture = true
+        assertNull(turn.startSpeech())
+        assertNull(turn.endSpeech())
+        assertEquals(
+            listOf(VoiceAction.SpeechDetected("next"), VoiceAction.SpeechEnded("next")),
+            turn.adoptCapture("next"),
+        )
+        assertNull(turn.endSpeech())
+    }
+
+    @Test fun anAnswerAfterHandoffUsesTheNewOperationImmediately() {
+        val turn = AudioTurn("session", "playback", handsFree = true)
+        turn.awaitingCapture = true
+        assertTrue(turn.adoptCapture("next").isEmpty())
+        assertEquals("next", turn.startSpeech()?.operationId)
+        assertEquals("next", turn.endSpeech()?.operationId)
     }
 
     @Test fun aNormalRecordingEndsWithoutPlayback() {
         val turn = AudioTurn("session", "recording")
-        assertEquals("recording", turn.endCapture()?.operationId)
-        assertNull(turn.endCapture())
+        assertEquals("recording", turn.endSpeech()?.operationId)
+        assertNull(turn.endSpeech())
     }
 
     @Test fun guardedCaptureNeverInvokesFramesAfterCloseUnderConcurrentReader() {

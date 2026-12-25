@@ -27,6 +27,7 @@ export function failureTitle(error: unknown) {
     case 'machine_identity_mismatch':
       return 'expired';
     case 'network_unavailable':
+    case 'connection_unavailable':
     case 'timed_out':
     case 'interrupted':
       return 'networkRequired';
@@ -52,11 +53,13 @@ export function failureTitle(error: unknown) {
     case 'notification_disable_first':
       return 'notificationDisableFirst';
     case 'speech_unavailable':
-      return 'noSpeech';
+      return 'speechUnavailable';
     case 'audio_failure':
       return 'voiceError';
     case 'audio_interrupted':
       return 'audioInterrupted';
+    case 'audio_output_lost':
+      return 'audioOutputLost';
     case 'audio_timeout':
       return 'audioTimeout';
     case 'recording_not_ready':

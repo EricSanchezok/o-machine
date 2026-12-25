@@ -168,6 +168,7 @@ async fn bot_spawn_streams_thread_auto_titles_patches_summarizes_and_archives_re
         .ok_or("expected archived bot thread")?;
     assert_eq!(reopened.detail.status, BotRunState::Closed);
     assert!(reopened.messages.len() >= 2);
+    assert_retained_bot_history(&runtime, &bot_id).await?;
     assert!(runtime.open_bot(None).await?.is_none());
     assert!(runtime.bot_thread_snapshot().is_none());
 
@@ -180,6 +181,36 @@ async fn bot_spawn_streams_thread_auto_titles_patches_summarizes_and_archives_re
     assert_eq!(server_rec.status, BotStatus::Closed);
 
     runtime.shutdown().await;
+    Ok(())
+}
+
+async fn assert_retained_bot_history(
+    runtime: &o_machine_homie_core::HomieRuntime,
+    bot_id: &str,
+) -> TestResult {
+    let mut events = runtime.subscribe();
+    runtime.reconnect_machine()?;
+    wait_for_event(
+        &mut events,
+        "retained Bot thread without old URLs",
+        |event| {
+            let HomieEvent::BotThreadChanged(Some(thread)) = event else {
+                return false;
+            };
+            thread.detail.id == bot_id
+                && thread.messages.iter().flat_map(|m| &m.parts).any(|part| {
+                    matches!(
+                        part,
+                        o_machine_homie_core::contract::ChatPart::Attachment {
+                            presigned_url: None,
+                            ..
+                        }
+                    )
+                })
+        },
+    )
+    .await?;
+    crate::harness::wait_for_connected(runtime, &mut events).await?;
     Ok(())
 }
 
@@ -410,24 +441,21 @@ async fn open_bot_rapid_switches_preserve_latest_selection() -> TestResult {
         .spawn(&BotSpawnRequest::new("bot-beta", "Beta specialist"))
         .await?;
 
-    // Rapidly race two concurrent open_bot calls, then settle explicitly on bot_b.
-    let (_res_a, _res_b) = tokio::join!(
+    // Rapidly race two concurrent open_bot calls; bot_b starts second and supersedes bot_a.
+    let (res_a, res_b) = tokio::join!(
         runtime.open_bot(Some(bot_a.id.as_str())),
         runtime.open_bot(Some(bot_b.id.as_str())),
     );
-    let final_open = runtime
-        .open_bot(Some(bot_b.id.as_str()))
-        .await?
-        .ok_or("expected bot_b snapshot")?;
-    assert_eq!(final_open.detail.id, bot_b.id.as_str());
+    assert!(
+        res_a?.is_none(),
+        "earlier open_bot call must be superseded by later bot_open_gen"
+    );
+    let snap = res_b?.ok_or("expected bot_b snapshot")?;
+    assert_eq!(snap.detail.id, bot_b.id.as_str());
     assert_eq!(
         runtime.bot_thread_snapshot().map(|s| s.detail.id),
         Some(bot_b.id.as_str().to_owned())
     );
-
-    // Detaching clears the open thread cleanly.
-    assert!(runtime.open_bot(None).await?.is_none());
-    assert!(runtime.bot_thread_snapshot().is_none());
 
     runtime.shutdown().await;
     Ok(())

@@ -17,7 +17,8 @@ const packages = new Set(Object.keys(require('./package.json').dependencies));
 const allowed = {
   app: ['app', 'navigation', 'bridge', 'design', 'i18n'],
   navigation: ['navigation', 'features', 'bridge', 'design', 'i18n', 'avatar'],
-  features: ['features', 'bridge', 'design', 'i18n', 'avatar'],
+  features: ['features', 'bridge', 'design', 'i18n', 'avatar', 'media'],
+  media: ['media', 'bridge', 'design', 'i18n'],
   bridge: ['bridge'],
   avatar: ['avatar', 'design', 'i18n'],
   design: ['design', 'i18n'],
@@ -28,9 +29,8 @@ const allowed = {
 // without importing a screen or reaching across into a sibling workflow.
 const chatDependencies = {
   timeline: ['timeline'],
-  media: ['media'],
-  messages: ['messages', 'timeline', 'media'],
-  composer: ['composer', 'timeline', 'media', 'messages'],
+  messages: ['messages', 'timeline'],
+  composer: ['composer', 'timeline', 'messages'],
   progress: ['progress', 'timeline', 'messages'],
 };
 
@@ -369,6 +369,12 @@ if (process.argv[1] && resolve(process.argv[1]) === here) {
     ]),
   );
   const errors = verifySources(files);
+  const sharedCatalog = resolve(root, '../../../extensions/ui/client/messages.ts');
+  const answers = ts.createSourceFile(sharedCatalog, readFileSync(sharedCatalog, 'utf8'), ts.ScriptTarget.Latest, true);
+  translationProblems(answers, (node, message) => {
+    const { line } = answers.getLineAndCharacterOfPosition(node.getStart(answers));
+    errors.push('extensions/ui/client/messages.ts:' + (line + 1) + ' ' + message);
+  });
   if (!files.has('i18n/messages.ts')) errors.push('missing translation catalog');
   if (errors.length) {
     console.error(errors.join('\n'));

@@ -200,3 +200,67 @@ fn cache_reports_only_current_payloads_for_the_selected_pairing() -> TestResult 
     assert_eq!(store.media_cache_bytes(&second)?, 5);
     Ok(())
 }
+
+#[test]
+fn v1_cache_upgrade_keeps_originals_and_detects_corrupted_payloads() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let directories = layout(root.path())?;
+    let mut store = LocalStore::open(&directories)?;
+    let pairing = register(&mut store, &identity(1)?)?;
+    let data = b"verified original";
+    let blob = BlobId::from_content(data);
+    store.cache_media(&pairing, &blob, data, 100)?;
+    let db = Connection::open(cache_path(root.path()))?;
+    install_legacy_cache(&db)?;
+    db.execute_batch("DROP INDEX media_eviction_order;")?;
+    assert_eq!(store.cached_media(&pairing, &blob)?, Some(data.to_vec()));
+    db.execute(
+        "UPDATE media_cache SET content=X'4142' WHERE rendition='original'",
+        [],
+    )?;
+    assert_eq!(store.cached_media(&pairing, &blob)?, None);
+    Ok(())
+}
+
+fn install_legacy_cache(db: &Connection) -> TestResult {
+    db.execute_batch("ALTER TABLE media_cache RENAME TO before_upgrade;
+        DROP INDEX media_eviction_order;
+        CREATE TABLE media_cache(sequence INTEGER PRIMARY KEY,pairing_id BLOB NOT NULL,blob_id TEXT NOT NULL,content BLOB NOT NULL, UNIQUE(pairing_id,blob_id)) STRICT;
+        CREATE INDEX media_eviction_order ON media_cache(pairing_id,sequence);
+        INSERT INTO media_cache SELECT sequence,pairing_id,blob_id,content FROM before_upgrade;
+        DROP TABLE before_upgrade;
+        PRAGMA user_version=1;")?;
+    Ok(())
+}
+
+#[test]
+fn clearing_and_unpairing_do_not_need_space_for_a_new_copy_of_a_legacy_cache() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut store = LocalStore::open(&layout(root.path())?)?;
+    let first = register(&mut store, &identity(1)?)?;
+    let second = register(&mut store, &identity(2)?)?;
+    let data = vec![14; 256 * 1024];
+    let blob = BlobId::from_content(&data);
+    for pairing in [&first, &second] {
+        store.cache_media(pairing, &blob, &data, data.len())?;
+    }
+    let db = Connection::open(cache_path(root.path()))?;
+    install_legacy_cache(&db)?;
+    assert_eq!(store.media_cache_bytes(&first)?, data.len() as u64);
+    assert_eq!(store.clear_media_cache(&first)?, 1);
+    assert_eq!(store.media_cache_bytes(&second)?, data.len() as u64);
+    assert!(matches!(
+        store.remove_pairing(&second, &crate::harness::DeviceVault::default())?,
+        o_machine_roamie_core::storage::RemovalStatus::Complete
+    ));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM media_cache", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        1
+    );
+    Ok(())
+}

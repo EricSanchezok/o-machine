@@ -6,10 +6,16 @@
 //! crash-durable `Timeline::Channel` ingestion with strict causal `Ack`-before-`Event` ordering,
 //! and orthogonal `StreamFrame` live-mind broadcasting.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::hash::BuildHasher as _;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use proto::capability::{
+    KERNEL_CAPABILITY_PATCH_BOT, KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN,
+    KERNEL_CAPABILITY_TALK,
+};
 use proto::control::{EventAppendRequest, EventAppendRole};
 use proto::event::{
     AssistantTurn, Event, EventKind, EventStream, Part, Priority, Source, StreamFrame,
@@ -17,7 +23,7 @@ use proto::event::{
 use proto::hook::BeforeInputPayload;
 use proto::signal::Signal;
 use proto::wire::{DataClientFrame, DataServerFrame};
-use proto::{Actor, SourceId, Value};
+use proto::{Actor, PresentationFormats, SourceId, Value};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -29,15 +35,60 @@ use crate::gateway::Gateway;
 use crate::hook::run_before_input;
 use crate::runtime::{
     Envelope, format_channel_source_header, format_recorded_source_header, prepend_attribution,
-    validate_non_empty_parts,
+    validate_message_parts,
 };
 use crate::store::{
-    AppendOutcome, NewEvent, PENDING_CHANNEL_PREFIX, Timeline, channel_input_idempotency_key,
-    pending_channel_key, pin_event_blobs, validate_channel_reply_to,
+    AppendOutcome, NewEvent, PENDING_CHANNEL_PREFIX, Timeline, append_pinned_event,
+    channel_input_idempotency_key, pending_channel_key, pin_event_blobs, validate_channel_reply_to,
 };
 
 /// Outbound queue slots reserved strictly for reliable frames (`Ack`, `Event`, `Sync`, `CapabilityCall`, `CapabilityResult`, `Error`, `End`).
 const RESERVED_RELIABLE_SLOTS: usize = 32;
+
+/// Data telemetry fans out across channels before actions commit. Only the destination
+/// message may deliver a presentation. Internal observers still receive the original frame.
+fn channel_telemetry(frame: &StreamFrame) -> Cow<'_, StreamFrame> {
+    match frame {
+        StreamFrame::CapabilityCall {
+            name,
+            args: Value::Object(args),
+            ..
+        } if matches!(
+            name.as_str(),
+            KERNEL_CAPABILITY_SEND
+                | KERNEL_CAPABILITY_TALK
+                | KERNEL_CAPABILITY_SPAWN
+                | KERNEL_CAPABILITY_PATCH_BOT
+        ) && args.contains_key("presentation") =>
+        {
+            let mut sanitized = frame.clone();
+            if let StreamFrame::CapabilityCall {
+                args: Value::Object(args),
+                ..
+            } = &mut sanitized
+            {
+                args.remove("presentation");
+            }
+            Cow::Owned(sanitized)
+        }
+        StreamFrame::CapabilityResult { parts, .. } if parts.iter().any(Part::is_presentation) => {
+            let mut sanitized = frame.clone();
+            if let StreamFrame::CapabilityResult { parts, .. } = &mut sanitized {
+                parts.retain(|part| !part.is_presentation());
+            }
+            Cow::Owned(sanitized)
+        }
+        _ => Cow::Borrowed(frame),
+    }
+}
+
+fn event_may_pin(event: &NewEvent) -> bool {
+    event
+        .kind
+        .message_parts()
+        .iter()
+        .any(|part| matches!(part, Part::Blob { .. }) || part.is_presentation())
+}
 
 /// Reserved `Source.meta` key owned exclusively by the server's `TokenPolicy.label`.
 pub(super) const RESERVED_SOURCE_LABEL_KEY: &str = "label";
@@ -55,6 +106,7 @@ struct PendingChannelInput {
 
 struct DataSessionEntry {
     token_id: String,
+    presentation_formats: Arc<PresentationFormats>,
     source: Source,
     tx: mpsc::Sender<DataServerFrame>,
     revoked: CancelToken,
@@ -84,6 +136,8 @@ pub struct DataSession {
     source: Source,
     tx: mpsc::Sender<DataServerFrame>,
     revoked: CancelToken,
+    allows_presentations: bool,
+    presentation_formats: Arc<PresentationFormats>,
     closed: bool,
 }
 
@@ -264,7 +318,17 @@ impl Gateway {
     pub fn connect_data(
         self: &Arc<Self>,
         token: &str,
+        source: Source,
+    ) -> Result<(DataSession, mpsc::Receiver<DataServerFrame>)> {
+        self.connect_data_with_formats(token, source, PresentationFormats::default())
+    }
+
+    /// Bind formats to the authenticated session, never to the shared channel or token.
+    pub fn connect_data_with_formats(
+        self: &Arc<Self>,
+        token: &str,
         mut source: Source,
+        formats: PresentationFormats,
     ) -> Result<(DataSession, mpsc::Receiver<DataServerFrame>)> {
         let auth = self
             .tokens
@@ -284,6 +348,12 @@ impl Gateway {
             )));
         }
 
+        let allows_presentations = policy.allows_presentations();
+        let presentation_formats = Arc::new(if allows_presentations {
+            formats
+        } else {
+            PresentationFormats::default()
+        });
         match policy.label {
             Some(label) => {
                 source
@@ -318,6 +388,7 @@ impl Gateway {
                 session_id,
                 DataSessionEntry {
                     token_id,
+                    presentation_formats: Arc::clone(&presentation_formats),
                     source: source.clone(),
                     tx: tx.clone(),
                     revoked: revoked.clone(),
@@ -334,6 +405,8 @@ impl Gateway {
                 source,
                 tx,
                 revoked,
+                allows_presentations,
+                presentation_formats,
                 closed: false,
             },
             rx,
@@ -395,6 +468,10 @@ impl Gateway {
             state.sessions.values().map(|e| e.tx.clone()).collect()
         };
 
+        if senders.is_empty() {
+            return;
+        }
+        let telemetry = channel_telemetry(frame);
         for tx in senders {
             if is_transient && tx.capacity() <= RESERVED_RELIABLE_SLOTS {
                 self.metrics.inc_dropped_stream_frames();
@@ -402,7 +479,7 @@ impl Gateway {
             }
             let msg = DataServerFrame::Stream {
                 turn_id,
-                frame: frame.clone(),
+                frame: telemetry.as_ref().clone(),
             };
             if matches!(tx.try_send(msg), Err(TrySendError::Full(_))) {
                 self.metrics.inc_dropped_stream_frames();
@@ -423,7 +500,7 @@ impl Gateway {
         let EventStream::Channel(ref target_id) = event.stream else {
             return 0;
         };
-        let senders: Vec<mpsc::Sender<DataServerFrame>> = {
+        let recipients: Vec<_> = {
             let state = self
                 .data_plane
                 .read()
@@ -432,18 +509,15 @@ impl Gateway {
                 .sessions
                 .values()
                 .filter(|entry| &entry.source.id == target_id)
-                .map(|entry| entry.tx.clone())
+                .map(|entry| (entry.tx.clone(), Arc::clone(&entry.presentation_formats)))
                 .collect()
         };
 
         let mut delivered = 0_usize;
-        for tx in senders {
-            if tx
-                .try_send(DataServerFrame::Event {
-                    event: event.clone(),
-                })
-                .is_ok()
-            {
+        for (tx, formats) in recipients {
+            let mut copy = event.clone();
+            formats.project_event(&mut copy);
+            if tx.try_send(DataServerFrame::Event { event: copy }).is_ok() {
                 delivered += 1;
             }
         }
@@ -464,6 +538,72 @@ impl Gateway {
             .await
     }
 
+    /// Serialize same-key Channel admission across Data, triggers, and standalone appends. Fixed
+    /// stripes bound memory independently of untrusted keys. The store still decides the winning event.
+    async fn append_channel_event(&self, event: NewEvent) -> Result<AppendOutcome> {
+        let _guard = if let Some(key) = &event.idempotency_key {
+            let hash = self.input_key_hasher.hash_one((&event.stream, key));
+            let index = usize::from(hash.to_le_bytes()[0]) % self.input_key_locks.len();
+            let guard = self.input_key_locks[index].lock().await;
+            // A replay can supply different resources. Never pin the losing payload.
+            if event_may_pin(&event)
+                && self
+                    .events
+                    .contains_idempotency_key(Timeline::from(&event.stream), key)
+                    .await?
+            {
+                return self.events.append(event).await;
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        append_pinned_event(self.events.as_ref(), self.blobs.as_ref(), event).await
+    }
+
+    /// Serializes passive `Timeline::Foreground` appends under `foreground_tape_lock` without
+    /// acquiring `input_key_locks`, keeping non-idempotent blob I/O outside the tape lock.
+    async fn append_foreground_event(
+        &self,
+        draft: NewEvent,
+        cancel: &CancelToken,
+    ) -> Result<AppendOutcome> {
+        if draft.idempotency_key.is_none() {
+            if cancel.is_cancelled() {
+                return Err(KernelError::Cancelled);
+            }
+            pin_event_blobs(self.blobs.as_ref(), &draft).await?;
+            let _tape_guard = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(KernelError::Cancelled),
+                guard = self.foreground_tape_lock.lock() => guard,
+            };
+            return self.events.append(draft).await;
+        }
+
+        let _tape_guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(KernelError::Cancelled),
+            guard = self.foreground_tape_lock.lock() => guard,
+        };
+        let is_duplicate = if let Some(key) = &draft.idempotency_key
+            && event_may_pin(&draft)
+        {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(KernelError::Cancelled),
+                res = self.events.contains_idempotency_key(Timeline::Foreground, key) => res?,
+            }
+        } else {
+            false
+        };
+        if is_duplicate {
+            self.events.append(draft).await
+        } else {
+            append_pinned_event(self.events.as_ref(), self.blobs.as_ref(), draft).await
+        }
+    }
+
     /// Passively appends one immutable event onto `Timeline::Channel` or `Timeline::Foreground`
     /// without running `BeforeInput` hooks or waking `TrajectoryCoordinator`.
     ///
@@ -482,7 +622,7 @@ impl Gateway {
         source: Source,
         cancel: &CancelToken,
     ) -> Result<AppendOutcome> {
-        validate_non_empty_parts(&req.parts)?;
+        validate_message_parts(&req.parts)?;
         let idempotency_key = req
             .idempotency_key
             .as_deref()
@@ -511,19 +651,15 @@ impl Gateway {
                 let reply_to =
                     validate_channel_reply_to(self.events.as_ref(), &channel_id, req.reply_to)
                         .await?;
-                pin_event_blobs(self.blobs.as_ref(), &kind).await?;
-
-                let outcome = self
-                    .events
-                    .append(NewEvent {
-                        stream: EventStream::Channel(channel_id),
-                        source: Some(source),
-                        kind,
-                        interrupted: req.interrupted,
-                        idempotency_key,
-                        reply_to,
-                    })
-                    .await?;
+                let draft = NewEvent {
+                    stream: EventStream::Channel(channel_id),
+                    source: Some(source),
+                    kind,
+                    interrupted: req.interrupted,
+                    idempotency_key,
+                    reply_to,
+                };
+                let outcome = self.append_channel_event(draft).await?;
                 if let AppendOutcome::Created(event) = &outcome {
                     let _ = self.push_channel_event_with_standalone(event, true);
                 }
@@ -551,23 +687,11 @@ impl Gateway {
                 let kind = EventKind::User {
                     parts: prepend_attribution(&header, req.parts),
                 };
-                pin_event_blobs(self.blobs.as_ref(), &kind).await?;
-
                 let scoped_key = idempotency_key
                     .map(|key| format!("{}:{}:{key}", source.id.as_str().len(), source.id));
-                let outcome = {
-                    let _tape_guard = tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => return Err(KernelError::Cancelled),
-                        guard = self.foreground_tape_lock.lock() => guard,
-                    };
-                    self.events
-                        .append(
-                            NewEvent::foreground(Some(source), kind, false)
-                                .with_idempotency_key(scoped_key),
-                        )
-                        .await?
-                };
+                let draft = NewEvent::foreground(Some(source), kind, false)
+                    .with_idempotency_key(scoped_key);
+                let outcome = self.append_foreground_event(draft, cancel).await?;
                 if let AppendOutcome::Created(event) = &outcome {
                     self.signals.publish_fact_with(|| Signal::EventAppended {
                         event: event.clone(),
@@ -634,7 +758,7 @@ impl Gateway {
             .run_channel_before_input(source, parts, priority, reply_to)
             .await?;
 
-        validate_non_empty_parts(&parts)?;
+        validate_message_parts(&parts)?;
         if priority != Priority::Urgent && self.foreground_inbox.is_saturated() {
             return Err(KernelError::InboxSaturated {
                 max_depth: self.foreground_inbox.max_depth(),
@@ -644,20 +768,14 @@ impl Gateway {
         let kind = EventKind::User {
             parts: parts.clone(),
         };
-        pin_event_blobs(self.blobs.as_ref(), &kind).await?;
-
-        let outcome = self
-            .events
-            .append(
-                NewEvent::channel(
-                    source.id.clone(),
-                    Some(source.clone()),
-                    kind,
-                    idempotency_key,
-                )
-                .with_reply_to(reply_to),
-            )
-            .await?;
+        let draft = NewEvent::channel(
+            source.id.clone(),
+            Some(source.clone()),
+            kind,
+            idempotency_key,
+        )
+        .with_reply_to(reply_to);
+        let outcome = self.append_channel_event(draft).await?;
 
         let should_push_event = match &outcome {
             AppendOutcome::Created(event) => {
@@ -761,6 +879,9 @@ impl Gateway {
                 if has_more {
                     events.truncate(clamped);
                 }
+                for event in &mut events {
+                    session.presentation_formats.project_event(event);
+                }
                 session.send_reliable(DataServerFrame::Sync { events, has_more });
                 Ok(())
             }
@@ -776,6 +897,7 @@ impl Gateway {
                         "'idempotency_key' must not be empty".to_owned(),
                     ));
                 }
+                super::authorize_message_parts(&parts, session.allows_presentations)?;
                 // Build authoritative Source from the authenticated session, allowing non-reserved
                 // per-message routing metadata (e.g. `chat_id`, `thread_id`) while keeping
                 // server-owned `label` immutable from `TokenPolicy`.

@@ -1,0 +1,24 @@
+[package]
+name = "raster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Bounded raster decoding for O-Machine image consumers"
+
+[lib]
+test = false
+
+[dependencies]
+heifer = { version = "1.9.0", default-features = false, features = ["heic", "avif"] }
+gif.workspace = true
+image = { workspace = true, features = ["bmp", "gif"] }
+zune-jpeg.workspace = true
+
+[dev-dependencies]
+png = "0.18"
+
+[lints]
+workspace = true

@@ -6,6 +6,8 @@
 //! The domain never opens a database or accesses platform credentials.
 
 mod access;
+mod answer_choices;
+mod attachment_repo;
 mod bot_repo;
 mod codec;
 mod composition;
@@ -25,6 +27,7 @@ mod settings_repo;
 pub use composition::Composition;
 pub use database::LocalStore;
 pub use error::{StorageError, StorageResult};
+pub(crate) use media_cache::Rendition;
 pub use outbox_repo::{StagedAttachment, StagedAttachmentMetadata};
 pub(crate) use progress::ProgressPin;
 pub use secret_vault::{

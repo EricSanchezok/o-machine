@@ -8,6 +8,7 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -17,6 +18,7 @@ import { native } from '../bridge/client';
 import { failureCode, failureTitle } from '../bridge/failure';
 import { connectedHome, isSelectableMachine } from '../bridge/home';
 import { ReportFailure, useCommand } from '../bridge/operations';
+import { PhotoSessionContext } from '../bridge/photo';
 import { serviceKind } from '../bridge/services';
 import type { ActiveHome, Bot, DevicePreferences, Home, SavePreference } from '../bridge/types';
 import { DialogContext, useDialogHost } from '../design/primitives/Dialog';
@@ -27,10 +29,11 @@ import { ActivityScreen } from '../features/chat/ActivityScreen';
 import { BotThreadScreen } from '../features/chat/BotThreadScreen';
 import { ChannelHistoryScreen } from '../features/chat/ChannelHistoryScreen';
 import { ChannelsScreen } from '../features/chat/ChannelsScreen';
-import { ChatScreen } from '../features/chat/ChatScreen';
+import { type ChatActions, ChatScreen } from '../features/chat/ChatScreen';
 import { ConnectionStorageScreen } from '../features/chat/ConnectionStorageScreen';
 import { ConversationProfileScreen } from '../features/chat/ConversationProfileScreen';
 import { ShareScreen } from '../features/chat/ShareScreen';
+import { LibraryScreen } from '../features/library/LibraryScreen';
 import { MachinesScreen } from '../features/machines/MachinesScreen';
 import { OnboardingScreen } from '../features/onboarding/OnboardingScreen';
 import { ServiceScreen, ServicesScreen } from '../features/services/ServicesScreen';
@@ -41,7 +44,14 @@ import { SpeechSettings } from '../features/voice/SpeechSettings';
 import { VoiceScreen } from '../features/voice/VoiceScreen';
 import { useLanguage } from '../i18n/Language';
 import { OverlayHost } from './OverlayHost';
-import { type Route, type RouteSnapshot, rememberRoutes, restoreRoutes } from './routes';
+import {
+  type CallBoundary,
+  type Route,
+  type RouteSnapshot,
+  rememberRoutes,
+  restoreCallBoundary,
+  restoreRoutes,
+} from './routes';
 import { SideMenu } from './SideMenu';
 import type { useExternalEntry } from './useExternalEntry';
 
@@ -66,6 +76,51 @@ export function RootNavigator(props: NavigatorProps) {
   }, [hasActiveSession]);
   const canChoose = home.machines.some(isSelectableMachine);
   const offered = useRef<string | null>(null);
+  const [initialNotificationsDone, setInitialNotificationsDone] = useState(false);
+  const initialNotificationsInFlight = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!visible || entry || initialNotificationsDone || home.session?.voice.mode) return;
+    let live = true;
+    let retries = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const attempt = () => {
+      if (!live || initialNotificationsInFlight.current) return;
+      initialNotificationsInFlight.current = true;
+      void native
+        .requestInitialNotifications()
+        .then(() => {
+          if (mounted.current) setInitialNotificationsDone(true);
+        })
+        .catch((error) => {
+          const code = failureCode(error);
+          if (
+            live &&
+            retries < 6 &&
+            (code === 'stale_operation' || code === 'operation_cancelled')
+          ) {
+            retries++;
+            retryTimer = setTimeout(attempt, 350);
+          }
+        })
+        .finally(() => {
+          initialNotificationsInFlight.current = false;
+        });
+    };
+    const foregrounded = native.addListener('changed', attempt);
+    attempt();
+    return () => {
+      live = false;
+      foregrounded.remove();
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+  }, [visible, entry, initialNotificationsDone, home.session?.voice.mode]);
   const { t } = useLanguage();
   const { showDialog, confirmation } = useDialogHost();
   const report = useCallback(
@@ -225,6 +280,12 @@ function RetainedPage({ selected, children }: { selected: boolean; children: Rea
   );
 }
 
+function currentCallBoundary(session: ActiveHome['session']): CallBoundary {
+  const eventId = session.messages.at(-1)?.event_id;
+  if (eventId !== undefined) return { eventId };
+  return session.history.synchronization === 'current' ? {} : { startedAtMs: Date.now() };
+}
+
 function ConversationNavigator({
   home,
   preferences,
@@ -238,15 +299,30 @@ function ConversationNavigator({
   const [stack, setStack] = useState<Route[]>(() =>
     restoreRoutes(lastWindow, home.active, Dimensions.get('window')),
   );
+  // The expanded voice page unmounts when collapsed. Keep only the starting
+  // caption boundary with this conversation and across Android display changes.
+  const [callBoundary, setCallBoundary] = useState<CallBoundary>(
+    () =>
+      restoreCallBoundary(lastWindow, home.active, Dimensions.get('window')) ??
+      currentCallBoundary(home.session),
+  );
   useLayoutEffect(() => {
     if (Platform.OS !== 'android') return;
-    lastWindow = rememberRoutes(home.active, Dimensions.get('window'), stack);
-  }, [home.active, stack]);
+    lastWindow = rememberRoutes(home.active, Dimensions.get('window'), stack, callBoundary);
+  }, [home.active, stack, callBoundary]);
   const [menu, setMenu] = useState(false);
-  const [messageTarget, setMessageTarget] = useState<string>();
-  const clearTarget = useCallback(() => setMessageTarget(undefined), []);
+  const chat = useRef<ChatActions>(null);
   const route = stack.at(-1);
   const sharing = entry?.kind === 'share';
+  const allowPhotoDownloads =
+    visible &&
+    home.machine.control &&
+    home.session.environment.network !== 'offline' &&
+    home.session.environment.data === 'connected';
+  const photoSession = useMemo(
+    () => ({ pairing: home.active, generation, allowAutomatic: allowPhotoDownloads }),
+    [home.active, generation, allowPhotoDownloads],
+  );
   const open = useCallback((next: Route) => {
     Keyboard.dismiss();
     setMenu(false);
@@ -256,6 +332,13 @@ function ConversationNavigator({
     setMenu(false);
     setStack([]);
   }, []);
+  const showMessage = useCallback(
+    (eventId: string) => {
+      main();
+      chat.current?.locate(eventId);
+    },
+    [main],
+  );
   const back = useCallback(() => {
     if (route === 'pair' && entry?.kind === 'pair') consumeEntry();
     setStack((previous) => previous.slice(0, -1));
@@ -285,7 +368,7 @@ function ConversationNavigator({
     if (home.session.history.synchronization !== 'current') return;
     setMenu(false);
     setStack(destination.kind === 'bot' ? [{ bot: destination }] : []);
-    setMessageTarget(destination.kind === 'reply' ? destination.event_id : undefined);
+    if (destination.kind === 'reply') chat.current?.locate(destination.event_id);
     consumeEntry();
   }, [
     entry,
@@ -325,8 +408,19 @@ function ConversationNavigator({
             back={back}
             manage={() => open('bots')}
             open={thread}
-            showMessage={(eventId) => {
-              setMessageTarget(eventId);
+            showMessage={showMessage}
+          />
+        );
+      case 'library':
+      case 'pickLibrary':
+        return (
+          <LibraryScreen
+            home={home}
+            back={back}
+            picking={route === 'pickLibrary'}
+            showMessage={showMessage}
+            attach={(item) => {
+              chat.current?.attach(item);
               main();
             }}
           />
@@ -337,6 +431,7 @@ function ConversationNavigator({
             home={home}
             visible={visible && !sharing}
             back={back}
+            library={() => open('library')}
             activity={() => open('activity')}
             bots={() => open('bots')}
             services={() => open('services')}
@@ -370,11 +465,13 @@ function ConversationNavigator({
           />
         );
       case 'speech':
-        return <SpeechSettings home={home} back={back} />;
+        return <SpeechSettings home={home} visible={visible && !sharing} back={back} />;
       case 'voice':
         return (
           <VoiceScreen
             home={home}
+            callBoundary={callBoundary}
+            onCallStart={() => setCallBoundary(currentCallBoundary(home.session))}
             visible={visible && !sharing}
             minimize={back}
             end={() => {
@@ -386,7 +483,12 @@ function ConversationNavigator({
         if ('channel' in route) {
           return (
             <ChannelHistoryScreen
-              key={`${generation}/${route.channel}`}
+              key={route.channel}
+              visible={visible && !sharing && !menu}
+              connected={
+                home.session.environment.data === 'connected' &&
+                home.session.environment.network !== 'offline'
+              }
               generation={generation}
               sourceId={route.channel}
               back={back}
@@ -395,7 +497,14 @@ function ConversationNavigator({
         }
         if ('service' in route) {
           if (serviceKind(route.service) === 'speech')
-            return <SpeechSettings home={home} back={back} instance={route.service.namespace} />;
+            return (
+              <SpeechSettings
+                home={home}
+                visible={visible && !sharing}
+                back={back}
+                instance={route.service.namespace}
+              />
+            );
           return (
             <ServiceScreen
               generation={generation}
@@ -406,48 +515,58 @@ function ConversationNavigator({
             />
           );
         }
-        return <BotThreadScreen key={route.bot.bot_id} home={home} bot={route.bot} back={back} />;
+        return (
+          <BotThreadScreen
+            key={route.bot.bot_id}
+            visible={visible && !sharing && !menu}
+            home={home}
+            bot={route.bot}
+            back={back}
+          />
+        );
     }
   }
 
   return (
     <>
-      <RouteActive.Provider value={!sharing && !menu}>
-        <RetainedPage selected={!route}>
-          <ChatScreen
-            home={home}
-            visible={visible && !route && !menu && !sharing}
-            target={messageTarget}
-            locate={setMessageTarget}
-            targetHandled={clearTarget}
-            preferences={preferences}
-            menu={() => {
-              Keyboard.dismiss();
-              setMenu(true);
-            }}
-            details={() => open('profile')}
-            activity={() => open('activity')}
-            voice={() => open('voice')}
-          />
-        </RetainedPage>
-        {/* Keep a directory search, pages and scroll position while inspecting a Bot. */}
-        {stack.includes('bots') && (
-          <RetainedPage selected={route === 'bots'}>
-            <BotsScreen home={home} back={back} open={thread} />
-          </RetainedPage>
-        )}
-        {stack.includes('channels') && (
-          <RetainedPage selected={route === 'channels'}>
-            <ChannelsScreen
-              generation={generation}
-              back={back}
-              open={(channel) => open({ channel })}
+      <PhotoSessionContext.Provider value={photoSession}>
+        <RouteActive.Provider value={!sharing && !menu}>
+          <RetainedPage selected={!route}>
+            <ChatScreen
+              home={home}
+              visible={visible && !route && !menu && !sharing}
+              ref={chat}
+              preferences={preferences}
+              menu={() => {
+                Keyboard.dismiss();
+                setMenu(true);
+              }}
+              notifications={() => open('notifications')}
+              details={() => open('profile')}
+              library={() => open('pickLibrary')}
+              activity={() => open('activity')}
+              voice={() => open('voice')}
             />
           </RetainedPage>
-        )}
-        {/* Keep the open conversation and staged attachments alive until the share resolves. */}
-        {screen()}
-      </RouteActive.Provider>
+          {/* Keep a directory search, pages and scroll position while inspecting a Bot. */}
+          {stack.includes('bots') && (
+            <RetainedPage selected={route === 'bots'}>
+              <BotsScreen home={home} back={back} open={thread} />
+            </RetainedPage>
+          )}
+          {stack.includes('channels') && (
+            <RetainedPage selected={route === 'channels'}>
+              <ChannelsScreen
+                generation={generation}
+                back={back}
+                open={(channel) => open({ channel })}
+              />
+            </RetainedPage>
+          )}
+          {/* Keep the open conversation and staged attachments alive until the share resolves. */}
+          {screen()}
+        </RouteActive.Provider>
+      </PhotoSessionContext.Provider>
       {sharing && (
         <ShareScreen
           key={entry.id}

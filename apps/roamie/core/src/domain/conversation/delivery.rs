@@ -24,6 +24,16 @@ use crate::{
 };
 
 impl MessageDraft {
+    /// Admission applies to new drafts only. Older pending deliveries must
+    /// still recover and retry with the original attachment order.
+    pub(crate) fn check_attachment_count(count: usize) -> Result<()> {
+        const MAX_DRAFT_ATTACHMENTS: usize = 8;
+        if count > MAX_DRAFT_ATTACHMENTS {
+            return Err(RoamieError::InvalidAttachment);
+        }
+        Ok(())
+    }
+
     pub(crate) fn resolved_parts(&self) -> Result<Vec<Part>> {
         let mut parts = Vec::with_capacity(1 + self.attachments.len());
         if !self.text.trim().is_empty() {
@@ -88,6 +98,7 @@ impl ChatSession {
         {
             return Err(RoamieError::ChannelMismatch);
         }
+        MessageDraft::check_attachment_count(draft.attachments.len())?;
         draft.validate_submission()?;
         self.conversation.outbox.insert(
             local_message_id,

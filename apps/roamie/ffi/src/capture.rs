@@ -24,14 +24,18 @@ pub enum SpeechSignal {
     None,
     Start,
     End,
-    Timeout,
-    TooLong,
+    LimitReached,
 }
 
-#[derive(uniffi::Record)]
+pub type CaptureObservation = o_machine_roamie_core::capture::CaptureObservation;
+
+#[uniffi::remote(Record)]
 pub struct CaptureObservation {
     pub signal: SpeechSignal,
     pub level: f64,
+    pub elapsed_ms: u32,
+    pub limit_ms: u32,
+    pub pause_playback: bool,
 }
 
 #[derive(uniffi::Object)]
@@ -63,12 +67,18 @@ impl SpeechCapture {
         echo_controlled: bool,
     ) -> Result<CaptureObservation, BridgeError> {
         let frame = Zeroizing::new(pcm);
-        let (signal, level) = self
+        Ok(self
             .lock()
             .as_mut()
             .ok_or(RoamieError::StaleOperation)?
-            .accept_frame(&frame, echo_controlled)?;
-        Ok(CaptureObservation { signal, level })
+            .accept_frame(&frame, echo_controlled)?)
+    }
+
+    /// Keep the recorder across an automatic return to listening.
+    pub fn playback_finished(&self) {
+        if let Some(buffer) = self.lock().as_mut() {
+            buffer.playback_finished();
+        }
     }
 
     pub fn finish_wave(&self) -> Result<Vec<u8>, BridgeError> {

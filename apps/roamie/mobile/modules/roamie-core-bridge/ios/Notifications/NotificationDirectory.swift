@@ -5,6 +5,10 @@
 import Foundation
 import o_machine_roamie_ffi
 
+enum NotificationPermission: String {
+    case granted, undetermined, blocked
+}
+
 @MainActor
 struct NotificationDirectory {
     private var value: [String: Any]
@@ -16,10 +20,14 @@ struct NotificationDirectory {
         return object
     }
 
+    static func loadLive(session: SessionHandle, origins: [String]) async throws -> Self {
+        let directory = try await session.notificationDirectory(trustedOrigins: origins)
+        return Self(value: try object(directory))
+    }
+
     static func load(session: SessionHandle, origins: [String]) async throws -> Self {
         do {
-            let directory = try await session.notificationDirectory(trustedOrigins: origins)
-            return Self(value: try object(directory))
+            return try await loadLive(session: session, origins: origins)
         } catch {
             try Task.checkCancellation()
             let snapshot = try await session.notificationSettings()
@@ -39,13 +47,18 @@ struct NotificationDirectory {
         guard trusted else { throw HostFailure.notificationRelay }
     }
 
-    func display(choice: NotificationChoice?, permitted: Bool, supported: Bool) throws -> String {
+    func display(choice: NotificationChoice?, permission: NotificationPermission, supported: Bool,
+                 initialGrant: Bool = false, reminderAt: Double = 0) throws -> String {
         var result = value
-        result["permitted"] = permitted
+        result["permission"] = permission.rawValue
+        result["initialGrant"] = initialGrant
+        result["reminderAt"] = reminderAt
         result["automatic"] = supported ? ["apns"] : []
         result["distributors"] = [String]()
         if let choice {
-            result["transport"] = choice.displayedPhase(now: Date()).rawValue
+            let phase = choice.displayedPhase(now: Date())
+            result["transport"] = phase.rawValue
+            if phase == .requesting { result["addressDeadline"] = choice.addressDeadline.timeIntervalSince1970 * 1000 }
             result["selectedNamespace"] = choice.namespace
             result["selectedProvider"] = "apns"
         }

@@ -5,8 +5,6 @@
 //! Reusable loopback `GatewayServer` + `EmbodiedManager` + `MockCerebellumServer` + `MockWsBody`
 //! integration test harness.
 
-#![allow(dead_code)]
-
 pub(crate) mod coordination;
 pub(crate) mod inbox;
 
@@ -32,10 +30,10 @@ use kernel::telemetry::Usage;
 use kernel::{Kernel, KernelConfig, SystemClock};
 use om_ext_embodied::{
     ActionMode, BODY_PROTOCOL_VERSION, BodyActivityEvent, BodyControlCommand, BodyEvent,
-    BodyExecuteAck, BodyExecuteCommand, BodyExecuteStatus, BodyHandshake, BodyHandshakeAck,
-    BodyInboundEnvelope, BodyInvokeToolCommand, BodyOutboundEnvelope, BodyPerceptionFrame,
-    BodyProjectionContext, BodySenseRequest, BodyToolCancelCommand, BodyToolPart, BodyToolProgress,
-    BodyToolResult, DiscreteOption, EMBODIED_CONTROL_NAMESPACE, EmbodiedLayout, EmbodiedManager,
+    BodyExecuteAck, BodyExecuteCommand, BodyExecuteStatus, BodyHandshake, BodyInboundEnvelope,
+    BodyInvokeToolCommand, BodyOutboundEnvelope, BodyPerceptionFrame, BodyProjectionContext,
+    BodySenseRequest, BodyToolCancelCommand, BodyToolPart, BodyToolProgress, BodyToolResult,
+    DiscreteOption, EMBODIED_CONTROL_NAMESPACE, EmbodiedLayout, EmbodiedManager,
     EmbodiedRuntimeConfig, MediaFrameCodec, MediaFrameHeader, MediaKindByte,
 };
 use proto::capability::CapabilityCall;
@@ -522,7 +520,7 @@ impl EmbodiedHarness {
         self.wait_bot_idle_after(bot_id, prev_events).await
     }
 
-    pub(crate) async fn wait_bot_idle_after(
+    async fn wait_bot_idle_after(
         &self,
         bot_id: &BotId,
         prev_events: usize,
@@ -637,7 +635,6 @@ pub(crate) type MockAxisAnswers = BTreeMap<String, (String, BTreeMap<String, f32
 
 #[derive(Clone)]
 pub(crate) struct MockCerebellumConfig {
-    pub(crate) delay_ms: Arc<AtomicU64>,
     pub(crate) fail_requests: Arc<AtomicBool>,
     pub(crate) gemini_flat_response: Arc<AtomicBool>,
     pub(crate) models_fetch_count: Arc<AtomicU64>,
@@ -645,11 +642,10 @@ pub(crate) struct MockCerebellumConfig {
     pub(crate) probabilities: Arc<RwLock<BTreeMap<String, f32>>>,
     pub(crate) axis_answers: Arc<RwLock<MockAxisAnswers>>,
     pub(crate) escalation_code: Arc<RwLock<Option<String>>>,
-    pub(crate) stop_probability: Arc<RwLock<Option<f32>>>,
     pub(crate) step_requests: Arc<Mutex<Vec<Value>>>,
     pub(crate) step_headers: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
     pub(crate) reset_calls: Arc<Mutex<Vec<String>>>,
-    pub(crate) step_gate: Arc<Mutex<Option<BarrierGate>>>,
+    step_gate: Arc<Mutex<Option<BarrierGate>>>,
 }
 
 impl MockCerebellumConfig {
@@ -668,7 +664,6 @@ impl MockCerebellumConfig {
 impl Default for MockCerebellumConfig {
     fn default() -> Self {
         Self {
-            delay_ms: Arc::new(AtomicU64::new(0)),
             fail_requests: Arc::new(AtomicBool::new(false)),
             gemini_flat_response: Arc::new(AtomicBool::new(false)),
             models_fetch_count: Arc::new(AtomicU64::new(0)),
@@ -679,7 +674,6 @@ impl Default for MockCerebellumConfig {
             ]))),
             axis_answers: Arc::new(RwLock::new(BTreeMap::new())),
             escalation_code: Arc::new(RwLock::new(None)),
-            stop_probability: Arc::new(RwLock::new(None)),
             step_requests: Arc::new(Mutex::new(Vec::new())),
             step_headers: Arc::new(Mutex::new(Vec::new())),
             reset_calls: Arc::new(Mutex::new(Vec::new())),
@@ -690,7 +684,6 @@ impl Default for MockCerebellumConfig {
 
 pub(crate) struct MockCerebellumServer {
     pub(crate) base_url: String,
-    pub(crate) cfg: MockCerebellumConfig,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -713,7 +706,7 @@ impl MockCerebellumServer {
             .route("/custom", post(handle_custom))
             .route("/custom/health", get(handle_health))
             .route("/custom/reset", post(handle_reset))
-            .with_state(cfg.clone());
+            .with_state(cfg);
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -728,7 +721,6 @@ impl MockCerebellumServer {
 
         Ok(Self {
             base_url: format!("http://{addr}"),
-            cfg,
             shutdown_tx: Some(tx),
             task,
         })
@@ -749,11 +741,7 @@ async fn wait_step_gate(cfg: &MockCerebellumConfig) {
     }
 }
 
-async fn maybe_delay_and_fail(cfg: &MockCerebellumConfig) -> Option<(StatusCode, Json<Value>)> {
-    let delay = cfg.delay_ms.load(Ordering::Relaxed);
-    if delay > 0 {
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-    }
+fn maybe_fail(cfg: &MockCerebellumConfig) -> Option<(StatusCode, Json<Value>)> {
     if cfg.fail_requests.load(Ordering::Relaxed) {
         return Some((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -764,7 +752,7 @@ async fn maybe_delay_and_fail(cfg: &MockCerebellumConfig) -> Option<(StatusCode,
 }
 
 async fn handle_health(State(cfg): State<MockCerebellumConfig>) -> (StatusCode, Json<Value>) {
-    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+    if let Some(err) = maybe_fail(&cfg) {
         return err;
     }
     (StatusCode::OK, Json(json!({ "ok": true })))
@@ -776,7 +764,7 @@ async fn handle_djev(
 ) -> (StatusCode, Json<Value>) {
     cfg.step_requests.lock().await.push(payload.clone());
     wait_step_gate(&cfg).await;
-    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+    if let Some(err) = maybe_fail(&cfg) {
         return err;
     }
     let configured_choice = cfg
@@ -882,7 +870,7 @@ async fn handle_typesafe_systemone(
     cfg.step_headers.lock().await.push(record_headers(&headers));
     cfg.step_requests.lock().await.push(payload.clone());
     wait_step_gate(&cfg).await;
-    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+    if let Some(err) = maybe_fail(&cfg) {
         return err;
     }
     let configured_choice = cfg
@@ -1027,7 +1015,7 @@ async fn handle_openai_decisions(
     cfg.step_headers.lock().await.push(record_headers(&headers));
     cfg.step_requests.lock().await.push(payload.clone());
     wait_step_gate(&cfg).await;
-    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+    if let Some(err) = maybe_fail(&cfg) {
         return err;
     }
     let configured_choice = cfg
@@ -1111,7 +1099,7 @@ async fn handle_openrouter_models(
     State(cfg): State<MockCerebellumConfig>,
 ) -> (StatusCode, Json<Value>) {
     cfg.models_fetch_count.fetch_add(1, Ordering::Relaxed);
-    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+    if let Some(err) = maybe_fail(&cfg) {
         return err;
     }
     (
@@ -1162,7 +1150,7 @@ async fn handle_openai(
 ) -> (StatusCode, Json<Value>) {
     cfg.step_requests.lock().await.push(payload);
     wait_step_gate(&cfg).await;
-    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+    if let Some(err) = maybe_fail(&cfg) {
         return err;
     }
     let choice = cfg
@@ -1202,7 +1190,7 @@ async fn handle_action_chunk(
 ) -> (StatusCode, Json<Value>) {
     cfg.step_requests.lock().await.push(payload.clone());
     wait_step_gate(&cfg).await;
-    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+    if let Some(err) = maybe_fail(&cfg) {
         return err;
     }
     let space_id = payload
@@ -1227,10 +1215,6 @@ async fn handle_action_chunk(
             vec![0.1 + step * 0.05, 0.2 + step * 0.05]
         })
         .collect();
-    let stop_p = *cfg
-        .stop_probability
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     (
         StatusCode::OK,
         Json(json!({
@@ -1238,7 +1222,7 @@ async fn handle_action_chunk(
             "dt_ms": dt_ms,
             "action_space_id": space_id,
             "steps": steps,
-            "stop_probability": stop_p,
+            "stop_probability": Value::Null,
         })),
     )
 }
@@ -1249,7 +1233,7 @@ async fn handle_custom(
 ) -> (StatusCode, Json<Value>) {
     cfg.step_requests.lock().await.push(payload.clone());
     wait_step_gate(&cfg).await;
-    if let Some(err) = maybe_delay_and_fail(&cfg).await {
+    if let Some(err) = maybe_fail(&cfg) {
         return err;
     }
     let choice = cfg
@@ -1298,7 +1282,6 @@ pub(crate) type MockToolOverride = (bool, String, Option<u64>);
 pub(crate) type MockSenseOverride = (Value, Vec<DiscreteOption>);
 
 pub(crate) struct MockWsBody {
-    pub(crate) ack: BodyHandshakeAck,
     out_tx: mpsc::Sender<Message>,
     pub(crate) executes: Arc<Mutex<Vec<BodyExecuteCommand>>>,
     pub(crate) controls: Arc<Mutex<Vec<BodyControlCommand>>>,
@@ -1306,12 +1289,9 @@ pub(crate) struct MockWsBody {
     pub(crate) activities: Arc<Mutex<Vec<BodyActivityEvent>>>,
     pub(crate) tool_calls: Arc<Mutex<Vec<BodyInvokeToolCommand>>>,
     pub(crate) tool_cancels: Arc<Mutex<Vec<BodyToolCancelCommand>>>,
-    pub(crate) tool_delay_ms: Arc<AtomicU64>,
-    pub(crate) tool_gate: Arc<Mutex<Option<BarrierGate>>>,
-    pub(crate) control_ack_delay_ms: Arc<AtomicU64>,
-    pub(crate) control_ack_gate: Arc<Mutex<Option<BarrierGate>>>,
+    tool_gate: Arc<Mutex<Option<BarrierGate>>>,
+    control_ack_gate: Arc<Mutex<Option<BarrierGate>>>,
     pub(crate) next_tool_override: Arc<Mutex<Option<MockToolOverride>>>,
-    pub(crate) sense_with_media: Arc<AtomicBool>,
     pub(crate) sense_override: Arc<Mutex<Option<MockSenseOverride>>>,
     cancel: CancelToken,
     task: tokio::task::JoinHandle<()>,
@@ -1337,15 +1317,15 @@ impl MockWsBody {
             serde_json::to_string(&BodyInboundEnvelope::Handshake(Box::new(handshake.clone())))?;
         sink.send(Message::Text(hs_text.into())).await?;
 
-        let ack = match tokio::time::timeout(Duration::from_secs(5), stream.next()).await? {
+        match tokio::time::timeout(Duration::from_secs(5), stream.next()).await? {
             Some(Ok(Message::Text(txt))) => {
                 match serde_json::from_str::<BodyOutboundEnvelope>(&txt)? {
-                    BodyOutboundEnvelope::HandshakeAck(ack) => ack,
+                    BodyOutboundEnvelope::HandshakeAck(_) => {}
                     other => return Err(format!("expected handshake_ack, got {other:?}").into()),
                 }
             }
             other => return Err(format!("unexpected handshake response: {other:?}").into()),
-        };
+        }
 
         let (out_tx, mut out_rx) = mpsc::channel::<Message>(128);
         let executes = Arc::new(Mutex::new(Vec::new()));
@@ -1354,12 +1334,9 @@ impl MockWsBody {
         let activities = Arc::new(Mutex::new(Vec::new()));
         let tool_calls = Arc::new(Mutex::new(Vec::new()));
         let tool_cancels = Arc::new(Mutex::new(Vec::new()));
-        let tool_delay_ms = Arc::new(AtomicU64::new(0));
         let tool_gate: Arc<Mutex<Option<BarrierGate>>> = Arc::new(Mutex::new(None));
-        let control_ack_delay_ms = Arc::new(AtomicU64::new(0));
         let control_ack_gate: Arc<Mutex<Option<BarrierGate>>> = Arc::new(Mutex::new(None));
         let next_tool_override: Arc<Mutex<Option<MockToolOverride>>> = Arc::new(Mutex::new(None));
-        let sense_with_media = Arc::new(AtomicBool::new(false));
         let sense_override: Arc<Mutex<Option<MockSenseOverride>>> = Arc::new(Mutex::new(None));
         let cancel = CancelToken::new();
 
@@ -1369,12 +1346,9 @@ impl MockWsBody {
         let controls_bg = Arc::clone(&controls);
         let tool_calls_bg = Arc::clone(&tool_calls);
         let tool_cancels_bg = Arc::clone(&tool_cancels);
-        let delay_bg = Arc::clone(&tool_delay_ms);
         let tool_gate_bg = Arc::clone(&tool_gate);
-        let control_ack_delay_bg = Arc::clone(&control_ack_delay_ms);
         let control_ack_gate_bg = Arc::clone(&control_ack_gate);
         let override_bg = Arc::clone(&next_tool_override);
-        let sense_media_bg = Arc::clone(&sense_with_media);
         let sense_override_bg = Arc::clone(&sense_override);
         let tx_bg = out_tx.clone();
         let cancel_bg = cancel.clone();
@@ -1415,18 +1389,11 @@ impl MockWsBody {
                                     };
                                     controls_bg.lock().await.push(cmd);
                                     let ack_gate = control_ack_gate_bg.lock().await.take();
-                                    let ack_delay = control_ack_delay_bg.load(Ordering::Relaxed);
                                     if let Ok(s) = serde_json::to_string(&ack) {
                                         if let Some(gate) = ack_gate {
                                             let tx_delayed = tx_bg.clone();
                                             tokio::spawn(async move {
                                                 gate.enter_and_wait().await;
-                                                let _ = tx_delayed.send(Message::Text(s.into())).await;
-                                            });
-                                        } else if ack_delay > 0 {
-                                            let tx_delayed = tx_bg.clone();
-                                            tokio::spawn(async move {
-                                                tokio::time::sleep(Duration::from_millis(ack_delay)).await;
                                                 let _ = tx_delayed.send(Message::Text(s.into())).await;
                                             });
                                         } else {
@@ -1436,7 +1403,7 @@ impl MockWsBody {
                                 }
                                 BodyOutboundEnvelope::Sense(BodySenseRequest { request_id, include_media, .. }) => {
                                     let mut frames = Vec::new();
-                                    if include_media || sense_media_bg.load(Ordering::Relaxed) {
+                                    if include_media {
                                         let frame_id = format!("frm_{request_id}");
                                         let header = MediaFrameHeader {
                                             frame_id: frame_id.clone(),
@@ -1490,7 +1457,6 @@ impl MockWsBody {
                                     let args = cmd.args.clone();
                                     tool_calls_bg.lock().await.push(cmd);
                                     let tx_tool = tx_bg.clone();
-                                    let d_ms = delay_bg.load(Ordering::Relaxed);
                                     let gate = tool_gate_bg.lock().await.take();
                                     let override_val = override_bg.lock().await.take();
                                     tokio::spawn(async move {
@@ -1502,9 +1468,6 @@ impl MockWsBody {
                                         }
                                         if let Some(gate) = gate {
                                             gate.enter_and_wait().await;
-                                        }
-                                        if d_ms > 0 {
-                                            tokio::time::sleep(Duration::from_millis(d_ms)).await;
                                         }
                                         let (is_error, text, dialogue_watermark) =
                                             override_val.unwrap_or_else(|| {
@@ -1548,7 +1511,6 @@ impl MockWsBody {
         });
 
         Ok(Self {
-            ack,
             out_tx,
             executes,
             controls,
@@ -1556,12 +1518,9 @@ impl MockWsBody {
             activities,
             tool_calls,
             tool_cancels,
-            tool_delay_ms,
             tool_gate,
-            control_ack_delay_ms,
             control_ack_gate,
             next_tool_override,
-            sense_with_media,
             sense_override,
             cancel,
             task,

@@ -32,31 +32,57 @@ final class NotificationCoordinator {
             && !application.isEmpty && !origins.isEmpty
     }
 
-    func permitted() async -> Bool {
+    private func permission() async -> NotificationPermission {
         switch await center.notificationSettings().authorizationStatus {
-        case .authorized, .provisional, .ephemeral: return true
-        default: return false
+        case .authorized, .provisional, .ephemeral: return .granted
+        case .notDetermined: return .undetermined
+        default: return .blocked
         }
+    }
+
+    func permitted() async -> Bool {
+        await permission() == .granted
+    }
+
+    func requestInitialPermission() async throws {
+        guard supported else { return }
+        guard host.state.application == .foreground else { throw HostFailure.staleOperation }
+        guard await permission() == .undetermined else { return }
+        let granted = try await center.requestAuthorization(options: [.alert, .sound])
+        consent.recordSystemGrant(granted)
+        try await host.update { $0.device.notificationsPermitted = granted }
+        changed?()
+    }
+
+    func deferReminder(generation: String) async throws {
+        let instance = try await host.session(generation).pairingInstanceId()
+        consent.deferReminder(instance)
+        changed?()
     }
 
     func settings(generation: String) async throws -> String {
         try await host.withSession(generation) { session in
             let directory = try await NotificationDirectory.load(session: session, origins: origins)
             let instance = try await session.pairingInstanceId()
-            let permission = await permitted()
-            return try directory.display(choice: consent.choice(for: instance), permitted: permission,
-                                         supported: supported)
+            let permission = await permission()
+            return try directory.display(choice: consent.choice(for: instance), permission: permission,
+                                         supported: supported, initialGrant: consent.hasInitialGrant(instance),
+                                         reminderAt: consent.reminderAt(instance, permitted: permission == .granted))
         }
     }
 
     func enable(generation: String, namespace: String, distributor: String?) async throws {
         guard distributor == nil, supported else { throw HostFailure.notificationUnsupported }
         let session = try host.session(generation)
-        let directory = try await NotificationDirectory.load(session: session, origins: origins)
+        let directory = try await NotificationDirectory.loadLive(session: session, origins: origins)
         try directory.validateEnrollmentTarget(namespace)
         let permission = try await center.requestAuthorization(options: [.alert, .sound])
         try await host.update { $0.device.notificationsPermitted = permission }
-        guard permission else { throw HostFailure.permissionRequired }
+        guard permission else {
+            consent.recordSystemGrant(false)
+            changed?()
+            throw HostFailure.permissionRequired
+        }
         let instance = try await session.pairingInstanceId()
         _ = try host.session(generation)
         try requestAddress(instance: instance, namespace: namespace)
@@ -71,7 +97,7 @@ final class NotificationCoordinator {
         request = (instance, choice)
         timeout?.cancel()
         timeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(30)) }
+            do { try await Task.sleep(for: .seconds(NotificationChoice.addressTimeout)) }
             catch { return }
             if self?.request?.choice.id == choice.id { self?.registrationFailed() }
         }
@@ -83,7 +109,8 @@ final class NotificationCoordinator {
         guard let pending = request else { return }
         request = nil
         timeout?.cancel()
-        consent.finish(for: pending.instance, request: pending.choice.id, phase: .failed)
+        let failurePhase: NotificationChoice.Phase = pending.choice.previouslyReady ? .refresh : .failed
+        consent.finish(for: pending.instance, request: pending.choice.id, phase: failurePhase)
         changed?()
     }
 
@@ -104,6 +131,7 @@ final class NotificationCoordinator {
         let instance = pending.instance
         let choice = pending.choice
         guard consent.choice(for: instance) == choice, submitting.insert(instance).inserted else { return }
+        let failurePhase: NotificationChoice.Phase = choice.previouslyReady ? .refresh : .failed
         var phase: NotificationChoice.Phase = .refresh
         defer {
             submitting.remove(instance)
@@ -121,7 +149,7 @@ final class NotificationCoordinator {
             try await active.enrollNotifications(namespace: choice.namespace, trustedOrigins: origins,
                                                  address: address, chinese: choice.chinese)
             phase = .ready
-        } catch { phase = .failed }
+        } catch { phase = failurePhase }
     }
 
     static func address(_ token: Data, application: String) throws -> String {
@@ -137,9 +165,8 @@ final class NotificationCoordinator {
             let instance = try await active.pairingInstanceId()
             guard let choice = consent.choice(for: instance), request?.instance != instance,
                   !submitting.contains(instance) else { return }
-            let elapsed = Date().timeIntervalSince(choice.changedAt)
-            if !refreshed.contains(instance) || choice.phase == .refresh ||
-                choice.chinese != RoamieGroup.simplifiedChinese || !(0...86_400).contains(elapsed) {
+            if choice.shouldRefresh(now: Date(), chinese: RoamieGroup.simplifiedChinese,
+                                    alreadyRefreshed: refreshed.contains(instance)) {
                 try requestAddress(instance: instance, namespace: choice.namespace)
             }
         } catch { changed?() }
@@ -148,7 +175,7 @@ final class NotificationCoordinator {
     /// Only route challenges can be handled automatically. A user gesture is
     /// required to activate a pairing or open a conversation.
     func confirmIfVisible(_ hint: String) async -> Bool {
-        guard hint.hasPrefix("c1."), host.state.application == .foreground, !consent.isEmpty else { return false }
+        guard NotificationHint.isVerification(hint), host.state.application == .foreground, !consent.isEmpty else { return false }
         do {
             _ = try await resolve(hint)
             return true
@@ -172,6 +199,7 @@ final class NotificationCoordinator {
         let pending = await delivered(for: instance)
         let revoked = try await session.disableNotifications()
         forget(instance, notices: pending)
+        consent.disableReminder(instance)
         return revoked
     }
 

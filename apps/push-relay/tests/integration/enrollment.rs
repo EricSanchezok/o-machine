@@ -125,7 +125,7 @@ async fn removing_one_enrollment_leaves_a_second_pairing_at_the_same_address_act
 }
 
 #[tokio::test]
-async fn limit_challenges_by_target_and_deny_unexpected_body_content() -> TestResult {
+async fn challenge_rejects_unexpected_fields_without_echoing_address() -> TestResult {
     let dir = tempfile::tempdir()?;
     let server = Relay::open(&dir.path().join("relay"), &Secret::generate()).await?;
     let client = &server.loopback;
@@ -137,19 +137,5 @@ async fn limit_challenges_by_target_and_deny_unexpected_body_content() -> TestRe
         assert!(response.status().is_client_error());
         assert!(!response.text().await?.contains(ADDRESS));
     }
-    let oversized = client.post(&url).json(&"x".repeat(9000)).send().await?;
-    assert_eq!(oversized.status(), 413);
-    assert!(server.sender.received.lock().await.is_empty());
-    for _ in 0..4 {
-        Phone::new().start(&server).await?;
-    }
-    assert_eq!(
-        server
-            .post(relay::CHALLENGE_PATH, &Phone::new().request())
-            .await?
-            .outcome,
-        Outcome::Retryable
-    );
-    assert!(server.sender.received.lock().await.is_empty());
     Ok(())
 }

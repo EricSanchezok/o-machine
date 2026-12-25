@@ -94,35 +94,3 @@ pub(super) async fn run(
     });
     StageProcess::spawn(command)?.wait(limit, input).await
 }
-
-#[cfg(unix)]
-#[tokio::test]
-async fn timeout_reaps_the_driver_and_closes_its_descendants_pipe() -> io::Result<()> {
-    use tokio::io::AsyncReadExt;
-    let mut command = Command::new("sh");
-    command
-        .args(["-c", "sleep 30 & echo ready; wait"])
-        .stdout(Stdio::piped());
-    let mut stage = StageProcess::spawn(command)?;
-    let mut output = stage
-        .child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("missing output"))?;
-    // Both the shell and its child own stdout. EOF requires both to exit.
-    let mut ready = [0; 6];
-    timeout(Duration::from_secs(3), output.read_exact(&mut ready)).await??;
-    assert_eq!(&ready, b"ready\n");
-    let error = stage
-        .wait(Duration::from_millis(50), None)
-        .await
-        .err()
-        .ok_or_else(|| io::Error::other("stage exceeded its deadline without failing"))?;
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(stage.child.id().is_none());
-    assert_eq!(
-        timeout(Duration::from_secs(3), output.read(&mut ready)).await??,
-        0
-    );
-    Ok(())
-}

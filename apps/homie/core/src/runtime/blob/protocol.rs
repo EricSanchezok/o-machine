@@ -9,10 +9,11 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use proto::BlobId;
+use proto::{BlobId, DEFAULT_MAX_BLOB_UPLOAD_BYTES};
 use rand::RngExt as _;
-use sdk::{BlobPresignReceipt, ByteRange, GatewayError, OMachineClient};
+use sdk::{BlobPresignReceipt, BlobPreview, ByteRange, GatewayError, OMachineClient};
 
+use crate::contract::{BlobPreviewInput, PreviewSize};
 use crate::error::{HomieError, Result};
 use crate::runtime::chat::now_epoch_ms;
 use crate::runtime::{HomieRuntime, SharedRuntime};
@@ -23,7 +24,14 @@ const PROTOCOL_OPEN_RANGE_MAX_CHUNK_BYTES: NonZeroU64 =
 
 const MAX_LOCAL_HANDLES: usize = 2_048;
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Rendition {
+    Original,
+    Preview(BlobPreview),
+}
+
 struct LocalBlobHandle {
+    rendition: Rendition,
     id: BlobId,
     expires_at_ms: i64,
     deadline: Instant,
@@ -34,7 +42,8 @@ struct LocalBlobHandle {
 /// to another machine.
 #[derive(Clone, Default)]
 pub struct SessionBlobUrls {
-    handles: Arc<Mutex<HashMap<String, LocalBlobHandle>>>,
+    originals: Arc<Mutex<HashMap<String, LocalBlobHandle>>>,
+    previews: Arc<Mutex<HashMap<String, LocalBlobHandle>>>,
 }
 
 impl SessionBlobUrls {
@@ -44,11 +53,31 @@ impl SessionBlobUrls {
         if !proto::is_iroh_endpoint(endpoint) {
             return resolve_presigned_url(endpoint, &receipt.url_path);
         }
-        let mut handles = self
-            .handles
+        self.issue(&receipt.id, Rendition::Original, receipt.expires_at_ms)
+    }
+
+    fn issue(&self, id: &BlobId, rendition: Rendition, expires_at_ms: i64) -> String {
+        let pool = match rendition {
+            Rendition::Original => &self.originals,
+            Rendition::Preview(_) => &self.previews,
+        };
+        let mut handles = pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
+        let origin = local_blob_protocol_origin();
+        // A repeated tile can keep its existing local grant. Original receipts
+        // always retain their independent lifetimes, including forced renewal.
+        if matches!(rendition, Rendition::Preview(_))
+            && let Some((handle, _)) = handles.iter().find(|(_, grant)| {
+                &grant.id == id
+                    && grant.rendition == rendition
+                    && grant.deadline > now + Duration::from_secs(10)
+                    && grant.expires_at_ms > now_epoch_ms().saturating_add(10_000)
+            })
+        {
+            return format!("{origin}{PROTOCOL_BLOB_PATH_PREFIX}{id}?handle={handle}");
+        }
         // Keep the latest entries after expiry so a retry can still prove its session and blob.
         if handles.len() >= MAX_LOCAL_HANDLES
             && let Some(oldest) = handles
@@ -62,46 +91,48 @@ impl SessionBlobUrls {
         handles.insert(
             handle.clone(),
             LocalBlobHandle {
-                id: receipt.id.clone(),
-                expires_at_ms: receipt.expires_at_ms,
+                id: id.clone(),
+                rendition,
+                expires_at_ms,
                 deadline: now + Duration::from_secs(super::DEFAULT_PRESIGN_TTL_SECS),
             },
         );
-        let origin = iroh_blob_protocol_origin();
-        format!(
-            "{origin}{PROTOCOL_BLOB_PATH_PREFIX}{}?handle={handle}",
-            receipt.id
-        )
+        format!("{origin}{PROTOCOL_BLOB_PATH_PREFIX}{id}?handle={handle}")
     }
 
     pub(super) fn issued_for(&self, handle: &str, id: &BlobId) -> bool {
-        self.handles
+        self.originals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(handle)
-            .is_some_and(|grant| &grant.id == id)
+            .is_some_and(|grant| &grant.id == id && grant.rendition == Rendition::Original)
     }
 
     pub(super) fn can_reuse_url(&self, url: &str, id: &BlobId) -> bool {
         !is_local_attachment_url(url)
-            || local_handle(url).is_some_and(|handle| self.allows(handle, id))
+            || local_handle(url)
+                .is_some_and(|handle| self.authorize(handle, id) == Some(Rendition::Original))
     }
 
-    fn allows(&self, handle: &str, id: &BlobId) -> bool {
-        self.handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(handle)
-            .is_some_and(|grant| {
-                &grant.id == id
-                    && grant.deadline > Instant::now()
-                    && grant.expires_at_ms > now_epoch_ms()
+    fn authorize(&self, handle: &str, id: &BlobId) -> Option<Rendition> {
+        [&self.originals, &self.previews]
+            .into_iter()
+            .find_map(|pool| {
+                pool.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(handle)
+                    .filter(|grant| {
+                        &grant.id == id
+                            && grant.deadline > Instant::now()
+                            && grant.expires_at_ms > now_epoch_ms()
+                    })
+                    .map(|grant| grant.rendition)
             })
     }
 }
 
-pub(in crate::runtime) fn is_local_attachment_url(url: &str) -> bool {
-    url.starts_with(iroh_blob_protocol_origin())
+fn is_local_attachment_url(url: &str) -> bool {
+    url.starts_with(local_blob_protocol_origin())
 }
 
 fn local_handle(path: &str) -> Option<&str> {
@@ -244,18 +275,8 @@ pub fn parse_protocol_byte_range(
     }
 }
 
-/// Formats a direct presigned URL or the unbound path of an Iroh attachment.
-/// An unbound path cannot authorize a local request. Use [`HomieRuntime::presign_blob`]
-/// for a renderable URL tied to the active session.
-pub fn resolve_presigned_url(base_endpoint: &str, url_path: &str) -> String {
-    if proto::is_iroh_endpoint(base_endpoint) {
-        let path_without_query = url_path.split('?').next().unwrap_or(url_path);
-        let origin = iroh_blob_protocol_origin();
-        if path_without_query.starts_with('/') {
-            return format!("{origin}{path_without_query}");
-        }
-        return format!("{origin}/{path_without_query}");
-    }
+/// Formats a direct presigned URL from a non-Iroh base endpoint and relative path.
+fn resolve_presigned_url(base_endpoint: &str, url_path: &str) -> String {
     let trimmed_base = base_endpoint.trim_end_matches('/');
     if url_path.starts_with('/') {
         format!("{trimmed_base}{url_path}")
@@ -264,7 +285,7 @@ pub fn resolve_presigned_url(base_endpoint: &str, url_path: &str) -> String {
     }
 }
 
-const fn iroh_blob_protocol_origin() -> &'static str {
+const fn local_blob_protocol_origin() -> &'static str {
     #[cfg(target_os = "windows")]
     {
         "http://om-blob.localhost"
@@ -276,6 +297,24 @@ const fn iroh_blob_protocol_origin() -> &'static str {
 }
 
 impl HomieRuntime {
+    /// Issue only a local capability. Neither direct nor Iroh previews expose a
+    /// presign receipt to the `WebView`, and neither can be renewed as an original.
+    pub fn blob_preview_url(&self, input: &BlobPreviewInput) -> Result<String> {
+        let session = self.blob_session(Some(&input.session))?;
+        let id = super::parse_blob_id(&input.blob_id)?;
+        if !proto::id::is_valid_sha256_digest(id.as_str()) {
+            return Err(HomieError::InvalidArgument("invalid preview source".into()));
+        }
+        let size = match input.size {
+            PreviewSize::Thumbnail => BlobPreview::Thumbnail,
+            PreviewSize::Viewer => BlobPreview::Viewer,
+        };
+        let expiry = now_epoch_ms().saturating_add_unsigned(super::DEFAULT_PRESIGN_TTL_SECS * 1000);
+        Ok(session
+            .blob_urls
+            .issue(&id, Rendition::Preview(size), expiry))
+    }
+
     /// Captures the current session's attachment resolver for native renderers.
     pub fn session_blob_urls(&self) -> Result<SessionBlobUrls> {
         Ok(self.active_session()?.blob_urls)
@@ -322,13 +361,48 @@ impl HomieRuntime {
         let Some(handle) = local_handle(raw_path) else {
             return ProtocolBlobResponse::error(403, "missing local attachment handle");
         };
-        if !self.shared.is_current_session(session.generation)
-            || !session.blob_urls.allows(handle, &blob_id)
-        {
+        let Some(rendition) = session
+            .blob_urls
+            .authorize(handle, &blob_id)
+            .filter(|_| self.shared.is_current_session(session.generation))
+        else {
             return ProtocolBlobResponse::error(403, "invalid or expired local attachment handle");
-        }
+        };
 
-        let download = fetch_from_gateway(&session.client, &blob_id, is_head, range_header);
+        let download = async {
+            match rendition {
+                Rendition::Original => {
+                    fetch_from_gateway(&session.client, &blob_id, is_head, range_header).await
+                }
+                Rendition::Preview(size) => {
+                    let authorized =
+                        || session.blob_urls.authorize(handle, &blob_id) == Some(rendition);
+                    let image = session
+                        .previews
+                        .read(&session.client, &blob_id, size, authorized)
+                        .await;
+                    if !authorized() {
+                        return ProtocolBlobResponse::error(403, "preview expired");
+                    }
+                    match image {
+                        Ok(Some(image)) => ProtocolBlobResponse {
+                            status: 200,
+                            content_type: image.mime,
+                            content_range: None,
+                            content_length: Some(image.bytes.len() as u64),
+                            accept_ranges: false,
+                            body: if is_head {
+                                Vec::new()
+                            } else {
+                                Vec::from(image.bytes)
+                            },
+                        },
+                        Ok(None) => ProtocolBlobResponse::error(404, "preview unavailable"),
+                        Err(error) => map_protocol_gateway_error(&error),
+                    }
+                }
+            }
+        };
         match session.cancel.run_until_cancelled(download).await {
             Some(response) if self.shared.is_current_session(session.generation) => response,
             _ => ProtocolBlobResponse::error(403, "attachment session has ended"),
@@ -368,9 +442,12 @@ async fn fetch_from_gateway(
                 return ProtocolBlobResponse::range_not_satisfiable(meta.size_bytes);
             }
             ProtocolByteRangeOutcome::Range { start, end } => {
+                if end.saturating_sub(start) >= DEFAULT_MAX_BLOB_UPLOAD_BYTES as u64 {
+                    return ProtocolBlobResponse::error(413, "requested range too large");
+                }
                 return match blobs.download_range(blob_id, start, end).await {
                     Ok((slice, total_bytes)) => {
-                        let body = slice.to_vec();
+                        let body = Vec::from(slice);
                         let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
                         let actual_end = start.saturating_add(len).saturating_sub(1);
                         ProtocolBlobResponse {
@@ -391,9 +468,12 @@ async fn fetch_from_gateway(
         }
     }
 
-    match blobs.download(blob_id).await {
+    match blobs
+        .download_bounded(blob_id, DEFAULT_MAX_BLOB_UPLOAD_BYTES)
+        .await
+    {
         Ok(blob) => {
-            let body = blob.bytes.to_vec();
+            let body = Vec::from(blob.bytes);
             let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
             ProtocolBlobResponse {
                 status: 200,
@@ -416,6 +496,9 @@ fn map_protocol_gateway_error(err: &GatewayError) -> ProtocolBlobResponse {
         }
         GatewayError::Unauthorized(msg) | GatewayError::Forbidden(msg) => {
             ProtocolBlobResponse::error(403, msg.clone())
+        }
+        GatewayError::PayloadTooLarge { .. } => {
+            ProtocolBlobResponse::error(413, "attachment too large")
         }
         GatewayError::InvalidArgument(msg) => ProtocolBlobResponse::error(400, msg.clone()),
         _ => ProtocolBlobResponse::error(502, err.to_string()),

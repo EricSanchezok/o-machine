@@ -12,7 +12,7 @@ use om_ext_embodied::{
     BodyExecutePayload, BodyTransportSpec, BodyUpsertRequest, CerebellumProtocol,
     CerebellumUpsertRequest, DEFAULT_EMBODIED_GROUP, EmbodiedControlClient as _,
     EmbodiedRuntimeConfig, HysteresisDecisionKind, SessionState, SessionTraceRequest, TOOL_ATTACH,
-    TOOL_DETACH, TOOL_SET_DIRECTIVE,
+    TOOL_SET_DIRECTIVE,
 };
 use proto::capability::{CapabilityCall, encode_remote_capability_name};
 use proto::control::BotSpawnRequest;
@@ -196,12 +196,10 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_live_hot_rebind
         DEFAULT_EMBODIED_GROUP,
         TOOL_SET_DIRECTIVE,
     );
-    let cap_detach =
-        encode_remote_capability_name(&harness.ext_source, DEFAULT_EMBODIED_GROUP, TOOL_DETACH);
 
     harness.oracle.push_turn(vec![
         CapabilityCall::new("c1", cap_attach, json!({ "body_id": "hybrid_bot" })),
-        CapabilityCall::new("c2", cap_dir.clone(), json!({ "intent": "Failover test" })),
+        CapabilityCall::new("c2", cap_dir, json!({ "intent": "Failover test" })),
     ]);
     let bot = harness
         .kernel
@@ -336,23 +334,6 @@ async fn scenario_6_multi_cerebellum_failover_stateful_reset_and_live_hot_rebind
     let snap_none = harness.admin.embodied_session_inspect("hybrid_bot").await?;
     assert_eq!(snap_none.state, SessionState::ReadyIdle);
     assert!(snap_none.active_cerebellum_id.is_none());
-
-    // Detach cleanly.
-    harness
-        .oracle
-        .push_turn(vec![CapabilityCall::new("c5", cap_detach, json!({}))]);
-    let _ = &cap_dir;
-    harness
-        .admin
-        .bots()
-        .talk(&proto::control::BotTalkRequest {
-            bot_id: bot.id.clone(),
-            parts: vec![Part::text("Detach.")],
-            priority: proto::event::Priority::Normal,
-            idempotency_key: None,
-        })
-        .await?;
-    let _ = harness.wait_bot_call_idle(&bot.id, "c5").await?;
 
     body.disconnect().await;
     vla_srv.shutdown().await;

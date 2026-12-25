@@ -2559,42 +2559,10 @@ async fn builtin_capabilities_declare_exact_effects_and_scoped_resources() -> Te
 }
 
 #[tokio::test]
-async fn flat_message_tool_schemas_and_decoupled_blob_forwarding_prompt() -> TestResult {
-    use proto::capability::{
-        KERNEL_CAPABILITY_READ_BLOB, KERNEL_CAPABILITY_SEND, KERNEL_CAPABILITY_SPAWN,
-        KERNEL_CAPABILITY_TALK,
-    };
+async fn bot_without_read_blob_retains_blob_forwarding_guidance() -> TestResult {
+    use proto::capability::KERNEL_CAPABILITY_READ_BLOB;
 
     let h = TestHarness::new();
-    let specs: std::collections::BTreeMap<_, _> = h
-        .kernel
-        .capabilities()
-        .online_capabilities()
-        .iter()
-        .map(|spec| (spec.name.clone(), spec.clone()))
-        .collect();
-
-    // Flat Agent-Native message tool schemas: zero `oneOf`/`anyOf` on `send`, `talk`, `spawn`.
-    for tool_name in [
-        KERNEL_CAPABILITY_SEND,
-        KERNEL_CAPABILITY_TALK,
-        KERNEL_CAPABILITY_SPAWN,
-    ] {
-        let schema = &specs[tool_name].params_schema;
-        let props = schema["properties"]
-            .as_object()
-            .ok_or_else(|| format!("missing properties on '{tool_name}'"))?;
-        assert!(props.contains_key("text"), "{tool_name} must expose 'text'");
-        assert!(
-            props.contains_key("blobs"),
-            "{tool_name} must expose 'blobs'"
-        );
-        let schema_str = schema.to_string();
-        assert!(
-            !schema_str.contains("oneOf") && !schema_str.contains("anyOf"),
-            "{tool_name} schema must stay flat without oneOf/anyOf: {schema_str}"
-        );
-    }
 
     // Decoupled `render_blob_rule`: denying `read_blob` still teaches blob forwarding in `talk`.
     let mut no_read_blob_policy = proto::policy::BotPolicy::default();

@@ -215,6 +215,23 @@ async fn iroh_pairing_control_and_blob_streaming_roundtrip() -> TestResult {
         .await?;
     let uri = ticket.to_uri()?;
 
+    // A tampered MachineId must reject before redeeming, leaving `uri` valid below.
+    let bogus_mid = MachineId::new("om1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?;
+    assert_ne!(bogus_mid, rig.machine_id);
+    let tampered = PairingTicket {
+        machine_id: bogus_mid,
+        ..ticket
+    };
+    let tampered_opts = PairOptions {
+        iroh_relay_mode: IrohRelayMode::Custom,
+        iroh_relay_urls: vec![rig.relay_url.clone()],
+        ..PairOptions::default()
+    };
+    assert!(matches!(
+        OMachineClient::pair(&tampered, tampered_opts).await,
+        Err(GatewayError::IdentityMismatch { .. })
+    ));
+
     // Redeem with `allow_insecure_http = false`: `iroh://` is E2EE and never requires opt-in.
     let paired = OMachineClient::pair_from_uri(
         &uri,
@@ -254,9 +271,8 @@ async fn iroh_pairing_control_and_blob_streaming_roundtrip() -> TestResult {
     let calls_cb = Arc::clone(&progress_calls);
     let sent_cb = Arc::clone(&last_sent);
 
-    let receipt = paired
-        .client
-        .blobs()
+    let blobs = paired.client.blobs();
+    let receipt = blobs
         .upload_with_progress(
             BlobData::new(
                 "application/octet-stream",
@@ -274,60 +290,29 @@ async fn iroh_pairing_control_and_blob_streaming_roundtrip() -> TestResult {
     assert!(progress_calls.load(Ordering::Acquire) >= 3);
     assert_eq!(last_sent.load(Ordering::Acquire), expected_len);
 
-    let meta = paired.client.blobs().head(&receipt.id).await?;
+    let meta = blobs.head(&receipt.id).await?;
     assert_eq!(meta.size_bytes, expected_len);
     assert_eq!(meta.name.as_deref(), Some("sample-iroh.bin"));
 
-    let downloaded = paired.client.blobs().download(&receipt.id).await?;
+    let downloaded = blobs.download(&receipt.id).await?;
     assert_eq!(downloaded.bytes.as_ref(), payload.as_slice());
 
-    let (slice, total) = paired
-        .client
-        .blobs()
-        .download_range(&receipt.id, 100, 199)
-        .await?;
+    let (slice, total) = blobs.download_range(&receipt.id, 100, 199).await?;
     assert_eq!(total, expected_len);
     assert_eq!(slice.as_ref(), &payload[100..=199]);
 
-    rig.shutdown().await
-}
-
-#[tokio::test]
-async fn iroh_pairing_rejects_machine_id_mismatch_before_redeem() -> TestResult {
-    let rig = IrohGatewayRig::start().await?;
-    let (_summary, mut ticket) = rig
-        .kernel
-        .gateway()
-        .create_pairing_ticket(
-            PairingPolicy::full_peer(),
-            None,
-            None,
-            Some(vec![rig.iroh_uri.clone()]),
-        )
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(640, 240).write_to(&mut png, image::ImageFormat::Png)?;
+    let photo = blobs
+        .upload(BlobData::new("image/png", None, png.into_inner()))
         .await?;
-    // Tamper pinned MachineId to a different valid `om1_<52-base32>` KERI identifier.
-    let bogus_mid = MachineId::new("om1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?;
-    assert_ne!(bogus_mid, rig.machine_id);
-    ticket = PairingTicket {
-        machine_id: bogus_mid,
-        ..ticket
-    };
-
-    let err = OMachineClient::pair(
-        &ticket,
-        PairOptions {
-            iroh_relay_mode: IrohRelayMode::Custom,
-            iroh_relay_urls: vec![rig.relay_url.clone()],
-            ..PairOptions::default()
-        },
-    )
-    .await
-    .err()
-    .ok_or("expected MachineId mismatch failure")?;
-    assert!(
-        matches!(err, GatewayError::IdentityMismatch { .. }),
-        "expected IdentityMismatch, got {err:?}"
-    );
+    assert!(blobs.inspect(&photo.id).await?.supports_previews);
+    let thumbnail = blobs
+        .download_preview(&photo.id, gateway::protocol::BlobPreview::Thumbnail)
+        .await?
+        .ok_or("missing thumbnail over Iroh")?;
+    let decoded = image::load_from_memory(&thumbnail.bytes)?;
+    assert_eq!((decoded.width(), decoded.height()), (384, 144));
 
     rig.shutdown().await
 }

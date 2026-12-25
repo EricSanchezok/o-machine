@@ -38,6 +38,8 @@ Menus, sheets and photos share an [overlay host](../../apps/roamie/mobile/src/na
 
 ## Links
 
+- [Conversation feedback](../specs/0059-roamie-conversation-previews.md) moves the working indicator below all replies. [Visible photo previews](0088-roamie-conversation-previews.md) refine the original cache-only rule.
+
 - [Mobile ownership](0064-roamie-mobile-host.md), [mobile requirements](../specs/0050-roamie-mobile-host.md) and [native lifetimes](0063-roamie-native-lifetimes.md).
 - [Grok Bot for Android](https://play.google.com/store/apps/details?id=ai.x.grok.bot), version 1.32.0, observed on Android 16 on 2026-12-21. Direct visual and gesture observations informed neutral colors, bubble geometry, directional drags, contextual menus and photo transitions. Roamie implements them independently with its own artwork and interaction code.
 - [Homie design icons](../../apps/homie/web/src/design/icons.tsx) inform the native navigation glyphs. [Luce Bot Avatar](https://www.npmjs.com/package/@luce-ui/bot-avatar/v/0.10.2) supplies the animated face.

@@ -23,25 +23,32 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                     view.bind(nil)
                     return
                 }
-                let purpose = source?["purpose"]
+                let rendition = source?["rendition"]
+                let thumbnailPolicy = source?["thumbnailPolicy"]
                 let mime = source?["mime"]
                 let name = source?["name"]
-                view.bind(fit: purpose == "viewer" || purpose == "gallery") { [weak self] in
+                view.bind(source) { [weak self] in
                     guard let device = self?.device else { return nil }
                     return try await device.runtime.withSession(generation) { session in
-                        if purpose == "viewer", let mime, name != nil {
-                            let photo = try await device.media.photo(session: session, kind: kind, id: id, mime: mime)
-                            defer { try? FileManager.default.removeItem(at: photo.file) }
-                            let image = try await photo.decode()
-                            return UIImage(cgImage: image)
+                        if rendition == "viewer" || rendition == "original", let mime, let name {
+                            if kind == "blob", rendition == "viewer" {
+                                let token = MediaCancellation()
+                                let bytes = try await withTaskCancellationHandler {
+                                    try await session.viewerPhotoPreview(blobId: id, cancellation: token)
+                                } onCancel: { token.cancel() }
+                                if let bytes { return UIImage(cgImage: try await PhotoDecoder.preview(bytes)) }
+                            }
+                            let photo = try await device.media.original(
+                                session: session, kind: kind, id: id, mime: mime, name: name, requireImage: true
+                            )
+                            return UIImage(cgImage: try await PhotoDecoder.original(photo))
                         }
-                        let data: Data?
-                        switch kind {
-                        case "local": data = try await device.media.thumbnail(id)
-                        case "blob": data = try await session.cachedPhotoThumbnail(blobId: id)
-                        default: return nil
-                        }
-                        return data.flatMap { UIImage(data: $0) }
+                        guard rendition == "thumbnail" else { return nil }
+                        let data = try await device.media.thumbnail(
+                            session: session, kind: kind, id: id, policy: thumbnailPolicy
+                        )
+                        guard let data else { return nil }
+                        return UIImage(cgImage: try await PhotoDecoder.preview(data))
                     }
                 }
             }
@@ -62,7 +69,13 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             self.perform(promise) { try await $0.runtime.current().homeView() }
         }
         AsyncFunction("nextEntry") { (promise: Promise) in
-            self.perform(promise) { try await $0.entries.next(media: $0.media) }
+            self.perform(promise) { device in
+                // A tap can arrive before didBecomeActive. DeviceLifecycle signals
+                // entries again after submitting foreground state to the runtime.
+                guard device.runtime.state.application == .foreground,
+                      UIApplication.shared.isProtectedDataAvailable else { return nil }
+                return try await device.entries.next(media: device.media)
+            }
         }
         AsyncFunction("preference") { (key: String, value: String, promise: Promise) in
             self.perform(promise) {
@@ -99,6 +112,7 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 try await device.runtime.withPairing(instance) { runtime, pairing in
                     _ = try await runtime.removePairing(pairing: pairing)
                 }
+                await device.media.sweepTemporary()
                 device.notifications.forget(instance, notices: notices)
                 return nil
             }
@@ -120,6 +134,7 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
         }
         AsyncFunction("clearMediaCache") { (instance: String, promise: Promise) in
             self.perform(promise) { device in
+                await device.media.sweepTemporary()
                 try await device.runtime.current().clearMediaCache(instance: instance)
                 return nil
             }
@@ -155,11 +170,11 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
                 }
             }
         }
-        AsyncFunction("submit") { (generation: String, bot: String?, revision: String, files: [String],
-                                   original: Bool, promise: Promise) in
+        AsyncFunction("submit") { (generation: String, bot: String?, revision: String, files: [String], references: String,
+                                   promise: Promise) in
             self.perform(promise) { device in
                 try await device.submit(generation: generation, bot: bot, revision: revision,
-                                        files: files, original: original)
+                                        files: files, references: references)
                 return nil
             }
         }
@@ -177,34 +192,38 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             self.perform(promise) { device in
                 let presenter = try self.presenter()
                 try await device.runtime.withSession(generation) { session in
-                    let file = try await device.media.preview(
+                    let file = try await device.media.original(
                         session: session, kind: kind, id: id, mime: mime, name: name
                     )
-                    guard (try? device.runtime.session(generation)) != nil else {
-                        try? FileManager.default.removeItem(at: file)
-                        throw HostFailure.staleSession
+                    _ = try device.runtime.session(generation)
+                    if try !DocumentPreview.showIfSupported(file, from: presenter) {
+                        try device.presentShare(file.file, from: presenter, retaining: file)
                     }
-                    try DocumentPreview.show(file, name: name, from: presenter)
                 }
                 return nil
             }
         }
-        AsyncFunction("exportPhoto") { (generation: String, kind: String, id: String, mime: String,
+        AsyncFunction("exportFile") { (generation: String, kind: String, id: String, mime: String,
                                        name: String, action: String, promise: Promise) in
             self.perform(promise) { device in
-                try await device.runtime.withSession(generation) { session in
-                    let photo = try await device.media.photo(session: session, kind: kind, id: id, mime: mime)
-                    defer { try? FileManager.default.removeItem(at: photo.file) }
-                    switch action {
-                    case "copy":
-                        let data = try await photo.copyData()
-                        _ = try device.runtime.session(generation)
-                        UIPasteboard.general.setData(data, forPasteboardType: photo.type.identifier)
-                    case "save":
-                        _ = try device.runtime.session(generation)
-                        try await device.picker.save(photo.file, from: self.presenter())
-                    default: throw HostFailure.invalidAttachment
-                    }
+                // Recheck before handing off the file. Returning from a system
+                // picker can change generations after a successful export.
+                let session = try device.runtime.session(generation)
+                let original = try await device.media.original(
+                    session: session, kind: kind, id: id, mime: mime, name: name, requireImage: action == "copy"
+                )
+                _ = try device.runtime.session(generation)
+                switch action {
+                case "copy":
+                    guard let type = original.imageType else { throw HostFailure.invalidAttachment }
+                    let data = try await original.copyData()
+                    _ = try device.runtime.session(generation)
+                    UIPasteboard.general.setData(data, forPasteboardType: type.identifier)
+                case "save":
+                    try await device.picker.save(original, from: self.presenter())
+                case "share":
+                    try device.presentShare(original.file, from: self.presenter(), retaining: original)
+                default: throw HostFailure.invalidAttachment
                 }
                 return nil
             }
@@ -236,35 +255,46 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
         Function("updateRecordingIntent") { (id: String, active: Bool) in self.recordingIntent.update(id, active: active) }
         AsyncFunction("voice") { (generation: String, command: String, argument: String, promise: Promise) in
             self.perform(promise) { device in
-                if ["hands_free", "dictation", "audio_message", "unmute"].contains(command) {
-                    _ = try device.runtime.session(generation)
+                try await device.voice.command(generation: generation, action: command, argument: argument) {
                     try await device.lifecycle.requireMicrophone()
                 }
-                try await device.voice.command(generation: generation, action: command, argument: argument)
                 return nil
             }
         }
         AsyncFunction("speechTarget") { (generation: String, promise: Promise) in
             self.perform(promise) { device in
-                try device.voice.preferred(device.runtime.session(generation))
+                try device.voice.preferredSpeech(device.runtime.session(generation))
             }
         }
         AsyncFunction("selectSpeech") { (generation: String, namespace: String?, promise: Promise) in
             self.perform(promise) { device in
-                try device.voice.select(device.runtime.session(generation), namespace: namespace)
+                try device.voice.selectSpeech(device.runtime.session(generation), namespace: namespace)
                 return nil
             }
         }
         AsyncFunction("previewVoice") { (generation: String, owner: String, namespace: String, voice: String,
-                                         chinese: Bool, promise: Promise) in
+                                         chinese: Bool, revision: String, synthesisSpeed: Double?, promise: Promise) in
             self.perform(promise) { device in
                 try await device.runtime.withSession(generation) {
-                    try await device.voice.preview($0, owner: owner, namespace: namespace, voice: voice, chinese: chinese)
+                    try await device.voice.preview($0, owner: owner, namespace: namespace, voice: voice,
+                                                   chinese: chinese, revision: revision, synthesisSpeed: synthesisSpeed)
                 }
                 return nil
             }
         }
 
+        AsyncFunction("requestInitialNotifications") { (promise: Promise) in
+            self.perform(promise) { device in
+                try await device.notifications.requestInitialPermission()
+                return nil
+            }
+        }
+        AsyncFunction("deferNotifications") { (generation: String, promise: Promise) in
+            self.perform(promise) { device in
+                try await device.notifications.deferReminder(generation: generation)
+                return nil
+            }
+        }
         AsyncFunction("notificationSettings") { (generation: String, promise: Promise) in
             self.perform(promise) { try await $0.notifications.settings(generation: generation) }
         }
@@ -327,6 +357,15 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
         }
         Function("openSettings") {
             _ = Task { @MainActor in
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    await UIApplication.shared.open(url)
+                }
+            }
+        }
+        Function("openNotificationSettings") {
+            _ = Task { @MainActor in
+                if let url = URL(string: UIApplication.openNotificationSettingsURLString),
+                   await UIApplication.shared.open(url) { return }
                 if let url = URL(string: UIApplication.openSettingsURLString) {
                     await UIApplication.shared.open(url)
                 }

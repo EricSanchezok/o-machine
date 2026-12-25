@@ -18,7 +18,7 @@ use crate::{
 };
 use rusqlite::{Connection, Row, params};
 
-fn decode_message(row: &Row<'_>) -> StorageResult<ChatMessage> {
+pub(super) fn decode_message(row: &Row<'_>) -> StorageResult<ChatMessage> {
     let message: ChatMessage = decode(&row.get::<_, String>(2)?)?;
     if event_key(message.event_id) != row.get::<_, [u8; 8]>(0)?
         || message.local_message_id.map(|id| id.get().to_be_bytes())
@@ -53,6 +53,8 @@ pub(super) fn save_message(
         if &decode_message(rows.next()?.ok_or(StorageError::Corrupt)?)? != message {
             return Err(StorageError::Corrupt);
         }
+    } else {
+        super::attachment_repo::index_attachments(connection, pairing, message)?;
     }
     Ok(())
 }

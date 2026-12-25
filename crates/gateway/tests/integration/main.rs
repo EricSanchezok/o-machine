@@ -10,6 +10,8 @@ use std::error::Error;
 
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
+mod blob_download;
+mod blob_previews;
 mod control_and_blobs;
 mod data_plane;
 mod extension_plane;
@@ -18,5 +20,7 @@ mod http_failover;
 mod identity_and_pairing;
 #[cfg(all(feature = "iroh-server", feature = "iroh-client"))]
 mod iroh_transport;
+mod presentation;
+mod preview_cache;
 mod resilience;
 mod signal_plane;

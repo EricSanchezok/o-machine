@@ -2,11 +2,11 @@ import { Tooltip } from '@base-ui/react/tooltip';
 import { AnimatePresence, MotionConfig } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { homieBridge, isTauriRuntime } from '@/bridge/client';
+import { evaluateStagedAttachments, resolveStagedUploads } from '@/bridge/draftUploads';
 import type { PetOverlayAlign, PetTrayMode, PetTrayPlacement } from '@/bridge/generated';
 import { useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { IconContext } from '@/design/icons';
-import { evaluateStagedAttachments, resolveStagedUploads } from '@/design/MessageAttachments';
 import { PetActionBar } from '@/surfaces/pet/PetActionBar';
 import { PetMiniComposer } from '@/surfaces/pet/PetMiniComposer';
 
@@ -48,7 +48,7 @@ export function PetTraySurface() {
   const docked = useHomieStore((s) => s.avatar.dock.side !== 'none');
   const machineConnection = useHomieStore((s) => s.avatar.connection);
   const streaming = useHomieStore((s) => s.avatar.chatActivity.activeCount > 0);
-  const panelOpen = useHomieStore((s) => s.panelOpen);
+  const panelFrontmost = useHomieStore((s) => s.panelFrontmost);
 
   const sendMessage = useHomieStore((s) => s.sendMessage);
   const cancelTurn = useHomieStore((s) => s.cancelTurn);
@@ -153,7 +153,7 @@ export function PetTraySurface() {
   }
 
   function handleTogglePanel() {
-    if (!panelOpen) {
+    if (!panelFrontmost) {
       void setPetTray('closed');
       void dismissAvatarBubble();
     } else {
@@ -226,7 +226,7 @@ export function PetTraySurface() {
                   key="actions"
                   dnd={dnd}
                   docked={docked}
-                  panelOpen={panelOpen}
+                  panelFrontmost={panelFrontmost}
                   align={align}
                   placement={placement}
                   stageWidthPx={PET_TRAY_WIDTH_PT}

@@ -2,20 +2,23 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+mod reading;
+pub use reading::{ReadingMode, SpeechReader};
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sdk::{GatewayError, OMachineClient};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     contract::{
-        MAX_TRANSCRIPT_BYTES, PREVIEW, PreviewLanguage, PreviewRequest, RECOGNIZE, ReadingPart,
-        RecognitionRequest, STATUS, SYNTHESIZE, SpeechStatus, SynthesisRequest, SynthesizedAudio,
-        Transcript, valid_utterance,
+        MAX_TRANSCRIPT_BYTES, MAX_VOICE_BYTES, PREVIEW, PreviewLanguage, PreviewRequest, RECOGNIZE,
+        ReadingPart, RecognitionRequest, STATUS, SYNTHESIZE, SpeechStatus, SynthesisRequest,
+        SynthesizedAudio, Transcript, valid_id, valid_synthesis_speed, valid_utterance,
     },
     wave,
 };
 
-/// Bound to one discovered speech@1.0 service. No fallback to a different machine or voice.
+/// Bound to one discovered Speech service. No fallback to a different machine or voice.
 pub struct SpeechClient<'a> {
     client: &'a OMachineClient,
     namespace: &'a str,
@@ -30,7 +33,11 @@ impl<'a> SpeechClient<'a> {
     }
 
     pub async fn status(&self) -> sdk::Result<SpeechStatus> {
-        self.call(STATUS, serde_json::json!({})).await
+        let status: SpeechStatus = self.call(STATUS, serde_json::json!({})).await?;
+        if !status.is_valid() {
+            return Err(GatewayError::Codec("invalid speech settings".into()));
+        }
+        Ok(status)
     }
 
     pub async fn recognize(&self, bytes: &[u8]) -> sdk::Result<String> {
@@ -68,16 +75,37 @@ impl<'a> SpeechClient<'a> {
                 },
             )
             .await?;
-        if audio.revision != revision {
+        if audio.revision != revision || !valid_id(&audio.voice, MAX_VOICE_BYTES) {
             return Err(GatewayError::Codec("speech revision changed".into()));
         }
         playback(&audio.wave_base64)
     }
 
-    pub async fn preview(&self, voice: String, language: PreviewLanguage) -> sdk::Result<Vec<u8>> {
+    pub async fn preview(
+        &self,
+        voice: String,
+        language: PreviewLanguage,
+        revision: u64,
+        synthesis_speed: Option<f64>,
+    ) -> sdk::Result<Vec<u8>> {
+        if !valid_id(&voice, MAX_VOICE_BYTES) || !synthesis_speed.is_none_or(valid_synthesis_speed)
+        {
+            return Err(GatewayError::Codec("invalid speech preview".into()));
+        }
         let audio: SynthesizedAudio = self
-            .call(PREVIEW, PreviewRequest { voice, language })
+            .call(
+                PREVIEW,
+                PreviewRequest {
+                    voice: voice.clone(),
+                    language,
+                    revision: Some(revision),
+                    synthesis_speed,
+                },
+            )
             .await?;
+        if audio.revision != revision || audio.voice != voice {
+            return Err(GatewayError::Codec("speech preview changed".into()));
+        }
         playback(&audio.wave_base64)
     }
 

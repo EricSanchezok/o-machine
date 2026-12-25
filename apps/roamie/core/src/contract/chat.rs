@@ -65,6 +65,9 @@ pub enum ChatPart {
     Blob {
         blob: UploadedBlob,
     },
+    Presentation {
+        document_id: proto::BlobId,
+    },
     /// Unknown structured content is visible as an attachment without exposing its raw payload.
     Unsupported,
 }
@@ -81,7 +84,10 @@ impl From<proto::event::Part> for ChatPart {
                     name,
                 },
             },
-            Part::Data { .. } => Self::Unsupported,
+            Part::Data { .. } => om_ext_ui::contract::document_id(&part)
+                .map_or(Self::Unsupported, |document_id| Self::Presentation {
+                    document_id,
+                }),
         }
     }
 }

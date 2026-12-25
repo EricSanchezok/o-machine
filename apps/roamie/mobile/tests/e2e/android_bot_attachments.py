@@ -7,6 +7,8 @@
 Open a disposable idle Bot from the directory. Select one synthetic photo
 and leave the text empty. The test cancels an external share, confirms the
 original selection survived, then sends the photo and immediately leaves.
+The test compares filenames. Reusing bytes already stored under another
+name can return that earlier name, so use a distinct synthetic image.
 Use a private test OMS with a model that follows a one-line instruction.
 """
 
@@ -26,6 +28,8 @@ def exercise(device, bot, photo):
         device.adb("shell", "input", "keyevent", "KEYCODE_BACK")
 
     ui = device.wait("a staged test photo", lambda ui: has_photo(ui) and named(ui, bot))
+    if named(ui, "Send original photos", "发送原图"):
+        raise RuntimeError("The conversation editor must prepare selected photos automatically")
     field = named(ui, "composer")
     if not enabled(field) or field.get("text") not in ("", field.get("hint"), field.get("content-desc")):
         raise RuntimeError("The Bot editor must be empty")

@@ -42,5 +42,5 @@ pub(crate) use surface::TurnSurface;
 pub(crate) use turn::{
     BarrierDecision, TurnDeps, TurnHost, TurnOutcome, format_channel_source_header,
     format_recorded_source_header, format_source_header, prepend_attribution, run_turn,
-    validate_non_empty_parts,
+    validate_message_parts,
 };

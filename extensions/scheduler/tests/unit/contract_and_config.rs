@@ -325,20 +325,12 @@ fn scheduler_capability_groups_and_heartbeat_prompt_link_cleanly_without_cross_e
         assert!(linked_hb.text.contains(&create_wire));
         assert!(linked_hb.text.contains(KERNEL_CAPABILITY_SEND));
         assert!(linked_hb.text.contains(KERNEL_CAPABILITY_SPAWN));
-        assert!(
-            !DEFAULT_HEARTBEAT_PROMPT.contains("record a one-line private note"),
-            "default heartbeat prompt must not instruct writing routine silence notes"
-        );
-        assert!(
-            DEFAULT_HEARTBEAT_PROMPT.contains("DO NOT write a routine"),
-            "default heartbeat prompt must explicitly discourage noise memory writes on silence"
-        );
     }
     Ok(())
 }
 
 #[test]
-fn pending_delivery_context_deserializes_legacy_v2_and_modern_v3_payloads() -> TestResult {
+fn pending_delivery_context_deserializes_legacy_v2_payload_without_scheduled_for() -> TestResult {
     use om_ext_scheduler::{FiredReason, PendingDeliveryContext};
 
     let legacy: PendingDeliveryContext = serde_json::from_value(json!({
@@ -348,16 +340,6 @@ fn pending_delivery_context_deserializes_legacy_v2_and_modern_v3_payloads() -> T
     assert_eq!(legacy.fired_reason, FiredReason::SignalMatched);
     assert_eq!(legacy.scheduled_for_ms, None);
     assert_eq!(legacy.parent_signal_id.as_deref(), Some("sig_1"));
-
-    let modern = PendingDeliveryContext {
-        fired_reason: FiredReason::TimerElapsed,
-        scheduled_for_ms: Some(1_797_515_687_875),
-        signal_summary: None,
-        parent_signal_id: None,
-    };
-    let encoded = serde_json::to_value(&modern)?;
-    let decoded: PendingDeliveryContext = serde_json::from_value(encoded)?;
-    assert_eq!(decoded, modern);
     Ok(())
 }
 

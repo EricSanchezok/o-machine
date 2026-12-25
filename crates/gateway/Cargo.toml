@@ -17,6 +17,8 @@ server = [
     "dep:kernel",
     "proto/cancel",
     "dep:axum",
+    "dep:raster",
+    "proto/verify",
     "dep:tower-http",
     "dep:futures-util",
     "tokio/net",
@@ -24,15 +26,16 @@ server = [
 client = [
     "proto/cancel",
     "proto/verify",
+    "dep:sha2",
     "dep:base64",
     "dep:http",
     "dep:reqwest",
     "dep:rustls",
-    "dep:sha2",
     "dep:tokio-tungstenite",
     "dep:webpki-roots",
     "dep:futures-util",
     "dep:rand",
+    "tokio/io-util",
     "tokio/net",
 ]
 iroh-server = [
@@ -70,6 +73,7 @@ http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
+raster = { workspace = true, optional = true }
 iroh = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
@@ -81,6 +85,7 @@ tower-service = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
+image.workspace = true
 async-trait.workspace = true
 iroh.workspace = true
 iroh-relay.workspace = true

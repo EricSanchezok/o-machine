@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, RETRY_AFTER};
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use proto::identity::SignedIdentityProfile;
 use proto::signal::SignalFilter;
 use proto::wire::{ControlRequest, ControlResponse, ExtensionRegistration};
@@ -34,9 +34,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::CodecKind;
 use crate::error::{GatewayError, Result};
-use crate::protocol::{HEADER_MACHINE_ID, HEADER_PROFILE_VERSION, PATH_CONTROL, PATH_HEALTHZ};
+use crate::protocol::{
+    HEADER_MACHINE_ID, HEADER_PRESENTATION_FORMATS, HEADER_PROFILE_VERSION, PATH_CONTROL,
+    PATH_HEALTHZ,
+};
 use endpoints::{EndpointPool, ensure_endpoint_transport_allowed};
-use transport::{ClientTransport, HttpRequestBody, HttpRequestSpec, HttpResponseData};
+use transport::{
+    ClientTransport, HttpRequestBody, HttpRequestSpec, HttpResponseData, HttpResponseStream,
+};
 
 /// Callback invoked whenever [`OMachineClient`] verifies a newer [`SignedIdentityProfile`],
 /// receiving both the intact signed profile and the client's effective transport-policy-filtered
@@ -46,41 +51,42 @@ pub type IdentityUpdateHook = Arc<dyn Fn(&SignedIdentityProfile, &[String]) + Se
 const IDENTITY_SYNC_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub use api::{
-    AgentExposure, BlobDisposition, BlobPresignReceipt, BlobPresignRequest, BlobSweepReport,
-    BlobsApi, BotPatch, BotPolicy, BotPolicyLayer, BotPolicyPatch, BotSpawnRequest, BotTalkReceipt,
-    BotTalkRequest, BotsApi, CapabilityGroupSummary, CapabilitySelector, CapabilitySnapshot,
-    CatalogModelSummary, CatalogProviderSummary, CatalogRefreshResult, ChannelLedgerSummary,
-    ConfigApi, ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec,
-    ConfigFieldType, ConfigReloadMode, ConfigSuggestionSource, ControlActionSpec,
-    ControlListRequest, ControlListScope, ControlServiceSpec, ControlServiceSummary,
-    CreatePairingRequest, CreateTokenRequest, CreatedPairingTicket, CreatedToken, DoctorCheck,
-    DoctorReport, DoctorStatus, DraftProviderProbe, EventAppendReceipt, EventAppendRequest,
-    EventAppendRole, EventGetRequest, EventGetResponse, EventPage, EventSearchPage,
-    EventSearchRequest, ExtensionConfigPatchRequest, ExtensionConfigPatchResult,
-    ExtensionConfigSchema, ExtensionConfigSnapshot, ExtensionConfigTestRequest,
-    ExtensionConfigTestResult, ExtensionConfigView, ExtensionManagement, ExtensionsApi,
-    HOST_CONTROL_NAMESPACE, HookSelector, HostApi, IGNORED_SKILL_ENTRIES, IdentityApi,
-    IdentitySignRequest, IdentitySignature, InferenceApi, InferenceGenerateRequest,
-    InferenceGenerateResult, InferenceTarget, LocalSkillFile, MOUNT_POLICY_LAYER, ModelOverride,
-    ModelPricing, ModelSlot, ModelSnapshot, ORACLE_CONTROL_NAMESPACE, OracleApi,
-    OracleProbeRequest, PairOptions, PairedClient, PairingApi, PolicyRule, ProbeReport,
-    ProviderDeleteResult, ProviderDetail, ProviderOrigin, ProviderPutRequest, ProviderPutResult,
-    ProviderResetResult, ProviderSummary, ReasoningEffort, RemoteSkillSpec, ResolvedSkillMetadata,
-    RotateTokenRequest, RotatedToken, RouteDeleteResult, RoutePutRequest, RoutePutResult,
-    RouteResetResult, RouteSummary, RouteTarget, RuntimeApi, RuntimeChangeKind, SecretFieldStatus,
-    SecretsApi, SignalEmitReceipt, SignalEmitRequest, SignalSpec, SignalSummary, SignalsApi,
-    SkillFile, SkillFrontmatter, SkillListResponse, SkillPutFile, SkillPutRequest,
-    SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary, SkillsApi, SlotSelector,
-    SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot, SurfaceCapabilitySummary,
-    SurfaceSlotSummary, TelemetryApi, TimelineApi, TimelineCompactReceipt, TimelineCompactRequest,
-    TimelineContextSnapshot, TimelineSubmitReceipt, TimelineSubmitRequest, TimelineSurfaceSnapshot,
-    TokenRevocationReason, TokenWhoami, TokensApi, WireProtocol, infer_skill_name_from_path,
-    parse_skill_frontmatter, resolve_skill_metadata,
+    AgentExposure, BlobChunk, BlobDisposition, BlobInspection, BlobPresignReceipt,
+    BlobPresignRequest, BlobSweepReport, BlobsApi, BotPatch, BotPolicy, BotPolicyLayer,
+    BotPolicyPatch, BotSpawnRequest, BotTalkReceipt, BotTalkRequest, BotsApi,
+    CapabilityGroupSummary, CapabilitySelector, CapabilitySnapshot, CatalogModelSummary,
+    CatalogProviderSummary, CatalogRefreshResult, ChannelLedgerSummary, ConfigApi,
+    ConfigApplyAction, ConfigCondition, ConfigEvaluation, ConfigFieldSpec, ConfigFieldType,
+    ConfigReloadMode, ConfigSuggestionSource, ControlActionSpec, ControlListRequest,
+    ControlListScope, ControlServiceSpec, ControlServiceSummary, CreatePairingRequest,
+    CreateTokenRequest, CreatedPairingTicket, CreatedToken, DoctorCheck, DoctorReport,
+    DoctorStatus, DraftProviderProbe, EventAppendReceipt, EventAppendRequest, EventAppendRole,
+    EventGetRequest, EventGetResponse, EventPage, EventSearchPage, EventSearchRequest,
+    ExtensionConfigPatchRequest, ExtensionConfigPatchResult, ExtensionConfigSchema,
+    ExtensionConfigSnapshot, ExtensionConfigTestRequest, ExtensionConfigTestResult,
+    ExtensionConfigView, ExtensionManagement, ExtensionsApi, HOST_CONTROL_NAMESPACE, HookSelector,
+    HostApi, IGNORED_SKILL_ENTRIES, IdentityApi, IdentitySignRequest, IdentitySignature,
+    InferenceApi, InferenceGenerateRequest, InferenceGenerateResult, InferenceTarget,
+    LocalSkillFile, MOUNT_POLICY_LAYER, ModelOverride, ModelPricing, ModelSlot, ModelSnapshot,
+    ORACLE_CONTROL_NAMESPACE, OracleApi, OracleProbeRequest, PairOptions, PairedClient, PairingApi,
+    PolicyRule, ProbeReport, ProviderDeleteResult, ProviderDetail, ProviderOrigin,
+    ProviderPutRequest, ProviderPutResult, ProviderResetResult, ProviderSummary, ReasoningEffort,
+    RemoteSkillSpec, ResolvedSkillMetadata, RotateTokenRequest, RotatedToken, RouteDeleteResult,
+    RoutePutRequest, RoutePutResult, RouteResetResult, RouteSummary, RouteTarget, RuntimeApi,
+    RuntimeChangeKind, SecretFieldStatus, SecretsApi, SignalEmitReceipt, SignalEmitRequest,
+    SignalSpec, SignalSummary, SignalsApi, SkillFile, SkillFrontmatter, SkillListResponse,
+    SkillPutFile, SkillPutRequest, SkillPutTreeOutcome, SkillRecord, SkillSelector, SkillSummary,
+    SkillsApi, SlotSelector, SlotsApi, StateApi, StateEntry, StateScanPage, StatusSnapshot,
+    SurfaceCapabilitySummary, SurfaceSlotSummary, TelemetryApi, TimelineApi,
+    TimelineCompactReceipt, TimelineCompactRequest, TimelineContextSnapshot, TimelineSubmitReceipt,
+    TimelineSubmitRequest, TimelineSurfaceSnapshot, TokenRevocationReason, TokenWhoami, TokensApi,
+    WireProtocol, infer_skill_name_from_path, parse_skill_frontmatter, resolve_skill_metadata,
 };
 pub use data::{DataConnection, DataEvent, ResilientDataConnection};
 pub use extension::{
     ExtensionConnection, ExtensionEvent, ExtensionSender, ResilientExtensionConnection,
 };
+pub use proto::{Presentation, PresentationDocument, PresentationFormats};
 pub use signal::{ResilientSignalConnection, SignalConnection, SignalStreamEvent};
 
 /// Exponential Backoff with Full Jitter reconnection policy for resilient WebSocket clients.
@@ -162,6 +168,8 @@ pub struct ClientConfig {
     pub token: String,
     /// Preferred WebSocket wire codec negotiated via `Sec-WebSocket-Protocol` (`Json` default).
     pub codec: CodecKind,
+    /// Supported presentation formats (empty by default). Never grants additional permissions.
+    pub presentation_formats: PresentationFormats,
     /// When `true`, sends the bearer token via browser-style `Sec-WebSocket-Protocol: <codec>, bearer.<token>`.
     pub auth_via_subprotocol: bool,
     /// Explicitly permits transmitting bearer tokens over non-loopback plaintext `http://`/`ws://`
@@ -173,8 +181,9 @@ pub struct ClientConfig {
     pub on_identity_updated: Option<IdentityUpdateHook>,
     /// TCP/TLS connect timeout (`15s` default).
     pub connect_timeout: Duration,
-    /// HTTP RPC / blob request timeout (`75s` default, comfortably above the kernel's `60s`
-    /// remote control deadline so structured timeout errors arrive cleanly).
+    /// HTTP RPC and header timeout (`75s` default, above the kernel's `60s`
+    /// remote control deadline). For downloads this is the maximum time
+    /// without body progress. A separate size-based budget bounds the transfer.
     pub request_timeout: Duration,
     /// Client-side WebSocket Ping interval (`20s` default).
     pub ping_interval: Duration,
@@ -195,6 +204,16 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    fn advertise_presentations(&self, headers: &mut HeaderMap) -> Result<()> {
+        if let Some(value) = self.presentation_formats.header_value() {
+            let header = HeaderValue::from_str(&value).map_err(|err| {
+                GatewayError::InvalidArgument(format!("invalid presentation formats: {err}"))
+            })?;
+            headers.insert(HEADER_PRESENTATION_FORMATS, header);
+        }
+        Ok(())
+    }
+
     /// Creates a [`ClientConfig`] targeting a single endpoint URL with production defaults.
     pub fn new(endpoint: impl Into<String>, token: impl Into<String>) -> Self {
         Self::with_endpoints(vec![endpoint.into()], token)
@@ -207,6 +226,7 @@ impl ClientConfig {
             expected_machine_id: None,
             token: token.into(),
             codec: CodecKind::Json,
+            presentation_formats: PresentationFormats::default(),
             auth_via_subprotocol: false,
             allow_insecure_http: false,
             known_profile_version: 0,
@@ -232,6 +252,7 @@ impl fmt::Debug for ClientConfig {
             .field("expected_machine_id", &self.expected_machine_id)
             .field("token", &"[REDACTED]")
             .field("codec", &self.codec)
+            .field("presentation_formats", &self.presentation_formats)
             .field("auth_via_subprotocol", &self.auth_via_subprotocol)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("known_profile_version", &self.known_profile_version)
@@ -489,6 +510,7 @@ impl OMachineClient {
             .probe_and_select(
                 self.config.expected_machine_id.as_ref(),
                 self.config.connect_timeout,
+                None,
             )
             .await
     }
@@ -555,23 +577,29 @@ impl OMachineClient {
             })?,
         );
         let auth_header = bearer_header_value(&self.config.token)?;
-        let expected_mid = self.config.expected_machine_id.clone();
 
         let (bytes, advertised_ver) = self
-            .run_http(HttpPolicy::BeforeSendOnly, move |transport, base| {
+            .run_http(HttpPolicy::BeforeSendOnly, move |base| {
                 let body = body.clone();
                 let auth_header = auth_header.clone();
-                let expected_mid = expected_mid.clone();
                 async move {
                     let mut req = HttpRequestSpec::post(PATH_CONTROL, HttpRequestBody::Bytes(body));
+                    self.config.advertise_presentations(&mut req.headers)?;
                     req.headers.insert(AUTHORIZATION, auth_header);
                     req.headers
                         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    let resp = transport
-                        .send_http(&base, req)
+                    // Keep concurrent Control queries from embedding a full
+                    // transport state machine per branch in their parent future.
+                    let resp = Box::pin(self.send_authenticated_http(&base, req))
                         .await
-                        .map_err(control_failure)?;
-                    verify_response_machine_id(&resp.headers, expected_mid.as_ref())?;
+                        .map_err(|err| match err {
+                            // Exceeding our reply budget after submission leaves the
+                            // outcome unknown. An authenticated HTTP 413 is conclusive.
+                            GatewayError::PayloadTooLarge { .. } => {
+                                GatewayError::OutcomeUnknown(err.to_string())
+                            }
+                            _ => control_failure(err),
+                        })?;
                     let ver = parse_profile_version_header(&resp.headers);
                     let resp = check_http_response(resp).map_err(control_failure)?;
                     Ok((resp.body, ver))
@@ -658,11 +686,13 @@ impl OMachineClient {
 
     pub(super) async fn get_public_bytes(&self, path: &str) -> Result<Bytes> {
         let path_owned = path.to_owned();
-        self.run_http(HttpPolicy::PublicRead, move |transport, base| {
+        self.run_http(HttpPolicy::PublicRead, move |base| {
             let path_owned = path_owned.clone();
             async move {
-                let resp = transport
-                    .send_http(&base, HttpRequestSpec::get(path_owned))
+                let resp = self
+                    .endpoints
+                    .transport()
+                    .send_handshake(&base, HttpRequestSpec::get(path_owned))
                     .await?;
                 let resp = check_http_response(resp)?;
                 Ok(resp.body)
@@ -671,9 +701,92 @@ impl OMachineClient {
         .await
     }
 
+    /// Verify bearer responses at the header boundary, including error replies.
+    async fn open_authenticated_http(
+        &self,
+        base: &str,
+        request: HttpRequestSpec,
+        body_budget: Duration,
+    ) -> Result<HttpResponseStream> {
+        let response = self
+            .endpoints
+            .transport()
+            .open_http(base, request, body_budget)
+            .await?;
+        if let Err(error) = self.verify_response_machine_id(response.status, &response.headers) {
+            self.endpoints.invalidate_verified();
+            return Err(error);
+        }
+        Ok(response)
+    }
+
+    /// Control pages may contain many events. File bodies have separate
+    /// per-consumer limits and progress deadlines.
+    async fn send_authenticated_http(
+        &self,
+        base: &str,
+        request: HttpRequestSpec,
+    ) -> Result<HttpResponseData> {
+        const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+        let budget = self.config.request_timeout;
+        let head = request.method == http::Method::HEAD;
+        let deadline = tokio::time::Instant::now() + budget;
+        let response = self.open_authenticated_http(base, request, budget).await?;
+        if head {
+            // HEAD advertises the size of a different response.
+            return Ok(HttpResponseData {
+                status: response.status,
+                headers: response.headers,
+                body: Bytes::new(),
+            });
+        }
+        tokio::time::timeout_at(deadline, response.collect(MAX_DOCUMENT_BYTES, budget))
+            .await
+            .map_err(|_| GatewayError::Timeout("HTTP response body timed out".to_owned()))?
+    }
+
+    /// Discard unverified intermediary failures without accepting their body
+    /// or treating them as a claim that the machine identity has changed.
+    fn verify_response_machine_id(&self, status: StatusCode, headers: &HeaderMap) -> Result<()> {
+        let Some(expected) = self.config.expected_machine_id.as_ref() else {
+            return Ok(());
+        };
+        if !headers.contains_key(HEADER_MACHINE_ID) && !status.is_success() {
+            // The next credentialed request must pass a fresh health probe.
+            // No trusted status exists. Control retains its unknown-outcome rule.
+            return Err(GatewayError::Http {
+                status: 0,
+                message: format!("unverified upstream response ({status})"),
+            });
+        }
+        let mut identities = headers.get_all(HEADER_MACHINE_ID).iter();
+        let Some(raw) = identities.next().and_then(|value| value.to_str().ok()) else {
+            return Err(GatewayError::IdentityVerification(format!(
+                "server response missing '{HEADER_MACHINE_ID}' header (expected '{expected}')"
+            )));
+        };
+        if identities.next().is_some() {
+            return Err(GatewayError::IdentityVerification(
+                "ambiguous machine identity".to_owned(),
+            ));
+        }
+        let actual = MachineId::new(raw).map_err(|err| {
+            GatewayError::IdentityVerification(format!(
+                "server returned invalid '{HEADER_MACHINE_ID}' header '{raw}': {err}"
+            ))
+        })?;
+        if &actual != expected {
+            return Err(GatewayError::IdentityMismatch {
+                expected: expected.to_string(),
+                actual: actual.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     async fn run_http<T, F, Fut>(&self, policy: HttpPolicy, op: F) -> Result<T>
     where
-        F: Fn(Arc<ClientTransport>, String) -> Fut,
+        F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
         let authenticated = policy != HttpPolicy::PublicRead;
@@ -690,17 +803,13 @@ impl OMachineClient {
         } else {
             self.endpoints.active_endpoint()
         };
-        let transport = Arc::clone(self.endpoints.transport());
-        match op(transport, active).await {
+        match op(active).await {
             Ok(val) => Ok(val),
             Err(err) => {
                 let is_identity_err = matches!(
                     err,
                     GatewayError::IdentityMismatch { .. } | GatewayError::IdentityVerification(_)
                 );
-                if is_identity_err {
-                    self.endpoints.invalidate_verified();
-                }
                 let can_failover =
                     self.endpoints.len() > 1 && policy.may_fail_over(&err, is_identity_err);
                 if can_failover {
@@ -709,13 +818,13 @@ impl OMachineClient {
                         .probe_and_select(
                             self.config.expected_machine_id.as_ref(),
                             self.config.connect_timeout,
+                            None,
                         )
                         .await?;
                     if authenticated {
                         ensure_endpoint_transport_allowed(&best, self.config.allow_insecure_http)?;
                     }
-                    let retry_transport = Arc::clone(self.endpoints.transport());
-                    op(retry_transport, best).await
+                    op(best).await
                 } else {
                     Err(err)
                 }
@@ -728,33 +837,6 @@ pub(in crate::client) fn bearer_header_value(token: &str) -> Result<HeaderValue>
     HeaderValue::from_str(&format!("Bearer {token}")).map_err(|err| {
         GatewayError::InvalidArgument(format!("invalid Authorization header: {err}"))
     })
-}
-
-/// Verifies the server's `x-o-machine-id` response header against an optional pinned [`MachineId`].
-pub(super) fn verify_response_machine_id(
-    headers: &HeaderMap,
-    expected: Option<&MachineId>,
-) -> Result<()> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    let Some(raw) = header_str(headers, HEADER_MACHINE_ID) else {
-        return Err(GatewayError::IdentityVerification(format!(
-            "server response missing '{HEADER_MACHINE_ID}' header (expected '{expected}')"
-        )));
-    };
-    let actual = MachineId::new(raw).map_err(|err| {
-        GatewayError::IdentityVerification(format!(
-            "server returned invalid '{HEADER_MACHINE_ID}' header '{raw}': {err}"
-        ))
-    })?;
-    if &actual != expected {
-        return Err(GatewayError::IdentityMismatch {
-            expected: expected.to_string(),
-            actual: actual.to_string(),
-        });
-    }
-    Ok(())
 }
 
 fn quantize_unit_ten_thousandths(unit: f64) -> u64 {
@@ -822,12 +904,16 @@ pub(in crate::client) fn check_http_response(resp: HttpResponseData) -> Result<H
     if resp.status.is_success() {
         return Ok(resp);
     }
+    Err(http_response_error(&resp))
+}
+
+fn http_response_error(resp: &HttpResponseData) -> GatewayError {
     let status = resp.status.as_u16();
     let total_range = header_str(&resp.headers, CONTENT_RANGE).and_then(parse_content_range_total);
     let retry_after_secs =
         header_str(&resp.headers, RETRY_AFTER).and_then(|v| v.trim().parse::<u64>().ok());
     let text = String::from_utf8_lossy(&resp.body).into_owned();
-    let err = match status {
+    match status {
         401 => GatewayError::Unauthorized(text),
         403 => GatewayError::Forbidden(text),
         400 => GatewayError::InvalidArgument(text),
@@ -844,8 +930,7 @@ pub(in crate::client) fn check_http_response(resp: HttpResponseData) -> Result<H
             status,
             message: text,
         },
-    };
-    Err(err)
+    }
 }
 
 pub(super) fn parse_content_range_total(raw: &str) -> Option<u64> {

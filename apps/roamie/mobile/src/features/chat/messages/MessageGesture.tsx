@@ -20,7 +20,7 @@ import type { ActionAlternatives } from '../../../design/primitives/Action';
 import { useTheme } from '../../../design/Theme';
 import { motion, radius, size, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
-import type { SelectedPhoto } from '../media/PhotoViewer';
+import type { SelectedPhoto } from '../../../media/PhotoViewer';
 import { MessageTime } from './MessageTime';
 import {
   directionSlop,
@@ -32,7 +32,7 @@ import {
 
 export type MessageSelection = {
   message: Message;
-  part: Part;
+  part: Exclude<Part, { kind: 'presentation' }>;
   top: number;
 };
 
@@ -62,7 +62,7 @@ export function MessageGesture({
   children,
 }: {
   interaction: MessageInteraction;
-  part: Part;
+  part: Exclude<Part, { kind: 'presentation' }>;
   wide: boolean;
   scrollable: boolean;
   children: (alternatives?: ActionAlternatives, focused?: boolean) => ReactNode;

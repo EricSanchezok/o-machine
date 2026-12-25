@@ -9,50 +9,83 @@ import MicOff from 'lucide-react-native/icons/mic-off';
 import Phone from 'lucide-react-native/icons/phone';
 import PhoneOff from 'lucide-react-native/icons/phone-off';
 import Shield from 'lucide-react-native/icons/shield';
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ScrollView, useWindowDimensions, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useAudio } from '../../bridge/audio';
 import { native } from '../../bridge/client';
 import { useCommand } from '../../bridge/operations';
+import { recordingTime } from '../../bridge/recording';
 import type { ActiveHome, VoiceCommand } from '../../bridge/types';
 import { recentCallCaptions, voiceCallStatus } from '../../bridge/voiceCall';
 import { Action, Row } from '../../design/primitives/Action';
 import { Page } from '../../design/primitives/Page';
 import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
-import { size, space } from '../../design/tokens';
+import { isNarrowColumn, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import { callLayout } from './callLayout';
 
 export function VoiceScreen({
   home,
+  callBoundary,
+  onCallStart,
   visible,
   minimize,
   end,
 }: {
   home: ActiveHome;
+  callBoundary: { eventId?: string; startedAtMs?: number };
+  onCallStart: () => void;
   visible: boolean;
   minimize: () => void;
   end: () => void;
 }) {
   const { t } = useLanguage();
-  const { width, height } = useWindowDimensions();
+  const { width, height, fontScale } = useWindowDimensions();
+  const [stageHeight, setStageHeight] = useState(() => height - size.bar * 3);
+  const layout = callLayout(width, stageHeight, fontScale);
   const { session } = home;
   const { run, busy } = useCommand();
   const audio = useAudio();
+  const [startingCall, setStartingCall] = useState(false);
   const [openPanel, setOpenPanel] = useState<'privacy' | 'route'>();
-  const [beforeCall, setBeforeCall] = useState(() => session.messages.at(-1)?.event_id);
-  const status = voiceCallStatus(session, audio.muted);
-  const active = status !== null && !audio.muted;
-  const captions = status ? recentCallCaptions(session.messages, beforeCall) : [];
+  const status = voiceCallStatus(session, audio) ?? (startingCall ? 'preparingMic' : null);
+  const starting = status === 'preparingMic';
+  const time = status === 'listening' ? recordingTime(audio) : null;
+  const avatarStage = starting || status === 'preparingVoice' ? 'waiting' : session.avatar;
+  const liveAudio = status !== null && !audio.muted;
+  const avatarSize = status ? layout.avatarSize : layout.idleAvatarSize;
+  const captionCount = status ? layout.captionCount : 0;
+  const captions = useMemo(
+    () =>
+      recentCallCaptions(
+        session.messages,
+        callBoundary.eventId,
+        captionCount,
+        callBoundary.startedAtMs,
+      ),
+    [session.messages, callBoundary.eventId, captionCount, callBoundary.startedAtMs],
+  );
+
+  useEffect(() => {
+    if (!status && openPanel === 'route') setOpenPanel(undefined);
+  }, [status, openPanel]);
 
   function command(action: VoiceCommand, argument = '') {
     void run(() => native.voice(session.generation, action, argument));
   }
 
   function startCall() {
-    setBeforeCall(session.messages.at(-1)?.event_id);
-    command('hands_free');
+    onCallStart();
+    setStartingCall(true);
+    void run(async () => {
+      try {
+        await native.voice(session.generation, 'hands_free', '');
+      } finally {
+        setStartingCall(false);
+      }
+    });
   }
 
   const routeName = (name: string) =>
@@ -63,49 +96,51 @@ export function VoiceScreen({
     );
   const route = audio.routes.find((item) => item.id === audio.route);
 
+  const compactEndCall = !!status && isNarrowColumn(width, fontScale);
+
+  // Keep the primary control mounted when start becomes hangup. A second tap
+  // may already be in progress as the first device and session updates arrive.
   const controls = (
-    <View style={{ gap: space.medium }}>
-      {status ? (
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-evenly',
-            gap: space.small,
-          }}
-        >
-          <Action
-            tone="surface"
-            label={t(audio.muted ? 'unmute' : 'mute')}
-            iconOnly
-            icon={audio.muted ? MicOff : Mic}
-            onPress={() => command(audio.muted ? 'unmute' : 'mute')}
-          />
-          <Action
-            label={t('endCall')}
-            tone="primary"
-            icon={PhoneOff}
-            onPress={end}
-            style={{ flexShrink: 1 }}
-          />
-          <Action
-            label={route ? routeName(route.name) : t('route')}
-            iconOnly
-            icon={Headphones}
-            tone="surface"
-            onPress={() => setOpenPanel('route')}
-            disabled={!audio.routes.length}
-          />
-        </View>
-      ) : (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-evenly',
+        gap: space.small,
+      }}
+    >
+      {status && (
         <Action
-          style={{ alignSelf: 'center', minHeight: size.bar, paddingHorizontal: space.section }}
-          tone="primary"
-          testID="start-call"
-          label={t('startCall')}
-          busy={busy}
-          icon={Phone}
-          onPress={startCall}
+          tone="surface"
+          label={t(audio.muted ? 'unmute' : 'mute')}
+          iconOnly
+          icon={audio.muted ? MicOff : Mic}
+          disabled={busy || starting}
+          onPress={() => command(audio.muted ? 'unmute' : 'mute')}
+        />
+      )}
+      <Action
+        testID={status ? 'end-call' : 'start-call'}
+        label={t(status ? 'endCall' : 'startCall')}
+        tone="primary"
+        icon={status ? PhoneOff : Phone}
+        iconOnly={compactEndCall}
+        onPress={status ? end : startCall}
+        style={{
+          minHeight: size.bar,
+          minWidth: compactEndCall ? size.bar : undefined,
+          flexShrink: 1,
+          paddingHorizontal: compactEndCall ? 0 : status ? space.regular : space.section,
+        }}
+      />
+      {status && (
+        <Action
+          label={route ? routeName(route.name) : t('route')}
+          iconOnly
+          icon={Headphones}
+          tone="surface"
+          onPress={() => setOpenPanel('route')}
+          disabled={busy || starting || !audio.routes.length}
         />
       )}
     </View>
@@ -123,7 +158,6 @@ export function VoiceScreen({
             tone="floating"
             icon={Shield}
             label={t('voicePrivacy')}
-            disabled={busy}
             onPress={() => setOpenPanel('privacy')}
           />
         ) : undefined
@@ -139,35 +173,41 @@ export function VoiceScreen({
       }
     >
       <ScrollView
+        onLayout={({ nativeEvent }) => setStageHeight(nativeEvent.layout.height)}
         contentContainerStyle={{
           flexGrow: 1,
           alignItems: 'center',
           justifyContent: 'center',
-          padding: space.wide,
-          gap: space.large,
+          paddingHorizontal: space.regular,
+          paddingVertical: layout.inset,
+          gap: layout.gap,
         }}
       >
-        <RoamieAvatar
-          state={active ? session.avatar : 'idle'}
-          level={active ? audio.level : 0}
-          visible={visible && !openPanel}
-          size={Math.min(width * 0.42, height * 0.3, size.thumbnail * 2)}
-        />
+        {avatarSize > 0 && (
+          <RoamieAvatar
+            state={liveAudio ? avatarStage : 'idle'}
+            level={liveAudio ? audio.level : 0}
+            visible={visible && !openPanel}
+            size={avatarSize}
+          />
+        )}
         {status && (
           <Text
             variant="body"
-            tone="secondary"
+            tone={time?.countdown ? 'danger' : 'secondary'}
             accessibilityLiveRegion="polite"
             style={{ textAlign: 'center' }}
           >
-            {t(status === 'speaking' ? 'interruptHint' : status)}
+            {time?.countdown
+              ? t('utteranceRemaining', { count: time.seconds })
+              : t(status === 'speaking' ? 'interruptHint' : status)}
           </Text>
         )}
         {captions.map((caption) => (
           <Text
             key={caption.id}
             variant="body"
-            numberOfLines={5}
+            numberOfLines={layout.captionLines}
             tone={caption.role === 'user' ? 'secondary' : 'ink'}
             style={{ textAlign: 'center' }}
           >
@@ -182,7 +222,7 @@ export function VoiceScreen({
           </Text>
         </Sheet>
       )}
-      {openPanel === 'route' && (
+      {status && openPanel === 'route' && (
         <Sheet title={t('route')} dismiss={() => setOpenPanel(undefined)}>
           {audio.routes.map((item) => (
             <Row

@@ -130,6 +130,7 @@ async fn local_media_retries_and_requests_cannot_follow_a_switch_or_reconnect() 
     assert_eq!(denied.status, 403);
     let (_, handle) = expired.split_once("?handle=").ok_or("missing handle")?;
     let mut retry = BlobPresignInput {
+        session: None,
         blob_id: format!("sha256:{}", "0".repeat(64)),
         force_refresh: true,
         previous_local_handle: Some(handle.to_owned()),
@@ -175,6 +176,7 @@ async fn local_media_retries_and_requests_cannot_follow_a_switch_or_reconnect() 
     retry.force_refresh = false;
     let fresh_b = runtime
         .presign_blob(&BlobPresignInput {
+            session: None,
             previous_local_handle: None,
             ..retry.clone()
         })
@@ -226,5 +228,58 @@ async fn explicit_reconnect_invalidates_local_media_even_on_the_same_machine() -
         runtime.fetch_protocol_blob("HEAD", path, None).await.status,
         503
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_churn_cannot_evict_an_original_or_prevent_its_renewal() -> TestResult {
+    use o_machine_homie_core::contract::{AttachmentQuery, BlobPreviewInput, PreviewSize};
+    let rig = HomieTestRig::start().await?;
+    let receipt = upload_and_presign(&rig, "application/octet-stream").await?;
+    let (_dir, runtime, _rx) = rig.pair_fresh_homie("catalog").await?;
+    let session = runtime
+        .chat_attachments(&AttachmentQuery::default())
+        .await?
+        .session;
+    let original = runtime
+        .session_blob_urls()?
+        .resolve_attachment_url(&iroh_endpoint(), &receipt);
+    let mut first = String::new();
+    for i in 0_u32..2_100 {
+        let url = runtime.blob_preview_url(&BlobPreviewInput {
+            session: session.clone(),
+            blob_id: proto::BlobId::from_content(&i.to_be_bytes()).to_string(),
+            size: PreviewSize::Thumbnail,
+        })?;
+        if i == 0 {
+            first = url;
+        }
+    }
+    assert_eq!(
+        runtime
+            .fetch_protocol_blob("HEAD", request_path(&first)?, None)
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        runtime
+            .fetch_protocol_blob("GET", request_path(&original)?, None)
+            .await
+            .body,
+        PAYLOAD
+    );
+    let (_, handle) = original
+        .split_once("?handle=")
+        .ok_or("missing original handle")?;
+    runtime
+        .presign_blob(&BlobPresignInput {
+            session: None,
+            blob_id: receipt.id.to_string(),
+            force_refresh: true,
+            previous_local_handle: Some(handle.into()),
+        })
+        .await?;
+    runtime.shutdown().await;
     Ok(())
 }

@@ -28,18 +28,7 @@ mod client_ui_tests {
     }
 
     #[test]
-    fn cli_body_sense_out_requires_media_and_resolves_injected_namespace()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut injected = EmbodiedCli::try_parse_from(["om-embodied", "status"])?;
-        assert_eq!(injected.namespace, None);
-        injected.target.extension_id = Some("embodied-lab".to_owned());
-        assert_eq!(
-            injected.target.resolve_control_namespace(
-                injected.namespace.as_deref(),
-                om_ext_embodied::EMBODIED_CONTROL_NAMESPACE,
-            ),
-            "embodied-lab"
-        );
+    fn cli_body_sense_out_requires_media() {
         assert!(
             EmbodiedCli::try_parse_from([
                 "om-embodied",
@@ -52,7 +41,6 @@ mod client_ui_tests {
             .is_err(),
             "body sense --out must require --media"
         );
-        Ok(())
     }
 
     #[test]

@@ -48,3 +48,27 @@ fn a_late_failure_replaces_only_the_matching_message_and_attachment()
     );
     Ok(())
 }
+
+#[test]
+fn both_mobile_importers_get_upload_eligibility_from_the_detected_header() {
+    use o_machine_roamie_ffi::extension_entry::detect_image_type;
+    for (prefix, mime, eligible) in [
+        (b"\xff\xd8\xff".as_slice(), "image/jpeg", true),
+        (b"\x89PNG\r\n\x1a\n", "image/png", true),
+        (b"RIFF\x0c\x00\x00\x00WEBPVP8 ", "image/webp", true),
+        (b"GIF89a", "image/gif", false),
+        (
+            b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00",
+            "image/heic",
+            false,
+        ),
+    ] {
+        let detected = detect_image_type(prefix.to_vec());
+        assert_eq!(detected.as_ref().map(|file| file.mime.as_str()), Some(mime));
+        assert_eq!(
+            detected.map(|file| file.can_optimize_upload),
+            Some(eligible)
+        );
+    }
+    assert!(detect_image_type(b"%PDF".to_vec()).is_none());
+}

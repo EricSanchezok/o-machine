@@ -5,7 +5,7 @@
 """Check chat gestures on an already paired, synthetic Android conversation.
 
 Start in portrait with an empty editor, a short visible assistant reply and
-a cached landscape image. This test creates and cancels quotes. It never
+a small landscape photo. This test creates and cancels quotes. It never
 submits, speaks, copies or exports anything.
 """
 
@@ -72,8 +72,12 @@ def exercise(device, machine, message, photo):
            for node in ui for label in labels(node)):
         raise RuntimeError("A technical counter was visible in chat")
     preview = ("Preview " + photo, "预览 " + photo)
-    if not enabled(named(ui, *preview)):
-        raise RuntimeError("The synthetic image must be in view")
+
+    def preview_loaded(nodes):
+        tile = named(nodes, *preview)
+        return enabled(tile) and "photo-preview" in labels(tile)
+
+    ui = device.wait("inline photo before scrolling or opening it", preview_loaded)
     device.capture("chat")
 
     # Android Back may hide only the keyboard and leave focus on the field.
@@ -118,7 +122,7 @@ def exercise(device, machine, message, photo):
                      and not named(nodes, *SELECT_TEXT) and not named(nodes, "photo-viewer"))
     device.capture("image-menu")
     device.adb("shell", "input", "keyevent", "BACK")
-    ui = device.wait("return from image menu", empty)
+    ui = device.wait("preview after image menu", lambda nodes: empty(nodes) and preview_loaded(nodes))
     device.tap(named(ui, *preview))
     ui = device.wait("loaded viewer", lambda nodes: enabled(named(nodes, "photo-viewer"))
                      and enabled(named(nodes, "zoom-photo"))
@@ -138,7 +142,7 @@ def exercise(device, machine, message, photo):
     device.adb("shell", "input", "swipe", x, y, x, y + bottom // 28, 310)
     device.wait("short pull springs back", lambda nodes: enabled(named(nodes, "close-photo")))
     device.adb("shell", "input", "swipe", x, y, x, y + bottom // 3, 420)
-    ui = device.wait("long pull closes viewer", empty)
+    ui = device.wait("long pull restores the preview", lambda nodes: empty(nodes) and preview_loaded(nodes))
     device.tap(named(ui, *preview))
     ui = device.wait("reply to current photo", lambda nodes: enabled(named(nodes, "reply-to-photo")))
     device.tap(named(ui, "reply-to-photo"))
@@ -154,14 +158,20 @@ def exercise(device, machine, message, photo):
     device.adb("shell", "input", "keyevent", "BACK")
     ui = device.wait("return from attachments", empty)
     device.tap(named(ui, "conversation-details"))
-    ui = device.wait("conversation profile", lambda nodes: enabled(named(nodes, "recent-photos")))
+    ui = device.wait("conversation profile", lambda nodes: enabled(named(nodes, "open-library")))
     device.capture("profile")
-    device.tap(named(ui, "recent-photos"))
-    device.wait("profile opens the viewer", lambda nodes: enabled(named(nodes, "close-photo")))
+    device.tap(named(ui, "open-library"))
+    ui = device.wait("profile opens confirmed files", preview_loaded)
+    device.capture("library")
+    device.tap(named(ui, *preview))
+    device.wait("library opens the viewer", lambda nodes: enabled(named(nodes, "close-photo")))
     device.adb("shell", "input", "keyevent", "BACK")
-    device.wait("return from profile photos", lambda nodes: enabled(named(nodes, "recent-photos")))
+    device.wait("return to the same attachment grid", preview_loaded)
     device.adb("shell", "input", "keyevent", "BACK")
-    device.wait("main chat without an abandoned quote", empty)
+    device.wait("return from the library", lambda nodes: enabled(named(nodes, "open-library")))
+    device.adb("shell", "input", "keyevent", "BACK")
+    device.wait("main chat with the original preview and no abandoned quote",
+                lambda nodes: empty(nodes) and preview_loaded(nodes))
     device.capture("return")
 
 
@@ -170,7 +180,7 @@ if __name__ == "__main__":
     parser.add_argument("--serial", required=True)
     parser.add_argument("--machine", required=True, help="Display name of the disposable pairing")
     parser.add_argument("--message", required=True, help="Exact short assistant reply")
-    parser.add_argument("--photo", required=True, help="Filename of the cached test image")
+    parser.add_argument("--photo", required=True, help="Filename of the visible test image")
     parser.add_argument("--artifacts", type=Path, help="New directory for synthetic screenshots")
     args = parser.parse_args()
     device = Device(args.serial, args.artifacts, accessible_only=True)

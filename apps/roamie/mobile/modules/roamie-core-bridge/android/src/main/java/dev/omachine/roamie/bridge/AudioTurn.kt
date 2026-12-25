@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import uniffi.o_machine_roamie_ffi.CaptureObservation
 import uniffi.o_machine_roamie_ffi.SpeechCapture
 import uniffi.o_machine_roamie_ffi.SpeechReading
 import uniffi.o_machine_roamie_ffi.VoiceAction
@@ -41,49 +42,65 @@ internal class AudioTurn(
     val generation: String,
     operation: String?,
     val previewOwner: String? = null,
+    val handsFree: Boolean = false,
+    val recordingId: String? = null,
 ) {
     val preview: Boolean get() = previewOwner != null
     val playbackClaimed = AtomicBoolean()
     var operation = operation
         private set
-    var interrupted = false
+    var awaitingCapture = false
+    private var speechBeforeAdoption = false
     private var endRequested = false
     var capture: GuardedCapture<SpeechCapture>? = null
+    @Volatile var observation: CaptureObservation? = null
+    @Volatile var playing = false
+    @Volatile var silenced = false
+        private set
     @Volatile var microphone: Microphone? = null
     @Volatile var output: SpeechOutput? = null
     @Volatile var work: Job? = null
 
-    // A short interruption can end while Rust is assigning the new operation.
-    // Send the terminal signal only after the recorder belongs to that operation.
-    fun endCapture(): VoiceAction.SpeechEnded? {
+    // Both ends of a short answer can arrive while Rust assigns the next
+    // capture. A barge-in already announced its start through SpeechDuringPlayback.
+    fun startSpeech(): VoiceAction.SpeechDetected? {
+        if (!awaitingCapture) return VoiceAction.SpeechDetected(checkNotNull(operation))
+        speechBeforeAdoption = true
+        return null
+    }
+
+    fun endSpeech(): VoiceAction.SpeechEnded? {
         if (endRequested) return null
         endRequested = true
-        if (interrupted) return null
+        if (awaitingCapture) return null
         return VoiceAction.SpeechEnded(checkNotNull(operation))
     }
 
-    fun adoptCapture(id: String): VoiceAction.SpeechEnded? {
-        check(interrupted)
+    fun adoptCapture(id: String): List<VoiceAction> {
+        check(awaitingCapture)
         operation = id
-        interrupted = false
-        return if (endRequested) VoiceAction.SpeechEnded(id) else null
+        awaitingCapture = false
+        return buildList {
+            if (speechBeforeAdoption) add(VoiceAction.SpeechDetected(id))
+            if (endRequested) add(VoiceAction.SpeechEnded(id))
+        }
     }
 
     fun silence() {
+        silenced = true
         work?.cancel()
         output?.stop()
         microphone?.silence()
     }
 }
 
-/** At most one part ahead of the device. An interruption also cancels the in-flight request. */
+/** Fetch one block ahead. Cancelling the turn cancels the in-flight pull. */
 internal suspend fun playReading(reading: SpeechReading, output: SpeechOutput) = coroutineScope {
-    val count = reading.partCount()
-    var part = async { reading.synthesizePart(0u) }
-    for (index in 0u until count) {
-        val audio = part.await()
-        if (index + 1u < count) part = async { reading.synthesizePart(index + 1u) }
+    var audio = reading.nextWave()
+    while (audio != null) {
+        val next = async { reading.nextWave() }
         output.play(audio)
+        audio = next.await()
     }
     output.drain()
 }

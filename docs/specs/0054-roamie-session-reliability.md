@@ -26,7 +26,7 @@ Exercise the real loopback gateway and Foreground with deterministic Oracle outp
 
 ## Evidence
 
-- [Foreground voice delivery](../../apps/roamie/core/tests/integration/bots_and_voice.rs) verifies an ordinary unquoted answer with a real execution receipt. [Attribution tests](../../apps/roamie/core/tests/unit/reply_attribution.rs) cover ordering, speculative output, ambiguity and historical replay.
-- [Gateway delivery](../../apps/roamie/core/tests/integration/chat_and_outbox.rs) and [delivery errors](../../apps/roamie/core/tests/unit/delivery_errors.rs) exercise rejection, acknowledgment loss, competing attempts and priority preservation.
+- [Foreground voice delivery](../../apps/roamie/core/tests/integration/runtime/voice.rs) verifies an ordinary unquoted answer with a real execution receipt. [Attribution tests](../../apps/roamie/core/tests/unit/reply_attribution.rs) cover ordering, speculative output, ambiguity and historical replay.
+- [Gateway delivery](../../apps/roamie/core/tests/integration/runtime/delivery.rs) and [delivery errors](../../apps/roamie/core/tests/unit/delivery_errors.rs) exercise rejection, acknowledgment loss, competing attempts and priority preservation.
 - [Cached history](../../apps/roamie/core/tests/unit/cached_history.rs) covers rollback, stale publication, cursor ownership and backwards pagination.
 - [Session projections](../../apps/roamie/core/tests/unit/session_projections.rs) and [trajectory tests](../../apps/roamie/core/tests/unit/chat_reducer.rs) cover read isolation, cancellation scope, bounded tracking and interruption policy.

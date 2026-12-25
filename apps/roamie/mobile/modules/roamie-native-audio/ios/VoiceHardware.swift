@@ -11,6 +11,15 @@ public struct AudioRoute: Equatable {
     public let name: String
 }
 
+public enum AudioRouteMode: Sendable {
+    case call
+    case holdCapture
+    case mediaPlayback
+
+    public var recordsInput: Bool { self != .mediaPlayback }
+    public var isCall: Bool { self == .call }
+}
+
 /// The coordinator owns the turn. The device owns its audio graph and active ports.
 @MainActor
 public protocol VoiceHardware: AnyObject {
@@ -19,8 +28,9 @@ public protocol VoiceHardware: AnyObject {
     var onChange: (() -> Void)? { get set }
     var onInterruption: (() -> Void)? { get set }
     func select(_ id: String) throws
-    func start(playing: Bool, onFrame: InputHandler?, onFailure: @escaping @Sendable () -> Void) throws
+    func start(playing: Bool, mode: AudioRouteMode, onFrame: InputHandler?, onFailure: @escaping @Sendable () -> Void) throws
     func play(_ wave: Data, meter: @escaping @MainActor (Double) -> Void) async throws
+    func setPlaybackPaused(_ paused: Bool)
     func stopPlayback()
     func stop(resetRoute: Bool)
 }

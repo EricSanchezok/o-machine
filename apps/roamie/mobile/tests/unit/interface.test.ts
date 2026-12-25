@@ -8,7 +8,47 @@ import test from 'node:test';
 import { URL } from 'node:url';
 import config from '../../app.config';
 import { palettes, size, typography } from '../../src/design/tokens';
-import { fileTypeLabel, formatBytes, selectLanguage, translator } from '../../src/i18n/locale';
+import { callLayout } from '../../src/features/voice/callLayout';
+import { formatBytes, selectLanguage, translator } from '../../src/i18n/locale';
+import { fileKind, fileTypeLabel } from '../../src/media/fileType';
+
+test('split calls prioritize the countdown and the latest reply, even with larger text', () => {
+  const full = callLayout(412, 668, 1);
+  assert.equal(full.captionCount, 2);
+  assert.equal(full.captionLines, 5);
+  for (const fontScale of [1, 1.35]) {
+    const pane = callLayout(412, 260, fontScale);
+    assert.equal(pane.captionCount, 1);
+    assert.ok(pane.captionLines >= 2);
+    assert.equal(pane.avatarSize, pane.idleAvatarSize);
+  }
+  const tiny = callLayout(360, 90, 1.5);
+  assert.equal(tiny.captionCount, 0);
+  assert.equal(tiny.avatarSize, 0);
+});
+
+test('the call layout never reserves a caption it cannot fit below the status', () => {
+  for (const width of [300, 411, 720]) {
+    for (const fontScale of [1, 1.35, 2]) {
+      const line = Math.ceil(typography.body.lineHeight * fontScale);
+      for (let height = 0; height <= 900; height += 4) {
+        const { avatarSize, idleAvatarSize, captionCount, captionLines, gap, inset } = callLayout(
+          width,
+          height,
+          fontScale,
+        );
+        assert.ok(avatarSize >= 0 && idleAvatarSize >= 0 && idleAvatarSize <= height);
+        assert.ok(avatarSize === 0 || avatarSize >= size.buttonFace);
+        assert.ok(idleAvatarSize === 0 || idleAvatarSize >= size.buttonFace);
+        if (!captionCount) continue;
+        assert.ok(captionLines >= 1);
+        const face = avatarSize ? avatarSize + gap : 0;
+        const captions = captionCount * (gap + captionLines * line);
+        assert.ok(inset * 2 + face + 2 * line + captions <= height);
+      }
+    }
+  }
+});
 
 test('chooses the same supported language as the system extensions', () => {
   const cases = readFileSync(new URL('../shared/languages.tsv', import.meta.url), 'utf8')
@@ -30,12 +70,6 @@ test('interpolates translated text and formats byte counts', () => {
   assert.equal(formatBytes(1_000, 'en'), '1 KB');
   assert.equal(formatBytes(2_703_360, 'zh-Hans'), '2.7 MB');
   assert.equal(formatBytes(0, 'en'), '0 B');
-});
-
-test('file labels stay readable and never expose raw MIME parameters', () => {
-  assert.equal(translator('zh-Hans')(fileTypeLabel('Text/Plain; charset=utf-8')), '文本文档');
-  assert.equal(translator('en')(fileTypeLabel('application/pdf')), 'PDF document');
-  assert.equal(translator('en')(fileTypeLabel('application/octet-stream; name=x')), 'File');
 });
 
 function luminance(hex: string) {
@@ -147,4 +181,40 @@ test('the privacy cover and conversation widget share the interface palette', ()
       assert.ok(colors.includes(`name="roamie_${role}_${theme}">${palettes[theme][role]}</color>`));
     }
   }
+});
+
+test('MIME parameters, case and wildcards agree with library photo membership', () => {
+  for (const mime of [' IMAGE/PNG ; charset=utf-8', 'image/svg+xml', ' image/heic', 'IMAGE/gif']) {
+    assert.equal(fileKind(mime), 'image');
+    assert.equal(fileTypeLabel(mime), 'fileImage');
+  }
+  for (const mime of ['image', 'image/', 'image/*;q=0.8', 'text/plain;name=image/jpeg']) {
+    assert.notEqual(fileKind(mime), 'image');
+  }
+});
+
+test('document types come from the MIME essence in both languages', () => {
+  const en = translator('en');
+  const zh = translator('zh-Hans');
+  for (const mime of [
+    ' Text/CSV ; charset=utf-8',
+    'text/tab-separated-values',
+    'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.oasis.opendocument.spreadsheet',
+    'application/vnd.apple.numbers',
+  ]) {
+    assert.equal(fileKind(mime), 'spreadsheet');
+    assert.equal(en(fileTypeLabel(mime)), 'Spreadsheet');
+    assert.equal(zh(fileTypeLabel(mime)), '电子表格');
+  }
+  assert.equal(en(fileTypeLabel('text/plain; name=sheet.csv')), 'Text document');
+  assert.equal(zh(fileTypeLabel('application/pdf; name=sheet.csv')), 'PDF 文档');
+  assert.equal(
+    en(fileTypeLabel('application/vnd.openxmlformats-officedocument.wordprocessingml.document')),
+    'Document',
+  );
+  assert.equal(zh(fileTypeLabel('application/vnd.ms-powerpoint')), '演示文稿');
+  assert.equal(en(fileTypeLabel('application/zip')), 'Archive');
+  assert.equal(en(fileTypeLabel('application/octet-stream; name=x')), 'File');
 });

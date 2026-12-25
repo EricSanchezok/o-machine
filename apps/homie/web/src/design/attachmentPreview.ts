@@ -1,15 +1,18 @@
+import { createContext } from 'react';
 import { toast } from 'sonner';
 import { create } from 'zustand';
 import { formatBridgeError, homieBridge, isTauriRuntime } from '@/bridge/client';
-import { resolveFileMeta } from '@/design/fileMeta';
+
+export const AttachmentSession = createContext<string | undefined>(undefined);
 
 export type AttachmentPreviewKind = 'text' | 'image';
 
 export interface AttachmentPreviewTarget {
+  session: string;
   blobId: string;
   name: string;
   mime: string;
-  presignedUrl?: string | null;
+  thumbnail?: string;
   kind: AttachmentPreviewKind;
 }
 
@@ -38,23 +41,25 @@ export function clearAttachmentSession(): void {
   useAttachmentPreviewStore.getState().closePreview();
 }
 
-/** Deduplicate one-shot media retries while keeping local grants from different sessions apart. */
-export function refreshPresignedBlobUrl(
+/** Let native check expiry before an original open. Only a known failed video URL needs renewal. */
+export function resolveMediaUrl(
+  session: string,
   blobId: string,
   src?: string | null,
 ): Promise<string | null> {
-  if (!isTauriRuntime() || !blobId) return Promise.resolve(null);
+  if (!isTauriRuntime() || !session || !blobId) return Promise.resolve(null);
   let previousLocalHandle: string | undefined;
   if (src?.startsWith('om-blob://') || src?.startsWith('http://om-blob.localhost/')) {
     previousLocalHandle = new URL(src).searchParams.get('handle') ?? undefined;
     if (!previousLocalHandle) return Promise.resolve(null);
   }
-  const key = `${blobId}:${previousLocalHandle ?? ''}`;
+  const forceRefresh = !!src;
+  const key = JSON.stringify([session, blobId, forceRefresh, previousLocalHandle]);
   const existing = inFlightRefreshes.get(key);
   if (existing) return existing;
 
   const request: Promise<string | null> = homieBridge
-    .presignBlob({ blobId, forceRefresh: true, previousLocalHandle })
+    .presignBlob({ session, blobId, forceRefresh, previousLocalHandle })
     .then((res) => (inFlightRefreshes.get(key) === request ? res.presignedUrl : null))
     .catch(() => null)
     .finally(() => {
@@ -64,22 +69,16 @@ export function refreshPresignedBlobUrl(
   return request;
 }
 
-/** Returns `true` when an attachment can render cleanly inside Homie's in-app document/code reader. */
-export function isTextPreviewableAttachment(name: string, mime?: string | null): boolean {
-  const { category } = resolveFileMeta(name, mime);
-  return (
-    category === 'markdown' || category === 'csv' || category === 'code' || category === 'text'
-  );
-}
-
 /** Downloads a server blob directly into the user's configured download folder with a Finder reveal action. */
 export async function triggerAttachmentDownload(input: {
+  session: string;
   blobId: string;
   name?: string | null;
   mime?: string | null;
 }): Promise<boolean> {
   try {
     const out = await homieBridge.downloadBlob({
+      session: input.session,
       blobId: input.blobId,
       suggestedName: input.name ?? null,
       mime: input.mime ?? null,
@@ -103,12 +102,14 @@ export async function triggerAttachmentDownload(input: {
 
 /** Materializes a server blob in Homie's cache and opens it with the OS default application. */
 export async function triggerAttachmentNativeOpen(input: {
+  session: string;
   blobId: string;
   name?: string | null;
   mime?: string | null;
 }): Promise<boolean> {
   try {
     await homieBridge.openBlobNative({
+      session: input.session,
       blobId: input.blobId,
       suggestedName: input.name ?? null,
       mime: input.mime ?? null,

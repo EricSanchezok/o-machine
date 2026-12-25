@@ -1,14 +1,20 @@
 import { AnimatePresence, motion } from 'motion/react';
-import { type FormEvent, useCallback, useEffect, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { ChatMessage, ChatPart } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
-import { ChatIcon, CloseIcon, SearchIcon } from '@/design/icons';
+import { ChatIcon, CloseIcon, FolderOpenIcon, SearchIcon } from '@/design/icons';
 import { SPRING_FLUID } from '@/design/motion';
 import { IconButton, Input } from '@/design/primitives';
+import { AnswerDestination, type ReplyEditor } from '@/features/answers/MessageAnswer';
 import { ChatComposer } from '@/features/chat/ChatComposer';
-import { type ChatReplyTarget, MessageStream } from '@/features/chat/MessageStream';
+import { AttachmentLibrary } from '@/features/chat/library/AttachmentLibrary';
+import {
+  type ChatReplyTarget,
+  MessageStream,
+  type MessageStreamHandle,
+} from '@/features/chat/MessageStream';
 import { MachineConnectForm } from '@/features/machines/MachineConnectForm';
 
 function messagePreviewText(msg: ChatMessage): string {
@@ -21,13 +27,24 @@ function messagePreviewText(msg: ChatMessage): string {
 
 export function ChatView() {
   const hydrated = useHomieStore((s) => s.hydrated);
-  const panelOpen = useHomieStore((s) => s.panelOpen);
+  const panelFrontmost = useHomieStore((s) => s.panelFrontmost);
   const connection = useHomieStore((s) => s.machine.connection);
   const activeMachine = useHomieStore((s) => s.machine.activeMachine);
+  const session = useHomieStore((s) => s.machine.session);
+  const editor = useRef<ReplyEditor>(null);
+  const destination = useMemo(() => ({ thread: 'main', editor }), []);
   const msgCount = useHomieStore((s) => s.chat.messages.length);
   const unreadCount = useHomieStore((s) => s.avatar.unreadCount);
   const dismissAvatarBubble = useHomieStore((s) => s.dismissAvatarBubble);
 
+  const canBrowse = useHomieStore(
+    (s) =>
+      s.machine.session !== undefined &&
+      s.machine.connection === 'connected' &&
+      s.machine.machines.some((m) => m.active && m.planes.control),
+  );
+  const stream = useRef<MessageStreamHandle>(null);
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [matches, setMatches] = useState<ChatMessage[] | null>(null);
@@ -41,26 +58,32 @@ export function ChatView() {
     setQuery('');
     setMatches(null);
     setReplyTarget(null);
+    setLibraryOpen(false);
   }, [activeMachine]);
+
+  useEffect(() => {
+    if (!canBrowse) setLibraryOpen(false);
+  }, [canBrowse]);
 
   // Clear pending Pet unread indicator ONLY when Panel is actually focused and viewing Chat.
   useEffect(() => {
-    if (panelOpen && unreadCount > 0 && document.hasFocus()) {
+    if (panelFrontmost && unreadCount > 0 && document.hasFocus()) {
       void dismissAvatarBubble();
     }
     function handleWindowFocus() {
       const state = useHomieStore.getState();
-      if (state.panelOpen && state.avatar.unreadCount > 0) {
+      if (state.panelFrontmost && state.avatar.unreadCount > 0) {
         void state.dismissAvatarBubble();
       }
     }
     window.addEventListener('focus', handleWindowFocus);
     return () => window.removeEventListener('focus', handleWindowFocus);
-  }, [panelOpen, unreadCount, dismissAvatarBubble]);
+  }, [panelFrontmost, unreadCount, dismissAvatarBubble]);
 
   // Bind Cmd/Ctrl+F inside Chat to open borderless inline timeline search.
   // Listen in capture phase so Escape consumes the keystroke before PanelSurface's hide handler.
   useEffect(() => {
+    if (libraryOpen) return;
     function onKeyDown(ev: KeyboardEvent) {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'f') {
         ev.preventDefault();
@@ -75,7 +98,7 @@ export function ChatView() {
     }
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [searchOpen]);
+  }, [searchOpen, libraryOpen]);
 
   const handleClearReply = useCallback(() => setReplyTarget(null), []);
 
@@ -143,6 +166,15 @@ export function ChatView() {
                   className="h-8 rounded-pill pl-8 text-xs"
                 />
               </div>
+              {canBrowse && (
+                <IconButton
+                  label="搜索资料空间"
+                  tooltipSide="bottom"
+                  onClick={() => setLibraryOpen(true)}
+                >
+                  <FolderOpenIcon className="size-4" />
+                </IconButton>
+              )}
               <IconButton
                 label="关闭搜索"
                 tooltipSide="bottom"
@@ -173,8 +205,23 @@ export function ChatView() {
         ) : null}
       </AnimatePresence>
 
-      <MessageStream onReply={setReplyTarget} />
-      <ChatComposer replyTarget={replyTarget} onClearReplyTarget={handleClearReply} />
+      <AnswerDestination value={destination}>
+        <MessageStream ref={stream} onReply={setReplyTarget} />
+      </AnswerDestination>
+      <ChatComposer
+        ref={editor}
+        replyTarget={replyTarget}
+        onClearReplyTarget={handleClearReply}
+        onOpenLibrary={canBrowse ? () => setLibraryOpen(true) : undefined}
+      />
+      {libraryOpen && session && canBrowse && (
+        <AttachmentLibrary
+          key={session}
+          session={session}
+          close={() => setLibraryOpen(false)}
+          locate={(eventId) => stream.current?.locate(eventId) ?? false}
+        />
+      )}
     </div>
   );
 }

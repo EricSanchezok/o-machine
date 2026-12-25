@@ -1,5 +1,6 @@
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { BlobReadTextOutput } from '@/bridge/generated';
 import {
@@ -8,12 +9,13 @@ import {
   triggerAttachmentNativeOpen,
   useAttachmentPreviewStore,
 } from '@/design/attachmentPreview';
+import { BlobPhoto } from '@/design/BlobPhoto';
 import { useCopyFeedback } from '@/design/clipboard';
 import { resolveFileMeta } from '@/design/fileMeta';
 import { formatBytes } from '@/design/format';
 import { CheckIcon, CloseIcon, CopyIcon, ExportIcon, ExternalLinkIcon } from '@/design/icons';
 import { Markdown } from '@/design/Markdown';
-import { ResilientBlobImage } from '@/design/MessageAttachments';
+import { OriginalMedia } from '@/design/OriginalMedia';
 import { Button, Dialog, IconButton, SegmentedTabs, Skeleton } from '@/design/primitives';
 
 type DocumentViewMode = 'rendered' | 'source';
@@ -144,18 +146,6 @@ function parseDelimitedTable(raw: string, delimiter: ',' | '\t'): ParsedDelimite
   };
 }
 
-function isJsonAttachment(name: string, mime: string): boolean {
-  const lowerName = name.toLowerCase();
-  const baseMime = mime.split(';')[0]?.trim().toLowerCase() ?? '';
-  return lowerName.endsWith('.json') || baseMime === 'application/json';
-}
-
-function isTsvAttachment(name: string, mime: string): boolean {
-  const lowerName = name.toLowerCase();
-  const baseMime = mime.split(';')[0]?.trim().toLowerCase() ?? '';
-  return lowerName.endsWith('.tsv') || baseMime === 'text/tab-separated-values';
-}
-
 function countTextLines(text: string): number {
   if (!text) return 0;
   let lines = 1;
@@ -181,7 +171,7 @@ function TextPreviewSheet({
   onClose: () => void;
 }) {
   const meta = resolveFileMeta(target.name, target.mime);
-  const supportsModeToggle = meta.category === 'markdown' || meta.category === 'csv';
+  const supportsModeToggle = meta.kind === 'markdown' || meta.kind === 'csv';
   const [viewMode, setViewMode] = useState<DocumentViewMode>('rendered');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -200,7 +190,7 @@ function TextPreviewSheet({
     setViewMode('rendered');
 
     void homieBridge
-      .readBlobText({ blobId: target.blobId, maxBytes: null })
+      .readBlobText({ session: target.session, blobId: target.blobId, maxBytes: null })
       .then((res) => {
         if (!cancelled) {
           setData(res);
@@ -217,7 +207,7 @@ function TextPreviewSheet({
     return () => {
       cancelled = true;
     };
-  }, [target.blobId, reloadTick]);
+  }, [target.session, target.blobId, reloadTick]);
 
   const previewBytes = useMemo(
     () => (data ? new TextEncoder().encode(data.text).byteLength : 0),
@@ -227,17 +217,17 @@ function TextPreviewSheet({
 
   const formattedSource = useMemo(() => {
     if (!data) return '';
-    if (!data.truncated && !tooLargeForRichRender && isJsonAttachment(target.name, target.mime)) {
+    if (!data.truncated && !tooLargeForRichRender && meta.format === 'json') {
       return formatPrettyJson(data.text);
     }
     return data.text;
-  }, [data, target.mime, target.name, tooLargeForRichRender]);
+  }, [data, meta.format, tooLargeForRichRender]);
 
   const parsedTable = useMemo(() => {
-    if (!data || meta.category !== 'csv') return null;
-    const delimiter = isTsvAttachment(target.name, target.mime) ? '\t' : ',';
+    if (!data || meta.kind !== 'csv') return null;
+    const delimiter = meta.format === 'tsv' ? '\t' : ',';
     return parseDelimitedTable(data.text, delimiter);
-  }, [data, meta.category, target.mime, target.name]);
+  }, [data, meta.kind, meta.format]);
 
   const subtitle = useMemo(() => {
     if (!data) return meta.extLabel;
@@ -256,27 +246,29 @@ function TextPreviewSheet({
     if (downloading) return;
     setDownloading(true);
     await triggerAttachmentDownload({
+      session: target.session,
       blobId: target.blobId,
       name: target.name,
       mime: target.mime,
     });
     setDownloading(false);
-  }, [downloading, target.blobId, target.mime, target.name]);
+  }, [downloading, target.session, target.blobId, target.mime, target.name]);
 
   const handleOpenNative = useCallback(async () => {
     if (openingNative) return;
     setOpeningNative(true);
     await triggerAttachmentNativeOpen({
+      session: target.session,
       blobId: target.blobId,
       name: target.name,
       mime: target.mime,
     });
     setOpeningNative(false);
-  }, [openingNative, target.blobId, target.mime, target.name]);
+  }, [openingNative, target.session, target.blobId, target.mime, target.name]);
 
   const modeOptions = useMemo(
     () =>
-      meta.category === 'csv'
+      meta.kind === 'csv'
         ? ([
             { value: 'rendered', label: '表格' },
             { value: 'source', label: '源码' },
@@ -285,7 +277,7 @@ function TextPreviewSheet({
             { value: 'rendered', label: '预览' },
             { value: 'source', label: '源码' },
           ] as const),
-    [meta.category],
+    [meta.kind],
   );
 
   const headerExtra = (
@@ -364,7 +356,7 @@ function TextPreviewSheet({
             </Button>
           </div>
         </div>
-      ) : data && meta.category === 'markdown' && viewMode === 'rendered' ? (
+      ) : data && meta.kind === 'markdown' && viewMode === 'rendered' ? (
         tooLargeForRichRender ? (
           <div className="space-y-2.5">
             <p className="rounded-sm bg-wash px-3 py-2 text-2xs text-secondary">
@@ -378,7 +370,7 @@ function TextPreviewSheet({
         ) : (
           <Markdown>{data.text}</Markdown>
         )
-      ) : data && meta.category === 'csv' && viewMode === 'rendered' && parsedTable ? (
+      ) : data && meta.kind === 'csv' && viewMode === 'rendered' && parsedTable ? (
         <div className="space-y-2.5">
           {parsedTable.headers.length === 0 ? (
             <p className="text-xs text-muted">空表格文件</p>
@@ -436,30 +428,38 @@ function ImageLightbox({
   target: AttachmentPreviewTarget;
   onClose: () => void;
 }) {
+  const [rendition, setRendition] = useState<'preview' | 'original' | 'unavailable'>('preview');
   const [downloading, setDownloading] = useState(false);
   const [openingNative, setOpeningNative] = useState(false);
+
+  const restorePreview = useCallback(() => {
+    setRendition('unavailable');
+    toast.info('原图暂时无法显示，已切回预览');
+  }, []);
 
   const handleDownload = useCallback(async () => {
     if (downloading) return;
     setDownloading(true);
     await triggerAttachmentDownload({
+      session: target.session,
       blobId: target.blobId,
       name: target.name,
       mime: target.mime,
     });
     setDownloading(false);
-  }, [downloading, target.blobId, target.mime, target.name]);
+  }, [downloading, target.session, target.blobId, target.mime, target.name]);
 
   const handleOpenNative = useCallback(async () => {
     if (openingNative) return;
     setOpeningNative(true);
     await triggerAttachmentNativeOpen({
+      session: target.session,
       blobId: target.blobId,
       name: target.name,
       mime: target.mime,
     });
     setOpeningNative(false);
-  }, [openingNative, target.blobId, target.mime, target.name]);
+  }, [openingNative, target.session, target.blobId, target.mime, target.name]);
 
   return (
     <BaseDialog.Root
@@ -476,6 +476,11 @@ function ImageLightbox({
               {target.name}
             </BaseDialog.Title>
             <div className="flex items-center gap-1">
+              {rendition === 'preview' && (
+                <Button size="sm" variant="ghost" onClick={() => setRendition('original')}>
+                  原图
+                </Button>
+              )}
               <Button
                 size="sm"
                 variant="ghost"
@@ -500,19 +505,25 @@ function ImageLightbox({
             </div>
           </div>
 
-          <div className="flex min-h-0 flex-1 items-center justify-center">
-            <ResilientBlobImage
-              blobId={target.blobId}
-              initialSrc={target.presignedUrl}
-              alt={target.name}
-              loading="eager"
-              className="pointer-events-auto max-h-[calc(100vh-120px)] max-w-[calc(100vw-64px)] rounded-md object-contain shadow-popover"
-              fallback={
-                <div className="pointer-events-auto rounded-md bg-elevated px-6 py-4 text-xs text-muted shadow-popover">
-                  图片预览暂不可用，请点击上方「系统打开」或「下载」查看
-                </div>
-              }
-            />
+          <div className="pointer-events-auto relative flex min-h-0 w-full flex-1 items-center justify-center">
+            {rendition === 'original' ? (
+              <OriginalMedia
+                session={target.session}
+                blobId={target.blobId}
+                name={target.name}
+                kind="image"
+                onUnavailable={restorePreview}
+                className="max-h-full max-w-full rounded-md object-contain shadow-popover"
+              />
+            ) : (
+              <BlobPhoto
+                session={target.session}
+                blobId={target.blobId}
+                name={target.name}
+                thumbnail={target.thumbnail}
+                size="viewer"
+              />
+            )}
           </div>
         </BaseDialog.Popup>
       </BaseDialog.Portal>
@@ -530,7 +541,7 @@ export default function AttachmentPreviewHost() {
 
   if (!active) return null;
   if (active.kind === 'image') {
-    return <ImageLightbox target={active} onClose={closePreview} />;
+    return <ImageLightbox key={active.blobId} target={active} onClose={closePreview} />;
   }
   return <TextPreviewSheet target={active} onClose={closePreview} />;
 }

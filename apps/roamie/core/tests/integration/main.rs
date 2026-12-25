@@ -5,7 +5,6 @@
 //! Real in-process `GatewayServer` integration test harness for `o-machine-roamie-core`.
 
 mod bots_and_voice;
-mod chat_and_outbox;
 mod harness;
 mod local_storage;
 mod notifications;

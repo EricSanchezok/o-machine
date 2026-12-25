@@ -1,4 +1,5 @@
 <resources>
     <string name="roamie_activity_channel">New activity</string>
     <string name="roamie_activity_body">New activity in Roamie</string>
+    <string name="roamie_verification_body">Tap to finish turning on notifications</string>
 </resources>

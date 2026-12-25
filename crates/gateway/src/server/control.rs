@@ -124,7 +124,12 @@ pub(super) async fn handle_control(
     let resp = state
         .kernel
         .gateway()
-        .handle_control(&token, req, &req_cancel)
+        .handle_control_with_formats(
+            &token,
+            req,
+            super::presentation_formats(&headers),
+            &req_cancel,
+        )
         .await;
     let mut http_resp = Json(resp).into_response();
     http_resp

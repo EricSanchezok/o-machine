@@ -25,6 +25,7 @@ export function NotificationSettings({ home, back }: { home: ActiveHome; back: (
   const { generation } = home.session;
   const { directory, loading, error, refresh, save } = useNotifications(generation);
   const { run, busy } = useCommand();
+  const options = directory && notificationOptions(directory);
   const preferences = directory?.device.preferences;
   const disabled = loading || busy || directory?.offline;
   const bots = botDisplayNames(home.bots, {
@@ -50,9 +51,10 @@ export function NotificationSettings({ home, back }: { home: ActiveHome; back: (
         <Action label={t('retry')} onPress={refresh} />
       ) : (
         directory &&
+        options &&
         preferences && (
           <>
-            {notificationOptions(directory).registered && (
+            {options.registered && (
               <>
                 <Group>
                   <ToggleRow
@@ -95,6 +97,7 @@ export function NotificationSettings({ home, back }: { home: ActiveHome; back: (
             )}
             <NotificationRegistration
               directory={directory}
+              options={options}
               generation={generation}
               machine={home.machine.label}
               refresh={refresh}

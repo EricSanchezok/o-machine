@@ -8,6 +8,7 @@ use std::error::Error;
 
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
+mod attachment;
 mod capability;
 mod ecosystem;
 mod event;
@@ -16,6 +17,7 @@ mod id;
 mod identity;
 mod oracle;
 mod policy;
+mod presentation;
 mod skill;
 mod time;
 mod transport;

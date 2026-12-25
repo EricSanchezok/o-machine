@@ -24,7 +24,7 @@ pub enum BlobUploadStage {
     Preparing,
     /// Streaming payload bytes to `POST /v1/blobs` (with real chunked `progress` in `0.0..=1.0`).
     Uploading,
-    /// Uploaded and presigned on the active server; ready for instant message dispatch.
+    /// Uploaded or verified from history on the active server and ready for dispatch.
     Ready,
     /// Validation, compression, or network upload failed; user may retry or remove.
     Failed,
@@ -36,7 +36,7 @@ pub enum BlobUploadStage {
 pub struct BlobUploadItem {
     /// Stable monotonic client staging identifier (`upl_<seq>`).
     pub upload_id: String,
-    /// Original approved local filesystem path (for per-composer deduplication and retry).
+    /// Approved local path for retry. Empty for a ready conversation reference.
     pub local_path: String,
     /// Human-readable display filename (extension synced when transcoded, e.g. `.png` -> `.jpg`).
     pub name: String,
@@ -54,9 +54,13 @@ pub struct BlobUploadItem {
     /// Final uploaded payload size in bytes after optional compression (`None` before upload starts).
     #[ts(type = "number | null")]
     pub uploaded_bytes: Option<u64>,
+    /// The session that verified this ready blob. Omitted before readiness and on invalidation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Content-addressed server blob ID once uploaded (`None` until `ready`).
     pub blob_id: Option<String>,
-    /// Short-lived inline presigned URL once uploaded (powers instant chip thumbnail & optimistic bubble).
+    /// Optional short-lived original for the optimistic message. Thumbnails use blob preview.
     pub presigned_url: Option<String>,
     /// Concise user-facing failure reason when `stage == Failed`.
     pub error: Option<String>,
@@ -74,6 +78,7 @@ impl fmt::Debug for BlobUploadItem {
             .field("progress", &self.progress)
             .field("original_bytes", &self.original_bytes)
             .field("uploaded_bytes", &self.uploaded_bytes)
+            .field("session", &self.session)
             .field("blob_id", &self.blob_id)
             .field(
                 "presigned_url",
@@ -88,6 +93,10 @@ impl fmt::Debug for BlobUploadItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobStageUploadsInput {
+    /// Active session when the files were selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Approved local file paths picked via native dialog or dropped onto a Homie window.
     pub paths: Vec<String>,
 }
@@ -96,6 +105,10 @@ pub struct BlobStageUploadsInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobReadTextInput {
+    /// Select the same authenticated session as the source library page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Content-addressed blob identifier (`sha256:...`).
     pub blob_id: String,
     /// Optional maximum byte cap (clamped to `1..=MAX_BLOB_TEXT_PREVIEW_BYTES`).
@@ -122,6 +135,10 @@ pub struct BlobReadTextOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobDownloadInput {
+    /// Bind a library action to the session which supplied the selected file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Content-addressed blob identifier (`sha256:...`).
     pub blob_id: String,
     /// Optional original filename hint from message metadata.
@@ -147,6 +164,10 @@ pub struct BlobDownloadOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobOpenNativeInput {
+    /// Bind a library action to the session which supplied the selected file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Content-addressed blob identifier (`sha256:...`).
     pub blob_id: String,
     /// Optional original filename hint so macOS/OS selects the right default application.
@@ -167,6 +188,10 @@ pub struct BlobOpenNativeOutput {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobPresignInput {
+    /// Reject a delayed refresh if the displayed session has since been replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session: Option<String>,
     /// Content-addressed `BlobId` (`sha256:...`).
     pub blob_id: String,
     /// When `true`, bypasses any in-memory cached ticket and mints a fresh presigned URL from `oms`.
@@ -208,4 +233,20 @@ impl fmt::Debug for BlobPresignOutput {
             .field("expires_at_ms", &self.expires_at_ms)
             .finish()
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewSize {
+    Thumbnail,
+    Viewer,
+}
+
+/// The `WebView` receives an opaque, short-lived URL scoped to one rendition.
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BlobPreviewInput {
+    pub session: String,
+    pub blob_id: String,
+    pub size: PreviewSize,
 }

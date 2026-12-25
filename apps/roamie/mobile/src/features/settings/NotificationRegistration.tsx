@@ -5,7 +5,11 @@
 import Check from 'lucide-react-native/icons/check';
 import { useState } from 'react';
 import { native } from '../../bridge/client';
-import { type NotificationDirectory, notificationOptions } from '../../bridge/notifications';
+import {
+  type NotificationDirectory,
+  type NotificationOptions,
+  notificationOptions,
+} from '../../bridge/notifications';
 import { useCommand } from '../../bridge/operations';
 import { Action, Row } from '../../design/primitives/Action';
 import { useDialog } from '../../design/primitives/Dialog';
@@ -31,12 +35,14 @@ function channelName(id: string) {
 
 export function NotificationRegistration({
   directory,
+  options,
   generation,
   machine,
   refresh,
   loading,
 }: {
   directory: NotificationDirectory;
+  options?: NotificationOptions;
   generation: string;
   machine: string;
   refresh: () => void;
@@ -53,13 +59,14 @@ export function NotificationRegistration({
     bound,
     channels,
     registered,
+    needsSettings,
     pending,
     unavailable,
     message,
-  } = notificationOptions(directory);
+  } = options ?? notificationOptions(directory);
   const [selectedNamespace, setSelectedNamespace] = useState<string>();
   const [selectedChannel, setSelectedChannel] = useState<string | null>();
-  const { device, permitted, transport } = directory;
+  const { device } = directory;
   const namespace =
     lockedNamespace ?? (brokers.length === 1 ? brokers[0].namespace : selectedNamespace);
   const distributor =
@@ -91,7 +98,7 @@ export function NotificationRegistration({
   }
   return (
     <>
-      {(bound || unavailable) && (
+      {(bound || unavailable || needsSettings) && (
         <Text accessibilityLiveRegion="polite" variant="action" tone={registered ? 'live' : 'ink'}>
           {t(message)}
         </Text>
@@ -155,7 +162,7 @@ export function NotificationRegistration({
           )}
         </Group>
       )}
-      {(!registered || transport === 'failed') && !unavailable && !pending && (
+      {!registered && !needsSettings && !unavailable && !pending && (
         <>
           <Text variant="detail" tone="secondary">
             {t('notificationPrivacy')}
@@ -179,8 +186,19 @@ export function NotificationRegistration({
           />
         </>
       )}
-      {!permitted && (!unavailable || bound) && (
-        <Action label={t('openSettings')} onPress={() => native.openSettings()} />
+      {needsSettings && (!unavailable || (bound && directory.offline)) && (
+        <>
+          {!!unavailable && (
+            <Text variant="detail" tone="secondary">
+              {t('notificationPermission')}
+            </Text>
+          )}
+          <Action
+            tone="primary"
+            label={t('openSettings')}
+            onPress={() => native.openNotificationSettings()}
+          />
+        </>
       )}
       {bound && (
         <Action tone="danger" label={t('notificationDisable')} onPress={turnOff} disabled={busy} />

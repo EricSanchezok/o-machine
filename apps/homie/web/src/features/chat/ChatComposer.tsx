@@ -2,44 +2,61 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   type FormEvent,
   type KeyboardEvent,
+  type Ref,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useMemo,
   useRef,
   useState,
 } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
-import { useHomieStore } from '@/bridge/store';
-import { cn } from '@/design/cn';
-import { ArrowUpIcon, CloseIcon, PlusIcon, ReplyIcon, StopIcon, UrgentIcon } from '@/design/icons';
 import {
-  ComposerAttachmentStrip,
+  CHAT_DRAFT,
+  EMPTY_UPLOAD_IDS,
   evaluateStagedAttachments,
   resolveStagedUploads,
-} from '@/design/MessageAttachments';
+} from '@/bridge/draftUploads';
+import { useHomieStore } from '@/bridge/store';
+import { cn } from '@/design/cn';
+import {
+  ArrowUpIcon,
+  CloseIcon,
+  FolderOpenIcon,
+  PlusIcon,
+  ReplyIcon,
+  StopIcon,
+  UrgentIcon,
+} from '@/design/icons';
+import { ComposerAttachmentStrip } from '@/design/MessageAttachments';
 import { SPRING_FLUID, SPRING_SNAPPY } from '@/design/motion';
 import { IconButton } from '@/design/primitives';
 import { useTypingSignal } from '@/design/useTypingSignal';
+import type { ReplyEditor } from '@/features/answers/MessageAnswer';
 import type { ChatReplyTarget } from '@/features/chat/MessageStream';
 
 export interface ChatComposerProps {
+  ref?: Ref<ReplyEditor>;
   replyTarget: ChatReplyTarget | null;
+  onOpenLibrary?: () => void;
   onClearReplyTarget: () => void;
 }
 
-export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerProps) {
+export function ChatComposer({
+  ref,
+  replyTarget,
+  onOpenLibrary,
+  onClearReplyTarget,
+}: ChatComposerProps) {
   const sendMessage = useHomieStore((s) => s.sendMessage);
   const cancelTurn = useHomieStore((s) => s.cancelTurn);
   const interactAvatar = useHomieStore((s) => s.interactAvatar);
-  const stageBlobUploads = useHomieStore((s) => s.stageBlobUploads);
+  const stageDraftFiles = useHomieStore((s) => s.stageDraftFiles);
   const cancelBlobUpload = useHomieStore((s) => s.cancelBlobUpload);
   const retryBlobUpload = useHomieStore((s) => s.retryBlobUpload);
   const blobUploads = useHomieStore((s) => s.blobUploads);
-  const uploadIds = useHomieStore((s) => s.chatDraftUploadIds);
-  const addChatDraftUploadIds = useHomieStore((s) => s.addChatDraftUploadIds);
-  const removeChatDraftUploadId = useHomieStore((s) => s.removeChatDraftUploadId);
-  const clearChatDraftUploadIds = useHomieStore((s) => s.clearChatDraftUploadIds);
+  const uploadIds = useHomieStore((s) => s.draftUploadIds[CHAT_DRAFT] ?? EMPTY_UPLOAD_IDS);
   const activeCount = useHomieStore((s) => s.chat.activity.activeCount);
   const connection = useHomieStore((s) => s.machine.connection);
 
@@ -62,29 +79,15 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
     [stagedItems, uploadIds.length],
   );
 
-  const stageIncomingPaths = useCallback(
-    async (paths: string[]) => {
-      if (paths.length === 0) return;
-      const storeState = useHomieStore.getState();
-      const existingPaths = new Set(
-        resolveStagedUploads(storeState.chatDraftUploadIds, storeState.blobUploads).map(
-          (it) => it.localPath,
-        ),
-      );
-      const fresh = Array.from(
-        new Set(paths.map((p) => p.trim()).filter((p) => p.length > 0 && !existingPaths.has(p))),
-      );
-      if (fresh.length === 0) return;
+  const addFiles = useCallback(
+    async (paths?: string[]) => {
       try {
-        const created = await stageBlobUploads(fresh);
-        if (created.length > 0) {
-          addChatDraftUploadIds(created.map((it) => it.uploadId));
-        }
+        await stageDraftFiles(CHAT_DRAFT, paths);
       } catch (err) {
         toast.error(formatBridgeError(err));
       }
     },
-    [addChatDraftUploadIds, stageBlobUploads],
+    [stageDraftFiles],
   );
 
   const handleTypingChange = useCallback(
@@ -109,7 +112,7 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
     void homieBridge
       .onFileDrop(
         (paths) => {
-          void stageIncomingPaths(paths);
+          void addFiles(paths);
         },
         (hovering) => setDragHover(hovering),
       )
@@ -124,30 +127,30 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
       disposed = true;
       cleanup?.();
     };
-  }, [stageIncomingPaths]);
+  }, [addFiles]);
 
   // Auto-grow textarea cleanly up to 5 lines.
-  const adjustHeight = () => {
+  const adjustHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
-  };
-
-  async function handlePickFiles() {
-    try {
-      const picked = await homieBridge.pickFiles();
-      if (picked.length > 0) {
-        await stageIncomingPaths(picked);
-      }
-    } catch (err) {
-      toast.error(formatBridgeError(err));
-    }
-  }
+  }, []);
+  useImperativeHandle(
+    ref,
+    () => ({
+      append(message: string) {
+        if (sending) return;
+        setDraft((previous) => (previous ? `${previous}\n${message}` : message));
+        textareaRef.current?.focus();
+        requestAnimationFrame(adjustHeight);
+      },
+    }),
+    [adjustHeight, sending],
+  );
 
   function handleRemoveUpload(uploadId: string) {
-    removeChatDraftUploadId(uploadId);
-    void cancelBlobUpload(uploadId);
+    void cancelBlobUpload(uploadId).catch((err) => toast.error(formatBridgeError(err)));
   }
 
   function handleRetryUpload(uploadId: string) {
@@ -167,7 +170,6 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
         replyTo: replyTarget?.eventId ?? null,
       });
       setDraft('');
-      clearChatDraftUploadIds();
       setUrgent(false);
       onClearReplyTarget();
       requestAnimationFrame(() => {
@@ -265,11 +267,22 @@ export function ChatComposer({ replyTarget, onClearReplyTarget }: ChatComposerPr
           label="添加文件"
           tooltipSide="top"
           disabled={disabled}
-          onClick={() => void handlePickFiles()}
+          onClick={() => void addFiles()}
           className="h-8 w-8"
         >
           <PlusIcon className="h-4 w-4" />
         </IconButton>
+        {onOpenLibrary && (
+          <IconButton
+            label="资料空间"
+            tooltipSide="top"
+            disabled={disabled}
+            onClick={onOpenLibrary}
+            className="h-8 w-8"
+          >
+            <FolderOpenIcon className="h-4 w-4" />
+          </IconButton>
+        )}
 
         <textarea
           ref={textareaRef}

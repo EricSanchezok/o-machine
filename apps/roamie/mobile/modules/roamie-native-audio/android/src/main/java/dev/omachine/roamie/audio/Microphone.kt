@@ -11,6 +11,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.os.Process
 import kotlin.concurrent.thread
 
@@ -28,6 +29,7 @@ class Microphone private constructor(
         val frame = input.samples
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            var frames = 0
             while (active) {
                 var position = 0
                 while (position < frame.size && active) {
@@ -39,6 +41,13 @@ class Microphone private constructor(
                     position += count
                 }
                 if (!active) break
+                // A competing recorder can receive exclusive input while our reads
+                // keep returning zeros. Do not leave an apparently live call hanging.
+                if (Build.VERSION.SDK_INT >= 29 && ++frames % 25 == 0 &&
+                    recorder.activeRecordingConfiguration?.isClientSilenced == true) {
+                    if (active) onFailure()
+                    break
+                }
                 if (!onFrame(input.encoded(), echoControlled)) break
             }
         } catch (_: Exception) {
@@ -82,7 +91,11 @@ class Microphone private constructor(
         }
 
         @SuppressLint("MissingPermission")
-        fun start(onFrame: (ByteArray, Boolean) -> Boolean, onFailure: () -> Unit): Microphone {
+        fun start(
+            canStart: () -> Boolean,
+            onFrame: (ByteArray, Boolean) -> Boolean,
+            onFailure: () -> Unit,
+        ): Microphone? {
             val minimum = AudioRecord.getMinBufferSize(INPUT_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             check(minimum > 0)
             val recorder = AudioRecord.Builder()
@@ -102,6 +115,11 @@ class Microphone private constructor(
                     runCatching { NoiseSuppressor.create(id) }.getOrNull()?.let(effects::add)
                 }
                 effects.forEach { runCatching { it.enabled = true } }
+                // Device construction and effects can block while a caller cancels.
+                if (!canStart()) {
+                    releaseHardware(recorder, effects)
+                    return null
+                }
                 recorder.startRecording()
                 check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
                 return Microphone(recorder, effects, onFrame, onFailure).also { it.reader.start() }

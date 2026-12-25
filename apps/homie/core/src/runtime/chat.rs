@@ -27,9 +27,6 @@ use crate::runtime::HomieRuntime;
 use crate::runtime::reducer::ForegroundActivity;
 use crate::runtime::session::spawn_blob_hydration;
 
-// Preserve the original public imports for clients of the chat module.
-pub use super::blob::{DEFAULT_PRESIGN_TTL_SECS, resolve_presigned_url};
-
 const DEFAULT_HISTORY_LIMIT: usize = 50;
 const DEFAULT_SEARCH_LIMIT: usize = 25;
 
@@ -108,6 +105,15 @@ pub struct ChatState {
     has_more_history: bool,
     last_seen_event_id: u64,
     presign_cache: HashMap<String, CachedPresign>,
+}
+
+/// Only a page reaching the oldest loaded event can update backward pagination.
+/// A tail refresh may have more pages even when the user has read to the start.
+pub(super) fn page_reaches_oldest(events: &[Event], oldest_loaded: Option<u64>) -> bool {
+    match (events.first(), oldest_loaded) {
+        (Some(first), Some(oldest)) => first.id <= oldest,
+        _ => true,
+    }
 }
 
 impl ChatState {
@@ -234,13 +240,15 @@ impl ChatState {
         events: &[Event],
         update_has_more: Option<bool>,
     ) -> Vec<BlobId> {
+        if let Some(has_more) = update_has_more
+            && page_reaches_oldest(events, self.committed.keys().next().copied())
+        {
+            self.has_more_history = has_more;
+        }
         let mut uncached_blobs = Vec::new();
         for event in events {
             let needed = self.ingest_event(event);
             uncached_blobs.extend(needed);
-        }
-        if let Some(has_more) = update_has_more {
-            self.has_more_history = has_more;
         }
         dedup_blob_ids(uncached_blobs)
     }
@@ -650,21 +658,20 @@ impl ChatState {
         let raw = target_msg.parts.iter().find_map(|part| match part {
             ChatPart::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
             ChatPart::Attachment { name, .. } => name.as_deref().or(Some("[附件]")),
-            ChatPart::Text { .. } => None,
+            ChatPart::Text { .. } | ChatPart::Presentation { .. } => None,
         })?;
         let compact = single_line_preview(raw, MAX_REPLY_PREVIEW_CHARS);
         (!compact.is_empty()).then_some(compact)
     }
 
-    pub(super) fn clear_local_attachment_urls(&mut self) {
-        self.presign_cache
-            .retain(|_, entry| !super::blob::is_local_attachment_url(&entry.url));
+    pub(super) fn clear_attachment_urls(&mut self) {
+        self.presign_cache.clear();
         for message in self
             .committed
             .values_mut()
             .chain(self.pending.iter_mut().map(|p| &mut p.message))
         {
-            super::blob::clear_local_attachment_urls(&mut message.parts);
+            super::blob::clear_attachment_urls(&mut message.parts);
         }
     }
 
@@ -739,6 +746,13 @@ impl ChatState {
                         name: name.clone(),
                         presigned_url: cached_url,
                     });
+                }
+                Part::Data { kind, .. } if kind == proto::presentation::PRESENTATION_KIND => {
+                    if let Some(document_id) = om_ext_ui::contract::document_id(part) {
+                        parts.push(ChatPart::Presentation {
+                            document_id: document_id.to_string(),
+                        });
+                    }
                 }
                 Part::Data { kind, payload } => {
                     let rendered = serde_json::to_string_pretty(payload)
@@ -1219,15 +1233,22 @@ pub fn generate_idempotency_key() -> String {
     format!("homie-{ts}-{suffix:016x}")
 }
 
-/// Detects a canonical IANA MIME type from raw magic bytes via `infer`, refining ZIP/XML
-/// container formats (such as `.docx`/`.xlsx`/`.pptx`/`.svg`) and falling back to extension lookup.
+/// Prefer raster signatures, then general content detection with ZIP/XML
+/// refinement. A suffix is a hint when the bytes do not identify a format.
 pub fn detect_attachment_mime(path: &Path, bytes: &[u8]) -> String {
+    if let Some(format) = raster::RasterFormat::detect(bytes) {
+        return format.mime().to_owned();
+    }
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase);
 
-    if let Some(kind) = infer::get(bytes) {
+    // A second, weaker signature detector must not override a rejected
+    // bitmap header or mistake an image sequence for a still.
+    if let Some(kind) =
+        infer::get(bytes).filter(|kind| raster::RasterFormat::from_mime(kind.mime_type()).is_none())
+    {
         let detected = kind.mime_type();
         if detected == "application/zip"
             && let Some(refined) = refine_zip_container_mime(ext.as_deref())
@@ -1240,7 +1261,11 @@ pub fn detect_attachment_mime(path: &Path, bytes: &[u8]) -> String {
         return detected.to_owned();
     }
 
-    infer_extension_mime(ext.as_deref()).to_owned()
+    let hint = infer_extension_mime(ext.as_deref());
+    if !bytes.is_empty() && raster::RasterFormat::from_mime(hint).is_some() {
+        return "application/octet-stream".to_owned();
+    }
+    hint.to_owned()
 }
 
 fn refine_zip_container_mime(ext: Option<&str>) -> Option<&'static str> {
@@ -1264,12 +1289,10 @@ fn infer_extension_mime(ext: Option<&str>) -> &'static str {
     if let Some(ooxml) = refine_zip_container_mime(ext) {
         return ooxml;
     }
+    if let Some(format) = ext.and_then(raster::RasterFormat::from_extension) {
+        return format.mime();
+    }
     match ext {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("bmp") => "image/bmp",
         Some("svg") => "image/svg+xml",
         Some("pdf") => "application/pdf",
         Some("doc") => "application/msword",

@@ -26,6 +26,7 @@ enum HostFailure: String, Error {
     case audioEmpty = "audio_empty"
     case audioLimit = "audio_limit"
     case audioInterrupted = "audio_interrupted"
+    case audioOutputLost = "audio_output_lost"
 
     static func code(for error: Error) -> String {
         if let failure = error as? HostFailure { return failure.rawValue }

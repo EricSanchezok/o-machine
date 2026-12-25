@@ -205,6 +205,9 @@ pub(super) fn client(
     }
     let endpoints = routes(resources.store.endpoints(pairing)?)?;
     let mut config = ClientConfig::with_endpoints(endpoints, token);
+    if pairing.profile().planes.control {
+        config.presentation_formats = om_ext_ui::contract::formats();
+    }
     config.expected_machine_id = Some(pairing.channel().machine_id.clone());
     config.request_timeout = resources.config.response_timeout;
     config.connect_timeout = config.connect_timeout.min(config.request_timeout);

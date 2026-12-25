@@ -15,8 +15,20 @@ export type Machine = Pairing & { label: string };
 export type PairingPreview = { id: string; machine_id: string; expires_at_ms: number };
 export type Connection = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 export type BlobInfo = { blob_id: string; mime: string; name: string | null };
+export type AttachmentCategory = 'photo' | 'document' | 'other';
+export type AttachmentPosition = { event_id: string; part_index: number };
+export type LibraryItem = { position: AttachmentPosition; created_at_ms: number; blob: BlobInfo };
+export type AttachmentQuery = {
+  category: AttachmentCategory | null;
+  search: string;
+  after: AttachmentPosition | null;
+};
+export type AttachmentPage = { items: LibraryItem[]; next: AttachmentPosition | null };
 export type Part =
-  { kind: 'text'; text: string } | { kind: 'blob'; blob: BlobInfo } | { kind: 'unsupported' };
+  | { kind: 'text'; text: string }
+  | { kind: 'blob'; blob: BlobInfo }
+  | { kind: 'presentation'; document_id: string }
+  | { kind: 'unsupported' };
 export type Message = {
   event_id: string;
   local_message_id: string | null;
@@ -170,22 +182,34 @@ export type AudioState = {
   level: number;
   muted: boolean;
   previewOwner?: string;
+  recordingId?: string;
+  elapsedMs?: number;
+  limitMs?: number;
+  playing?: boolean;
+  notice?: 'recognition' | 'playback';
   route: string;
   interruptedRecording?: string;
   error?: string;
   routes: { id: string; name: string }[];
 };
+export type SpeechState =
+  'configured' | 'disabled' | 'missing_credential' | 'invalid_configuration';
 export type SpeechProfile = {
   namespace: string;
-  configured: boolean;
-  voice: string;
-  voices: string[];
   revision: string;
-  saved_voice: string | null;
-  saved_revision: string | null;
-  provider: string;
+  recognition_state: SpeechState;
+  synthesis_state: SpeechState;
+  recognition_provider: string;
+  synthesis_provider: string;
   recognition_model: string;
   synthesis_model: string;
+  voice: string;
+  voices: string[];
+  voice_labels: Record<string, Record<string, string>>;
+  synthesis_speed: number | null;
+  saved_revision: string | null;
+  saved_voice: string | null;
+  saved_synthesis_speed: number | null;
 };
 export type SpeechDirectory = { instances: string[]; selected: SpeechProfile | null };
 export type SavePreference = <K extends keyof DevicePreferences>(

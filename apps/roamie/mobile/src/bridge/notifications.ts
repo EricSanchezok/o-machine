@@ -29,10 +29,14 @@ export type NotificationDirectory = {
     provider: string | null;
     preferences: NotificationPreferences;
     expires_at_ms: number | null;
+    verification_retry_at_ms?: number | null;
   };
   instances: { namespace: string; trusted_origin: string | null; configured: boolean }[];
   offline?: boolean;
-  permitted: boolean;
+  permission: 'undetermined' | 'granted' | 'blocked';
+  initialGrant?: boolean;
+  reminderAt?: number;
+  addressDeadline?: number;
   automatic: string[];
   distributors: string[];
   transport?: 'requesting' | 'ready' | 'refresh' | 'failed';
@@ -41,12 +45,40 @@ export type NotificationDirectory = {
   selectedNamespace?: string;
 };
 
-function registrationMessage(directory: NotificationDirectory) {
-  if (!directory.permitted) return 'notificationPermission';
-  if (directory.transport === 'failed') return 'notificationFailed';
+const maxRefreshDelayMs = 3 * 86_400_000;
+const overdueRefreshDelayMs = 500;
+
+// The app can reopen before the provider has delivered its address. Its original
+// callback and timeout may belong to a process that no longer exists. Re-read
+// that state at its native deadline, including a response already in transit.
+export function notificationRefreshAt(directory: NotificationDirectory, now = Date.now()) {
+  const { device, transport, addressDeadline, reminderAt } = directory;
+  const upcoming = [reminderAt, device.verification_retry_at_ms].filter(
+    (time): time is number => time != null && time > now,
+  );
+  if (transport === 'requesting' && addressDeadline != null) upcoming.push(addressDeadline);
+  return upcoming.length ? Math.min(...upcoming) : undefined;
+}
+
+export function notificationRefreshDelay(refreshAt: number, now = Date.now()) {
+  const remaining = refreshAt - now;
+  if (remaining <= 0) return overdueRefreshDelayMs;
+  return Math.min(maxRefreshDelayMs, remaining) + 100;
+}
+
+function registrationMessage(directory: NotificationDirectory, retryDue: boolean) {
+  if (directory.permission === 'blocked') return 'notificationPermission';
   if (directory.transport === 'requesting') return 'notificationWorking';
-  if (directory.device.registration === 'registering') return 'notificationVerify';
-  if (directory.device.registration === 'registered') return 'notificationReady';
+  if (directory.device.registration === 'registering') {
+    if (retryDue) return 'notificationDelayed';
+    return directory.transport === 'failed' ? 'notificationUncertain' : 'notificationVerify';
+  }
+  // A late challenge may have proven the route after an ambiguous SDK result.
+  // Never advertise a confirmed registration without current OS permission.
+  if (directory.device.registration === 'registered' && directory.permission === 'granted') {
+    return 'notificationReady';
+  }
+  if (directory.transport === 'failed') return 'notificationFailed';
   return 'notificationRenew';
 }
 
@@ -63,8 +95,9 @@ function channelProblem(directory: NotificationDirectory, compatible: boolean, a
   return undefined;
 }
 
-export function notificationOptions(directory: NotificationDirectory) {
+export function notificationOptions(directory: NotificationDirectory, now = Date.now()) {
   const { device, transport, selectedProvider, selectedNamespace, selectedDistributor } = directory;
+  const permitted = directory.permission === 'granted';
   const bound = !!(selectedProvider || device.namespace);
   const brokers = directory.instances.filter((instance) => instance.trusted_origin !== null);
   const lockedNamespace = selectedNamespace ?? device.namespace;
@@ -72,21 +105,56 @@ export function notificationOptions(directory: NotificationDirectory) {
   if (directory.automatic.length) channels.push(null);
   channels.push(...directory.distributors);
   const compatible = brokers.some((item) => !lockedNamespace || item.namespace === lockedNamespace);
-  const available = bound ? channels.includes(selectedDistributor ?? null) : channels.length > 0;
+  const provider = selectedProvider ?? device.provider;
+  const available = !bound
+    ? channels.length > 0
+    : provider === 'unified_push'
+      ? !!selectedDistributor && directory.distributors.includes(selectedDistributor)
+      : provider !== null && directory.automatic.includes(provider);
+  const retry = device.verification_retry_at_ms;
+  const retryDue = retry != null && retry <= now;
   const unavailable = channelProblem(directory, compatible, available);
   return {
     unavailable,
-    message: unavailable ?? registrationMessage(directory),
+    message: unavailable ?? registrationMessage(directory, retryDue),
     bound,
     brokers,
     lockedNamespace,
     channels,
     lockedChannel: bound ? (selectedDistributor ?? null) : undefined,
-    registered: device.registration === 'registered' && directory.permitted && !unavailable,
+    registered: device.registration === 'registered' && permitted && !unavailable,
+    needsSettings: directory.permission === 'blocked',
     pending:
       transport === 'requesting' ||
-      (device.registration === 'registering' && transport !== 'failed'),
+      (permitted &&
+        device.registration === 'registering' &&
+        !retryDue &&
+        (retry != null || transport !== 'failed')),
   } as const;
+}
+
+export type NotificationOptions = ReturnType<typeof notificationOptions>;
+export type NotificationOffer = 'automatic' | 'enable' | 'settings' | 'retry' | 'choose';
+
+export function notificationOffer(
+  directory: NotificationDirectory,
+  now = Date.now(),
+  view: NotificationOptions = notificationOptions(directory, now),
+): NotificationOffer | undefined {
+  const reminder = directory.reminderAt ?? 0;
+  if (
+    reminder < 0 ||
+    reminder > now ||
+    view.unavailable ||
+    view.pending ||
+    view.registered ||
+    directory.device.registration === 'unavailable'
+  )
+    return;
+  if (view.needsSettings) return 'settings';
+  if (view.bound) return 'retry';
+  if (view.brokers.length !== 1 || !directory.automatic.length) return 'choose';
+  return directory.initialGrant && directory.permission === 'granted' ? 'automatic' : 'enable';
 }
 
 export function toggleBot(followed: string[], id: string): string[] {

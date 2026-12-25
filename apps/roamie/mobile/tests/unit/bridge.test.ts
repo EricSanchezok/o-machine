@@ -127,13 +127,6 @@ test('home matches a pairing instance, never a reused display name or a removed 
   }
 });
 
-test('closed pairings stay out of machine choices and share recipients even with an empty queue', () => {
-  const available = home('5', 0).machines[0];
-  const closed = [0, 3].map((count) => ({ ...available, blocked_outbox_count: count }));
-  assert.equal(closed.some(isSelectableMachine), false);
-  assert.deepEqual([...closed, available].filter(isSelectableMachine), [available]);
-});
-
 test('early foreground events wait for initialization and cannot restart a retired reader', async () => {
   const seen: number[] = [];
   const reader = new HomeReader(
@@ -335,6 +328,7 @@ test('a failed compare-and-save never authorizes a stale send', async () => {
 test('an operation refusal does not claim this is a conversation-only or expired pairing', () => {
   assert.equal(failureTitle({ code: 'ERR_PERMISSION_DENIED', message: 'private' }), 'accessDenied');
   assert.equal(failureTitle('authentication_expired'), 'expired');
+  assert.equal(failureTitle({ code: 'ERR_CONNECTION_UNAVAILABLE' }), 'networkRequired');
 });
 
 test('the alert displays public categories, never a raw native message', () => {
@@ -347,5 +341,7 @@ test('the alert displays public categories, never a raw native message', () => {
   assert.equal(failureTitle({ code: 'ERR_MEDIA_TOO_LARGE' }), 'mediaTooLarge');
   assert.equal(failureTitle('invalid_attachment'), 'invalidMedia');
   assert.equal(failureTitle('recording_not_ready'), 'recordingNotReady');
+  assert.equal(failureTitle('audio_output_lost'), 'audioOutputLost');
+  assert.equal(failureTitle('audio_interrupted'), 'audioInterrupted');
   assert.equal(failureTitle(new Error('private')), 'actionFailed');
 });

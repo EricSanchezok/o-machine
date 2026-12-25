@@ -29,16 +29,14 @@ import { TimestampRow } from './messages/MessageTime';
 import { PendingMessage } from './messages/PendingMessage';
 import { ReplyIndicator } from './messages/ReplyIndicator';
 import type { ConversationRow } from './timeline/conversation';
+import { visibleAnswer } from './timeline/messageParts';
 import { messageText, type quoteLookup } from './timeline/messageText';
 import { useArrivals } from './timeline/useArrivals';
 import type { useConversationList } from './timeline/useConversationList';
-import { useMessageTarget } from './timeline/useMessageTarget';
+import type { useMessageTarget } from './timeline/useMessageTarget';
 export type ConversationProps = {
   home: ActiveHome;
   visible: boolean;
-  target?: string;
-  locate: (eventId: string) => void;
-  targetHandled: () => void;
   menu: () => void;
   details: () => void;
   activity: () => void;
@@ -48,7 +46,9 @@ export type ConversationProps = {
 type FeedProps = ConversationProps & {
   openPhoto: (selection: SelectedMessagePhoto) => void;
   preview?: SelectedMessagePhoto;
+  preparingReply: boolean;
   viewport: ReturnType<typeof useConversationList<ConversationRow>>;
+  navigation: ReturnType<typeof useMessageTarget>;
   quote: ReturnType<typeof quoteLookup>;
   reply?: (eventId: string) => void;
 };
@@ -58,14 +58,13 @@ type FeedProps = ConversationProps & {
 export const ConversationFeed = memo(function ConversationFeed({
   home,
   visible,
-  target,
-  locate,
-  targetHandled,
+  navigation,
   menu,
   details,
   activity,
   voice,
   viewport,
+  preparingReply,
   openPhoto,
   preview,
   quote,
@@ -82,14 +81,17 @@ export const ConversationFeed = memo(function ConversationFeed({
   const first = session.messages[0];
   const [requestedHistory, setRequestedHistory] = useState(false);
   const clock = useMemo(() => conversationClock(language), [language]);
-  const { rows, list, newestFirst, following, showJump, pause, goToLatest, events } = viewport;
-  const { referenced, dismiss, highlight, unmeasured } = useMessageTarget(
-    generation,
-    visible,
-    target,
-    targetHandled,
-    viewport,
-  );
+  const { rows, newestFirst, following, showJump, pause, goToLatest, events } = viewport;
+  const {
+    frame,
+    eventId: target,
+    locate,
+    destination,
+    referenced,
+    dismiss,
+    highlight,
+    onScrollToIndexFailed,
+  } = navigation;
   const [headerHeight, setHeaderHeight] = useState<number>(size.action + space.regular);
   const [selection, setSelection] = useState<MessageSelection>();
   const [returnEvent, setReturnEvent] = useState<string>();
@@ -99,8 +101,20 @@ export const ConversationFeed = memo(function ConversationFeed({
   const canReturn =
     returnEvent && session.messages.some((message) => message.event_id === returnEvent);
 
+  const jumpInHeader =
+    (showJump || !!canReturn) &&
+    rows.some(
+      (row) =>
+        row.kind === 'message' && visibleAnswer(viewport.visibleKeys, row.key, row.message.parts),
+    );
+  const jump =
+    showJump || canReturn ? (
+      <JumpToLatest inHeader={jumpInHeader} returnToReply={!!canReturn} onPress={resumeReading} />
+    ) : null;
   const timeOffset = useSharedValue(0);
-  const live = visible && !constrained && status === 'connected';
+  const showing = visible && !constrained;
+  const live = showing && status === 'connected';
+  const reading = showing && !target && !selection && !referenced && !preview;
   const arrivals = useArrivals(live && following && !reduceMotion ? rows : undefined);
 
   function select(value: MessageSelection) {
@@ -168,10 +182,12 @@ export const ConversationFeed = memo(function ConversationFeed({
               locateQuote={locateQuote(item.pending.replyTo)}
             />
           ) : (
-            <View>
+            <View ref={target === item.message.event_id ? destination : undefined}>
               <MessageBody
                 generation={generation}
                 user={item.message.role === 'user'}
+                inViewport={reading && viewport.visibleKeys.has(item.key)}
+                connected={live}
                 parts={item.message.parts}
                 interrupted={item.message.interrupted}
                 quote={quote(item.quoteId)}
@@ -190,12 +206,8 @@ export const ConversationFeed = memo(function ConversationFeed({
                   highlighted: highlight === item.message.event_id,
                 }}
               />
-              {item.reply && status === 'connected' && (
-                <ReplyIndicator
-                  active={live && !selection && !referenced}
-                  failed={item.reply === 'failed'}
-                  open={activity}
-                />
+              {item.replyFailed && status === 'connected' && (
+                <ReplyIndicator state="failed" open={activity} />
               )}
             </View>
           )}
@@ -205,19 +217,19 @@ export const ConversationFeed = memo(function ConversationFeed({
   }
   return (
     <>
-      <View style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
+      <View ref={frame} style={{ flex: 1, display: constrained ? 'none' : 'flex' }}>
         <FlatList
-          ref={list}
           inverted
           data={newestFirst}
           keyExtractor={(item) => item.key}
           renderItem={renderRow}
-          onScrollToIndexFailed={({ index }) => unmeasured(index)}
+          onScrollToIndexFailed={onScrollToIndexFailed}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
           showsVerticalScrollIndicator={false}
           {...events}
           onScrollBeginDrag={() => {
+            if (target) dismiss();
             setReturnEvent(undefined);
             pause();
           }}
@@ -229,6 +241,12 @@ export const ConversationFeed = memo(function ConversationFeed({
             paddingTop: space.regular,
             gap: space.small,
           }}
+          // The header of this inverted list stays below every delivered and pending row.
+          ListHeaderComponent={
+            preparingReply && status === 'connected' ? (
+              <ReplyIndicator state={reading ? 'working' : 'paused'} open={activity} />
+            ) : null
+          }
           ListFooterComponent={
             first || earlierPage ? (
               <View>
@@ -268,11 +286,10 @@ export const ConversationFeed = memo(function ConversationFeed({
           details={details}
           voice={voice}
           measured={setHeaderHeight}
+          navigation={jumpInHeader && jump}
           visible={visible && !selection && !referenced}
         />
-        {(showJump || canReturn) && (
-          <JumpToLatest returnToReply={!!canReturn} onPress={resumeReading} />
-        )}
+        {!jumpInHeader && jump}
       </View>
       {visible && referenced && (
         <Sheet title={t('quote')} dismiss={dismiss}>
