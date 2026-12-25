@@ -30,10 +30,14 @@ final class DeviceHost {
         let caches = try manager.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         directories = try StorageLocation.runtime(support: support, caches: caches)
         media = try PrivateMedia(caches: caches)
-        runtime = RuntimeHost(state: DeviceLifecycle.initial)
+        let location = PhoneLocation()
+        runtime = RuntimeHost(state: DeviceLifecycle.initial, location: location)
         voice = VoiceCoordinator(host: runtime, device: VoiceDevice(), recordingIntent: recordingIntent)
         notifications = NotificationCoordinator(host: runtime, vault: NativeSecretVault(bridge: vault))
         lifecycle = DeviceLifecycle(host: runtime, voice: voice, notifications: notifications, media: media)
+        location.onPromptStateChanged = { [weak lifecycle] open in
+            lifecycle?.setLocationPromptOpen(open)
+        }
         RoamieSystemEntry.shared.notifications = notifications
         entries.onChange = { emit("entry", [:]) }
         runtime.onChange = { emit("changed", [:]) }

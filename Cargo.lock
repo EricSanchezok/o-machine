@@ -4510,6 +4510,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "om-ext-location"
+version = "0.1.6"
+dependencies = [
+ "async-trait",
+ "gateway",
+ "getrandom 0.4.3",
+ "host",
+ "kernel",
+ "proto",
+ "sdk",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "storage",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "om-ext-mcp"
 version = "0.1.6"
 dependencies = [

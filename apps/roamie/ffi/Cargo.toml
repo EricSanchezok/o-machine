@@ -23,6 +23,7 @@ name = "integration"
 path = "tests/integration/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 proto = { workspace = true, features = ["cancel"] }
@@ -42,7 +43,6 @@ rustls-platform-verifier.workspace = true
 tokio = { workspace = true, features = ["io-util", "process"] }
 tempfile.workspace = true
 sdk = { workspace = true, features = ["client"] }
-async-trait.workspace = true
 gateway = { path = "../../../crates/gateway", features = ["server", "client"] }
 kernel = { path = "../../../crates/kernel" }
 storage = { path = "../../../crates/storage" }

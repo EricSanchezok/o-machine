@@ -16,7 +16,9 @@ pub use thread::{BotThread, BotThreadSnapshot};
 
 use super::{RuntimeError, RuntimeResult, SessionHandle, transport::Observation};
 use crate::contract::{bot::BotActivity, connection::ConnectionState};
-use proto::{SignalFilter, SignalTopic, wire::SignalServerFrame};
+use proto::{
+    Signal, SignalFilter, SignalTopic, signal::RuntimeChangeKind, wire::SignalServerFrame,
+};
 use sdk::{OMachineClient, ReconnectPolicy, SignalConnection};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
@@ -72,7 +74,7 @@ async fn run(
     events: &mpsc::Sender<Observation>,
     attempts: &mut u32,
 ) -> RuntimeResult<()> {
-    let filter = SignalFilter::topics(vec![SignalTopic::Bots]);
+    let filter = SignalFilter::topics(vec![SignalTopic::Bots, SignalTopic::Runtime]);
     let mut socket = client.connect_signals(filter.clone()).await?;
     if socket.initial_filter() != &filter {
         return Err(RuntimeError::Protocol);
@@ -99,27 +101,51 @@ async fn run(
             .await
             .map_err(|_| RuntimeError::Closed)?;
         // Start on the first change. Further signals cannot postpone the refresh.
-        wait_for_change(&mut socket).await?;
+        wait_for_change(&mut socket, events).await?;
         let window = tokio::time::sleep(REFRESH_WINDOW);
         tokio::pin!(window);
         loop {
             tokio::select! {
                 biased;
                 () = &mut window => break,
-                change = wait_for_change(&mut socket) => change?,
+                change = wait_for_change(&mut socket, events) => change?,
             }
         }
     }
 }
 
-async fn wait_for_change(socket: &mut SignalConnection) -> RuntimeResult<()> {
+async fn wait_for_change(
+    socket: &mut SignalConnection,
+    events: &mpsc::Sender<Observation>,
+) -> RuntimeResult<()> {
     loop {
         let frame = receive(socket).await?;
-        if matches!(
-            frame,
-            SignalServerFrame::Signal { .. } | SignalServerFrame::Lagged { .. }
-        ) {
-            return Ok(());
+        match frame {
+            SignalServerFrame::Signal {
+                signal:
+                    Signal::RuntimeChanged {
+                        kind: RuntimeChangeKind::ControlNamespaces | RuntimeChangeKind::Extensions,
+                    },
+                ..
+            } => {
+                events
+                    .send(Observation::RuntimeChanged)
+                    .await
+                    .map_err(|_| RuntimeError::Closed)?;
+            }
+            SignalServerFrame::Signal {
+                signal: Signal::RuntimeChanged { .. },
+                ..
+            } => {}
+            SignalServerFrame::Lagged { .. } => {
+                events
+                    .send(Observation::RuntimeChanged)
+                    .await
+                    .map_err(|_| RuntimeError::Closed)?;
+                return Ok(());
+            }
+            SignalServerFrame::Signal { .. } => return Ok(()),
+            _ => {}
         }
     }
 }

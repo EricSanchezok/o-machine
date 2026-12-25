@@ -30,9 +30,10 @@ async fn focused_bot(connected: &Connected) -> TestResult<BotThread> {
 }
 
 #[tokio::test]
-async fn downloads_leave_room_for_queries_and_cancel_survives_both_limits() -> TestResult {
+async fn downloads_and_location_leave_room_for_queries_and_cancellation() -> TestResult {
     with_responses(async |connected| {
         let thread = focused_bot(&connected).await?;
+        let watch = super::location::hold_watch(&connected).await?;
         let mut downloads = Vec::new();
         for number in 0..4 {
             let id = connected.upload_blob(vec![number]).await?;
@@ -74,6 +75,7 @@ async fn downloads_leave_room_for_queries_and_cancel_survives_both_limits() -> T
             release.send(()).map_err(|()| "download interrupted")?;
             task.await??;
         }
+        watch.send(()).map_err(|()| "location watch interrupted")?;
         Ok(())
     })
     .await

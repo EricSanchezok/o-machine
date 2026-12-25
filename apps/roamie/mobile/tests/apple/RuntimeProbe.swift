@@ -11,6 +11,11 @@ private final class SilentAudio: AudioSink {
     }
 }
 
+private final class IdleLocationSensor: LocationSensor {
+    func waitInteractive() async -> Bool { true }
+    func observe(purpose: LocationPurpose) async -> LocationReading? { nil }
+}
+
 @main
 @MainActor
 struct RuntimeProbe {
@@ -54,7 +59,7 @@ struct RuntimeProbe {
                               device: DeviceCapabilities(voice: voice, notificationsPermitted: false))
         let vault = TestVault()
         let audio = SilentAudio()
-        let host = RuntimeHost(state: state)
+        let host = RuntimeHost(state: state, location: IdleLocationSensor())
         try await host.initialize(directories: paths, vault: vault, audio: audio)
         try await host.initialize(directories: paths, vault: vault, audio: audio)
         let runtime = try host.current()

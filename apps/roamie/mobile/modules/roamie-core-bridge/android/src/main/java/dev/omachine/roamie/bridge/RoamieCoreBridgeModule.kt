@@ -131,7 +131,8 @@ class RoamieCoreBridgeModule : Module() {
         OnCreate {
             input = DeviceInput(media) { appContext.currentActivity ?: throw HostFailure("unavailable") }
             speech = VoiceCoordinator(application, { host }) { emit("audio", it) }
-            host = RuntimeHost(application, speech) { emit("changed", emptyMap<String, Any>()) }
+            val location = PhoneLocation(application, window) { appContext.permissions }
+            host = RuntimeHost(application, speech, location) { emit("changed", emptyMap<String, Any>()) }
             notifications = NotificationCoordinator(application, host) { emit("notifications", emptyMap<String, Any>()) }
             NotificationReceiver.coordinator = notifications
             host.onConnected = { notifications.refresh() }

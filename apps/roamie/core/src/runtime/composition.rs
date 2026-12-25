@@ -75,12 +75,11 @@ impl SessionHandle {
             {
                 return Err(RuntimeError::PermissionDenied);
             }
-            Ok(resources.store.enqueue_composition(
-                &mut session.stored,
-                revision,
-                &media,
-                &references,
-            )?)
+            session.admit_outbox(|stored, _| {
+                Ok(resources
+                    .store
+                    .enqueue_composition(stored, revision, &media, &references)?)
+            })
         })
         .await
     }

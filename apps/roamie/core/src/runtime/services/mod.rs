@@ -135,12 +135,7 @@ impl Target<'_> {
         if !response.ok {
             // A Control error belongs to this service. Only transport failures
             // above can establish that the paired credential has expired.
-            return Err(match response.payload["code"].as_str() {
-                Some("unauthorized" | "forbidden") => RuntimeError::PermissionDenied,
-                Some("control_timeout" | "capability_timeout") => RuntimeError::TimedOut,
-                _ if response.payload["retryable"] == true => RuntimeError::Interrupted,
-                _ => RuntimeError::Refused,
-            });
+            return Err(super::extension::control_error(&response.payload));
         }
         serde_json::from_value(response.payload).map_err(|_| RuntimeError::Protocol)
     }

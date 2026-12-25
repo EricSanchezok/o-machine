@@ -115,3 +115,14 @@ pub trait MediaReader: Send + Sync {
 pub trait MediaWriter: Send + Sync {
     fn write(&self, offset: u64, total_bytes: u64, bytes: Vec<u8>) -> Result<(), MediaIoFailure>;
 }
+
+/// Optional native foreground location provider. Never cross the JS bridge.
+#[uniffi::export(callback_interface)]
+#[async_trait::async_trait]
+pub trait LocationSensor: Send + Sync {
+    async fn wait_interactive(&self) -> bool;
+    async fn observe(
+        &self,
+        purpose: crate::types::LocationPurpose,
+    ) -> Option<crate::types::LocationReading>;
+}

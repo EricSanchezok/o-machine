@@ -21,6 +21,7 @@ use crate::{
     RoamieError,
     contract::{
         connection::{AuthenticationState, ConnectionState, SessionEnvironment},
+        delivery::MessageEnqueueReceipt,
         identifiers::{LocalMessageId, SessionGeneration},
         machine::SessionId,
         voice::{VoiceConversationState, VoiceEffect, VoiceSnapshot},
@@ -46,6 +47,7 @@ pub(super) struct Session {
     pub stored: StoredSession,
     pub transport: Option<Transport>,
     pub pending: Option<PendingRequest>,
+    pub location_signals: std::sync::Arc<super::location::LocationSignals>,
     pub uploads: Uploads,
     pub downloads: super::downloads::SessionDownloads,
     pub answers: std::sync::Arc<om_ext_ui::client::AnswerSession>,
@@ -89,6 +91,7 @@ impl Session {
             stored,
             transport,
             pending: None,
+            location_signals: std::sync::Arc::default(),
             uploads: Uploads::default(),
             downloads: super::downloads::SessionDownloads::default(),
             answers: std::sync::Arc::default(),
@@ -98,6 +101,15 @@ impl Session {
             recovery: RecoveryState::default(),
             reply_wait: None,
         })
+    }
+
+    pub(super) fn admit_outbox(
+        &mut self,
+        commit: impl FnOnce(&mut StoredSession, &SessionId) -> RuntimeResult<MessageEnqueueReceipt>,
+    ) -> RuntimeResult<MessageEnqueueReceipt> {
+        let receipt = commit(&mut self.stored, &self.id)?;
+        self.location_signals.request_refresh();
+        Ok(receipt)
     }
 
     pub(super) fn status(&self) -> RuntimeResult<RuntimeStatus> {
@@ -213,6 +225,10 @@ impl Session {
                 let mut environment = self.stored.chat()?.environment();
                 environment.signal = state;
                 self.update_environment(resources, environment)
+            }
+            Observation::RuntimeChanged => {
+                self.location_signals.notify_runtime_changed();
+                Ok(())
             }
             Observation::BotThreadEnded => {
                 self.bot_threads.release_cancelled();

@@ -34,6 +34,14 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+fn control_response(id: &MachineId, value: &serde_json::Value) -> Response {
+    Response::builder()
+        .header(HEADER_MACHINE_ID, id.as_str())
+        .header("content-type", "application/json")
+        .body(Body::from(value.to_string()))
+        .unwrap_or_default()
+}
+
 pub(super) enum Reply {
     PauseBody,
     Forward,
@@ -41,6 +49,10 @@ pub(super) enum Reply {
     WithoutIdentity(StatusCode),
     WrongMachine,
     Control(serde_json::Value),
+    CaptureControl(
+        oneshot::Sender<proto::wire::ControlRequest>,
+        serde_json::Value,
+    ),
     CorruptBody,
     LegacyHead,
 }
@@ -100,12 +112,14 @@ impl Responses {
         }
         let (status, machine) = match reply {
             Reply::Forward | Reply::PauseBody => return next.run(request).await,
-            Reply::Control(value) => {
-                return Response::builder()
-                    .header(HEADER_MACHINE_ID, id.as_str())
-                    .header("content-type", "application/json")
-                    .body(Body::from(value.to_string()))
-                    .unwrap_or_default();
+            Reply::Control(value) => return control_response(id, &value),
+            Reply::CaptureControl(sender, value) => {
+                if let Ok(bytes) = axum::body::to_bytes(request.into_body(), 8192).await
+                    && let Ok(input) = serde_json::from_slice(&bytes)
+                {
+                    let _ = sender.send(input);
+                }
+                return control_response(id, &value);
             }
             Reply::LegacyHead => {
                 let mut response = next.run(request).await;
@@ -264,11 +278,31 @@ impl Connected {
 pub(super) async fn with_responses(
     scenario: impl AsyncFnOnce(Connected) -> TestResult,
 ) -> TestResult {
-    with_clock(kernel::SystemClock::shared(), scenario).await
+    with_clock_timeout(
+        kernel::SystemClock::shared(),
+        Duration::from_secs(10),
+        scenario,
+    )
+    .await
+}
+
+pub(super) async fn with_responses_timeout(
+    limit: Duration,
+    scenario: impl AsyncFnOnce(Connected) -> TestResult,
+) -> TestResult {
+    with_clock_timeout(kernel::SystemClock::shared(), limit, scenario).await
 }
 
 pub(super) async fn with_clock(
     clock: Arc<dyn kernel::Clock>,
+    scenario: impl AsyncFnOnce(Connected) -> TestResult,
+) -> TestResult {
+    with_clock_timeout(clock, Duration::from_secs(10), scenario).await
+}
+
+async fn with_clock_timeout(
+    clock: Arc<dyn kernel::Clock>,
+    limit: Duration,
     scenario: impl AsyncFnOnce(Connected) -> TestResult,
 ) -> TestResult {
     let Loopback {
@@ -327,6 +361,6 @@ pub(super) async fn with_clock(
             result?;
             Err("gateway stopped early".into())
         }
-        result = tokio::time::timeout(Duration::from_secs(10), run) => result?,
+        result = tokio::time::timeout(limit, run) => result?,
     }
 }

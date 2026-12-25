@@ -71,6 +71,7 @@ internal class RuntimeLease<T>(
 internal class RuntimeHost(
     private val context: Application,
     private val audio: AudioSink,
+    private val location: LocationSensor? = null,
     private val changed: () -> Unit,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -102,6 +103,7 @@ internal class RuntimeHost(
     @Volatile var onForeground: (() -> Unit)? = null
     private var status: StatusSubscription? = null
     private var observer: Job? = null
+    private var locationTask: Job? = null
     private var observedPath: Network? = null
     @Volatile private var destroyed = false
 
@@ -153,6 +155,12 @@ internal class RuntimeHost(
             status = subscription
             lease = created
             observer = observe(subscription)
+            location?.let { sensor ->
+                locationTask = scope.launch {
+                    try { worker.serveLocation(MobilePlatform.ANDROID, sensor) }
+                    catch (_: BridgeException) { /* Optional service ends with this worker. */ }
+                }
+            }
         } catch (failure: Throwable) {
             lease = null
             withContext(NonCancellable) {
@@ -316,6 +324,8 @@ internal class RuntimeHost(
     private suspend fun detachObservers() {
         context.unregisterComponentCallbacks(memoryCallbacks)
         runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
+        locationTask?.cancelAndJoin()
+        locationTask = null
         status?.cancel()
         observer?.cancelAndJoin()
         observer = null
