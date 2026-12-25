@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::RwLock;
 
 use proto::AgentExposure;
+use proto::runtime::{MAX_SLOT_BYTES_PER_EXTENSION, MAX_SLOTS_PER_EXTENSION, StaticSlot};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use crate::backend::cache::VectorCache;
@@ -19,13 +20,19 @@ use crate::backend::sqlite::{
 use crate::backend::tokenize::{
     build_fts_match_query, extract_query_tokens, extract_tokens, lexical_term_coverage,
 };
-use crate::backend::{MAX_ITEMS_PER_CLUSTER, ObservationCluster, is_hub_entity};
-use crate::contract::{
-    BANK_SELF_PREFS, BANK_SELF_PRIVATE, EdgeKind, EntitySummary, MemoryError, MemoryOrigin,
-    MemoryRecord, MentalModelRecord, Result, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE,
+use crate::backend::{
+    CommitMentalModelOutcome, MAX_ITEMS_PER_CLUSTER, MentalModelSlotAction, ObservationCluster,
+    SetMentalModelOutcome, VersionedMentalModel, is_hub_entity,
 };
+use crate::bank::validate_bank_pattern;
+use crate::contract::{
+    DEFAULT_MENTAL_MODEL_SLOT_BYTES, EdgeKind, EntitySummary, MAX_MENTAL_MODEL_PROMPT_BYTES,
+    MIN_MENTAL_MODEL_SLOT_BYTES, MemoryError, MemoryModelSetRequest, MemoryOrigin, MemoryRecord,
+    MentalModelRecord, Result, validate_mental_model_slug,
+};
+use crate::dream::clamp_markdown_bytes;
 use crate::embed::DEFAULT_E5_SEMANTIC_EDGE_SIM;
-use crate::util::current_unix_ms;
+use crate::util::sha256_hex;
 
 const CONFLICT_VECTOR_THRESHOLD: f32 = DEFAULT_E5_SEMANTIC_EDGE_SIM;
 const CONFLICT_MIN_LEXICAL_COVERAGE: f32 = 0.25;
@@ -35,75 +42,79 @@ const OBSERVATION_PROVENANCE_WEIGHT: f32 = 0.90;
 const META_KEY_REJECTED_ENTITY_PAIRS: &str = "dream_rejected_entity_pairs";
 const MAX_REJECTED_ENTITY_PAIRS: usize = 4_096;
 
-const SELF_PRIVATE_PROMPT: &str = "Synthesize a concise, factual personal profile and active project/life context for Foreground from private memories. Organize with short Markdown headings and bullet points; keep dates concrete and omit speculative chatter.";
-const SELF_PREFS_PROMPT: &str = "Synthesize concise standing user preferences, communication style, toolchain defaults, and workflow conventions shared across Foreground and specialist Bots. Use short Markdown bullets.";
-
-pub(super) fn seed_default_mental_models(conn: &Connection) -> Result<()> {
-    let now_ms = current_unix_ms();
-    let defaults = [
-        (
-            SLOT_SELF_PRIVATE,
-            BANK_SELF_PRIVATE,
-            exposure_as_str(AgentExposure::Foreground),
-            SELF_PRIVATE_PROMPT,
-        ),
-        (
-            SLOT_SELF_PREFS,
-            BANK_SELF_PREFS,
-            exposure_as_str(AgentExposure::Both),
-            SELF_PREFS_PROMPT,
-        ),
-    ];
-    for (slug, bank_pattern, exposure, prompt) in defaults {
-        conn.execute(
-            "INSERT OR IGNORE INTO mental_models
-                (slug, bank_pattern, exposure, query_prompt, compiled_md, content_sha256, source_ids_json, dirty, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, '', '', '[]', 1, ?5)",
-            params![slug, bank_pattern, exposure, prompt, now_ms],
-        )
-        .map_err(|err| MemoryError::Storage(format!("seed mental_model '{slug}': {err}")))?;
-    }
-    Ok(())
-}
+const MENTAL_MODEL_SELECT_COLS: &str = "slug, bank_pattern, exposure, query_prompt, max_bytes, compiled_md, content_sha256, source_ids_json, dirty, updated_at_ms, revision";
 
 pub(super) fn list_mental_models_sync(conn: &Connection) -> Result<Vec<MentalModelRecord>> {
+    Ok(list_mental_models_with_revision_sync(conn)?
+        .into_iter()
+        .map(|entry| entry.model)
+        .collect())
+}
+
+pub(super) fn list_mental_models_with_revision_sync(
+    conn: &Connection,
+) -> Result<Vec<VersionedMentalModel>> {
+    let sql = format!(
+        "SELECT {MENTAL_MODEL_SELECT_COLS}
+         FROM mental_models
+         ORDER BY slug ASC"
+    );
     let mut stmt = conn
-        .prepare(
-            "SELECT slug, bank_pattern, exposure, query_prompt, compiled_md, content_sha256,
-                    source_ids_json, dirty, updated_at_ms
-             FROM mental_models
-             ORDER BY slug ASC",
-        )
+        .prepare(&sql)
         .map_err(|err| MemoryError::Storage(format!("prepare list_mental_models: {err}")))?;
     let rows = stmt
-        .query_map([], decode_mental_model_row)
+        .query_map([], decode_versioned_mental_model_row)
         .map_err(|err| MemoryError::Storage(format!("query list_mental_models: {err}")))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|err| MemoryError::Storage(format!("collect list_mental_models: {err}")))?;
     Ok(rows)
 }
 
+pub(super) fn get_mental_model_sync(
+    conn: &Connection,
+    slug: &str,
+) -> Result<Option<MentalModelRecord>> {
+    Ok(get_mental_model_with_revision_sync(conn, slug)?.map(|entry| entry.model))
+}
+
+pub(super) fn get_mental_model_with_revision_sync(
+    conn: &Connection,
+    slug: &str,
+) -> Result<Option<VersionedMentalModel>> {
+    let sql = format!(
+        "SELECT {MENTAL_MODEL_SELECT_COLS}
+         FROM mental_models
+         WHERE slug = ?1"
+    );
+    conn.query_row(&sql, params![slug], decode_versioned_mental_model_row)
+        .optional()
+        .map_err(|err| MemoryError::Storage(format!("get mental_model '{slug}': {err}")))
+}
+
+/// Updates an existing mental model row in-place without resurrecting deleted rows.
 pub(super) fn save_mental_model_tx(tx: &Transaction<'_>, model: &MentalModelRecord) -> Result<()> {
     let source_ids_json = serde_json::to_string(&model.source_ids)
         .map_err(|err| MemoryError::Storage(format!("serialize mental_model source_ids: {err}")))?;
+    let max_bytes = i64::try_from(model.max_bytes).unwrap_or(i64::MAX);
     tx.execute(
-        "INSERT INTO mental_models
-            (slug, bank_pattern, exposure, query_prompt, compiled_md, content_sha256, source_ids_json, dirty, updated_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(slug) DO UPDATE SET
-            bank_pattern = excluded.bank_pattern,
-            exposure = excluded.exposure,
-            query_prompt = excluded.query_prompt,
-            compiled_md = excluded.compiled_md,
-            content_sha256 = excluded.content_sha256,
-            source_ids_json = excluded.source_ids_json,
-            dirty = excluded.dirty,
-            updated_at_ms = excluded.updated_at_ms",
+        "UPDATE mental_models
+         SET bank_pattern = ?2,
+             exposure = ?3,
+             query_prompt = ?4,
+             max_bytes = ?5,
+             compiled_md = ?6,
+             content_sha256 = ?7,
+             source_ids_json = ?8,
+             dirty = ?9,
+             updated_at_ms = ?10,
+             revision = revision + 1
+         WHERE slug = ?1",
         params![
             model.slug,
             model.bank_pattern,
             exposure_as_str(model.exposure),
             model.query_prompt,
+            max_bytes,
             model.compiled_md,
             model.content_sha256,
             source_ids_json,
@@ -113,6 +124,413 @@ pub(super) fn save_mental_model_tx(tx: &Transaction<'_>, model: &MentalModelReco
     )
     .map_err(|err| MemoryError::Storage(format!("save mental_model '{}': {err}", model.slug)))?;
     Ok(())
+}
+
+pub(super) fn commit_mental_model_compilation_tx(
+    tx: &Transaction<'_>,
+    model: &MentalModelRecord,
+    expected_revision: u64,
+) -> Result<CommitMentalModelOutcome> {
+    let source_ids_json = serde_json::to_string(&model.source_ids)
+        .map_err(|err| MemoryError::Storage(format!("serialize mental_model source_ids: {err}")))?;
+    let max_bytes = i64::try_from(model.max_bytes).unwrap_or(i64::MAX);
+    let expected_rev_i64 = i64::try_from(expected_revision).unwrap_or(i64::MAX);
+    let updated = tx
+        .execute(
+            "UPDATE mental_models
+             SET compiled_md = ?2,
+                 content_sha256 = ?3,
+                 source_ids_json = ?4,
+                 dirty = 0,
+                 updated_at_ms = ?5,
+                 revision = revision + 1
+             WHERE slug = ?1
+               AND revision = ?6
+               AND bank_pattern = ?7
+               AND exposure = ?8
+               AND query_prompt = ?9
+               AND max_bytes = ?10",
+            params![
+                model.slug,
+                model.compiled_md,
+                model.content_sha256,
+                source_ids_json,
+                model.updated_at_ms,
+                expected_rev_i64,
+                model.bank_pattern,
+                exposure_as_str(model.exposure),
+                model.query_prompt,
+                max_bytes,
+            ],
+        )
+        .map_err(|err| {
+            MemoryError::Storage(format!(
+                "commit compiled mental_model '{}': {err}",
+                model.slug
+            ))
+        })?;
+    if updated == 0 {
+        Ok(CommitMentalModelOutcome::Stale)
+    } else {
+        Ok(CommitMentalModelOutcome::Committed {
+            new_revision: expected_revision.saturating_add(1),
+        })
+    }
+}
+
+pub(super) fn clear_mental_model_dirty_if_revision_tx(
+    tx: &Transaction<'_>,
+    slug: &str,
+    expected_revision: u64,
+) -> Result<bool> {
+    let expected_rev_i64 = i64::try_from(expected_revision).unwrap_or(i64::MAX);
+    let updated = tx
+        .execute(
+            "UPDATE mental_models
+             SET dirty = 0, revision = revision + 1
+             WHERE slug = ?1 AND revision = ?2",
+            params![slug, expected_rev_i64],
+        )
+        .map_err(|err| {
+            MemoryError::Storage(format!("clear dirty flag on mental_model '{slug}': {err}"))
+        })?;
+    Ok(updated > 0)
+}
+
+pub(super) fn mark_mental_model_dirty_if_revision_tx(
+    tx: &Transaction<'_>,
+    slug: &str,
+    expected_revision: u64,
+) -> Result<bool> {
+    let expected_rev_i64 = i64::try_from(expected_revision).unwrap_or(i64::MAX);
+    let updated = tx
+        .execute(
+            "UPDATE mental_models
+             SET dirty = 1, revision = revision + 1
+             WHERE slug = ?1 AND revision = ?2",
+            params![slug, expected_rev_i64],
+        )
+        .map_err(|err| {
+            MemoryError::Storage(format!(
+                "re-mark dirty flag on mental_model '{slug}': {err}"
+            ))
+        })?;
+    Ok(updated > 0)
+}
+
+struct QuotaCheckOutcome {
+    created: bool,
+    reserved_slot_bytes: usize,
+}
+
+fn validate_mental_model_inputs(
+    slug: &str,
+    bank_pattern: &str,
+    query_prompt: &str,
+    max_bytes: usize,
+    host_slot_quota: usize,
+) -> Result<String> {
+    validate_mental_model_slug(slug)?;
+    validate_bank_pattern(bank_pattern)?;
+    let trimmed_prompt = query_prompt.trim();
+    if trimmed_prompt.is_empty() || trimmed_prompt.len() > MAX_MENTAL_MODEL_PROMPT_BYTES {
+        return Err(MemoryError::InvalidArgument(format!(
+            "mental model 'query_prompt' must be 1..={MAX_MENTAL_MODEL_PROMPT_BYTES} non-whitespace UTF-8 bytes"
+        )));
+    }
+    let effective_limit =
+        host_slot_quota.clamp(MIN_MENTAL_MODEL_SLOT_BYTES, MAX_SLOT_BYTES_PER_EXTENSION);
+    if !(MIN_MENTAL_MODEL_SLOT_BYTES..=effective_limit).contains(&max_bytes) {
+        let host_note = if effective_limit < MAX_SLOT_BYTES_PER_EXTENSION {
+            format!(
+                " (connected oms host enforces legacy {effective_limit}-byte StaticSlot quota; upgrade oms to unlock {MAX_SLOT_BYTES_PER_EXTENSION} bytes)"
+            )
+        } else {
+            String::new()
+        };
+        return Err(MemoryError::InvalidArgument(format!(
+            "mental model 'max_bytes' ({max_bytes}) must be within {MIN_MENTAL_MODEL_SLOT_BYTES}..={effective_limit}{host_note}"
+        )));
+    }
+    Ok(trimmed_prompt.to_owned())
+}
+
+fn validate_mental_model_quota_tx(
+    tx: &Transaction<'_>,
+    slug: &str,
+    max_bytes: usize,
+    host_slot_quota: usize,
+) -> Result<QuotaCheckOutcome> {
+    let mut existing: HashMap<String, usize> = HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT slug, max_bytes FROM mental_models")
+            .map_err(|err| {
+                MemoryError::Storage(format!("prepare mental_model quota scan: {err}"))
+            })?;
+        let rows = stmt
+            .query_map([], |r| {
+                let row_slug: String = r.get(0)?;
+                let raw_bytes: i64 = r.get(1)?;
+                Ok((row_slug, usize::try_from(raw_bytes).unwrap_or(0)))
+            })
+            .map_err(|err| MemoryError::Storage(format!("query mental_model quota scan: {err}")))?;
+        for row in rows {
+            let (row_slug, bytes) = row.map_err(|err| {
+                MemoryError::Storage(format!("read mental_model quota row: {err}"))
+            })?;
+            existing.insert(row_slug, bytes);
+        }
+    }
+
+    let prev_bytes = existing.get(slug).copied();
+    let created = prev_bytes.is_none();
+    let next_count = existing.len().saturating_add(usize::from(created));
+    if next_count > MAX_SLOTS_PER_EXTENSION {
+        return Err(MemoryError::InvalidArgument(format!(
+            "standing mental models ({next_count}) would exceed kernel quota of {MAX_SLOTS_PER_EXTENSION} slots"
+        )));
+    }
+    let other_bytes: usize = existing
+        .iter()
+        .filter(|(row_slug, _)| row_slug.as_str() != slug)
+        .map(|(_, bytes)| *bytes)
+        .sum();
+    let reserved_slot_bytes = other_bytes.saturating_add(max_bytes);
+    let effective_limit =
+        host_slot_quota.clamp(MIN_MENTAL_MODEL_SLOT_BYTES, MAX_SLOT_BYTES_PER_EXTENSION);
+    let strictly_shrinking_legacy = prev_bytes.is_some_and(|prev| max_bytes < prev)
+        && reserved_slot_bytes <= MAX_SLOT_BYTES_PER_EXTENSION;
+    if reserved_slot_bytes > effective_limit && !strictly_shrinking_legacy {
+        let host_note = if effective_limit < MAX_SLOT_BYTES_PER_EXTENSION {
+            format!(
+                "; connected oms host enforces legacy {effective_limit}-byte quota — upgrade oms for {MAX_SLOT_BYTES_PER_EXTENSION} bytes, or shrink/delete models to fit within {effective_limit} bytes"
+            )
+        } else {
+            "; shrink another model's max_bytes or delete an unused model first".to_owned()
+        };
+        return Err(MemoryError::InvalidArgument(format!(
+            "total reserved mental model budget ({reserved_slot_bytes} bytes) exceeds extension StaticSlot quota of {effective_limit} bytes (other models reserve {other_bytes} bytes{host_note})"
+        )));
+    }
+
+    Ok(QuotaCheckOutcome {
+        created,
+        reserved_slot_bytes,
+    })
+}
+
+fn persist_upserted_mental_model_tx(
+    tx: &Transaction<'_>,
+    model: &MentalModelRecord,
+    created: bool,
+    prev_revision: u64,
+) -> Result<u64> {
+    let source_ids_json = serde_json::to_string(&model.source_ids)
+        .map_err(|err| MemoryError::Storage(format!("serialize mental_model source_ids: {err}")))?;
+    let max_bytes = i64::try_from(model.max_bytes).unwrap_or(i64::MAX);
+    if created {
+        tx.execute(
+            "INSERT INTO mental_models
+                (slug, bank_pattern, exposure, query_prompt, max_bytes, compiled_md, content_sha256, source_ids_json, dirty, updated_at_ms, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+            params![
+                model.slug,
+                model.bank_pattern,
+                exposure_as_str(model.exposure),
+                model.query_prompt,
+                max_bytes,
+                model.compiled_md,
+                model.content_sha256,
+                source_ids_json,
+                i64::from(model.dirty),
+                model.updated_at_ms,
+            ],
+        )
+        .map_err(|err| {
+            MemoryError::Storage(format!("insert mental_model '{}': {err}", model.slug))
+        })?;
+        Ok(0)
+    } else {
+        save_mental_model_tx(tx, model)?;
+        Ok(prev_revision.saturating_add(1))
+    }
+}
+
+pub(super) fn set_mental_model_tx(
+    tx: &Transaction<'_>,
+    req: &MemoryModelSetRequest,
+    host_slot_quota: usize,
+) -> Result<SetMentalModelOutcome> {
+    let slug = req.slug.trim().to_owned();
+    validate_mental_model_slug(&slug)?;
+
+    let existing_entry = get_mental_model_with_revision_sync(tx, &slug)?;
+    let existing = existing_entry.as_ref().map(|entry| &entry.model);
+
+    let bank_pattern = match req.bank_pattern.as_deref() {
+        Some(pat) => pat.trim().to_owned(),
+        None => existing.map(|m| m.bank_pattern.clone()).ok_or_else(|| {
+            MemoryError::InvalidArgument(
+                "missing required field 'bank_pattern' when creating a new mental model".to_owned(),
+            )
+        })?,
+    };
+    let raw_prompt = match req.query_prompt.as_deref() {
+        Some(prompt) => prompt.to_owned(),
+        None => existing.map(|m| m.query_prompt.clone()).ok_or_else(|| {
+            MemoryError::InvalidArgument(
+                "missing required field 'query_prompt' when creating a new mental model".to_owned(),
+            )
+        })?,
+    };
+    let exposure = req
+        .exposure
+        .or_else(|| existing.map(|m| m.exposure))
+        .unwrap_or(AgentExposure::Foreground);
+    let max_bytes = req
+        .max_bytes
+        .or_else(|| existing.map(|m| m.max_bytes))
+        .unwrap_or(DEFAULT_MENTAL_MODEL_SLOT_BYTES);
+
+    let query_prompt = validate_mental_model_inputs(
+        &slug,
+        &bank_pattern,
+        &raw_prompt,
+        max_bytes,
+        host_slot_quota,
+    )?;
+    let quota = validate_mental_model_quota_tx(tx, &slug, max_bytes, host_slot_quota)?;
+    let (candidate, slot_action) = build_model_set_transition(
+        slug,
+        bank_pattern,
+        exposure,
+        query_prompt,
+        max_bytes,
+        existing,
+    );
+    let prev_revision = existing_entry.as_ref().map_or(0, |entry| entry.revision);
+    let revision = persist_upserted_mental_model_tx(tx, &candidate, quota.created, prev_revision)?;
+
+    Ok(SetMentalModelOutcome {
+        model: candidate,
+        revision,
+        created: quota.created,
+        reserved_slot_bytes: quota.reserved_slot_bytes,
+        slot_action,
+    })
+}
+
+fn build_model_set_transition(
+    slug: String,
+    bank_pattern: String,
+    exposure: AgentExposure,
+    query_prompt: String,
+    max_bytes: usize,
+    existing: Option<&MentalModelRecord>,
+) -> (MentalModelRecord, MentalModelSlotAction) {
+    let Some(prev) = existing else {
+        return (
+            MentalModelRecord {
+                slug,
+                bank_pattern,
+                exposure,
+                query_prompt,
+                max_bytes,
+                compiled_md: String::new(),
+                content_sha256: String::new(),
+                source_ids: Vec::new(),
+                dirty: true,
+                updated_at_ms: 0,
+            },
+            MentalModelSlotAction::None,
+        );
+    };
+
+    let pattern_changed = prev.bank_pattern != bank_pattern;
+    let exposure_changed = prev.exposure != exposure;
+    let prompt_changed = prev.query_prompt != query_prompt;
+    let budget_changed = prev.max_bytes != max_bytes;
+
+    if pattern_changed {
+        let action = if prev.compiled_md.is_empty() && prev.content_sha256.is_empty() {
+            MentalModelSlotAction::None
+        } else {
+            MentalModelSlotAction::Delete
+        };
+        return (
+            MentalModelRecord {
+                slug,
+                bank_pattern,
+                exposure,
+                query_prompt,
+                max_bytes,
+                compiled_md: String::new(),
+                content_sha256: String::new(),
+                source_ids: Vec::new(),
+                dirty: true,
+                updated_at_ms: 0,
+            },
+            action,
+        );
+    }
+
+    if !prev.compiled_md.is_empty() && (exposure_changed || prev.compiled_md.len() > max_bytes) {
+        let clamped = clamp_markdown_bytes(&prev.compiled_md, max_bytes);
+        let is_empty = clamped.is_empty();
+        let new_sha = if is_empty {
+            String::new()
+        } else {
+            sha256_hex(clamped.as_bytes())
+        };
+        let action = if is_empty {
+            MentalModelSlotAction::Delete
+        } else {
+            MentalModelSlotAction::Put(StaticSlot::new(&slug, &clamped).with_exposure(exposure))
+        };
+        return (
+            MentalModelRecord {
+                slug,
+                bank_pattern,
+                exposure,
+                query_prompt,
+                max_bytes,
+                compiled_md: clamped,
+                content_sha256: new_sha,
+                source_ids: if is_empty {
+                    Vec::new()
+                } else {
+                    prev.source_ids.clone()
+                },
+                dirty: prev.dirty || prompt_changed || budget_changed,
+                updated_at_ms: if is_empty { 0 } else { prev.updated_at_ms },
+            },
+            action,
+        );
+    }
+
+    (
+        MentalModelRecord {
+            slug,
+            bank_pattern,
+            exposure,
+            query_prompt,
+            max_bytes,
+            compiled_md: prev.compiled_md.clone(),
+            content_sha256: prev.content_sha256.clone(),
+            source_ids: prev.source_ids.clone(),
+            dirty: prev.dirty || prompt_changed || budget_changed,
+            updated_at_ms: prev.updated_at_ms,
+        },
+        MentalModelSlotAction::None,
+    )
+}
+
+pub(super) fn delete_mental_model_tx(tx: &Transaction<'_>, slug: &str) -> Result<bool> {
+    let deleted = tx
+        .execute("DELETE FROM mental_models WHERE slug = ?1", params![slug])
+        .map_err(|err| MemoryError::Storage(format!("delete mental_model '{slug}': {err}")))?;
+    Ok(deleted > 0)
 }
 
 pub(super) fn list_recent_memories_since_sync(
@@ -872,6 +1290,7 @@ pub(super) fn list_memories_for_bank_pattern_sync(
     conn: &Connection,
     bank_pattern: &str,
     include_historical: bool,
+    fair_per_bank: bool,
     limit: usize,
 ) -> Result<Vec<MemoryRecord>> {
     if limit == 0 {
@@ -893,16 +1312,49 @@ pub(super) fn list_memories_for_bank_pattern_sync(
         i64::try_from(limit).unwrap_or(i64::MAX),
     ));
 
-    let sql = format!(
-        "SELECT {MEMORY_SELECT_COLS}
-         FROM memories m
-         {where_sql}
-         ORDER BY
+    let is_wildcard = bank_pattern == "*" || bank_pattern.ends_with("/*");
+    let use_per_bank_fairness = fair_per_bank && is_wildcard && !include_historical;
+    let order_by_sql = if use_per_bank_fairness {
+        "ROW_NUMBER() OVER (
+                PARTITION BY m.bank
+                ORDER BY
+                    CASE m.kind WHEN 'observation' THEN 0 ELSE 1 END ASC,
+                    CASE m.origin WHEN 'explicit' THEN 0 ELSE 1 END ASC,
+                    m.confidence DESC,
+                    m.access_count DESC,
+                    m.ingested_at_ms DESC,
+                    m.id ASC
+            ) ASC,
             CASE m.kind WHEN 'observation' THEN 0 ELSE 1 END ASC,
             CASE m.origin WHEN 'explicit' THEN 0 ELSE 1 END ASC,
             m.confidence DESC,
             m.access_count DESC,
-            m.ingested_at_ms DESC
+            m.ingested_at_ms DESC,
+            m.bank ASC,
+            m.id ASC"
+    } else if include_historical {
+        "CASE WHEN m.valid_to_ms IS NULL THEN 0 ELSE 1 END ASC,
+            CASE m.kind WHEN 'observation' THEN 0 ELSE 1 END ASC,
+            CASE m.origin WHEN 'explicit' THEN 0 ELSE 1 END ASC,
+            m.confidence DESC,
+            m.access_count DESC,
+            m.ingested_at_ms DESC,
+            m.bank ASC,
+            m.id ASC"
+    } else {
+        "CASE m.kind WHEN 'observation' THEN 0 ELSE 1 END ASC,
+            CASE m.origin WHEN 'explicit' THEN 0 ELSE 1 END ASC,
+            m.confidence DESC,
+            m.access_count DESC,
+            m.ingested_at_ms DESC,
+            m.id ASC"
+    };
+
+    let sql = format!(
+        "SELECT {MEMORY_SELECT_COLS}
+         FROM memories m
+         {where_sql}
+         ORDER BY {order_by_sql}
          LIMIT ?{limit_idx}"
     );
     let mut stmt = conn
@@ -960,20 +1412,28 @@ fn load_all_entity_aliases(conn: &Connection) -> Result<HashMap<String, Vec<Stri
     Ok(map)
 }
 
-fn decode_mental_model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MentalModelRecord> {
+fn decode_versioned_mental_model_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<VersionedMentalModel> {
     let exposure_str: String = row.get(2)?;
-    let source_ids_json: String = row.get(6)?;
-    let dirty_int: i64 = row.get(7)?;
-    Ok(MentalModelRecord {
-        slug: row.get(0)?,
-        bank_pattern: row.get(1)?,
-        exposure: parse_exposure(&exposure_str),
-        query_prompt: row.get(3)?,
-        compiled_md: row.get(4)?,
-        content_sha256: row.get(5)?,
-        source_ids: serde_json::from_str(&source_ids_json).unwrap_or_default(),
-        dirty: dirty_int != 0,
-        updated_at_ms: row.get(8)?,
+    let max_bytes_raw: i64 = row.get(4)?;
+    let source_ids_json: String = row.get(7)?;
+    let dirty_int: i64 = row.get(8)?;
+    let revision_raw: i64 = row.get(10)?;
+    Ok(VersionedMentalModel {
+        model: MentalModelRecord {
+            slug: row.get(0)?,
+            bank_pattern: row.get(1)?,
+            exposure: parse_exposure(&exposure_str),
+            query_prompt: row.get(3)?,
+            max_bytes: usize::try_from(max_bytes_raw).unwrap_or(0),
+            compiled_md: row.get(5)?,
+            content_sha256: row.get(6)?,
+            source_ids: serde_json::from_str(&source_ids_json).unwrap_or_default(),
+            dirty: dirty_int != 0,
+            updated_at_ms: row.get(9)?,
+        },
+        revision: u64::try_from(revision_raw).unwrap_or(0),
     })
 }
 

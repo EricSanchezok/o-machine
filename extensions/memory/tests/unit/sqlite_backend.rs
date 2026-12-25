@@ -6,11 +6,13 @@ use om_ext_memory::backend::tokenize::build_fts_match_query;
 use om_ext_memory::{
     BankAclGrantInput, BankPermission, CandidateQueryOpts, EdgeKind, EmbeddingBackfillItem,
     EmbeddingCalibration, EpisodeRecord, ForgetMemoryInput, MAX_ITEMS_PER_CLUSTER,
+    MAX_PEER_PROFILES_SLOT_BYTES, MAX_SELF_PREFS_SLOT_BYTES, MAX_SELF_PRIVATE_SLOT_BYTES,
     MemoryAclSetRequest, MemoryBackend as _, MemoryEntityListRequest, MemoryEpisodeListRequest,
-    MemoryError, MemoryGraphRequest, MemoryKind, MemoryListRequest, MemoryOrigin, SqliteBackend,
-    StreamCursor, WriteMemoryInput,
+    MemoryError, MemoryGraphRequest, MemoryKind, MemoryListRequest, MemoryOrigin,
+    MentalModelRecord, SLOT_PEER_PROFILES, SLOT_SELF_PREFS, SLOT_SELF_PRIVATE, SqliteBackend,
+    StreamCursor, WriteMemoryInput, validate_mental_model_slug,
 };
-use proto::BotId;
+use proto::{AgentExposure, BotId};
 use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -44,7 +46,7 @@ async fn sqlite_backend_migrations_cjk_fts5_dedup_edges_and_forget_lifecycle() -
 
     let health = backend.health_check().await?;
     assert_eq!(health.backend, "sqlite");
-    assert_eq!(health.schema_version, 1);
+    assert_eq!(health.schema_version, 2);
     assert_eq!(health.active_memories, 0);
 
     // 1. Insert bilingual CJK + English memory with explicit entity & dense vector.
@@ -467,22 +469,28 @@ async fn sqlite_backend_cold_seams_models_conflicts_alias_merge_and_clusters() -
     let backend = SqliteBackend::open(dir.path().join("cold.db")).await?;
     let now_ms = 1_733_529_600_000_i64;
 
-    // 1. Standing mental_models seeded on open and marked dirty on bank writes.
+    // 1. Standing mental_models seeded via v2 migration and marked dirty on bank writes.
     let models = backend.list_mental_models().await?;
-    assert_eq!(models.len(), 2);
-    assert_eq!(models[0].slug, "self_prefs");
-    assert_eq!(models[1].slug, "self_private");
-    let mut clean_prefs = models[0].clone();
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[0].slug, SLOT_PEER_PROFILES);
+    assert_eq!(models[0].max_bytes, MAX_PEER_PROFILES_SLOT_BYTES);
+    assert_eq!(models[1].slug, SLOT_SELF_PREFS);
+    assert_eq!(models[1].max_bytes, MAX_SELF_PREFS_SLOT_BYTES);
+    assert_eq!(models[2].slug, SLOT_SELF_PRIVATE);
+    assert_eq!(models[2].max_bytes, MAX_SELF_PRIVATE_SLOT_BYTES);
+    assert!(models.iter().all(|m| m.updated_at_ms == 0));
+
+    let mut clean_prefs = models[1].clone();
     clean_prefs.dirty = false;
     clean_prefs.compiled_md = "- Prefers espresso".to_owned();
     backend.save_mental_model(&clean_prefs).await?;
-    assert_eq!(backend.stats().await?.mental_models_dirty, 1);
+    assert_eq!(backend.stats().await?.mental_models_dirty, 2);
 
     let mut explicit_pref = make_write("self/prefs", "User strictly prefers espresso", now_ms);
     explicit_pref.origin = MemoryOrigin::Explicit;
     explicit_pref.entities = vec!["Espresso".to_owned()];
     let m_explicit = backend.remember(explicit_pref).await?.memory;
-    assert_eq!(backend.stats().await?.mental_models_dirty, 2);
+    assert_eq!(backend.stats().await?.mental_models_dirty, 3);
 
     // 2. Extracted memory must NOT get `origin = explicit` as a conflict supersession candidate.
     let mut extracted_pref = make_write(
@@ -1496,6 +1504,363 @@ async fn observation_clusters_cap_at_20_items_and_exclude_hub_entities() -> Test
         })
         .ok_or("expected non-hub 'Kestrel' entity cluster")?;
     assert_eq!(kestrel_cluster.memories.len(), 5);
+
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_v1_to_v2_migration_creates_backup_preserves_models_and_seeds_peer_profiles()
+-> TestResult {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("legacy_v1.db");
+
+    // Create an authentic v1 database with pre-compiled `self_private` & `self_prefs` (no `max_bytes`).
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE memory_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE stream_cursors (stream_key TEXT PRIMARY KEY, last_event_id INTEGER NOT NULL, last_processed_ms INTEGER NOT NULL);
+             CREATE TABLE episodes (id TEXT PRIMARY KEY, stream_key TEXT NOT NULL, bot_id TEXT, channel_id TEXT, start_event_id INTEGER NOT NULL, end_event_id INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER NOT NULL, summary TEXT NOT NULL, tags_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'active', UNIQUE(stream_key, start_event_id, end_event_id));
+             CREATE TABLE entities (id TEXT PRIMARY KEY, canonical_name TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', name_embedding BLOB, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, mention_count INTEGER NOT NULL DEFAULT 1);
+             CREATE TABLE entity_aliases (alias_norm TEXT PRIMARY KEY, entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, raw_alias TEXT NOT NULL);
+             CREATE TABLE memories (id TEXT PRIMARY KEY, bank TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, content_norm TEXT NOT NULL, tags_json TEXT NOT NULL DEFAULT '[]', origin TEXT NOT NULL, source_actor TEXT NOT NULL, confidence REAL NOT NULL DEFAULT 1.0, access_count INTEGER NOT NULL DEFAULT 0, last_accessed_ms INTEGER, valid_from_ms INTEGER, valid_to_ms INTEGER, superseded_by TEXT, ingested_at_ms INTEGER NOT NULL, episode_id TEXT REFERENCES episodes(id) ON DELETE SET NULL, stream_key TEXT, start_event_id INTEGER, end_event_id INTEGER, embedding BLOB);
+             CREATE VIRTUAL TABLE memories_fts USING fts5(memory_id UNINDEXED, bank UNINDEXED, content_tokens, tokenize = 'unicode61 remove_diacritics 2');
+             CREATE TABLE memory_entities (memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, PRIMARY KEY (memory_id, entity_id));
+             CREATE TABLE memory_evidence (memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, episode_id TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE, PRIMARY KEY (memory_id, episode_id));
+             CREATE TABLE memory_edges (src_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, dst_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, edge_kind TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0, created_at_ms INTEGER NOT NULL, PRIMARY KEY (src_id, dst_id, edge_kind));
+             CREATE TABLE bot_bank_acl (bot_id TEXT NOT NULL, bank_pattern TEXT NOT NULL, permission TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'operator', updated_at_ms INTEGER NOT NULL, PRIMARY KEY (bot_id, bank_pattern));
+             CREATE TABLE mental_models (slug TEXT PRIMARY KEY, bank_pattern TEXT NOT NULL, exposure TEXT NOT NULL, query_prompt TEXT NOT NULL, compiled_md TEXT NOT NULL DEFAULT '', content_sha256 TEXT NOT NULL DEFAULT '', source_ids_json TEXT NOT NULL DEFAULT '[]', dirty INTEGER NOT NULL DEFAULT 1, updated_at_ms INTEGER NOT NULL);
+             INSERT INTO mental_models VALUES ('self_private', 'self/private', 'foreground', 'custom private prompt', '## Existing Private', 'sha_priv', '[\"m1\"]', 0, 1700000000000);
+             INSERT INTO mental_models VALUES ('self_prefs', 'self/prefs', 'both', 'custom prefs prompt', '## Existing Prefs', 'sha_prefs', '[\"m2\"]', 0, 1700000000000);",
+        )?;
+    }
+
+    let backend = SqliteBackend::open(&db_path).await?;
+    assert_eq!(backend.health_check().await?.schema_version, 2);
+
+    // Pre-migration backup file MUST exist with `0600` permissions on Unix.
+    let backups: Vec<_> = std::fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("legacy_v1.db.pre-migrate-v1-to-v2-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = backups[0].metadata()?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let models = backend.list_mental_models().await?;
+    assert_eq!(models.len(), 3);
+    let priv_m = models
+        .iter()
+        .find(|m| m.slug == SLOT_SELF_PRIVATE)
+        .ok_or("missing self_private")?;
+    assert_eq!(priv_m.compiled_md, "## Existing Private");
+    assert_eq!(priv_m.max_bytes, MAX_SELF_PRIVATE_SLOT_BYTES);
+    assert!(!priv_m.dirty);
+
+    let peer_m = models
+        .iter()
+        .find(|m| m.slug == SLOT_PEER_PROFILES)
+        .ok_or("missing peer_profiles")?;
+    assert_eq!(peer_m.bank_pattern, "peer/*");
+    assert_eq!(peer_m.exposure, AgentExposure::Foreground);
+    assert_eq!(peer_m.max_bytes, MAX_PEER_PROFILES_SLOT_BYTES);
+    assert!(
+        !peer_m
+            .query_prompt
+            .to_ascii_lowercase()
+            .contains("primary user"),
+        "peer_profiles prompt must not overlap self_private's primary user/owner boundary"
+    );
+    assert!(peer_m.dirty);
+    assert_eq!(peer_m.updated_at_ms, 0);
+
+    // Deleting a seeded default model MUST survive reopen without zombie resurrection.
+    assert!(backend.delete_mental_model(SLOT_PEER_PROFILES).await?);
+    // `save_mental_model` must NEVER resurrect a deleted row.
+    backend.save_mental_model(peer_m).await?;
+    assert!(
+        backend
+            .get_mental_model(SLOT_PEER_PROFILES)
+            .await?
+            .is_none()
+    );
+    backend.close().await?;
+
+    let reopened = SqliteBackend::open(&db_path).await?;
+    assert!(
+        reopened
+            .get_mental_model(SLOT_PEER_PROFILES)
+            .await?
+            .is_none()
+    );
+    assert_eq!(reopened.list_mental_models().await?.len(), 2);
+    reopened.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_v1_to_v2_migration_skips_peer_seed_when_over_budget_and_hardens_backup()
+-> TestResult {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("over_budget_v1.db");
+
+    // Pre-populate a v1 database with 7 custom models + 2 defaults (6k + 2k + 7*2k? Wait: 6k + 2k + 3*2k = 14k -> adding 6k peer_profiles would exceed 16_384 B).
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE memory_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE stream_cursors (stream_key TEXT PRIMARY KEY, last_event_id INTEGER NOT NULL, last_processed_ms INTEGER NOT NULL);
+             CREATE TABLE episodes (id TEXT PRIMARY KEY, stream_key TEXT NOT NULL, bot_id TEXT, channel_id TEXT, start_event_id INTEGER NOT NULL, end_event_id INTEGER NOT NULL, started_at_ms INTEGER NOT NULL, ended_at_ms INTEGER NOT NULL, summary TEXT NOT NULL, tags_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'active', UNIQUE(stream_key, start_event_id, end_event_id));
+             CREATE TABLE entities (id TEXT PRIMARY KEY, canonical_name TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', name_embedding BLOB, first_seen_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, mention_count INTEGER NOT NULL DEFAULT 1);
+             CREATE TABLE entity_aliases (alias_norm TEXT PRIMARY KEY, entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, raw_alias TEXT NOT NULL);
+             CREATE TABLE memories (id TEXT PRIMARY KEY, bank TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL, content_norm TEXT NOT NULL, tags_json TEXT NOT NULL DEFAULT '[]', origin TEXT NOT NULL, source_actor TEXT NOT NULL, confidence REAL NOT NULL DEFAULT 1.0, access_count INTEGER NOT NULL DEFAULT 0, last_accessed_ms INTEGER, valid_from_ms INTEGER, valid_to_ms INTEGER, superseded_by TEXT, ingested_at_ms INTEGER NOT NULL, episode_id TEXT REFERENCES episodes(id) ON DELETE SET NULL, stream_key TEXT, start_event_id INTEGER, end_event_id INTEGER, embedding BLOB);
+             CREATE VIRTUAL TABLE memories_fts USING fts5(memory_id UNINDEXED, bank UNINDEXED, content_tokens, tokenize = 'unicode61 remove_diacritics 2');
+             CREATE TABLE memory_entities (memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, PRIMARY KEY (memory_id, entity_id));
+             CREATE TABLE memory_evidence (memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, episode_id TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE, PRIMARY KEY (memory_id, episode_id));
+             CREATE TABLE memory_edges (src_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, dst_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, edge_kind TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0, created_at_ms INTEGER NOT NULL, PRIMARY KEY (src_id, dst_id, edge_kind));
+             CREATE TABLE bot_bank_acl (bot_id TEXT NOT NULL, bank_pattern TEXT NOT NULL, permission TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'operator', updated_at_ms INTEGER NOT NULL, PRIMARY KEY (bot_id, bank_pattern));
+             CREATE TABLE mental_models (slug TEXT PRIMARY KEY, bank_pattern TEXT NOT NULL, exposure TEXT NOT NULL, query_prompt TEXT NOT NULL, compiled_md TEXT NOT NULL DEFAULT '', content_sha256 TEXT NOT NULL DEFAULT '', source_ids_json TEXT NOT NULL DEFAULT '[]', dirty INTEGER NOT NULL DEFAULT 1, updated_at_ms INTEGER NOT NULL);
+             INSERT INTO mental_models VALUES ('self_private', 'self/private', 'foreground', 'p', '', '', '[]', 0, 0);
+             INSERT INTO mental_models VALUES ('self_prefs', 'self/prefs', 'both', 'p', '', '', '[]', 0, 0);
+             INSERT INTO mental_models VALUES ('custom_a', 'work/a', 'both', 'p', '', '', '[]', 0, 0);
+             INSERT INTO mental_models VALUES ('custom_b', 'work/b', 'both', 'p', '', '', '[]', 0, 0);",
+        )?;
+    }
+
+    let backend = SqliteBackend::open(&db_path).await?;
+    let models = backend.list_mental_models().await?;
+    // 6144 + 2048 + 2048 + 2048 = 12288; adding 6144 peer_profiles (18432 > 16384) must be skipped.
+    assert!(models.iter().all(|m| m.slug != SLOT_PEER_PROFILES));
+    let total_reserved: usize = models.iter().map(|m| m.max_bytes).sum();
+    assert_eq!(total_reserved, 12_288);
+    backend.close().await?;
+
+    // Back-to-back same-ms upgrades on two v1 DBs in the same directory produce unique backup files.
+    for idx in 0..2 {
+        let p = dir.path().join(format!("same_ms_{idx}.db"));
+        let conn = rusqlite::Connection::open(&p)?;
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE mental_models (slug TEXT PRIMARY KEY, bank_pattern TEXT NOT NULL, exposure TEXT NOT NULL, query_prompt TEXT NOT NULL, compiled_md TEXT NOT NULL DEFAULT '', content_sha256 TEXT NOT NULL DEFAULT '', source_ids_json TEXT NOT NULL DEFAULT '[]', dirty INTEGER NOT NULL DEFAULT 1, updated_at_ms INTEGER NOT NULL);",
+        )?;
+        drop(conn);
+        let mut conn = rusqlite::Connection::open(&p)?;
+        let applied = om_ext_memory::backend::migrations::apply_migrations(&mut conn, &p)?;
+        assert_eq!(applied, 2);
+    }
+    let unique_backups: Vec<_> = std::fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .contains(".pre-migrate-v1-to-v2-")
+        })
+        .collect();
+    assert_eq!(unique_backups.len(), 3);
+
+    // Failed migration after backup MUST include the preserved backup path in its error message.
+    let broken_path = dir.path().join("broken_v1.db");
+    {
+        let mut conn = rusqlite::Connection::open(&broken_path)?;
+        conn.execute_batch("PRAGMA user_version = 1;")?;
+        let Err(err) =
+            om_ext_memory::backend::migrations::apply_migrations(&mut conn, &broken_path)
+        else {
+            return Err("v1 DB missing mental_models table must fail v2 migration".into());
+        };
+        assert!(
+            err.to_string()
+                .contains("pre-migration backup preserved at"),
+            "migration failure must surface backup path: {err}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_set_mental_model_edge_cases_and_export_history_order() -> TestResult {
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("set_edge_cases.db")).await?;
+
+    // 1. Exposure change on a clean empty model must NOT mark it dirty.
+    let prefs = backend
+        .get_mental_model(SLOT_SELF_PREFS)
+        .await?
+        .ok_or("missing self_prefs")?;
+    backend
+        .save_mental_model(&MentalModelRecord {
+            dirty: false,
+            ..prefs
+        })
+        .await?;
+    let exposure_only = backend
+        .set_mental_model(
+            &om_ext_memory::MemoryModelSetRequest {
+                slug: SLOT_SELF_PREFS.to_owned(),
+                bank_pattern: None,
+                exposure: Some(AgentExposure::Foreground),
+                query_prompt: None,
+                max_bytes: None,
+            },
+            proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION,
+        )
+        .await?;
+    assert!(
+        !exposure_only.model.dirty,
+        "changing exposure on an empty clean model must keep dirty == false"
+    );
+    assert_eq!(
+        exposure_only.slot_action,
+        om_ext_memory::MentalModelSlotAction::None
+    );
+
+    // 2. Clamping a fence/whitespace-only compiled_md to empty clears `source_ids` & `updated_at_ms`.
+    backend
+        .save_mental_model(&MentalModelRecord {
+            compiled_md: "```markdown\n   \n```".to_owned(),
+            content_sha256: "fence_only_sha".to_owned(),
+            source_ids: vec!["mem_phantom".to_owned()],
+            dirty: false,
+            updated_at_ms: 1_700_000_000_000,
+            ..exposure_only.model
+        })
+        .await?;
+    let cleared = backend
+        .set_mental_model(
+            &om_ext_memory::MemoryModelSetRequest {
+                slug: SLOT_SELF_PREFS.to_owned(),
+                bank_pattern: None,
+                exposure: Some(AgentExposure::Both),
+                query_prompt: None,
+                max_bytes: None,
+            },
+            proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION,
+        )
+        .await?;
+    assert!(cleared.model.compiled_md.is_empty());
+    assert!(cleared.model.source_ids.is_empty());
+    assert_eq!(cleared.model.updated_at_ms, 0);
+    assert_eq!(
+        cleared.slot_action,
+        om_ext_memory::MentalModelSlotAction::Delete
+    );
+
+    // 3. `list_memories_for_bank_pattern` with `fair_per_bank = false` & `include_historical = true`
+    //    orders active rows strictly ahead of historical rows (for `export.rs`).
+    let t0 = 1_733_529_600_000_i64;
+    let hist = backend
+        .remember(make_write("work/alpha", "Old superseded fact", t0))
+        .await?
+        .memory;
+    backend
+        .forget(om_ext_memory::ForgetMemoryInput {
+            memory_id: hist.id.clone(),
+            now_ms: t0 + 1_000,
+            superseded_by: None,
+        })
+        .await?;
+    let active = backend
+        .remember(make_write("work/beta", "Current active fact", t0 + 2_000))
+        .await?
+        .memory;
+    let export_rows = backend
+        .list_memories_for_bank_pattern("*", true, false, 1)
+        .await?;
+    assert_eq!(export_rows.len(), 1);
+    assert_eq!(
+        export_rows[0].id, active.id,
+        "non-fair export query must prioritize active rows ahead of historical rows"
+    );
+
+    backend.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_mental_model_upsert_quota_and_wildcard_per_bank_fairness() -> TestResult {
+    assert!(validate_mental_model_slug("peer_profiles").is_ok());
+    assert!(validate_mental_model_slug("work-2").is_ok());
+    assert!(validate_mental_model_slug("").is_err());
+    assert!(validate_mental_model_slug("_leading").is_err());
+    assert!(validate_mental_model_slug("bad:slug").is_err());
+    assert!(validate_mental_model_slug("BadCase").is_err());
+
+    let dir = tempdir()?;
+    let backend = SqliteBackend::open(dir.path().join("quota_fair.db")).await?;
+
+    // Defaults reserve 14_336 B -> adding 2_048 B reaches exact 16_384 B cap; adding more fails.
+    let ok_custom = om_ext_memory::MemoryModelSetRequest {
+        slug: "work_core".to_owned(),
+        bank_pattern: Some("work/*".to_owned()),
+        exposure: Some(AgentExposure::Both),
+        query_prompt: Some("Summarize work projects.".to_owned()),
+        max_bytes: Some(2_048),
+    };
+    let out = backend
+        .set_mental_model(&ok_custom, proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION)
+        .await?;
+    assert!(out.created);
+    assert_eq!(out.reserved_slot_bytes, 16_384);
+
+    let overflow = om_ext_memory::MemoryModelSetRequest {
+        slug: "work_extra".to_owned(),
+        max_bytes: Some(512),
+        ..ok_custom.clone()
+    };
+    assert!(matches!(
+        backend
+            .set_mental_model(&overflow, proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION)
+            .await,
+        Err(MemoryError::InvalidArgument(_))
+    ));
+
+    // Wildcard `peer/*` query interleaves fairly across banks so a large bank never crowds out smaller peers.
+    let t0 = 1_733_529_600_000_i64;
+    for i in 0..10_i64 {
+        backend
+            .remember(make_write(
+                "peer/eric",
+                &format!("Eric detailed fact #{i} about travel and papers"),
+                t0 + i * 1_000,
+            ))
+            .await?;
+    }
+    for i in 0..2_i64 {
+        backend
+            .remember(make_write(
+                "peer/alice",
+                &format!("Alice key fact #{i} about collaboration"),
+                t0 + i * 1_000,
+            ))
+            .await?;
+    }
+    let fair_window = backend
+        .list_memories_for_bank_pattern("peer/*", false, true, 6)
+        .await?;
+    assert_eq!(fair_window.len(), 6);
+    assert_eq!(
+        fair_window
+            .iter()
+            .filter(|m| m.bank == "peer/alice")
+            .count(),
+        2,
+        "smaller peer/alice bank must receive fair representation alongside peer/eric"
+    );
+    assert_eq!(
+        fair_window.iter().filter(|m| m.bank == "peer/eric").count(),
+        4
+    );
 
     backend.close().await?;
     Ok(())

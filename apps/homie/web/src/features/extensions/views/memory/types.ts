@@ -1,5 +1,5 @@
 /**
- * Exact wire TypeScript contracts mirroring `extensions/memory/src/contract.rs` (`memory@1.0`).
+ * Exact wire TypeScript contracts mirroring `extensions/memory/src/contract.rs` (`memory@1.1`).
  * Keep field names strictly `snake_case` to honor `#[serde(deny_unknown_fields)]` on requests.
  */
 
@@ -186,6 +186,7 @@ export interface MentalModelRecord {
   bank_pattern: string;
   exposure: string;
   query_prompt: string;
+  max_bytes?: number;
   compiled_md: string;
   content_sha256: string;
   source_ids: string[];
@@ -208,6 +209,7 @@ export interface MemoryDreamReport {
 export interface MemoryModelsResponse {
   models: MentalModelRecord[];
   total_slot_bytes: number;
+  reserved_slot_bytes?: number;
   max_slot_bytes: number;
 }
 
@@ -317,6 +319,7 @@ export function formatMemoryActor(actor: string, botNames?: ReadonlyMap<string, 
 
 export function formatMentalModelTitle(slug: string): string {
   if (slug === 'self_private') return '个人画像';
+  if (slug === 'peer_profiles') return '人物档案';
   if (slug === 'self_prefs') return '偏好摘要';
   return slug;
 }

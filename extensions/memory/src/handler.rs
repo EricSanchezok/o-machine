@@ -7,12 +7,13 @@
 //! - Upcall #3 (`Hook`): `BeforeInfer` named hooks `recall_self`, `recall_shared`, `recall_bot`
 //! - Upcall #4 (`Signal`): `Events` (coreference + debounce extension), `Turns` (Foreground Warm
 //!   Path debounce), & `Bots` (`BotMetaCache` invalidation + milestone ingestion)
-//! - Upcall #5 (`Control`): 16 live `memory.*` RPCs including `test_config`, `search(explain)`, `acl.*`, `dream`, `models`, `export`, `graph`, `entity.list`, and `episode.list`
+//! - Upcall #5 (`Control`): 18 live `memory.*` RPCs including `test_config`, `search(explain)`, `acl.*`, `dream`, `models`, `model.{set,delete}`, `export`, `graph`, `entity.list`, and `episode.list`
 //! - Live hot configuration reconciliation via `on_config_changed`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -26,7 +27,9 @@ use proto::hook::{
     BeforeInferOutput, BeforeInferPayload, HookFailurePolicy, HookInput, HookMeta, HookOutput,
     HookPoint,
 };
-use proto::runtime::MAX_SLOT_BYTES_PER_EXTENSION;
+use proto::runtime::{
+    LEGACY_MAX_SLOT_BYTES_PER_EXTENSION, MAX_SLOT_BYTES_PER_EXTENSION, effective_slot_bytes_quota,
+};
 use proto::signal::{Signal, SignalChannel, SignalFilter, SignalSpec, SignalTopic};
 use proto::time::{format_utc_date, format_utc_rfc3339, parse_utc_date_or_rfc3339_ms};
 use proto::wire::ExtensionRegistration;
@@ -41,24 +44,29 @@ use serde_json::json;
 use tracing::{debug, info, warn};
 
 use crate::acl::{BankAclResolver, GatewayBotMetaProvider};
-use crate::backend::{CandidateQueryOpts, ForgetMemoryInput, MemoryBackend, WriteMemoryInput};
+use crate::backend::{
+    CandidateQueryOpts, ForgetMemoryInput, MemoryBackend, MentalModelSlotAction, WriteMemoryInput,
+};
 use crate::bank::{bot_private_bank, validate_bank_pattern};
 use crate::config::MemoryRuntimeConfig;
 use crate::contract::{
     BANK_SELF_PRIVATE, CONTROL_ACL_GET, CONTROL_ACL_SET, CONTROL_BANK_LIST, CONTROL_DREAM,
     CONTROL_ENTITY_LIST, CONTROL_EPISODE_LIST, CONTROL_EXPORT, CONTROL_FORGET, CONTROL_GRAPH,
-    CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODELS, CONTROL_REMEMBER, CONTROL_SEARCH,
-    CONTROL_STATUS, CONTROL_TEST_CONFIG, EmbedderMode, HOOK_RECALL_BOT, HOOK_RECALL_SELF,
-    HOOK_RECALL_SHARED, MEMORY_CAPABILITY_GROUP, MEMORY_CONTROL_NAMESPACE, MemoryAclGetRequest,
-    MemoryAclGetResponse, MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse,
-    MemoryConfigTestReport, MemoryDreamRequest, MemoryEntityListRequest, MemoryEpisodeListRequest,
-    MemoryError, MemoryExportRequest, MemoryForgetRequest, MemoryForgetResponse,
-    MemoryGraphRequest, MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest,
-    MemoryModelsResponse, MemoryOrigin, MemoryRememberRequest, MemoryRememberResponse,
-    MemorySearchRequest, MemoryStatusReport, ProviderStatus, RerankerMode, Result,
-    SIGNAL_DREAM_COMPLETED, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED, TOOL_DRILL_DOWN,
-    TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER,
+    CONTROL_INSPECT, CONTROL_LIST, CONTROL_MODEL_DELETE, CONTROL_MODEL_SET, CONTROL_MODELS,
+    CONTROL_REMEMBER, CONTROL_SEARCH, CONTROL_STATUS, CONTROL_TEST_CONFIG, EmbedderMode,
+    HOOK_RECALL_BOT, HOOK_RECALL_SELF, HOOK_RECALL_SHARED, MEMORY_CAPABILITY_GROUP,
+    MEMORY_CONTROL_NAMESPACE, MEMORY_INTERFACE_CONTRACT, MemoryAclGetRequest, MemoryAclGetResponse,
+    MemoryAclSetRequest, MemoryAclSetResponse, MemoryBankListResponse, MemoryConfigTestReport,
+    MemoryDreamRequest, MemoryEntityListRequest, MemoryEpisodeListRequest, MemoryError,
+    MemoryExportRequest, MemoryForgetRequest, MemoryForgetResponse, MemoryGraphRequest,
+    MemoryInspectRequest, MemoryInspectResponse, MemoryKind, MemoryListRequest,
+    MemoryModelDeleteRequest, MemoryModelDeleteResponse, MemoryModelSetRequest,
+    MemoryModelSetResponse, MemoryModelsResponse, MemoryOrigin, MemoryRememberRequest,
+    MemoryRememberResponse, MemorySearchRequest, MemoryStatusReport, ProviderStatus, RerankerMode,
+    Result, SIGNAL_DREAM_COMPLETED, SIGNAL_FORGOTTEN, SIGNAL_INGESTED, SIGNAL_UPDATED,
+    TOOL_DRILL_DOWN, TOOL_FORGET, TOOL_RECALL, TOOL_REMEMBER, validate_mental_model_slug,
 };
+use crate::dream::mental_model::{converge_slot_for_slug, reconcile_mental_model_slots};
 use crate::dream::{Dreamer, DreamerInit, GatewaySlotPublisher, SlotPublisher};
 use crate::embed::{Embedder, Reranker};
 use crate::export::export_memory_markdown;
@@ -94,6 +102,13 @@ pub struct MemoryManagerInit {
     pub observer: Option<Arc<WarmObserver>>,
     /// Optional non-blocking Cold Path sleep-time `Dreamer` (`Some` in production).
     pub dreamer: Option<Arc<Dreamer>>,
+    /// Optional kernel `StaticSlot` publisher used by `memory.model.{set,delete}` and
+    /// `on_registered` reconciliation (`Some` in production).
+    pub slots: Option<Arc<dyn SlotPublisher>>,
+    /// Optional shared live host per-extension `StaticSlot` byte quota updated on registration
+    /// (`8_192` on legacy `oms <= v0.1.6` hosts, `16_384` when `SlotQuota16k` is negotiated;
+    /// defaults to `16_384` when `None`).
+    pub host_slot_quota: Option<Arc<AtomicUsize>>,
     /// Standalone fallback configuration used only when host declarative config is unavailable.
     pub fallback_config: MemoryRuntimeConfig,
 }
@@ -162,6 +177,8 @@ pub struct MemoryManager {
     coordinator: Option<Arc<ModelRuntimeCoordinator>>,
     observer: Option<Arc<WarmObserver>>,
     dreamer: Option<Arc<Dreamer>>,
+    slots: Option<Arc<dyn SlotPublisher>>,
+    host_slot_quota: Arc<AtomicUsize>,
     touch_worker: AccessTouchWorker,
     acl: Arc<BankAclResolver>,
     recall: Arc<RecallEngine>,
@@ -203,6 +220,10 @@ impl MemoryManager {
             coordinator: init.coordinator,
             observer: init.observer,
             dreamer: init.dreamer,
+            slots: init.slots,
+            host_slot_quota: init
+                .host_slot_quota
+                .unwrap_or_else(|| Arc::new(AtomicUsize::new(MAX_SLOT_BYTES_PER_EXTENSION))),
             touch_worker,
             acl: init.acl,
             recall,
@@ -241,6 +262,9 @@ impl MemoryManager {
         let generator: Arc<dyn TextGenerator> =
             Arc::new(GatewayTextGenerator::new(omachine.clone()));
         let slots: Arc<dyn SlotPublisher> = Arc::new(GatewaySlotPublisher::new(omachine.clone()));
+        // Fail-safe to the legacy `8 KiB` quota until `on_session_features` confirms
+        // `ExtensionFeature::SlotQuota16k` during frame #0 `Registered` handshake.
+        let host_slot_quota = Arc::new(AtomicUsize::new(LEGACY_MAX_SLOT_BYTES_PER_EXTENSION));
         let observer = Arc::new(WarmObserver::spawn(WarmObserverInit {
             omachine: omachine.clone(),
             own_source_id: own_source_id.clone(),
@@ -257,9 +281,10 @@ impl MemoryManager {
             backend: Arc::clone(&backend),
             embedder: Arc::clone(&embedder) as Arc<dyn Embedder>,
             generator,
-            slots,
+            slots: Arc::clone(&slots),
             observer: Some(Arc::clone(&observer)),
             coordinator: Some(Arc::clone(&coordinator)),
+            host_slot_quota: Some(Arc::clone(&host_slot_quota)),
             initial_config: fallback_config.clone(),
         }));
         Self::new(MemoryManagerInit {
@@ -272,8 +297,18 @@ impl MemoryManager {
             acl,
             observer: Some(observer),
             dreamer: Some(dreamer),
+            slots: Some(slots),
+            host_slot_quota: Some(host_slot_quota),
             fallback_config,
         })
+    }
+
+    /// Returns the live negotiated host per-extension `StaticSlot` byte quota (`8_192` on legacy
+    /// `oms <= v0.1.6` hosts, `16_384` when `ExtensionFeature::SlotQuota16k` is negotiated).
+    #[inline]
+    #[must_use]
+    pub fn host_slot_quota(&self) -> usize {
+        self.host_slot_quota.load(Ordering::Acquire)
     }
 
     /// Returns the attached [`WarmObserver`] handle when enabled.
@@ -345,7 +380,7 @@ impl MemoryManager {
         vec![CapabilityGroup {
             name: MEMORY_CAPABILITY_GROUP.to_owned(),
             exposure: AgentExposure::Both,
-            interface: proto::InterfaceContract::parse("memory@1.0").ok(),
+            interface: proto::InterfaceContract::parse(MEMORY_INTERFACE_CONTRACT).ok(),
             claim: Some(
                 "Long-term cognitive memory: recall facts/decisions/preferences, drill down into original conversation transcripts, and record durable memories."
                     .to_owned(),
@@ -361,7 +396,7 @@ impl MemoryManager {
                         "type": "object",
                         "properties": {
                             "query": { "type": "string", "description": "Natural-language search query" },
-                            "bank": { "type": "string", "description": "Optional exact bank path or '<prefix>/*' pattern (e.g. 'self/*', 'work/backend', 'share/*')" },
+                            "bank": { "type": "string", "description": "Optional exact bank path or '<prefix>/*' pattern (e.g. 'self/*', 'peer/*', 'work/backend', 'share/*')" },
                             "kind": { "type": "string", "enum": ["world", "experience", "observation"], "description": "Optional memory kind filter: 'world' (objective facts/state), 'experience' (preferences/decisions/outcomes), or 'observation' (consolidated patterns)" },
                             "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tag filter (matches memories containing any listed tag)" },
                             "since": { "type": "string", "description": "Optional inclusive lower UTC date ('YYYY-MM-DD') or RFC 3339 timestamp" },
@@ -406,7 +441,7 @@ surface: proto::InvocationSurface::Direct,
                         "type": "object",
                         "properties": {
                             "content": { "type": "string", "description": "Self-contained narrative statement with resolved names and dates" },
-                            "bank": { "type": "string", "description": "Optional target hierarchical bank path (e.g. 'self/private', 'self/prefs', 'self/projects/<name>', 'work/<team>', 'share/<topic>')" },
+                            "bank": { "type": "string", "description": "Optional target hierarchical bank path (e.g. 'self/private', 'self/prefs', 'peer/<name>', 'self/projects/<name>', 'work/<team>', 'share/<topic>')" },
                             "kind": { "type": "string", "enum": ["world", "experience", "observation"], "default": "world", "description": "'world' for objective facts/state, 'experience' for preferences/decisions/outcomes, 'observation' for synthesized patterns" },
                             "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional concise lowercase tags for filtering" },
                             "entities": { "type": "array", "items": { "type": "string" }, "description": "Optional canonical entity names (people, projects, services) linked in memory" },
@@ -492,7 +527,7 @@ requires: Vec::new(),
         ]
     }
 
-    /// Declares the self-described `memory.*` Control Plane service (`16` live actions).
+    /// Declares the self-described `memory.*` Control Plane service (`18` live actions).
     #[must_use]
     pub fn control_services() -> Vec<ControlServiceSpec> {
         let mut spec = ControlServiceSpec::new(MEMORY_CONTROL_NAMESPACE)
@@ -549,6 +584,14 @@ requires: Vec::new(),
                         "List standing compiled mental models, dirty flags, and StaticSlot byte utilization",
                     ),
                     ControlActionSpec::new(
+                        CONTROL_MODEL_SET,
+                        "Create or update a standing mental model definition and per-model StaticSlot byte budget",
+                    ),
+                    ControlActionSpec::new(
+                        CONTROL_MODEL_DELETE,
+                        "Delete a standing mental model and remove its projected kernel StaticSlot",
+                    ),
+                    ControlActionSpec::new(
                         CONTROL_EXPORT,
                         "Export standing mental models and memories into deterministic Markdown",
                     ),
@@ -565,11 +608,7 @@ requires: Vec::new(),
                         "List tape-anchored L2 episodes filtered by stream, Bot, status, and time window",
                     ),
                 ]);
-        spec.interface = proto::InterfaceContract::new(
-            MEMORY_CONTROL_NAMESPACE,
-            proto::ContractVersion::new(1, 0),
-        )
-        .ok();
+        spec.interface = proto::InterfaceContract::parse(MEMORY_INTERFACE_CONTRACT).ok();
         vec![spec]
     }
 
@@ -1236,10 +1275,113 @@ requires: Vec::new(),
     async fn handle_control_models(&self) -> Result<Value> {
         let models = self.backend.list_mental_models().await?;
         let total_slot_bytes: usize = models.iter().map(|m| m.compiled_md.len()).sum();
+        let reserved_slot_bytes: usize = models.iter().map(|m| m.max_bytes).sum();
         encode_json(&MemoryModelsResponse {
             models,
             total_slot_bytes,
-            max_slot_bytes: MAX_SLOT_BYTES_PER_EXTENSION,
+            reserved_slot_bytes,
+            max_slot_bytes: self.host_slot_quota(),
+        })
+    }
+
+    async fn handle_control_model_set(
+        &self,
+        payload: Value,
+        ctx: &ExtensionCallContext,
+    ) -> Result<Value> {
+        require_operator_control_actor(CONTROL_MODEL_SET, ctx)?;
+        let req: MemoryModelSetRequest = decode_args(CONTROL_MODEL_SET, payload)?;
+        let host_slot_quota = self.host_slot_quota();
+        let outcome = self.backend.set_mental_model(&req, host_slot_quota).await?;
+
+        if let Some(ref slots) = self.slots {
+            let rpc_res = match outcome.slot_action {
+                MentalModelSlotAction::None => Ok(false),
+                MentalModelSlotAction::Delete => {
+                    slots.delete_slot(&outcome.model.slug).await.map(|_| true)
+                }
+                MentalModelSlotAction::Put(ref slot) => slots.put_slot(slot).await.map(|()| true),
+            };
+            match rpc_res {
+                Ok(true) => {
+                    let changed = match self
+                        .backend
+                        .get_mental_model_with_revision(&outcome.model.slug)
+                        .await
+                    {
+                        Ok(Some(latest)) => latest.revision != outcome.revision,
+                        Ok(None) => true,
+                        Err(_) => false,
+                    };
+                    if changed {
+                        let _ = converge_slot_for_slug(
+                            self.backend.as_ref(),
+                            slots.as_ref(),
+                            &outcome.model.slug,
+                            host_slot_quota,
+                        )
+                        .await;
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let _ = self
+                        .backend
+                        .mark_mental_model_dirty_if_revision(&outcome.model.slug, outcome.revision)
+                        .await;
+                    return Err(err);
+                }
+            }
+        }
+
+        encode_json(&MemoryModelSetResponse {
+            model: outcome.model,
+            created: outcome.created,
+            reserved_slot_bytes: outcome.reserved_slot_bytes,
+            max_slot_bytes: host_slot_quota,
+        })
+    }
+
+    async fn handle_control_model_delete(
+        &self,
+        payload: Value,
+        ctx: &ExtensionCallContext,
+    ) -> Result<Value> {
+        require_operator_control_actor(CONTROL_MODEL_DELETE, ctx)?;
+        let req: MemoryModelDeleteRequest = decode_args(CONTROL_MODEL_DELETE, payload)?;
+        let slug = req.slug.trim().to_owned();
+        validate_mental_model_slug(&slug)?;
+
+        let deleted = self.backend.delete_mental_model(&slug).await?;
+        let host_slot_quota = self.host_slot_quota();
+        let slot_deleted = if let Some(ref slots) = self.slots {
+            let removed = slots.delete_slot(&slug).await?;
+            if self.backend.get_mental_model(&slug).await?.is_some() {
+                let _ = converge_slot_for_slug(
+                    self.backend.as_ref(),
+                    slots.as_ref(),
+                    &slug,
+                    host_slot_quota,
+                )
+                .await;
+            }
+            removed
+        } else {
+            false
+        };
+        let reserved_slot_bytes: usize = self
+            .backend
+            .list_mental_models()
+            .await?
+            .iter()
+            .map(|m| m.max_bytes)
+            .sum();
+        encode_json(&MemoryModelDeleteResponse {
+            slug,
+            deleted,
+            slot_deleted,
+            reserved_slot_bytes,
+            max_slot_bytes: host_slot_quota,
         })
     }
 
@@ -1252,11 +1394,43 @@ requires: Vec::new(),
 
 #[async_trait]
 impl ExtensionHandler for MemoryManager {
+    async fn on_session_features(&self, epoch: u64, features: &BTreeSet<String>) {
+        let quota = effective_slot_bytes_quota(features);
+        self.host_slot_quota.store(quota, Ordering::Release);
+        if quota < MAX_SLOT_BYTES_PER_EXTENSION {
+            warn!(
+                epoch,
+                host_slot_quota_bytes = quota,
+                full_slot_quota_bytes = MAX_SLOT_BYTES_PER_EXTENSION,
+                "connected oms host enforces legacy {quota} B StaticSlot quota (upgrade oms to unlock {MAX_SLOT_BYTES_PER_EXTENSION} B); Dreamer will clamp compiled mental models and memory.model.set will enforce the live host quota"
+            );
+        } else {
+            debug!(
+                epoch,
+                host_slot_quota_bytes = quota,
+                "negotiated 16 KiB host StaticSlot quota"
+            );
+        }
+    }
+
     async fn on_registered(&self, epoch: u64, reconnected: bool) {
+        let host_slot_quota = self.host_slot_quota();
         debug!(
             epoch,
-            reconnected, "memory extension registered on ExtensionPlane"
+            reconnected, host_slot_quota, "memory extension registered on ExtensionPlane"
         );
+        if let Some(ref slots) = self.slots
+            && let Err(err) =
+                reconcile_mental_model_slots(self.backend.as_ref(), slots.as_ref(), host_slot_quota)
+                    .await
+        {
+            warn!(
+                epoch,
+                reconnected,
+                error = %err,
+                "non-fatal: failed to reconcile mental model StaticSlots on registration"
+            );
+        }
         if let Some(ref observer) = self.observer {
             observer.notify_registered();
         }
@@ -1491,6 +1665,8 @@ impl ExtensionHandler for MemoryManager {
             }
             CONTROL_DREAM => self.handle_control_dream(payload).await,
             CONTROL_MODELS => self.handle_control_models().await,
+            CONTROL_MODEL_SET => self.handle_control_model_set(payload, &ctx).await,
+            CONTROL_MODEL_DELETE => self.handle_control_model_delete(payload, &ctx).await,
             CONTROL_EXPORT => self.handle_control_export(payload).await,
             CONTROL_GRAPH => {
                 let req: MemoryGraphRequest = decode_args(CONTROL_GRAPH, payload)?;
@@ -1517,6 +1693,19 @@ impl ExtensionHandler for MemoryManager {
             warn!(action = action, error = %err, "memory control action failed");
         }
         res.map_err(ExtensionHandlerError::from)
+    }
+}
+
+fn require_operator_control_actor(action: &str, ctx: &ExtensionCallContext) -> Result<()> {
+    match ctx.actor() {
+        Some(Actor::Control { .. }) => Ok(()),
+        Some(other) => Err(MemoryError::Unauthorized(format!(
+            "operator control action '{MEMORY_CONTROL_NAMESPACE}.{action}' requires operator Control actor (got {})",
+            other.label()
+        ))),
+        None => Err(MemoryError::Unauthorized(format!(
+            "operator control action '{MEMORY_CONTROL_NAMESPACE}.{action}' requires an authenticated operator Control actor"
+        ))),
     }
 }
 

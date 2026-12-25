@@ -15,13 +15,15 @@ pub mod tokenize;
 
 use async_trait::async_trait;
 use proto::BotId;
+use proto::runtime::StaticSlot;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
     BankAclRule, BankSummary, EdgeKind, EntitySummary, EpisodeRecord, MemoryAclSetRequest,
     MemoryDetail, MemoryEntityListRequest, MemoryEntityListResponse, MemoryEpisodeListRequest,
     MemoryEpisodeListResponse, MemoryGraphRequest, MemoryGraphResponse, MemoryKind,
-    MemoryListRequest, MemoryListResponse, MemoryOrigin, MemoryRecord, MentalModelRecord, Result,
+    MemoryListRequest, MemoryListResponse, MemoryModelSetRequest, MemoryOrigin, MemoryRecord,
+    MentalModelRecord, Result,
 };
 use crate::embed::EmbeddingCalibration;
 
@@ -291,6 +293,54 @@ pub struct ObservationCluster {
     pub memories: Vec<MemoryRecord>,
 }
 
+/// Standing mental model snapshot paired with its monotonic SQLite concurrency `revision`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionedMentalModel {
+    /// Authoritative persisted mental model record.
+    pub model: MentalModelRecord,
+    /// Monotonic revision incremented on every matching `remember`/`forget`, config update, or commit.
+    pub revision: u64,
+}
+
+/// Kernel `StaticSlot` projection action derived atomically from a `mental_models` transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MentalModelSlotAction {
+    /// No kernel `StaticSlot` update needed.
+    None,
+    /// Remove any mounted kernel `StaticSlot` for this slug.
+    Delete,
+    /// Upsert the mounted kernel `StaticSlot` with the projected content and exposure.
+    Put(StaticSlot),
+}
+
+/// Outcome of an atomic [`MemoryBackend::set_mental_model`] transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetMentalModelOutcome {
+    /// Resulting persisted standing mental model.
+    pub model: MentalModelRecord,
+    /// Monotonic revision committed by this transition.
+    pub revision: u64,
+    /// `true` when newly inserted, `false` when an existing slug was updated.
+    pub created: bool,
+    /// Aggregate reserved `max_bytes` across all standing mental models after commit.
+    pub reserved_slot_bytes: usize,
+    /// Kernel `StaticSlot` projection action to execute after SQLite commit.
+    pub slot_action: MentalModelSlotAction,
+}
+
+/// Result of a conditional Dreamer mental-model compilation commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitMentalModelOutcome {
+    /// Committed cleanly and advanced `revision` to `new_revision`.
+    Committed {
+        /// Monotonic revision stored after the conditional commit.
+        new_revision: u64,
+    },
+    /// Skipped because a concurrent `remember`, `forget`, `model.set`, or `model.delete`
+    /// modified or deleted the row before commit.
+    Stale,
+}
+
 /// Async storage and indexing abstraction isolating `extensions/memory` from concrete persistence
 /// backends (built-in [`SqliteBackend`] by default; optional external sidecars pluggable later).
 #[async_trait]
@@ -435,8 +485,58 @@ pub trait MemoryBackend: Send + Sync {
     /// Lists all standing mental models ordered lexicographically by `slug`.
     async fn list_mental_models(&self) -> Result<Vec<MentalModelRecord>>;
 
-    /// Persists an updated [`MentalModelRecord`] (compiled Markdown, SHA-256, `source_ids`, `dirty`).
+    /// Lists all standing mental models paired with their monotonic SQLite `revision`.
+    async fn list_mental_models_with_revision(&self) -> Result<Vec<VersionedMentalModel>>;
+
+    /// Loads one standing mental model by exact relative `slug`.
+    async fn get_mental_model(&self, slug: &str) -> Result<Option<MentalModelRecord>>;
+
+    /// Loads one standing mental model paired with its monotonic SQLite `revision`.
+    async fn get_mental_model_with_revision(
+        &self,
+        slug: &str,
+    ) -> Result<Option<VersionedMentalModel>>;
+
+    /// Updates an existing [`MentalModelRecord`] (compiled Markdown, SHA-256, `source_ids`,
+    /// `dirty`) without resurrecting deleted rows.
     async fn save_mental_model(&self, model: &MentalModelRecord) -> Result<()>;
+
+    /// Conditionally commits compiled Dreamer output strictly when `revision` and the model
+    /// definition (`bank_pattern`, `exposure`, `query_prompt`, `max_bytes`) still match the
+    /// pre-generation snapshot, preventing stale or forgotten memories from publishing or clearing
+    /// `dirty`.
+    async fn commit_mental_model_compilation(
+        &self,
+        model: &MentalModelRecord,
+        expected_revision: u64,
+    ) -> Result<CommitMentalModelOutcome>;
+
+    /// Conditionally clears `dirty = 0` strictly when `revision == expected_revision`.
+    async fn clear_mental_model_dirty_if_revision(
+        &self,
+        slug: &str,
+        expected_revision: u64,
+    ) -> Result<bool>;
+
+    /// Conditionally marks `dirty = 1` strictly when `revision == expected_revision` (used when
+    /// a post-commit kernel `StaticSlot` projection fails transiently so reconciliation retries).
+    async fn mark_mental_model_dirty_if_revision(
+        &self,
+        slug: &str,
+        expected_revision: u64,
+    ) -> Result<bool>;
+
+    /// Atomically validates and applies a `memory.model.set` request inside a single SQLite
+    /// transaction against the live host `max_slot_bytes` quota, returning the committed record
+    /// and resulting [`MentalModelSlotAction`].
+    async fn set_mental_model(
+        &self,
+        req: &MemoryModelSetRequest,
+        max_slot_bytes: usize,
+    ) -> Result<SetMentalModelOutcome>;
+
+    /// Deletes a standing mental model by exact relative `slug`, returning `true` if one existed.
+    async fn delete_mental_model(&self, slug: &str) -> Result<bool>;
 
     /// Lists active non-`Observation` memories strictly after the composite `(since_ingested_ms,
     /// since_id)` cursor, ordered chronologically (`ingested_at_ms ASC, id ASC`) so same-ms batches
@@ -497,10 +597,14 @@ pub trait MemoryBackend: Send + Sync {
     ) -> Result<usize>;
 
     /// Lists memories matching `bank_pattern` (used by Mental Model compilation and Markdown export).
+    ///
+    /// When `fair_per_bank` is `true` on an active wildcard pattern (`"*"` or `"<prefix>/*"`),
+    /// interleaves rows round-robin across matching banks so large banks never starve smaller ones.
     async fn list_memories_for_bank_pattern(
         &self,
         bank_pattern: &str,
         include_historical: bool,
+        fair_per_bank: bool,
         limit: usize,
     ) -> Result<Vec<MemoryRecord>>;
 
