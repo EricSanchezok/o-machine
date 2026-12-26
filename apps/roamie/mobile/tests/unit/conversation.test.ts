@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Message, Pending, Session, Turn, VoiceStage } from '../../src/bridge/types';
 import { recentCallCaptions, voiceCallStatus } from '../../src/bridge/voiceCall';
+import { connectionSummary, conversationStatus } from '../../src/features/chat/connection';
 import { arrivingRows, conversationTimeline } from '../../src/features/chat/timeline/conversation';
 import { conversationClock, translator } from '../../src/i18n/locale';
 
@@ -219,4 +220,24 @@ test('working replies stay outside the delivery rows through split messages and 
     ['event/2'],
   );
   assert.equal(project([hidden]).preparingReply, false);
+});
+
+test('connection details report delayed activity without disabling a live conversation', () => {
+  const snapshot: Parameters<typeof connectionSummary>[0] = {
+    environment: {
+      network: 'online',
+      data: 'connected',
+      signal: 'reconnecting',
+      planes: { control: true, data: true },
+    },
+    history: { synchronization: 'current' },
+  };
+  assert.equal(conversationStatus(snapshot), 'connected');
+  assert.equal(connectionSummary(snapshot), 'activityDelayed');
+  snapshot.environment.planes.control = false;
+  assert.equal(connectionSummary(snapshot), 'connected');
+  snapshot.history.synchronization = 'pending';
+  assert.equal(connectionSummary(snapshot), 'awaitingSync');
+  snapshot.environment.network = 'offline';
+  assert.equal(connectionSummary(snapshot), 'offline');
 });

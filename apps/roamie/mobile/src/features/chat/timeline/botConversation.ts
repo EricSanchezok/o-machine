@@ -70,7 +70,7 @@ export function botDisplayParts(message: BotMessage, t: Translate, expanded: boo
 export function stepLabel(step: Step, t: Translate) {
   if (step.kind === 'thinking') return t(step.event_id ? 'thoughts' : 'thinking');
   const description = stepDescription(step.name);
-  return description ? t(description) : step.name || t('unnamedStep');
+  return description ? t(description) : t('unnamedStep');
 }
 
 export function isActiveStep(step: Step) {

@@ -8,7 +8,7 @@ import Play from 'lucide-react-native/icons/play';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import SlidersHorizontal from 'lucide-react-native/icons/sliders-horizontal';
 import Square from 'lucide-react-native/icons/square';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useAudio } from '../../bridge/audio';
@@ -27,7 +27,7 @@ import {
   type SpeechDraft,
   speechPreferences,
   unavailableSpeechHint,
-  voiceName,
+  voiceTitles,
 } from './speechPreferences';
 import { useVoicePreview } from './useVoicePreview';
 
@@ -76,6 +76,10 @@ export function SpeechSettings({
     }, [canLoad, generation, requested]),
   );
   const service = directory.value?.selected;
+  const titles = useMemo(
+    () => (service ? voiceTitles(service, language) : new Map<string, string>()),
+    [service, language],
+  );
   const selection = service && speechPreferences(service, draft);
   const pendingRevision = selection?.applying ? service?.saved_revision : null;
   const disabled = busy || directory.loading || !!directory.error || !!pendingRevision;
@@ -117,7 +121,7 @@ export function SpeechSettings({
     if (!revision || !selection?.canSave) return;
     const { voice, speed } = selection;
     const describe = (id: string, rate: number | null) => {
-      const name = voiceName(selected, id, language);
+      const name = titles.get(id) ?? id;
       return rate === null
         ? name
         : t('speechSummary', { voice: name, speed: t('speedValue', { speed: rate }) });
@@ -258,7 +262,7 @@ export function SpeechSettings({
               <Row
                 icon={AudioLines}
                 title={t('voice')}
-                detail={voiceName(service, selection.voice, language)}
+                detail={titles.get(selection.voice) ?? selection.voice}
                 disclosure
                 disabled={disabled}
                 onPress={() => openPanel('voices')}
@@ -283,7 +287,7 @@ export function SpeechSettings({
             <Text variant="detail" tone="secondary" style={{ paddingHorizontal: space.small }}>
               {selection.canSave
                 ? t('sharedVoice')
-                : t('activeVoice', { voice: voiceName(service, service.voice, language) })}
+                : t('activeVoice', { voice: titles.get(service.voice) ?? service.voice })}
             </Text>
           )}
           <Group>
@@ -298,6 +302,7 @@ export function SpeechSettings({
           {panel === 'voices' && (
             <VoiceChoices
               service={service}
+              titles={titles}
               selected={selection.voice}
               playing={playing}
               busy={disabled}

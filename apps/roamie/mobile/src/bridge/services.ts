@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { directoryLabels } from './directoryLabels';
 import type { Service } from './types';
 
 export type TodoStatus = 'pending' | 'in_progress' | 'blocked' | 'done' | 'skipped';
@@ -89,6 +90,9 @@ export type ServiceOperations = {
 };
 
 const required = {
+  location: ['watch', 'resolve'],
+  push: ['status', 'register', 'update', 'presence', 'resolve', 'remove'],
+  workspace: ['workspace.list'],
   todo: ['list'],
   scheduler: ['job.list'],
   memory: ['list', 'search'],
@@ -97,6 +101,7 @@ const required = {
   speech: ['status', 'preview', 'synthesize', 'recognize'],
 } as const;
 export type ServiceKind = keyof typeof required;
+export type ServiceDestination = Exclude<ServiceKind, 'workspace'>;
 
 export function serviceKind({ interface: contract, actions }: Service): ServiceKind | null {
   const match = /^([a-z]+)@1\.([0-9]+)$/.exec(contract);
@@ -111,14 +116,35 @@ export function serviceKind({ interface: contract, actions }: Service): ServiceK
 // namespace adds no information when it is also the only service of its kind.
 export function serviceDirectoryRows(services: readonly Service[]) {
   const counts = new Map<ServiceKind, number>();
-  const entries = services.map((service) => {
+  const entries: { service: Service; kind: ServiceKind | null; deviceWide: boolean }[] = [];
+  const customNames = new Map<string, string>();
+  for (const service of services) {
     const kind = serviceKind(service);
-    if (kind) counts.set(kind, (counts.get(kind) ?? 0) + 1);
-    return { service, kind };
+    // A device has one permission state and one set of delivery preferences.
+    const deviceWide = kind === 'location' || kind === 'push';
+    if (kind) {
+      if (deviceWide && counts.has(kind)) continue;
+      counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    } else {
+      customNames.set(service.namespace, serviceTitle(service));
+    }
+    entries.push({ service, kind, deviceWide });
+  }
+  const titles = directoryLabels(customNames, { useIdAsName: true });
+  return entries.map(({ service, kind, deviceWide }) => {
+    const showInstance =
+      kind && !deviceWide && (kind !== service.namespace || counts.get(kind) !== 1);
+    return {
+      service,
+      kind,
+      title: titles.get(service.namespace),
+      detail: showInstance ? service.namespace : undefined,
+    };
   });
-  return entries.map(({ service, kind }) => {
-    const showInstance = kind && (kind !== service.namespace || counts.get(kind) !== 1);
-    const detail = showInstance ? service.namespace : undefined;
-    return { service, kind, detail };
-  });
+}
+
+// Older directories do not provide a display name. Use the configured name,
+// never the wire interface or a list of operations.
+function serviceTitle(service: Service) {
+  return service.namespace.replace(/[._-]+/g, ' ').trim() || service.namespace;
 }

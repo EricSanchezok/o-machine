@@ -20,7 +20,7 @@ import { Group, Page } from '../../design/primitives/Page';
 import { Text } from '../../design/primitives/Text';
 import { size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
-import { conversationStatus } from './ConversationHeader';
+import { conversationStatus } from './connection';
 import { ProgressChoice } from './progress/ProgressChoice';
 
 type Props = {

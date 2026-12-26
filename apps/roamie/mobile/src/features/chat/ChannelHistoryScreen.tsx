@@ -2,11 +2,14 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import Check from 'lucide-react-native/icons/check';
+import Copy from 'lucide-react-native/icons/copy';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { useEffect, useMemo, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import { request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
+import { useCopyText } from '../../bridge/operations';
 import type { Message } from '../../bridge/types';
 import { Action } from '../../design/primitives/Action';
 import { EdgeFade } from '../../design/primitives/EdgeFade';
@@ -29,13 +32,22 @@ type Props = {
   connected: boolean;
   visible: boolean;
   sourceId: string;
+  title?: string;
   back: () => void;
 };
 
 type ChannelPage = { before: string | null; messages: Message[] };
 
-export function ChannelHistoryScreen({ generation, sourceId, visible, connected, back }: Props) {
+export function ChannelHistoryScreen({
+  generation,
+  sourceId,
+  title,
+  visible,
+  connected,
+  back,
+}: Props) {
   const { t, language } = useLanguage();
+  const { copied, copy } = useCopyText(sourceId);
   const { reduceMotion } = useTheme();
   const destination = useMemo(
     () => ({ thread: `channel/${sourceId}`, active: visible }),
@@ -43,7 +55,8 @@ export function ChannelHistoryScreen({ generation, sourceId, visible, connected,
   );
   // The route is scoped to a pairing and source. Keep the last successful
   // page while a connection rotates or a refresh is outstanding.
-  const [history, setHistory] = useState<ChannelPage>({ before: null, messages: [] });
+  const latestPage: ChannelPage = { before: null, messages: [] };
+  const [history, setHistory] = useState({ ...latestPage, loadedEarlier: false });
   const [pending, setPending] = useState<ChannelPage | null>(history);
   const [error, setError] = useState<unknown>();
   const { messages, before } = history;
@@ -55,7 +68,11 @@ export function ChannelHistoryScreen({ generation, sourceId, visible, connected,
     void request(generation, 'channel_history', { source_id: sourceId, before: pending.before })
       .then((page) => {
         if (!active) return;
-        setHistory({ before: page.next_before, messages: page.messages.concat(pending.messages) });
+        setHistory({
+          before: page.next_before,
+          messages: page.messages.concat(pending.messages),
+          loadedEarlier: pending.before !== null,
+        });
         setPending(null);
       })
       .catch((failure) => {
@@ -77,7 +94,7 @@ export function ChannelHistoryScreen({ generation, sourceId, visible, connected,
   );
   function refresh() {
     goToLatest();
-    setPending({ before: null, messages: [] });
+    setPending(latestPage);
   }
 
   function historyStart() {
@@ -93,10 +110,10 @@ export function ChannelHistoryScreen({ generation, sourceId, visible, connected,
     if (!messages.length) {
       return <Text tone="secondary">{t(loading ? 'loading' : 'empty')}</Text>;
     }
-    if (!before) return null;
+    if (!before && !history.loadedEarlier) return null;
     return (
       <HistoryBoundary
-        atStart={false}
+        atStart={!before}
         loading={loading}
         loadEarlier={() => {
           if (!before) return;
@@ -109,12 +126,13 @@ export function ChannelHistoryScreen({ generation, sourceId, visible, connected,
 
   return (
     <Page
-      title={sourceId}
+      title={title ?? t('channel')}
       back={back}
       scroll={false}
       action={
         <View style={{ flexDirection: 'row' }}>
           {jumpInHeader && jump}
+          <Action iconOnly icon={copied ? Check : Copy} label={t('copyChannelId')} onPress={copy} />
           <Action
             iconOnly
             icon={RefreshCw}

@@ -40,6 +40,7 @@ class RoamieCoreBridgeModule : Module() {
     private lateinit var input: DeviceInput
     private val bots = BotFocus { update -> emit("process", update) }
     private lateinit var host: RuntimeHost
+    private lateinit var location: PhoneLocation
     private lateinit var speech: VoiceCoordinator
     private lateinit var notifications: NotificationCoordinator
 
@@ -131,7 +132,7 @@ class RoamieCoreBridgeModule : Module() {
         OnCreate {
             input = DeviceInput(media) { appContext.currentActivity ?: throw HostFailure(HostFailureCode.UNAVAILABLE) }
             speech = VoiceCoordinator(application, { host }) { emit("audio", it) }
-            val location = PhoneLocation(application, window) { appContext.permissions }
+            location = PhoneLocation(application, window) { appContext.permissions }
             host = RuntimeHost(application, speech, location) { emit("changed", emptyMap<String, Any>()) }
             notifications = NotificationCoordinator(application, host) { emit("notifications", emptyMap<String, Any>()) }
             NotificationReceiver.coordinator = notifications
@@ -386,6 +387,9 @@ class RoamieCoreBridgeModule : Module() {
                     Unit
                 }
             }
+        }
+        AsyncFunction("locationPermission") Coroutine { ->
+            deviceOperation { location.permission().name.lowercase() }
         }
         AsyncFunction("requestMicrophonePermission") Coroutine { ->
             deviceOperation {

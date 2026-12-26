@@ -39,11 +39,35 @@ export type NotificationDirectory = {
   addressDeadline?: number;
   automatic: string[];
   distributors: string[];
+  distributorNames?: Record<string, string>;
   transport?: 'requesting' | 'ready' | 'refresh' | 'failed';
   selectedProvider?: string;
   selectedDistributor?: string;
   selectedNamespace?: string;
 };
+
+// A choice must still identify the host and port the user is about to trust.
+// Display a namespace only when two installations share that exact origin.
+function trustedBrokers(instances: NotificationDirectory['instances']) {
+  const origins = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { trusted_origin: origin } of instances) {
+    if (!origin) continue;
+    if (origins.has(origin)) duplicates.add(origin);
+    origins.add(origin);
+  }
+  return instances.flatMap(({ namespace, trusted_origin: origin }) =>
+    origin
+      ? [
+          {
+            namespace,
+            title: origin.replace(/^https:\/\//, ''),
+            detail: duplicates.has(origin) ? namespace : undefined,
+          },
+        ]
+      : [],
+  );
+}
 
 const maxRefreshDelayMs = 3 * 86_400_000;
 const overdueRefreshDelayMs = 500;
@@ -99,7 +123,7 @@ export function notificationOptions(directory: NotificationDirectory, now = Date
   const { device, transport, selectedProvider, selectedNamespace, selectedDistributor } = directory;
   const permitted = directory.permission === 'granted';
   const bound = !!(selectedProvider || device.namespace);
-  const brokers = directory.instances.filter((instance) => instance.trusted_origin !== null);
+  const brokers = trustedBrokers(directory.instances);
   const lockedNamespace = selectedNamespace ?? device.namespace;
   const channels: (string | null)[] = [];
   if (directory.automatic.length) channels.push(null);

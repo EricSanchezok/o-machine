@@ -19,7 +19,6 @@ import { failureCode, failureTitle } from '../bridge/failure';
 import { connectedHome, isSelectableMachine } from '../bridge/home';
 import { ReportFailure, useCommand } from '../bridge/operations';
 import { PhotoSessionContext } from '../bridge/photo';
-import { serviceKind } from '../bridge/services';
 import type { ActiveHome, Bot, DevicePreferences, Home, SavePreference } from '../bridge/types';
 import { DialogContext, useDialogHost } from '../design/primitives/Dialog';
 import { RouteActive } from '../design/primitives/Overlay';
@@ -461,7 +460,7 @@ function ConversationNavigator({
           <ServicesScreen
             generation={generation}
             back={back}
-            open={(service) => open({ service })}
+            open={(service, kind) => open({ service, kind })}
           />
         );
       case 'speech':
@@ -489,12 +488,15 @@ function ConversationNavigator({
               }
               generation={generation}
               sourceId={route.channel}
+              title={route.title}
               back={back}
             />
           );
         }
         if ('service' in route) {
-          if (serviceKind(route.service) === 'speech')
+          const { kind } = route;
+          if (kind === 'push') return <NotificationSettings home={home} back={back} />;
+          if (kind === 'speech')
             return (
               <SpeechSettings
                 home={home}
@@ -505,6 +507,7 @@ function ConversationNavigator({
             );
           return (
             <ServiceScreen
+              kind={kind}
               generation={generation}
               target={route.service}
               bots={home.bots}
@@ -557,7 +560,7 @@ function ConversationNavigator({
               <ChannelsScreen
                 generation={generation}
                 back={back}
-                open={(channel) => open({ channel })}
+                open={(channel, title) => open({ channel, title })}
               />
             </RetainedPage>
           )}

@@ -4,8 +4,11 @@
 
 package dev.omachine.roamie.bridge
 
+import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.location.Location
 import android.location.LocationManager
+import androidx.test.platform.app.InstrumentationRegistry
+import uniffi.o_machine_roamie_ffi.LocationPermission
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -15,6 +18,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PhoneLocationTest {
+    @Test fun inspectingPermissionNeverOpensThePermissionSheet() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val phone = PhoneLocation(context, WindowPresence {}) { error("unexpected permission request") }
+        val fine = context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == PERMISSION_GRANTED
+        val coarse = context.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == PERMISSION_GRANTED
+        val permission = phone.permission()
+        when {
+            fine -> assertEquals(LocationPermission.PRECISE, permission)
+            coarse -> assertEquals(LocationPermission.APPROXIMATE, permission)
+            else -> assertTrue(permission == LocationPermission.UNDETERMINED || permission == LocationPermission.DENIED)
+        }
+    }
+
     @Test fun acceptsMonotonicGpsFixEvenWhenUtcTimeRoundsDown() = runBlocking {
         fun fix(provider: String, utcMs: Long, elapsedNanos: Long, accuracyM: Float) = Location(provider).apply {
             time = utcMs

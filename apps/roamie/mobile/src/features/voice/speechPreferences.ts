@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { directoryLabels } from '../../bridge/directoryLabels';
 import type { SpeechProfile, SpeechState } from '../../bridge/types';
 import type { Language, MessageKey } from '../../i18n/locale';
 
@@ -16,6 +17,13 @@ export type SpeechDraft = {
 export function voiceName(service: SpeechProfile, voice: string, language: Language) {
   const names = service.voice_labels[language];
   return names && Object.hasOwn(names, voice) ? names[voice] : voice;
+}
+
+// Disambiguate before filtering, so search and the confirmation sheet always
+// describe the same voice. A provider may use the speaker's name as its ID.
+export function voiceTitles(service: SpeechProfile, language: Language) {
+  const names = new Map(service.voices.map((id) => [id, voiceName(service, id, language)]));
+  return directoryLabels(names, { useIdAsName: true });
 }
 
 export function matchingVoices(service: SpeechProfile, language: Language, query: string) {

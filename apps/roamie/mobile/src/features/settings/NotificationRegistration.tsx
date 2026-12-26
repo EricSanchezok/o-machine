@@ -18,20 +18,18 @@ import { Text } from '../../design/primitives/Text';
 import { useTheme } from '../../design/Theme';
 import { size } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
+import type { MessageKey } from '../../i18n/locale';
 
-const names: Record<string, string> = {
-  huawei: 'HUAWEI Push Kit',
-  honor: 'HONOR Push',
-  xiaomi: 'Mi Push',
-  oppo: 'OPPO PUSH',
-  vivo: 'vivo Push',
-  fcm: 'FCM',
-  apns: 'APNs',
-  unified_push: 'UnifiedPush',
-};
-function channelName(id: string) {
-  return names[id] ?? id;
-}
+const channelsByProvider = {
+  huawei: 'notificationHuawei',
+  honor: 'notificationHonor',
+  xiaomi: 'notificationXiaomi',
+  oppo: 'notificationOppo',
+  vivo: 'notificationVivo',
+  fcm: 'notificationGoogle',
+  apns: 'notificationApple',
+  unified_push: 'notificationUnified',
+} as const satisfies Record<string, MessageKey>;
 
 export function NotificationRegistration({
   directory,
@@ -77,6 +75,16 @@ export function NotificationRegistration({
         : selectedChannel;
   const relay = brokers.find((item) => item.namespace === namespace);
   const provider = directory.selectedProvider ?? device.provider;
+  function channelName(id: string) {
+    return Object.hasOwn(channelsByProvider, id)
+      ? t(channelsByProvider[id as keyof typeof channelsByProvider])
+      : id;
+  }
+  function distributorName(id: string) {
+    const names = directory.distributorNames;
+    return names && Object.hasOwn(names, id) ? names[id] : undefined;
+  }
+  const chosen = directory.selectedDistributor;
   const waiting = busy || loading;
   const check = <Check color={colors.live} size={size.icon} />;
   function turnOff() {
@@ -106,8 +114,8 @@ export function NotificationRegistration({
       {bound && relay ? (
         <Group title={t('notificationRelay')}>
           <Row
-            title={relay.namespace}
-            detail={relay.trusted_origin ?? undefined}
+            title={relay.title}
+            detail={relay.detail}
             trailing={registered ? check : undefined}
           />
         </Group>
@@ -120,8 +128,8 @@ export function NotificationRegistration({
               return (
                 <Row
                   key={item.namespace}
-                  title={item.namespace}
-                  detail={item.trusted_origin ?? undefined}
+                  title={item.title}
+                  detail={item.detail}
                   checked={selected}
                   disabled={waiting}
                   onPress={() => setSelectedNamespace(item.namespace)}
@@ -136,7 +144,7 @@ export function NotificationRegistration({
           {provider ? (
             <Row
               title={channelName(provider)}
-              detail={directory.selectedDistributor}
+              detail={chosen ? (distributorName(chosen) ?? chosen) : undefined}
               trailing={registered ? check : undefined}
             />
           ) : (
@@ -147,7 +155,7 @@ export function NotificationRegistration({
                   key={id ?? 'automatic'}
                   title={
                     id
-                      ? 'UnifiedPush'
+                      ? (distributorName(id) ?? t('notificationUnified'))
                       : t('notificationAuto', {
                           channels: directory.automatic.map(channelName).join(' · '),
                         })

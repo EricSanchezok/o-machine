@@ -46,7 +46,11 @@ test('the outer directory can reopen without reusing a ticket or stale service a
   const pairing = rememberRoutes('phone', normal, ['machines', 'pair']);
   assert.deepEqual(restoreRoutes(pairing, 'phone', larger), ['machines']);
   const service = { namespace: 'tasks', interface: 'todo@1.0', actions: ['update'] };
-  const catalog = rememberRoutes('phone', normal, ['profile', 'services', { service }]);
+  const catalog = rememberRoutes('phone', normal, [
+    'profile',
+    'services',
+    { service, kind: 'todo' },
+  ]);
   assert.deepEqual(restoreRoutes(catalog, 'phone', larger), ['profile', 'services']);
 });
 

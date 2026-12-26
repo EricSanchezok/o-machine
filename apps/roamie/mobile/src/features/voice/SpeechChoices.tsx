@@ -2,6 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import ChevronDown from 'lucide-react-native/icons/chevron-down';
+import ChevronUp from 'lucide-react-native/icons/chevron-up';
 import Mic from 'lucide-react-native/icons/mic';
 import Play from 'lucide-react-native/icons/play';
 import Square from 'lucide-react-native/icons/square';
@@ -16,12 +18,13 @@ import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
-import { matchingVoices, speechStateLabel, speedChoices, voiceName } from './speechPreferences';
+import { matchingVoices, speechStateLabel, speedChoices } from './speechPreferences';
 
 type SheetProps = { dismiss: () => void };
 
 export function VoiceChoices({
   service,
+  titles,
   selected,
   playing,
   busy,
@@ -30,6 +33,7 @@ export function VoiceChoices({
   dismiss,
 }: SheetProps & {
   service: SpeechProfile;
+  titles: ReadonlyMap<string, string>;
   selected: string;
   playing?: string;
   busy: boolean;
@@ -54,13 +58,12 @@ export function VoiceChoices({
       )}
       {voices.length === 0 && <EmptyState title={t('noMatchingVoices')} />}
       {voices.map((id) => {
-        const name = voiceName(service, id, language);
+        const name = titles.get(id) ?? id;
         const active = playing === id;
         return (
           <View key={id} style={{ flexDirection: 'row', alignItems: 'center', gap: space.small }}>
             <Row
               title={name}
-              detail={name === id ? undefined : id}
               checked={selected === id}
               disabled={busy}
               onPress={() => choose(id)}
@@ -107,11 +110,12 @@ export function SpeakingSpeed({
 
 export function SpeechDetails({ service, dismiss }: SheetProps & { service: SpeechProfile }) {
   const { t } = useLanguage();
+  const [expanded, setExpanded] = useState(false);
   function detail(direction: 'recognition' | 'synthesis') {
     const state = service[`${direction}_state`];
     const provider = service[`${direction}_provider`];
     const model = service[`${direction}_model`];
-    return [provider, model, state !== 'configured' && t(speechStateLabel[state])]
+    return [t(speechStateLabel[state]), expanded && provider, expanded && model]
       .filter(Boolean)
       .join(' · ');
   }
@@ -119,6 +123,17 @@ export function SpeechDetails({ service, dismiss }: SheetProps & { service: Spee
     <Sheet title={t('speechProvider')} dismiss={dismiss}>
       <Row icon={Mic} title={t('recognitionModel')} detail={detail('recognition')} />
       <Row icon={Volume2} title={t('synthesisModel')} detail={detail('synthesis')} />
+      {(service.recognition_model ||
+        service.synthesis_model ||
+        service.recognition_provider ||
+        service.synthesis_provider) && (
+        <Row
+          title={t('technicalDetails')}
+          icon={expanded ? ChevronUp : ChevronDown}
+          accessibilityState={{ expanded }}
+          onPress={() => setExpanded((value) => !value)}
+        />
+      )}
       <Text variant="detail" tone="secondary" style={{ paddingHorizontal: space.regular }}>
         {t('manageSpeech')}
       </Text>

@@ -219,3 +219,22 @@ test('quiet hours wrap independently and subscriptions use stable Bot IDs', () =
   assert.deepEqual(original, ['first']);
   assert.deepEqual(toggleBot(both, 'first'), ['second']);
 });
+
+test('relay selection preserves ports, insecure local schemes and ambiguous installation names', () => {
+  const input = directory();
+  input.instances.push(
+    { ...input.instances[0], namespace: 'personal' },
+    { ...input.instances[0], namespace: 'remote', trusted_origin: 'https://relay.example:8443' },
+    { ...input.instances[0], namespace: 'local', trusted_origin: 'http://127.0.0.1:1234' },
+  );
+  assert.deepEqual(
+    notificationOptions(input).brokers.map(({ title, detail }) => [title, detail]),
+    [
+      ['relay.example', 'push'],
+      ['relay.example', 'personal'],
+      ['relay.example:8443', undefined],
+      ['http://127.0.0.1:1234', undefined],
+    ],
+  );
+  assert.equal(notificationOffer(input), 'choose');
+});

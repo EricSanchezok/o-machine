@@ -4,6 +4,16 @@
 
 import type { Message, Session, Turn } from '../../../bridge/types';
 
+// Foreground status carries phases only. Even a successful tool is not a finished reply.
+export function replyProgress(turn: Turn) {
+  if (turn.has_other_triggers) return 'sharedTurn';
+  if (turn.failed) return 'failed';
+  if (turn.steps.includes('running')) return 'workingOnReply';
+  if (turn.steps.includes('staged')) return 'staged';
+  if (turn.steps_truncated) return 'workingOnReply';
+  return 'preparingReply';
+}
+
 export type TurnPlacement = {
   turn: Turn;
   anchor: string | undefined;

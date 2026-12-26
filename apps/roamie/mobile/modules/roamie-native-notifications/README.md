@@ -29,6 +29,8 @@ The [Expo plugin](../../plugins/notifications/index.cjs) writes the signed origi
 
 ## Runtime boundaries
 
+Relay choices show the trusted host and port. Installations that share an origin also show their names. Android displays the local app label alongside the package when choosing a UnifiedPush distributor. Labels are never used to select or register a distributor.
+
 Changing a relay, even to a second origin the build trusts, does not transfer device consent. Refresh Notifications after a configuration change. If the service owner, namespace or trusted origin no longer matches the registration, turn off notifications for this machine, review the new origin and opt in again. This clears previous preferences. Set quiet hours and followed Bots again on the new registration.
 
 - Android includes only the selected [SDK source sets](android/build.gradle). Listing candidates checks manufacturer, package availability and installed distributors without initializing push SDKs. The user can select automatic delivery or a compatible UnifiedPush distributor. The connector shares a distributor across its instances. Changing it requires removing the active subscriptions first.

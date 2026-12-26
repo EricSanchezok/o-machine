@@ -29,6 +29,14 @@ function service(contract: string, ...actions: string[]): Service {
 }
 
 test('daily screens match compatible service contracts independent of namespace', () => {
+  assert.equal(serviceKind(service('location@1.0', 'watch', 'resolve')), 'location');
+  assert.equal(
+    serviceKind(
+      service('push@1.0', 'status', 'register', 'update', 'presence', 'resolve', 'remove'),
+    ),
+    'push',
+  );
+  assert.equal(serviceKind(service('workspace@1.0', 'workspace.list')), 'workspace');
   assert.equal(serviceKind(service('todo@1.0', 'list')), 'todo');
   assert.equal(serviceKind(service('scheduler@1.7', 'job.list', 'job.get')), 'scheduler');
   assert.equal(serviceKind(service('memory@1.1', 'search', 'list')), 'memory');
@@ -43,6 +51,10 @@ test('daily screens match compatible service contracts independent of namespace'
 test('partial contracts and future major versions have no implicit write surface', () => {
   for (const entry of [
     service('memory@1.0', 'list'),
+    service('location@1.0', 'watch'),
+    service('location@2.0', 'watch', 'resolve'),
+    service('push@1.0', 'status'),
+    service('workspace@1.0', 'list'),
     service('todo@1.0', 'update'),
     service('speech@1.0', 'preview', 'recognize', 'synthesize', 'status'),
     service('speech@1.1', 'status', 'recognize'),
@@ -84,4 +96,22 @@ test('instance labels collapse only the unique conventional namespace', () => {
   assert.deepEqual(labels(standard), [undefined]);
   assert.deepEqual(labels(personal), ['personal']);
   assert.deepEqual(labels(standard, personal, unknown), ['todo', 'personal', undefined]);
+});
+
+test('device-wide permissions appear once, without suggesting a separate grant per instance', () => {
+  const personal = service('location@1.0', 'watch', 'resolve');
+  const rows = serviceDirectoryRows([personal, { ...personal, namespace: 'second' }]);
+  assert.deepEqual(
+    rows.map((row) => [row.kind, row.detail]),
+    [['location', undefined]],
+  );
+});
+
+test('read-only extensions with the same readable title remain distinct', () => {
+  const archive = service('archive@1.0', 'read');
+  const rows = serviceDirectoryRows(
+    ['my.archive', 'my-archive', 'photos'].map((namespace) => ({ ...archive, namespace })),
+  );
+  assert.equal(new Set(rows.map((row) => row.title)).size, 3);
+  assert.equal(rows[2].title, 'photos');
 });
