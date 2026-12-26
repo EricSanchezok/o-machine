@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
-import { useHomieStore } from '@/bridge/store';
+import { selectBots, useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { formatRelativeTime } from '@/design/format';
 import {
   ArrowRightIcon,
   BotsIcon,
   CameraIcon,
-  CaretDownIcon,
-  CaretRightIcon,
   ExpandDetailIcon,
   LockOpenIcon,
   WarningIcon,
@@ -17,6 +15,7 @@ import {
 import {
   Badge,
   Button,
+  Disclosure,
   EmptyState,
   InlineConfirm,
   SectionGroup,
@@ -75,7 +74,7 @@ export function EmbodiedBodyLiveTab({
   onCloseSheet,
   onMutated,
 }: EmbodiedBodyLiveTabProps) {
-  const bots = useHomieStore((s) => s.bots.bots);
+  const bots = useHomieStore(selectBots);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
   const selectBot = useBotWorkspaceStore((s) => s.selectBot);
 
@@ -92,8 +91,6 @@ export function EmbodiedBodyLiveTab({
   const [senseData, setSenseData] = useState<BodySenseRpcResponse | null>(null);
   const [resolvedFrames, setResolvedFrames] = useState<ResolvedFrame[]>([]);
   const [presigning, setPresigning] = useState(false);
-  const [paramsOpen, setParamsOpen] = useState(false);
-  const [telemetryOpen, setTelemetryOpen] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
 
   const session = useHomieStore((s) => s.machine.session);
@@ -307,10 +304,7 @@ export function EmbodiedBodyLiveTab({
 
         {directive ? (
           <div className="space-y-2 px-4 py-3">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-2xs font-medium text-muted">大脑指令</span>
-              <span className="font-mono text-2xs text-muted">v{directive.directive_revision}</span>
-            </div>
+            <span className="text-2xs font-medium text-muted">当前指令</span>
             <p className="text-xs leading-relaxed text-primary">{directive.intent}</p>
             {directiveRules.length > 0 ? (
               <ul className="space-y-1 pl-3.5 text-2xs leading-relaxed text-secondary list-disc">
@@ -319,27 +313,14 @@ export function EmbodiedBodyLiveTab({
                 ))}
               </ul>
             ) : null}
-            {hasDirectiveParams ? (
-              <div>
-                <button
-                  type="button"
-                  onClick={() => setParamsOpen((prev) => !prev)}
-                  className="inline-flex cursor-pointer items-center gap-1 text-2xs text-muted transition-colors outline-none hover:text-primary"
-                >
-                  {paramsOpen ? (
-                    <CaretDownIcon className="h-3 w-3" />
-                  ) : (
-                    <CaretRightIcon className="h-3 w-3" />
-                  )}
-                  <span>结构化参数</span>
-                </button>
-                {paramsOpen ? (
-                  <pre className="homie-scroll mt-1.5 max-h-40 overflow-auto rounded-sm bg-wash p-2.5 font-mono text-2xs text-secondary">
-                    {JSON.stringify(directive.params, null, 2)}
-                  </pre>
-                ) : null}
-              </div>
-            ) : null}
+            <Disclosure title="指令详情">
+              <p className="text-2xs text-muted">版本 {directive.directive_revision}</p>
+              {hasDirectiveParams ? (
+                <pre className="homie-scroll max-h-44 overflow-auto rounded-sm bg-wash p-2 font-mono text-2xs text-secondary select-text">
+                  {JSON.stringify(directive.params, null, 2)}
+                </pre>
+              ) : null}
+            </Disclosure>
           </div>
         ) : body.session.last_summary_preview ? (
           <div className="space-y-1 px-4 py-3">
@@ -506,29 +487,10 @@ export function EmbodiedBodyLiveTab({
                 </div>
               ) : null}
 
-              {/* Capture timestamp + progressive telemetry disclosure */}
-              <div className="flex items-center justify-between gap-2 pt-1 text-2xs text-muted">
-                <span className="font-mono tabular-nums">
-                  #{senseData.sequence} · {formatRelativeTime(senseData.timestamp_ms)}
-                </span>
-                {hasDeepTelemetry ? (
-                  <button
-                    type="button"
-                    onClick={() => setTelemetryOpen((prev) => !prev)}
-                    className="inline-flex cursor-pointer items-center gap-1 transition-colors outline-none hover:text-primary"
-                  >
-                    {telemetryOpen ? (
-                      <CaretDownIcon className="h-3 w-3" />
-                    ) : (
-                      <CaretRightIcon className="h-3 w-3" />
-                    )}
-                    <span>详细遥测</span>
-                  </button>
-                ) : null}
-              </div>
-
-              {telemetryOpen && hasDeepTelemetry ? (
-                <div className="space-y-2 border-t border-hairline pt-2.5">
+              <p className="text-2xs text-muted">{formatRelativeTime(senseData.timestamp_ms)}</p>
+              {hasDeepTelemetry ? (
+                <Disclosure title="感知详情">
+                  <p className="text-2xs text-muted">采集序号 {senseData.sequence}</p>
                   {(senseData.cues?.length ?? 0) > 0 ? (
                     <div className="space-y-1">
                       <p className="text-2xs text-muted">环境线索</p>
@@ -556,7 +518,7 @@ export function EmbodiedBodyLiveTab({
                       {JSON.stringify(senseData.state, null, 2)}
                     </pre>
                   ) : null}
-                </div>
+                </Disclosure>
               ) : null}
             </div>
           )}

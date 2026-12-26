@@ -25,6 +25,7 @@ import {
 import { SPRING_SNAPPY } from '@/design/motion';
 import {
   Button,
+  Disclosure,
   IconButton,
   ScrollArea,
   SectionGroup,
@@ -140,13 +141,6 @@ export function SettingsView() {
     });
   }
 
-  async function handleCopyDataDir() {
-    const ok = await copyToClipboard(settings.dataDir, '已复制本地数据目录');
-    if (!ok) {
-      toast(settings.dataDir);
-    }
-  }
-
   async function handlePickDownloadDir() {
     try {
       const selected = await homieBridge.pickDirectory({
@@ -253,7 +247,7 @@ export function SettingsView() {
           <SettingRow
             icon={<CompanionIcon className="h-4 w-4" />}
             label="桌宠造型"
-            description={`188 款 3D 材质 · 当前 ${preferences.avatarSize}px / 圆润度 ${preferences.avatarRoundness}`}
+            description="选择桌面伙伴的材质和外观"
           >
             <Suspense
               fallback={<span className="inline-flex h-7 w-28 rounded-pill bg-wash" aria-hidden />}
@@ -360,29 +354,36 @@ export function SettingsView() {
               </IconButton>
             </div>
           </SettingRow>
-
-          <SettingRow
-            icon={<FolderOpenIcon className="h-4 w-4" />}
-            label="运行日志目录"
-            description={settings.logsDir}
-          >
-            <Button size="sm" variant="soft" onClick={() => void handleOpenLogsDir()}>
-              <FolderOpenIcon className="h-3.5 w-3.5" />
-              <span>打开目录</span>
-            </Button>
-          </SettingRow>
-
-          <SettingRow
-            icon={<FolderIcon className="h-4 w-4" />}
-            label="配置与令牌目录"
-            description={settings.dataDir}
-          >
-            <Button size="sm" variant="soft" onClick={() => void handleCopyDataDir()}>
-              <CopyIcon className="h-3.5 w-3.5" />
-              <span>复制路径</span>
-            </Button>
-          </SettingRow>
         </SectionGroup>
+        <Disclosure title="本地数据与诊断">
+          <SectionGroup>
+            <SettingRow
+              icon={<FolderOpenIcon className="h-4 w-4" />}
+              label="运行日志目录"
+              description={settings.logsDir}
+            >
+              <Button size="sm" variant="soft" onClick={() => void handleOpenLogsDir()}>
+                <FolderOpenIcon className="h-3.5 w-3.5" />
+                <span>打开目录</span>
+              </Button>
+            </SettingRow>
+
+            <SettingRow
+              icon={<FolderIcon className="h-4 w-4" />}
+              label="配置与令牌目录"
+              description={settings.dataDir}
+            >
+              <Button
+                size="sm"
+                variant="soft"
+                onClick={() => void copyToClipboard(settings.dataDir, '已复制本地数据目录')}
+              >
+                <CopyIcon className="h-3.5 w-3.5" />
+                <span>复制路径</span>
+              </Button>
+            </SettingRow>
+          </SectionGroup>
+        </Disclosure>
       </div>
     </ScrollArea>
   );

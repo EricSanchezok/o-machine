@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { homieBridge } from '@/bridge/client';
 import type { OracleCatalogModel } from '@/bridge/generated';
-import { useHomieStore } from '@/bridge/store';
+import { selectActiveMachineName, useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { formatCompactNumber } from '@/design/format';
 import { CaretDownIcon, CheckIcon, SearchIcon } from '@/design/icons';
@@ -32,7 +32,7 @@ export function ModelIdField({
   placeholder = '模型 ID',
   className,
 }: ModelIdFieldProps) {
-  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
+  const activeMachineName = useHomieStore(selectActiveMachineName);
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState('');
   const [models, setModels] = useState<OracleCatalogModel[]>([]);
@@ -41,15 +41,15 @@ export function ModelIdField({
   const normalizedProvider = providerId.trim();
 
   useEffect(() => {
-    if (cachedMachineKey !== activeMachine) {
+    if (cachedMachineKey !== activeMachineName) {
       catalogModelsCache.clear();
-      cachedMachineKey = activeMachine;
+      cachedMachineKey = activeMachineName;
     }
     if (!normalizedProvider) {
       setModels([]);
       return;
     }
-    const cacheKey = `${activeMachine ?? ''}:${normalizedProvider}`;
+    const cacheKey = `${activeMachineName ?? ''}:${normalizedProvider}`;
     const cached = catalogModelsCache.get(cacheKey);
     if (cached) {
       setModels(cached);
@@ -74,7 +74,7 @@ export function ModelIdField({
     return () => {
       cancelled = true;
     };
-  }, [activeMachine, normalizedProvider]);
+  }, [activeMachineName, normalizedProvider]);
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();

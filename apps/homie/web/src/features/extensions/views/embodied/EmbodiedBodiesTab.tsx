@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
-import { useHomieStore } from '@/bridge/store';
+import { selectBots, useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import {
   BotsIcon,
@@ -54,7 +54,6 @@ import {
   resolveBodyVisualStatus,
   resolveCerebellumDisplayName,
   type SessionEmergencyStopResponse,
-  TRANSPORT_LABELS,
 } from '@/features/extensions/views/embodied/types';
 
 export interface EmbodiedBodiesTabProps {
@@ -88,7 +87,7 @@ export function EmbodiedBodiesTab({
   onOpenTraceForBody,
   onMutated,
 }: EmbodiedBodiesTabProps) {
-  const bots = useHomieStore((s) => s.bots.bots);
+  const bots = useHomieStore(selectBots);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
   const selectBot = useBotWorkspaceStore((s) => s.selectBot);
 
@@ -300,10 +299,10 @@ export function EmbodiedBodiesTab({
               <button
                 type="button"
                 onClick={() => void handleCopyWsUrl()}
-                title="点击复制反向 WS 接入地址"
-                className="inline-flex cursor-pointer items-center gap-1 rounded-sm px-1.5 py-0.5 font-mono text-2xs text-muted transition-colors outline-none hover:bg-wash hover:text-primary"
+                title="复制接入地址"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-sm px-2 py-1.5 text-2xs text-muted transition-colors hover:bg-wash hover:text-primary"
               >
-                <span className="max-w-[200px] truncate">{wsUrl}</span>
+                <span>复制接入地址</span>
                 <CopyIcon className="h-3 w-3 shrink-0" />
               </button>
             ) : null}
@@ -404,7 +403,10 @@ export function EmbodiedBodiesTab({
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-sm font-medium text-primary">{title}</span>
-                        {title !== body.spec.id ? (
+                        {title !== body.spec.id &&
+                        bodies.some(
+                          (other) => other !== body && resolveBodyDisplayName(other) === title,
+                        ) ? (
                           <span className="truncate font-mono text-2xs text-muted">
                             {body.spec.id}
                           </span>
@@ -412,9 +414,6 @@ export function EmbodiedBodiesTab({
                         <Badge tone={visual.badgeTone} className="text-2xs">
                           {visual.label}
                         </Badge>
-                        <span className="text-2xs text-muted">
-                          {TRANSPORT_LABELS[body.spec.transport.kind]}
-                        </span>
                       </div>
                     </div>
                   </button>

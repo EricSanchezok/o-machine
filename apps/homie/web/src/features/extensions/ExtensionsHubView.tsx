@@ -38,6 +38,7 @@ import { ExtensionConfigDialog } from '@/features/extensions/components/Extensio
 import { ExtensionDevConsoleSheet } from '@/features/extensions/components/ExtensionDevConsoleSheet';
 import {
   isLocalHomieWorkspaceExtension,
+  matchesInterfacePrefix,
   resolveExtensionDescription,
   resolveExtensionName,
   resolveSlotForExtension,
@@ -85,7 +86,7 @@ function localWorkspaceDotTone(status: LocalWorkspaceStatus): 'ok' | 'warn' | 'e
 }
 
 export default function ExtensionsHubView() {
-  const extensions = useHomieStore((s) => s.extensions);
+  const extensionSnapshot = useHomieStore((s) => s.extensions);
   const workspace = useHomieStore((s) => s.workspace);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
   const refreshExtensions = useHomieStore((s) => s.refreshExtensions);
@@ -111,17 +112,17 @@ export default function ExtensionsHubView() {
   // top Local Workspace banner card.
   const visibleInstalled = useMemo(
     () =>
-      extensions.extensions.filter(
+      extensionSnapshot.extensions.filter(
         (ext) => !isLocalHomieWorkspaceExtension(ext, workspace.extensionId),
       ),
-    [extensions.extensions, workspace.extensionId],
+    [extensionSnapshot.extensions, workspace.extensionId],
   );
 
   const filteredExtensions = useMemo(() => {
     const q = query.trim().toLowerCase();
     return visibleInstalled.filter((ext) => {
       if (!q) return true;
-      const ownedServices = extensions.controlServices.filter((svc) =>
+      const ownedServices = extensionSnapshot.controlServices.filter((svc) =>
         ext.controlNamespaces.includes(svc.namespace),
       );
       const displayName = resolveExtensionName(ext).toLowerCase();
@@ -133,7 +134,7 @@ export default function ExtensionsHubView() {
         ext.packageId.toLowerCase().includes(q)
       );
     });
-  }, [extensions.controlServices, query, visibleInstalled]);
+  }, [extensionSnapshot.controlServices, query, visibleInstalled]);
 
   async function handleRefresh() {
     setRefreshing(true);
@@ -306,12 +307,18 @@ export default function ExtensionsHubView() {
             ) : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {filteredExtensions.map((ext) => {
-                  const slot = resolveSlotForExtension(ext, extensions.controlServices);
+                  const slot = resolveSlotForExtension(ext, extensionSnapshot.controlServices);
                   const Icon = slot?.icon ?? CapabilitiesIcon;
                   const displayName = resolveExtensionName(ext);
-                  const ownedServices = extensions.controlServices.filter((svc) =>
+                  const ownedServices = extensionSnapshot.controlServices.filter((svc) =>
                     ext.controlNamespaces.includes(svc.namespace),
                   );
+                  const service =
+                    slot && !slot.aggregateServices
+                      ? ownedServices.find((item) =>
+                          matchesInterfacePrefix(item.interface, slot.matchInterface),
+                        )
+                      : null;
                   const description = resolveExtensionDescription(ext, ownedServices);
                   const isSupervised = ext.management === 'supervised';
                   const dotTone = extensionDotTone(ext.health);
@@ -369,11 +376,11 @@ export default function ExtensionsHubView() {
 
                       <div className="flex items-center justify-between gap-2 border-t border-hairline pt-2.5">
                         <div className="flex items-center gap-1.5">
-                          {slot ? (
+                          {slot && (slot.aggregateServices || service) ? (
                             <Button
                               size="sm"
                               variant="soft"
-                              onClick={() => setActiveTab(`ext:${slot.slotId}`)}
+                              onClick={() => setActiveTab(`ext:${slot.slotId}`, service?.namespace)}
                             >
                               <span>打开</span>
                               <ArrowRightIcon className="h-3 w-3" />

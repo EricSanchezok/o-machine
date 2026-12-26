@@ -35,17 +35,12 @@ import {
 import { MachineConnectForm } from '@/features/machines/MachineConnectForm';
 import { MachinePairingDialog } from '@/features/machines/MachinePairingDialog';
 
-function shortMachineId(id: string): string {
-  if (id.length <= 16) return id;
-  return `${id.slice(0, 10)}…${id.slice(-4)}`;
-}
-
 /**
  * Dedicated `系统 → 主机` control page housing multi-machine switching, local nickname
  * renaming, server addition, manual reconnect, and confirmation-gated credential removal.
  */
 export function MachinesView() {
-  const machine = useHomieStore((s) => s.machine);
+  const machineSnapshot = useHomieStore((s) => s.machine);
   const selectMachine = useHomieStore((s) => s.selectMachine);
   const renameMachine = useHomieStore((s) => s.renameMachine);
   const reconnectMachine = useHomieStore((s) => s.reconnectMachine);
@@ -128,22 +123,23 @@ export function MachinesView() {
     }
   }
 
-  const activeMachineItem = machine.machines.find((item) => item.active) ?? null;
-  const activeDotTone = connectionDotTone(machine.connection);
-  const activePulsing = machine.connection === 'connected' || machine.connection === 'reconnecting';
+  const activeMachineItem = machineSnapshot.machines.find((item) => item.active) ?? null;
+  const activeDotTone = connectionDotTone(machineSnapshot.connection);
+  const activePulsing =
+    machineSnapshot.connection === 'connected' || machineSnapshot.connection === 'reconnecting';
   const activeTransportText =
-    machine.connection === 'connected' ? transportLabel(machine.transport) : null;
+    machineSnapshot.connection === 'connected' ? transportLabel(machineSnapshot.transport) : null;
   const activeTransportTone =
-    machine.transport === 'iroh_direct' || machine.transport === 'direct_https'
+    machineSnapshot.transport === 'iroh_direct' || machineSnapshot.transport === 'direct_https'
       ? 'ok'
-      : machine.transport === 'iroh_relayed'
+      : machineSnapshot.transport === 'iroh_relayed'
         ? 'accent'
         : 'neutral';
 
   return (
     <ScrollArea className="h-full" viewportClassName="px-6 py-5">
       <div className="mx-auto max-w-2xl space-y-5 pb-6">
-        {machine.machines.length === 0 ? (
+        {machineSnapshot.machines.length === 0 ? (
           <div className="flex min-h-[360px] flex-col items-center justify-center">
             <div className="w-full max-w-sm space-y-4 text-center">
               <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-pill bg-accent-wash text-accent">
@@ -165,7 +161,7 @@ export function MachinesView() {
               </Button>
             }
           >
-            {machine.machines.map((item) => {
+            {machineSnapshot.machines.map((item) => {
               const title = machineTitle(item);
               const subtitle = machineSubtitle(item);
               return (
@@ -195,13 +191,11 @@ export function MachinesView() {
                         {item.machineId ? (
                           <button
                             type="button"
-                            onClick={() =>
-                              void copyToClipboard(item.machineId, '已复制 Machine ID')
-                            }
-                            title="复制 Machine ID"
-                            className="inline-flex cursor-pointer items-center gap-1 font-mono text-2xs text-muted transition-colors hover:text-secondary"
+                            onClick={() => void copyToClipboard(item.machineId, '已复制主机标识')}
+                            title="复制主机标识"
+                            className="inline-flex cursor-pointer items-center gap-1 py-1 text-2xs text-muted transition-colors hover:text-secondary"
                           >
-                            <span>{shortMachineId(item.machineId)}</span>
+                            <span>复制标识</span>
                             <CopyIcon className="h-2.5 w-2.5" />
                           </button>
                         ) : null}
@@ -225,7 +219,7 @@ export function MachinesView() {
                           <Button
                             variant="soft"
                             size="sm"
-                            disabled={machine.connection !== 'connected'}
+                            disabled={machineSnapshot.connection !== 'connected'}
                             onClick={() => setPairingOpen(true)}
                             className="mr-1"
                           >
@@ -265,9 +259,9 @@ export function MachinesView() {
           </SectionGroup>
         )}
 
-        {machine.lastError ? (
+        {machineSnapshot.lastError ? (
           <p className="rounded-md bg-err-wash px-3.5 py-2 text-xs text-err">
-            {formatBridgeError(machine.lastError, '无法连接主机，请检查网络和配对状态。')}
+            {formatBridgeError(machineSnapshot.lastError, '无法连接主机，请检查网络和配对状态。')}
           </p>
         ) : null}
       </div>
@@ -288,7 +282,7 @@ export function MachinesView() {
         open={pairingOpen}
         onOpenChange={setPairingOpen}
         machine={activeMachineItem}
-        connected={machine.connection === 'connected'}
+        connected={machineSnapshot.connection === 'connected'}
       />
 
       {/* Rename Host Modal */}

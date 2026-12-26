@@ -954,6 +954,9 @@ pub struct MemoryInspectRequest {
 pub struct MemoryInspectResponse {
     /// Detailed record, linked entities, graph edges, and evidence episodes.
     pub detail: MemoryDetail,
+    /// Short active same-bank descriptions keyed by linked memory ID, for operators only.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub peer_previews: std::collections::BTreeMap<String, String>,
 }
 
 /// Request payload for Control Plane `"memory.remember"` and `om memory add`.

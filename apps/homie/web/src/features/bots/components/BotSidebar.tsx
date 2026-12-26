@@ -2,7 +2,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { homieBridge } from '@/bridge/client';
 import type { BotProjectRef, BotSummary } from '@/bridge/generated';
-import { useHomieStore } from '@/bridge/store';
+import { selectActiveMachineName, selectBots, useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import {
   ArchiveIcon,
@@ -87,8 +87,8 @@ function BotListRow({
  */
 export function BotSidebar() {
   const exitBotsWorkspace = useHomieStore((s) => s.exitBotsWorkspace);
-  const activeBots = useHomieStore((s) => s.bots.bots);
-  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
+  const activeBots = useHomieStore(selectBots);
+  const activeMachineName = useHomieStore(selectActiveMachineName);
 
   const mode = useBotWorkspaceStore((s) => s.mode);
   const selectedBotId = useBotWorkspaceStore((s) => s.selectedBotId);
@@ -144,7 +144,7 @@ export function BotSidebar() {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [activeMachine, isArchivedView, trimmedQuery, useRemoteQuery, activeBots.length]);
+  }, [activeMachineName, isArchivedView, trimmedQuery, useRemoteQuery, activeBots.length]);
 
   const { projectGroups, generalBots } = useMemo(
     () => groupBotsByProject(activeBots, projects),

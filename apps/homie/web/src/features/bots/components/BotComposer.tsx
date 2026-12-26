@@ -19,7 +19,7 @@ import {
   resolveStagedUploads,
 } from '@/bridge/draftUploads';
 import type { BotDetail, BotProjectRef, OracleReasoningEffort } from '@/bridge/generated';
-import { useHomieStore } from '@/bridge/store';
+import { selectActiveMachineName, useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import {
   ArrowUpIcon,
@@ -68,7 +68,7 @@ function compactModelLabel(model: string | null, fallbackLabel: string): string 
  */
 export function BotComposer({ ref, isDraft, detail, nodes, projects }: BotComposerProps) {
   const connection = useHomieStore((s) => s.machine.connection);
-  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
+  const activeMachineName = useHomieStore(selectActiveMachineName);
   const oracle = useHomieStore((s) => s.oracle);
   const blobUploads = useHomieStore((s) => s.blobUploads);
   const stageDraftFiles = useHomieStore((s) => s.stageDraftFiles);
@@ -80,9 +80,9 @@ export function BotComposer({ ref, isDraft, detail, nodes, projects }: BotCompos
   const stopBot = useHomieStore((s) => s.stopBot);
 
   const draftKey = isDraft
-    ? newBotDraftKey(activeMachine)
+    ? newBotDraftKey(activeMachineName)
     : detail
-      ? botDraftKey(activeMachine, detail.id)
+      ? botDraftKey(activeMachineName, detail.id)
       : '__loading__';
 
   const draftProject = useBotWorkspaceStore((s) => s.draftProject);
@@ -307,7 +307,7 @@ export function BotComposer({ ref, isDraft, detail, nodes, projects }: BotCompos
         });
         const workspace = useBotWorkspaceStore.getState();
         if (
-          useHomieStore.getState().machine.activeMachine === activeMachine &&
+          useHomieStore.getState().machine.activeMachine === activeMachineName &&
           workspace.mode === 'draft' &&
           workspace.draftFocusSeq === draftFocusSeq &&
           (workspace.draftTexts[draftKey] ?? '') === draft

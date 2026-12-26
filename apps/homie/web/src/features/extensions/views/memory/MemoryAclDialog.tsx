@@ -1,7 +1,7 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
-import { useHomieStore } from '@/bridge/store';
+import { selectBots, useHomieStore } from '@/bridge/store';
 import { PlusIcon, TrashIcon } from '@/design/icons';
 import {
   Badge,
@@ -28,7 +28,7 @@ export interface MemoryAclDialogProps {
 }
 
 export function MemoryAclDialog({ open, onOpenChange, namespace }: MemoryAclDialogProps) {
-  const bots = useHomieStore((s) => s.bots.bots);
+  const bots = useHomieStore(selectBots);
   const [botId, setBotId] = useState('');
   const [acl, setAcl] = useState<MemoryAclGetResponse | null>(null);
   const [loading, setLoading] = useState(false);

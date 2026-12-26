@@ -135,7 +135,7 @@ export function EmbodiedCerebellumsTab({
             : `${label} 连接正常 · ${report.latency_ms} ms`,
         );
       } else {
-        toast.error(`${label} 探测失败：${report.message}`);
+        toast.error(formatBridgeError(report.message, `${label} 连接失败，请检查配置后重试。`));
       }
       onMutated();
     } catch (err) {
@@ -361,13 +361,17 @@ export function EmbodiedCerebellumsTab({
 
                 {item.last_error ? (
                   <p
-                    title={item.last_error}
                     className={cn(
                       'truncate pl-5 text-2xs',
                       item.circuit_open ? 'text-err' : 'text-warn',
                     )}
                   >
-                    {item.last_error}
+                    {formatBridgeError(
+                      item.last_error,
+                      item.circuit_open
+                        ? '连续出错，已暂停调用。请检查配置后重新测试。'
+                        : '最近一次调用未成功，请检查连接。',
+                    )}
                   </p>
                 ) : null}
               </div>

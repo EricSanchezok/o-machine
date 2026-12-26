@@ -14,9 +14,10 @@ import {
   SchedulerIcon,
   TodoIcon,
 } from '@/design/icons';
-import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
+import type { ExtensionViewProps } from '@/features/extensions/views/instances';
 
 export interface ExtensionSlotSpec {
+  aggregateServices?: boolean;
   slotId: string;
   label: string;
   /** Versioned InterfaceContract prefix matched against `ControlServiceItem.interface` or `ExtensionItem.provides`. */
@@ -51,6 +52,7 @@ const EmbodiedExtensionView = lazy(
 const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
   {
     slotId: 'workspace',
+    aggregateServices: true,
     label: '工作区',
     matchInterface: 'workspace@1',
     icon: FolderIcon,

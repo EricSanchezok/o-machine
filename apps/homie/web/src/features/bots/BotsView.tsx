@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
-import { useHomieStore } from '@/bridge/store';
+import { selectBots, useHomieStore } from '@/bridge/store';
 import { BotsIcon, FolderIcon } from '@/design/icons';
 import { AnswerDestination, type ReplyEditor } from '@/features/answers/MessageAnswer';
 import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
@@ -20,7 +20,7 @@ export function BotsView() {
   const editor = useRef<ReplyEditor>(null);
   const connection = useHomieStore((s) => s.machine.connection);
   const hydrated = useHomieStore((s) => s.hydrated);
-  const bots = useHomieStore((s) => s.bots.bots);
+  const bots = useHomieStore(selectBots);
   const botsHydrated = useHomieStore((s) => s.botsHydrated);
   const botThread = useHomieStore((s) => s.botThread);
   const openBot = useHomieStore((s) => s.openBot);

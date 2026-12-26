@@ -73,7 +73,7 @@ use crate::export::export_memory_markdown;
 use crate::model::{LocalOnnxEmbedder, LocalOnnxReranker, ModelRuntimeCoordinator};
 use crate::observer::{GatewayTextGenerator, TextGenerator, WarmObserver, WarmObserverInit};
 use crate::recall::{RecallEngine, RecallQuery, pack_recalled_memory_xml};
-use crate::util::{current_unix_ms, format_utc_datetime};
+use crate::util::{current_unix_ms, format_utc_datetime, truncate_chars_ellipsis};
 
 const BEFORE_INFER_HOOK_TIMEOUT_MS: u64 = 2_000;
 const BEFORE_INFER_EMBED_TIMEOUT: Duration = Duration::from_millis(800);
@@ -1193,6 +1193,54 @@ requires: Vec::new(),
         encode_json(&report)
     }
 
+    async fn handle_control_inspect(
+        &self,
+        payload: Value,
+        ctx: &ExtensionCallContext,
+    ) -> Result<Value> {
+        let req: MemoryInspectRequest = decode_args(CONTROL_INSPECT, payload)?;
+        let detail = self
+            .backend
+            .get_memory(&req.memory_id)
+            .await?
+            .ok_or_else(|| {
+                MemoryError::NotFound(format!("memory '{}' not found", req.memory_id))
+            })?;
+
+        // Batch only the visible links. Neither sibling extensions nor historical or
+        // cross-bank neighbors should acquire extra text through an inspection.
+        let mut peer_previews = std::collections::BTreeMap::new();
+        if !detail.edges.is_empty() && matches!(ctx.actor(), Some(Actor::Control { .. })) {
+            let mut peer_ids = Vec::new();
+            for edge in detail.edges.iter().take(12) {
+                let peer = if edge.src_id == req.memory_id {
+                    &edge.dst_id
+                } else if edge.dst_id == req.memory_id {
+                    &edge.src_id
+                } else {
+                    continue;
+                };
+                if !peer_ids.contains(peer) {
+                    peer_ids.push(peer.clone());
+                }
+            }
+            let now = current_unix_ms();
+            for peer in self.backend.load_memories_by_ids(&peer_ids).await? {
+                if peer.bank == detail.memory.bank
+                    && peer.is_active()
+                    && peer.superseded_by.is_none()
+                    && peer.valid_from_ms.is_none_or(|start| start <= now)
+                {
+                    peer_previews.insert(peer.id, truncate_chars_ellipsis(&peer.content, 96));
+                }
+            }
+        }
+        encode_json(&MemoryInspectResponse {
+            detail,
+            peer_previews,
+        })
+    }
+
     async fn handle_control_search(&self, payload: Value) -> Result<Value> {
         let req: MemorySearchRequest = decode_args(CONTROL_SEARCH, payload)?;
         if let Some(ref bank_pat) = req.bank {
@@ -1627,17 +1675,7 @@ impl ExtensionHandler for MemoryManager {
                 let resp = self.backend.list_memories(&req).await?;
                 encode_json(&resp)
             }
-            CONTROL_INSPECT => {
-                let req: MemoryInspectRequest = decode_args(CONTROL_INSPECT, payload)?;
-                let detail = self
-                    .backend
-                    .get_memory(&req.memory_id)
-                    .await?
-                    .ok_or_else(|| {
-                        MemoryError::NotFound(format!("memory '{}' not found", req.memory_id))
-                    })?;
-                encode_json(&MemoryInspectResponse { detail })
-            }
+            CONTROL_INSPECT => self.handle_control_inspect(payload, &ctx).await,
             CONTROL_REMEMBER => {
                 let req: MemoryRememberRequest = decode_args(CONTROL_REMEMBER, payload)?;
                 let bank = req

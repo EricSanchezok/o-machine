@@ -6,6 +6,7 @@ import { EditIcon, FolderIcon, FolderOpenIcon, RpcIcon, ServerIcon } from '@/des
 import {
   Badge,
   Button,
+  Disclosure,
   EmptyState,
   IconButton,
   SectionGroup,
@@ -19,7 +20,7 @@ import {
   MetricStrip,
 } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
+import type { ExtensionViewProps } from '@/features/extensions/views/instances';
 import { AddProjectTrigger } from '@/features/workspace/AddProjectTrigger';
 import { ProjectDialog } from '@/features/workspace/ProjectDialog';
 import { useWorkspaceProjects, type WorkspaceProject } from '@/features/workspace/projects';
@@ -318,8 +319,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
           )}
         </SectionGroup>
 
-        <div className="space-y-2">
-          <h2 className="px-1 text-xs font-semibold text-secondary">后台进程</h2>
+        <Disclosure title={`后台进程 · ${runningProcCount} 个运行中`}>
           <DataTable
             data={procs}
             columns={PROC_COLUMNS}
@@ -332,7 +332,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
             emptyIcon={<RpcIcon className="h-6 w-6" />}
             emptyLabel="当前没有运行或近期退出的进程"
           />
-        </div>
+        </Disclosure>
       </ExtensionPageShell>
 
       <ProjectDialog

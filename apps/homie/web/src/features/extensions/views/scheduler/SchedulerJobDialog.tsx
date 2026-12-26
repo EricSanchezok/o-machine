@@ -1,7 +1,7 @@
 import { type FormEvent, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
-import { useHomieStore } from '@/bridge/store';
+import { selectBots, useHomieStore } from '@/bridge/store';
 import { CaretDownIcon, CaretRightIcon } from '@/design/icons';
 import { Button, Dialog, Input, Select } from '@/design/primitives';
 import { callExtensionJson } from '@/features/extensions/rpc';
@@ -72,7 +72,7 @@ export function SchedulerJobDialog({
   editingJob = null,
   onSaved,
 }: SchedulerJobDialogProps) {
-  const bots = useHomieStore((s) => s.bots.bots);
+  const bots = useHomieStore(selectBots);
   const isEditing = editingJob !== null;
 
   const [draft, dispatch] = useReducer(jobDraftReducer, null, () =>

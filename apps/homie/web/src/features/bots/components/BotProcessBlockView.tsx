@@ -7,43 +7,7 @@ import { cn } from '@/design/cn';
 import { CaretDownIcon, CaretRightIcon } from '@/design/icons';
 import { SPRING_FLUID } from '@/design/motion';
 
-function shortToolName(raw: string): string {
-  const idx = raw.lastIndexOf('__');
-  if (idx >= 0 && idx + 2 < raw.length) {
-    return raw.slice(idx + 2);
-  }
-  return raw;
-}
-
-function formatMinutesAndHours(totalSecs: number): string {
-  const hours = Math.floor(totalSecs / 3_600);
-  const mins = Math.floor((totalSecs % 3_600) / 60);
-  const secs = totalSecs % 60;
-  if (hours > 0) {
-    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
-  }
-  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
-}
-
-function formatBlockDuration(ms: number | null): string | null {
-  if (ms === null || !Number.isFinite(ms) || ms <= 0) return null;
-  if (ms < 1_000) return `${(ms / 1_000).toFixed(1)}s`;
-  const totalSec = ms / 1_000;
-  if (Math.round(totalSec * 10) < 600) return `${totalSec.toFixed(1)}s`;
-  return formatMinutesAndHours(Math.round(totalSec));
-}
-
-function formatLiveElapsed(ms: number): string {
-  const secs = Math.max(0, Math.floor(ms / 1_000));
-  if (secs < 60) return `${secs}s`;
-  return formatMinutesAndHours(secs);
-}
-
-function formatStepDuration(ms: number | null): string | null {
-  if (ms === null || !Number.isFinite(ms) || ms < 0) return null;
-  if (ms < 1_000) return `${Math.round(ms)}ms`;
-  return formatBlockDuration(ms);
-}
+import { processDuration, toolLabel } from '@/features/bots/processLabels';
 
 function firstLinePreview(raw: string): string {
   const line = raw
@@ -69,12 +33,13 @@ function CopyLabelButton({ text }: { text: string }) {
 function ProcessReasoningRow({ text, durationMs }: { text: string; durationMs: number | null }) {
   const [open, setOpen] = useState(false);
   const preview = firstLinePreview(text);
-  const duration = formatStepDuration(durationMs);
+  const duration = processDuration(durationMs);
 
   return (
     <div className="space-y-1">
       <button
         type="button"
+        aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className="flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1 text-left transition-colors outline-none hover:bg-wash"
       >
@@ -112,35 +77,16 @@ function ProcessReasoningRow({ text, durationMs }: { text: string; durationMs: n
 
 function ProcessToolRow({ call }: { call: BotToolCall }) {
   const [open, setOpen] = useState(false);
-  const hasDetail = Boolean(
-    (call.argsJson && call.argsJson !== '{}') || call.outputText || call.outputSummary,
-  );
-  const displayName = shortToolName(call.name);
-  const duration = formatStepDuration(call.durationMs);
-
+  const args = call.argsJson && call.argsJson !== '{}' ? call.argsJson : call.argsSummary;
   return (
     <div className="space-y-1">
       <button
         type="button"
-        disabled={!hasDetail}
-        onClick={() => {
-          if (hasDetail) setOpen((v) => !v);
-        }}
-        className={cn(
-          'flex w-full items-center gap-2 rounded-sm px-2 py-1 text-left transition-colors outline-none',
-          hasDetail ? 'cursor-pointer hover:bg-wash' : 'cursor-default',
-        )}
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex min-h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-2 text-left transition-colors hover:bg-wash"
       >
-        <span title={call.name} className="shrink-0 font-mono text-xs font-medium text-primary">
-          {displayName}
-        </span>
-
-        {call.argsSummary ? (
-          <span className="min-w-0 flex-1 truncate text-2xs text-muted">{call.argsSummary}</span>
-        ) : (
-          <span className="flex-1" />
-        )}
-
+        <span className="truncate text-xs font-medium text-primary">{toolLabel(call.name)}</span>
         <span className="flex shrink-0 items-center gap-1.5">
           {call.status === 'running' ? (
             <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-pill bg-accent" />
@@ -148,21 +94,17 @@ function ProcessToolRow({ call }: { call: BotToolCall }) {
             <span className="text-2xs font-medium text-err">失败</span>
           ) : call.status === 'staged' ? (
             <span className="text-2xs text-muted">待生效</span>
-          ) : duration ? (
-            <span className="font-mono text-2xs text-muted">{duration}</span>
           ) : null}
-          {hasDetail ? (
-            open ? (
-              <CaretDownIcon className="h-3 w-3 text-muted" />
-            ) : (
-              <CaretRightIcon className="h-3 w-3 text-muted" />
-            )
-          ) : null}
+          {open ? (
+            <CaretDownIcon className="h-3 w-3 text-muted" />
+          ) : (
+            <CaretRightIcon className="h-3 w-3 text-muted" />
+          )}
         </span>
       </button>
 
       <AnimatePresence initial={false}>
-        {open && hasDetail ? (
+        {open ? (
           <motion.div
             key="tool-detail"
             initial={{ opacity: 0, height: 0 }}
@@ -172,14 +114,18 @@ function ProcessToolRow({ call }: { call: BotToolCall }) {
             className="overflow-hidden pl-2"
           >
             <div className="space-y-2 py-1">
-              {call.argsJson && call.argsJson !== '{}' ? (
+              <p className="break-all font-mono text-2xs text-muted select-text">
+                {call.name}
+                {call.durationMs !== null ? ` · ${call.durationMs} ms` : ''}
+              </p>
+              {args ? (
                 <div className="space-y-1">
                   <div className="flex items-center justify-between px-0.5">
                     <span className="text-2xs text-muted">参数</span>
-                    <CopyLabelButton text={call.argsJson} />
+                    <CopyLabelButton text={args} />
                   </div>
                   <pre className="homie-scroll max-h-44 overflow-auto rounded-sm bg-wash px-2.5 py-2 font-mono text-2xs leading-relaxed text-secondary select-text">
-                    {call.argsJson}
+                    {args}
                   </pre>
                 </div>
               ) : null}
@@ -231,8 +177,8 @@ export interface BotProcessBlockViewProps {
 
 /**
  * Unified chronological process block for a specialist `Bot` turn segment:
- * - Pure single-reasoning blocks expand directly in 1 click (`思考了 2.1s`).
- * - Tool-bearing or mixed blocks expand in 2 levels (`工作了 14.3s · 3 项操作`) preserving exact
+ * - Pure single-reasoning blocks expand directly in 1 click (`思考了 2 秒`).
+ * - Tool-bearing or mixed blocks expand in 2 levels (`工作了 14 秒 · 3 项操作`) preserving exact
  *   chronological interleaving of reasoning segments and tool invocations inside.
  * - Live running blocks stay collapsed as a calm single-line dynamic pill and converge in-place
  *   with zero layout shift when settled.
@@ -271,14 +217,15 @@ export function BotProcessBlockView({
       : null;
 
   const canExpand = block.items.length > 0;
-  const durationText = formatBlockDuration(block.durationMs);
+  const durationText = processDuration(block.durationMs);
 
   let headerLabel: string;
   if (live) {
     const elapsedMs = block.startedAtMs ? Math.max(0, nowMs - block.startedAtMs) : 0;
-    const elapsedText = elapsedMs >= 1_000 ? ` ${formatLiveElapsed(elapsedMs)}` : '';
+    const elapsed = processDuration(elapsedMs);
+    const elapsedText = elapsed ? ` ${elapsed}` : '';
     if (block.activeCapability) {
-      headerLabel = `工作中${elapsedText} · ${shortToolName(block.activeCapability)}`;
+      headerLabel = `工作中${elapsedText} · ${toolLabel(block.activeCapability)}`;
     } else if (toolCount > 0) {
       headerLabel = `工作中${elapsedText} · ${toolCount} 项操作`;
     } else {
@@ -300,6 +247,7 @@ export function BotProcessBlockView({
     <div className="w-full space-y-1.5">
       <button
         type="button"
+        aria-expanded={open}
         disabled={!canExpand}
         onClick={() => {
           if (canExpand) toggleOpen();

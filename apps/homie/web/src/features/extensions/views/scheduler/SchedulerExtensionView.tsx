@@ -13,7 +13,7 @@ import { Button, EmptyState, MenuItem, SegmentedTabs, Switch } from '@/design/pr
 import { ExtensionExportDialog } from '@/features/extensions/components/ExtensionExportDialog';
 import { ExtensionPageShell } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
+import type { ExtensionViewProps } from '@/features/extensions/views/instances';
 import { SchedulerCalendarTab } from '@/features/extensions/views/scheduler/SchedulerCalendarTab';
 import { SchedulerJobDialog } from '@/features/extensions/views/scheduler/SchedulerJobDialog';
 import { SchedulerJobSheet } from '@/features/extensions/views/scheduler/SchedulerJobSheet';
@@ -33,9 +33,10 @@ type SchedulerTabId = 'jobs' | 'calendar' | 'runs';
  * Keeps the primary workspace calm across three tabs (`任务` · `日程` · `记录`) backed by live
  * `scheduler.*` Control Plane RPCs, real-time schedule previews, and managed Heartbeat controls.
  */
-export default function SchedulerExtensionView({ extension, services }: ExtensionViewProps) {
-  const primaryNamespace = services[0]?.namespace ?? null;
-
+export default function SchedulerExtensionView({
+  extension,
+  namespace: primaryNamespace,
+}: ExtensionViewProps) {
   const [tab, setTab] = useState<SchedulerTabId>('jobs');
   const [status, setStatus] = useState<SchedulerStatusReport | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);

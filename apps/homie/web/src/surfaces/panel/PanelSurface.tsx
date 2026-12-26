@@ -4,7 +4,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { homieBridge } from '@/bridge/client';
 import { activePairingKey } from '@/bridge/machineScope';
-import { type PanelTabId, useHomieStore } from '@/bridge/store';
+import { type PanelTabId, selectActiveMachineName, useHomieStore } from '@/bridge/store';
 import { useHomieSurfaceSync } from '@/bridge/useHomieSurfaceSync';
 import { AttachmentSession, useAttachmentPreviewStore } from '@/design/attachmentPreview';
 import { ErrorBoundary } from '@/design/ErrorBoundary';
@@ -91,9 +91,9 @@ export function PanelSurface() {
 
   const activeTab = useHomieStore((s) => s.activeTab);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
-  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
+  const activeMachineName = useHomieStore(selectActiveMachineName);
   const pairingKey = useHomieStore((s) => activePairingKey(s.machine));
-  const extensions = useHomieStore((s) => s.extensions);
+  const extensionSnapshot = useHomieStore((s) => s.extensions);
   const workspace = useHomieStore((s) => s.workspace);
   const commandOpen = useHomieStore((s) => s.commandOpen);
   const setCommandOpen = useHomieStore((s) => s.setCommandOpen);
@@ -114,14 +114,16 @@ export function PanelSurface() {
   useEffect(() => {
     void homieBridge.setPanelChatActive(activeTab === 'chat');
     if (activeTab !== 'bots') {
-      const staged = useHomieStore.getState().draftUploadIds[newBotDraftKey(activeMachine)];
-      useBotWorkspaceStore.getState().reconcileOnTabExit(activeMachine, Boolean(staged?.length));
+      const staged = useHomieStore.getState().draftUploadIds[newBotDraftKey(activeMachineName)];
+      useBotWorkspaceStore
+        .getState()
+        .reconcileOnTabExit(activeMachineName, Boolean(staged?.length));
       void useHomieStore
         .getState()
         .openBot(null)
         .catch(() => {});
     }
-  }, [activeMachine, activeTab]);
+  }, [activeMachineName, activeTab]);
 
   // Reset Bot workspace UI selection cleanly whenever switching paired O-Machine servers.
   useEffect(
@@ -141,14 +143,14 @@ export function PanelSurface() {
   // Redirect off an extension sub-page if that extension is disabled/uninstalled while open.
   useEffect(() => {
     if (!activeTab.startsWith('ext:')) return;
-    if (extensions.extensions.length > 0) {
+    if (extensionSnapshot.extensions.length > 0) {
       const slotId = activeTab.slice(4);
-      const liveItems = resolveLiveExtensionNavItems(extensions, workspace);
+      const liveItems = resolveLiveExtensionNavItems(extensionSnapshot, workspace);
       if (!liveItems.some((item) => item.slotId === slotId)) {
         setActiveTab('extensions');
       }
     }
-  }, [activeTab, extensions, setActiveTab, workspace]);
+  }, [activeTab, extensionSnapshot, setActiveTab, workspace]);
 
   useEffect(() => {
     function handleResize() {

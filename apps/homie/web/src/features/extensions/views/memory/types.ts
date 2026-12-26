@@ -140,6 +140,7 @@ export interface MemoryListResponse {
 
 export interface MemoryInspectResponse {
   detail: MemoryDetail;
+  peer_previews?: Record<string, string>;
 }
 
 export interface MemoryRememberResponse {
@@ -302,19 +303,19 @@ export function formatMemoryActor(actor: string, botNames?: ReadonlyMap<string, 
   const trimmed = actor.trim();
   if (!trimmed) return '—';
   if (trimmed === 'foreground') return '主脑';
-  if (trimmed === 'operator') return '手动';
+  if (trimmed === 'operator' || trimmed.startsWith('control:')) return '手动';
   if (trimmed === 'system') return '系统';
   if (trimmed.startsWith('bot:')) {
     const id = trimmed.slice(4);
-    return botNames?.get(id) ?? `分身 (${id})`;
+    return botNames?.get(id) ?? '分身';
   }
   if (trimmed.startsWith('bot_')) {
-    return botNames?.get(trimmed) ?? trimmed;
+    return botNames?.get(trimmed) ?? '分身';
   }
   if (trimmed.startsWith('ext:')) {
-    return `扩展 (${trimmed.slice(4)})`;
+    return '扩展';
   }
-  return trimmed;
+  return '其他';
 }
 
 export function formatMentalModelTitle(slug: string): string {

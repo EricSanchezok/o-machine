@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { formatBridgeError, homieBridge, isTauriRuntime } from '@/bridge/client';
 import { bridgeFailureKind } from '@/bridge/errors';
 import type { BotSummary } from '@/bridge/generated';
-import { useHomieStore } from '@/bridge/store';
+import { selectBots, useHomieStore } from '@/bridge/store';
 import { copyToClipboard } from '@/design/clipboard';
 import { cn } from '@/design/cn';
 import { formatRelativeTime } from '@/design/format';
@@ -38,7 +38,7 @@ import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
 import { ExtensionExportDialog } from '@/features/extensions/components/ExtensionExportDialog';
 import { ExtensionPageShell } from '@/features/extensions/components/ExtensionPageShell';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
+import type { ExtensionViewProps } from '@/features/extensions/views/instances';
 
 type TodoTabId = 'live' | 'history';
 type LiveFilterId = 'all' | 'blocked' | 'paused';
@@ -495,11 +495,12 @@ function HistoryArchiveCard({
  * notes & artifact refs, 1-click Bot thread jump, CAS status toggle/clear, archived history, and
  * Markdown/JSON export.
  */
-export default function TodoExtensionView({ extension, services }: ExtensionViewProps) {
-  const bots = useHomieStore((s) => s.bots.bots);
+export default function TodoExtensionView({
+  extension,
+  namespace: primaryNamespace,
+}: ExtensionViewProps) {
+  const bots = useHomieStore(selectBots);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
-
-  const primaryNamespace = services[0]?.namespace ?? null;
 
   const [tab, setTab] = useState<TodoTabId>('live');
   const [liveFilter, setLiveFilter] = useState<LiveFilterId>('all');

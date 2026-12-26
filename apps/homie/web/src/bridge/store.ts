@@ -70,6 +70,7 @@ interface HomieStoreState extends SessionState, SessionActions {
   panelFrontmost: boolean;
   petOverlay: PetOverlayState;
   activeTab: PanelTabId;
+  extensionNamespaces: Partial<Record<PanelTabId, string>>;
   previousTab: PanelTabId;
   commandOpen: boolean;
   hasUnreadSignal: boolean;
@@ -78,7 +79,7 @@ interface HomieStoreState extends SessionState, SessionActions {
   workspace: LocalWorkspaceState;
   settings: SettingsSnapshot;
 
-  setActiveTab: (tab: PanelTabId) => void;
+  setActiveTab: (tab: PanelTabId, namespace?: string) => void;
   exitBotsWorkspace: () => void;
   setCommandOpen: (open: boolean) => void;
   hydrate: (surface: HomieSurfaceKind, signal: AbortSignal) => Promise<void>;
@@ -167,6 +168,7 @@ function applyMachineUpdate(
       chat: DEFAULT_CHAT,
       bots: DEFAULT_BOTS,
       extensions: DEFAULT_EXTENSIONS,
+      extensionNamespaces: {},
       hasUnreadSignal: false,
       botsHydrated: false,
       botThread: null,
@@ -287,12 +289,17 @@ function appendExtensionSignal(
   };
 }
 
+export const selectBots = (state: HomieStoreState) => state.bots.bots;
+export const selectExtensions = (state: HomieStoreState) => state.extensions.extensions;
+export const selectActiveMachineName = (state: HomieStoreState) => state.machine.activeMachine;
+
 export const useHomieStore = create<HomieStoreState>((set, get) => ({
   surface: 'panel',
   hydrated: false,
   panelFrontmost: false,
   petOverlay: DEFAULT_PET_OVERLAY,
   activeTab: 'chat',
+  extensionNamespaces: {},
   previousTab: 'chat',
   commandOpen: false,
   hasUnreadSignal: false,
@@ -309,9 +316,13 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
   blobUploads: {},
   draftUploadIds: {},
 
-  setActiveTab: (activeTab) =>
+  setActiveTab: (activeTab, namespace) =>
     set((prev) => ({
       activeTab,
+      extensionNamespaces:
+        namespace && activeTab.startsWith('ext:')
+          ? { ...prev.extensionNamespaces, [activeTab]: namespace }
+          : prev.extensionNamespaces,
       previousTab:
         activeTab === 'bots' && prev.activeTab !== 'bots' ? prev.activeTab : prev.previousTab,
       hasUnreadSignal:
@@ -449,12 +460,12 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         }),
         homieBridge.onEvent<BotsSnapshot>(HOMIE_EVENTS.BOT_CHANGED, (bots) => {
           const prevFailedIds = new Set(
-            get()
-              .bots.bots.filter((b) => b.status === 'failed')
-              .map((b) => b.id),
+            selectBots(get())
+              .filter((bot) => bot.status === 'failed')
+              .map((bot) => bot.id),
           );
           const newlyFailed = bots.bots.find(
-            (b) => b.status === 'failed' && !prevFailedIds.has(b.id),
+            (bot) => bot.status === 'failed' && !prevFailedIds.has(bot.id),
           );
           if (get().hydrated && newlyFailed && !get().settings.preferences.dnd) {
             void homieBridge.notifyIfHidden(newlyFailed.name, '任务未能完成，请在分身对话中查看。');
