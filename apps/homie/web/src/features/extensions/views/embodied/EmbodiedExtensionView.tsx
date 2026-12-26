@@ -39,10 +39,6 @@ type EmbodiedTabId = 'bodies' | 'cerebellums' | 'trace';
  */
 export default function EmbodiedExtensionView({ extension, services }: ExtensionViewProps) {
   const allExtensions = useHomieStore((s) => s.extensions.extensions);
-  const latestSignal = useHomieStore((s) => {
-    const list = s.extensions.recentSignals;
-    return list.length > 0 ? list[list.length - 1] : null;
-  });
 
   const [selectedNamespace, setSelectedNamespace] = useState<string>(services[0]?.namespace ?? '');
   const activeNamespace = useMemo(() => {
@@ -85,7 +81,6 @@ export default function EmbodiedExtensionView({ extension, services }: Extension
   const reqIdRef = useRef(0);
   const autoSenseSeqRef = useRef(0);
   const catalogLoadedNsRef = useRef<string | null>(null);
-  const lastEmergencySigRef = useRef<string | null>(latestSignal?.id ?? null);
 
   const loadSnapshot = useCallback(
     async (silent = false) => {
@@ -154,24 +149,23 @@ export default function EmbodiedExtensionView({ extension, services }: Extension
 
   useExtensionSignalRefresh(activeNamespace ? `${activeNamespace}.` : '', triggerSilentRefresh);
 
-  // Surface live emergency signal toast immediately while viewing the Embodied panel
-  useEffect(() => {
-    if (!activeNamespace || !latestSignal || latestSignal.id === lastEmergencySigRef.current) {
-      return;
-    }
-    lastEmergencySigRef.current = latestSignal.id;
-    if (latestSignal.name !== `${activeNamespace}.session.emergency`) return;
-    try {
-      const parsed = JSON.parse(latestSignal.payloadJson) as {
-        body_id?: string;
-        reason?: string;
-      };
-      const label = parsed.body_id ?? '具身身体';
-      toast.warning(parsed.reason ? `${label} 触发急停：${parsed.reason}` : `${label} 触发急停`);
-    } catch {
-      toast.warning('具身会话触发急停');
-    }
-  }, [activeNamespace, latestSignal]);
+  useExtensionSignalRefresh(
+    activeNamespace ? `${activeNamespace}.session.emergency` : '',
+    (signal) => {
+      if (signal.name !== `${activeNamespace}.session.emergency`) return;
+      try {
+        const parsed = JSON.parse(signal.payloadJson) as {
+          body_id?: string;
+          reason?: string;
+        };
+        const label = parsed.body_id ?? '具身身体';
+        toast.warning(parsed.reason ? `${label} 触发急停：${parsed.reason}` : `${label} 触发急停`);
+      } catch {
+        toast.warning('具身会话触发急停');
+      }
+    },
+    0,
+  );
 
   const activeBodiesCount = useMemo(() => bodies.filter(isBodyActive).length, [bodies]);
   const hasBodyAttention = useMemo(() => bodies.some(isBodyAttentionNeeded), [bodies]);

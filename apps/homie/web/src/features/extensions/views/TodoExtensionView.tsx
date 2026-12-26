@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge, isTauriRuntime } from '@/bridge/client';
+import { bridgeFailureKind } from '@/bridge/errors';
 import type { BotSummary } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { copyToClipboard } from '@/design/clipboard';
@@ -671,12 +672,11 @@ export default function TodoExtensionView({ extension, services }: ExtensionView
       });
       await loadLive();
     } catch (err) {
-      const msg = formatBridgeError(err);
-      if (msg.toLowerCase().includes('conflict') || msg.includes('revision')) {
+      if (bridgeFailureKind(err) === 'conflict') {
         toast.info('分身刚刚更新了清单，已同步最新进度');
         await loadLive();
       } else {
-        toast.error(msg);
+        toast.error(formatBridgeError(err));
       }
     } finally {
       setMutatingKey(null);
@@ -695,13 +695,12 @@ export default function TodoExtensionView({ extension, services }: ExtensionView
       setClearTarget(null);
       refreshActive();
     } catch (err) {
-      const msg = formatBridgeError(err);
-      if (msg.toLowerCase().includes('conflict') || msg.includes('revision')) {
+      if (bridgeFailureKind(err) === 'conflict') {
         toast.info('分身刚刚更新了清单，请确认最新状态后再清空');
         setClearTarget(null);
         await loadLive();
       } else {
-        toast.error(msg);
+        toast.error(formatBridgeError(err));
       }
     } finally {
       setClearing(false);

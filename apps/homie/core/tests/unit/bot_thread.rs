@@ -833,6 +833,25 @@ fn compute_bot_policy_patch_strips_offline_previous_workspace_node_group() -> Te
         node: "workspace".to_owned(),
         workspace_id: "default".to_owned(),
     };
+    // The offline node is missing from the catalog. A simultaneous edit can
+    // echo its old name when preserving other unavailable groups.
+    let unbind_input = BotPatchInput {
+        clear_project: true,
+        capability_groups: Some(vec![
+            "ext_old-mac_ws".to_owned(),
+            "ext_calendar_calendar".to_owned(),
+        ]),
+        ..base_input.clone()
+    };
+    let patch = compute_bot_policy_patch(&unbind_input, &base_record, None, &catalog)
+        .ok_or("unbinding should remove the old node")?;
+    let mut unbound = base_record.policy.clone();
+    unbound.apply_patch(&patch);
+    assert_eq!(
+        unbound.mounted_groups_summary(),
+        proto::policy::MountedScope::AllowList(vec!["ext_calendar_calendar".to_owned()])
+    );
+
     let switch_input = BotPatchInput {
         project: Some(next_proj.clone()),
         ..base_input

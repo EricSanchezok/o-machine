@@ -291,7 +291,7 @@ export default function ExtensionsHubView() {
 
               {workspace.status === 'error' && workspace.lastError ? (
                 <p className="truncate rounded-sm bg-err-wash px-3 py-1.5 font-mono text-2xs text-err">
-                  {workspace.lastError}
+                  {formatBridgeError(workspace.lastError, '工作区无法启动，请检查目录和访问权限。')}
                 </p>
               ) : null}
             </div>

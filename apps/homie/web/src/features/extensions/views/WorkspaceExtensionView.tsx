@@ -268,7 +268,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
 
         {workspace.status === 'error' && workspace.lastError ? (
           <p className="rounded-md bg-err-wash px-3.5 py-2 text-xs text-err">
-            {workspace.lastError}
+            {formatBridgeError(workspace.lastError, '工作区无法启动，请检查目录和访问权限。')}
           </p>
         ) : null}
 

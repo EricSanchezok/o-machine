@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useState } from 'react';
+import { formatBridgeError } from '@/bridge/errors';
 import type { BotProcessBlock, BotProcessItem, BotToolCall } from '@/bridge/generated';
 import { useCopyFeedback } from '@/design/clipboard';
 import { cn } from '@/design/cn';
@@ -348,7 +349,9 @@ export function BotProcessBlockView({
       </AnimatePresence>
 
       {block.lastError ? (
-        <p className="rounded-sm bg-err-wash px-3 py-1.5 text-xs text-err">{block.lastError}</p>
+        <p className="rounded-sm bg-err-wash px-3 py-1.5 text-xs text-err">
+          {formatBridgeError(block.lastError, '这次任务未能完成。')}
+        </p>
       ) : null}
     </div>
   );

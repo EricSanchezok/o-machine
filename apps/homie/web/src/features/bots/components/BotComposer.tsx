@@ -109,6 +109,7 @@ export function BotComposer({ ref, isDraft, detail, nodes, projects }: BotCompos
   const [urgent, setUrgent] = useState(false);
   const [dragHover, setDragHover] = useState(false);
   const [sending, setSending] = useState(false);
+  const submitting = useRef(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [effortOpen, setEffortOpen] = useState(false);
   const [projectOpen, setProjectOpen] = useState(false);
@@ -198,6 +199,9 @@ export function BotComposer({ ref, isDraft, detail, nodes, projects }: BotCompos
           return;
         }
         cleanup = unlisten;
+      })
+      .catch((error) => {
+        if (!disposed) toast.error(formatBridgeError(error));
       });
     return () => {
       disposed = true;
@@ -277,12 +281,14 @@ export function BotComposer({ ref, isDraft, detail, nodes, projects }: BotCompos
     if (
       (!text && stagedItems.length === 0) ||
       !attachmentGate.allReady ||
-      sending ||
+      submitting.current ||
+      connection === 'unpaired' ||
       isArchived ||
       loadingThread
     ) {
       return;
     }
+    submitting.current = true;
     setSending(true);
     try {
       const readyUploadIds = stagedItems.map((it) => it.uploadId);
@@ -299,7 +305,15 @@ export function BotComposer({ ref, isDraft, detail, nodes, projects }: BotCompos
           uploadIds: readyUploadIds,
           autoTitle: true,
         });
-        selectBot(created.detail.id);
+        const workspace = useBotWorkspaceStore.getState();
+        if (
+          useHomieStore.getState().machine.activeMachine === activeMachine &&
+          workspace.mode === 'draft' &&
+          workspace.draftFocusSeq === draftFocusSeq &&
+          (workspace.draftTexts[draftKey] ?? '') === draft
+        ) {
+          selectBot(created.detail.id);
+        }
       } else if (detail) {
         await talkBot({
           botId: detail.id,
@@ -308,14 +322,16 @@ export function BotComposer({ ref, isDraft, detail, nodes, projects }: BotCompos
           urgent: running && urgent,
         });
       }
-      setDraftText(draftKey, '');
+      if (useBotWorkspaceStore.getState().draftTexts[draftKey] === draft)
+        setDraftText(draftKey, '');
       setUrgent(false);
       requestAnimationFrame(() => {
-        if (textareaRef.current) textareaRef.current.style.height = 'auto';
+        if (textareaRef.current?.value === '') textareaRef.current.style.height = 'auto';
       });
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
+      submitting.current = false;
       setSending(false);
     }
   }

@@ -356,7 +356,7 @@ export function BotSidebar() {
                   key={bot.id}
                   bot={bot}
                   active={mode === 'bot' && selectedBotId === bot.id}
-                  subtitle={bot.statusNote ?? bot.role}
+                  subtitle={bot.status === 'failed' ? '任务未能完成' : (bot.statusNote ?? bot.role)}
                   onSelect={() => selectBot(bot.id)}
                 />
               ))}

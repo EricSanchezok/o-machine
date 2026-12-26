@@ -66,6 +66,7 @@ export function ChatComposer({
   const [urgent, setUrgent] = useState(false);
   const [dragHover, setDragHover] = useState(false);
   const [sending, setSending] = useState(false);
+  const submitting = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composingRef = useRef(false);
   const compositionEndedAtRef = useRef(0);
@@ -122,6 +123,9 @@ export function ChatComposer({
           return;
         }
         cleanup = unlisten;
+      })
+      .catch((error) => {
+        if (!disposed) toast.error(formatBridgeError(error));
       });
     return () => {
       disposed = true;
@@ -159,8 +163,15 @@ export function ChatComposer({
 
   async function submitDraft() {
     const text = draft.trim();
-    if ((!text && stagedItems.length === 0) || !attachmentGate.allReady || sending) return;
+    if (
+      (!text && stagedItems.length === 0) ||
+      !attachmentGate.allReady ||
+      submitting.current ||
+      connection === 'unpaired'
+    )
+      return;
     setTypingSignal(false);
+    submitting.current = true;
     setSending(true);
     try {
       await sendMessage({
@@ -169,15 +180,16 @@ export function ChatComposer({
         urgent: streaming && urgent,
         replyTo: replyTarget?.eventId ?? null,
       });
-      setDraft('');
+      setDraft((current) => (current === draft ? '' : current));
       setUrgent(false);
       onClearReplyTarget();
       requestAnimationFrame(() => {
-        if (textareaRef.current) textareaRef.current.style.height = 'auto';
+        if (textareaRef.current?.value === '') textareaRef.current.style.height = 'auto';
       });
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
+      submitting.current = false;
       setSending(false);
     }
   }

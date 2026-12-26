@@ -1,6 +1,9 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useEffectEvent } from 'react';
 import { homieBridge } from '@/bridge/client';
+import type { ExtensionSignalEvent } from '@/bridge/generated';
+import { sameSession } from '@/bridge/machineScope';
 import { useHomieStore } from '@/bridge/store';
+import { newSignals } from '@/features/extensions/signals';
 
 /**
  * Invokes a Control Plane `<namespace>.<action>` RPC on an installed extension and decodes
@@ -22,45 +25,45 @@ export async function callExtensionJson<TRes, TReq = Record<string, unknown>>(
   return JSON.parse(text) as TRes;
 }
 
-/**
- * Silently triggers a debounced refresh callback whenever a new live `Signal::Custom` matching
- * `signalPrefixes` (e.g. `"memory."` or `["workspace.", "ws-homie-..."]`) arrives on `WS /v1/signal`.
- * Skips signals that were already buffered prior to mount so initial loads never double-fire.
- */
+// Observe the store at ingestion rather than the last item of a React render.
+// Zero delay delivers each event. Refreshes coalesce within a bounded window
+// so unrelated traffic and busy devices cannot indefinitely postpone them.
 export function useExtensionSignalRefresh(
   signalPrefixes: string | readonly string[],
-  onSignal: () => void,
-  debounceMs = 250,
+  onSignal: (signal: ExtensionSignalEvent) => void,
+  delayMs = 250,
 ): void {
-  const latestSignal = useHomieStore((s) => {
-    const list = s.extensions.recentSignals;
-    return list.length > 0 ? list[list.length - 1] : null;
-  });
-
-  const onSignalRef = useRef(onSignal);
-  onSignalRef.current = onSignal;
-
-  const prefixesRef = useRef<readonly string[]>(
-    Array.isArray(signalPrefixes) ? signalPrefixes : [signalPrefixes],
-  );
-  prefixesRef.current = Array.isArray(signalPrefixes) ? signalPrefixes : [signalPrefixes];
-
-  const lastSeenIdRef = useRef<string | null>(latestSignal?.id ?? null);
-
+  const notify = useEffectEvent(onSignal);
+  const filter = typeof signalPrefixes === 'string' ? signalPrefixes : signalPrefixes.join('\0');
   useEffect(() => {
-    if (!latestSignal || latestSignal.id === lastSeenIdRef.current) {
-      return;
-    }
-    lastSeenIdRef.current = latestSignal.id;
-    const matched = prefixesRef.current.some(
-      (prefix) => prefix.length > 0 && latestSignal.name.startsWith(prefix),
-    );
-    if (!matched) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      onSignalRef.current();
-    }, debounceMs);
-    return () => window.clearTimeout(timer);
-  }, [debounceMs, latestSignal]);
+    const prefixes = filter.split('\0').filter(Boolean);
+    if (!prefixes.length) return;
+    let timer: number | undefined;
+    const unsubscribe = useHomieStore.subscribe((current, previous) => {
+      if (!sameSession(current.machine, previous.machine)) {
+        window.clearTimeout(timer);
+        timer = undefined;
+        return;
+      }
+      const incoming = newSignals(
+        previous.extensions.recentSignals,
+        current.extensions.recentSignals,
+      );
+      for (const signal of incoming) {
+        if (!prefixes.some((prefix) => signal.name.startsWith(prefix))) continue;
+        if (delayMs === 0) {
+          notify(signal);
+        } else if (timer === undefined) {
+          timer = window.setTimeout(() => {
+            timer = undefined;
+            notify(signal);
+          }, delayMs);
+        }
+      }
+    });
+    return () => {
+      unsubscribe();
+      window.clearTimeout(timer);
+    };
+  }, [filter, delayMs]);
 }

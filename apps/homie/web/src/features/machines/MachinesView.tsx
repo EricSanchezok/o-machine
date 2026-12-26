@@ -266,7 +266,9 @@ export function MachinesView() {
         )}
 
         {machine.lastError ? (
-          <p className="rounded-md bg-err-wash px-3.5 py-2 text-xs text-err">{machine.lastError}</p>
+          <p className="rounded-md bg-err-wash px-3.5 py-2 text-xs text-err">
+            {formatBridgeError(machine.lastError, '无法连接主机，请检查网络和配对状态。')}
+          </p>
         ) : null}
       </div>
 

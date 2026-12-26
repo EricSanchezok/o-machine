@@ -233,9 +233,9 @@ export function ExtensionConfigForm({ extensionId, onSaved }: ExtensionConfigFor
       const raw = await homieBridge.testExtensionConfig(extensionId);
       const parsed = JSON.parse(raw) as { ok?: boolean; message?: string };
       if (parsed.ok) {
-        toast.success(parsed.message ?? '配置校验与连接正常');
+        toast.success('设置有效，连接正常');
       } else {
-        toast.error(parsed.message ?? '配置测试未通过');
+        toast.error(formatBridgeError(parsed.message, '连接失败，请检查服务地址和授权。'));
       }
     } catch (err) {
       toast.error(formatBridgeError(err));

@@ -497,7 +497,9 @@ function MessageItem({
         {message.delivery.state === 'failed' ? (
           <div className="inline-flex max-w-[80%] items-center gap-1 pr-1 text-2xs text-err">
             <WarningIcon className="h-3 w-3 shrink-0" />
-            <span className="truncate">{message.delivery.message}</span>
+            <span className="truncate">
+              {formatBridgeError(message.delivery.message, '这条消息没能发出，请检查连接。')}
+            </span>
           </div>
         ) : null}
       </motion.div>
@@ -836,7 +838,7 @@ export function MessageStream({ onReply, ref }: MessageStreamProps) {
         {activity.lastError ? (
           <p className="mt-3 inline-flex items-center gap-1.5 rounded-sm bg-err-wash px-3 py-1.5 text-xs text-err">
             <WarningIcon className="h-3.5 w-3.5 shrink-0" />
-            <span>{activity.lastError}</span>
+            <span>{formatBridgeError(activity.lastError, '暂时无法回复，请稍后再试。')}</span>
           </p>
         ) : null}
       </ScrollArea>

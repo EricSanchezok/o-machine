@@ -1,5 +1,4 @@
 import { drawingColors } from '@o-machine/interactive-answers';
-import { useEffect } from 'react';
 import { create } from 'zustand';
 import { HOMIE_EVENTS, homieBridge } from '@/bridge/client';
 import {
@@ -16,7 +15,6 @@ import {
 import {
   addDraftUploads,
   CHAT_DRAFT,
-  type DraftUploads,
   newDraftPaths,
   removeUploads,
   replaceUploads,
@@ -26,18 +24,12 @@ import type {
   AvatarIntent,
   AvatarInteraction,
   BlobUploadItem,
-  BotHistoryInput,
-  BotPatchInput,
-  BotSpawnInput,
   BotsSnapshot,
-  BotTalkInput,
   BotThreadSnapshot,
-  ChatHistoryInput,
   ChatSnapshot,
   DirectConnectInput,
   ExtensionSignalEvent,
   ExtensionsSnapshot,
-  ExtensionToggleInput,
   LocalWorkspaceState,
   MachineSnapshot,
   OracleSnapshot,
@@ -46,16 +38,20 @@ import type {
   PetOverlayState,
   PetTrayMode,
   RenameMachineInput,
-  SendMessageInput,
   SettingsPatchInput,
   SettingsSnapshot,
   ThemeMode,
   WorkspaceConfigureInput,
 } from '@/bridge/generated';
+import { activePairingKey, sameSession } from '@/bridge/machineScope';
+import {
+  type HomieSurfaceKind,
+  type SessionActions,
+  type SessionState,
+  sessionActions,
+} from '@/bridge/sessionActions';
 import { clearAttachmentSession } from '@/design/attachmentPreview';
 import { resolveSkinId } from '@/design/skins';
-
-export type HomieSurfaceKind = 'panel' | 'pet' | 'pet-tray' | 'pet-bubble';
 
 export type PanelTabId =
   | 'chat'
@@ -69,8 +65,7 @@ export type PanelTabId =
 
 const MAX_RECENT_EXTENSION_SIGNALS = 64;
 
-interface HomieStoreState extends DraftUploads {
-  surface: HomieSurfaceKind;
+interface HomieStoreState extends SessionState, SessionActions {
   hydrated: boolean;
   panelFrontmost: boolean;
   petOverlay: PetOverlayState;
@@ -78,21 +73,15 @@ interface HomieStoreState extends DraftUploads {
   previousTab: PanelTabId;
   commandOpen: boolean;
   hasUnreadSignal: boolean;
-  machine: MachineSnapshot;
   avatar: AvatarIntent;
-  chat: ChatSnapshot;
-  bots: BotsSnapshot;
   botsHydrated: boolean;
-  botThread: BotThreadSnapshot | null;
-  oracle: OracleSnapshot;
-  extensions: ExtensionsSnapshot;
   workspace: LocalWorkspaceState;
   settings: SettingsSnapshot;
 
   setActiveTab: (tab: PanelTabId) => void;
   exitBotsWorkspace: () => void;
   setCommandOpen: (open: boolean) => void;
-  hydrate: (surface?: HomieSurfaceKind) => Promise<void>;
+  hydrate: (surface: HomieSurfaceKind, signal: AbortSignal) => Promise<void>;
   subscribe: (surface?: HomieSurfaceKind) => Promise<() => void>;
 
   pairMachine: (input: PairMachineInput) => Promise<MachineSnapshot>;
@@ -102,25 +91,6 @@ interface HomieStoreState extends DraftUploads {
   removeMachine: (name: string) => Promise<MachineSnapshot>;
   reconnectMachine: () => Promise<MachineSnapshot>;
 
-  sendMessage: (input: SendMessageInput) => Promise<ChatSnapshot>;
-  cancelTurn: (turnId?: number | null) => Promise<void>;
-  loadHistory: (input: ChatHistoryInput) => Promise<ChatSnapshot>;
-
-  openBot: (botId: string | null) => Promise<BotThreadSnapshot | null>;
-  loadBotHistory: (input: BotHistoryInput) => Promise<BotThreadSnapshot>;
-  spawnBot: (input: BotSpawnInput) => Promise<BotThreadSnapshot>;
-  talkBot: (input: BotTalkInput) => Promise<BotsSnapshot>;
-  patchBot: (input: BotPatchInput) => Promise<BotThreadSnapshot>;
-  summarizeBotProfile: (botId: string) => Promise<BotThreadSnapshot>;
-  stopBot: (botId: string) => Promise<BotsSnapshot>;
-  closeBot: (botId: string) => Promise<BotsSnapshot>;
-
-  refreshOracle: () => Promise<OracleSnapshot>;
-
-  refreshExtensions: () => Promise<ExtensionsSnapshot>;
-  toggleExtension: (input: ExtensionToggleInput) => Promise<ExtensionsSnapshot>;
-  reloadExtension: (id: string) => Promise<ExtensionsSnapshot>;
-  removeExtension: (id: string) => Promise<ExtensionsSnapshot>;
   configureWorkspace: (input: WorkspaceConfigureInput) => Promise<LocalWorkspaceState>;
 
   patchSettings: (patch: Partial<SettingsPatchInput>) => Promise<void>;
@@ -183,8 +153,7 @@ function applyMachineUpdate(
   prev: HomieStoreState,
   machine: MachineSnapshot,
 ): Partial<HomieStoreState> {
-  const switchedHost =
-    prev.machine.activeMachine !== null && prev.machine.activeMachine !== machine.activeMachine;
+  const switchedHost = activePairingKey(prev.machine) !== activePairingKey(machine);
   if (
     switchedHost ||
     prev.machine.session !== machine.session ||
@@ -195,6 +164,10 @@ function applyMachineUpdate(
   if (switchedHost) {
     return {
       machine,
+      chat: DEFAULT_CHAT,
+      bots: DEFAULT_BOTS,
+      extensions: DEFAULT_EXTENSIONS,
+      hasUnreadSignal: false,
       botsHydrated: false,
       botThread: null,
       oracle: DEFAULT_ORACLE,
@@ -352,13 +325,15 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
 
   setCommandOpen: (commandOpen) => set({ commandOpen }),
 
-  hydrate: async (surface = 'panel') => {
+  hydrate: async (surface, signal) => {
+    const initial = get();
     if (surface === 'pet' || surface === 'pet-bubble') {
       const [avatar, settings, petOverlay] = await Promise.all([
         homieBridge.getAvatarSnapshot(),
         homieBridge.getSettingsSnapshot(),
         homieBridge.getPetOverlayState(),
       ]);
+      if (signal.aborted) return;
       applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
       set({
         surface,
@@ -378,6 +353,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         homieBridge.getPanelWindowState(),
         homieBridge.getBlobUploadSnapshot(),
       ]);
+      if (signal.aborted) return;
       applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
       set({
         surface,
@@ -403,17 +379,22 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
         homieBridge.getPanelWindowState(),
         homieBridge.getBlobUploadSnapshot(),
       ]);
+    if (signal.aborted) return;
+    const live = get();
+    if (initial.machine !== live.machine && !sameSession(machine, live.machine)) {
+      throw new Error('Machine changed during startup');
+    }
     applyAppearanceToDocument(settings.preferences.theme, settings.preferences.panelSkin);
     set({
       surface,
       hydrated: true,
       panelFrontmost: panelState.open,
-      machine,
-      avatar,
-      chat,
-      bots,
-      botsHydrated: bots.bots.length > 0 || machine.connection !== 'connected',
-      extensions,
+      machine: initial.machine === live.machine ? machine : live.machine,
+      avatar: initial.avatar === live.avatar ? avatar : live.avatar,
+      chat: initial.chat === live.chat ? chat : live.chat,
+      bots: initial.bots === live.bots ? bots : live.bots,
+      botsHydrated: live.botsHydrated || bots.bots.length > 0 || machine.connection !== 'connected',
+      extensions: initial.extensions === live.extensions ? extensions : live.extensions,
       workspace,
       settings,
       ...replaceUploads(get(), uploads),
@@ -476,10 +457,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
             (b) => b.status === 'failed' && !prevFailedIds.has(b.id),
           );
           if (get().hydrated && newlyFailed && !get().settings.preferences.dnd) {
-            void homieBridge.notifyIfHidden(
-              newlyFailed.name,
-              newlyFailed.statusNote ?? '任务执行异常',
-            );
+            void homieBridge.notifyIfHidden(newlyFailed.name, '任务未能完成，请在分身对话中查看。');
           }
           set({ bots, botsHydrated: true });
         }),
@@ -566,115 +544,7 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     return machine;
   },
 
-  sendMessage: async (input) => {
-    const chat = await homieBridge.sendMessage(input);
-    if (input.uploadIds.length) set((prev) => removeUploads(prev, input.uploadIds));
-    if (get().surface === 'panel') {
-      set((prev) => {
-        const prevMaxId = prev.chat.messages.reduce((max, m) => Math.max(max, m.eventId ?? 0), 0);
-        const nextMaxId = chat.messages.reduce((max, m) => Math.max(max, m.eventId ?? 0), 0);
-        if (prevMaxId > nextMaxId || prev.chat.messages.length > chat.messages.length) {
-          return prev;
-        }
-        return { chat };
-      });
-    }
-    return chat;
-  },
-
-  cancelTurn: async (turnId) => {
-    await homieBridge.cancelTurn(turnId);
-  },
-
-  loadHistory: async (input) => {
-    const chat = await homieBridge.loadHistory(input);
-    set({ chat });
-    return chat;
-  },
-
-  openBot: async (botId) => {
-    const botThread = await homieBridge.openBot(botId);
-    // Ignore superseded `null` returns from stale `openBot(nonNull)` races so an already-loaded
-    // newer Bot thread is never wiped out.
-    if (botId === null || botThread !== null) {
-      set({ botThread });
-    }
-    return botThread;
-  },
-
-  loadBotHistory: async (input) => {
-    const botThread = await homieBridge.loadBotHistory(input);
-    set({ botThread });
-    return botThread;
-  },
-
-  spawnBot: async (input) => {
-    const botThread = await homieBridge.spawnBot(input);
-    if (input.uploadIds.length) set((prev) => removeUploads(prev, input.uploadIds));
-    set({ botThread });
-    return botThread;
-  },
-
-  talkBot: async (input) => {
-    const bots = await homieBridge.talkBot(input);
-    if (input.uploadIds.length) set((prev) => removeUploads(prev, input.uploadIds));
-    set({ bots });
-    return bots;
-  },
-
-  patchBot: async (input) => {
-    const botThread = await homieBridge.patchBot(input);
-    set({ botThread });
-    return botThread;
-  },
-
-  summarizeBotProfile: async (botId) => {
-    const botThread = await homieBridge.summarizeBotProfile(botId);
-    set({ botThread });
-    return botThread;
-  },
-
-  stopBot: async (botId) => {
-    const bots = await homieBridge.stopBot(botId);
-    set({ bots });
-    return bots;
-  },
-
-  closeBot: async (botId) => {
-    const bots = await homieBridge.closeBot(botId);
-    set({ bots });
-    return bots;
-  },
-
-  refreshOracle: async () => {
-    const oracle = await homieBridge.getOracleSnapshot();
-    set({ oracle });
-    return oracle;
-  },
-
-  refreshExtensions: async () => {
-    const extensions = await homieBridge.refreshExtensions();
-    set({ extensions });
-    return extensions;
-  },
-
-  toggleExtension: async (input) => {
-    const extensions = await homieBridge.toggleExtension(input);
-    set({ extensions });
-    return extensions;
-  },
-
-  reloadExtension: async (id) => {
-    const extensions = await homieBridge.reloadExtension(id);
-    set({ extensions });
-    return extensions;
-  },
-
-  removeExtension: async (id) => {
-    const extensions = await homieBridge.removeExtension(id);
-    set({ extensions });
-    return extensions;
-  },
+  ...sessionActions(get, set),
 
   configureWorkspace: async (input) => {
     const workspace = await homieBridge.configureWorkspace(input);
@@ -801,31 +671,3 @@ export const useHomieStore = create<HomieStoreState>((set, get) => ({
     );
   },
 }));
-
-/**
- * Declarative per-surface store bootstrap: attaches strictly the live event listeners required by
- * `surface` BEFORE hydrating its minimal snapshot slice, keeping Pet satellite WebViews lean and
- * guaranteeing `panel` is the sole OS notification dispatcher.
- */
-export function useHomieSurfaceSync(surface: HomieSurfaceKind): void {
-  const hydrate = useHomieStore((s) => s.hydrate);
-  const subscribe = useHomieStore((s) => s.subscribe);
-
-  useEffect(() => {
-    let disposed = false;
-    let cleanup: (() => void) | undefined;
-    void subscribe(surface).then((unlisten) => {
-      if (disposed) {
-        unlisten();
-        return;
-      }
-      cleanup = unlisten;
-      void hydrate(surface);
-    });
-    return () => {
-      disposed = true;
-      clearAttachmentSession();
-      cleanup?.();
-    };
-  }, [hydrate, subscribe, surface]);
-}

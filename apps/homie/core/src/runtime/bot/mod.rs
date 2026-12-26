@@ -1154,6 +1154,11 @@ pub fn compute_bot_policy_patch(
         }
         for group in groups {
             let trimmed = group.trim();
+            // The editor preserves unavailable groups. Only the host can
+            // recognize a former workspace that went offline before unbinding.
+            if input.clear_project && all_ws_names.contains(trimmed) {
+                continue;
+            }
             if !trimmed.is_empty() && !merged.iter().any(|existing| existing == trimmed) {
                 merged.push(trimmed.to_owned());
             }
