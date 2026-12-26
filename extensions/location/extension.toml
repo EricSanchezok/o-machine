@@ -2,7 +2,7 @@ schema_version = 2
 
 [extension]
 package = "omachine/location"
-version = "0.1.7"
+version = "0.1.8"
 name = "Location"
 description = "Approximate device positions and one-time fixes from paired foreground phones"
 protocol = "om-ext/1"
