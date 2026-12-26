@@ -43,17 +43,17 @@ const ALL_PRESET_SPECS: readonly PresetSpec[] = [
   {
     value: 'full',
     label: '完整访问',
-    hint: '适合个人手机、电脑或 CLI，授予对话、控制与扩展完整权限',
+    hint: '可收发消息、管理主机和使用扩展',
   },
   {
     value: 'data_only',
     label: '仅对话',
-    hint: '仅收发会话消息，不含控制面与系统配置权限',
+    hint: '可收发消息，不能管理主机或更改设置',
   },
   {
     value: 'control_only',
     label: '仅控制',
-    hint: '仅允许运维与控制面操作，不接入对话流',
+    hint: '可管理主机和更改设置，不能收发消息',
   },
 ];
 
@@ -89,11 +89,6 @@ function formatCountdown(expiresAtMs: number, nowMs: number): string {
     return `${String(hours).padStart(2, '0')}:${mm}:${ss}`;
   }
   return `${mm}:${ss}`;
-}
-
-function shortTicketId(id: string): string {
-  if (id.length <= 14) return id;
-  return `${id.slice(0, 8)}…${id.slice(-4)}`;
 }
 
 interface QrMatrixGraphicProps {
@@ -297,7 +292,7 @@ export function MachinePairingDialog({
       open={open}
       onOpenChange={onOpenChange}
       title={`配对新设备 · ${hostTitle}`}
-      description="生成一次性 KERI 配对码供其他设备的 Homie、CLI 或移动端安全接入"
+      description="在新设备上扫码或粘贴配对码。请勿向他人分享。"
       className="w-[min(460px,calc(100%-32px))]"
     >
       <div className="space-y-4">
@@ -342,15 +337,6 @@ export function MachinePairingDialog({
                 />
               </div>
             ) : null}
-
-            <button
-              type="button"
-              onClick={() => void copyToClipboard(displayedCode.pairingUri, '已复制配对码')}
-              title="点击复制完整配对码"
-              className="block w-full cursor-pointer rounded-md bg-wash px-3 py-2 text-left font-mono text-2xs break-all text-secondary transition-colors hover:bg-wash-hover hover:text-primary"
-            >
-              {displayedCode.pairingUri}
-            </button>
 
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
@@ -470,7 +456,7 @@ export function MachinePairingDialog({
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-xs font-medium text-primary">
-                          {ticket.label?.trim() || shortTicketId(ticket.ticketId)}
+                          {ticket.label?.trim() || `配对码 · ${ticket.ticketId.slice(-5)}`}
                         </span>
                         <Badge tone="neutral">
                           {formatPlaneScope(ticket.planes, ticket.extensionId)}
@@ -478,7 +464,7 @@ export function MachinePairingDialog({
                       </div>
                       <p className="mt-0.5 font-mono text-2xs text-muted">
                         剩余 {formatCountdown(ticket.expiresAtMs, nowMs)}
-                        {ticket.sourceId ? ` · ${ticket.sourceId}` : ''}
+                        {isCurrent ? ' · 当前配对码' : ''}
                       </p>
                     </div>
 

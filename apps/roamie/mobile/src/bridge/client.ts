@@ -102,6 +102,7 @@ declare class CoreBridge extends NativeModule<Events> {
     name: string,
     action: 'copy' | 'save' | 'share',
   ): Promise<void>;
+  locationPermission(): Promise<'undetermined' | 'denied' | 'approximate' | 'precise'>;
   requestMicrophonePermission(): Promise<void>;
   updateRecordingIntent(id: string, active: boolean): void;
   voice(generation: string, command: VoiceCommand, argument: string): Promise<void>;

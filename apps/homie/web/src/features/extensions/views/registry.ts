@@ -14,9 +14,14 @@ import {
   SchedulerIcon,
   TodoIcon,
 } from '@/design/icons';
-import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
+import {
+  type ExtensionViewProps,
+  matchesInterfacePrefix,
+  WORKSPACE_INTERFACE,
+} from '@/features/extensions/instances';
 
 export interface ExtensionSlotSpec {
+  aggregateServices?: boolean;
   slotId: string;
   label: string;
   /** Versioned InterfaceContract prefix matched against `ControlServiceItem.interface` or `ExtensionItem.provides`. */
@@ -51,8 +56,9 @@ const EmbodiedExtensionView = lazy(
 const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
   {
     slotId: 'workspace',
+    aggregateServices: true,
     label: '工作区',
-    matchInterface: 'workspace@1',
+    matchInterface: WORKSPACE_INTERFACE,
     icon: FolderIcon,
     component: WorkspaceExtensionView,
   },
@@ -92,11 +98,6 @@ const EXTENSION_L1_REGISTRY: readonly ExtensionSlotSpec[] = [
     component: EmbodiedExtensionView,
   },
 ];
-
-export function matchesInterfacePrefix(iface: string | null | undefined, prefix: string): boolean {
-  if (!iface) return false;
-  return iface === prefix || iface.startsWith(`${prefix}.`);
-}
 
 export function extensionMatchesSlot(
   ext: ExtensionItem,

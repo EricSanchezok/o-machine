@@ -68,7 +68,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     }
 
     const { scope = 'view', onFallbackAction, fallbackActionLabel } = this.props;
-    const message = error.message?.trim() || '发生了未知渲染异常';
+    const message = '请重新加载，或返回对话后再试。';
 
     return (
       <div

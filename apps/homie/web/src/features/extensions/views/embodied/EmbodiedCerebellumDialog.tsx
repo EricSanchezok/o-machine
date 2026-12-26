@@ -284,7 +284,7 @@ export function EmbodiedCerebellumDialog({
       });
       setProbeResult(report);
       if (!report.ok) {
-        toast.error(report.message);
+        toast.error(formatBridgeError(report.message, '连接失败，请检查地址和授权后重试。'));
       }
     } catch (err) {
       toast.error(formatBridgeError(err));

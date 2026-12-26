@@ -23,18 +23,19 @@ export interface MachineSwitcherProps {
  * Contains strictly machine switching + a jump link to `系统 → 主机` (zero destructive actions).
  */
 export function MachineSwitcher({ compact = false }: MachineSwitcherProps) {
-  const machine = useHomieStore((s) => s.machine);
+  const machineSnapshot = useHomieStore((s) => s.machine);
   const selectMachine = useHomieStore((s) => s.selectMachine);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
   const [open, setOpen] = useState(false);
 
-  const activeEntry = machine.machines.find((m) => m.active) ?? null;
+  const activeEntry = machineSnapshot.machines.find((m) => m.active) ?? null;
   const title = machineTitle(activeEntry);
-  const dotTone = connectionDotTone(machine.connection);
-  const shouldPulse = machine.connection === 'connected' || machine.connection === 'reconnecting';
+  const dotTone = connectionDotTone(machineSnapshot.connection);
+  const shouldPulse =
+    machineSnapshot.connection === 'connected' || machineSnapshot.connection === 'reconnecting';
 
   async function handleSelect(name: string, displayLabel: string) {
-    if (name === machine.activeMachine) {
+    if (name === machineSnapshot.activeMachine) {
       setOpen(false);
       return;
     }
@@ -57,7 +58,7 @@ export function MachineSwitcher({ compact = false }: MachineSwitcherProps) {
       type="button"
       whileTap={{ scale: 0.97 }}
       transition={SPRING_SNAPPY}
-      onClick={machine.machines.length === 0 ? () => setActiveTab('machines') : undefined}
+      onClick={machineSnapshot.machines.length === 0 ? () => setActiveTab('machines') : undefined}
       className={cn(
         'flex cursor-pointer items-center justify-between gap-2 transition-colors outline-none hover:bg-wash',
         compact ? 'max-w-44 rounded-pill px-2.5 py-1' : 'w-full rounded-sm px-2.5 py-2',
@@ -72,7 +73,7 @@ export function MachineSwitcher({ compact = false }: MachineSwitcherProps) {
   );
 
   // When unpaired, clicking jumps straight into the Machines page instead of opening an empty popover.
-  if (machine.machines.length === 0) {
+  if (machineSnapshot.machines.length === 0) {
     return triggerButton;
   }
 
@@ -87,7 +88,7 @@ export function MachineSwitcher({ compact = false }: MachineSwitcherProps) {
       trigger={triggerButton}
     >
       <div className="space-y-0.5">
-        {machine.machines.map((item) => {
+        {machineSnapshot.machines.map((item) => {
           const itemTitle = machineTitle(item);
           const subtitle = machineSubtitle(item);
           return (

@@ -6,7 +6,7 @@ import AVFAudio
 import CoreAudio
 import Foundation
 
-enum AudioFailure: Error {
+enum AudioDeviceFailure: Error {
     case unavailable, invalidFormat, interrupted
 }
 
@@ -36,7 +36,7 @@ final class Microphone: @unchecked Sendable {
         var pool: [AVAudioPCMBuffer] = []
         for _ in 0..<4 {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
-                throw AudioFailure.unavailable
+                throw AudioDeviceFailure.unavailable
             }
             pool.append(buffer)
         }

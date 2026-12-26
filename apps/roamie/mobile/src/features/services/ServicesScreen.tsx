@@ -3,26 +3,29 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import AudioLines from 'lucide-react-native/icons/audio-lines';
+import Bell from 'lucide-react-native/icons/bell';
 import BookOpen from 'lucide-react-native/icons/book-open';
 import CalendarClock from 'lucide-react-native/icons/calendar-clock';
+import Folder from 'lucide-react-native/icons/folder';
 import ListChecks from 'lucide-react-native/icons/list-checks';
+import MapPin from 'lucide-react-native/icons/map-pin';
 import Monitor from 'lucide-react-native/icons/monitor';
 import Network from 'lucide-react-native/icons/network';
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
-import { useCallback, useState } from 'react';
+import { useCallback } from 'react';
 import { ActivityIndicator } from 'react-native';
 import { request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
 import { useResource } from '../../bridge/operations';
-import { serviceDirectoryRows, serviceKind } from '../../bridge/services';
+import { type ServiceDestination, serviceDirectoryRows } from '../../bridge/services';
 import type { Bot, Service } from '../../bridge/types';
 import { CapabilitiesIcon } from '../../design/glyphs';
 import { Action, Row } from '../../design/primitives/Action';
 import { EmptyState, Group, Page } from '../../design/primitives/Page';
-import { Sheet } from '../../design/primitives/Sheet';
 import { Text } from '../../design/primitives/Text';
 import { useLanguage } from '../../i18n/Language';
 import { DevicesScreen } from './DevicesScreen';
+import { LocationScreen } from './LocationScreen';
 import { MemoryScreen } from './MemoryScreen';
 import { ScheduleScreen } from './ScheduleScreen';
 import { ServersScreen } from './ServersScreen';
@@ -30,6 +33,9 @@ import type { ServiceProps } from './ServicePage';
 import { TodoScreen } from './TodoScreen';
 
 const icons = {
+  location: MapPin,
+  push: Bell,
+  workspace: Folder,
   speech: AudioLines,
   todo: ListChecks,
   scheduler: CalendarClock,
@@ -45,7 +51,7 @@ export function ServicesScreen({
 }: {
   generation: string;
   back: () => void;
-  open: (service: Service) => void;
+  open: (service: Service, kind: ServiceDestination) => void;
 }) {
   const { t } = useLanguage();
   const catalog = useResource(useCallback(() => request(generation, 'extensions'), [generation]));
@@ -70,25 +76,42 @@ export function ServicesScreen({
       )}
       <Group>
         {serviceDirectoryRows(catalog.loading ? [] : (catalog.value ?? [])).map(
-          ({ service, kind, detail }) => (
-            <Row
-              key={service.namespace}
-              disclosure
-              title={kind ? t(kind) : service.namespace}
-              detail={kind ? detail : t('serviceReadOnly')}
-              icon={kind ? icons[kind] : CapabilitiesIcon}
-              onPress={() => open(service)}
-            />
-          ),
+          ({ service, kind, title, detail }) => {
+            const destination = kind === 'workspace' ? null : kind;
+            return (
+              <Row
+                key={service.namespace}
+                disclosure={!!destination}
+                title={kind ? t(kind) : (title ?? service.namespace)}
+                detail={
+                  kind === 'workspace'
+                    ? [detail, t('workspaceAccess')].filter(Boolean).join(' · ')
+                    : kind
+                      ? detail
+                      : t('serviceUnavailable')
+                }
+                icon={kind ? icons[kind] : CapabilitiesIcon}
+                onPress={destination ? () => open(service, destination) : undefined}
+              />
+            );
+          },
         )}
       </Group>
     </Page>
   );
 }
 
-export function ServiceScreen({ bots, ...props }: ServiceProps & { bots: readonly Bot[] }) {
-  const { target, back } = props;
-  switch (serviceKind(target)) {
+export function ServiceScreen({
+  bots,
+  kind,
+  ...props
+}: ServiceProps & {
+  bots: readonly Bot[];
+  kind: Exclude<ServiceDestination, 'push' | 'speech'>;
+}) {
+  switch (kind) {
+    case 'location':
+      return <LocationScreen back={props.back} />;
     case 'todo':
       return <TodoScreen {...props} bots={bots} />;
     case 'scheduler':
@@ -99,33 +122,5 @@ export function ServiceScreen({ bots, ...props }: ServiceProps & { bots: readonl
       return <DevicesScreen {...props} bots={bots} />;
     case 'mcp':
       return <ServersScreen {...props} />;
-    default:
-      return <ServiceInfo target={target} back={back} />;
   }
-}
-
-function ServiceInfo({ target, back }: Pick<ServiceProps, 'target' | 'back'>) {
-  const { t } = useLanguage();
-  const [showActions, setShowActions] = useState(false);
-  return (
-    <Page title={t('serviceInfo')} back={back}>
-      <Text variant="title" selectable>
-        {target.namespace}
-      </Text>
-      <Text variant="detail" tone="secondary">
-        {t('serviceUnavailable')}
-      </Text>
-      <Group>
-        <Row title={t('serviceInterface')} detail={target.interface} />
-        {target.actions.length > 0 && (
-          <Row title={t('serviceActions')} disclosure onPress={() => setShowActions(true)} />
-        )}
-      </Group>
-      {showActions && (
-        <Sheet title={t('serviceActions')} dismiss={() => setShowActions(false)}>
-          <Text selectable>{target.actions.join('\n')}</Text>
-        </Sheet>
-      )}
-    </Page>
-  );
 }

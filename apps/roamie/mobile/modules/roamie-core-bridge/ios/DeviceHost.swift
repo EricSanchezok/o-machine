@@ -96,7 +96,9 @@ final class DeviceHost {
     }
 
     func shareDiagnostics(_ generation: String, from presenter: UIViewController) async throws {
-        let view = try await runtime.withSession(generation) { try await $0.snapshot() }
+        let (view, instance) = try await runtime.withSession(generation) { session in
+            try await (session.snapshot(), session.pairingInstanceId())
+        }
         let text = """
         Roamie
         iOS \(UIDevice.current.systemVersion)
@@ -104,7 +106,7 @@ final class DeviceHost {
         Signal \(view.environment.signal)
         Outbox \(view.chat.outbox.count)
         """
-        try presentShare(text, from: presenter)
+        try presentShare(text + (voice.diagnostics?.summary(for: instance) ?? ""), from: presenter)
     }
 
     func presentShare(_ item: Any, from presenter: UIViewController, retaining original: OriginalFile? = nil) throws {

@@ -11,6 +11,7 @@
 import argparse
 import json
 import tarfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -96,10 +97,14 @@ def main():
     parser.add_argument("--with-echo", action="store_true",
                         help="Use the ICASSP far-end recordings in the same cache for non-silent tail tests.")
     args = parser.parse_args()
-    program = build()
     path = asset(args.cache / NAME, URL, SHA256, args.download)
     reports = {}
     samples = list(clips(path))
+    counts = Counter(label for label, _ in samples)
+    for label, expected in (WORDS | NOISE).items():
+        if counts[label] != expected:
+            raise ValueError(f"Incomplete cohort for {label}: expected {expected}, got {counts[label]}")
+    program = build()
     with ThreadPoolExecutor(max_workers=4) as pool:
         for label, onset, pause, interruption in pool.map(lambda clip: evaluate(program, clip), samples):
             row = reports.setdefault(label, dict(total=0, onset=0, paused=0, interrupted=0))
@@ -114,7 +119,7 @@ def main():
                 for row in MANIFEST.read_text(encoding="utf-8").splitlines()
                 if row.startswith("farend-singletalk\t")
             ]
-            if len(rows) != 24 or any(len(rooms[k]) != NOISE[k] for k in rooms):
+            if len(rows) != 24:
                 raise ValueError("Incomplete echo or noise cohort")
             failures = {}
             for result in pool.map(lambda case: residuals(program, args, rooms, case), enumerate(rows)):
@@ -128,11 +133,13 @@ def main():
         raise SystemExit("Short interruption regression")
     for label, expected in (WORDS | NOISE).items():
         row = reports[label]
-        if row["total"] != expected:
-            raise ValueError(f"Incomplete cohort for {label}")
         if args.check and label in NOISE and (row["onset"] or row["paused"] or row["interrupted"]):
             raise SystemExit(f"Background trigger for {label}")
-        if args.check and label in WORDS and (row["onset"] < 0.95 * expected or row["paused"] < 0.97 * expected):
+        if args.check and label in WORDS and (
+            row["onset"] < 0.95 * expected
+            or row["paused"] < 0.97 * expected
+            or row["interrupted"] < 0.45 * expected
+        ):
             raise SystemExit(f"Short speech regression for {label}")
 
 

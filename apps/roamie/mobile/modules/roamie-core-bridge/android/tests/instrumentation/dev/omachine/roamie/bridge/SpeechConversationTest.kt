@@ -145,22 +145,26 @@ class SpeechConversationTest {
             assertTrue(reading.handsFree())
             coroutineScope {
                 val firstOutput = CompletableDeferred<Long>()
-                SpeechOutput(forCall = true) { firstOutput.complete(elapsedRealtimeNanos()) }.use { output ->
-                    val playback = launch(Dispatchers.IO) { playReading(reading, output) }
-                    val outputAt = firstOutput.await()
-                    microphone.playbackStarted()
-                    report("reply_to_output_meter_ms", (outputAt - committed) / 1_000_000)
-                    report("end_to_output_meter_ms", (outputAt - endOfSpeech) / 1_000_000)
-                    assertTrue("No active playout to interrupt", playback.isActive)
-                    detect(microphone, previewFrames(chinese), "BARGE_IN") {
-                        val onset = elapsedRealtimeNanos()
-                        output.stop()
-                        report("onset_to_stop_us", (elapsedRealtimeNanos() - onset) / 1_000)
-                        playback.cancelAndJoin()
-                        microphone.playbackFinished()
-                        session.voice(VoiceAction.SpeechDetected(operation))
+                val routes = AudioRoutes(context) {}
+                routes.acquire(AudioRouteMode.CALL)
+                try {
+                    SpeechOutput(routes) { firstOutput.complete(elapsedRealtimeNanos()) }.use { output ->
+                        val playback = launch(Dispatchers.IO) { playReading(reading, output) }
+                        val outputAt = firstOutput.await()
+                        microphone.playbackStarted()
+                        report("reply_to_output_meter_ms", (outputAt - committed) / 1_000_000)
+                        report("end_to_output_meter_ms", (outputAt - endOfSpeech) / 1_000_000)
+                        assertTrue("No active playout to interrupt", playback.isActive)
+                        detect(microphone, previewFrames(chinese), "BARGE_IN") {
+                            val onset = elapsedRealtimeNanos()
+                            output.stop()
+                            report("onset_to_stop_us", (elapsedRealtimeNanos() - onset) / 1_000)
+                            playback.cancelAndJoin()
+                            microphone.playbackFinished()
+                            session.voice(VoiceAction.SpeechDetected(operation))
+                        }
                     }
-                }
+                } finally { routes.release() }
             }
         }
         val current = session.voiceSnapshot().capture as VoiceCaptureState.Listening

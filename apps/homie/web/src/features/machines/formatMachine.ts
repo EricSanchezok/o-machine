@@ -5,24 +5,15 @@ import type {
 } from '@/bridge/generated';
 import type { StatusDotTone } from '@/design/primitives';
 
-/** Extracts a concise host/IP (or abbreviated `iroh://` node ID) label from a server endpoint URL. */
+/** Human-readable host when the endpoint actually contains a hostname. */
 export function machineHost(endpoint: string | null | undefined): string | null {
-  if (!endpoint) return null;
-  const trimmed = endpoint.trim();
-  if (!trimmed) return null;
-  if (trimmed.toLowerCase().startsWith('iroh://')) {
-    const rest = trimmed.slice('iroh://'.length);
-    const id = rest.split(/[/?#]/, 1)[0] ?? '';
-    if (id.length > 16) {
-      return `iroh://${id.slice(0, 8)}…${id.slice(-4)}`;
-    }
-    return id ? `iroh://${id}` : 'iroh://';
-  }
+  const trimmed = endpoint?.trim();
+  if (!trimmed || trimmed.toLowerCase().startsWith('iroh://')) return null;
   try {
     const parsed = new URL(trimmed);
     return parsed.host || null;
   } catch {
-    return trimmed;
+    return null;
   }
 }
 
@@ -32,13 +23,13 @@ export function transportLabel(
 ): string | null {
   switch (transport) {
     case 'direct_https':
-      return 'Direct HTTPS';
+      return '安全直连';
     case 'direct_http':
-      return 'Direct HTTP';
+      return '未加密直连';
     case 'iroh_direct':
-      return 'P2P Direct';
+      return '点对点直连';
     case 'iroh_relayed':
-      return 'Encrypted Relay';
+      return '加密中继';
     default:
       return null;
   }

@@ -11,20 +11,13 @@ import type { ReactNode } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import { RoamieAvatar } from '../../avatar/RoamieAvatar';
 import { useCallControls, useCallCountdown, usePlaying } from '../../bridge/audio';
-import type { ActiveHome, Session } from '../../bridge/types';
+import type { ActiveHome } from '../../bridge/types';
 import type { CallStatus } from '../../bridge/voiceCall';
 import { Action } from '../../design/primitives/Action';
 import { Text } from '../../design/primitives/Text';
 import { isNarrowColumn, size, space } from '../../design/tokens';
 import { useLanguage } from '../../i18n/Language';
-
-export function conversationStatus({ environment, history }: Session) {
-  if (environment.network === 'offline') return 'offline';
-  if (environment.data === 'disconnected') return 'reconnecting';
-  if (environment.data === 'connected' && history.synchronization !== 'current')
-    return 'awaitingSync';
-  return environment.data;
-}
+import { conversationStatus } from './connection';
 
 export function ConversationHeader({
   home,

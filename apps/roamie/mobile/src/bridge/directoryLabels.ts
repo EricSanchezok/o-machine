@@ -6,19 +6,24 @@
 // and keep the full ID for routing even when only the suffix is displayed.
 export function directoryLabels(
   names: ReadonlyMap<string, string>,
-  { fallback, reserved }: { fallback?: string; reserved?: string },
+  {
+    fallback,
+    reserved,
+    useIdAsName = false,
+  }: { fallback?: string; reserved?: string; useIdAsName?: boolean },
 ) {
+  const hasName = (id: string, name: string) => !!name.trim() && (useIdAsName || name !== id);
   const nameCounts = new Map<string, number>();
   if (reserved) nameCounts.set(reserved, 1);
   for (const [id, name] of names) {
-    if (name.trim() && name !== id) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    if (hasName(id, name)) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
   }
 
   const labels = new Map(names);
   const ambiguous: { id: string; prefix: string; suffix: string }[] = [];
   const suffixCounts = new Map<string, number>();
   for (const [id, name] of names) {
-    const named = !!name.trim() && name !== id;
+    const named = hasName(id, name);
     if (named && nameCounts.get(name) === 1) continue;
     const title = named ? name : fallback;
     const suffix = Array.from(id).slice(-6).join('');

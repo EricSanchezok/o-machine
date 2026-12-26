@@ -5,6 +5,7 @@
 import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import { useCallback, useState } from 'react';
 import { FlatList, Keyboard, View } from 'react-native';
+import { channelRows } from '../../bridge/channels';
 import { request } from '../../bridge/client';
 import { failureTitle } from '../../bridge/failure';
 import { useResource } from '../../bridge/operations';
@@ -20,17 +21,14 @@ import { formatMoment } from '../../i18n/locale';
 type Props = {
   generation: string;
   back: () => void;
-  open: (sourceId: string) => void;
+  open: (sourceId: string, title: string) => void;
 };
 
 export function ChannelsScreen({ generation, back, open }: Props) {
   const { t, language } = useLanguage();
   const directory = useResource(useCallback(() => request(generation, 'channels'), [generation]));
   const [search, setSearch] = useState('');
-  const query = search.trim().toLowerCase();
-  const matches = directory.value?.filter((channel) =>
-    channel.source_id.toLowerCase().includes(query),
-  );
+  const matches = channelRows(directory.value ?? [], t('channel'), search);
   return (
     <Page
       title={t('channels')}
@@ -69,7 +67,8 @@ export function ChannelsScreen({ generation, back, open }: Props) {
           const status = t(item.online ? 'connected' : 'offline');
           return (
             <Row
-              title={item.source_id}
+              testID="channel-entry"
+              title={item.title}
               titleLines={2}
               detail={
                 lastEvent === null
@@ -80,7 +79,7 @@ export function ChannelsScreen({ generation, back, open }: Props) {
               disclosure
               onPress={() => {
                 Keyboard.dismiss();
-                open(item.source_id);
+                open(item.source_id, item.title);
               }}
             />
           );
@@ -93,7 +92,9 @@ export function ChannelsScreen({ generation, back, open }: Props) {
             </View>
           ) : (
             <EmptyState
-              title={t(directory.loading ? 'loading' : query ? 'noMatchingChannels' : 'noChannels')}
+              title={t(
+                directory.loading ? 'loading' : search.trim() ? 'noMatchingChannels' : 'noChannels',
+              )}
             />
           )
         }

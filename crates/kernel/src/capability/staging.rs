@@ -146,7 +146,7 @@ pub fn format_staged_receipt(tool_name: &str) -> String {
     json!({
         "status": "staged",
         "tool": tool_name,
-        "note": "Action queued to execute when this turn finishes; do not repeat this call."
+        "note": "Action queued. Do not repeat it while pending."
     })
     .to_string()
 }

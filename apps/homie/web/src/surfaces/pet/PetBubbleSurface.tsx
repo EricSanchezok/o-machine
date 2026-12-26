@@ -6,7 +6,8 @@ import type {
   PetBubblePlacement,
   PetOverlayAlign,
 } from '@/bridge/generated';
-import { useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
+import { useHomieStore } from '@/bridge/store';
+import { useHomieSurfaceSync } from '@/bridge/useHomieSurfaceSync';
 import { cn } from '@/design/cn';
 import { IconContext } from '@/design/icons';
 import { PetBubble } from '@/surfaces/pet/PetBubble';

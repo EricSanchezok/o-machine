@@ -4,6 +4,7 @@
 
 package dev.omachine.roamie.audio
 
+import android.media.AudioDeviceInfo
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -14,6 +15,57 @@ import kotlin.test.assertTrue
 class CallOutputTest {
     private val builtIn = listOf(AudioRoute("1", "speaker"), AudioRoute("auto", "auto"))
     private val connected = builtIn + AudioRoute("2", "wired")
+
+    @Test fun mediaOnlyOutputsDoNotChangeTheLegacyCallRoute() {
+        assertFalse(supportsLegacyCalls(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP))
+        assertFalse(supportsLegacyCalls(AudioDeviceInfo.TYPE_BLE_SPEAKER))
+        assertFalse(supportsLegacyCalls(AudioDeviceInfo.TYPE_USB_DEVICE))
+        assertTrue(supportsLegacyCalls(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertTrue(supportsLegacyCalls(AudioDeviceInfo.TYPE_WIRED_HEADPHONES))
+        assertTrue(supportsLegacyCalls(AudioDeviceInfo.TYPE_USB_HEADSET))
+    }
+
+    @Test fun thePlayerMustConfirmTheRequestedDeviceBeforeReleasingSpeech() {
+        val call = CallOutput()
+        val speaker = builtIn.first()
+        val receiver = AudioRoute("3", "earpiece")
+        val wired = connected.last()
+        assertTrue(call.accepts(speaker))
+        assertFalse(call.accepts(receiver))
+        call.select(receiver.id, false)
+        assertTrue(call.accepts(receiver))
+        assertFalse(call.accepts(speaker))
+        call.select(wired.id, true)
+        assertFalse(call.accepts(speaker))
+        assertFalse(call.accepts(AudioRoute("4", "wired")))
+        assertTrue(call.accepts(wired))
+    }
+
+    @Test fun automaticRecoveryNeverGuessesBetweenAccessoriesOrOverridesASelection() {
+        val call = CallOutput()
+        assertEquals(builtIn.first(), call.recoveryTarget(builtIn))
+        call.observeAccessory()
+        assertNull(call.recoveryTarget(builtIn))
+        assertEquals(connected.last(), call.recoveryTarget(connected))
+        assertNull(call.recoveryTarget(connected + AudioRoute("3", "bluetooth")))
+        call.select(connected.last().id, true)
+        assertNull(call.recoveryTarget(connected))
+        call.select("auto", false)
+        assertFalse(call.accepts(AudioRoute("4", "unknown")))
+    }
+
+    @Test fun privateListeningRequiresAPrivateRouteUntilExplicitSpeakerSelection() {
+        val call = CallOutput()
+        val speaker = builtIn.first()
+        call.observeAccessory()
+        assertFalse(call.accepts(speaker))
+        assertFalse(call.accepts(AudioRoute("3", "earpiece")))
+        assertTrue(call.accepts(connected.last()))
+        assertTrue(call.accepts(AudioRoute("4", "bluetooth")))
+        call.select(speaker.id, true)
+        assertTrue(call.accepts(speaker))
+        assertFalse(call.accepts(connected.last()))
+    }
 
     @Test fun anAccessoryLostBetweenUtterancesNeverBecomesSpeakerPlayback() {
         val call = CallOutput()

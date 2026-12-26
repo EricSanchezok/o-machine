@@ -60,7 +60,7 @@ withTemporaryDirectory((scratch) => {
   }
   compileModule(libraryName, "Bindings", [generated], ["-l" + libraryName]);
   compileModule("RoamieNativeAudio", "RoamieNativeAudio",
-    swift(audio).filter((file) => !/\/(VoiceDevice|AudioRoutes)\.swift$/.test(file)), ["-enable-testing"]);
+    swift(audio), ["-enable-testing"]);
   function probe(name, sources) {
     const output = join(host, name);
     run("swiftc", [...flags, "-parse-as-library", "-warnings-as-errors", "-lBindings", "-lRoamieNativeAudio",
@@ -76,7 +76,8 @@ withTemporaryDirectory((scratch) => {
     }
   }
   probe("Language", [strings]);
-  probe("Audio", []);
+  probe("Audio", ["CallPlayback", "CallDiagnostics", "InputFrames"].map((name) =>
+    join(core, "Voice", name + ".swift")));
   probe("Location", [join(core, "System", "PhoneLocation.swift")]);
   probe("Media", [...runtime, ...media]);
   probe("Notification", [join(core, "Runtime", "HostFailure.swift"),

@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import type { ServiceDestination } from '../bridge/services';
 import type { BotTarget, Service } from '../bridge/types';
 
 export type Destination =
@@ -21,7 +22,11 @@ export type Destination =
   | 'channels'
   | 'pair';
 
-export type Route = Destination | { bot: BotTarget } | { service: Service } | { channel: string };
+export type Route =
+  | Destination
+  | { bot: BotTarget }
+  | { service: Service; kind: ServiceDestination }
+  | { channel: string; title?: string };
 
 type DisplayScale = { fontScale: number; scale: number };
 export type CallBoundary = { eventId?: string; startedAtMs?: number };

@@ -1688,6 +1688,57 @@ async fn extension_plane_e2e_visualization_rpcs_and_control_introspection() -> T
     assert_eq!(episodes.total, 1);
     assert_eq!(episodes.episodes[0].id, "ep_e2e_viz_1");
 
+    // Explicit graph edges may cross banks. A preview must not.
+    let private_record = h
+        .admin
+        .memory_remember(&MemoryRememberRequest {
+            content: "Private test note in a different bank".to_owned(),
+            bank: Some("self/private".to_owned()),
+            kind: MemoryKind::World,
+            tags: vec![],
+            entities: vec![],
+            valid_from_ms: None,
+            stream_key: None,
+            start_event_id: None,
+            end_event_id: None,
+        })
+        .await?
+        .memory;
+    assert!(
+        h.backend
+            .add_memory_edge(
+                &m1.id,
+                &private_record.id,
+                EdgeKind::Causal,
+                0.8,
+                1_733_529_700_000
+            )
+            .await?
+    );
+
+    // Inspect both edge directions, including a linked record that becomes historical.
+    let inspect_first = MemoryInspectRequest {
+        memory_id: m1.id.clone(),
+    };
+    let inspect_second = MemoryInspectRequest {
+        memory_id: m2.id.clone(),
+    };
+    let first = h.admin.memory_inspect(&inspect_first).await?;
+    assert_eq!(first.peer_previews.get(&m2.id), Some(&m2.content));
+    assert!(!first.peer_previews.contains_key(&private_record.id));
+    let second = h.admin.memory_inspect(&inspect_second).await?;
+    assert_eq!(second.peer_previews.get(&m1.id), Some(&m1.content));
+    h.admin
+        .memory_forget(&MemoryForgetRequest {
+            memory_id: Some(m2.id),
+            query: None,
+            bank: None,
+            reason: None,
+        })
+        .await?;
+    let after_forget = h.admin.memory_inspect(&inspect_first).await?;
+    assert!(after_forget.peer_previews.is_empty());
+
     h.shutdown().await;
     Ok(())
 }

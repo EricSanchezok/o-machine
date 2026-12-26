@@ -26,6 +26,22 @@ internal class CallOutput {
         return accessoryExpected && !accessoryConnected
     }
 
+    /** A selection request can succeed before the hardware has changed. */
+    fun accepts(actual: AudioRoute): Boolean {
+        if (accessoryExpected) return actual.isAccessory
+        return when (val selected = preferred) {
+            null -> actual.name == "speaker" || actual.isAccessory
+            "auto" -> actual.isAccessory || actual.name == "speaker" || actual.name == "earpiece"
+            else -> selected == actual.id
+        }
+    }
+
+    /** Repair an automatic choice only when its destination is unambiguous. */
+    fun recoveryTarget(available: List<AudioRoute>): AudioRoute? {
+        if (preferred != null) return null
+        return available.singleOrNull { accepts(it) && (accessoryExpected || it.name == "speaker") }
+    }
+
     fun resume(available: List<AudioRoute>, accessoryConnected: Boolean): String? {
         if (isOutputLost(available, accessoryConnected)) throw CallOutputLost()
         if (accessoryConnected) observeAccessory()

@@ -40,6 +40,7 @@ class RoamieCoreBridgeModule : Module() {
     private lateinit var input: DeviceInput
     private val bots = BotFocus { update -> emit("process", update) }
     private lateinit var host: RuntimeHost
+    private lateinit var location: PhoneLocation
     private lateinit var speech: VoiceCoordinator
     private lateinit var notifications: NotificationCoordinator
 
@@ -131,7 +132,7 @@ class RoamieCoreBridgeModule : Module() {
         OnCreate {
             input = DeviceInput(media) { appContext.currentActivity ?: throw HostFailure(HostFailureCode.UNAVAILABLE) }
             speech = VoiceCoordinator(application, { host }) { emit("audio", it) }
-            val location = PhoneLocation(application, window) { appContext.permissions }
+            location = PhoneLocation(application, window) { appContext.permissions }
             host = RuntimeHost(application, speech, location) { emit("changed", emptyMap<String, Any>()) }
             notifications = NotificationCoordinator(application, host) { emit("notifications", emptyMap<String, Any>()) }
             NotificationReceiver.coordinator = notifications
@@ -387,6 +388,9 @@ class RoamieCoreBridgeModule : Module() {
                 }
             }
         }
+        AsyncFunction("locationPermission") Coroutine { ->
+            deviceOperation { location.permission().name.lowercase() }
+        }
         AsyncFunction("requestMicrophonePermission") Coroutine { ->
             deviceOperation {
                 requirePermission(Manifest.permission.RECORD_AUDIO)
@@ -437,9 +441,10 @@ class RoamieCoreBridgeModule : Module() {
             deviceOperation {
                 host.withSession(generation) { session ->
                     val view = session.snapshot()
-                    val report = "Roamie\nAndroid " + android.os.Build.VERSION.SDK_INT +
-                        "\nData " + view.environment.data.name + "\nSignal " + view.environment.signal.name +
-                        "\nOutbox " + view.chat.outbox.size
+                    val voiceTrace = speech.diagnostics?.summary(session.pairingInstanceId()).orEmpty()
+                    val report = "Roamie\nAndroid ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})" +
+                        "\nData " + view.environment.data.name.lowercase() + "\nSignal " + view.environment.signal.name.lowercase() +
+                        "\nOutbox " + view.chat.outbox.size + voiceTrace
                     val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report)
                     application.startActivity(Intent.createChooser(share, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }

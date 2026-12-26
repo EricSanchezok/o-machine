@@ -14,7 +14,7 @@ import re
 import time
 from pathlib import Path
 
-from android_conversation import Device, bounds, enabled, home, named, rows
+from android_conversation import Device, bounds, enabled, home, named
 
 
 CHANNELS = ("Other channels", "其他频道")
@@ -26,16 +26,21 @@ LATEST = ("Jump to latest", "回到最新消息")
 BACK = ("Back", "返回")
 
 
-def read_only(ui, source):
-    return (named(ui, source) is not None and named(ui, *READ_ONLY) is not None
+def read_only(ui, title):
+    return (named(ui, title) is not None and named(ui, *READ_ONLY) is not None
             and named(ui, "composer", "send") is None)
 
 
-def scroll_to_start(device, source, anchor):
-    for _ in range(10):
-        ui = device.wait("read-only history", lambda nodes: read_only(nodes, source))
-        if enabled(named(ui, *EARLIER)) and named(ui, anchor) is not None:
+def scroll_to_start(device, title, anchor):
+    # Android can expose a clipped paging button before the scroll reaches
+    # the edge. One more drag exercises clamping at the real history boundary.
+    reached_button = False
+    for _ in range(12):
+        ui = device.wait("read-only history", lambda nodes: read_only(nodes, title))
+        at_button = enabled(named(ui, *EARLIER)) and named(ui, anchor) is not None
+        if at_button and reached_button:
             return ui
+        reached_button = at_button
         view = next(node for node in ui if node.get("scrollable") == "true")
         left, top, right, bottom = bounds(view)
         x = (left + right) // 2
@@ -58,20 +63,26 @@ def exercise(device, source, anchor, quote):
     device.tap(named(ui, *SEARCH))
     device.adb("shell", "input", "text", query)
 
+    def results(nodes):
+        return [node for node in nodes if node.get("resource-id") == "channel-entry"]
+
     def filtered(nodes):
-        return (named(nodes, query) is not None and len(rows(nodes, source + ", ")) == 1
+        return (named(nodes, query) is not None and len(results(nodes)) == 1
                 and named(nodes, *READ_ONLY) is None)
 
     ui = device.wait("filtered result", filtered)
-    device.tap(rows(ui, source + ", ")[0])
-    device.wait("unavailable original", lambda nodes: read_only(nodes, source)
+    title = results(ui)[0]["content-desc"].split(", ", 1)[0]
+    if not title or title == source:
+        raise RuntimeError("Channel title is empty or contains a raw source ID")
+    device.tap(results(ui)[0])
+    device.wait("unavailable original", lambda nodes: read_only(nodes, title)
                 and named(nodes, *MISSING) is not None and named(nodes, quote) is None)
     device.capture("01-missing")
-    ui = scroll_to_start(device, source, anchor)
+    ui = scroll_to_start(device, title, anchor)
     position = bounds(named(ui, anchor))[1]
     device.capture("02-before")
     device.tap(named(ui, *EARLIER))
-    ui = device.wait("adjacent page", lambda nodes: read_only(nodes, source)
+    ui = device.wait("adjacent page", lambda nodes: read_only(nodes, title)
                      and named(nodes, *EARLIER) is None and enabled(named(nodes, *LATEST)))
     device.capture("03-after")
     row = named(ui, anchor)
@@ -82,13 +93,13 @@ def exercise(device, source, anchor, quote):
     if abs(shift) > 2:
         raise RuntimeError("Loading history moved the reading position")
     device.tap(named(ui, *LATEST))
-    device.wait("restored original", lambda nodes: read_only(nodes, source)
+    device.wait("restored original", lambda nodes: read_only(nodes, title)
                 and named(nodes, quote) is not None and named(nodes, *MISSING) is None)
     device.capture("04-resolved")
     device.adb("shell", "input", "keyevent", "KEYCODE_BACK")
     ui = device.wait("system back retained search", filtered)
-    device.tap(rows(ui, source + ", ")[0])
-    ui = device.wait("reopened channel", lambda nodes: read_only(nodes, source))
+    device.tap(results(ui)[0])
+    ui = device.wait("reopened channel", lambda nodes: read_only(nodes, title))
     device.tap(named(ui, *BACK))
     ui = device.wait("header back retained search", filtered)
     device.capture("05-return")

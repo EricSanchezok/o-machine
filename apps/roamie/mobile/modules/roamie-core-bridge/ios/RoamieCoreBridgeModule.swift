@@ -236,6 +236,9 @@ public final class RoamieCoreBridgeModule: Module, @unchecked Sendable {
             }
         }
 
+        AsyncFunction("locationPermission") { (promise: Promise) in
+            self.perform(promise) { _ in PhoneLocation.permissionStatus() }
+        }
         AsyncFunction("requestMicrophonePermission") { (promise: Promise) in
             self.perform(promise) { device in
                 try await device.lifecycle.requireMicrophone()

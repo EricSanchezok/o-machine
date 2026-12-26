@@ -19,7 +19,6 @@ import { useTheme } from '../../../design/Theme';
 import { isNarrowColumn, motion, size, space } from '../../../design/tokens';
 import { useLanguage } from '../../../i18n/Language';
 import { type BotProcess, groupSteps, stepLabel } from '../timeline/botConversation';
-import { stepDescription } from '../timeline/stepDescriptions';
 
 export function ProcessSheet({ block, dismiss }: { block: BotProcess; dismiss: () => void }) {
   const { t } = useLanguage();
@@ -66,7 +65,7 @@ function StepGroup({ steps }: { steps: Step[] }) {
   }
 
   const multiple = steps.length > 1;
-  const name = stepDescription(first.name) ? first.name : null;
+  const name = first.name;
   const title = multiple ? t('repeatedAction', { name: label, count: steps.length }) : label;
   const failed = steps.filter(
     (step) => step.kind === 'capability' && step.phase === 'failed',
@@ -77,10 +76,7 @@ function StepGroup({ steps }: { steps: Step[] }) {
       ? t('failedActions', { count: failed })
       : ''
     : t(first.phase ?? 'unknownStep');
-  const time =
-    !multiple && first.elapsed_ms !== null ? t('durationMs', { time: first.elapsed_ms }) : '';
-  const detail = [status, time].filter(Boolean).join(' · ');
-  const outcome = complete ? time : detail;
+  const outcome = complete ? '' : status;
   const Icon = failed ? CircleAlert : complete ? Check : CircleDashed;
   const Chevron = expanded ? ChevronUp : ChevronDown;
   const content = (
@@ -128,7 +124,7 @@ function StepGroup({ steps }: { steps: Step[] }) {
     <View>
       <Action
         testID={name ? 'bot-tool' : undefined}
-        label={[title, detail].filter(Boolean).join(', ')}
+        label={[title, status].filter(Boolean).join(', ')}
         accessibilityState={{ expanded }}
         style={{ justifyContent: 'flex-start' }}
         onPress={() => setExpanded(!expanded)}
@@ -147,6 +143,11 @@ function StepGroup({ steps }: { steps: Step[] }) {
           {!!name && (
             <Text selectable variant="code" tone="secondary">
               {name}
+            </Text>
+          )}
+          {!multiple && first.elapsed_ms !== null && (
+            <Text variant="caption" tone="secondary">
+              {t('durationMs', { time: first.elapsed_ms })}
             </Text>
           )}
           {multiple &&

@@ -374,17 +374,13 @@ export function EmbodiedTraceTab({
                   ? 'warn'
                   : meta.dotTone;
 
-            const headline = entry.selected_option_id
-              ? entry.selected_option_id
-              : hasEscalation
-                ? `上报大脑 · ${entry.escalation_code}`
-                : `步骤 #${entry.step_sequence}`;
+            const headline = entry.selected_option_id || (hasEscalation ? '请求处理' : meta.label);
 
             const pillLabel = isSafetyRejected
               ? '安全拦截'
               : hasEscalation
-                ? `上报 · ${entry.escalation_code}`
-                : meta.showPill
+                ? '已上报'
+                : meta.showPill && headline !== meta.label
                   ? meta.label
                   : isSwitched
                     ? '切换'
@@ -394,14 +390,9 @@ export function EmbodiedTraceTab({
               ? 'err'
               : hasEscalation
                 ? 'warn'
-                : meta.showPill
+                : meta.showPill && headline !== meta.label
                   ? meta.badgeTone
                   : ('accent' as const);
-
-            const confidencePct =
-              typeof entry.top1_probability === 'number'
-                ? `${Math.round(entry.top1_probability * 100)}%`
-                : null;
 
             const axisEntries = Object.entries(entry.axis_choices ?? {});
 
@@ -444,8 +435,6 @@ export function EmbodiedTraceTab({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-3 font-mono text-2xs text-muted tabular-nums">
-                    {confidencePct ? <span>{confidencePct}</span> : null}
-                    <span>{entry.latency_ms} ms</span>
                     <span>{formatRelativeTime(entry.timestamp_ms)}</span>
                   </div>
                 </button>
@@ -454,6 +443,7 @@ export function EmbodiedTraceTab({
                   <div className="space-y-2 border-t border-hairline bg-wash px-4 py-3 text-2xs">
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted">
                       <span className="font-mono">步序 #{entry.step_sequence}</span>
+                      <span>用时 {entry.latency_ms} ms</span>
                       <span className="font-mono">指令 v{entry.directive_revision}</span>
                       <span>
                         小脑 {cerebellumNames.get(entry.cerebellum_id) ?? entry.cerebellum_id}

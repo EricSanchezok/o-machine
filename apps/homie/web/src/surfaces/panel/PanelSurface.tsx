@@ -3,12 +3,20 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { homieBridge } from '@/bridge/client';
-import { type PanelTabId, useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
+import { activePairingKey } from '@/bridge/machineScope';
+import { type PanelTabId, selectActiveMachineName, useHomieStore } from '@/bridge/store';
+import { useHomieSurfaceSync } from '@/bridge/useHomieSurfaceSync';
 import { AttachmentSession, useAttachmentPreviewStore } from '@/design/attachmentPreview';
 import { ErrorBoundary } from '@/design/ErrorBoundary';
 import { DarkThemeIcon, DndIcon, IconContext, LightThemeIcon, SkinIcon } from '@/design/icons';
 import { VIEW_VARIANTS } from '@/design/motion';
-import { type CommandItemSpec, CommandMenu, HomieToaster, Skeleton } from '@/design/primitives';
+import {
+  Button,
+  type CommandItemSpec,
+  CommandMenu,
+  HomieToaster,
+  Skeleton,
+} from '@/design/primitives';
 import { HOMIE_SKINS } from '@/design/skins';
 import { BotsView } from '@/features/bots/BotsView';
 import { newBotDraftKey, useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
@@ -79,12 +87,13 @@ function renderTabView(tab: PanelTabId) {
 }
 
 export function PanelSurface() {
-  useHomieSurfaceSync('panel');
+  const startup = useHomieSurfaceSync('panel');
 
   const activeTab = useHomieStore((s) => s.activeTab);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
-  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
-  const extensions = useHomieStore((s) => s.extensions);
+  const activeMachineName = useHomieStore(selectActiveMachineName);
+  const pairingKey = useHomieStore((s) => activePairingKey(s.machine));
+  const extensionSnapshot = useHomieStore((s) => s.extensions);
   const workspace = useHomieStore((s) => s.workspace);
   const commandOpen = useHomieStore((s) => s.commandOpen);
   const setCommandOpen = useHomieStore((s) => s.setCommandOpen);
@@ -105,36 +114,43 @@ export function PanelSurface() {
   useEffect(() => {
     void homieBridge.setPanelChatActive(activeTab === 'chat');
     if (activeTab !== 'bots') {
-      const staged = useHomieStore.getState().draftUploadIds[newBotDraftKey(activeMachine)];
-      useBotWorkspaceStore.getState().reconcileOnTabExit(activeMachine, Boolean(staged?.length));
+      const staged = useHomieStore.getState().draftUploadIds[newBotDraftKey(activeMachineName)];
+      useBotWorkspaceStore
+        .getState()
+        .reconcileOnTabExit(activeMachineName, Boolean(staged?.length));
       void useHomieStore
         .getState()
         .openBot(null)
         .catch(() => {});
     }
-  }, [activeMachine, activeTab]);
+  }, [activeMachineName, activeTab]);
 
   // Reset Bot workspace UI selection cleanly whenever switching paired O-Machine servers.
-  const prevMachineRef = useRef(activeMachine);
-  useEffect(() => {
-    if (prevMachineRef.current !== activeMachine) {
-      prevMachineRef.current = activeMachine;
-      useBotWorkspaceStore.getState().resetForMachineSwitch();
-      useAttachmentPreviewStore.getState().closePreview();
-    }
-  }, [activeMachine]);
+  useEffect(
+    () =>
+      useHomieStore.subscribe((current, previous) => {
+        if (
+          current.machine !== previous.machine &&
+          activePairingKey(previous.machine) !== activePairingKey(current.machine)
+        ) {
+          useBotWorkspaceStore.getState().resetForMachineSwitch();
+          useAttachmentPreviewStore.getState().closePreview();
+        }
+      }),
+    [],
+  );
 
   // Redirect off an extension sub-page if that extension is disabled/uninstalled while open.
   useEffect(() => {
     if (!activeTab.startsWith('ext:')) return;
-    if (extensions.extensions.length > 0) {
+    if (extensionSnapshot.extensions.length > 0) {
       const slotId = activeTab.slice(4);
-      const liveItems = resolveLiveExtensionNavItems(extensions, workspace);
+      const liveItems = resolveLiveExtensionNavItems(extensionSnapshot, workspace);
       if (!liveItems.some((item) => item.slotId === slotId)) {
         setActiveTab('extensions');
       }
     }
-  }, [activeTab, extensions, setActiveTab, workspace]);
+  }, [activeTab, extensionSnapshot, setActiveTab, workspace]);
 
   useEffect(() => {
     function handleResize() {
@@ -246,14 +262,6 @@ export function PanelSurface() {
     [dnd, panelSkin, patchSettings, setActiveTab, theme],
   );
 
-  const isRemoteBackedTab =
-    activeTab === 'bots' ||
-    activeTab === 'overview' ||
-    activeTab === 'models' ||
-    activeTab === 'extensions' ||
-    activeTab.startsWith('ext:');
-  const viewMotionKey = isRemoteBackedTab ? `${activeMachine ?? 'none'}:${activeTab}` : activeTab;
-
   return (
     <MotionConfig reducedMotion="user">
       <IconContext.Provider value={{ weight: 'fill', mirrored: false }}>
@@ -291,9 +299,10 @@ export function PanelSurface() {
               />
 
               <main className="relative min-h-0 flex-1 overflow-hidden">
-                <AnimatePresence mode="wait" initial={false}>
+                {/* Drop the previous editor immediately on a pairing change, including during exit motion. */}
+                <AnimatePresence key={pairingKey} mode="wait" initial={false}>
                   <motion.div
-                    key={viewMotionKey}
+                    key={activeTab}
                     variants={VIEW_VARIANTS}
                     initial="initial"
                     animate="animate"
@@ -301,14 +310,24 @@ export function PanelSurface() {
                     className="h-full w-full"
                   >
                     <ErrorBoundary
-                      resetKey={viewMotionKey}
+                      resetKey={activeTab}
                       onFallbackAction={
                         activeTab !== 'chat' ? () => setActiveTab('chat') : undefined
                       }
                       fallbackActionLabel="返回对话"
                     >
                       <AttachmentSession value={session}>
-                        {renderTabView(activeTab)}
+                        {startup.failed ? (
+                          <div
+                            role="alert"
+                            className="flex h-full flex-col items-center justify-center gap-3 text-sm text-secondary"
+                          >
+                            <span>暂时无法加载，正在重新连接。</span>
+                            <Button onClick={startup.retry}>立即重试</Button>
+                          </div>
+                        ) : (
+                          renderTabView(activeTab)
+                        )}
                       </AttachmentSession>
                     </ErrorBoundary>
                   </motion.div>

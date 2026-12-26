@@ -11,6 +11,7 @@ import {
   speedChoices,
   unavailableSpeechHint,
   voiceName,
+  voiceTitles,
 } from '../../src/features/voice/speechPreferences';
 
 const service: SpeechProfile = {
@@ -98,4 +99,13 @@ test('partial services distinguish deliberate choices from missing setup', () =>
     unavailableSpeechHint({ ...off, synthesis_state: 'invalid_configuration' }),
     'speechNeedsSetup',
   );
+});
+
+test('voice labels are stable across filtering, including provider names and duplicate translations', () => {
+  const profile = { ...service, voice_labels: { 'zh-Hans': { First: '轻风', Second: '轻风' } } };
+  const titles = voiceTitles(profile, 'zh-Hans');
+  assert.equal(titles.get('New speaker'), 'New speaker');
+  assert.equal(titles.get('First'), '轻风 · First');
+  assert.equal(titles.get('Second'), '轻风 · Second');
+  assert.deepEqual(matchingVoices(profile, 'zh-Hans', 'second'), ['Second']);
 });

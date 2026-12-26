@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge, isTauriRuntime } from '@/bridge/client';
+import { bridgeFailureKind } from '@/bridge/errors';
 import { useCopyFeedback } from '@/design/clipboard';
 import {
   CaretDownIcon,
@@ -161,10 +162,9 @@ export function McpAuthDialog({
           await completeWithCallback(targetServer, beginRes.auth_id, cb.callbackUrl);
         } catch (err) {
           if (cancelledRef.current) return;
-          const msg = formatBridgeError(err);
-          if (msg.toLowerCase().includes('cancel')) return;
+          if (bridgeFailureKind(err) === 'cancelled') return;
           setPhase('error');
-          setErrorMsg(msg);
+          setErrorMsg(formatBridgeError(err));
         }
       }
     },

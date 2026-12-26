@@ -11,7 +11,7 @@ import { Action } from '../../../design/primitives/Action';
 import { useDialog } from '../../../design/primitives/Dialog';
 import { Text } from '../../../design/primitives/Text';
 import { useLanguage } from '../../../i18n/Language';
-import type { TurnPlacement } from '../timeline/turns';
+import { replyProgress, type TurnPlacement } from '../timeline/turns';
 import { TimelineDetails } from './TimelineDetails';
 
 type Props = {
@@ -27,14 +27,7 @@ export function TurnDetails({ generation, placement, message, showMessage }: Pro
   const showDialog = useDialog();
   const { run, busy } = useCommand();
   const event = anchor ?? turn.trigger_event_ids.at(-1);
-  const count = turn.steps.length;
-
-  function summary() {
-    if (turn.failed) return t('failed');
-    if (turn.has_other_triggers) return t('sharedTurn');
-    if (turn.steps_truncated) return t('visibleStepCount', { count });
-    return count ? t('stepCount', { count }) : t('running');
-  }
+  const failures = turn.steps.filter((phase) => phase === 'failed').length;
 
   function confirmStop() {
     showDialog(t('stopReply'), t('stopWarning'), [
@@ -48,31 +41,20 @@ export function TurnDetails({ generation, placement, message, showMessage }: Pro
   }
 
   return (
-    <TimelineDetails icon={ActivityIcon} title={message ?? t('main')} detail={summary()}>
+    <TimelineDetails
+      icon={ActivityIcon}
+      title={message ?? t('main')}
+      detail={t(replyProgress(turn))}
+    >
       {turn.has_other_triggers ? (
         <Text tone="secondary" variant="detail">
           {t('sharedTurnNotice')}
         </Text>
-      ) : (
-        <>
-          {turn.steps.map((step, index) => (
-            // biome-ignore lint/suspicious/noArrayIndexKey: positions stay stable within the current execution attempt.
-            <Text key={index} variant="detail">
-              {t('stepPhase', { number: index + 1, phase: t(step) })}
-            </Text>
-          ))}
-          {turn.steps_truncated && (
-            <Text tone="secondary" variant="detail">
-              {t('partialSteps')}
-            </Text>
-          )}
-          {!count && !turn.steps_truncated && (
-            <Text tone="secondary" variant="detail">
-              {t('noReportedSteps')}
-            </Text>
-          )}
-        </>
-      )}
+      ) : failures && !turn.failed ? (
+        <Text tone="secondary" variant="detail">
+          {turn.steps_truncated ? t('someStepsFailed') : t('failedActions', { count: failures })}
+        </Text>
+      ) : null}
       {event && (
         <Action label={t('viewInput')} icon={MessageCircle} onPress={() => showMessage(event)} />
       )}

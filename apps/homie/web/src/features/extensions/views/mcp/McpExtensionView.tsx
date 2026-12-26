@@ -27,8 +27,8 @@ import {
   MetricStrip,
   type MetricStripItem,
 } from '@/features/extensions/components/ExtensionPageShell';
+import type { ExtensionViewProps } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
 import { McpAddDialog } from '@/features/extensions/views/mcp/McpAddDialog';
 import { McpAuthDialog, McpExportDialog } from '@/features/extensions/views/mcp/McpDialogs';
 import { McpServerSheet } from '@/features/extensions/views/mcp/McpServerSheet';
@@ -58,9 +58,10 @@ function needsAttention(server: McpServerSummary): boolean {
  * Keeps the main viewport focused on calm server cards + actionable remediation banners, with
  * zero-friction smart-paste import, right-slide tool/config inspector, and one-click loopback OAuth.
  */
-export default function McpExtensionView({ extension, services }: ExtensionViewProps) {
-  const primaryNamespace = services[0]?.namespace ?? null;
-
+export default function McpExtensionView({
+  extension,
+  namespace: primaryNamespace,
+}: ExtensionViewProps) {
   const [status, setStatus] = useState<McpStatusReport | null>(null);
   const [servers, setServers] = useState<McpServerSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -125,7 +126,7 @@ export default function McpExtensionView({ extension, services }: ExtensionViewP
     if (!open) setAuthServer(null);
   }, []);
 
-  useExtensionSignalRefresh('mcp.', triggerRefresh);
+  useExtensionSignalRefresh(primaryNamespace, triggerRefresh);
 
   const counts = useMemo(() => {
     let ready = 0;

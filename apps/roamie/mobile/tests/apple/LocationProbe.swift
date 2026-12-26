@@ -220,6 +220,7 @@ private final class MockEnvironment: LocationEnvironment {
 @MainActor
 struct LocationProbe {
     static func main() async {
+        await testPermissionStatusNeverStartsLocation()
         await testGlobalServicesDisabledFailsClosed()
         await testPermissionSheetInactiveAndPreciseFiltering()
         await testPreciseFallbackAfterPrimaryBudget()
@@ -228,6 +229,17 @@ struct LocationProbe {
         await testCoarseCacheReuseAndStaleFallback()
         await testWaitInteractiveParksAndWakes()
         print("Location observation state transitions passed")
+    }
+
+    private static func testPermissionStatusNeverStartsLocation() async {
+        for access in [LocationPermission.undetermined, .denied, .approximate, .precise] {
+            let backend = MockBackend(permission: access)
+            let env = MockEnvironment()
+            let reading = await PhoneObservation(.permission, backend: backend, environment: env).read()
+            precondition(reading?.permission == access && reading?.fix == nil)
+            precondition(backend.requestedAuth == 0 && backend.startedPrecise.isEmpty)
+            precondition(env.promptTransitions.isEmpty && env.activeObserverCount == 0)
+        }
     }
 
     private static func testGlobalServicesDisabledFailsClosed() async {

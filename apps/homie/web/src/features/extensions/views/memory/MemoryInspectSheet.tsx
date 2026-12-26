@@ -1,18 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
-import { useHomieStore } from '@/bridge/store';
+import { selectBots, useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { formatDateTime } from '@/design/format';
 import { ArrowRightIcon, EntityTagIcon, HistoryClockIcon, TrashIcon } from '@/design/icons';
-import { Badge, Button, Dialog, InlineConfirm, Skeleton } from '@/design/primitives';
+import { Badge, Button, Dialog, Disclosure, InlineConfirm, Skeleton } from '@/design/primitives';
 import { callExtensionJson } from '@/features/extensions/rpc';
 import {
   EDGE_KIND_META,
   formatEntityKind,
   formatMemoryActor,
   MEMORY_KIND_META,
-  type MemoryDetail,
   type MemoryForgetResponse,
   type MemoryInspectResponse,
 } from '@/features/extensions/views/memory/types';
@@ -39,29 +38,31 @@ export function MemoryInspectSheet({
   onSearchEntity,
   onForgotten,
 }: MemoryInspectSheetProps) {
-  const bots = useHomieStore((s) => s.bots.bots);
-  const botNames = useMemo(() => new Map(bots.map((b) => [b.id, b.name || b.id])), [bots]);
-  const [detail, setDetail] = useState<MemoryDetail | null>(null);
+  const bots = useHomieStore(selectBots);
+  const botNames = useMemo(() => new Map(bots.map((b) => [b.id, b.name || '分身'])), [bots]);
+  const [inspection, setInspection] = useState<MemoryInspectResponse | null>(null);
+  const detail = inspection?.detail.memory.id === memoryId ? inspection.detail : null;
   const [loading, setLoading] = useState(false);
   const [forgetting, setForgetting] = useState(false);
   const [historyStack, setHistoryStack] = useState<string[]>([]);
 
   useEffect(() => {
     if (!memoryId || !namespace) {
-      setDetail(null);
+      setInspection(null);
       setHistoryStack([]);
       return;
     }
     let cancelled = false;
+    setInspection(null);
     setLoading(true);
     void callExtensionJson<MemoryInspectResponse>(namespace, 'inspect', { memory_id: memoryId })
       .then((res) => {
-        if (!cancelled) setDetail(res.detail);
+        if (!cancelled) setInspection(res);
       })
       .catch((err) => {
         if (!cancelled) {
           toast.error(formatBridgeError(err));
-          setDetail(null);
+          setInspection(null);
         }
       })
       .finally(() => {
@@ -115,7 +116,7 @@ export function MemoryInspectSheet({
       }}
       variant="sheet"
       title={kindMeta ? `${kindMeta.label}记忆` : '记忆详情'}
-      description={mem ? `${mem.bank} · ${mem.id}` : undefined}
+      description={mem ? formatDateTime(mem.ingested_at_ms) : undefined}
       footer={
         mem && isActive ? (
           <div className="flex w-full items-center justify-between gap-2">
@@ -171,7 +172,6 @@ export function MemoryInspectSheet({
                 {isActive ? '生效中' : mem.superseded_by ? '已更新' : '已遗忘'}
               </Badge>
               <Badge tone="neutral">{mem.origin === 'explicit' ? '手动记录' : '自动提炼'}</Badge>
-              {mem.has_embedding ? null : <Badge tone="warn">待向量化</Badge>}
             </div>
 
             <p
@@ -276,7 +276,7 @@ export function MemoryInspectSheet({
                 关联记忆（{detail.edges.length}）
               </h3>
               <div className="homie-row-luminous divide-y divide-hairline overflow-hidden rounded-md">
-                {detail.edges.slice(0, 12).map((edge) => {
+                {detail.edges.slice(0, 12).map((edge, index) => {
                   const isOutgoing = edge.src_id === mem.id;
                   const peerId = isOutgoing ? edge.dst_id : edge.src_id;
                   const meta = EDGE_KIND_META[edge.edge_kind];
@@ -289,7 +289,9 @@ export function MemoryInspectSheet({
                     >
                       <span className="flex min-w-0 items-center gap-2">
                         <Badge tone="neutral">{meta.label}</Badge>
-                        <span className="truncate font-mono text-2xs text-primary">{peerId}</span>
+                        <span className="line-clamp-2 break-words text-primary">
+                          {inspection?.peer_previews?.[peerId] || `关联记忆 ${index + 1}`}
+                        </span>
                       </span>
                       <span className="inline-flex shrink-0 items-center gap-1 font-mono text-2xs text-muted tabular-nums">
                         <span>{isOutgoing ? '→' : '←'}</span>
@@ -305,15 +307,12 @@ export function MemoryInspectSheet({
           {/* L2 Tape Episode Evidence */}
           {detail.evidence.length > 0 ? (
             <div className="space-y-2">
-              <h3 className="text-2xs font-semibold text-secondary">来源对话情节</h3>
+              <h3 className="text-2xs font-semibold text-secondary">来源对话</h3>
               <div className="space-y-2">
                 {detail.evidence.map((ep) => (
                   <div key={ep.id} className="rounded-md bg-wash px-3.5 py-2.5 text-xs">
                     <p className="leading-relaxed text-primary">{ep.summary}</p>
                     <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-2xs text-muted">
-                      <span>
-                        {ep.stream_key}:{ep.start_event_id}-{ep.end_event_id}
-                      </span>
                       <span>
                         {formatDateTime(ep.started_at_ms)} ~ {formatDateTime(ep.ended_at_ms)}
                       </span>
@@ -322,14 +321,30 @@ export function MemoryInspectSheet({
                 ))}
               </div>
             </div>
-          ) : mem.stream_key && mem.start_event_id ? (
-            <div className="rounded-md bg-wash px-3 py-2 font-mono text-2xs text-muted">
-              对话锚点：{mem.stream_key}:{mem.start_event_id}
-              {mem.end_event_id && mem.end_event_id !== mem.start_event_id
-                ? `-${mem.end_event_id}`
-                : ''}
-            </div>
           ) : null}
+          <Disclosure title="技术详情" key={mem.id}>
+            <div className="space-y-1 break-all rounded-md bg-wash px-3 py-2 font-mono text-2xs text-muted">
+              <p>
+                {mem.bank} · {mem.id}
+              </p>
+              <p>{mem.source_actor}</p>
+              <p>{mem.has_embedding ? '向量已就绪' : '尚未向量化'}</p>
+              {detail.evidence.length ? (
+                detail.evidence.map((ep) => (
+                  <p key={ep.id}>
+                    {ep.stream_key}:{ep.start_event_id}–{ep.end_event_id}
+                  </p>
+                ))
+              ) : mem.stream_key && mem.start_event_id != null ? (
+                <p>
+                  {mem.stream_key}:{mem.start_event_id}
+                  {mem.end_event_id != null && mem.end_event_id !== mem.start_event_id
+                    ? `–${mem.end_event_id}`
+                    : ''}
+                </p>
+              ) : null}
+            </div>
+          </Disclosure>
         </div>
       )}
     </Dialog>

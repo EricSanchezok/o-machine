@@ -5,7 +5,7 @@ import { formatBridgeError } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
 import { ArrowRightIcon, DirectConnectIcon, PairIcon } from '@/design/icons';
 import { SPRING_SNAPPY } from '@/design/motion';
-import { Button, Input, Switch } from '@/design/primitives';
+import { Button, Disclosure, Input, Switch } from '@/design/primitives';
 
 export interface MachineConnectFormProps {
   onSuccess?: () => void;
@@ -47,6 +47,7 @@ export function MachineConnectForm({ onSuccess }: MachineConnectFormProps) {
         });
         setLabel('');
         setPairingUri('');
+        setAllowInsecureHttp(false);
         toast.success('已添加主机');
         onSuccess?.();
       } catch (err) {
@@ -72,6 +73,7 @@ export function MachineConnectForm({ onSuccess }: MachineConnectFormProps) {
       setLabel('');
       setEndpoint('');
       setToken('');
+      setAllowInsecureHttp(false);
       toast.success('已添加主机');
       onSuccess?.();
     } catch (err) {
@@ -86,7 +88,7 @@ export function MachineConnectForm({ onSuccess }: MachineConnectFormProps) {
       <Input
         value={label}
         onChange={(ev) => setLabel(ev.target.value)}
-        placeholder="名称（可选，留空显示 IP）"
+        placeholder="主机名称（选填）"
         autoComplete="off"
         maxLength={64}
         disabled={busy}
@@ -97,8 +99,12 @@ export function MachineConnectForm({ onSuccess }: MachineConnectFormProps) {
         <div className="flex items-center gap-1.5">
           <Input
             value={pairingUri}
-            onChange={(ev) => setPairingUri(ev.target.value)}
-            placeholder="om://p/..."
+            onChange={(ev) => {
+              setPairingUri(ev.target.value);
+              setAllowInsecureHttp(false);
+            }}
+            placeholder="粘贴配对码"
+            type="password"
             autoComplete="off"
             disabled={busy}
             className="h-8 rounded-pill font-mono text-xs"
@@ -118,8 +124,11 @@ export function MachineConnectForm({ onSuccess }: MachineConnectFormProps) {
         <div className="space-y-2">
           <Input
             value={endpoint}
-            onChange={(ev) => setEndpoint(ev.target.value)}
-            placeholder="https://host:8443 或 iroh://..."
+            onChange={(ev) => {
+              setEndpoint(ev.target.value);
+              setAllowInsecureHttp(false);
+            }}
+            placeholder="主机地址"
             autoComplete="off"
             disabled={busy}
             className="h-8 font-mono text-xs"
@@ -128,7 +137,7 @@ export function MachineConnectForm({ onSuccess }: MachineConnectFormProps) {
             type="password"
             value={token}
             onChange={(ev) => setToken(ev.target.value)}
-            placeholder="om1_..."
+            placeholder="访问令牌"
             autoComplete="off"
             disabled={busy}
             className="h-8 font-mono text-xs"
@@ -149,13 +158,17 @@ export function MachineConnectForm({ onSuccess }: MachineConnectFormProps) {
       <div className="flex items-center justify-between px-0.5">
         <button
           type="button"
-          onClick={() => setMode((m) => (m === 'pair' ? 'direct' : 'pair'))}
+          disabled={busy}
+          onClick={() => {
+            setMode(mode === 'pair' ? 'direct' : 'pair');
+            setAllowInsecureHttp(false);
+          }}
           className="inline-flex cursor-pointer items-center gap-1.5 text-2xs text-muted transition-colors hover:text-primary"
         >
           {mode === 'pair' ? (
             <>
               <DirectConnectIcon className="h-3 w-3" />
-              <span>直连 Token</span>
+              <span>用访问令牌连接</span>
             </>
           ) : (
             <>
@@ -164,15 +177,25 @@ export function MachineConnectForm({ onSuccess }: MachineConnectFormProps) {
             </>
           )}
         </button>
-        <div className="flex items-center gap-1.5 text-2xs text-muted select-none">
+      </div>
+      <Disclosure
+        key={mode}
+        title={allowInsecureHttp ? '连接选项 · 已允许明文 HTTP' : '更多连接选项'}
+      >
+        <div className="flex items-center justify-between gap-3 rounded-md bg-wash p-3 text-xs">
+          <span>允许明文 HTTP</span>
           <Switch
             label="允许明文 HTTP"
             checked={allowInsecureHttp}
             onCheckedChange={setAllowInsecureHttp}
           />
-          <span>HTTP</span>
         </div>
-      </div>
+      </Disclosure>
+      {allowInsecureHttp ? (
+        <p className="text-xs text-warn">
+          连接可能未加密，令牌与消息可能被其他人读取。请只在可信网络使用。
+        </p>
+      ) : null}
     </form>
   );
 }

@@ -2,8 +2,9 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge, isTauriRuntime } from '@/bridge/client';
+import { bridgeFailureKind } from '@/bridge/errors';
 import type { BotSummary } from '@/bridge/generated';
-import { useHomieStore } from '@/bridge/store';
+import { selectBots, useHomieStore } from '@/bridge/store';
 import { copyToClipboard } from '@/design/clipboard';
 import { cn } from '@/design/cn';
 import { formatRelativeTime } from '@/design/format';
@@ -36,8 +37,8 @@ import {
 import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
 import { ExtensionExportDialog } from '@/features/extensions/components/ExtensionExportDialog';
 import { ExtensionPageShell } from '@/features/extensions/components/ExtensionPageShell';
+import type { ExtensionViewProps } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
 
 type TodoTabId = 'live' | 'history';
 type LiveFilterId = 'all' | 'blocked' | 'paused';
@@ -494,11 +495,12 @@ function HistoryArchiveCard({
  * notes & artifact refs, 1-click Bot thread jump, CAS status toggle/clear, archived history, and
  * Markdown/JSON export.
  */
-export default function TodoExtensionView({ extension, services }: ExtensionViewProps) {
-  const bots = useHomieStore((s) => s.bots.bots);
+export default function TodoExtensionView({
+  extension,
+  namespace: primaryNamespace,
+}: ExtensionViewProps) {
+  const bots = useHomieStore(selectBots);
   const setActiveTab = useHomieStore((s) => s.setActiveTab);
-
-  const primaryNamespace = services[0]?.namespace ?? null;
 
   const [tab, setTab] = useState<TodoTabId>('live');
   const [liveFilter, setLiveFilter] = useState<LiveFilterId>('all');
@@ -655,7 +657,7 @@ export default function TodoExtensionView({ extension, services }: ExtensionView
     }
   }, [loadHistory, loadLive, tab]);
 
-  useExtensionSignalRefresh('todo.', refreshActive);
+  useExtensionSignalRefresh(primaryNamespace, refreshActive);
 
   async function handleToggleItem(list: TodoListSummary, item: TodoItemRow) {
     if (!primaryNamespace) return;
@@ -671,12 +673,11 @@ export default function TodoExtensionView({ extension, services }: ExtensionView
       });
       await loadLive();
     } catch (err) {
-      const msg = formatBridgeError(err);
-      if (msg.toLowerCase().includes('conflict') || msg.includes('revision')) {
+      if (bridgeFailureKind(err) === 'conflict') {
         toast.info('分身刚刚更新了清单，已同步最新进度');
         await loadLive();
       } else {
-        toast.error(msg);
+        toast.error(formatBridgeError(err));
       }
     } finally {
       setMutatingKey(null);
@@ -695,13 +696,12 @@ export default function TodoExtensionView({ extension, services }: ExtensionView
       setClearTarget(null);
       refreshActive();
     } catch (err) {
-      const msg = formatBridgeError(err);
-      if (msg.toLowerCase().includes('conflict') || msg.includes('revision')) {
+      if (bridgeFailureKind(err) === 'conflict') {
         toast.info('分身刚刚更新了清单，请确认最新状态后再清空');
         setClearTarget(null);
         await loadLive();
       } else {
-        toast.error(msg);
+        toast.error(formatBridgeError(err));
       }
     } finally {
       setClearing(false);

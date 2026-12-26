@@ -1,10 +1,5 @@
 import { create } from 'zustand';
-import type {
-  BotCapabilityGroupItem,
-  BotProjectRef,
-  BotSummary,
-  OracleReasoningEffort,
-} from '@/bridge/generated';
+import type { BotProjectRef, BotSummary, OracleReasoningEffort } from '@/bridge/generated';
 import { type WorkspaceProject, workspaceProjectKey } from '@/features/workspace/projects';
 
 export type BotWorkspaceMode = 'bot' | 'draft';
@@ -129,8 +124,6 @@ interface BotWorkspaceStoreState {
   projectDialogOpen: boolean;
   projectDialogRemoteOnly: boolean;
   editingProject: WorkspaceProject | null;
-  capabilityGroups: BotCapabilityGroupItem[];
-  capabilityGroupsLoaded: boolean;
 
   selectBot: (botId: string) => void;
   startDraft: (project?: BotProjectRef | null) => void;
@@ -148,7 +141,6 @@ interface BotWorkspaceStoreState {
     options?: { remoteOnly?: boolean },
   ) => void;
   closeProjectDialog: () => void;
-  setCapabilityGroups: (groups: BotCapabilityGroupItem[]) => void;
   resetForMachineSwitch: () => void;
 }
 
@@ -167,8 +159,6 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
   projectDialogOpen: false,
   projectDialogRemoteOnly: false,
   editingProject: null,
-  capabilityGroups: [],
-  capabilityGroupsLoaded: false,
 
   selectBot: (botId) =>
     set({
@@ -248,9 +238,6 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
       editingProject: null,
     }),
 
-  setCapabilityGroups: (capabilityGroups) =>
-    set({ capabilityGroups, capabilityGroupsLoaded: true }),
-
   resetForMachineSwitch: () =>
     set({
       mode: 'bot',
@@ -265,7 +252,5 @@ export const useBotWorkspaceStore = create<BotWorkspaceStoreState>((set) => ({
       projectDialogOpen: false,
       projectDialogRemoteOnly: false,
       editingProject: null,
-      capabilityGroups: [],
-      capabilityGroupsLoaded: false,
     }),
 }));

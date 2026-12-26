@@ -7,30 +7,32 @@ import Foundation
 @testable import RoamieNativeAudio
 import o_machine_roamie_ffi
 
-/// Substitute only the hardware. Feed both edges of an interruption before the
-/// inbox can drain. Deliver a late output completion after input resumes.
+/// Substitute only the hardware. Exercise paced onset, a burst of queued
+/// input and a late output completion after capture resumes.
 @MainActor
 private final class VirtualDevice: VoiceHardware {
     var availableRoutes: [AudioRoute] = []
-    var currentRoute = "auto"
+    var currentRouteID = "auto"
     var onChange: (() -> Void)?
-    var onInterruption: (() -> Void)?
+    var outputCategory: String { "speaker" }
+    var onInterruption: ((AudioInterruption) -> Void)?
     var starts = 0
     var outputs = 0
     private(set) var input: InputHandler?
     private var suspended: CheckedContinuation<Void, Never>?
 
-    func select(_ id: String) throws { currentRoute = id }
+    func select(_ id: String) throws { currentRouteID = id }
     func start(playing: Bool, mode: AudioRouteMode, onFrame: InputHandler?, onFailure: @escaping @Sendable () -> Void) throws {
         precondition(input == nil && suspended == nil)
         precondition(mode.recordsInput ? onFrame != nil : (playing && onFrame == nil))
         if onFrame != nil { starts += 1 }
         input = onFrame
     }
-    func play(_ wave: Data, meter: @escaping @MainActor (Double) -> Void) async throws {
+    func play(_ wave: Data, onStart: @escaping @MainActor () -> Void, meter: @escaping @MainActor (Double) -> Void) async throws {
         let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
         let audio = try PlaybackBuffer(wave: wave, format: format)
         precondition(!audio.meters.isEmpty && suspended == nil)
+        onStart()
         outputs += 1
         meter(audio.meters[0])
         audio.samples.clearSamples()
@@ -38,7 +40,7 @@ private final class VirtualDevice: VoiceHardware {
     }
     private(set) var pauses: [Bool] = []
     func setPlaybackPaused(_ paused: Bool) { pauses.append(paused) }
-    func stopCapture() { input = nil }
+    func drain() async throws {}
     func stopPlayback() {
         let previous = suspended
         suspended = nil
@@ -47,10 +49,10 @@ private final class VirtualDevice: VoiceHardware {
     func stop(resetRoute: Bool) {
         stopPlayback()
         input = nil
-        if resetRoute { currentRoute = "auto" }
+        if resetRoute { currentRouteID = "auto" }
     }
 
-    func speak(_ wave: Data) throws {
+    func speak(_ wave: Data, paceOnset: Bool = false) async throws {
         guard let input else { throw HostFailure.audioFailure }
         let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
         let sample = try PlaybackBuffer(wave: wave, format: format)
@@ -69,6 +71,9 @@ private final class VirtualDevice: VoiceHardware {
             if try !converter.accept(chunk, onFrame: { try input($0, true) }) {
                 throw HostFailure.audioFailure
             }
+            // Let a tentative pause actually reach the player. Feeding a whole
+            // word synchronously on MainActor can coalesce directly to stop.
+            if paceOnset && offset < 6_000 { try await Task.sleep(for: .milliseconds(20)) }
         }
     }
 }
@@ -228,14 +233,14 @@ struct VoiceProbe {
         guard case .listening(let microphone, _) = try await session.voiceSnapshot().capture else {
             throw HostFailure.audioFailure
         }
-        try device.speak(english)
+        try await device.speak(english)
         try await waitUntil { device.outputs == 1 }
         precondition(device.starts == 1)
         guard case .playing(_, let event) = try await session.snapshot().voice.playback else {
             throw HostFailure.audioFailure
         }
         print("First hands-free reply reached the Swift output")
-        try device.speak(chinese)
+        try await device.speak(chinese, paceOnset: true)
         try await waitUntil { device.outputs == 2 }
         precondition(device.starts == 1 && device.pauses.contains(true))
         for _ in 0..<600 {
@@ -250,21 +255,44 @@ struct VoiceProbe {
         try await voice.inbox.submit {}
         precondition(device.starts == 1 && device.input != nil)
         let completedBlocks = device.outputs
-        try device.speak(english)
+        try await device.speak(english)
         try await waitUntil { device.outputs > completedBlocks }
         precondition(device.starts == 1)
         print("Natural playback kept the same input for the next short answer")
         try await voice.command(generation: id, action: "mute", argument: "") {}
         precondition(device.input == nil)
+        let instance = try await session.pairingInstanceId()
+        let trace = voice.diagnostics?.summary(for: instance) ?? ""
+        precondition(trace.contains(" interrupted") && trace.contains(" playing") && trace.hasSuffix(" muted"))
+        precondition(voice.diagnostics?.summary(for: "another-pairing") == "")
         print("Early end, late playback and interruption retained one recording")
         try await voice.command(generation: id, action: "unmute", argument: "") {}
         try await waitUntil { device.input != nil }
-        device.onInterruption?()
+        device.onInterruption?(.system)
         precondition(device.input == nil)
         try await voice.inbox.submit {}
         let voiceState = try await session.snapshot().voice
         precondition(voiceState.mode == nil && failure == "audio_interrupted")
         failure = nil
+        try await voice.command(generation: id, action: "mute", argument: "") {}
+        do {
+            try await voice.command(generation: id, action: "unmute", argument: "") {}
+            fatalError("A late mute reopened an interrupted call")
+        } catch HostFailure.cancelled {}
+        let lastCall = voice.diagnostics?.summary(for: instance)
+        try await voice.preview(session, owner: "preempted", namespace: namespace, voice: speaker, chinese: true,
+                                revision: target.revision, synthesisSpeed: nil)
+        precondition(previewOwner == "preempted")
+        do {
+            try await voice.command(generation: id, action: "hands_free", argument: "") {
+                precondition(previewOwner == nil)
+                throw HostFailure.cancelled
+            }
+            fatalError("Denied microphone opened a call")
+        } catch HostFailure.cancelled {}
+        try await voice.inbox.submit {}
+        precondition(previewOwner == nil && device.input == nil && voice.diagnostics?.summary(for: instance) == lastCall)
+        print("A late mute and denied permission left no audio owner and preserved the previous trace")
         let microphones = device.starts
         let beforeRead = device.outputs
         try await voice.command(generation: id, action: "read", argument: event) {}
@@ -292,7 +320,7 @@ struct VoiceProbe {
         voice.recordingIntent.update("older", active: false)
         try await voice.command(generation: id, action: "dictation", argument: "current") {}
         try await waitUntil { device.input != nil }
-        try device.speak(chinese)
+        try await device.speak(chinese)
         try await voice.inbox.submit {}
         for action in ["finish_recording", "cancel_recording"] {
             do {

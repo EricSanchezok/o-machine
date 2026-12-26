@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
@@ -6,6 +6,7 @@ import { EditIcon, FolderIcon, FolderOpenIcon, RpcIcon, ServerIcon } from '@/des
 import {
   Badge,
   Button,
+  Disclosure,
   EmptyState,
   IconButton,
   SectionGroup,
@@ -18,8 +19,8 @@ import {
   ExtensionPageShell,
   MetricStrip,
 } from '@/features/extensions/components/ExtensionPageShell';
+import type { ExtensionViewProps } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
 import { AddProjectTrigger } from '@/features/workspace/AddProjectTrigger';
 import { ProjectDialog } from '@/features/workspace/ProjectDialog';
 import { useWorkspaceProjects, type WorkspaceProject } from '@/features/workspace/projects';
@@ -118,17 +119,6 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
     };
   }, []);
 
-  const signalPrefixes = useMemo(() => {
-    const prefixes = new Set<string>(['workspace.']);
-    for (const svc of services) {
-      prefixes.add(`${svc.namespace}.`);
-    }
-    if (workspace.extensionId) {
-      prefixes.add(`${workspace.extensionId}.`);
-    }
-    return Array.from(prefixes);
-  }, [services, workspace.extensionId]);
-
   const loadProcs = useCallback(async () => {
     const reqId = ++reqIdRef.current;
     if (services.length === 0) {
@@ -177,9 +167,12 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
     void loadProcs();
   }, [loadProcs]);
 
-  useExtensionSignalRefresh(signalPrefixes, () => {
-    void loadProcs();
-  });
+  useExtensionSignalRefresh(
+    services.map((service) => service.namespace),
+    () => {
+      void loadProcs();
+    },
+  );
 
   async function handleRefreshAll() {
     await Promise.all([refreshProjects(), loadProcs()]);
@@ -268,7 +261,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
 
         {workspace.status === 'error' && workspace.lastError ? (
           <p className="rounded-md bg-err-wash px-3.5 py-2 text-xs text-err">
-            {workspace.lastError}
+            {formatBridgeError(workspace.lastError, '工作区无法启动，请检查目录和访问权限。')}
           </p>
         ) : null}
 
@@ -318,8 +311,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
           )}
         </SectionGroup>
 
-        <div className="space-y-2">
-          <h2 className="px-1 text-xs font-semibold text-secondary">后台进程</h2>
+        <Disclosure title={`后台进程 · ${runningProcCount} 个运行中`}>
           <DataTable
             data={procs}
             columns={PROC_COLUMNS}
@@ -332,7 +324,7 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
             emptyIcon={<RpcIcon className="h-6 w-6" />}
             emptyLabel="当前没有运行或近期退出的进程"
           />
-        </div>
+        </Disclosure>
       </ExtensionPageShell>
 
       <ProjectDialog

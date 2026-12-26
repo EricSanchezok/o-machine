@@ -15,6 +15,8 @@ const PAUSE_WINDOWS: u16 = 6;
 const SPEECH_WINDOWS: u16 = 12;
 const POSSIBLE_VOICE: f32 = 0.45;
 const CONTINUING_VOICE: f32 = 0.60;
+const FRESH_VOICE: f32 = 0.70;
+const STRONG_ADJACENT_CORRELATION: f32 = 0.70;
 
 // Playback can pause only after a complete 20 ms read, even when that read
 // contains two detector windows. Count the triggering read, then 200 ms of
@@ -141,10 +143,9 @@ impl SpeechDetector {
                 };
                 false
             }
-            DetectorPhase::Tentative { frames } if echo_risk => {
-                self.phase = DetectorPhase::EchoDecay {
-                    frames: frames.saturating_add(1).min(ECHO_DECAY_FRAMES),
-                };
+            DetectorPhase::Tentative { .. } if echo_risk => {
+                // Pre-playback evidence cannot count towards decay of the speaker signal.
+                self.phase = DetectorPhase::EchoDecay { frames: 1 };
                 false
             }
             DetectorPhase::Idle | DetectorPhase::Tentative { .. } => {
@@ -241,8 +242,7 @@ impl SpeechDetector {
         let score = self.model.predict(&self.samples[..]).as_f32();
         self.confidence.rotate_right(1);
         self.confidence[0] = score;
-        let threshold = if checking { 0.70 } else { POSSIBLE_VOICE };
-        let correlated = score >= threshold && self.has_correlated_slopes(checking);
+        let correlated = score >= POSSIBLE_VOICE && self.has_correlated_slopes(checking, score);
         if correlated {
             self.since_correlated = 0;
         } else {
@@ -264,7 +264,7 @@ impl SpeechDetector {
     // tend to oppose each other. After pausing for a word, also check short
     // lags (up to 0.5 ms) for a trailing fricative. Gain and DC offset do not
     // set the threshold. The extra comparisons run only during the echo check.
-    fn has_correlated_slopes(&self, checking: bool) -> bool {
+    fn has_correlated_slopes(&self, checking_echo: bool, voice_score: f32) -> bool {
         let mut slopes = Zeroizing::new([0.0; FRAME_SIZE - 1]);
         for (slope, &[a, b]) in slopes.iter_mut().zip(self.samples.array_windows::<2>()) {
             *slope = f32::from(b) - f32::from(a);
@@ -276,14 +276,18 @@ impl SpeechDetector {
                 .map(|(&x, &y)| x * y)
                 .sum::<f32>()
         };
-        if correlation(1) > 0.0 {
-            return true;
+        let adjacent = correlation(1);
+        if !checking_echo {
+            return adjacent > 0.0;
         }
-        if !checking {
-            return false;
+        let energy = correlation(0);
+        // A short word can be fading by the time the speaker tail clears.
+        // Accept weaker voice evidence only for strongly correlated slopes.
+        // The full decay interval and the count of fresh windows still apply.
+        if voice_score < FRESH_VOICE {
+            return adjacent > energy * STRONG_ADJACENT_CORRELATION;
         }
-        let minimum = correlation(0) * 0.35;
-        (2..=8).any(|lag| correlation(lag) > minimum)
+        adjacent > 0.0 || (2..=8).any(|lag| correlation(lag) > energy * 0.35)
     }
 
     fn observe_pause(&mut self, score: f32) {

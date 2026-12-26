@@ -29,7 +29,6 @@ export function ChatView() {
   const hydrated = useHomieStore((s) => s.hydrated);
   const panelFrontmost = useHomieStore((s) => s.panelFrontmost);
   const connection = useHomieStore((s) => s.machine.connection);
-  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
   const session = useHomieStore((s) => s.machine.session);
   const editor = useRef<ReplyEditor>(null);
   const destination = useMemo(() => ({ thread: 'main', editor }), []);
@@ -50,16 +49,6 @@ export function ChatView() {
   const [matches, setMatches] = useState<ChatMessage[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [replyTarget, setReplyTarget] = useState<ChatReplyTarget | null>(null);
-
-  // Clear search and draft reply target whenever the active O-Machine switches.
-  useEffect(() => {
-    void activeMachine;
-    setSearchOpen(false);
-    setQuery('');
-    setMatches(null);
-    setReplyTarget(null);
-    setLibraryOpen(false);
-  }, [activeMachine]);
 
   useEffect(() => {
     if (!canBrowse) setLibraryOpen(false);
@@ -100,7 +89,9 @@ export function ChatView() {
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [searchOpen, libraryOpen]);
 
-  const handleClearReply = useCallback(() => setReplyTarget(null), []);
+  const handleClearReply = useCallback(() => {
+    setReplyTarget((current) => (current === replyTarget ? null : current));
+  }, [replyTarget]);
 
   async function handleSearch(ev: FormEvent) {
     ev.preventDefault();

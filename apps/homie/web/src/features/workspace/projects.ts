@@ -3,6 +3,7 @@ import { create } from 'zustand';
 import { homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
 import { fileBasename } from '@/design/format';
+import { matchesInterfacePrefix, WORKSPACE_INTERFACE } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
 
 export interface WorkspaceNodeInfo {
@@ -270,7 +271,9 @@ export function useWorkspaceProjects(): {
   const fetchForNodes = useWorkspaceProjectsStore((s) => s.fetchForNodes);
 
   const nodes = useMemo<WorkspaceNodeInfo[]>(() => {
-    const wsServices = controlServices.filter((svc) => svc.interface === 'workspace@1.0');
+    const wsServices = controlServices.filter((svc) =>
+      matchesInterfacePrefix(svc.interface, WORKSPACE_INTERFACE),
+    );
     const mapped = wsServices.map((svc) => {
       const isLocal = localExtId !== null && svc.namespace === localExtId;
       return {
@@ -290,17 +293,6 @@ export function useWorkspaceProjects(): {
     [activeMachine, nodes],
   );
 
-  const signalPrefixes = useMemo(() => {
-    const prefixes = new Set<string>(['workspace.']);
-    for (const node of nodes) {
-      prefixes.add(`${node.namespace}.`);
-    }
-    if (localExtId) {
-      prefixes.add(`${localExtId}.`);
-    }
-    return Array.from(prefixes);
-  }, [localExtId, nodes]);
-
   const refresh = useCallback(async () => {
     await fetchForNodes(scopeKey, nodes);
   }, [fetchForNodes, nodes, scopeKey]);
@@ -311,9 +303,12 @@ export function useWorkspaceProjects(): {
     }
   }, [fetchForNodes, lastScopeKey, nodes, scopeKey]);
 
-  useExtensionSignalRefresh(signalPrefixes, () => {
-    void fetchForNodes(scopeKey, nodes);
-  });
+  useExtensionSignalRefresh(
+    nodes.map((node) => node.namespace),
+    () => {
+      void fetchForNodes(scopeKey, nodes);
+    },
+  );
 
   return { nodes, projects, loading, refresh };
 }

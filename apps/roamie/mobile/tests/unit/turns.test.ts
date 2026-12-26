@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Turn } from '../../src/bridge/types';
-import { placeTurns } from '../../src/features/chat/timeline/turns';
+import { placeTurns, replyProgress } from '../../src/features/chat/timeline/turns';
 
 const first = '9007199254740992';
 const next = '9007199254740993';
@@ -40,4 +40,14 @@ test('a trimmed turn remains available in Activity without borrowing an unrelate
     cancellable_turn_ids: [],
   });
   assert.equal(restored.anchor, first);
+});
+
+test('reply summaries never invent step names or claim a completed reply', () => {
+  assert.equal(replyProgress({ ...shared, steps: ['running'] }), 'sharedTurn');
+  const local: Turn = { ...shared, has_other_triggers: false, steps: ['succeeded'] };
+  assert.equal(replyProgress(local), 'preparingReply');
+  assert.equal(replyProgress({ ...local, steps: ['running', 'staged'] }), 'workingOnReply');
+  assert.equal(replyProgress({ ...local, steps: ['staged'] }), 'staged');
+  assert.equal(replyProgress({ ...local, steps_truncated: true }), 'workingOnReply');
+  assert.equal(replyProgress({ ...local, failed: true }), 'failed');
 });

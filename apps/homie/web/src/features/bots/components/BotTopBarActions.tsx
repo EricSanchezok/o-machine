@@ -1,5 +1,5 @@
 import type { BotProjectRef } from '@/bridge/generated';
-import { useHomieStore } from '@/bridge/store';
+import { selectBots, useHomieStore } from '@/bridge/store';
 import { ConfigIcon, FolderIcon } from '@/design/icons';
 import { IconButton } from '@/design/primitives';
 import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
@@ -25,7 +25,7 @@ function resolveProjectPillLabel(
  */
 export function BotTopBarTitle() {
   const botThread = useHomieStore((s) => s.botThread);
-  const bots = useHomieStore((s) => s.bots.bots);
+  const bots = useHomieStore(selectBots);
   const mode = useBotWorkspaceStore((s) => s.mode);
   const selectedBotId = useBotWorkspaceStore((s) => s.selectedBotId);
   const draftProject = useBotWorkspaceStore((s) => s.draftProject);

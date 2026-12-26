@@ -5,7 +5,8 @@ import { BoopFaceAvatar, isBoopFaceAntennaHit } from '@/avatar/boopface/BoopFace
 import type { AvatarVisualIntent } from '@/avatar/types';
 import { HOMIE_EVENTS, homieBridge, isTauriRuntime } from '@/bridge/client';
 import type { PetDockSide, PetDragFeedback } from '@/bridge/generated';
-import { useHomieStore, useHomieSurfaceSync } from '@/bridge/store';
+import { useHomieStore } from '@/bridge/store';
+import { useHomieSurfaceSync } from '@/bridge/useHomieSurfaceSync';
 import { bindWindowDragSurface } from '@/bridge/windowDrag';
 import { cn } from '@/design/cn';
 import { IconContext } from '@/design/icons';

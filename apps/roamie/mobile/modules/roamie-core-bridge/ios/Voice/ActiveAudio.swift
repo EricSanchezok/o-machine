@@ -21,17 +21,21 @@ final class HandsFreeCall {
     var observation: CaptureObservation?
     var recognitionOperation: String?
     var recognitionTask: Task<Void, Never>?
+    let playback = CallPlayback()
+    let diagnostics: CallDiagnostics
     var playbackOperation: String?
     var playbackTask: Task<Void, Never>?
     var playing = false
     var silenced = false
 
-    init(session: SessionHandle, captureOperation: String) {
+    init(session: SessionHandle, captureOperation: String, diagnostics: CallDiagnostics) {
         self.session = session
+        self.diagnostics = diagnostics
         self.captureOperation = captureOperation
     }
 
     func cancelPlayback() {
+        playback.finish()
         playbackTask?.cancel()
         playbackTask = nil
         playbackOperation = nil
@@ -82,11 +86,9 @@ final class ManualPlayback {
     var task: Task<Void, Never>?
     var silenced = false
 
-    init(session: SessionHandle, operation: String, playing: Bool = false, task: Task<Void, Never>? = nil) {
+    init(session: SessionHandle, operation: String) {
         self.session = session
         self.operation = operation
-        self.playing = playing
-        self.task = task
     }
 
     func cancelAll() {

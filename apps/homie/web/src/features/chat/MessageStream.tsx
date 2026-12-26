@@ -14,7 +14,7 @@ import {
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
 import type { ChatDeliveryState, ChatMessage, ChatMessageRole, ChatPart } from '@/bridge/generated';
-import { useHomieStore } from '@/bridge/store';
+import { selectActiveMachineName, useHomieStore } from '@/bridge/store';
 import { useCopyFeedback } from '@/design/clipboard';
 import { cn } from '@/design/cn';
 import {
@@ -497,7 +497,9 @@ function MessageItem({
         {message.delivery.state === 'failed' ? (
           <div className="inline-flex max-w-[80%] items-center gap-1 pr-1 text-2xs text-err">
             <WarningIcon className="h-3 w-3 shrink-0" />
-            <span className="truncate">{message.delivery.message}</span>
+            <span className="truncate">
+              {formatBridgeError(message.delivery.message, '这条消息没能发出，请检查连接。')}
+            </span>
           </div>
         ) : null}
       </motion.div>
@@ -622,7 +624,7 @@ export interface MessageStreamProps {
 export function MessageStream({ onReply, ref }: MessageStreamProps) {
   const hydrated = useHomieStore((s) => s.hydrated);
   const panelFrontmost = useHomieStore((s) => s.panelFrontmost);
-  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
+  const activeMachineName = useHomieStore(selectActiveMachineName);
   const messages = useHomieStore((s) => s.chat.messages);
   const activity = useHomieStore((s) => s.chat.activity);
   const hasMoreHistory = useHomieStore((s) => s.chat.hasMoreHistory);
@@ -634,7 +636,7 @@ export function MessageStream({ onReply, ref }: MessageStreamProps) {
   const nearBottomRef = useRef(true);
   const loadingOlderRef = useRef(false);
   const pendingPrependHeightRef = useRef<number | null>(null);
-  const prevMachineRef = useRef(activeMachine);
+  const prevMachineRef = useRef(activeMachineName);
   const settledIdsRef = useRef<Set<string>>(new Set());
   const wasLiveVisibleRef = useRef(false);
   const highlightTimerRef = useRef<number | null>(null);
@@ -652,8 +654,8 @@ export function MessageStream({ onReply, ref }: MessageStreamProps) {
   }, [messages]);
 
   const liveVisible = hydrated && panelFrontmost;
-  if (prevMachineRef.current !== activeMachine) {
-    prevMachineRef.current = activeMachine;
+  if (prevMachineRef.current !== activeMachineName) {
+    prevMachineRef.current = activeMachineName;
     settledIdsRef.current = new Set(messages.map((m) => m.id));
     nearBottomRef.current = true;
     pendingPrependHeightRef.current = null;
@@ -739,7 +741,14 @@ export function MessageStream({ onReply, ref }: MessageStreamProps) {
     if (nearBottomRef.current) {
       scrollToBottom(false);
     }
-  }, [activeMachine, firstMsgId, latestMsgId, showTypingDots, activity.lastError, scrollToBottom]);
+  }, [
+    activeMachineName,
+    firstMsgId,
+    latestMsgId,
+    showTypingDots,
+    activity.lastError,
+    scrollToBottom,
+  ]);
 
   const handleScroll = useCallback(() => {
     const el = viewportRef.current;
@@ -836,7 +845,7 @@ export function MessageStream({ onReply, ref }: MessageStreamProps) {
         {activity.lastError ? (
           <p className="mt-3 inline-flex items-center gap-1.5 rounded-sm bg-err-wash px-3 py-1.5 text-xs text-err">
             <WarningIcon className="h-3.5 w-3.5 shrink-0" />
-            <span>{activity.lastError}</span>
+            <span>{formatBridgeError(activity.lastError, '暂时无法回复，请稍后再试。')}</span>
           </p>
         ) : null}
       </ScrollArea>

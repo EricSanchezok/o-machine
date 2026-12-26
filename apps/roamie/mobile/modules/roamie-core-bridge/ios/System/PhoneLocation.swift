@@ -474,6 +474,16 @@ private final class ObserverBox {
 
 @MainActor
 final class PhoneLocation: LocationSensor {
+    // Reading system authorization must never start a sensor, a watch or a permission request.
+    static func permissionStatus() -> String {
+        switch CoreLocationBackend().permission {
+        case .undetermined: return "undetermined"
+        case .denied: return "denied"
+        case .approximate: return "approximate"
+        case .precise: return "precise"
+        }
+    }
+
     var onPromptStateChanged: (@MainActor (Bool) -> Void)?
 
     func waitInteractive() async -> Bool {

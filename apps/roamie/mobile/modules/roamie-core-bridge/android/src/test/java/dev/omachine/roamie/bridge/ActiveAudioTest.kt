@@ -13,14 +13,33 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Job
 
 class ActiveAudioTest {
+    @Test fun onlyTheOwningPairingCanShareBoundedAnonymousCallEvents() {
+        val diagnostics = CallDiagnostics()
+        diagnostics.record(CallDiagnostics.Event.START)
+        assertEquals("", diagnostics.summary("private-pairing"))
+        diagnostics.bindToPairing("private-pairing")
+        assertFailsWith<IllegalStateException> { diagnostics.bindToPairing("different") }
+        repeat(50) {
+            diagnostics.record(CallDiagnostics.Event.PAUSED)
+            diagnostics.record(CallDiagnostics.Event.RESUMED)
+        }
+        diagnostics.record(CallDiagnostics.Event.OUTPUT, "private-port")
+        repeat(2) { diagnostics.record(CallDiagnostics.Event.OUTPUT, "speaker") }
+        assertEquals("", diagnostics.summary("different"))
+        val report = diagnostics.summary("private-pairing").trim().lines()
+        assertEquals(65, report.size)
+        assertTrue(report.drop(1).all { it.matches(Regex("[0-9]+ (paused|resumed|output (unknown|speaker))")) })
+        assertTrue(report[63].endsWith("output unknown"))
+        assertTrue(report.last().endsWith("output speaker"))
+    }
+
     @Test fun stoppingPlaybackRetainsCallAndSeparateRecognitionSlot() {
-        val call = ActiveAudio.HandsFreeCall("session", "microphone")
+        val call = ActiveAudio.HandsFreeCall("session", "microphone", CallDiagnostics())
         val recognitionJob = Job()
         val playbackJob = Job()
         call.recognitionOperation = "rec-1"
@@ -42,8 +61,8 @@ class ActiveAudioTest {
         recognitionJob.cancel()
     }
 
-    @Test fun stopCaptureDetachesActivePlaybackIntoManualPlayback() {
-        val call = ActiveAudio.HandsFreeCall("session", "microphone")
+    @Test fun retiringTheCallCancelsBothNetworkOperations() {
+        val call = ActiveAudio.HandsFreeCall("session", "microphone", CallDiagnostics())
         val recognitionJob = Job()
         val playbackJob = Job()
         call.recognitionOperation = "rec-1"
@@ -52,14 +71,14 @@ class ActiveAudioTest {
         call.playbackJob = playbackJob
         call.playing = true
 
-        val detached = call.detachToManualPlayback()
-        assertNotNull(detached)
-        assertEquals("reply-1", detached.operation)
-        assertTrue(detached.playing)
-        assertFalse(playbackJob.isCancelled)
+        call.silence()
+        call.closeHardware()
+        assertTrue(call.silenced)
+        assertFalse(call.playing)
+        assertTrue(playbackJob.isCancelled)
         assertTrue(recognitionJob.isCancelled)
         assertNull(call.playbackOperation)
-        playbackJob.cancel()
+        assertNull(call.recognitionOperation)
     }
 
     @Test fun guardedCaptureNeverInvokesFramesAfterCloseUnderConcurrentReader() {

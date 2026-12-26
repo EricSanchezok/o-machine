@@ -191,7 +191,7 @@ test('group only adjacent known calls without losing partial failure or result o
     active: false,
     failures: 1,
   });
-  assert.equal(stepLabel(action('ext_custom__read_blob'), en), 'ext_custom__read_blob');
+  assert.equal(stepLabel(action('ext_custom__read_blob'), en), en('unnamedStep'));
   assert.equal(
     processSummary(process(...steps, action('read_blob', 'running')), zh).label,
     zh('stepReadFile'),

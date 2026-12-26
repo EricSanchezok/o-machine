@@ -93,15 +93,7 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-export function formatBridgeError(err: unknown): string {
-  if (typeof err === 'string') return err;
-  if (err instanceof Error) return err.message;
-  if (err && typeof err === 'object' && 'message' in err) {
-    const msg = (err as { message?: unknown }).message;
-    if (typeof msg === 'string' && msg.trim().length > 0) return msg;
-  }
-  return '操作失败';
-}
+export { formatBridgeError } from '@/bridge/errors';
 
 let browserSettings: SettingsSnapshot = {
   ...DEFAULT_SETTINGS,

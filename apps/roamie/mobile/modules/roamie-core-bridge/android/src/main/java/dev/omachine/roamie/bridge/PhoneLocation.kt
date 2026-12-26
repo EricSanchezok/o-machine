@@ -82,7 +82,7 @@ internal class PhoneLocation(
         }
     }
 
-    private fun permission(): LocationPermission = when {
+    fun permission(): LocationPermission = when {
         context.checkSelfPermission(ACCESS_FINE_LOCATION) == PERMISSION_GRANTED -> {
             clearDeniedPreference()
             LocationPermission.PRECISE

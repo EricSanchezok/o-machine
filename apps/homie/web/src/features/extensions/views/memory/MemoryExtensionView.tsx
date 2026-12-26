@@ -22,8 +22,8 @@ import {
 } from '@/design/primitives';
 import { ExtensionExportDialog } from '@/features/extensions/components/ExtensionExportDialog';
 import { ExtensionPageShell } from '@/features/extensions/components/ExtensionPageShell';
+import type { ExtensionViewProps } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
 import { MemoryAclDialog } from '@/features/extensions/views/memory/MemoryAclDialog';
 import { MemoryBrowseTab } from '@/features/extensions/views/memory/MemoryBrowseTab';
 import { MemoryGraphTab } from '@/features/extensions/views/memory/MemoryGraphTab';
@@ -46,9 +46,10 @@ type MemoryTabId = 'browse' | 'models' | 'graph';
  * while tucking low-frequency actions (`+ 记住`, `整理`, `配置`, `分身权限`, `导出 Markdown`) into
  * the unified `ExtensionPageShell` toolbar and modals.
  */
-export default function MemoryExtensionView({ extension, services }: ExtensionViewProps) {
-  const primaryNamespace = services[0]?.namespace ?? null;
-
+export default function MemoryExtensionView({
+  extension,
+  namespace: primaryNamespace,
+}: ExtensionViewProps) {
   const [tab, setTab] = useState<MemoryTabId>('browse');
   const [status, setStatus] = useState<MemoryStatusReport | null>(null);
   const [banks, setBanks] = useState<BankSummary[]>([]);
@@ -111,7 +112,7 @@ export default function MemoryExtensionView({ extension, services }: ExtensionVi
     setRefreshTick((t) => t + 1);
   }, [loadSummary]);
 
-  useExtensionSignalRefresh('memory.', triggerFullRefresh);
+  useExtensionSignalRefresh(primaryNamespace, triggerFullRefresh);
 
   async function handleDream(forceCompile = false) {
     if (!primaryNamespace || dreaming) return;

@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
-import { useHomieStore } from '@/bridge/store';
 import { EmbodiedIcon, ModelsIcon, PlusIcon, PulseIcon, StopIcon } from '@/design/icons';
-import { Button, EmptyState, SegmentedTabs, Select, type SelectOption } from '@/design/primitives';
+import { Button, EmptyState, SegmentedTabs } from '@/design/primitives';
 import { ExtensionPageShell } from '@/features/extensions/components/ExtensionPageShell';
+import type { ExtensionViewProps } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/ExtensionViewHost';
 import { EmbodiedBodiesTab } from '@/features/extensions/views/embodied/EmbodiedBodiesTab';
 import { EmbodiedBodyDialog } from '@/features/extensions/views/embodied/EmbodiedBodyDialog';
 import {
@@ -27,6 +26,7 @@ import {
   type EmbodiedStatusReport,
   isBodyActive,
   isBodyAttentionNeeded,
+  resolveBodyDisplayName,
   type SessionEmergencyStopResponse,
 } from '@/features/extensions/views/embodied/types';
 
@@ -37,26 +37,10 @@ type EmbodiedTabId = 'bodies' | 'cerebellums' | 'trace';
  * Keeps the viewport calm across three focused tabs (`身体` · `小脑` · `决策流`) with zero
  * duplicate controls, live Signal-driven updates, and on-demand visual sensory capture.
  */
-export default function EmbodiedExtensionView({ extension, services }: ExtensionViewProps) {
-  const allExtensions = useHomieStore((s) => s.extensions.extensions);
-  const latestSignal = useHomieStore((s) => {
-    const list = s.extensions.recentSignals;
-    return list.length > 0 ? list[list.length - 1] : null;
-  });
-
-  const [selectedNamespace, setSelectedNamespace] = useState<string>(services[0]?.namespace ?? '');
-  const activeNamespace = useMemo(() => {
-    if (services.some((s) => s.namespace === selectedNamespace)) return selectedNamespace;
-    return services[0]?.namespace ?? null;
-  }, [selectedNamespace, services]);
-
-  const activeExtension = useMemo(() => {
-    if (!activeNamespace) return extension;
-    return (
-      allExtensions.find((ext) => ext.controlNamespaces.includes(activeNamespace)) ?? extension
-    );
-  }, [activeNamespace, allExtensions, extension]);
-
+export default function EmbodiedExtensionView({
+  extension,
+  namespace: activeNamespace,
+}: ExtensionViewProps) {
   const [tab, setTab] = useState<EmbodiedTabId>('bodies');
   const [status, setStatus] = useState<EmbodiedStatusReport | null>(null);
   const [bodies, setBodies] = useState<BodySummary[]>([]);
@@ -85,7 +69,6 @@ export default function EmbodiedExtensionView({ extension, services }: Extension
   const reqIdRef = useRef(0);
   const autoSenseSeqRef = useRef(0);
   const catalogLoadedNsRef = useRef<string | null>(null);
-  const lastEmergencySigRef = useRef<string | null>(latestSignal?.id ?? null);
 
   const loadSnapshot = useCallback(
     async (silent = false) => {
@@ -152,39 +135,30 @@ export default function EmbodiedExtensionView({ extension, services }: Extension
     setRefreshTick((t) => t + 1);
   }, [loadSnapshot]);
 
-  useExtensionSignalRefresh(activeNamespace ? `${activeNamespace}.` : '', triggerSilentRefresh);
+  useExtensionSignalRefresh(activeNamespace, triggerSilentRefresh);
 
-  // Surface live emergency signal toast immediately while viewing the Embodied panel
-  useEffect(() => {
-    if (!activeNamespace || !latestSignal || latestSignal.id === lastEmergencySigRef.current) {
-      return;
-    }
-    lastEmergencySigRef.current = latestSignal.id;
-    if (latestSignal.name !== `${activeNamespace}.session.emergency`) return;
-    try {
-      const parsed = JSON.parse(latestSignal.payloadJson) as {
-        body_id?: string;
-        reason?: string;
-      };
-      const label = parsed.body_id ?? '具身身体';
-      toast.warning(parsed.reason ? `${label} 触发急停：${parsed.reason}` : `${label} 触发急停`);
-    } catch {
-      toast.warning('具身会话触发急停');
-    }
-  }, [activeNamespace, latestSignal]);
+  useExtensionSignalRefresh(
+    activeNamespace,
+    (signal) => {
+      if (signal.name !== `${activeNamespace}.session.emergency`) return;
+      try {
+        const parsed = JSON.parse(signal.payloadJson) as {
+          body_id?: string;
+          reason?: string;
+        };
+        const body = bodies.find((entry) => entry.spec.id === parsed.body_id);
+        const label = body ? resolveBodyDisplayName(body) : (parsed.body_id ?? '具身设备');
+        toast.warning(parsed.reason ? `${label} 触发急停：${parsed.reason}` : `${label} 触发急停`);
+      } catch {
+        toast.warning('具身会话触发急停');
+      }
+    },
+    0,
+  );
 
   const activeBodiesCount = useMemo(() => bodies.filter(isBodyActive).length, [bodies]);
   const hasBodyAttention = useMemo(() => bodies.some(isBodyAttentionNeeded), [bodies]);
   const hasCircuitOpen = useMemo(() => cerebellums.some((c) => c.circuit_open), [cerebellums]);
-
-  const instanceOptions = useMemo<SelectOption[]>(
-    () =>
-      services.map((svc) => ({
-        value: svc.namespace,
-        label: svc.namespace,
-      })),
-    [services],
-  );
 
   async function handleEmergencyStopAll() {
     if (!activeNamespace || emergencyAllBusy) return;
@@ -225,7 +199,7 @@ export default function EmbodiedExtensionView({ extension, services }: Extension
 
   if (!activeNamespace) {
     return (
-      <ExtensionPageShell extension={activeExtension}>
+      <ExtensionPageShell extension={extension}>
         <div className="homie-row-luminous rounded-lg">
           <EmptyState
             icon={<EmbodiedIcon className="h-7 w-7" />}
@@ -239,7 +213,7 @@ export default function EmbodiedExtensionView({ extension, services }: Extension
 
   return (
     <ExtensionPageShell
-      extension={activeExtension}
+      extension={extension}
       toolbarLeft={
         <div className="flex flex-wrap items-center gap-2">
           <SegmentedTabs
@@ -269,15 +243,6 @@ export default function EmbodiedExtensionView({ extension, services }: Extension
               },
             ]}
           />
-          {services.length > 1 ? (
-            <Select
-              value={activeNamespace}
-              onValueChange={setSelectedNamespace}
-              options={instanceOptions}
-              label="切换具身实例"
-              className="w-[144px]"
-            />
-          ) : null}
         </div>
       }
       toolbarActions={

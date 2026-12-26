@@ -43,6 +43,21 @@ object NotificationTransports {
     fun distributors(context: Context): List<String> =
         UnifiedPush.getDistributors(context).filter { it != context.packageName }
 
+    /** Local display labels only. Package IDs remain the consent and routing keys. */
+    fun distributorNames(context: Context, distributors: List<String>): Map<String, String> {
+        val packages = context.packageManager
+        return distributors.mapNotNull { id ->
+            val label = runCatching {
+                packages.getApplicationInfo(id, 0).loadLabel(packages).toString().trim()
+            }.getOrNull() ?: return@mapNotNull null
+            if (label == id || label.length !in 1..80 ||
+                label.any { it.isISOControl() || it.category == CharCategory.FORMAT ||
+                    it.category == CharCategory.LINE_SEPARATOR || it.category == CharCategory.PARAGRAPH_SEPARATOR }
+            ) return@mapNotNull null
+            id to label
+        }.toMap()
+    }
+
     /** Call only after the user has selected a transport and granted notifications. */
     fun register(context: Context, provider: String, instance: String, distributor: String?): Boolean {
         if (provider == UNIFIED) {

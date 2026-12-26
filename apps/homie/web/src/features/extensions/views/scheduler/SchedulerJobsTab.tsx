@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
-import { useHomieStore } from '@/bridge/store';
+import { selectBots, useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import {
   CloseIcon,
@@ -66,7 +66,7 @@ export function SchedulerJobsTab({
   onMutated,
   onJobsLoaded,
 }: SchedulerJobsTabProps) {
-  const bots = useHomieStore((s) => s.bots.bots);
+  const bots = useHomieStore(selectBots);
   const botNames = useMemo(() => new Map(bots.map((b) => [b.id, b.name || b.id])), [bots]);
 
   const [filter, setFilter] = useState<UiStatusFilter>('active_or_paused');

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { toast } from 'sonner';
-import { formatBridgeError, homieBridge } from '@/bridge/client';
-import { useHomieStore } from '@/bridge/store';
+import { formatBridgeError } from '@/bridge/client';
+import { selectBots, useHomieStore } from '@/bridge/store';
 import { BotsIcon, FolderIcon } from '@/design/icons';
 import { AnswerDestination, type ReplyEditor } from '@/features/answers/MessageAnswer';
 import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
@@ -20,9 +20,8 @@ export function BotsView() {
   const editor = useRef<ReplyEditor>(null);
   const connection = useHomieStore((s) => s.machine.connection);
   const hydrated = useHomieStore((s) => s.hydrated);
-  const bots = useHomieStore((s) => s.bots.bots);
+  const bots = useHomieStore(selectBots);
   const botsHydrated = useHomieStore((s) => s.botsHydrated);
-  const controlServices = useHomieStore((s) => s.extensions.controlServices);
   const botThread = useHomieStore((s) => s.botThread);
   const openBot = useHomieStore((s) => s.openBot);
   const refreshOracle = useHomieStore((s) => s.refreshOracle);
@@ -35,45 +34,18 @@ export function BotsView() {
   const projectDialogOpen = useBotWorkspaceStore((s) => s.projectDialogOpen);
   const projectDialogRemoteOnly = useBotWorkspaceStore((s) => s.projectDialogRemoteOnly);
   const editingProject = useBotWorkspaceStore((s) => s.editingProject);
-  const capabilityGroups = useBotWorkspaceStore((s) => s.capabilityGroups);
   const selectBot = useBotWorkspaceStore((s) => s.selectBot);
   const startDraft = useBotWorkspaceStore((s) => s.startDraft);
   const setDraftProject = useBotWorkspaceStore((s) => s.setDraftProject);
   const setConfigSheetOpen = useBotWorkspaceStore((s) => s.setConfigSheetOpen);
   const closeProjectDialog = useBotWorkspaceStore((s) => s.closeProjectDialog);
-  const setCapabilityGroups = useBotWorkspaceStore((s) => s.setCapabilityGroups);
 
   const { nodes, projects, refresh: refreshProjects } = useWorkspaceProjects();
   const initializedRef = useRef(false);
 
-  const controlServicesKey = useMemo(
-    () => controlServices.map((svc) => `${svc.namespace}:${svc.interface ?? ''}`).join('\0'),
-    [controlServices],
-  );
-
-  const refreshCapabilityGroups = useCallback(() => {
-    if (connection !== 'connected') return;
-    void homieBridge
-      .listBotCapabilityGroups()
-      .then((groups) => setCapabilityGroups(groups))
-      .catch(() => {});
-  }, [connection, setCapabilityGroups]);
-
-  // Hydrate Oracle model metadata & Bot-delegatable capability groups when connected or when
-  // online extension control services change.
   useEffect(() => {
-    if (connection !== 'connected') return;
-    void controlServicesKey;
-    void refreshOracle().catch(() => {});
-    refreshCapabilityGroups();
-  }, [connection, controlServicesKey, refreshCapabilityGroups, refreshOracle]);
-
-  // Refresh live capability groups whenever the operator opens BotConfigSheet.
-  useEffect(() => {
-    if (configSheetOpen) {
-      refreshCapabilityGroups();
-    }
-  }, [configSheetOpen, refreshCapabilityGroups]);
+    if (connection === 'connected') void refreshOracle().catch(() => {});
+  }, [connection, refreshOracle]);
 
   // Auto-land on the last viewed active Bot, top active Bot, or clean unbound blank draft
   // strictly after roster hydration completes so slow cold starts don't snap to a blank draft.
@@ -186,6 +158,7 @@ export function BotsView() {
       )}
 
       <BotComposer
+        key={mode === 'draft' ? 'draft' : `bot:${selectedBotId}`}
         ref={editor}
         isDraft={mode === 'draft'}
         detail={mode === 'draft' ? null : (activeThread?.detail ?? null)}
@@ -199,7 +172,6 @@ export function BotsView() {
         detail={activeThread?.detail ?? null}
         nodes={nodes}
         projects={projects}
-        capabilityGroups={capabilityGroups}
         onArchived={(archivedId) => {
           const nextBot = bots.find((b) => b.id !== archivedId);
           if (nextBot) {

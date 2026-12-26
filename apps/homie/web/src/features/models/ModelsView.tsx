@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { formatBridgeError, HOMIE_EVENTS, homieBridge } from '@/bridge/client';
+import { formatBridgeError, homieBridge } from '@/bridge/client';
 import type { OracleProviderItem, OracleRouteItem, OracleSnapshot } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
@@ -40,8 +40,12 @@ interface OracleConfirmTarget {
 
 export default function ModelsView() {
   const connection = useHomieStore((s) => s.machine.connection);
-  const activeMachine = useHomieStore((s) => s.machine.activeMachine);
-  const [snapshot, setSnapshot] = useState<OracleSnapshot | null>(null);
+  const machine = useHomieStore((s) => s.machine);
+  const activeMachine = machine.activeMachine;
+  const snapshot = useHomieStore((s) => s.oracle);
+  const refreshOracle = useHomieStore((s) => s.refreshOracle);
+  const applyOracle = useHomieStore((s) => s.applyOracle);
+  const saveSnapshot = (oracle: OracleSnapshot) => applyOracle(machine, oracle);
   const [loading, setLoading] = useState(false);
   const [patchingSlot, setPatchingSlot] = useState<SlotRole | null>(null);
   const [probingTarget, setProbingTarget] = useState<string | null>(null);
@@ -60,15 +64,12 @@ export default function ModelsView() {
   const loadSnapshot = useCallback(async () => {
     const reqId = ++reqIdRef.current;
     if (connection !== 'connected' || !activeMachine) {
-      setSnapshot(null);
       setLoading(false);
       return;
     }
     setLoading(true);
     try {
-      const data = await homieBridge.getOracleSnapshot();
-      if (reqId !== reqIdRef.current) return;
-      setSnapshot(data);
+      await refreshOracle();
     } catch (err) {
       if (reqId === reqIdRef.current) {
         toast.error(formatBridgeError(err));
@@ -78,7 +79,7 @@ export default function ModelsView() {
         setLoading(false);
       }
     }
-  }, [activeMachine, connection]);
+  }, [activeMachine, connection, refreshOracle]);
 
   useEffect(() => {
     void loadSnapshot();
@@ -87,28 +88,7 @@ export default function ModelsView() {
     };
   }, [loadSnapshot]);
 
-  useEffect(() => {
-    if (connection !== 'connected') return;
-    let active = true;
-    let unlisten: (() => void) | null = null;
-    void homieBridge
-      .onEvent<OracleSnapshot>(HOMIE_EVENTS.ORACLE_CHANGED, (next) => {
-        if (active) setSnapshot(next);
-      })
-      .then((fn) => {
-        if (active) {
-          unlisten = fn;
-        } else {
-          fn();
-        }
-      });
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [connection]);
-
-  const usage = useMemo(() => (snapshot ? computeOracleUsage(snapshot) : null), [snapshot]);
+  const usage = useMemo(() => computeOracleUsage(snapshot), [snapshot]);
 
   async function handleSelectSlotModel(role: SlotRole, next: string | null) {
     setPatchingSlot(role);
@@ -122,32 +102,26 @@ export default function ModelsView() {
     // If switching a slot onto a model that explicitly does not support reasoning while a
     // non-`off` reasoning effort is stored on that slot, clear the effort atomically so `oms`
     // accepts the config patch cleanly.
-    let shouldClearEffort = false;
-    if (snapshot) {
-      const nextDefaults = {
-        ...snapshot.defaults,
-        defaultModel: role === 'default' && next ? next : snapshot.defaults.defaultModel,
-        botModel: role === 'bot' ? next : snapshot.defaults.botModel,
-        utilityModel: role === 'utility' ? next : snapshot.defaults.utilityModel,
-        arbiterModel: role === 'arbiter' ? next : snapshot.defaults.arbiterModel,
-      };
-      const projected = computeOracleUsage({ ...snapshot, defaults: nextDefaults });
-      const currentEffort =
-        role === 'default'
-          ? snapshot.defaults.defaultReasoningEffort
-          : role === 'bot'
-            ? snapshot.defaults.botReasoningEffort
-            : role === 'utility'
-              ? snapshot.defaults.utilityReasoningEffort
-              : snapshot.defaults.arbiterReasoningEffort;
-      if (
-        projected.slots[role].supportsReasoning === false &&
-        currentEffort !== null &&
-        currentEffort !== 'off'
-      ) {
-        shouldClearEffort = true;
-      }
-    }
+    const nextDefaults = {
+      ...snapshot.defaults,
+      defaultModel: role === 'default' && next ? next : snapshot.defaults.defaultModel,
+      botModel: role === 'bot' ? next : snapshot.defaults.botModel,
+      utilityModel: role === 'utility' ? next : snapshot.defaults.utilityModel,
+      arbiterModel: role === 'arbiter' ? next : snapshot.defaults.arbiterModel,
+    };
+    const projected = computeOracleUsage({ ...snapshot, defaults: nextDefaults });
+    const currentEffort =
+      role === 'default'
+        ? snapshot.defaults.defaultReasoningEffort
+        : role === 'bot'
+          ? snapshot.defaults.botReasoningEffort
+          : role === 'utility'
+            ? snapshot.defaults.utilityReasoningEffort
+            : snapshot.defaults.arbiterReasoningEffort;
+    const shouldClearEffort =
+      projected.slots[role].supportsReasoning === false &&
+      currentEffort !== null &&
+      currentEffort !== 'off';
     const effortPatch = (target: SlotRole) =>
       role === target && shouldClearEffort
         ? ({ action: 'clear' } as const)
@@ -164,7 +138,7 @@ export default function ModelsView() {
         arbiterModel: modelPatch('arbiter'),
         arbiterReasoningEffort: effortPatch('arbiter'),
       });
-      setSnapshot(updated);
+      saveSnapshot(updated);
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
@@ -189,7 +163,7 @@ export default function ModelsView() {
         arbiterModel: { action: 'unchanged' },
         arbiterReasoningEffort: effortPatch('arbiter'),
       });
-      setSnapshot(updated);
+      saveSnapshot(updated);
     } catch (err) {
       toast.error(formatBridgeError(err));
     } finally {
@@ -234,7 +208,7 @@ export default function ModelsView() {
             : await homieBridge.resetOracleRoute(confirmTarget.id);
         toast.success(`已恢复 ${confirmTarget.id}`);
       }
-      setSnapshot(updated);
+      saveSnapshot(updated);
       setConfirmTarget(null);
     } catch (err) {
       toast.error(formatBridgeError(err));
@@ -258,19 +232,19 @@ export default function ModelsView() {
     );
   }
 
-  const defaults = snapshot?.defaults;
-  const providers = snapshot?.providers ?? [];
-  const routes = snapshot?.routes ?? [];
-  const models = snapshot?.models ?? [];
+  const defaults = snapshot.defaults;
+  const providers = snapshot.providers;
+  const routes = snapshot.routes;
+  const models = snapshot.models;
 
-  const shouldOfferSetDefault = usage?.slots.default.tone !== 'ok';
+  const shouldOfferSetDefault = usage.slots.default.tone !== 'ok';
 
   return (
     <ScrollArea className="h-full" viewportClassName="px-6 py-5">
       <div className="mx-auto max-w-4xl space-y-6 pb-4">
         {/* Tier 1: Default Kernel Model Slots */}
         <SectionGroup title="默认模型">
-          {loading && !snapshot ? (
+          {loading && providers.length === 0 && routes.length === 0 ? (
             <div className="space-y-2 p-4">
               <Skeleton className="h-9" />
               <Skeleton className="h-9" />
@@ -384,7 +358,7 @@ export default function ModelsView() {
             </div>
           }
         >
-          {loading && !snapshot ? (
+          {loading && providers.length === 0 && routes.length === 0 ? (
             <div className="space-y-2 p-4">
               <Skeleton className="h-11" />
             </div>
@@ -398,7 +372,7 @@ export default function ModelsView() {
             </div>
           ) : (
             providers.map((item) => {
-              const state = usage?.providers.get(item.id) ?? {
+              const state = usage.providers.get(item.id) ?? {
                 tone: 'idle' as const,
                 tooltip: '未分配',
                 usedBy: [],
@@ -519,7 +493,7 @@ export default function ModelsView() {
             <div className="px-4 py-3 text-xs text-muted">暂无容灾路由</div>
           ) : (
             routes.map((route) => {
-              const state = usage?.routes.get(route.alias) ?? {
+              const state = usage.routes.get(route.alias) ?? {
                 tone: 'idle' as const,
                 tooltip: '未分配',
                 usedBy: [],
@@ -651,7 +625,7 @@ export default function ModelsView() {
         onOpenChange={setProviderDialogOpen}
         editing={editingProvider}
         offerSetAsDefault={shouldOfferSetDefault}
-        onSaved={setSnapshot}
+        onSaved={saveSnapshot}
       />
 
       <RouteEditorDialog
@@ -659,7 +633,7 @@ export default function ModelsView() {
         onOpenChange={setRouteDialogOpen}
         editing={editingRoute}
         providers={providers}
-        onSaved={setSnapshot}
+        onSaved={saveSnapshot}
       />
 
       <ConfirmDialog

@@ -1,18 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError } from '@/bridge/client';
-import type {
-  BotCapabilityGroupItem,
-  BotDetail,
-  BotProjectRef,
-  OracleReasoningEffort,
-} from '@/bridge/generated';
+import type { BotDetail, BotProjectRef, OracleReasoningEffort } from '@/bridge/generated';
 import { useHomieStore } from '@/bridge/store';
 import { cn } from '@/design/cn';
 import { formatCompactNumber } from '@/design/format';
 import { ArchiveIcon, RefreshIcon } from '@/design/icons';
 import {
-  Badge,
   Button,
   ConfirmDialog,
   Dialog,
@@ -21,9 +15,10 @@ import {
   SectionGroup,
   Select,
   type SelectOption,
-  Switch,
   Textarea,
 } from '@/design/primitives';
+import { type CapabilityEdit, capabilityPatch } from '@/features/bots/capabilities';
+import { BotCapabilities } from '@/features/bots/components/BotCapabilities';
 import { ModelPicker } from '@/features/models/ModelPicker';
 import {
   type EffortSelectValue,
@@ -44,7 +39,6 @@ export interface BotConfigSheetProps {
   detail: BotDetail | null;
   nodes: readonly WorkspaceNodeInfo[];
   projects: readonly WorkspaceProject[];
-  capabilityGroups: readonly BotCapabilityGroupItem[];
   onArchived: (botId: string) => void;
 }
 
@@ -59,29 +53,12 @@ function decodeProjectValue(raw: string): BotProjectRef | null {
   return { node: raw.slice(0, idx), workspaceId: raw.slice(idx + 2) };
 }
 
-function formatGroupDisplayName(group: BotCapabilityGroupItem): string {
-  if (group.interface) {
-    const base = group.interface.split('@')[0];
-    if (base === 'memory') return '记忆库';
-    if (base === 'scheduler') return '定时任务';
-    if (base === 'todo') return '待办清单';
-    if (base === 'workspace') return '工作区';
-  }
-  return group.name.replace(/^ext_/, '');
-}
-
-/**
- * Right-side slide-over sheet (`Dialog variant="sheet"`) for editing one specialist Bot's
- * identity (including manual Utility re-summarization), project binding, capability groups,
- * model/reasoning override, and confirmed archival.
- */
 export function BotConfigSheet({
   open,
   onOpenChange,
   detail,
   nodes,
   projects,
-  capabilityGroups,
   onArchived,
 }: BotConfigSheetProps) {
   const oracle = useHomieStore((s) => s.oracle);
@@ -95,10 +72,7 @@ export function BotConfigSheet({
   const [instructions, setInstructions] = useState('');
   const [instructionsDirty, setInstructionsDirty] = useState(false);
   const [projectValue, setProjectValue] = useState(UNBOUND_PROJECT_VALUE);
-  const [unrestrictedUnbound, setUnrestrictedUnbound] = useState(true);
-  const [selectedNonWsGroups, setSelectedNonWsGroups] = useState<string[]>([]);
-  const [capsDirty, setCapsDirty] = useState(false);
-  const [overrideReadOnlyPolicy, setOverrideReadOnlyPolicy] = useState(false);
+  const [capabilityEdit, setCapabilityEdit] = useState<CapabilityEdit | null>(null);
   const [model, setModel] = useState<string | null>(null);
   const [effort, setEffort] = useState<EffortSelectValue>('auto');
   const [saving, setSaving] = useState(false);
@@ -106,20 +80,7 @@ export function BotConfigSheet({
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [archiving, setArchiving] = useState(false);
 
-  const nonWsGroups = useMemo(
-    () => capabilityGroups.filter((g) => !g.isWorkspace),
-    [capabilityGroups],
-  );
-  const wsGroupNames = useMemo(
-    () => new Set(capabilityGroups.filter((g) => g.isWorkspace).map((g) => g.name)),
-    [capabilityGroups],
-  );
-
   const hydratedBotIdRef = useRef<string | null>(null);
-  const nonWsGroupsRef = useRef(nonWsGroups);
-  nonWsGroupsRef.current = nonWsGroups;
-  const wsGroupNamesRef = useRef(wsGroupNames);
-  wsGroupNamesRef.current = wsGroupNames;
 
   // Hydrate form state strictly on open or Bot identity transition so 30Hz streaming updates
   // never wipe out in-progress operator edits.
@@ -137,20 +98,7 @@ export function BotConfigSheet({
     setInstructions(detail.instructions ?? '');
     setInstructionsDirty(false);
     setProjectValue(encodeProjectValue(detail.project));
-    setCapsDirty(false);
-    setOverrideReadOnlyPolicy(false);
-
-    const scope = detail.mountedScope;
-    if (scope.kind === 'all') {
-      setUnrestrictedUnbound(true);
-      setSelectedNonWsGroups(nonWsGroupsRef.current.map((g) => g.name));
-    } else if (scope.kind === 'allow_list') {
-      setUnrestrictedUnbound(false);
-      setSelectedNonWsGroups(scope.groups.filter((g) => !wsGroupNamesRef.current.has(g)));
-    } else {
-      setUnrestrictedUnbound(true);
-      setSelectedNonWsGroups(nonWsGroupsRef.current.map((g) => g.name));
-    }
+    setCapabilityEdit(null);
     setModel(detail.model);
     setEffort(detail.reasoningEffort ?? 'auto');
     setConfirmArchive(false);
@@ -158,12 +106,6 @@ export function BotConfigSheet({
 
   const isArchived = detail?.status === 'closed';
   const nextProject = useMemo(() => decodeProjectValue(projectValue), [projectValue]);
-
-  const boundWorkspaceGroup = useMemo(() => {
-    if (!nextProject) return null;
-    const owner = `ext:${nextProject.node}`;
-    return capabilityGroups.find((g) => g.isWorkspace && g.owner === owner) ?? null;
-  }, [capabilityGroups, nextProject]);
 
   const projectOptions = useMemo<SelectOption<string>[]>(() => {
     const list: SelectOption<string>[] = [
@@ -193,20 +135,9 @@ export function BotConfigSheet({
   const resolvedModel = useMemo(() => resolveBotModelState(model, oracle), [model, oracle]);
   const showEffort = resolvedModel.supportsReasoning !== false;
 
-  const isReadOnlyPolicy =
-    detail !== null &&
-    (detail.mountedScope.kind === 'all_except' || detail.mountedScope.kind === 'custom_policy') &&
-    !overrideReadOnlyPolicy;
-
-  function toggleNonWsGroup(groupName: string, checked: boolean) {
-    setCapsDirty(true);
-    setSelectedNonWsGroups((prev) => {
-      if (checked) {
-        return prev.includes(groupName) ? prev : [...prev, groupName];
-      }
-      return prev.filter((item) => item !== groupName);
-    });
-  }
+  const policyLocked =
+    !capabilityEdit &&
+    (detail?.mountedScope.kind === 'all_except' || detail?.mountedScope.kind === 'custom_policy');
 
   async function handleReSummarize() {
     if (!detail || summarizing || isArchived) return;
@@ -239,7 +170,7 @@ export function BotConfigSheet({
     const trimmedInstructions = instructions.trim();
     const origInstructions = (detail.instructions ?? '').trim();
     const shouldMutateInstructions = instructionsDirty && trimmedInstructions !== origInstructions;
-    const shouldMutateCaps = capsDirty || projectChanged;
+    if (policyLocked && projectChanged) return;
 
     setSaving(true);
     try {
@@ -255,14 +186,7 @@ export function BotConfigSheet({
           origInstructions.length > 0,
         project: projectChanged ? nextProject : null,
         clearProject: projectChanged && nextProject === null,
-        capabilityGroups: !shouldMutateCaps
-          ? null
-          : nextProject
-            ? selectedNonWsGroups
-            : unrestrictedUnbound
-              ? null
-              : selectedNonWsGroups,
-        clearCapabilityRestriction: shouldMutateCaps && !nextProject && unrestrictedUnbound,
+        ...capabilityPatch(capabilityEdit, nextProject !== null),
         model:
           model === detail.model
             ? { action: 'unchanged' }
@@ -430,106 +354,25 @@ export function BotConfigSheet({
                 align="end"
                 className="w-[216px] shrink-0"
                 value={projectValue}
-                disabled={isArchived}
-                onValueChange={setProjectValue}
+                disabled={isArchived || policyLocked}
+                onValueChange={(value) => {
+                  setProjectValue(value);
+                  if (capabilityEdit?.kind === 'all') setCapabilityEdit(null);
+                }}
                 options={projectOptions}
               />
             </div>
 
-            {boundWorkspaceGroup ? (
-              <div className="flex items-center justify-between gap-3 px-4 py-2.5">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate text-xs font-medium text-primary">工作区执行</span>
-                    <Badge tone="accent">项目锁定</Badge>
-                  </div>
-                  <p className="truncate font-mono text-2xs text-muted">
-                    {boundWorkspaceGroup.name} · {boundWorkspaceGroup.toolCount} 工具
-                  </p>
-                </div>
-                <Switch label="工作区执行" checked disabled onCheckedChange={() => {}} />
-              </div>
-            ) : null}
-
-            {isReadOnlyPolicy ? (
-              <div className="space-y-2 px-4 py-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-medium text-primary">
-                        {detail.mountedScope.kind === 'all_except'
-                          ? '排除模式能力策略'
-                          : '高级策略规则'}
-                      </span>
-                      <Badge tone="neutral">只读保留</Badge>
-                    </div>
-                    <p className="mt-0.5 text-2xs text-muted">
-                      {detail.mountedScope.kind === 'all_except'
-                        ? `已排除：${detail.mountedScope.deniedGroups.join(', ') || '（无）'}`
-                        : '该分身使用自定义工具/多层策略，修改其他设置时将完整保留。'}
-                    </p>
-                  </div>
-                  {!isArchived ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        setOverrideReadOnlyPolicy(true);
-                        setUnrestrictedUnbound(false);
-                        setSelectedNonWsGroups(nonWsGroups.map((g) => g.name));
-                        setCapsDirty(true);
-                      }}
-                    >
-                      重置为白名单
-                    </Button>
-                  ) : null}
-                </div>
-              </div>
-            ) : (
-              <>
-                {!nextProject ? (
-                  <div className="flex items-center justify-between gap-3 px-4 py-2.5">
-                    <span className="text-xs font-medium text-primary">继承全部可用能力</span>
-                    <Switch
-                      label="继承全部可用能力"
-                      checked={unrestrictedUnbound}
-                      disabled={isArchived}
-                      onCheckedChange={(checked) => {
-                        setUnrestrictedUnbound(checked);
-                        setCapsDirty(true);
-                      }}
-                    />
-                  </div>
-                ) : null}
-
-                {(nextProject || !unrestrictedUnbound) && nonWsGroups.length > 0
-                  ? nonWsGroups.map((group) => {
-                      const checked = selectedNonWsGroups.includes(group.name);
-                      return (
-                        <div
-                          key={group.name}
-                          className="flex items-center justify-between gap-3 px-4 py-2.5"
-                        >
-                          <div className="min-w-0">
-                            <span className="block truncate text-xs font-medium text-primary">
-                              {formatGroupDisplayName(group)}
-                            </span>
-                            <span className="block truncate font-mono text-2xs text-muted">
-                              {group.name} · {group.toolCount} 工具
-                            </span>
-                          </div>
-                          <Switch
-                            label={group.name}
-                            checked={checked}
-                            disabled={isArchived}
-                            onCheckedChange={(v) => toggleNonWsGroup(group.name, v)}
-                          />
-                        </div>
-                      );
-                    })
-                  : null}
-              </>
+            {open && (
+              <BotCapabilities
+                key={detail.id}
+                projectBound={nextProject !== null}
+                scope={detail.mountedScope}
+                edit={capabilityEdit}
+                onEdit={setCapabilityEdit}
+                disabled={isArchived || saving}
+                policyLocked={policyLocked}
+              />
             )}
           </SectionGroup>
 
@@ -578,10 +421,11 @@ export function BotConfigSheet({
           </SectionGroup>
 
           {detail.totalUsage.calls > 0 ? (
-            <p className="px-1 text-right font-mono text-2xs text-muted tabular-nums">
-              累计 {detail.totalUsage.calls} 次调用 · {formatCompactNumber(totalTokens)} tokens · $
+            <details className="px-1 text-xs text-muted">
+              <summary className="cursor-pointer py-2">用量与费用</summary>
+              累计调用 {detail.totalUsage.calls} 次 · {formatCompactNumber(totalTokens)} 令牌 · 约 $
               {detail.totalUsage.costUsd.toFixed(4)}
-            </p>
+            </details>
           ) : null}
         </div>
       </Dialog>
