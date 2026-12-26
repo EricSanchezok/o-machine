@@ -7,11 +7,14 @@ const empty: readonly ExtensionSignalEvent[] = [];
 export function newSignals(
   before: readonly ExtensionSignalEvent[],
   after: readonly ExtensionSignalEvent[],
+  namespaces: ReadonlySet<string>,
 ): readonly ExtensionSignalEvent[] {
   if (before === after || !after.length) return empty;
   const seen = new Set(before.map((item) => item.id));
   return after.filter((item) => {
     if (seen.has(item.id)) return false;
+    const separator = item.name.indexOf('.');
+    if (separator <= 0 || !namespaces.has(item.name.slice(0, separator))) return false;
     seen.add(item.id);
     return true;
   });

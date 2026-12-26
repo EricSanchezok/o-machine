@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { formatBridgeError, homieBridge } from '@/bridge/client';
 import { useHomieStore } from '@/bridge/store';
@@ -19,8 +19,8 @@ import {
   ExtensionPageShell,
   MetricStrip,
 } from '@/features/extensions/components/ExtensionPageShell';
+import type { ExtensionViewProps } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/instances';
 import { AddProjectTrigger } from '@/features/workspace/AddProjectTrigger';
 import { ProjectDialog } from '@/features/workspace/ProjectDialog';
 import { useWorkspaceProjects, type WorkspaceProject } from '@/features/workspace/projects';
@@ -119,17 +119,6 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
     };
   }, []);
 
-  const signalPrefixes = useMemo(() => {
-    const prefixes = new Set<string>(['workspace.']);
-    for (const svc of services) {
-      prefixes.add(`${svc.namespace}.`);
-    }
-    if (workspace.extensionId) {
-      prefixes.add(`${workspace.extensionId}.`);
-    }
-    return Array.from(prefixes);
-  }, [services, workspace.extensionId]);
-
   const loadProcs = useCallback(async () => {
     const reqId = ++reqIdRef.current;
     if (services.length === 0) {
@@ -178,9 +167,12 @@ export default function WorkspaceExtensionView({ extension, services }: Extensio
     void loadProcs();
   }, [loadProcs]);
 
-  useExtensionSignalRefresh(signalPrefixes, () => {
-    void loadProcs();
-  });
+  useExtensionSignalRefresh(
+    services.map((service) => service.namespace),
+    () => {
+      void loadProcs();
+    },
+  );
 
   async function handleRefreshAll() {
     await Promise.all([refreshProjects(), loadProcs()]);

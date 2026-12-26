@@ -4,6 +4,7 @@ import { formatBridgeError } from '@/bridge/client';
 import { EmbodiedIcon, ModelsIcon, PlusIcon, PulseIcon, StopIcon } from '@/design/icons';
 import { Button, EmptyState, SegmentedTabs } from '@/design/primitives';
 import { ExtensionPageShell } from '@/features/extensions/components/ExtensionPageShell';
+import type { ExtensionViewProps } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
 import { EmbodiedBodiesTab } from '@/features/extensions/views/embodied/EmbodiedBodiesTab';
 import { EmbodiedBodyDialog } from '@/features/extensions/views/embodied/EmbodiedBodyDialog';
@@ -28,7 +29,6 @@ import {
   resolveBodyDisplayName,
   type SessionEmergencyStopResponse,
 } from '@/features/extensions/views/embodied/types';
-import type { ExtensionViewProps } from '@/features/extensions/views/instances';
 
 type EmbodiedTabId = 'bodies' | 'cerebellums' | 'trace';
 
@@ -135,10 +135,10 @@ export default function EmbodiedExtensionView({
     setRefreshTick((t) => t + 1);
   }, [loadSnapshot]);
 
-  useExtensionSignalRefresh(activeNamespace ? `${activeNamespace}.` : '', triggerSilentRefresh);
+  useExtensionSignalRefresh(activeNamespace, triggerSilentRefresh);
 
   useExtensionSignalRefresh(
-    activeNamespace ? `${activeNamespace}.session.emergency` : '',
+    activeNamespace,
     (signal) => {
       if (signal.name !== `${activeNamespace}.session.emergency`) return;
       try {

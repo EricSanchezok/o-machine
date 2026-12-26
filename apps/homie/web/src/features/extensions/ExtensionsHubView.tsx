@@ -36,9 +36,9 @@ import {
 } from '@/design/primitives';
 import { ExtensionConfigDialog } from '@/features/extensions/components/ExtensionConfigDialog';
 import { ExtensionDevConsoleSheet } from '@/features/extensions/components/ExtensionDevConsoleSheet';
+import { matchesInterfacePrefix } from '@/features/extensions/instances';
 import {
   isLocalHomieWorkspaceExtension,
-  matchesInterfacePrefix,
   resolveExtensionDescription,
   resolveExtensionName,
   resolveSlotForExtension,

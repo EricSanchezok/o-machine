@@ -12,8 +12,8 @@ import {
 import { Button, EmptyState, MenuItem, SegmentedTabs, Switch } from '@/design/primitives';
 import { ExtensionExportDialog } from '@/features/extensions/components/ExtensionExportDialog';
 import { ExtensionPageShell } from '@/features/extensions/components/ExtensionPageShell';
+import type { ExtensionViewProps } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/instances';
 import { SchedulerCalendarTab } from '@/features/extensions/views/scheduler/SchedulerCalendarTab';
 import { SchedulerJobDialog } from '@/features/extensions/views/scheduler/SchedulerJobDialog';
 import { SchedulerJobSheet } from '@/features/extensions/views/scheduler/SchedulerJobSheet';
@@ -97,7 +97,7 @@ export default function SchedulerExtensionView({
     setRefreshTick((t) => t + 1);
   }, [loadStatus]);
 
-  useExtensionSignalRefresh('scheduler.', triggerFullRefresh);
+  useExtensionSignalRefresh(primaryNamespace, triggerFullRefresh);
 
   const handleJobsLoaded = useCallback((loaded: JobRecord[]) => {
     setJobTitles((prev) => {

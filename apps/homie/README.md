@@ -56,6 +56,8 @@ A ready upload exposes the optional session that verified the blob. A composer u
 
 The [panel session](web/src/bridge/sessionActions.ts) ignores late snapshots from a previous connection. An editor belongs to one [paired profile](web/src/bridge/machineScope.ts), so a reconnect can keep the draft while a host switch closes it. A pending send clears only the submitted text and uploads. [Bot permission edits](web/src/features/bots/capabilities.ts) remain independent of catalog loading. A project change alone leaves capability selection to the host, and unbinding removes the old workspace even when its node is offline.
 
+Extension views subscribe to the same [instances](web/src/features/extensions/instances.ts) they read. A workspace view aggregates its active nodes. A new event starts a bounded refresh window for the selected instances. An emergency in the active device view is shown immediately, including when another signal arrives in the same update.
+
 The [panel draft table](web/src/bridge/draftUploads.ts) keeps chat and Bot selections separate. Pet keeps its own selection in the [native overlay](desktop/src/windows/overlay.rs). All three observe the same complete upload snapshots. Selecting files captures the machine session before opening the picker. A batch exceeding the shared limit of 128 staged attachments is rejected intact. Sending removes only the items included in that send.
 
 ### Interactive answers

@@ -29,15 +29,18 @@ export async function callExtensionJson<TRes, TReq = Record<string, unknown>>(
 // Zero delay delivers each event. Refreshes coalesce within a bounded window
 // so unrelated traffic and busy devices cannot indefinitely postpone them.
 export function useExtensionSignalRefresh(
-  signalPrefixes: string | readonly string[],
+  namespaces: string | readonly string[] | null,
   onSignal: (signal: ExtensionSignalEvent) => void,
   delayMs = 250,
 ): void {
   const notify = useEffectEvent(onSignal);
-  const filter = typeof signalPrefixes === 'string' ? signalPrefixes : signalPrefixes.join('\0');
+  // Service order may change on a catalog refresh. Keep a pending refresh
+  // unless the actual set of subscribed instances changes.
+  const filter =
+    typeof namespaces === 'string' ? namespaces : [...new Set(namespaces)].sort().join('\0');
   useEffect(() => {
-    const prefixes = filter.split('\0').filter(Boolean);
-    if (!prefixes.length) return;
+    if (!filter) return;
+    const selected = new Set(filter.split('\0'));
     let timer: number | undefined;
     const unsubscribe = useHomieStore.subscribe((current, previous) => {
       if (!sameSession(current.machine, previous.machine)) {
@@ -48,9 +51,9 @@ export function useExtensionSignalRefresh(
       const incoming = newSignals(
         previous.extensions.recentSignals,
         current.extensions.recentSignals,
+        selected,
       );
       for (const signal of incoming) {
-        if (!prefixes.some((prefix) => signal.name.startsWith(prefix))) continue;
         if (delayMs === 0) {
           notify(signal);
         } else if (timer === undefined) {

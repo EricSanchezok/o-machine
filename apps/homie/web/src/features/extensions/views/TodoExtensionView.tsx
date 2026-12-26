@@ -37,8 +37,8 @@ import {
 import { useBotWorkspaceStore } from '@/features/bots/botWorkspaceStore';
 import { ExtensionExportDialog } from '@/features/extensions/components/ExtensionExportDialog';
 import { ExtensionPageShell } from '@/features/extensions/components/ExtensionPageShell';
+import type { ExtensionViewProps } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/instances';
 
 type TodoTabId = 'live' | 'history';
 type LiveFilterId = 'all' | 'blocked' | 'paused';
@@ -657,7 +657,7 @@ export default function TodoExtensionView({
     }
   }, [loadHistory, loadLive, tab]);
 
-  useExtensionSignalRefresh('todo.', refreshActive);
+  useExtensionSignalRefresh(primaryNamespace, refreshActive);
 
   async function handleToggleItem(list: TodoListSummary, item: TodoItemRow) {
     if (!primaryNamespace) return;

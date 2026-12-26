@@ -1,5 +1,12 @@
 import type { ControlServiceItem, ExtensionItem } from '@/bridge/generated';
 
+export const WORKSPACE_INTERFACE = 'workspace@1';
+
+export function matchesInterfacePrefix(iface: string | null | undefined, prefix: string): boolean {
+  if (!iface) return false;
+  return iface === prefix || iface.startsWith(`${prefix}.`);
+}
+
 export interface ExtensionViewProps {
   extension: ExtensionItem | null;
   namespace: string | null;

@@ -22,8 +22,8 @@ import {
 } from '@/design/primitives';
 import { ExtensionExportDialog } from '@/features/extensions/components/ExtensionExportDialog';
 import { ExtensionPageShell } from '@/features/extensions/components/ExtensionPageShell';
+import type { ExtensionViewProps } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/instances';
 import { MemoryAclDialog } from '@/features/extensions/views/memory/MemoryAclDialog';
 import { MemoryBrowseTab } from '@/features/extensions/views/memory/MemoryBrowseTab';
 import { MemoryGraphTab } from '@/features/extensions/views/memory/MemoryGraphTab';
@@ -112,7 +112,7 @@ export default function MemoryExtensionView({
     setRefreshTick((t) => t + 1);
   }, [loadSummary]);
 
-  useExtensionSignalRefresh('memory.', triggerFullRefresh);
+  useExtensionSignalRefresh(primaryNamespace, triggerFullRefresh);
 
   async function handleDream(forceCompile = false) {
     if (!primaryNamespace || dreaming) return;

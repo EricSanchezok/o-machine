@@ -2,10 +2,9 @@ import { Suspense, useMemo } from 'react';
 import { selectExtensions, useHomieStore } from '@/bridge/store';
 import { CapabilitiesIcon } from '@/design/icons';
 import { Button, EmptyState, Select, Skeleton } from '@/design/primitives';
-import { extensionInstances } from '@/features/extensions/views/instances';
+import { extensionInstances, matchesInterfacePrefix } from '@/features/extensions/instances';
 import {
   extensionMatchesSlot,
-  matchesInterfacePrefix,
   resolveExtensionSlotMeta,
 } from '@/features/extensions/views/registry';
 

@@ -27,8 +27,8 @@ import {
   MetricStrip,
   type MetricStripItem,
 } from '@/features/extensions/components/ExtensionPageShell';
+import type { ExtensionViewProps } from '@/features/extensions/instances';
 import { callExtensionJson, useExtensionSignalRefresh } from '@/features/extensions/rpc';
-import type { ExtensionViewProps } from '@/features/extensions/views/instances';
 import { McpAddDialog } from '@/features/extensions/views/mcp/McpAddDialog';
 import { McpAuthDialog, McpExportDialog } from '@/features/extensions/views/mcp/McpDialogs';
 import { McpServerSheet } from '@/features/extensions/views/mcp/McpServerSheet';
@@ -126,7 +126,7 @@ export default function McpExtensionView({
     if (!open) setAuthServer(null);
   }, []);
 
-  useExtensionSignalRefresh('mcp.', triggerRefresh);
+  useExtensionSignalRefresh(primaryNamespace, triggerRefresh);
 
   const counts = useMemo(() => {
     let ready = 0;
