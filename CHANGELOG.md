@@ -10,6 +10,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 
 
+
+## [v0.1.8] - 2026-12-26
+
+### Fixes
+
+- **homie**: follow the selected extension instance for live updates (`a4b7d4d`)
+- **roamie**: keep channel reading stable and simplify device settings (`0d5c722`)
+- **homie**: scope extension instances and keep diagnostics behind details (`353b41c`)
+- **homie**: isolate pairing state, preserve permissions and deliver live signals (`2489f90`)
+- **roamie**: keep playback, routing and capture scoped to the current call (`b4b9a7e`)
+- **kernel**: align progress and retry guidance with available actions (`1abcd1f`)
+- **roamie**: keep hands-free replies audible through pauses and route changes (`3132601`)
+- **kernel**: keep progress updates selective without cutting verification short (`b2d5a77`)
+
+**Full Changelog**: https://github.com/EricSanchezok/o-machine/compare/v0.1.7...v0.1.8
 ## [v0.1.7] - 2026-12-25
 
 ### Features
