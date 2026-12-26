@@ -261,7 +261,7 @@ impl SpeculativeTrajectory {
         let pruned = self.staged.prune_calls(revoked_call_ids);
         if !pruned.is_empty() {
             let mut note = String::from(
-                "<revocation_note>\nThe following pending queued actions were cancelled before execution due to new input and will not run unless you call them again:\n",
+                "<revocation_note>\nNew input cancelled these actions before execution. Reissue only those still needed for the current request.\n",
             );
             for action in &pruned {
                 self.pruned_call_ids.insert(action.call_id.clone());

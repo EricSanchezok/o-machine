@@ -171,6 +171,9 @@ async fn stage1_exposure_isolates_tools_injects_claims_and_rejects_unauthorized_
     );
 
     let fg_sys = concat_parts_text(&fg_first.system);
+    assert!(fg_sys.contains("one brief update per request"));
+    assert!(fg_sys.contains("status: staged") && fg_sys.contains("<revocation_note>"));
+    assert!(fg_sys.contains("only if the latest request still needs it"));
     assert!(fg_sys.contains("minecraft"));
     assert!(fg_sys.contains("3D voxel building and mining"));
     assert!(!fg_sys.contains("Always check inventory before mining."));
@@ -203,7 +206,49 @@ async fn stage1_exposure_isolates_tools_injects_claims_and_rejects_unauthorized_
             .contains(&"ui-prefs__theme".to_owned())
     );
     let bot_sys = concat_parts_text(&bot_first.system);
+    assert!(bot_sys.contains("Honor requested notifications"));
+    assert!(bot_sys.contains("one unsolicited update per assignment"));
+    assert!(!bot_sys.contains("status: staged") && !bot_sys.contains("`send`"));
     assert!(bot_sys.contains("Always check inventory before mining."));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bot_without_talk_keeps_notification_discipline_without_report_instructions() -> TestResult
+{
+    use kernel::bot::BotSender;
+    use proto::policy::{BotPolicy, BotPolicyLayer, PolicyRule};
+
+    let h = TestHarness::new();
+    h.oracle
+        .push_step("bot", ScriptedStep::turn(text_turn("done")));
+    let policy = BotPolicy {
+        layers: [(
+            "isolated".to_owned(),
+            BotPolicyLayer {
+                capabilities: Some(PolicyRule::deny_all()),
+                ..BotPolicyLayer::default()
+            },
+        )]
+        .into(),
+        ..BotPolicy::default()
+    };
+    h.kernel
+        .bots()
+        .spawn(
+            &BotSender::foreground(),
+            proto::control::BotSpawnRequest::new("isolated", "Local review")
+                .with_parts(vec![Part::text("review")])
+                .with_policy(policy),
+        )
+        .await?;
+    h.wait_until_bots_idle().await;
+    let requests = h.oracle.recorded_requests();
+    let request = requests.first().ok_or("missing bot request")?;
+    let system = concat_parts_text(&request.system);
+    assert!(!request.capability_names.iter().any(|name| name == "talk"));
+    assert!(!system.contains("`talk`") && !system.contains("to: \"foreground\""));
+    assert!(system.contains("Honor requested notifications"));
     Ok(())
 }
 

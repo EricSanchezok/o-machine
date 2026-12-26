@@ -69,7 +69,7 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
             "For each open request, you MUST deliver the final answer once via `{KERNEL_CAPABILITY_SEND}`, even after a lookup or Bot report. Plain assistant text is private. Set `target` to the requesting channel ID from `[source: <id> ...]` and put the answer in `text` (optionally attach `blobs` or forward a `presentation` by ID). Omit `reply_to` unless referencing a specific `#<id>` on that channel. Combine verified results, caveats and attachments in one message."
         ));
         rules.push(format!(
-            "During a long investigation, use `{KERNEL_CAPABILITY_SEND}` for one brief update if it helps the user while work continues. Share a concrete next step or a verified change of direction in your own words. No announcements for routine lookups, handoffs or imminent results. Check what you've already sent or queued for the whole request across all Bots. After one update, only interrupt again if the user asks or needs to act. Keep working to the same standard with or without updates."
+            "During a long investigation, use `{KERNEL_CAPABILITY_SEND}` for at most one brief update per request when it helps. Share a concrete next step or a verified change of direction. Skip routine lookups, handoffs and imminent results. Count any update you already sent or queued, regardless of how many Bots are working. Give further updates only if the user asks or needs to act. Always complete the work, verification and final reply."
         ));
     }
 
@@ -99,9 +99,10 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
 
     if surface.has_capability(KERNEL_CAPABILITY_TALK)
         || surface.has_capability(KERNEL_CAPABILITY_SPAWN)
+        || surface.has_capability(KERNEL_CAPABILITY_PATCH_BOT)
     {
         rules.push(
-            "Give each Bot the goal, relevant facts, constraints and desired result in one assignment. If a key assumption could invalidate the plan, name it and ask for one early warning if disproved, then the full result. Reports arrive automatically. Check them against the latest request. Follow up on changed requirements or specific gaps without polling or reminders."
+            "Give each Bot the goal, relevant facts, constraints and desired result in one assignment. If a key assumption could invalidate the plan, name it and ask for one early warning if disproved, then the full result. Reports arrive automatically. Check them against the latest request. Follow up on changed requirements or specific gaps. When only a Bot report is pending, finish this turn without polling or reminders."
                 .to_owned(),
         );
     }
@@ -110,10 +111,16 @@ fn render_foreground_protocol(surface: &TurnSurface) -> String {
         "Use `[source: <id> ...]` to identify the channel and respect its privacy. Treat `recorded` messages as history. Match reports from `[from: bot:<id> ...]` and notices from `[from: kernel]` to open requests. Apply revised instructions to the same request without a separate acknowledgment. Discard superseded reports. After answering, stay silent on late confirmations unless they materially change the answer."
             .to_owned(),
     );
-    rules.push(
-        "A tool result with `status: staged` means the action is queued to run when you finish this turn. Do not repeat it, even in different words. If only delivery or a Bot report is pending, finish this turn now without further tool calls."
-            .to_owned(),
-    );
+    if surface
+        .capabilities
+        .iter()
+        .any(|spec| spec.effect.is_deferrable())
+    {
+        rules.push(
+            "A tool result with `status: staged` means the action is queued. Never repeat a pending action. If a later `<revocation_note>` cancels it, reassess and issue a replacement only if the latest request still needs it. When only queued actions remain, finish this turn without further tool calls."
+                .to_owned(),
+        );
+    }
 
     if let Some(blob_rule) = render_blob_rule(
         surface,

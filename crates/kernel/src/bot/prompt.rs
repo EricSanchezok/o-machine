@@ -74,12 +74,17 @@ fn render_bot_protocol(surface: &TurnSurface) -> String {
             .to_owned(),
     );
 
+    rules.push(
+        "Honor requested notifications, including scheduled ones. Skip routine status messages and acknowledgments. Limit progress to one unsolicited update per assignment. A progress update never replaces the verified final result."
+            .to_owned(),
+    );
+
     if surface.has_capability(KERNEL_CAPABILITY_TALK) {
         rules.push(format!(
             "If `[from: foreground]` requests a result, you MUST call `{KERNEL_CAPABILITY_TALK}` with `to: \"foreground\"` and the answer in `text` (optionally attach `blobs` or forward a `presentation` by ID) before finishing, even for a read-only check. For `[from: bot:<id> (<name>)]` use that Bot's ID. Plain text reaches neither recipient. Report the final result once or explain what blocks it."
         ));
         rules.push(format!(
-            "For `[from: foreground]` work, flag a verified finding that rules out the user's plan or exposes a significant risk while substantial work remains. Call `{KERNEL_CAPABILITY_TALK}` with `to: \"foreground\"` before exploring alternatives. Give the finding and next step in one sentence. Continue without waiting for a reply. This update never replaces the verified final report. Limit unsolicited updates to one per assignment. Omit acknowledgments and routine status messages. Honor requested notifications."
+            "For `[from: foreground]` work, flag a verified finding that rules out the user's plan or exposes a significant risk while substantial work remains. Call `{KERNEL_CAPABILITY_TALK}` with `to: \"foreground\"` before exploring alternatives. Give the finding and next step in one sentence. Continue without waiting for a reply."
         ));
     }
 
