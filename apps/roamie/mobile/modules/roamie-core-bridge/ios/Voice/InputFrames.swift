@@ -10,25 +10,20 @@ import o_machine_roamie_ffi
 /// flow into the coordinator inbox.
 final class InputFrames: @unchecked Sendable {
     typealias Publish = @Sendable (CaptureObservation) -> Void
-    typealias BargeIn = @Sendable () -> Void
-    typealias PauseChange = @Sendable (Bool) -> Void
 
     private let capture: SpeechCapture
-    private let onBargeIn: BargeIn
-    private let onPauseChange: PauseChange
+    private let playback: CallPlayback?
     private let publish: Publish
     private var frames = 0
     private var paused = false
 
     init(
         capture: SpeechCapture,
-        onBargeIn: @escaping BargeIn = {},
-        onPauseChange: @escaping PauseChange = { _ in },
+        playback: CallPlayback?,
         publish: @escaping Publish
     ) {
         self.capture = capture
-        self.onBargeIn = onBargeIn
-        self.onPauseChange = onPauseChange
+        self.playback = playback
         self.publish = publish
     }
 
@@ -38,10 +33,10 @@ final class InputFrames: @unchecked Sendable {
         let pauseChanged = observation.pausePlayback != paused
         if observation.signal == .start {
             paused = false
-            onBargeIn()
+            playback?.update(.interrupted)
         } else if pauseChanged {
             paused = observation.pausePlayback
-            onPauseChange(observation.pausePlayback)
+            playback?.update(paused ? .paused : .ready)
         }
         if frames == 1 || observation.signal != .none || frames.isMultiple(of: 3) || pauseChanged {
             publish(observation)

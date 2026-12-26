@@ -437,9 +437,10 @@ class RoamieCoreBridgeModule : Module() {
             deviceOperation {
                 host.withSession(generation) { session ->
                     val view = session.snapshot()
+                    val voiceTrace = speech.diagnostics?.summary(session.pairingInstanceId()).orEmpty()
                     val report = "Roamie\nAndroid " + android.os.Build.VERSION.SDK_INT +
                         "\nData " + view.environment.data.name + "\nSignal " + view.environment.signal.name +
-                        "\nOutbox " + view.chat.outbox.size
+                        "\nOutbox " + view.chat.outbox.size + voiceTrace
                     val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report)
                     application.startActivity(Intent.createChooser(share, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }

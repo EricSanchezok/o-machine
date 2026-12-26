@@ -9,11 +9,13 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
@@ -30,7 +32,17 @@ enum class AudioRouteMode {
 
 /** Own audio focus for the active capture, playback, or hands-free call lifetime.
  * A focus gain never restarts input. */
-class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
+class AudioRoutes(context: Context, private val onLoss: (Loss) -> Unit) {
+    enum class Loss { FOCUS, OUTPUT }
+
+    private val changes = AtomicLong()
+    internal val revision: Long get() = changes.get()
+
+    private fun refresh() {
+        changes.incrementAndGet()
+        updates.trySend(Unit)
+    }
+
     private val mainExecutor = ContextCompat.getMainExecutor(context)
     private val updates = Channel<Unit>(Channel.CONFLATED)
     private val verifyOutput = AtomicBoolean(false)
@@ -41,12 +53,13 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
     @Volatile private var focus: AudioFocusRequest? = null
     @Volatile private var callActive = false
     private var automaticSpeaker = false
+    private var recoveryAvailable = false
     private var previousMode = AudioManager.MODE_NORMAL
     private var previousSpeaker = false
     private var output = CallOutput()
 
     private fun routeName(device: AudioDeviceInfo): String? = when (device.type) {
-        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE -> "speaker"
         AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET,
         AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_HEARING_AID -> "bluetooth"
@@ -74,7 +87,7 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
                 continue
             } ?: continue
             if (focus === snapshot.owner) {
-                if (snapshot.lost) onLoss()
+                if (snapshot.lost) onLoss(Loss.OUTPUT)
                 else report(snapshot.selectedId, snapshot.options)
             }
         }
@@ -96,14 +109,16 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
         if (verifyOutput.getAndSet(false) && output.isOutputLost(options, connected)) {
             return RouteSnapshot(owner, "", options, lost = true)
         }
-        if (connected) {
-            output.observeAccessory()
-            if (automaticSpeaker) {
-                automaticSpeaker = false
-                clearAutomaticSpeaker()
-            }
-        }
+        if (connected) observeAccessory()
         return RouteSnapshot(owner, current(), options)
+    }
+
+    private fun observeAccessory() {
+        output.observeAccessory()
+        if (automaticSpeaker) {
+            automaticSpeaker = false
+            clearAutomaticSpeaker()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -136,13 +151,14 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
     @Synchronized
     fun select(id: String): List<AudioRoute> {
         val options = available()
-        require(options.any { it.id == id })
-        automaticSpeaker = false
+        if (options.none { it.id == id }) throw CallOutputLost()
         if (focus != null && callActive) {
             applyCommunicationRoute(id)
         }
+        automaticSpeaker = false
+        recoveryAvailable = false
         output.select(id, id == "auto" && hasPrivateOutput())
-        updates.trySend(Unit)
+        refresh()
         return options
     }
 
@@ -156,7 +172,7 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
             .setAudioAttributes(speechAttributes(forCall))
             .setWillPauseWhenDucked(true)
             .setOnAudioFocusChangeListener({ reason ->
-                if (focus === request && reason < 0) onLoss()
+                if (focus === request && reason < 0) onLoss(Loss.FOCUS)
             }, mainHandler).build()
         previousMode = manager.mode
         if (Build.VERSION.SDK_INT < 31) previousSpeaker = manager.isSpeakerphoneOn
@@ -166,18 +182,18 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
         try {
             val callback = object : AudioDeviceCallback() {
                 override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) {
-                    if (focus === request) updates.trySend(Unit)
+                    if (focus === request) refresh()
                 }
 
                 override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
                     if (focus !== request) return
                     val privateRemoved = removed.any(::isPrivateOutput)
                     if (!callActive) {
-                        if (privateRemoved) onLoss()
+                        if (privateRemoved) onLoss(Loss.OUTPUT)
                         return
                     }
                     if (privateRemoved) verifyOutput.set(true)
-                    updates.trySend(Unit)
+                    refresh()
                 }
             }
             deviceCallback = callback
@@ -187,7 +203,7 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
                 manager.mode = AudioManager.MODE_IN_COMMUNICATION
                 if (Build.VERSION.SDK_INT >= 31) {
                     val listener = AudioManager.OnCommunicationDeviceChangedListener {
-                        if (focus === request) updates.trySend(Unit)
+                        if (focus === request) refresh()
                     }
                     manager.addOnCommunicationDeviceChangedListener(mainExecutor, listener)
                     stopObservingDevice = { manager.removeOnCommunicationDeviceChangedListener(listener) }
@@ -195,9 +211,10 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
                 val connected = hasPrivateOutput()
                 val options = available()
                 val choice = output.resume(options, connected)
+                recoveryAvailable = choice == null
                 if (choice != null) applyCommunicationRoute(choice)
                 else if (!connected) preferSpeaker()
-                updates.trySend(Unit)
+                refresh()
             }
         } catch (failure: Exception) {
             release()
@@ -214,6 +231,35 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
             manager.isSpeakerphoneOn = true
             automaticSpeaker = true
         }
+    }
+
+    internal data class PlaybackRoute(val name: String, val accepted: Boolean)
+
+    // An AudioManager selection is a request. Only a playing track reports its
+    // actual output. Run this check on the writer, never the microphone thread.
+    @Synchronized
+    internal fun playbackRoute(track: AudioTrack): PlaybackRoute {
+        if (!callActive || focus == null) throw CallOutputLost()
+        val devices = if (Build.VERSION.SDK_INT >= 36) track.routedDevices else listOfNotNull(track.routedDevice)
+        if (devices.isEmpty()) return PlaybackRoute("unknown", false)
+        val routes = devices.map { device ->
+            val name = routeName(device) ?: "unknown"
+            AudioRoute(if (Build.VERSION.SDK_INT >= 31) device.id.toString() else name, name)
+        }
+        // A track can reroute before the device callback reaches the observer.
+        if (devices.any(::isPrivateOutput) || hasPrivateOutput()) observeAccessory()
+        val rejected = routes.firstOrNull { !output.accepts(it) }
+        if (rejected == null) return PlaybackRoute(routes.first().name, true)
+
+        if (recoveryAvailable && routes.size == 1 &&
+            (rejected.name == "earpiece" || rejected.name == "speaker")) {
+            val target = output.recoveryTarget(available())
+            if (target != null) {
+                recoveryAvailable = false
+                if (target.name == "speaker") preferSpeaker() else applyCommunicationRoute(target.id)
+            }
+        }
+        return PlaybackRoute(rejected.name, false)
     }
 
     @Suppress("DEPRECATION")
@@ -244,6 +290,7 @@ class AudioRoutes(context: Context, private val onLoss: () -> Unit) {
         if (callActive) {
             callActive = false
             automaticSpeaker = false
+            recoveryAvailable = false
             restoreRoute()
             runCatching { manager.mode = previousMode }
         }

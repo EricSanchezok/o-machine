@@ -7,14 +7,15 @@ import Foundation
 @testable import RoamieNativeAudio
 import o_machine_roamie_ffi
 
-/// Substitute only the hardware. Feed both edges of an interruption before the
-/// inbox can drain. Deliver a late output completion after input resumes.
+/// Substitute only the hardware. Exercise paced onset, a burst of queued
+/// input and a late output completion after capture resumes.
 @MainActor
 private final class VirtualDevice: VoiceHardware {
     var availableRoutes: [AudioRoute] = []
     var currentRoute = "auto"
     var onChange: (() -> Void)?
-    var onInterruption: (() -> Void)?
+    var outputName: String? { "speaker" }
+    var onInterruption: ((AudioInterruption) -> Void)?
     var starts = 0
     var outputs = 0
     private(set) var input: InputHandler?
@@ -50,7 +51,7 @@ private final class VirtualDevice: VoiceHardware {
         if resetRoute { currentRoute = "auto" }
     }
 
-    func speak(_ wave: Data) throws {
+    func speak(_ wave: Data, paceOnset: Bool = false) async throws {
         guard let input else { throw HostFailure.audioFailure }
         let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
         let sample = try PlaybackBuffer(wave: wave, format: format)
@@ -69,6 +70,9 @@ private final class VirtualDevice: VoiceHardware {
             if try !converter.accept(chunk, onFrame: { try input($0, true) }) {
                 throw HostFailure.audioFailure
             }
+            // Let a tentative pause actually reach the player. Feeding a whole
+            // word synchronously on MainActor can coalesce directly to stop.
+            if paceOnset && offset < 6_000 { try await Task.sleep(for: .milliseconds(20)) }
         }
     }
 }
@@ -228,14 +232,14 @@ struct VoiceProbe {
         guard case .listening(let microphone, _) = try await session.voiceSnapshot().capture else {
             throw HostFailure.audioFailure
         }
-        try device.speak(english)
+        try await device.speak(english)
         try await waitUntil { device.outputs == 1 }
         precondition(device.starts == 1)
         guard case .playing(_, let event) = try await session.snapshot().voice.playback else {
             throw HostFailure.audioFailure
         }
         print("First hands-free reply reached the Swift output")
-        try device.speak(chinese)
+        try await device.speak(chinese, paceOnset: true)
         try await waitUntil { device.outputs == 2 }
         precondition(device.starts == 1 && device.pauses.contains(true))
         for _ in 0..<600 {
@@ -250,16 +254,20 @@ struct VoiceProbe {
         try await voice.inbox.submit {}
         precondition(device.starts == 1 && device.input != nil)
         let completedBlocks = device.outputs
-        try device.speak(english)
+        try await device.speak(english)
         try await waitUntil { device.outputs > completedBlocks }
         precondition(device.starts == 1)
         print("Natural playback kept the same input for the next short answer")
         try await voice.command(generation: id, action: "mute", argument: "") {}
         precondition(device.input == nil)
+        let instance = try await session.pairingInstanceId()
+        let trace = voice.diagnostics?.summary(for: instance) ?? ""
+        precondition(trace.contains(" interrupted") && trace.contains(" playing") && trace.hasSuffix(" muted"))
+        precondition(voice.diagnostics?.summary(for: "another-pairing") == "")
         print("Early end, late playback and interruption retained one recording")
         try await voice.command(generation: id, action: "unmute", argument: "") {}
         try await waitUntil { device.input != nil }
-        device.onInterruption?()
+        device.onInterruption?(.system)
         precondition(device.input == nil)
         try await voice.inbox.submit {}
         let voiceState = try await session.snapshot().voice
@@ -292,7 +300,7 @@ struct VoiceProbe {
         voice.recordingIntent.update("older", active: false)
         try await voice.command(generation: id, action: "dictation", argument: "current") {}
         try await waitUntil { device.input != nil }
-        try device.speak(chinese)
+        try await device.speak(chinese)
         try await voice.inbox.submit {}
         for action in ["finish_recording", "cancel_recording"] {
             do {

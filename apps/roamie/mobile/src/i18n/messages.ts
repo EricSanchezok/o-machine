@@ -376,8 +376,8 @@ export const messages = {
   context: ['Context used', '上下文占用'],
   exportInfo: ['Share diagnostic summary', '分享诊断摘要'],
   safeReport: [
-    'Only connection status and usage totals are included.',
-    '仅包含连接状态和用量统计。',
+    'Includes connection status, usage and recent call diagnostics. No messages or audio.',
+    '包含连接状态、用量和最近一次通话的诊断信息，不含消息或录音。',
   ],
   uploads: ['Uploads', '上传'],
   status: ['Status', '状态'],
@@ -433,8 +433,8 @@ export const messages = {
     '音频已中断，准备好后可以重新开始。',
   ],
   audioOutputLost: [
-    'Voice chat ended because your audio device disconnected.',
-    '音频设备已断开，语音对话已结束。',
+    'Voice chat ended. Check your speaker or headphones and try again.',
+    '通话已结束，请检查扬声器或耳机后重试。',
   ],
   speechProvider: ['Speech service', '语音服务'],
   dictationNotice: [

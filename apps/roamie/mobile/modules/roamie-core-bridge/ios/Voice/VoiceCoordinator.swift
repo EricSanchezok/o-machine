@@ -11,6 +11,7 @@ import o_machine_roamie_ffi
 @MainActor
 final class VoiceCoordinator {
     let inbox = VoiceInbox()
+    private(set) var diagnostics: CallDiagnostics?
     nonisolated let recordingIntent: RecordingIntent
     private let host: RuntimeHost
     private let device: any VoiceHardware
@@ -33,8 +34,16 @@ final class VoiceCoordinator {
         self.host = host
         self.preferences = preferences
         self.device = device
-        device.onChange = { [weak self] in self?.sendState() }
-        device.onInterruption = { [weak self] in self?.suspendAudio(error: .audioInterrupted) }
+        device.onChange = { [weak self] in
+            guard let self else { return }
+            if case .handsFree(let call) = self.active {
+                call.diagnostics.record(.route, route: self.device.outputName ?? "unknown")
+            }
+            self.sendState()
+        }
+        device.onInterruption = { [weak self] reason in
+            self?.suspendAudio(error: reason == .outputLost ? .audioOutputLost : .audioInterrupted)
+        }
         consumer = Task { [weak self, inbox] in
             for await event in inbox.events {
                 switch event {
@@ -68,7 +77,10 @@ final class VoiceCoordinator {
         case "mute", "stop", "cancel":
             epoch = UUID()
             startEpoch = nil
-            if generation == id { stopLocal(resetRoute: action != "mute") }
+            if generation == id {
+                if callPhase != .idle { diagnostics?.record(action == "mute" ? .muted : .ended) }
+                stopLocal(resetRoute: action != "mute")
+            }
             try await inbox.submit { [self] in
                 guard generation == nil || generation == id else { throw HostFailure.staleSession }
                 activeRecordingId = nil
@@ -91,7 +103,8 @@ final class VoiceCoordinator {
         case "route":
             try await inbox.submit { [self] in
                 guard generation == id else { throw HostFailure.staleSession }
-                try device.select(argument)
+                do { try device.select(argument) }
+                catch is CallOutputLost { suspendAudio(error: .audioOutputLost) }
             }
         case "finish_recording", "cancel_recording":
             try await inbox.submit { [self] in
@@ -129,10 +142,16 @@ final class VoiceCoordinator {
         } else { throw HostFailure.unavailable }
 
         let id = session.id().generation
+        if action == "unmute", generation != id || callPhase != .muted || diagnostics == nil {
+            throw HostFailure.cancelled
+        }
         let attempt = UUID()
         epoch = attempt
+        let newCall = action == "hands_free" ? CallDiagnostics() : nil
         let previousPhase = callPhase
         if conversation {
+            if let newCall { diagnostics = newCall }
+            diagnostics?.record(action == "unmute" ? .unmuted : .start)
             generation = id
             callPhase = .starting
             notice = nil
@@ -143,6 +162,7 @@ final class VoiceCoordinator {
                 try await requireMicrophone()
                 try checkStart(attempt, session: session, recordingId: pushToTalk ? argument : nil)
             }
+            if let newCall { newCall.bindToPairing(try await session.pairingInstanceId()) }
             let service = action == "audio_message" ? nil : try await session.resolveSpeech(preferred: preferredSpeech(session))
             try await inbox.submit { [self] in
                 try checkStart(attempt, session: session, recordingId: pushToTalk ? argument : nil)
@@ -170,6 +190,7 @@ final class VoiceCoordinator {
             }
         } catch {
             if conversation, epoch == attempt {
+                diagnostics?.record(.failed)
                 callPhase = action == "unmute" ? previousPhase : .idle
                 if callPhase == .idle { generation = nil }
                 sendState()
@@ -237,6 +258,7 @@ final class VoiceCoordinator {
             startEpoch = nil
             if active?.isPreview != true {
                 if callPhase != .muted {
+                    if callPhase != .idle { diagnostics?.record(.suspended) }
                     callPhase = .idle
                     generation = nil
                 }
@@ -253,6 +275,7 @@ final class VoiceCoordinator {
         case .stopCapture(let operation):
             startEpoch = nil
             guard case .handsFree(let call) = active, call.captureOperation == operation else { return }
+            call.diagnostics.record(.suspended)
             call.capture?.discard()
             call.capture = nil
             call.observation = nil
@@ -262,7 +285,9 @@ final class VoiceCoordinator {
             notice = nil
             callPhase = .idle
             if let playbackOp = call.playbackOperation, let playbackTask = call.playbackTask {
+                call.playback.finish()
                 device.stopCapture()
+                device.setPlaybackPaused(false)
                 active = .playback(ManualPlayback(
                     session: call.session, operation: playbackOp,
                     playing: call.playing, task: playbackTask
@@ -291,7 +316,8 @@ final class VoiceCoordinator {
             }
             stopLocal()
             if handsFree {
-                let call = HandsFreeCall(session: session, captureOperation: operation)
+                guard let diagnostics else { throw HostFailure.cancelled }
+                let call = HandsFreeCall(session: session, captureOperation: operation, diagnostics: diagnostics)
                 call.capture = capture
                 active = .handsFree(call)
                 callPhase = .active
@@ -314,6 +340,7 @@ final class VoiceCoordinator {
             guard let speechNamespace else { throw HostFailure.speechUnavailable }
             let session = try host.session(id)
             call.recognitionTask?.cancel()
+            call.diagnostics.record(.transcribing)
             call.recognitionOperation = operation
             call.recognitionTask = Task { [weak self] in
                 do {
@@ -330,9 +357,11 @@ final class VoiceCoordinator {
                         current.recognitionTask = nil
                         switch outcome {
                         case .enqueued:
+                            current.diagnostics.record(.waiting)
                             self.notice = nil
                             self.sendState()
                         case .skipped:
+                            current.diagnostics.record(.noTranscript)
                             self.notice = "recognition"
                             self.sendState()
                         case .awaitingContinuation, .alreadyDiscarded:
@@ -406,8 +435,12 @@ final class VoiceCoordinator {
                   callPhase != .muted else { return }
             guard let speechNamespace else { throw HostFailure.speechUnavailable }
             if voice.mode == .handsFree {
-                guard case .handsFree(let call) = active, !call.silenced,
-                      call.capture?.preparePlayback() == true else { return }
+                guard case .handsFree(let call) = active, !call.silenced, let capture = call.capture else { return }
+                call.diagnostics.record(.reply)
+                guard call.playback.prepare(capture) else {
+                    call.diagnostics.record(.interrupted)
+                    return
+                }
                 call.playbackTask?.cancel()
                 call.playbackOperation = operation
                 call.playbackTask = Task { [weak self] in
@@ -416,11 +449,13 @@ final class VoiceCoordinator {
                         let reading = try await session.prepareReading(
                             namespace: speechNamespace, operationId: operation
                         )
-                        try await self?.playReading(reading, ownerId: call.id, playbackOperation: operation)
+                        try await self?.playReading(reading, ownerId: call.id, playbackOperation: operation, diagnostics: call.diagnostics)
                         self?.inbox.enqueue { [weak self] in
                             guard let self else { return }
                             switch self.active {
                             case .handsFree(let live) where live.id == call.id && live.playbackOperation == operation:
+                                guard !live.playback.interrupted else { return }
+                                live.diagnostics.record(.finished)
                                 self.stopPlayback(live)
                                 do { try await session.voice(action: .playbackFinished(operationId: operation)) }
                                 catch { if self.active?.id == live.id { await self.fail(error) } }
@@ -437,13 +472,14 @@ final class VoiceCoordinator {
                         self?.inbox.enqueue { [weak self] in
                             guard let self else { return }
                             if case .handsFree(let live) = self.active, live.id == call.id,
-                               !live.silenced, live.playbackOperation == operation {
+                               !live.silenced, live.playbackOperation == operation, !live.playback.interrupted {
                                 if case BridgeError.Failed(let failure) = error,
                                    self.host.state.application == .foreground, self.callPhase == .active {
                                     let recovered = (try? await session.recoverFailedPlayback(
                                         operationId: operation, failure: failure.code
                                     )) ?? false
                                     if recovered {
+                                        live.diagnostics.record(.readingFailed)
                                         self.notice = "playback"
                                         self.stopPlayback(live)
                                         return
@@ -517,28 +553,34 @@ final class VoiceCoordinator {
         try Task.checkCancellation()
         guard active?.id == entry.id, host.state.application == .foreground else { throw HostFailure.cancelled }
         let token = entry.id
+        let playback: CallPlayback?
+        if case .handsFree(let call) = entry {
+            playback = call.playback
+            call.playback.apply = { [weak self, weak call] decision in
+                guard let self, let call, self.active?.id == call.id,
+                      !call.silenced, call.playbackOperation != nil else { return }
+                switch decision {
+                case .interrupted:
+                    // The ordered start signal retires the operation and advances the conversation.
+                    call.playbackTask?.cancel()
+                    self.device.stopPlayback()
+                case .ready, .paused:
+                    call.diagnostics.record(decision == .paused ? .paused : .resumed)
+                    self.device.setPlaybackPaused(decision == .paused)
+                }
+            }
+        } else {
+            playback = nil
+        }
         let frames = InputFrames(
             capture: capture,
-            onBargeIn: { [weak self] in
-                // Fast-path barge-in speaker stop ahead of ordered VoiceInbox network awaits.
-                Task { @MainActor [weak self] in
-                    guard let self, case .handsFree(let call) = self.active,
-                          call.id == token, !call.silenced, call.playbackOperation != nil else { return }
-                    self.device.stopPlayback()
-                }
-            },
-            onPauseChange: { [weak self] paused in
-                Task { @MainActor [weak self] in
-                    guard let self, case .handsFree(let call) = self.active,
-                          call.id == token, !call.silenced, call.playbackOperation != nil else { return }
-                    self.device.setPlaybackPaused(paused)
-                }
-            },
+            playback: playback,
             publish: { [weak self, inbox] observation in
                 inbox.enqueue { [weak self] in
                     guard let self else { return }
                     switch self.active {
                     case .handsFree(let call) where call.id == token && call.capture != nil && !call.silenced:
+                        if call.observation == nil { call.diagnostics.record(.ready) }
                         call.observation = observation
                         if call.playbackOperation != nil {
                             self.sendState()
@@ -585,7 +627,11 @@ final class VoiceCoordinator {
         switch signal {
         case .start:
             notice = nil
-            if call.playbackOperation != nil { stopPlayback(call) }
+            call.diagnostics.record(.speech)
+            if call.playbackOperation != nil {
+                call.diagnostics.record(.interrupted)
+                stopPlayback(call)
+            }
             try await call.session.voice(action: .speechDetected(operationId: call.captureOperation))
         case .end:
             try await call.session.voice(action: .speechEnded(operationId: call.captureOperation))
@@ -609,8 +655,12 @@ final class VoiceCoordinator {
     }
 
     /// Fetch one block ahead. Leaving the scope cancels the pending pull.
-    private func playReading(_ reading: SpeechReading, ownerId: UUID, playbackOperation: String) async throws {
+    private func playReading(
+        _ reading: SpeechReading, ownerId: UUID, playbackOperation: String, diagnostics: CallDiagnostics? = nil
+    ) async throws {
+        diagnostics?.record(.synthesizing)
         var pending = try await reading.nextWave()
+        if pending != nil { diagnostics?.record(.audioReady) }
         while let wave = pending {
             try Task.checkCancellation()
             async let next = reading.nextWave()
@@ -624,12 +674,20 @@ final class VoiceCoordinator {
         guard matchesPlaybackOwner(ownerId: ownerId, playbackOperation: playbackOperation) else {
             throw HostFailure.cancelled
         }
+        if case .handsFree(let call) = active {
+            call.playback.applyPending()
+            try Task.checkCancellation()
+        }
         do {
             try await device.play(wave) { [weak self] value in
                 guard let self else { return }
                 switch self.active {
                 case .handsFree(let call) where call.id == ownerId && call.playbackOperation == playbackOperation:
-                    if !call.playing { call.capture?.playbackStarted() }
+                    if !call.playing {
+                        call.diagnostics.record(.output, route: self.device.outputName ?? "unknown")
+                        call.diagnostics.record(.playing)
+                        call.capture?.playbackStarted()
+                    }
                     call.playing = true
                     self.meter(value)
                 case .playback(let manual) where manual.id == ownerId || (playbackOperation != nil && manual.operation == playbackOperation):
@@ -655,6 +713,9 @@ final class VoiceCoordinator {
     }
 
     private func fail(_ error: Error) async {
+        if callPhase != .idle {
+            diagnostics?.record((error as? HostFailure) == .audioOutputLost ? .outputLost : .failed)
+        }
         let failedRecordingId = activeRecordingId ?? active?.recordingId
         activeRecordingId = nil
         notice = nil
@@ -687,6 +748,7 @@ final class VoiceCoordinator {
         let preservingStartup = preservePermissionRequest && callPhase == .starting && active == nil
         let previous = generation
         if !preservingStartup {
+            if callPhase != .idle { diagnostics?.record(error == .audioOutputLost ? .outputLost : .suspended) }
             generation = nil
             callPhase = .idle
         }

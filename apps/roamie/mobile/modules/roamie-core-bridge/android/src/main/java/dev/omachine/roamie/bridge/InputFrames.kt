@@ -12,8 +12,7 @@ import uniffi.o_machine_roamie_ffi.SpeechSignal
  * immediately; state and meter updates are handed off without touching JSI. */
 internal class InputFrames(
     private val capture: GuardedCapture<SpeechCapture>,
-    private val onBargeIn: () -> Unit = {},
-    private val onPauseChange: (Boolean) -> Unit = {},
+    private val playback: CallPlayback?,
     private val onSignal: (CaptureObservation) -> Unit,
     private val onObservation: (CaptureObservation) -> Unit,
 ) {
@@ -27,10 +26,10 @@ internal class InputFrames(
         val pauseChanged = observation.pausePlayback != paused
         if (signal == SpeechSignal.START) {
             paused = false
-            onBargeIn()
+            playback?.interrupt()
         } else if (pauseChanged) {
             paused = observation.pausePlayback
-            onPauseChange(observation.pausePlayback)
+            playback?.setPaused(paused)
         }
         if (signal != SpeechSignal.NONE) {
             onSignal(observation)

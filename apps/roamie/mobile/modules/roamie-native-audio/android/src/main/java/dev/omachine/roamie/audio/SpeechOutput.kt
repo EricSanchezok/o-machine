@@ -6,18 +6,27 @@ package dev.omachine.roamie.audio
 
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioRouting
 import android.media.AudioTrack
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 
 /** Streams consecutive validated PCM16 waves onto one output and drains it before advancing a turn. */
-class SpeechOutput(forCall: Boolean, private val onMeter: (Double) -> Unit) : AutoCloseable {
+class SpeechOutput(
+    private val callRoutes: AudioRoutes? = null,
+    private val onRoute: (String) -> Unit = {},
+    private val onStart: ((SpeechOutput) -> Unit)? = null,
+    private val onMeter: (Double) -> Unit,
+) : AutoCloseable {
     private val track = AudioTrack.Builder()
-        .setAudioAttributes(speechAttributes(forCall))
+        .setAudioAttributes(speechAttributes(callRoutes != null))
         .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setSampleRate(OUTPUT_RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
         .setTransferMode(AudioTrack.MODE_STREAM)
@@ -27,8 +36,37 @@ class SpeechOutput(forCall: Boolean, private val onMeter: (Double) -> Unit) : Au
     @Volatile private var stopped = false
     private var submitted = 0
     private var started = false
-    private var paused = false
+    @Volatile private var paused = false
     private var closed = false
+    private val routeChanged = AtomicBoolean(true)
+    private var verifiedRevision = -1L
+    private val routeListener = AudioRouting.OnRoutingChangedListener { routeChanged.set(true) }
+
+    init {
+        if (callRoutes != null) track.addOnRoutingChangedListener(routeListener, Handler(Looper.getMainLooper()))
+    }
+
+    private fun needsRouteCheck() =
+        callRoutes != null && (routeChanged.get() || verifiedRevision != callRoutes.revision)
+
+    /** Only a playing track reports the actual device. Hold samples during
+     * asynchronous route changes without blocking the microphone or UI. */
+    private suspend fun verifyRoute(routes: AudioRoutes) {
+        val deadline = SystemClock.elapsedRealtime() + 2_000
+        while (!stopped && !paused) {
+            val revision = routes.revision
+            routeChanged.set(false)
+            val actual = routes.playbackRoute(track)
+            onRoute(actual.name)
+            if (actual.accepted && revision == routes.revision && !routeChanged.get()) {
+                verifiedRevision = revision
+                return
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) throw CallOutputLost()
+            delay(40)
+        }
+        routeChanged.set(true)
+    }
 
     suspend fun play(wave: ByteArray) {
         val frame = ShortArray(OUTPUT_RATE / 50)
@@ -48,19 +86,31 @@ class SpeechOutput(forCall: Boolean, private val onMeter: (Double) -> Unit) : Au
                 val count = minOf(samples.remaining(), frame.size)
                 samples.get(frame, 0, count)
                 var position = 0
+                var blockedSince = 0L
                 while (position < count) {
+                    if (!paused && needsRouteCheck()) verifyRoute(checkNotNull(callRoutes))
                     // One non-blocking write per lock. Never delay, call the meter or
                     // wait for playback while holding the lock needed for barge-in.
                     val written = synchronized(this) {
                         if (stopped) return
-                        if (paused) return@synchronized 0
+                        if (paused || needsRouteCheck()) return@synchronized 0
                         val size = track.write(frame, position, count - position, AudioTrack.WRITE_NON_BLOCKING)
                         check(size >= 0) { "Playback unavailable" }
                         submitted += size
                         size
                     }
-                    if (written == 0) delay(4)
-                    position += written
+                    if (written == 0) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (paused || blockedSince == 0L) blockedSince = now
+                        check(now - blockedSince < 2_000) { "Playback stalled" }
+                        delay(4)
+                    } else {
+                        // Arm echo protection at the first accepted sample, outside
+                        // the track lock and independently of UI meter delivery.
+                        if (submitted == written) onStart?.invoke(this)
+                        blockedSince = 0L
+                        position += written
+                    }
                 }
                 if ((++frames == 1 || frames % 3 == 0) && !stopped) onMeter(playbackLevel(frame, count))
             }
@@ -88,7 +138,10 @@ class SpeechOutput(forCall: Boolean, private val onMeter: (Double) -> Unit) : Au
         if (stopped || paused == value) return
         paused = value
         if (!started) return
-        if (value) track.pause() else track.play()
+        if (value) track.pause() else {
+            routeChanged.set(true)
+            track.play()
+        }
     }
 
     /** Safe to call from the microphone thread before scheduling the Rust transition. */
@@ -103,6 +156,7 @@ class SpeechOutput(forCall: Boolean, private val onMeter: (Double) -> Unit) : Au
         if (closed) return
         stop()
         closed = true
+        if (callRoutes != null) track.removeOnRoutingChangedListener(routeListener)
         track.release()
     }
 }

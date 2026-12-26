@@ -14,6 +14,7 @@ import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Process
 import kotlin.concurrent.thread
+import kotlinx.coroutines.delay
 
 /** The caller owns permission and foreground checks. All samples remain on this worker. */
 class Microphone private constructor(
@@ -91,19 +92,29 @@ class Microphone private constructor(
         }
 
         @SuppressLint("MissingPermission")
-        fun start(
+        suspend fun start(
             canStart: () -> Boolean,
             onFrame: (ByteArray, Boolean) -> Boolean,
             onFailure: () -> Unit,
         ): Microphone? {
             val minimum = AudioRecord.getMinBufferSize(INPUT_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             check(minimum > 0)
-            val recorder = AudioRecord.Builder()
+            val builder = AudioRecord.Builder()
                 .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
                 .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setSampleRate(INPUT_RATE).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
                 .setBufferSizeInBytes(maxOf(minimum * 2, FRAME_SAMPLES * 8))
-                .build()
+            val recorder = try {
+                builder.build()
+            } catch (_: UnsupportedOperationException) {
+                // Android can briefly refuse the same input just after release.
+                // Allow two frame periods for the old stream to retire. Never
+                // retry permission failures or start after a cancellation.
+                if (!canStart()) return null
+                delay(40)
+                if (!canStart()) return null
+                builder.build()
+            }
             val effects = mutableListOf<AudioEffect>()
             try {
                 check(recorder.state == AudioRecord.STATE_INITIALIZED)

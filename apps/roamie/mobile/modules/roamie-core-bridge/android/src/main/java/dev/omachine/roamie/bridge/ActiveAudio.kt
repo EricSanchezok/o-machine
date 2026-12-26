@@ -6,7 +6,6 @@ package dev.omachine.roamie.bridge
 
 import dev.omachine.roamie.audio.Microphone
 import dev.omachine.roamie.audio.SpeechOutput
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -62,12 +61,13 @@ internal sealed class ActiveAudio(val generation: String) {
     class HandsFreeCall(
         generation: String,
         val captureOperation: String,
+        val diagnostics: CallDiagnostics,
     ) : ActiveAudio(generation) {
         override val failureOperation: String get() = captureOperation
         override val isHandsFree: Boolean get() = true
         var capture: GuardedCapture<SpeechCapture>? = null
         var microphone: Microphone? = null
-        private val outputRef = AtomicReference<SpeechOutput?>(null)
+        val playback = CallPlayback(diagnostics)
         override var observation: CaptureObservation? = null
         override var playing = false
         var recognitionOperation: String? = null
@@ -75,19 +75,12 @@ internal sealed class ActiveAudio(val generation: String) {
         var playbackOperation: String? = null
         var playbackJob: Job? = null
 
-        var output: SpeechOutput?
-            get() = outputRef.get()
-            set(value) { outputRef.set(value) }
-
-        /** Lock-free read for immediate barge-in pause/stop on the audio thread. */
-        fun currentOutput(): SpeechOutput? = outputRef.get()
-
         fun cancelPlayback() {
             playbackOperation = null
             playing = false
             playbackJob?.cancel()
             playbackJob = null
-            outputRef.getAndSet(null)?.close()
+            playback.detach()?.close()
             capture?.useIfOpen { it.playbackFinished() }
         }
 
@@ -95,7 +88,8 @@ internal sealed class ActiveAudio(val generation: String) {
         fun detachToManualPlayback(): ManualPlayback? {
             val op = playbackOperation ?: return null
             val currentJob = playbackJob ?: return null
-            val currentOutput = outputRef.getAndSet(null)
+            // No microphone remains to lift a tentative pause on the transferred reading.
+            val currentOutput = playback.detach()?.also { it.setPaused(false) }
             val wasPlaying = playing
             playbackOperation = null
             playbackJob = null
@@ -122,7 +116,7 @@ internal sealed class ActiveAudio(val generation: String) {
             capture?.useIfOpen { it.discard() }
             recognitionJob?.cancel()
             playbackJob?.cancel()
-            outputRef.get()?.stop()
+            playback.interrupt()
             microphone?.silence()
         }
 
@@ -136,7 +130,7 @@ internal sealed class ActiveAudio(val generation: String) {
             microphone = null
             runCatching { capture?.close() }
             capture = null
-            runCatching { outputRef.getAndSet(null)?.close() }
+            runCatching { playback.detach()?.close() }
         }
     }
 
@@ -219,8 +213,13 @@ internal sealed class ActiveAudio(val generation: String) {
 }
 
 /** Fetch one block ahead. Cancelling the turn cancels the in-flight pull. */
-internal suspend fun playReading(reading: SpeechReading, output: SpeechOutput) = coroutineScope {
+internal suspend fun playReading(
+    reading: SpeechReading,
+    output: SpeechOutput,
+    diagnostics: CallDiagnostics? = null,
+) = coroutineScope {
     var audio = reading.nextWave()
+    if (audio != null) diagnostics?.record(CallDiagnostics.Event.AUDIO_READY)
     while (audio != null) {
         val next = async { reading.nextWave() }
         output.play(audio)

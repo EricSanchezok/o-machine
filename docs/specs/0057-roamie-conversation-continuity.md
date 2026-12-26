@@ -23,6 +23,9 @@ Keep the visible conversation useful when focus moves. Let a person enable notif
 - Keep the original audio on the phone until a local endpoint. The 30-second Speech request bound does not end a hands-free turn. Split longer recordings near quiet intervals only after the endpoint. Preserve every included sample exactly once and recognize the parts in order against one service revision. Reject unavailable capabilities before transferring multi-part audio. One complete transcript enters the outbox, including a correction begun before submission. A recording or recognition failure must not submit partial text.
 - After enqueue, a supplement becomes a new message on the same channel. Do not replay or retract the earlier send. Unrelated, ambiguous and late replies stay readable. Expiry, mute, device loss and hangup must release capture and invalidate pending work. Deliberate recordings retain the existing [send gesture and duration](0051-shared-speech.md).
 - Keep the call visible and cancellable across asynchronous startup. The first input frame establishes readiness. Show microphone activity separately from output and distinguish capture, recognition, waiting and playout.
+- Keep the latest interruption decision through output creation. A resolved tentative pause allows the same reply to start or continue. A confirmed interruption wins over any pending resume. A late callback cannot control a subsequent reading.
+- Verify the call output against the system's active route, including after a route change. Allow time for asynchronous switching without exposing speech to an unintended speaker. Stop safely on an unavailable route. Manual reading and voice preview retain media routing.
+- Include a bounded, in-memory trace of the latest call in the existing user-initiated diagnostic summary for the same pairing instance. Keep it across a reconnect or a dismissed share sheet. A different pairing, including a re-pair of the same machine, cannot export it. Limit it to relative timing, fixed lifecycle categories and generic output types. Never include identifiers, audio, text, secret material or provider errors. No automatic upload.
 
 ### Progressive playback
 
@@ -41,6 +44,8 @@ Exercise consent and cooldown across launches, unpair and re-pair, denying permi
 
 Include split transport frames, stalled producers, incompatible services, exact audio reconstruction, stale sequences, quota release and interruption with an outstanding pull. Measure first playable audio separately from recognition, model time and final completion.
 
+Delay the UI meter while a tentative pause clears before, during and after player creation. Verify that samples drain on the same track, a confirmed onset prevents late playback, and a retired reading cannot pause its successor. Exercise switching and losing a device, ending a call during setup, and reopening the microphone. Check that diagnostic summaries are bounded, omit device names and content, survive cancelling and reopening the share sheet, and remain inaccessible to other pairings.
+
 Compare the same Mandarin turns on the sample clock, without exposing later audio, transcripts or reference endpoints to the detector. Measure early cutoff per turn, missing endpoints and median and tail delay separately. Verify full capture across short hesitations, corrections on both sides of enqueue, long turns, service changes and the last frame before hangup. Check route lifetime and startup ordering in an installed build.
 
 ## Evidence
@@ -50,6 +55,8 @@ Compare the same Mandarin turns on the sample clock, without exposing later audi
 [Progressive playback tests](../../extensions/speech/tests/integration/progressive.rs) cover a stalled provider, exact reconstruction, actor separation, idle expiry, stale requests and changed destinations. [Client tests](../../extensions/speech/tests/integration/client.rs) verify required-action compatibility and that a failed, changed or ambiguous response retires the cursor. The optional cloud test measures first audio and completion on fixed Mandarin and English phrases.
 
 [The local voice benchmark](../../apps/roamie/scripts/voice/README.md) measures cutoffs, latency and sample continuity. [Gateway dictation tests](../../apps/roamie/core/tests/integration/runtime/speech/dictation.rs) verify the first transfer, ordered assembly, refused or unsupported parts, concurrent additions and late results. [Speech compatibility tests](../../extensions/speech/tests/integration/compatible.rs) reject stale revisions before provider I/O.
+
+[Android playback checks](../../apps/roamie/mobile/modules/roamie-core-bridge/android/tests/instrumentation/dev/omachine/roamie/bridge/CallPlaybackTest.kt) exercise the production detector and system player with delayed observations. [Swift audio checks](../../apps/roamie/mobile/tests/apple/AudioProbe.swift) cover delayed callbacks across readings, route selection and diagnostic isolation. [The playback incident](../postmortems/0016-hands-free-playback.md) explains how these boundaries interact.
 
 [Capture tests](../../apps/roamie/core/tests/unit/capture.rs) exercise low-volume speech, false starts, pre-roll and duration. [Voice transitions](../../apps/roamie/core/tests/unit/voice_interaction.rs) exercise recovery without reopening stale calls. [The Android speech probe](../../apps/roamie/mobile/tests/e2e/android_speech.py) separates onset, device stop and response timing. Synthetic audio on Android and the Swift host does not establish speaker echo behavior or cloud provider latency.
 

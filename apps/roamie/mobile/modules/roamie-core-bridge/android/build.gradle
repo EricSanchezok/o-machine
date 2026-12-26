@@ -51,7 +51,10 @@ android {
   namespace 'dev.omachine.roamie.bridge'
   sourceSets.test.resources.srcDirs += [file('../../../tests/shared')]
   sourceSets.androidTest.java.srcDirs += [file('tests/instrumentation')]
-  sourceSets.androidTest.assets.srcDirs += [file('../../../../../../crates/raster/tests/fixtures')]
+  sourceSets.androidTest.assets.srcDirs += [
+    file('../../../../../../crates/raster/tests/fixtures'),
+    file('../../../../core/tests/fixtures'),
+  ]
   defaultConfig {
     testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     versionCode 1

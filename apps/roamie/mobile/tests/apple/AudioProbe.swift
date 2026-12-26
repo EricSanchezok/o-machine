@@ -26,6 +26,8 @@ struct AudioProbe {
         try await pausedWatchdog()
         try await interChunkPause()
         try routeChanges()
+        try await interruptions(file)
+        diagnosticScope()
         print("Speech endpointing, interrupted input and playback buffers passed")
     }
 
@@ -77,6 +79,64 @@ struct AudioProbe {
         print("Converted", Int(rate), "Hz into", frames, "frames")
     }
 
+    @MainActor
+    private static func interruptions(_ sample: Data) async throws {
+        func drainMainQueue() async {
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        }
+        let capture = SpeechCapture(mode: .handsFree)
+        let playback = CallPlayback()
+        let input = InputFrames(capture: capture, playback: playback) { _ in }
+        var decisions: [CallPlayback.Decision] = []
+        playback.apply = { decisions.append($0) }
+        precondition(playback.prepare(capture))
+
+        // A short fragment pauses synthesis. Let the microphone finish the
+        // decision before the main queue has processed the first edge.
+        for i in 0..<10 {
+            let offset = 44 + i * 640
+            let frame = i < 2 ? sample.subdata(in: offset..<(offset + 640)) : Data(count: 640)
+            _ = try input.accept(frame, echoControlled: true)
+        }
+        await drainMainQueue()
+        precondition(decisions == [.ready])
+        playback.update(.paused)
+        playback.applyPending()
+        precondition(decisions == [.ready, .paused])
+        await drainMainQueue()
+        playback.update(.interrupted)
+        playback.update(.ready)
+        await drainMainQueue()
+        precondition(decisions == [.ready, .paused, .interrupted])
+        playback.finish()
+        capture.playbackFinished()
+        precondition(playback.prepare(capture))
+        playback.update(.paused)
+        playback.finish()
+        capture.playbackFinished()
+        precondition(playback.prepare(capture))
+        await drainMainQueue()
+        precondition(decisions.last == .interrupted && decisions.count == 3)
+        capture.discard()
+        print("Ordered microphone decisions, confirmed interruption and stale playback passed")
+    }
+
+    @MainActor
+    private static func diagnosticScope() {
+        let trace = CallDiagnostics()
+        trace.record(.start)
+        precondition(trace.summary(for: "private-pairing").isEmpty)
+        trace.bindToPairing("private-pairing")
+        for _ in 0..<50 { trace.record(.paused); trace.record(.resumed) }
+        trace.record(.output, route: "private-port")
+        trace.record(.output, route: "speaker")
+        trace.record(.output, route: "speaker")
+        precondition(trace.summary(for: "different").isEmpty)
+        let report = trace.summary(for: "private-pairing")
+        precondition(report.split(separator: "\n").count == 65 && !report.contains("private"))
+        precondition(report.contains("output unknown") && report.hasSuffix("output speaker"))
+    }
+
     private static func routeChanges() throws {
         let builtIn = [AudioRoute(id: "auto", name: "auto"), AudioRoute(id: "speaker", name: "speaker")]
         let wired = builtIn + [AudioRoute(id: "earbuds", name: "wired")]
@@ -88,14 +148,20 @@ struct AudioProbe {
             } catch is CallOutputLost {}
         }
         var output = CallOutput()
+        let receiver = AudioRoute(id: "earpiece", name: "earpiece")
+        precondition(output.usesAutomaticSpeaker && output.accepts(builtIn[1]) && !output.accepts(receiver))
         _ = try output.resume(available: wired, accessoryConnected: true)
+        precondition(!output.usesAutomaticSpeaker && output.accepts(wired[2]) && !output.accepts(builtIn[1]))
         try expectLoss(output, builtIn, connected: false)
         output = CallOutput()
         _ = try output.resume(available: builtIn, accessoryConnected: false)
         output.observeAccessory()
         try expectLoss(output, builtIn, connected: false)
         output.select("earbuds", accessoryConnected: true)
+        precondition(output.accepts(wired[2]) && !output.accepts(AudioRoute(id: "other", name: "wired")))
         try expectLoss(output, builtIn + [AudioRoute(id: "other", name: "bluetooth")], connected: true)
+        output.select("earpiece", accessoryConnected: false)
+        precondition(!output.usesAutomaticSpeaker && output.accepts(receiver) && !output.accepts(builtIn[1]))
         output.select("speaker", accessoryConnected: true)
         output.observeAccessory()
         let selected = try output.resume(available: builtIn, accessoryConnected: false)

@@ -148,6 +148,27 @@ fn interruption_is_reversible_until_sustained_speech_takes_over() -> Result<()> 
 }
 
 #[test]
+fn a_quiet_short_correction_survives_the_speaker_decay_window() -> Result<()> {
+    let capture = MicrophoneInput::new(CaptureMode::HandsFree);
+    assert!(capture.prepare_playback());
+    capture.playback_started();
+    // Keep 380 ms of the phrase at about -30 dB relative to the fixture.
+    // The tail after the speaker pause is short but still voiced.
+    let mut correction = utterance(32);
+    correction[19 * FRAME_BYTES..].fill(0);
+    let mut signals = Vec::new();
+    for frame in correction.as_chunks::<FRAME_BYTES>().0 {
+        let observation = capture.accept_frame(frame, false)?;
+        if observation.signal != SpeechSignal::None {
+            signals.push(observation.signal);
+        }
+    }
+    assert_eq!(signals, [SpeechSignal::Start, SpeechSignal::End]);
+    assert_eq!(capture.take_utterance()?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn a_short_correction_during_synthesis_needs_no_echo_guard() -> Result<()> {
     let capture = MicrophoneInput::new(CaptureMode::HandsFree);
     assert!(capture.prepare_playback());

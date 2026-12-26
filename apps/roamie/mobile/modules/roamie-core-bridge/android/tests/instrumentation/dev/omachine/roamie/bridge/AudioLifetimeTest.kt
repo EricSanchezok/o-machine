@@ -30,6 +30,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import uniffi.o_machine_roamie_ffi.ApplicationState
 
 /** Exercise real Android audio handles. Use the microphone test only on a muted emulator. */
 class AudioLifetimeTest {
@@ -38,7 +39,7 @@ class AudioLifetimeTest {
             repeat(12) {
                 val playing = CountDownLatch(1)
                 val wave = silentWave()
-                SpeechOutput(forCall = false) { playing.countDown() }.use { output ->
+                SpeechOutput { playing.countDown() }.use { output ->
                     val writer = launch(Dispatchers.IO) { output.play(wave) }
                     assertTrue(playing.await(3, TimeUnit.SECONDS))
                     val drain = launch(Dispatchers.IO) { output.drain() }
@@ -59,7 +60,7 @@ class AudioLifetimeTest {
         withTimeout(10_000) {
             val playing = CountDownLatch(1)
             val resumed = CountDownLatch(1)
-            SpeechOutput(forCall = true) {
+            SpeechOutput {
                 if (playing.count != 0L) playing.countDown() else resumed.countDown()
             }.use { output ->
                 output.setPaused(true)
@@ -80,13 +81,24 @@ class AudioLifetimeTest {
 
     @Test fun cancellingDuringPermissionNeverReachesTheRuntime() = runBlocking {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
-        val voice = VoiceCoordinator(app, { error("Unexpected work after cancellation") }) {}
+        lateinit var host: RuntimeHost
+        val voice = VoiceCoordinator(app, { host }) {}
+        host = RuntimeHost(app, voice) {}
+        host.transition(ApplicationState.FOREGROUND)
+        var requested = false
         try {
             val error = runCatching {
-                voice.command("test", "hands_free", "") { voice.suspendAudio() }
+                voice.command("test", "hands_free", "") {
+                    requested = true
+                    voice.suspendAudio()
+                }
             }.exceptionOrNull()
+            assertTrue(requested)
             assertEquals("operation_cancelled", (error as? HostFailure)?.code)
-        } finally { voice.shutdown() }
+        } finally {
+            voice.shutdown()
+            host.shutdown().join()
+        }
     }
 
     @Test fun deviceQueriesLeaveTheUiAndAudioCommandThreadsFree() {
@@ -121,7 +133,7 @@ class AudioLifetimeTest {
         }
     }
 
-    @Test fun aCancelledStartReleasesPreparedHardwareWithoutReading() {
+    @Test fun aCancelledStartReleasesPreparedHardwareWithoutReading() = runBlocking {
         requireIsolatedAudio()
         val cancelled = Microphone.start(
             canStart = { false },
@@ -136,7 +148,7 @@ class AudioLifetimeTest {
         check(Build.HARDWARE == "ranchu") { "Use a muted Android emulator" }
     }
 
-    @Test fun stalledFrameDoesNotSkipTeardownOrBlockTheNextRecording() {
+    @Test fun stalledFrameDoesNotSkipTeardownOrBlockTheNextRecording() = runBlocking {
         requireIsolatedAudio()
         val frame = CountDownLatch(1)
         val resume = CountDownLatch(1)

@@ -14,14 +14,21 @@ public final class VoiceDevice: VoiceHardware {
     private var configurationObserver: NSObjectProtocol?
     private var input: Microphone?
     private var output: SpeechOutput?
+    private var routeCheck: Task<Void, Never>?
+    private var pauseRequested = false
     public var onChange: (() -> Void)?
-    public var onInterruption: (() -> Void)?
+    public var onInterruption: ((AudioInterruption) -> Void)?
     public var availableRoutes: [AudioRoute] { routes.available }
     public var currentRoute: String { routes.current }
+    public var outputName: String? { routes.outputName }
 
     public init() {
-        routes.onChange = { [weak self] in self?.onChange?() }
-        routes.onInterruption = { [weak self] in self?.onInterruption?() }
+        routes.onChange = { [weak self] in
+            guard let self else { return }
+            if self.output?.hasActivePlayback == true { self.checkPlaybackRoute() }
+            self.onChange?()
+        }
+        routes.onInterruption = { [weak self] reason in self?.onInterruption?(reason) }
     }
 
     public func start(playing: Bool, mode: AudioRouteMode, onFrame: InputHandler?,
@@ -46,7 +53,7 @@ public final class VoiceDevice: VoiceHardware {
             ) { [weak self, weak engine] _ in
                 Task { @MainActor in
                     guard let self, let engine, self.engine === engine, !engine.isRunning else { return }
-                    self.onInterruption?()
+                    self.onInterruption?(.system)
                 }
             }
         } catch {
@@ -59,11 +66,39 @@ public final class VoiceDevice: VoiceHardware {
 
     public func play(_ wave: Data, meter: @escaping @MainActor (Double) -> Void) async throws {
         guard let output, engine?.isRunning == true else { throw AudioFailure.interrupted }
+        checkPlaybackRoute()
         try await output.play(wave, onMeter: meter)
     }
 
+    /// Device changes and tentative speech are independent reasons to pause.
+    /// Neither release may override the other.
+    private func checkPlaybackRoute() {
+        if routes.outputReady {
+            routeCheck?.cancel()
+            routeCheck = nil
+            output?.setPaused(pauseRequested)
+            return
+        }
+        output?.setPaused(true)
+        guard routeCheck == nil else { return }
+        routes.recoverAutomaticSpeaker()
+        if routes.outputReady {
+            output?.setPaused(pauseRequested)
+            return
+        }
+        routeCheck = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.routeCheck = nil
+            if self.routes.outputReady { self.output?.setPaused(self.pauseRequested) }
+            else { self.onInterruption?(.outputLost) }
+        }
+    }
+
     public func setPlaybackPaused(_ paused: Bool) {
-        output?.setPaused(paused)
+        pauseRequested = paused
+        if !paused, output?.hasActivePlayback == true { checkPlaybackRoute() }
+        else { output?.setPaused(paused) }
     }
 
     public func stopCapture() {
@@ -72,6 +107,9 @@ public final class VoiceDevice: VoiceHardware {
     }
 
     public func stopPlayback() {
+        routeCheck?.cancel()
+        routeCheck = nil
+        pauseRequested = false
         output?.stop()
     }
 

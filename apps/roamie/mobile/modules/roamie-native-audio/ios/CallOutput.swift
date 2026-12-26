@@ -19,6 +19,14 @@ struct CallOutput {
         if preferred == "auto" { accessoryExpected = true }
     }
 
+    var usesAutomaticSpeaker: Bool { preferred == "auto" && !accessoryExpected }
+
+    func accepts(_ actual: AudioRoute) -> Bool {
+        if preferred != "auto" { return actual.id == preferred }
+        if actual.name == "wired" || actual.name == "bluetooth" { return true }
+        return !accessoryExpected && actual.name == "speaker"
+    }
+
     mutating func resume(available: [AudioRoute], accessoryConnected: Bool) throws -> String {
         guard available.contains(where: { $0.id == preferred }),
               !accessoryExpected || accessoryConnected else { throw CallOutputLost() }

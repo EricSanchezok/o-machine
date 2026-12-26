@@ -132,7 +132,11 @@ def main():
             raise ValueError(f"Incomplete cohort for {label}")
         if args.check and label in NOISE and (row["onset"] or row["paused"] or row["interrupted"]):
             raise SystemExit(f"Background trigger for {label}")
-        if args.check and label in WORDS and (row["onset"] < 0.95 * expected or row["paused"] < 0.97 * expected):
+        if args.check and label in WORDS and (
+            row["onset"] < 0.95 * expected
+            or row["paused"] < 0.97 * expected
+            or row["interrupted"] < 0.45 * expected
+        ):
             raise SystemExit(f"Short speech regression for {label}")
 
 

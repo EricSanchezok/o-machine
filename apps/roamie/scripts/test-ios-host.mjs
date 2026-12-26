@@ -76,7 +76,8 @@ withTemporaryDirectory((scratch) => {
     }
   }
   probe("Language", [strings]);
-  probe("Audio", []);
+  probe("Audio", ["CallPlayback", "CallDiagnostics", "InputFrames"].map((name) =>
+    join(core, "Voice", name + ".swift")));
   probe("Location", [join(core, "System", "PhoneLocation.swift")]);
   probe("Media", [...runtime, ...media]);
   probe("Notification", [join(core, "Runtime", "HostFailure.swift"),
