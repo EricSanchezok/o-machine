@@ -42,6 +42,7 @@ class CallPlaybackTest {
     private class Turn : AutoCloseable {
         val diagnostics = CallDiagnostics().apply { bindToPairing("isolated") }
         val playback = CallPlayback(diagnostics)
+        val writer = kotlinx.coroutines.Job()
         val capture = GuardedCapture(SpeechCapture(CaptureMode.HANDS_FREE))
         val signals = mutableListOf<SpeechSignal>()
         val frames = InputFrames(capture, playback, onSignal = { signals.add(it.signal) }, onObservation = {})
@@ -56,6 +57,7 @@ class CallPlaybackTest {
         }
 
         override fun close() {
+            writer.cancel()
             playback.detach()?.close()
             capture.close()
         }
@@ -85,7 +87,7 @@ class CallPlaybackTest {
             if (resumeAt == "before") resume()
             val output = turn.player(routes)
             if (resumeAt == "during") resume()
-            assertTrue(turn.playback.attach(output))
+            assertTrue(turn.playback.attach(output, turn.writer))
             if (resumeAt == "after") resume()
             assertTrue(turn.signals.isEmpty())
             assertTrue(turn.diagnostics.summary("isolated").endsWith("resumed"))
@@ -98,13 +100,27 @@ class CallPlaybackTest {
         }
     }
 
+    @Test fun detachReleasesCaptureAndDoesNotCarryTentativePauseIntoAnotherReply() = withCall {
+        Turn().use { turn ->
+            speech.take(2).forEach { turn.frames.accept(it, true) }
+            assertTrue(turn.diagnostics.summary("isolated").endsWith("paused"))
+            turn.playback.detach()
+            assertTrue(turn.playback.prepare(turn.capture))
+            turn.playback.setPaused(true)
+            val paused = turn.diagnostics.summary("isolated")
+            turn.playback.setPaused(true)
+            assertEquals(paused, turn.diagnostics.summary("isolated"))
+            turn.playback.setPaused(false)
+        }
+    }
+
     @Test fun confirmedSpeechBeforeAttachmentCannotStartALatePlayer() = withCall { routes ->
         Turn().use { turn ->
             turn.player(routes).use { output ->
                 speech.forEach { turn.frames.accept(it, true) }
                 assertEquals(listOf(SpeechSignal.START), turn.signals)
                 turn.playback.setPaused(false)
-                assertFalse(turn.playback.attach(output))
+                assertFalse(turn.playback.attach(output, turn.writer))
                 assertEquals(0, turn.writes.get())
             }
         }
@@ -124,7 +140,7 @@ class CallPlaybackTest {
         }
         Turn().use { turn ->
             val player = turn.player(routes)
-            assertTrue(turn.playback.attach(player))
+            assertTrue(turn.playback.attach(player, turn.writer))
             coroutineScope {
                 val writer = launch(Dispatchers.IO) { player.play(wave(8_000)) }
                 turn.firstWrite.await()
@@ -147,10 +163,36 @@ class CallPlaybackTest {
         }
     }
 
+    @Test fun closingDuringCallRouteVerificationCancelsTheWriter() = withCall { routes ->
+        coroutineScope {
+            // Exercise call-mode routing, including close before the first write
+            // and during a recheck. Media-mode tests cannot enter these paths.
+            repeat(8) { index ->
+                val output = SpeechOutput(routes) {}
+                val started = CompletableDeferred<Unit>()
+                val writer = launch(Dispatchers.IO) {
+                    started.complete(Unit)
+                    output.play(wave(2_000))
+                    fail("Closed call reported a successful playback")
+                }
+                try {
+                    started.await()
+                    delay(index * 9L)
+                    output.setPaused(true)
+                    output.setPaused(false)
+                } finally {
+                    output.close()
+                }
+                withTimeout(1_000) { writer.join() }
+                assertTrue(writer.isCancelled)
+            }
+        }
+    }
+
     @Test fun keyboardAndEchoDoNotStealPlaybackButSpeechDoes() = withCall { routes ->
         for (echoControlled in listOf(false, true)) Turn().use { turn ->
             val output = turn.player(routes)
-            assertTrue(turn.playback.attach(output))
+            assertTrue(turn.playback.attach(output, turn.writer))
             coroutineScope {
                 val writer = launch(Dispatchers.IO) {
                     output.play(wave(5_000))
@@ -179,9 +221,11 @@ class CallPlaybackTest {
                 repeat(130) { turn.frames.accept(silence, echoControlled) }
                 assertEquals(listOf(SpeechSignal.START, SpeechSignal.END), turn.signals)
                 withTimeout(1_000) { writer.join() }
+                assertTrue(turn.writer.isCancelled)
                 val stoppedWrites = turn.writes.get()
                 turn.playback.setPaused(false)
-                output.play(wave(200))
+                val late = runCatching { output.play(wave(200)) }.exceptionOrNull()
+                assertTrue(late is kotlinx.coroutines.CancellationException)
                 assertEquals(stoppedWrites, turn.writes.get())
             }
         }

@@ -193,6 +193,27 @@ fn a_short_correction_during_synthesis_needs_no_echo_guard() -> Result<()> {
 }
 
 #[test]
+fn tentative_frames_before_first_output_do_not_shorten_the_echo_window() -> Result<()> {
+    let input = MicrophoneInput::new(CaptureMode::HandsFree);
+    assert!(input.prepare_playback());
+    let speech = utterance(1);
+    for frame in speech.as_chunks::<FRAME_BYTES>().0 {
+        if input.accept_frame(frame, false)?.pause_playback {
+            break;
+        }
+    }
+    input.playback_started();
+    // The first frame with echo risk starts the decay clock, followed by
+    // 200 ms of decay and 80 ms of fresh evidence.
+    for frame in 1..=15 {
+        let observation = input.accept_frame(&SILENCE, false)?;
+        assert_eq!(observation.signal, SpeechSignal::None);
+        assert_eq!(observation.pause_playback, frame < 15, "frame {frame}");
+    }
+    Ok(())
+}
+
+#[test]
 fn without_echo_control_a_delayed_speaker_tail_cannot_claim_the_microphone() -> Result<()> {
     let speech = utterance(1);
     for delay in [0, 2, 4, 6, 8, 10] {

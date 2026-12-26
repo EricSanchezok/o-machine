@@ -23,8 +23,8 @@ struct AudioProbe {
             try detect(rate: rate, speech: speech)
         }
         try playback()
-        try await pausedWatchdog()
-        try await interChunkPause()
+        try await renderAcrossReconfiguration()
+        try verifySessionRoutes()
         try routeChanges()
         try await interruptions(file)
         diagnosticScope()
@@ -109,11 +109,9 @@ struct AudioProbe {
         await drainMainQueue()
         precondition(decisions == [.ready, .paused, .interrupted])
         playback.finish()
-        capture.playbackFinished()
         precondition(playback.prepare(capture))
         playback.update(.paused)
         playback.finish()
-        capture.playbackFinished()
         precondition(playback.prepare(capture))
         await drainMainQueue()
         precondition(decisions.last == .interrupted && decisions.count == 3)
@@ -128,9 +126,9 @@ struct AudioProbe {
         precondition(trace.summary(for: "private-pairing").isEmpty)
         trace.bindToPairing("private-pairing")
         for _ in 0..<50 { trace.record(.paused); trace.record(.resumed) }
-        trace.record(.output, route: "private-port")
-        trace.record(.output, route: "speaker")
-        trace.record(.output, route: "speaker")
+        trace.record(.output, category: "private-port")
+        trace.record(.output, category: "speaker")
+        trace.record(.output, category: "speaker")
         precondition(trace.summary(for: "different").isEmpty)
         let report = trace.summary(for: "private-pairing")
         precondition(report.split(separator: "\n").count == 65 && !report.contains("private"))
@@ -169,139 +167,141 @@ struct AudioProbe {
     }
 
     @MainActor
-    private final class StepClock {
-        private var sleeper: CheckedContinuation<Void, Error>?
-        private var waiter: CheckedContinuation<Void, Never>?
+    private final class Session: AudioSession {
+        var snapshot = AudioPorts(accessories: [], outputs: [.init(id: "speaker", name: "speaker")], hasReceiver: true)
+        var event: (@MainActor (SessionEvent) -> Void)?
+        var requested: [String] = []
 
-        func sleep(_: Int) async throws {
-            try Task.checkCancellation()
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    if Task.isCancelled {
-                        continuation.resume(throwing: CancellationError())
-                        return
-                    }
-                    sleeper = continuation
-                    let pending = waiter
-                    waiter = nil
-                    pending?.resume()
-                }
-            } onCancel: {
-                Task { @MainActor [weak self] in
-                    guard let continuation = self?.sleeper else { return }
-                    self?.sleeper = nil
-                    continuation.resume(throwing: CancellationError())
-                }
-            }
+        func activate(_ mode: AudioRouteMode, notify: @escaping @MainActor (SessionEvent) -> Void) throws {
+            event = notify
         }
-
-        func tick() async {
-            if sleeper == nil {
-                await withCheckedContinuation { waiter = $0 }
-            }
-            guard let continuation = sleeper else { fatalError("Expected pending drain step") }
-            sleeper = nil
-            continuation.resume()
+        func ports() -> AudioPorts { snapshot }
+        func route(inputID: String?, speaker: Bool) throws {
+            requested.append(speaker ? "speaker" : inputID ?? "auto")
         }
-
-        func waitNextStep() async {
-            if sleeper != nil { return }
-            await withCheckedContinuation { waiter = $0 }
-        }
+        func release(reset: Bool) { event = nil }
     }
 
     @MainActor
-    private static func pausedWatchdog() async throws {
-        var paused = true
-        var active = true
-        var completed = false
-        let clock = StepClock()
-        let task = Task { @MainActor in
-            let expired = try await SpeechOutput.waitUnpausedDrain(
-                timeoutMs: 60, stepMs: 10,
-                isPaused: { paused }, isActive: { active },
-                sleep: { try await clock.sleep($0) }
-            )
-            completed = true
-            return expired
-        }
-        // Stay paused well beyond the 60ms unpaused drain timeout (12 * 10ms = 120ms).
-        for _ in 0..<12 {
-            await clock.tick()
-            await clock.waitNextStep()
-            precondition(!completed, "Drain watchdog expired while playback was paused")
-        }
-        // Resume unpaused: first 5 steps (50ms) remain active; the 6th (60ms) expires.
-        paused = false
-        for _ in 0..<5 {
-            await clock.tick()
-            await clock.waitNextStep()
-            precondition(!completed, "Drain watchdog expired before unpaused budget elapsed")
-        }
-        await clock.tick()
-        let expired = try await task.value
-        precondition(completed && expired, "Drain watchdog did not expire after resuming unpaused")
-
-        // Deactivating while paused exits cleanly without expiring.
-        paused = true
-        let cancelClock = StepClock()
-        let cancelled = Task { @MainActor in
-            try await SpeechOutput.waitUnpausedDrain(
-                timeoutMs: 60, stepMs: 10,
-                isPaused: { paused }, isActive: { active },
-                sleep: { try await cancelClock.sleep($0) }
-            )
-        }
-        await cancelClock.tick()
-        await cancelClock.waitNextStep()
-        active = false
-        await cancelClock.tick()
-        let cancelledExpired = try await cancelled.value
-        precondition(!cancelledExpired)
+    private static func verifySessionRoutes() throws {
+        let session = Session()
+        let routes = AudioRoutes(session: session)
+        var lost = 0
+        routes.onInterruption = { if $0 == .outputLost { lost += 1 } }
+        let speaker = AudioRoute(id: "speaker", name: "speaker")
+        let receiver = AudioRoute(id: "earpiece", name: "earpiece")
+        let headset = AudioRoute(id: "hfp", name: "bluetooth")
+        let wired = AudioRoute(id: "auto", name: "wired")
+        let builtIn = session.snapshot
+        try routes.activate(mode: .call)
+        try routes.select("speaker")
+        session.snapshot = AudioPorts(accessories: [], outputs: [wired], hasReceiver: true)
+        session.event?(.changed)
+        precondition(session.requested.last == "speaker" && !routes.outputReady)
+        precondition(!routes.available.contains(receiver))
+        session.snapshot = builtIn
+        session.event?(.removed)
+        precondition(routes.outputReady && lost == 0)
+        session.snapshot = AudioPorts(accessories: [headset], outputs: [speaker], hasReceiver: true)
+        try routes.select("auto")
+        session.snapshot = AudioPorts(accessories: [headset], outputs: [receiver], hasReceiver: true)
+        session.event?(.changed)
+        precondition(!routes.outputReady && session.requested.last == headset.id)
+        session.snapshot = AudioPorts(accessories: [headset], outputs: [headset], hasReceiver: true)
+        session.event?(.changed)
+        precondition(routes.outputReady && routes.currentID == headset.id)
+        session.snapshot = builtIn
+        session.event?(.removed)
+        precondition(lost == 1 && !routes.outputReady)
+        let stale = session.event
+        routes.release(reset: true)
+        session.snapshot = AudioPorts(accessories: [], outputs: [.init(id: "auto", name: "external")], hasReceiver: false)
+        try routes.activate(mode: .call)
+        stale?(.unavailable)
+        precondition(routes.outputReady && lost == 1)
+        routes.release(reset: true)
+        print("Speaker overrides, wired, HFP, external outputs and stale callbacks passed")
     }
 
     @MainActor
-    private static func interChunkPause() async throws {
-        // Verify setPaused(true) while idle between chunks keeps AVAudioPlayerNode paused
-        // when the next chunk is scheduled (no unpaused chunk N+1 leak).
+    private static func renderAcrossReconfiguration() async throws {
         let engine = AVAudioEngine()
-        let output = try SpeechOutput(engine: engine)
-        var wave = Data(repeating: 0, count: 44 + 24_000 * 2 / 10)
+        let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
+        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 256)
+        let device = VoiceDevice(session: Session(), makeEngine: { engine })
+        var interruptions = 0
+        device.onInterruption = { _ in interruptions += 1 }
+        try device.start(playing: true, mode: .mediaPlayback, onFrame: nil, onFailure: {})
+        defer { device.stop(resetRoute: true) }
+        let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 256)!
+        func render() throws -> Float {
+            let status = try engine.renderOffline(256, to: output)
+            precondition(status == .success && output.frameLength == 256)
+            return output.floatChannelData![0][128]
+        }
+        var wave = Data(repeating: 0, count: 44)
         wave[24] = 0xc0
         wave[25] = 0x5d
-        let dataLen = UInt32(wave.count - 44).littleEndian
-        withUnsafeBytes(of: dataLen) { bytes in
-            wave.replaceSubrange(40..<44, with: bytes)
+        wave[41] = 4
+        for value in [Int16(8192), Int16(16384)] {
+            wave.append(contentsOf: Array(repeating: value, count: 256).withUnsafeBytes { Array($0) })
         }
-        // Pause while current == nil (between chunks).
-        output.setPaused(true)
-        var metered = false
-        var started = false
-        var startedWaiter: CheckedContinuation<Void, Never>?
+        var starts = 0
+        var meters = 0
+        device.setPlaybackPaused(true)
         let task = Task { @MainActor in
-            started = true
-            startedWaiter?.resume()
-            startedWaiter = nil
-            try await output.play(wave) { _ in metered = true }
+            try await device.play(wave, onStart: { starts += 1 }) { _ in meters += 1 }
         }
-        if !started {
-            await withCheckedContinuation { startedWaiter = $0 }
+        try await Task.sleep(for: .milliseconds(30))
+        let paused = try render()
+        precondition(paused == 0 && starts == 0 && meters == 0)
+        device.setPlaybackPaused(false)
+        precondition(starts == 1 && meters == 0)
+        let first = try render()
+        precondition(abs(first - 0.25) < 0.001)
+        engine.stop()
+        device.setPlaybackPaused(true)
+        device.setPlaybackPaused(false)
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+        for _ in 0..<80 where !engine.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(engine.isRunning && interruptions == 0)
+        let second = try render()
+        precondition(abs(second - 0.5) < 0.001 && starts == 1)
+        try await task.value
+        precondition(meters > 0)
+        // The graph can stay running even when its render callback is starved.
+        // A stopped player must cancel quickly, and a starved one must time out.
+        let cancelled = Task { @MainActor in
+            try await device.play(wave, onStart: { starts += 1 }) { _ in meters += 1 }
         }
-        // `play` runs synchronously on MainActor until its continuation suspends,
-        // so the buffer is scheduled and the meter loop is running before we sleep.
-        precondition(output.hasActivePlayback && !output.isNodePlaying)
-        try await Task.sleep(for: .milliseconds(80))
-        precondition(!metered && output.hasActivePlayback && !output.isNodePlaying,
-                     "Paused SpeechOutput emitted meter / played chunk while paused")
-        output.stop()
+        for _ in 0..<50 where starts < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(starts == 2)
+        device.stopPlayback()
         do {
-            try await task.value
-            fatalError("Expected stop() to interrupt paused playback")
-        } catch let error as RoamieNativeAudio.AudioFailure {
-            guard case .interrupted = error else {
-                fatalError("Unexpected audio failure: \(error)")
-            }
+            try await cancelled.value
+            fatalError("Stopped output completed a pending block")
+        } catch let error as AudioDeviceFailure {
+            guard case .interrupted = error else { throw error }
         }
+        let began = ContinuousClock.now
+        do {
+            try await device.play(wave, onStart: { starts += 1 }) { _ in meters += 1 }
+            fatalError("Playback completed without rendering")
+        } catch let error as AudioDeviceFailure {
+            guard case .interrupted = error else { throw error }
+        }
+        precondition(starts == 3 && ContinuousClock.now - began >= .seconds(2))
+        let silence = try render()
+        precondition(silence == 0)
+
+        // A queued graph change must not reopen the device after hangup.
+        engine.stop()
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+        await Task.yield()
+        device.stop(resetRoute: true)
+        try await Task.sleep(for: .milliseconds(150))
+        precondition(!engine.isRunning)
+        print("Offline audio retained exact unread frames through engine stop, resume and hangup")
     }
 
     private static func playback() throws {

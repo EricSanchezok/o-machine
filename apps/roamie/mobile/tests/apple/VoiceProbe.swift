@@ -12,26 +12,27 @@ import o_machine_roamie_ffi
 @MainActor
 private final class VirtualDevice: VoiceHardware {
     var availableRoutes: [AudioRoute] = []
-    var currentRoute = "auto"
+    var currentRouteID = "auto"
     var onChange: (() -> Void)?
-    var outputName: String? { "speaker" }
+    var outputCategory: String { "speaker" }
     var onInterruption: ((AudioInterruption) -> Void)?
     var starts = 0
     var outputs = 0
     private(set) var input: InputHandler?
     private var suspended: CheckedContinuation<Void, Never>?
 
-    func select(_ id: String) throws { currentRoute = id }
+    func select(_ id: String) throws { currentRouteID = id }
     func start(playing: Bool, mode: AudioRouteMode, onFrame: InputHandler?, onFailure: @escaping @Sendable () -> Void) throws {
         precondition(input == nil && suspended == nil)
         precondition(mode.recordsInput ? onFrame != nil : (playing && onFrame == nil))
         if onFrame != nil { starts += 1 }
         input = onFrame
     }
-    func play(_ wave: Data, meter: @escaping @MainActor (Double) -> Void) async throws {
+    func play(_ wave: Data, onStart: @escaping @MainActor () -> Void, meter: @escaping @MainActor (Double) -> Void) async throws {
         let format = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
         let audio = try PlaybackBuffer(wave: wave, format: format)
         precondition(!audio.meters.isEmpty && suspended == nil)
+        onStart()
         outputs += 1
         meter(audio.meters[0])
         audio.samples.clearSamples()
@@ -39,7 +40,7 @@ private final class VirtualDevice: VoiceHardware {
     }
     private(set) var pauses: [Bool] = []
     func setPlaybackPaused(_ paused: Bool) { pauses.append(paused) }
-    func stopCapture() { input = nil }
+    func drain() async throws {}
     func stopPlayback() {
         let previous = suspended
         suspended = nil
@@ -48,7 +49,7 @@ private final class VirtualDevice: VoiceHardware {
     func stop(resetRoute: Bool) {
         stopPlayback()
         input = nil
-        if resetRoute { currentRoute = "auto" }
+        if resetRoute { currentRouteID = "auto" }
     }
 
     func speak(_ wave: Data, paceOnset: Bool = false) async throws {
@@ -273,6 +274,25 @@ struct VoiceProbe {
         let voiceState = try await session.snapshot().voice
         precondition(voiceState.mode == nil && failure == "audio_interrupted")
         failure = nil
+        try await voice.command(generation: id, action: "mute", argument: "") {}
+        do {
+            try await voice.command(generation: id, action: "unmute", argument: "") {}
+            fatalError("A late mute reopened an interrupted call")
+        } catch HostFailure.cancelled {}
+        let lastCall = voice.diagnostics?.summary(for: instance)
+        try await voice.preview(session, owner: "preempted", namespace: namespace, voice: speaker, chinese: true,
+                                revision: target.revision, synthesisSpeed: nil)
+        precondition(previewOwner == "preempted")
+        do {
+            try await voice.command(generation: id, action: "hands_free", argument: "") {
+                precondition(previewOwner == nil)
+                throw HostFailure.cancelled
+            }
+            fatalError("Denied microphone opened a call")
+        } catch HostFailure.cancelled {}
+        try await voice.inbox.submit {}
+        precondition(previewOwner == nil && device.input == nil && voice.diagnostics?.summary(for: instance) == lastCall)
+        print("A late mute and denied permission left no audio owner and preserved the previous trace")
         let microphones = device.starts
         let beforeRead = device.outputs
         try await voice.command(generation: id, action: "read", argument: event) {}

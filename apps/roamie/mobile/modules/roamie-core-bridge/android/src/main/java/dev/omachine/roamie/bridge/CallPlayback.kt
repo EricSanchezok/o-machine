@@ -5,6 +5,7 @@
 package dev.omachine.roamie.bridge
 
 import dev.omachine.roamie.audio.SpeechOutput
+import kotlinx.coroutines.Job
 import uniffi.o_machine_roamie_ffi.SpeechCapture
 
 /**
@@ -16,6 +17,7 @@ internal class CallPlayback(private val diagnostics: CallDiagnostics) {
     private enum class State { IDLE, READY, PAUSED, INTERRUPTED }
 
     private var state = State.IDLE
+    private var writer: Job? = null
     private var output: SpeechOutput? = null
     private var capture: GuardedCapture<SpeechCapture>? = null
 
@@ -29,9 +31,10 @@ internal class CallPlayback(private val diagnostics: CallDiagnostics) {
         return true
     }
 
-    @Synchronized fun attach(player: SpeechOutput): Boolean {
+    @Synchronized fun attach(player: SpeechOutput, writer: Job): Boolean {
         if (state == State.IDLE || state == State.INTERRUPTED || output != null) return false
         player.setPaused(state == State.PAUSED)
+        this.writer = writer
         output = player
         return true
     }
@@ -42,22 +45,32 @@ internal class CallPlayback(private val diagnostics: CallDiagnostics) {
         diagnostics.record(CallDiagnostics.Event.PLAYING)
     }
 
-    @Synchronized fun setPaused(paused: Boolean) {
-        if (state == State.IDLE || state == State.INTERRUPTED) return
-        state = if (paused) State.PAUSED else State.READY
+    @Synchronized fun setPaused(paused: Boolean): Boolean {
+        if (state == State.IDLE || state == State.INTERRUPTED) return false
+        val next = if (paused) State.PAUSED else State.READY
+        if (state == next) return false
+        state = next
         diagnostics.record(if (paused) CallDiagnostics.Event.PAUSED else CallDiagnostics.Event.RESUMED)
         output?.setPaused(paused)
+        return true
     }
 
-    @Synchronized fun interrupt() {
-        if (state == State.IDLE || state == State.INTERRUPTED) return
-        state = State.INTERRUPTED
-        output?.stop()
+    fun interrupt() {
+        val reading = synchronized(this) {
+            if (state == State.IDLE || state == State.INTERRUPTED) return
+            state = State.INTERRUPTED
+            output?.stop()
+            writer
+        }
+        // Stop lookahead even if the coordinator is busy handling an earlier signal.
+        reading?.cancel()
     }
 
     @Synchronized fun detach(): SpeechOutput? {
         val player = output
         output = null
+        writer = null
+        capture?.useIfOpen { it.playbackFinished() }
         capture = null
         state = State.IDLE
         return player

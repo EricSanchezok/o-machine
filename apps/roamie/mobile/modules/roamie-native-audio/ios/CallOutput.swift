@@ -7,7 +7,7 @@
 public struct CallOutputLost: Error {}
 
 struct CallOutput {
-    private var preferred = "auto"
+    private(set) var preferred = "auto"
     private var accessoryExpected = false
 
     mutating func select(_ id: String, accessoryConnected: Bool) {
@@ -23,7 +23,7 @@ struct CallOutput {
 
     func accepts(_ actual: AudioRoute) -> Bool {
         if preferred != "auto" { return actual.id == preferred }
-        if actual.name == "wired" || actual.name == "bluetooth" { return true }
+        if actual.isAccessory { return true }
         return !accessoryExpected && actual.name == "speaker"
     }
 

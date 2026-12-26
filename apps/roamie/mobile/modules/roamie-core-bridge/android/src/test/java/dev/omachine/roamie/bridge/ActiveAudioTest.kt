@@ -13,7 +13,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Job
@@ -62,7 +61,7 @@ class ActiveAudioTest {
         recognitionJob.cancel()
     }
 
-    @Test fun stopCaptureDetachesActivePlaybackIntoManualPlayback() {
+    @Test fun retiringTheCallCancelsBothNetworkOperations() {
         val call = ActiveAudio.HandsFreeCall("session", "microphone", CallDiagnostics())
         val recognitionJob = Job()
         val playbackJob = Job()
@@ -72,14 +71,14 @@ class ActiveAudioTest {
         call.playbackJob = playbackJob
         call.playing = true
 
-        val detached = call.detachToManualPlayback()
-        assertNotNull(detached)
-        assertEquals("reply-1", detached.operation)
-        assertTrue(detached.playing)
-        assertFalse(playbackJob.isCancelled)
+        call.silence()
+        call.closeHardware()
+        assertTrue(call.silenced)
+        assertFalse(call.playing)
+        assertTrue(playbackJob.isCancelled)
         assertTrue(recognitionJob.isCancelled)
         assertNull(call.playbackOperation)
-        playbackJob.cancel()
+        assertNull(call.recognitionOperation)
     }
 
     @Test fun guardedCaptureNeverInvokesFramesAfterCloseUnderConcurrentReader() {

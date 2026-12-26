@@ -15,7 +15,6 @@ final class InputFrames: @unchecked Sendable {
     private let playback: CallPlayback?
     private let publish: Publish
     private var frames = 0
-    private var paused = false
 
     init(
         capture: SpeechCapture,
@@ -30,14 +29,9 @@ final class InputFrames: @unchecked Sendable {
     func accept(_ frame: Data, echoControlled: Bool) throws -> Bool {
         let observation = try capture.acceptFrame(pcm: frame, echoControlled: echoControlled)
         frames += 1
-        let pauseChanged = observation.pausePlayback != paused
-        if observation.signal == .start {
-            paused = false
-            playback?.update(.interrupted)
-        } else if pauseChanged {
-            paused = observation.pausePlayback
-            playback?.update(paused ? .paused : .ready)
-        }
+        let decision: CallPlayback.Decision = observation.signal == .start
+            ? .interrupted : (observation.pausePlayback ? .paused : .ready)
+        let pauseChanged = playback?.update(decision) == true
         if frames == 1 || observation.signal != .none || frames.isMultiple(of: 3) || pauseChanged {
             publish(observation)
         }

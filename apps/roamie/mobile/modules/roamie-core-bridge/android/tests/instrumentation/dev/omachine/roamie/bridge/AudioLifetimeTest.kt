@@ -49,7 +49,8 @@ class AudioLifetimeTest {
                     drain.join()
                     assertTrue(wave.all { it == 0.toByte() })
                     val late = silentWave()
-                    output.play(late)
+                    val interrupted = runCatching { output.play(late) }.exceptionOrNull()
+                    assertTrue(interrupted is kotlinx.coroutines.CancellationException)
                     assertTrue(late.all { it == 0.toByte() })
                 }
             }
@@ -76,6 +77,33 @@ class AudioLifetimeTest {
                 writer.join()
                 assertTrue(resumed.count == 0L)
             }
+        }
+    }
+
+    @Test fun lateMuteCannotReopenASuspendedCallOrDiscardItsLastReport() = runBlocking {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        lateinit var host: RuntimeHost
+        val states = java.util.concurrent.CopyOnWriteArrayList<Map<String, Any>>()
+        val voice = VoiceCoordinator(app, { host }) { states.add(it) }
+        host = RuntimeHost(app, voice) {}
+        host.transition(ApplicationState.FOREGROUND)
+        try {
+            val denied = runCatching {
+                voice.command("test", "hands_free", "") { error("permission denied") }
+            }
+            assertTrue(denied.isFailure)
+            assertNull(voice.diagnostics)
+            voice.suspendAudio()
+            voice.command("test", "mute", "") { error("unexpected permission request") }
+            assertNull(states.last()["callGeneration"])
+            assertEquals(false, states.last()["muted"])
+            val unmute = runCatching {
+                voice.command("test", "unmute", "") { error("must not reach permission") }
+            }.exceptionOrNull()
+            assertEquals("operation_cancelled", (unmute as? HostFailure)?.code)
+        } finally {
+            voice.shutdown()
+            host.shutdown().join()
         }
     }
 

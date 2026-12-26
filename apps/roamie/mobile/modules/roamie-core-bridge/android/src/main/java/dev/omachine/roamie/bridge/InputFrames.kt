@@ -17,20 +17,13 @@ internal class InputFrames(
     private val onObservation: (CaptureObservation) -> Unit,
 ) {
     private var frames = 0
-    private var paused = false
 
     fun accept(pcm: ByteArray, echoControlled: Boolean): Boolean {
         val observation = capture.useIfOpen { it.acceptFrame(pcm, echoControlled) } ?: return false
         frames += 1
         val signal = observation.signal
-        val pauseChanged = observation.pausePlayback != paused
-        if (signal == SpeechSignal.START) {
-            paused = false
-            playback?.interrupt()
-        } else if (pauseChanged) {
-            paused = observation.pausePlayback
-            playback?.setPaused(paused)
-        }
+        if (signal == SpeechSignal.START) playback?.interrupt()
+        val pauseChanged = playback?.setPaused(observation.pausePlayback) == true
         if (signal != SpeechSignal.NONE) {
             onSignal(observation)
         } else if (frames == 1 || frames % 3 == 0 || pauseChanged) {

@@ -17,7 +17,7 @@ final class CallDiagnostics {
 
     private var pairingInstance: String?
     private let startedAt = DispatchTime.now().uptimeNanoseconds
-    private var entries: [(elapsedMs: UInt64, event: Event, route: String?)] = []
+    private var entries: [(elapsedMs: UInt64, event: Event, category: String?)] = []
 
     /// Start timing before the permission prompt. No export until the owner is known.
     func bindToPairing(_ instance: String) {
@@ -25,21 +25,24 @@ final class CallDiagnostics {
         pairingInstance = instance
     }
 
-    func record(_ event: Event, route: String? = nil) {
-        let category: String? = switch route {
+    func record(_ event: Event, category: String? = nil) {
+        let safeCategory: String? = switch category {
         case nil: nil
-        case "speaker", "earpiece", "wired", "bluetooth", "auto": route
+        case "speaker", "earpiece", "wired", "bluetooth", "external", "auto": category
         default: "unknown"
         }
-        if let last = entries.last, last.event == event, last.route == category { return }
+        let previous = event == .route || event == .output
+            ? entries.last { $0.event == event || $0.event == .audioReady || $0.event == .unmuted }
+            : entries.last
+        if previous?.event == event, previous?.category == safeCategory { return }
         if entries.count == 64 { entries.removeFirst() }
-        entries.append(((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000, event, category))
+        entries.append(((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000, event, safeCategory))
     }
 
     func summary(for instance: String) -> String {
         guard instance == pairingInstance, !entries.isEmpty else { return "" }
         return "\nVoice (ms from call start)\n" + entries.map {
-            "\($0.elapsedMs) \($0.event.rawValue)" + ($0.route.map { " " + $0 } ?? "")
+            "\($0.elapsedMs) \($0.event.rawValue)" + ($0.category.map { " " + $0 } ?? "")
         }.joined(separator: "\n")
     }
 }

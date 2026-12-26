@@ -13,6 +13,7 @@ final class CallPlayback: @unchecked Sendable {
     private let lock = NSLock()
     private var state: Decision?
     private var revision: UInt64 = 0
+    @MainActor private var capture: SpeechCapture?
     @MainActor private var appliedRevision: UInt64 = 0
     @MainActor var apply: ((Decision) -> Void)?
 
@@ -23,12 +24,18 @@ final class CallPlayback: @unchecked Sendable {
     @MainActor func prepare(_ capture: SpeechCapture) -> Bool {
         lock.withLock {
             guard state == nil, capture.preparePlayback() else { return false }
+            self.capture = capture
             state = .ready
             return true
         }
     }
 
-    func update(_ decision: Decision) {
+    @MainActor func started() {
+        guard !interrupted else { return }
+        capture?.playbackStarted()
+    }
+
+    @discardableResult func update(_ decision: Decision) -> Bool {
         let changed = lock.withLock {
             guard let current = state, current != .interrupted, current != decision else { return false }
             state = decision
@@ -36,6 +43,7 @@ final class CallPlayback: @unchecked Sendable {
             return true
         }
         if changed { DispatchQueue.main.async { [weak self] in self?.applyPending() } }
+        return changed
     }
 
     /// A wave can become ready before the main queue processes the microphone callback.
@@ -49,6 +57,8 @@ final class CallPlayback: @unchecked Sendable {
 
     @MainActor func finish() {
         lock.withLock {
+            capture?.playbackFinished()
+            capture = nil
             state = nil
             appliedRevision = revision
         }

@@ -75,7 +75,11 @@ export function VoiceScreen({
 
   const routeName = (name: string) =>
     t(
-      name === 'speaker' || name === 'earpiece' || name === 'bluetooth' || name === 'wired'
+      name === 'speaker' ||
+        name === 'earpiece' ||
+        name === 'bluetooth' ||
+        name === 'wired' ||
+        name === 'external'
         ? name
         : 'systemRoute',
     );

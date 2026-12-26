@@ -65,15 +65,15 @@ internal sealed class ActiveAudio(val generation: String) {
     ) : ActiveAudio(generation) {
         override val failureOperation: String get() = captureOperation
         override val isHandsFree: Boolean get() = true
-        var capture: GuardedCapture<SpeechCapture>? = null
-        var microphone: Microphone? = null
+        @Volatile var capture: GuardedCapture<SpeechCapture>? = null
+        @Volatile var microphone: Microphone? = null
         val playback = CallPlayback(diagnostics)
         override var observation: CaptureObservation? = null
         override var playing = false
         var recognitionOperation: String? = null
-        var recognitionJob: Job? = null
+        @Volatile var recognitionJob: Job? = null
         var playbackOperation: String? = null
-        var playbackJob: Job? = null
+        @Volatile var playbackJob: Job? = null
 
         fun cancelPlayback() {
             playbackOperation = null
@@ -81,34 +81,6 @@ internal sealed class ActiveAudio(val generation: String) {
             playbackJob?.cancel()
             playbackJob = null
             playback.detach()?.close()
-            capture?.useIfOpen { it.playbackFinished() }
-        }
-
-        /** Transfer active playback ownership when `StopCapture` retires only the mic. */
-        fun detachToManualPlayback(): ManualPlayback? {
-            val op = playbackOperation ?: return null
-            val currentJob = playbackJob ?: return null
-            // No microphone remains to lift a tentative pause on the transferred reading.
-            val currentOutput = playback.detach()?.also { it.setPaused(false) }
-            val wasPlaying = playing
-            playbackOperation = null
-            playbackJob = null
-            playing = false
-            recognitionJob?.cancel()
-            recognitionJob = null
-            recognitionOperation = null
-            runCatching { microphone?.close() }
-            microphone = null
-            runCatching { capture?.close() }
-            capture = null
-            observation = null
-            return ManualPlayback(
-                generation = generation,
-                operation = op,
-                initialOutput = currentOutput,
-                initialPlaying = wasPlaying,
-                initialJob = currentJob,
-            )
         }
 
         override fun silence() {
@@ -126,11 +98,11 @@ internal sealed class ActiveAudio(val generation: String) {
             playbackJob = null
             playbackOperation = null
             playing = false
+            runCatching { playback.detach()?.close() }
             runCatching { microphone?.close() }
             microphone = null
             runCatching { capture?.close() }
             capture = null
-            runCatching { playback.detach()?.close() }
         }
     }
 
@@ -140,10 +112,10 @@ internal sealed class ActiveAudio(val generation: String) {
         override val recordingId: String,
     ) : ActiveAudio(generation) {
         override val failureOperation: String get() = operation
-        var capture: GuardedCapture<SpeechCapture>? = null
-        var microphone: Microphone? = null
+        @Volatile var capture: GuardedCapture<SpeechCapture>? = null
+        @Volatile var microphone: Microphone? = null
         override var observation: CaptureObservation? = null
-        var workJob: Job? = null
+        @Volatile var workJob: Job? = null
 
         override fun silence() {
             silenced = true
@@ -164,14 +136,11 @@ internal sealed class ActiveAudio(val generation: String) {
     class ManualPlayback(
         generation: String,
         val operation: String,
-        initialOutput: SpeechOutput? = null,
-        initialPlaying: Boolean = false,
-        initialJob: Job? = null,
     ) : ActiveAudio(generation) {
         override val failureOperation: String get() = operation
-        var output: SpeechOutput? = initialOutput
-        override var playing = initialPlaying
-        var workJob: Job? = initialJob
+        @Volatile var output: SpeechOutput? = null
+        override var playing = false
+        @Volatile var workJob: Job? = null
 
         override fun silence() {
             silenced = true
@@ -193,9 +162,9 @@ internal sealed class ActiveAudio(val generation: String) {
     ) : ActiveAudio(generation) {
         override val failureOperation: String? get() = null
         override val isPreview: Boolean get() = true
-        var output: SpeechOutput? = null
+        @Volatile var output: SpeechOutput? = null
         override var playing = false
-        var workJob: Job? = null
+        @Volatile var workJob: Job? = null
 
         override fun silence() {
             silenced = true
@@ -218,10 +187,14 @@ internal suspend fun playReading(
     output: SpeechOutput,
     diagnostics: CallDiagnostics? = null,
 ) = coroutineScope {
+    output.ensureOpen()
     var audio = reading.nextWave()
     if (audio != null) diagnostics?.record(CallDiagnostics.Event.AUDIO_READY)
     while (audio != null) {
-        val next = async { reading.nextWave() }
+        val next = async {
+            output.ensureOpen()
+            reading.nextWave()
+        }
         output.play(audio)
         audio = next.await()
     }

@@ -86,11 +86,9 @@ final class ManualPlayback {
     var task: Task<Void, Never>?
     var silenced = false
 
-    init(session: SessionHandle, operation: String, playing: Bool = false, task: Task<Void, Never>? = nil) {
+    init(session: SessionHandle, operation: String) {
         self.session = session
         self.operation = operation
-        self.playing = playing
-        self.task = task
     }
 
     func cancelAll() {

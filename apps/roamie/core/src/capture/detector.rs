@@ -143,10 +143,9 @@ impl SpeechDetector {
                 };
                 false
             }
-            DetectorPhase::Tentative { frames } if echo_risk => {
-                self.phase = DetectorPhase::EchoDecay {
-                    frames: frames.saturating_add(1).min(ECHO_DECAY_FRAMES),
-                };
+            DetectorPhase::Tentative { .. } if echo_risk => {
+                // Pre-playback evidence cannot count towards decay of the speaker signal.
+                self.phase = DetectorPhase::EchoDecay { frames: 1 };
                 false
             }
             DetectorPhase::Idle | DetectorPhase::Tentative { .. } => {

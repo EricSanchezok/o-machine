@@ -40,12 +40,13 @@ internal class VoiceCoordinator(
     // Owned exclusively by `queue` consumer (except `activeRef` read for fast silence).
     private val activeRef = AtomicReference<ActiveAudio?>(null)
     private var speechNamespace: String? = null
-    private var generation: String? = null
+    @Volatile private var generation: String? = null
     private var activeRecordingId: String? = null
     private var startEpoch: Long? = null
-    private var callPhase = CallPhase.IDLE
+    @Volatile private var callPhase = CallPhase.IDLE
+    private var callTrace: CallDiagnostics? = null
     private var notice: String? = null
-    private var route = "auto"
+    private var routeId = "auto"
     private var availableRoutes: List<Map<String, String>> = emptyList()
     private var level = 0.0
 
@@ -105,6 +106,8 @@ internal class VoiceCoordinator(
         requireMicrophone: suspend () -> Unit,
     ) {
         if (command == "cancel" || command == "stop" || command == "mute") {
+            if (command == "mute" && (generation != id || callPhase == CallPhase.IDLE)) return
+            if (generation != null && generation != id) return
             epoch.incrementAndGet()
             activeRef.get()?.takeIf { it.generation == id }?.silence()
             serialized { interrupt(id, command == "mute") }
@@ -118,7 +121,7 @@ internal class VoiceCoordinator(
         }
         if (command == "route") {
             serialized {
-                if (generation != id) throw HostFailure(HostFailureCode.STALE_SESSION)
+                if (generation != id || callPhase == CallPhase.IDLE) throw HostFailure(HostFailureCode.STALE_SESSION)
                 try {
                     val options = routes.select(argument)
                     if (callPhase == CallPhase.MUTED) updateRoutes(argument, options)
@@ -164,23 +167,39 @@ internal class VoiceCoordinator(
         }
         // Capture the attempt before waiting for permission or the remote service.
         // Hangup must invalidate both waits, including an unmute after a long pause.
-        val expected = epoch.incrementAndGet()
+        val beforeStart = epoch.get()
+        val expected = beforeStart + 1
         val newCall = if (command == "hands_free") CallDiagnostics() else null
-        var previousPhase = CallPhase.IDLE
-        if (conversation) {
-            serialized {
-                checkStart(expected, recordingId)
-                if (command == "unmute" && (generation != id || callPhase != CallPhase.MUTED || diagnostics == null)) {
+        serialized {
+            checkStart(beforeStart, recordingId)
+            if (command == "unmute") {
+                if (generation != id || callPhase != CallPhase.MUTED || callTrace == null) {
                     throw HostFailure(HostFailureCode.CANCELLED)
                 }
-                previousPhase = callPhase
-                if (newCall != null) diagnostics = newCall
-                diagnostics?.record(if (command == "unmute") Event.UNMUTED else Event.START)
-                generation = id
-                callPhase = CallPhase.STARTING
-                notice = null
-                sendState()
+            } else if (callPhase != CallPhase.IDLE || (conversation && activeRecordingId != null)) {
+                throw HostFailure(HostFailureCode.CANCELLED)
             }
+            if (!epoch.compareAndSet(beforeStart, expected)) throw HostFailure(HostFailureCode.CANCELLED)
+            if (!conversation) return@serialized
+            if (newCall != null) {
+                val reading = active as? ActiveAudio.ManualPlayback
+                if (active != null && reading == null && active?.isPreview != true) {
+                    throw HostFailure(HostFailureCode.AUDIO_FAILURE)
+                }
+                if (active != null) {
+                    generation = null
+                    stopLocal(resetRoute = true)
+                    if (reading != null) sessionAction(reading, VoiceAction.Interrupt)
+                    checkStart(expected, null)
+                }
+                callTrace = newCall
+            }
+            callTrace?.record(if (command == "unmute") Event.UNMUTED else Event.START)
+            startEpoch = null
+            generation = id
+            callPhase = CallPhase.STARTING
+            notice = null
+            sendState()
         }
         try {
             if (start is VoiceAction.Start) {
@@ -188,7 +207,14 @@ internal class VoiceCoordinator(
                 checkStart(expected, recordingId)
             }
             host().withSession(id) { session ->
-                newCall?.bindToPairing(session.pairingInstanceId())
+                if (newCall != null) {
+                    val instance = session.pairingInstanceId()
+                    serialized {
+                        checkStart(expected, null)
+                        newCall.bindToPairing(instance)
+                        diagnostics = newCall
+                    }
+                }
                 val speech = if (command == "audio_message") null else session.resolveSpeech(preferredSpeech(session))
                 serialized {
                     checkStart(expected, recordingId)
@@ -217,8 +243,8 @@ internal class VoiceCoordinator(
                 runCatching {
                     serialized {
                         if (epoch.get() == expected) {
-                            diagnostics?.record(Event.FAILED)
-                            callPhase = if (command == "unmute") previousPhase else CallPhase.IDLE
+                            callTrace?.record(Event.FAILED)
+                            callPhase = if (command == "unmute") CallPhase.MUTED else CallPhase.IDLE
                             if (callPhase == CallPhase.IDLE) generation = null
                             sendState()
                         }
@@ -254,7 +280,7 @@ internal class VoiceCoordinator(
         id: String, owner: String, namespace: String, voice: String, chinese: Boolean,
         revision: String, synthesisSpeed: Double?,
     ) = serialized {
-        if (!host().isForeground() || (active != null && active?.isPreview != true)) {
+        if (!host().isForeground() || callPhase != CallPhase.IDLE || (active != null && active?.isPreview != true)) {
             throw HostFailure(HostFailureCode.AUDIO_FAILURE)
         }
         host().withSession(id) { session ->
@@ -293,10 +319,12 @@ internal class VoiceCoordinator(
         if (generation != id) return
         when (val effect = request.effect) {
             VoiceEffect.StopAudio -> {
+                // Retiring a manual reading enqueues its stop before the new capture is admitted.
+                if (callPhase == CallPhase.STARTING && startEpoch == null && active == null) return
                 startEpoch = null
                 if (active?.isPreview != true) {
                     if (callPhase != CallPhase.MUTED) {
-                        if (callPhase != CallPhase.IDLE) diagnostics?.record(Event.SUSPENDED)
+                        if (callPhase != CallPhase.IDLE) callTrace?.record(Event.SUSPENDED)
                         callPhase = CallPhase.IDLE
                         generation = null
                     }
@@ -314,20 +342,9 @@ internal class VoiceCoordinator(
                 }
             }
             is VoiceEffect.StopCapture -> {
-                startEpoch = null
-                val call = (active as? ActiveAudio.HandsFreeCall)
-                    ?.takeIf { it.captureOperation == effect.operationId } ?: return
-                notice = null
-                callPhase = CallPhase.IDLE
-                call.diagnostics.record(Event.SUSPENDED)
-                val remaining = call.detachToManualPlayback()
-                if (remaining != null) {
-                    active = remaining
-                    sendState()
-                } else {
-                    generation = null
-                    stopLocal(resetRoute = true)
-                }
+                // This host never opts into background playback.
+                val call = active as? ActiveAudio.HandsFreeCall ?: return
+                if (call.captureOperation == effect.operationId) interrupt(id, false)
             }
             is VoiceEffect.StartCapture -> {
                 if (!host().isForeground() || callPhase == CallPhase.MUTED) return
@@ -349,7 +366,7 @@ internal class VoiceCoordinator(
                 stopLocal()
                 val guarded = GuardedCapture(rawCapture)
                 if (handsFree) {
-                    val call = ActiveAudio.HandsFreeCall(id, effect.operationId, checkNotNull(diagnostics))
+                    val call = ActiveAudio.HandsFreeCall(id, effect.operationId, checkNotNull(callTrace))
                     call.capture = guarded
                     active = call
                     callPhase = CallPhase.ACTIVE
@@ -478,7 +495,6 @@ internal class VoiceCoordinator(
                         call.diagnostics.record(Event.INTERRUPTED)
                         return
                     }
-                    call.playbackJob?.cancel()
                     call.playbackOperation = operation
                     call.playbackJob = scope.launch {
                         val ownJob = coroutineContext.job
@@ -491,52 +507,31 @@ internal class VoiceCoordinator(
                                 }
                             }
                             queue.trySend {
-                                when (val current = active) {
-                                    is ActiveAudio.HandsFreeCall -> {
-                                        if (current !== call || current.silenced ||
-                                            current.playbackOperation != operation || current.playback.interrupted) return@trySend
-                                        current.diagnostics.record(Event.FINISHED)
-                                        stopPlayback(current)
-                                        sessionAction(current, VoiceAction.PlaybackFinished(operation))
-                                    }
-                                    is ActiveAudio.ManualPlayback -> {
-                                        if (current.silenced || current.operation != operation) return@trySend
-                                        stopLocal()
-                                        sessionAction(current, VoiceAction.PlaybackFinished(operation))
-                                    }
-                                    else -> Unit
-                                }
+                                if (active !== call || call.silenced || call.playbackJob !== ownJob ||
+                                    call.playbackOperation != operation || call.playback.interrupted) return@trySend
+                                call.diagnostics.record(Event.FINISHED)
+                                stopPlayback(call)
+                                sessionAction(call, VoiceAction.PlaybackFinished(operation))
                             }
                         } catch (error: Exception) {
                             if (isActive) queue.trySend {
-                                when (val current = active) {
-                                    is ActiveAudio.HandsFreeCall -> {
-                                        if (current !== call || current.silenced ||
-                                            current.playbackJob !== ownJob ||
-                                            current.playbackOperation != operation || current.playback.interrupted) return@trySend
-                                        if (error is BridgeException.Failed && host().isForeground() &&
-                                            callPhase == CallPhase.ACTIVE) {
-                                            val recovered = runCatching {
-                                                host().withSession(id) {
-                                                    it.recoverFailedPlayback(operation, error.failure.code)
-                                                }
-                                            }.getOrDefault(false)
-                                            if (recovered) {
-                                                current.diagnostics.record(Event.READING_FAILED)
-                                                notice = "playback"
-                                                stopPlayback(current)
-                                                return@trySend
-                                            }
+                                if (active !== call || call.silenced || call.playbackJob !== ownJob ||
+                                    call.playbackOperation != operation || call.playback.interrupted) return@trySend
+                                if (error is BridgeException.Failed && host().isForeground() &&
+                                    callPhase == CallPhase.ACTIVE) {
+                                    val recovered = runCatching {
+                                        host().withSession(id) {
+                                            it.recoverFailedPlayback(operation, error.failure.code)
                                         }
-                                        fail(current, failureCode(error))
+                                    }.getOrDefault(false)
+                                    if (recovered) {
+                                        call.diagnostics.record(Event.READING_FAILED)
+                                        notice = "playback"
+                                        stopPlayback(call)
+                                        return@trySend
                                     }
-                                    is ActiveAudio.ManualPlayback -> {
-                                        if (!current.silenced && current.operation == operation) {
-                                            fail(current, failureCode(error))
-                                        }
-                                    }
-                                    else -> Unit
                                 }
+                                fail(call, failureCode(error))
                             }
                         }
                     }
@@ -576,21 +571,19 @@ internal class VoiceCoordinator(
     private suspend fun prepareOutput(owner: ActiveAudio, operation: String?): SpeechOutput = serialized {
         val current = active ?: throw CancellationException()
         val call = owner as? ActiveAudio.HandsFreeCall
-        val transferred = call != null && current is ActiveAudio.ManualPlayback && current.operation == operation
-        if (current.silenced) throw CancellationException()
-        if (!transferred) {
-            if (current !== owner || !host().isForeground()) throw CancellationException()
-            if (call != null && call.playbackOperation != operation) throw CancellationException()
+        if (current !== owner || current.silenced || !host().isForeground()) throw CancellationException()
+        if (call != null && (call.playbackOperation != operation || call.playback.interrupted)) {
+            throw CancellationException()
         }
         if (call == null) routes.acquire(AudioRouteMode.MEDIA_PLAYBACK)
         val player = SpeechOutput(
             callRoutes = if (call == null) null else routes,
-            onRoute = { name -> call?.diagnostics?.record(Event.OUTPUT, name) },
+            onOutput = { name -> call?.diagnostics?.record(Event.OUTPUT, name) },
             onStart = call?.playback?.let { it::started },
             onMeter = { value -> schedulePlaybackMeter(owner, operation, value) },
         )
-        val attached = !current.silenced && (transferred || host().isForeground()) && when (current) {
-            is ActiveAudio.HandsFreeCall -> current.playback.attach(player)
+        val attached = !current.silenced && host().isForeground() && when (current) {
+            is ActiveAudio.HandsFreeCall -> current.playback.attach(player, checkNotNull(current.playbackJob))
             is ActiveAudio.ManualPlayback -> {
                 current.output = player
                 true
@@ -628,9 +621,7 @@ internal class VoiceCoordinator(
                 updateLevel(pending.value)
             }
             is ActiveAudio.ManualPlayback -> {
-                val matches = current === pending.owner ||
-                    (pending.playbackOp != null && current.operation == pending.playbackOp)
-                if (!matches) return
+                if (current !== pending.owner) return
                 current.playing = true
                 updateLevel(pending.value)
             }
@@ -784,8 +775,9 @@ internal class VoiceCoordinator(
     }
 
     private suspend fun fail(owner: ActiveAudio?, code: String) {
+        epoch.incrementAndGet()
         if (callPhase != CallPhase.IDLE) {
-            diagnostics?.record(if (code == HostFailureCode.AUDIO_OUTPUT_LOST.wire) Event.OUTPUT_LOST else Event.FAILED)
+            callTrace?.record(if (code == HostFailureCode.AUDIO_OUTPUT_LOST.wire) Event.OUTPUT_LOST else Event.FAILED)
         }
         val failedRecordingId = activeRecordingId ?: owner?.recordingId
         activeRecordingId = null
@@ -802,7 +794,7 @@ internal class VoiceCoordinator(
 
     private fun resetRoutes() {
         routes.reset()
-        route = "auto"
+        routeId = "auto"
         availableRoutes = emptyList()
     }
 
@@ -820,18 +812,19 @@ internal class VoiceCoordinator(
 
     private suspend fun interrupt(id: String, mute: Boolean) {
         if (generation != null && generation != id) return
+        if (mute && (generation != id || callPhase == CallPhase.IDLE)) return
         activeRecordingId = null
         startEpoch = null
         notice = null
-        if (callPhase != CallPhase.IDLE) diagnostics?.record(if (mute) Event.MUTED else Event.ENDED)
-        if (mute) {
+        if (callPhase != CallPhase.IDLE) callTrace?.record(if (mute) Event.MUTED else Event.ENDED)
+        if (mute && callTrace != null && callTrace === diagnostics) {
             callPhase = CallPhase.MUTED
             generation = id
         } else {
             callPhase = CallPhase.IDLE
             generation = null
         }
-        stopLocal(resetRoute = !mute)
+        stopLocal(resetRoute = callPhase == CallPhase.IDLE)
         host().withSession(id) { it.voice(VoiceAction.Interrupt) }
     }
 
@@ -842,7 +835,7 @@ internal class VoiceCoordinator(
         queue.trySend {
             val previous = generation
             if (callPhase != CallPhase.IDLE) {
-                diagnostics?.record(if (error == HostFailureCode.AUDIO_OUTPUT_LOST) Event.OUTPUT_LOST else Event.SUSPENDED)
+                callTrace?.record(if (error == HostFailureCode.AUDIO_OUTPUT_LOST) Event.OUTPUT_LOST else Event.SUSPENDED)
             }
             generation = null
             activeRecordingId = null
@@ -873,12 +866,12 @@ internal class VoiceCoordinator(
 
     // Audio device queries cross Binder. A level change does not change the route.
     private fun updateRoutes(current: String, available: List<AudioRoute>) {
-        if (route != current || availableRoutes.isEmpty()) {
-            (active as? ActiveAudio.HandsFreeCall)?.diagnostics?.record(
+        if (routeId != current || availableRoutes.isEmpty()) {
+            callTrace?.record(
                 Event.ROUTE, available.firstOrNull { it.id == current }?.name ?: "auto",
             )
         }
-        route = current
+        routeId = current
         availableRoutes = available.map { mapOf("id" to it.id, "name" to it.name) }
         sendState()
     }
@@ -887,7 +880,7 @@ internal class VoiceCoordinator(
         val state = mutableMapOf<String, Any>(
             "level" to level,
             "muted" to (callPhase == CallPhase.MUTED),
-            "route" to route,
+            "route" to routeId,
             "routes" to availableRoutes,
         )
         val current = active

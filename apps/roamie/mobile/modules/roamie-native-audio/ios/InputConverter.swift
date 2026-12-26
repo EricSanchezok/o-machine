@@ -22,7 +22,7 @@ final class InputConverter {
                   sampleRate: Self.rate, channels: 1, interleaved: false),
               let converter = AVAudioConverter(from: source, to: destination),
               let output = AVAudioPCMBuffer(pcmFormat: destination, frameCapacity: 4_256) else {
-            throw AudioFailure.invalidFormat
+            throw AudioDeviceFailure.invalidFormat
         }
         self.converter = converter
         self.output = output
@@ -31,7 +31,7 @@ final class InputConverter {
     func accept(_ input: AVAudioPCMBuffer, onFrame: (Data) throws -> Bool) throws -> Bool {
         guard input.frameLength > 0, input.format == converter.inputFormat,
               Double(input.frameLength) <= ceil(input.format.sampleRate / 4) else {
-            throw AudioFailure.invalidFormat
+            throw AudioDeviceFailure.invalidFormat
         }
         var supplied = false
         var conversionError: NSError?
@@ -47,7 +47,7 @@ final class InputConverter {
             return input
         }
         guard supplied, conversionError == nil, status != .error, let samples = output.int16ChannelData else {
-            throw AudioFailure.invalidFormat
+            throw AudioDeviceFailure.invalidFormat
         }
         let bytes = UnsafeRawBufferPointer(start: samples.pointee, count: Int(output.frameLength) * 2)
         var offset = 0

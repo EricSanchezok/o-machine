@@ -4,6 +4,7 @@
 
 package dev.omachine.roamie.audio
 
+import android.media.AudioDeviceInfo
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -14,6 +15,15 @@ import kotlin.test.assertTrue
 class CallOutputTest {
     private val builtIn = listOf(AudioRoute("1", "speaker"), AudioRoute("auto", "auto"))
     private val connected = builtIn + AudioRoute("2", "wired")
+
+    @Test fun mediaOnlyOutputsDoNotChangeTheLegacyCallRoute() {
+        assertFalse(supportsLegacyCalls(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP))
+        assertFalse(supportsLegacyCalls(AudioDeviceInfo.TYPE_BLE_SPEAKER))
+        assertFalse(supportsLegacyCalls(AudioDeviceInfo.TYPE_USB_DEVICE))
+        assertTrue(supportsLegacyCalls(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertTrue(supportsLegacyCalls(AudioDeviceInfo.TYPE_WIRED_HEADPHONES))
+        assertTrue(supportsLegacyCalls(AudioDeviceInfo.TYPE_USB_HEADSET))
+    }
 
     @Test fun thePlayerMustConfirmTheRequestedDeviceBeforeReleasingSpeech() {
         val call = CallOutput()

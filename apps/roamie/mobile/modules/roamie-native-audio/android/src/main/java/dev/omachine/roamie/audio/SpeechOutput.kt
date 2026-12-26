@@ -8,12 +8,14 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRouting
 import android.media.AudioTrack
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -21,7 +23,7 @@ import kotlinx.coroutines.ensureActive
 /** Streams consecutive validated PCM16 waves onto one output and drains it before advancing a turn. */
 class SpeechOutput(
     private val callRoutes: AudioRoutes? = null,
-    private val onRoute: (String) -> Unit = {},
+    private val onOutput: (String) -> Unit = {},
     private val onStart: ((SpeechOutput) -> Unit)? = null,
     private val onMeter: (Double) -> Unit,
 ) : AutoCloseable {
@@ -35,7 +37,7 @@ class SpeechOutput(
         .build()
     @Volatile private var stopped = false
     private var submitted = 0
-    private var started = false
+    @Volatile private var started = false
     @Volatile private var paused = false
     private var closed = false
     private val routeChanged = AtomicBoolean(true)
@@ -53,19 +55,44 @@ class SpeechOutput(
      * asynchronous route changes without blocking the microphone or UI. */
     private suspend fun verifyRoute(routes: AudioRoutes) {
         val deadline = SystemClock.elapsedRealtime() + 2_000
-        while (!stopped && !paused) {
+        while (true) {
             val revision = routes.revision
-            routeChanged.set(false)
-            val actual = routes.playbackRoute(track)
-            onRoute(actual.name)
-            if (actual.accepted && revision == routes.revision && !routeChanged.get()) {
-                verifiedRevision = revision
+            // Only touch the track under its lifetime lock. AudioManager queries
+            // may block during a switch and must run after releasing that lock.
+            val devices = synchronized(this) {
+                ensureOpen()
+                if (paused) return
+                routeChanged.set(false)
+                if (Build.VERSION.SDK_INT >= 36) track.routedDevices else listOfNotNull(track.routedDevice)
+            }
+            val actual = try {
+                routes.playbackRoute(devices, revision)
+            } catch (error: CallOutputLost) {
+                synchronized(this) {
+                    ensureOpen()
+                    if (paused) return
+                    throw error
+                }
+            }
+            synchronized(this) {
+                ensureOpen()
+                if (paused) return
+                if (actual.accepted && revision == routes.revision && !routeChanged.get()) {
+                    verifiedRevision = revision
+                } else if (SystemClock.elapsedRealtime() >= deadline) {
+                    throw CallOutputLost()
+                }
+            }
+            if (!needsRouteCheck()) {
+                onOutput(actual.name)
                 return
             }
-            if (SystemClock.elapsedRealtime() >= deadline) throw CallOutputLost()
             delay(40)
         }
-        routeChanged.set(true)
+    }
+
+    fun ensureOpen() {
+        if (stopped) throw CancellationException("Playback interrupted")
     }
 
     suspend fun play(wave: ByteArray) {
@@ -77,22 +104,25 @@ class SpeechOutput(
             val samples = data.asShortBuffer()
             var frames = 0
             synchronized(this) {
-                if (stopped) return
+                ensureOpen()
                 if (!started && !paused) track.play()
                 started = true
             }
-            while (samples.hasRemaining() && !stopped) {
+            while (samples.hasRemaining()) {
                 currentCoroutineContext().ensureActive()
                 val count = minOf(samples.remaining(), frame.size)
                 samples.get(frame, 0, count)
                 var position = 0
                 var blockedSince = 0L
                 while (position < count) {
-                    if (!paused && needsRouteCheck()) verifyRoute(checkNotNull(callRoutes))
+                    if (!paused && needsRouteCheck()) {
+                        verifyRoute(checkNotNull(callRoutes))
+                        blockedSince = 0L
+                    }
                     // One non-blocking write per lock. Never delay, call the meter or
                     // wait for playback while holding the lock needed for barge-in.
                     val written = synchronized(this) {
-                        if (stopped) return
+                        ensureOpen()
                         if (paused || needsRouteCheck()) return@synchronized 0
                         val size = track.write(frame, position, count - position, AudioTrack.WRITE_NON_BLOCKING)
                         check(size >= 0) { "Playback unavailable" }
@@ -101,7 +131,7 @@ class SpeechOutput(
                     }
                     if (written == 0) {
                         val now = SystemClock.elapsedRealtime()
-                        if (paused || blockedSince == 0L) blockedSince = now
+                        if (paused || needsRouteCheck() || blockedSince == 0L) blockedSince = now
                         check(now - blockedSince < 2_000) { "Playback stalled" }
                         delay(4)
                     } else {
@@ -123,8 +153,13 @@ class SpeechOutput(
     suspend fun drain() {
         var deadline = SystemClock.elapsedRealtime() + 2_000
         while (true) {
+            if (!paused && started && needsRouteCheck()) {
+                verifyRoute(checkNotNull(callRoutes))
+                deadline = SystemClock.elapsedRealtime() + 2_000
+            }
             synchronized(this) {
-                if (stopped || (!paused && track.playbackHeadPosition >= submitted)) return
+                ensureOpen()
+                if (!paused && track.playbackHeadPosition >= submitted) return
                 val now = SystemClock.elapsedRealtime()
                 if (paused) deadline = now + 2_000
                 check(now < deadline)

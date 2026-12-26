@@ -28,11 +28,10 @@ internal class CallOutput {
 
     /** A selection request can succeed before the hardware has changed. */
     fun accepts(actual: AudioRoute): Boolean {
-        val privateOutput = actual.name == "wired" || actual.name == "bluetooth"
-        if (accessoryExpected) return privateOutput
+        if (accessoryExpected) return actual.isAccessory
         return when (val selected = preferred) {
-            null -> actual.name == "speaker" || privateOutput
-            "auto" -> privateOutput || actual.name == "speaker" || actual.name == "earpiece"
+            null -> actual.name == "speaker" || actual.isAccessory
+            "auto" -> actual.isAccessory || actual.name == "speaker" || actual.name == "earpiece"
             else -> selected == actual.id
         }
     }
